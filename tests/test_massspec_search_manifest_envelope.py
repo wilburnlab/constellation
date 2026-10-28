@@ -13,11 +13,13 @@ from pathlib import Path
 import pytest
 
 from constellation.massspec.search.encyclopedia._common import (
-    SUPPORTED_VERSIONS,
+    MINIMUM_ENCYCLOPEDIA_VERSION,
     build_manifest_envelope,
     default_heap_for_input,
     encyclopedia_passthrough_args,
+    is_supported_version,
     ptm_toggle_args,
+    require_min_encyclopedia,
     sha256_file,
     write_manifest,
 )
@@ -243,9 +245,52 @@ def test_write_manifest_round_trip(tmp_path: Path) -> None:
     assert parsed["tool"]["version"] == "6.5.15"
 
 
-# ── supported versions ────────────────────────────────────────────────
+# ── minimum-version pin (>= 6.9.23) ────────────────────────────────────
 
 
-def test_supported_versions_contains_both_release_lines() -> None:
-    assert "2.12.30" in SUPPORTED_VERSIONS
-    assert "6.5.15" in SUPPORTED_VERSIONS
+def test_minimum_encyclopedia_version_is_pinned() -> None:
+    from constellation.thirdparty.encyclopedia import MINIMUM_VERSION
+
+    assert MINIMUM_ENCYCLOPEDIA_VERSION == "6.9.23"
+    # One floor, defined once: the registry spec and the guard agree.
+    assert MINIMUM_ENCYCLOPEDIA_VERSION == MINIMUM_VERSION
+
+
+@pytest.mark.parametrize(
+    ("version", "supported"),
+    [
+        ("6.9.23", True),    # the floor
+        ("6.9.24", True),
+        ("6.10.0", True),    # newer minor — numeric, not string, compare
+        ("7.0.0", True),     # much newer
+        ("2.12.30", False),  # legacy public release — string-compare TRAP
+        ("6.9.22", False),   # just below the floor
+        ("6.5.15", False),   # the previous floor
+        (None, True),        # unparseable build: can't prove it's old -> allowed
+    ],
+)
+def test_is_supported_version(version, supported) -> None:
+    assert is_supported_version(version) is supported
+
+
+def _encyclopedia_handle(version):
+    """A ToolHandle with the given probed version, for guard tests."""
+    from constellation.thirdparty.registry import ToolHandle, ToolSpec
+
+    spec = ToolSpec(name="encyclopedia", env_var="CONSTELLATION_ENCYCLOPEDIA_HOME")
+    return ToolHandle(spec, Path("/nonexistent/encyclopedia.jar"), "env", version)
+
+
+def test_require_min_encyclopedia_rejects_old(capsys) -> None:
+    rc = require_min_encyclopedia(_encyclopedia_handle("6.5.15"))
+    assert rc == 1
+    err = capsys.readouterr().err
+    assert "6.5.15" in err           # names the offending version
+    assert "6.9.23" in err           # and the floor
+
+
+def test_require_min_encyclopedia_accepts_current_and_unparseable(capsys) -> None:
+    assert require_min_encyclopedia(_encyclopedia_handle("6.9.23")) == 0
+    assert require_min_encyclopedia(_encyclopedia_handle("6.10.0")) == 0
+    assert require_min_encyclopedia(_encyclopedia_handle(None)) == 0
+    assert capsys.readouterr().err == ""

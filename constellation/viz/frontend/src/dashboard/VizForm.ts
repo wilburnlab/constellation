@@ -1,11 +1,13 @@
 // VizForm — phase-1 form for visualization task panels.
 //
 // Renders the descriptor's fields, recalls `remember:true` fields from
-// localStorage, and invokes the provided onSubmit on confirm.
+// localStorage (per tool, so two tools with a field of the same name do
+// not overwrite each other), and invokes the provided onSubmit on confirm.
 // onSubmit is responsible for mounting the actual widget (the task
 // panel passes its own host element + a transition callback).
 
 import type { VizDescriptor } from './viz_registry';
+import { PathInput } from '../widgets/PathInput';
 
 export interface VizFormOptions {
   descriptor: VizDescriptor;
@@ -23,6 +25,7 @@ export class VizForm {
   ) => void | Promise<void>;
   private element: HTMLElement | null = null;
   private inputs = new Map<string, HTMLInputElement>();
+  private pathInputs = new Map<string, PathInput>();
   private submitBtn: HTMLButtonElement | null = null;
   private errorEl: HTMLElement | null = null;
 
@@ -68,26 +71,40 @@ export class VizForm {
       }
       row.appendChild(label);
 
-      const input = document.createElement('input');
-      input.type = 'text';
-      input.placeholder = field.placeholder ?? '';
-      input.spellcheck = false;
-      input.autocomplete = 'off';
-
       const initial =
         this.prefill[field.name] ??
-        (field.remember ? readStored(field.name) : '');
-      input.value = initial;
+        (field.remember ? readStored(this.descriptor, field.name) : '');
 
-      input.addEventListener('keydown', (e) => {
-        if (e.key === 'Enter') {
-          e.preventDefault();
-          void this.submit();
-        }
-      });
-      input.addEventListener('input', () => this.updateSubmitButton());
-      this.inputs.set(field.name, input);
-      row.appendChild(input);
+      if (
+        field.kind === 'path' ||
+        field.kind === 'dir' ||
+        field.kind === 'file'
+      ) {
+        const pi = new PathInput({
+          value: initial,
+          kind: field.kind === 'file' ? 'file' : 'dir',
+          placeholder: field.placeholder,
+          onChange: () => this.updateSubmitButton(),
+        });
+        this.pathInputs.set(field.name, pi);
+        row.appendChild(pi.render());
+      } else {
+        const input = document.createElement('input');
+        input.type = 'text';
+        input.placeholder = field.placeholder ?? '';
+        input.spellcheck = false;
+        input.autocomplete = 'off';
+        input.value = initial;
+        input.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter') {
+            e.preventDefault();
+            void this.submit();
+          }
+        });
+        input.addEventListener('input', () => this.updateSubmitButton());
+        this.inputs.set(field.name, input);
+        row.appendChild(input);
+      }
 
       section.appendChild(row);
     }
@@ -112,10 +129,19 @@ export class VizForm {
 
   destroy(): void {
     this.inputs.clear();
+    for (const pi of this.pathInputs.values()) pi.destroy();
+    this.pathInputs.clear();
     this.submitBtn = null;
     this.errorEl = null;
     if (this.element) this.element.innerHTML = '';
     this.element = null;
+  }
+
+  /** Current value of a field regardless of widget kind. */
+  private fieldValue(name: string): string {
+    const pi = this.pathInputs.get(name);
+    if (pi) return pi.getValue();
+    return this.inputs.get(name)?.value ?? '';
   }
 
   /** Public entry so the welcome-panel quick-launch path can trigger
@@ -125,17 +151,17 @@ export class VizForm {
     const values: Record<string, string> = {};
     const fields = this.descriptor.fields ?? [];
     for (const field of fields) {
-      const input = this.inputs.get(field.name);
-      const raw = (input?.value ?? '').trim();
+      const raw = this.fieldValue(field.name).trim();
       values[field.name] = raw;
       if (field.required && !raw) {
         this.showError(`${field.label} is required.`);
-        input?.focus();
+        this.pathInputs.get(field.name)?.focus();
+        this.inputs.get(field.name)?.focus();
         return;
       }
     }
     for (const field of fields) {
-      if (field.remember) writeStored(field.name, values[field.name]);
+      if (field.remember) writeStored(this.descriptor, field.name, values[field.name]);
     }
     this.showError('');
     this.submitBtn.disabled = true;
@@ -151,8 +177,7 @@ export class VizForm {
     if (!this.submitBtn) return;
     const ok = (this.descriptor.fields ?? []).every((f) => {
       if (!f.required) return true;
-      const input = this.inputs.get(f.name);
-      return Boolean(input && input.value.trim());
+      return this.fieldValue(f.name).trim().length > 0;
     });
     this.submitBtn.disabled = !ok;
     if (this.errorEl) this.errorEl.textContent = '';
@@ -163,17 +188,30 @@ export class VizForm {
   }
 }
 
-function readStored(name: string): string {
+/** `constellation.dashboard.viz.<tool>.<field>`, where `<tool>` is the
+ *  descriptor's command path without its leading `viz`. */
+function storageKey(descriptor: VizDescriptor, name: string): string {
+  const path = descriptor.path[0] === 'viz' ? descriptor.path.slice(1) : descriptor.path;
+  return `${STORAGE_PREFIX}${path.join('.')}.${name}`;
+}
+
+function readStored(descriptor: VizDescriptor, name: string): string {
   try {
-    return window.localStorage.getItem(STORAGE_PREFIX + name) ?? '';
+    // Values remembered before keys were per tool sit under the bare
+    // field name; they are read as a fallback and never written again.
+    return (
+      window.localStorage.getItem(storageKey(descriptor, name)) ??
+      window.localStorage.getItem(STORAGE_PREFIX + name) ??
+      ''
+    );
   } catch {
     return '';
   }
 }
 
-function writeStored(name: string, value: string): void {
+function writeStored(descriptor: VizDescriptor, name: string, value: string): void {
   try {
-    window.localStorage.setItem(STORAGE_PREFIX + name, value);
+    window.localStorage.setItem(storageKey(descriptor, name), value);
   } catch {
     /* ignore — private mode etc. */
   }

@@ -1,18 +1,25 @@
-"""Heuristic 1D-trace primitives shared across modalities.
+"""Heuristic 1D-trace operations, sorted-axis matching and monotone alignment.
 
 `core.signal` ships operations that act on a single 1D trace (intensity-vs-x)
-and are not modality-specific: baseline correction, windowing, polynomial
-phase correction, and linear axis calibration. Per the project-wide import
-DAG, `signal` sits between `stats` and `structure`, importing only from
-`torch` (and from `core.stats` when a future smoothing / peak-picking
-helper wants a parametric peak shape — not used by anything shipped here).
+and are not modality-specific. Per the project-wide import DAG, `signal` sits
+between `stats` and `structure`; it is torch-native and imports `core.stats`
+only for ppm/Da conversions (and, later, `Parametric` peak fits).
 
-Submodules:
+Residents:
     baseline      polynomial, spline, arpls (peak-aware penalized LS)
     calibration   find_peak_in_window, linear_axis_calibration
     windows       sine_bell + DSP standards (hann/hamming/blackman/tukey)
     phase         apply_polynomial_phase (arbitrary order; NMR's 0+1 is
                   the special case [c0, c1])
+    matching      the tolerance-gated matching kernel shared by MS
+                  chromatogram extraction, peak annotation, and search
+    decimate      M4 trace decimation for drawing
+    modal_path    monotone paths through the mode of a gridded density
+                  (EncyclopeDIA's greedy walk and a globally optimal
+                  dynamic-programming path)
+    alignment     monotone alignment of one axis onto another through
+                  their joint density (the retention-time alignment's
+                  generic core)
 
 Top-level export:
     apodize(trace, window)  — the canonical name for the multiply-trace-by-
@@ -25,17 +32,41 @@ Top-level export:
 Modality-specific wrappers (NMR-conventional Hz parametrization, ppm
 referencing, degrees-vs-radians phase, etc.) live in the corresponding
 domain module (`constellation.nmr.processing.*`) and compose these
-primitives.
+primitives. Smoothing / prominence peak-picking land here as they are ported.
 """
 
 from __future__ import annotations
 
 import torch
 
-from .baseline import arpls, detect_baseline_regions, polynomial, spline
-from .calibration import find_peak_in_window, linear_axis_calibration
-from .phase import apply_polynomial_phase
-from .windows import blackman, hamming, hann, sine_bell, tukey
+from constellation.core.signal.alignment import (
+    GlobalPathOptions,
+    GreedyOptions,
+    MonotoneAlignment,
+    RefineOptions,
+    fit_monotone_alignment,
+    quantile_band,
+    theil_sen,
+)
+from constellation.core.signal.baseline import (
+    arpls,
+    detect_baseline_regions,
+    polynomial,
+    spline,
+)
+from constellation.core.signal.calibration import (
+    find_peak_in_window,
+    linear_axis_calibration,
+)
+from constellation.core.signal.decimate import decimate_trace
+from constellation.core.signal.matching import (
+    bounds_within_tolerance,
+    nearest_within_tolerance,
+    tolerance_window,
+)
+from constellation.core.signal.modal_path import PathPosterior, greedy_walk, monotone_path
+from constellation.core.signal.phase import apply_polynomial_phase
+from constellation.core.signal.windows import blackman, hamming, hann, sine_bell, tukey
 
 
 def apodize(trace: torch.Tensor, window: torch.Tensor) -> torch.Tensor:
@@ -78,4 +109,22 @@ __all__ = [
     "hann",
     "sine_bell",
     "tukey",
+    # decimate
+    "decimate_trace",
+    # matching
+    "nearest_within_tolerance",
+    "bounds_within_tolerance",
+    "tolerance_window",
+    # modal_path
+    "greedy_walk",
+    "monotone_path",
+    "PathPosterior",
+    # alignment
+    "fit_monotone_alignment",
+    "MonotoneAlignment",
+    "GreedyOptions",
+    "GlobalPathOptions",
+    "RefineOptions",
+    "quantile_band",
+    "theil_sen",
 ]

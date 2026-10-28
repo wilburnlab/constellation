@@ -23,7 +23,6 @@ Pending:
 
 from __future__ import annotations
 
-import json
 import subprocess
 import threading
 from collections.abc import Iterator
@@ -36,7 +35,8 @@ import pyarrow.compute as pc
 import pyarrow.dataset as pa_ds
 
 from constellation.sequencing.align.minimap2 import minimap2_build_index
-from constellation.sequencing.progress import ProgressCallback, ProgressEvent
+from constellation.core.progress import ProgressCallback, ProgressEvent
+from constellation.sequencing.reference.materialize import materialise_genome_fasta
 from constellation.sequencing.reference.reference import GenomeReference
 from constellation.thirdparty.registry import ToolNotFoundError, find
 
@@ -72,41 +72,79 @@ def _resolve_samtools() -> Path:
         ) from exc
 
 
-def _materialise_genome_fasta(
-    genome: GenomeReference,
-    fasta_path: Path,
-    meta_path: Path,
-) -> Path:
-    """Write a GenomeReference's contigs to FASTA, caching by contig count.
+# Promoted to a shared helper so align / scaffold / polish share one
+# implementation; kept as a private alias for the call site below.
+_materialise_genome_fasta = materialise_genome_fasta
 
-    Skips rewrite if ``fasta_path`` exists and ``meta_path`` records a
-    matching contig count. Coarse cache key — adequate for the lab's
-    "import once, align many" workflow; if a future caller mutates a
-    GenomeReference between align invocations, drop the meta file.
+
+# ──────────────────────────────────────────────────────────────────────
+# Transcript-window extraction (orientation-aware)
+# ──────────────────────────────────────────────────────────────────────
+
+#: A→T, C→G, G→C, T→A, case-preserved; everything else maps to itself so
+#: IUPAC ambiguity codes and N pass through rather than corrupting.
+_COMPLEMENT_LUT = np.arange(256, dtype=np.uint8)
+for _a, _b in zip(b"ACGTacgt", b"TGCAtgca", strict=True):
+    _COMPLEMENT_LUT[_a] = _b
+
+
+def transcript_window_buffers(
+    batch: "pa.RecordBatch",
+    *,
+    column: str = "sequence",
+    complement: bool = True,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Extract each read's transcript window as ``(bytes, offsets)``.
+
+    ``transcript_start`` / ``transcript_end`` index the frame named by
+    ``orientation``: for ``'-'`` reads that is the reverse-complement of
+    the stored sequence, not the stored sequence itself. Slicing the
+    stored bytes directly therefore takes the wrong strand over the
+    wrong interval — a silent mis-extraction that makes reverse-oriented
+    reads cluster apart from the forward reads of the same transcript.
+
+    In the raw frame the chosen-frame window ``[ts, te)`` of a length-L
+    read is ``[L - te, L - ts)``, read backwards and complemented. Both
+    orientations are handled in one vectorized gather; no per-row Python.
+
+    ``complement=False`` reverses without complementing — for quality
+    strings, which are reversed alongside their bases but not
+    complemented.
     """
-    fasta_path = Path(fasta_path)
-    meta_path = Path(meta_path)
-    expected_n = int(genome.contigs.num_rows)
-    if fasta_path.exists() and meta_path.exists():
-        try:
-            stamp = json.loads(meta_path.read_text())
-            if int(stamp.get("n_contigs", -1)) == expected_n:
-                return fasta_path
-        except (OSError, json.JSONDecodeError):
-            pass
-
-    fasta_path.parent.mkdir(parents=True, exist_ok=True)
-    contig_ids = genome.contigs.column("contig_id").to_pylist()
-    names = genome.contigs.column("name").to_pylist()
-    with fasta_path.open("w", encoding="utf-8") as fh:
-        for contig_id, name in zip(contig_ids, names):
-            fh.write(f">{name}\n")
-            fh.write(genome.sequence_of(int(contig_id)))
-            fh.write("\n")
-    meta_path.write_text(
-        json.dumps({"n_contigs": expected_n, "fasta": fasta_path.name}, indent=2)
+    data, off = _string_buf_and_offsets(batch.column(column))
+    off = off.astype(np.int64)
+    n = batch.num_rows
+    ts = (
+        batch.column("transcript_start").to_numpy(zero_copy_only=False).astype(np.int64)
     )
-    return fasta_path
+    te = batch.column("transcript_end").to_numpy(zero_copy_only=False).astype(np.int64)
+    row_start, row_end = off[:-1], off[1:]
+    lengths = row_end - row_start
+
+    rev = pc.equal(batch.column("orientation"), "-").to_numpy(zero_copy_only=False)
+    rev = np.asarray(rev, dtype=bool)
+
+    ts_c = np.clip(ts, 0, lengths)
+    te_c = np.clip(te, ts_c, lengths)
+    raw_start = np.where(rev, row_start + (lengths - te_c), row_start + ts_c)
+    raw_end = np.where(rev, row_start + (lengths - ts_c), row_start + te_c)
+
+    lens = raw_end - raw_start
+    new_off = np.zeros(n + 1, dtype=np.int64)
+    np.cumsum(lens, out=new_off[1:])
+    total = int(new_off[-1])
+    if total == 0:
+        return np.empty(0, dtype=np.uint8), new_off
+
+    seg = np.repeat(np.arange(n, dtype=np.int64), lens)
+    within = np.arange(total, dtype=np.int64) - new_off[seg]
+    rev_rows = rev[seg]
+    src = np.where(rev_rows, raw_end[seg] - 1 - within, raw_start[seg] + within)
+    buf = np.frombuffer(data, dtype=np.uint8)[src]
+    if complement and rev_rows.any():
+        buf = buf.copy()
+        buf[rev_rows] = _COMPLEMENT_LUT[buf[rev_rows]]
+    return buf, new_off
 
 
 def _iter_demux_read_batches(
@@ -136,9 +174,16 @@ def _iter_demux_read_batches(
 
     Yields ``pa.RecordBatch`` instances with columns ``read_id``,
     ``sequence``, ``quality`` (if present on the reads dataset),
-    ``sample_id``, ``transcript_start``, ``transcript_end``.  Window
-    slicing is left to the consumer — the byte buffers + value_offsets
-    are addressable directly without per-row Python string allocation.
+    ``sample_id``, ``orientation``, ``transcript_start``,
+    ``transcript_end``.  Window slicing is left to the consumer — the
+    byte buffers + value_offsets are addressable directly without
+    per-row Python string allocation.
+
+    ``orientation`` is load-bearing, not informational: when it is
+    ``'-'`` the window offsets index the reverse-complement of
+    ``sequence``, so a consumer that slices ``sequence`` directly
+    extracts the wrong strand over the wrong interval. Use
+    :func:`reoriented_windows` rather than slicing by hand.
 
     ``batch_size`` is unused (preserved for source compatibility with
     the previous signature); acero chooses its own internal batch size.
@@ -151,13 +196,9 @@ def _iter_demux_read_batches(
     reads_dir = demux_dir / "reads"
     demux_part_dir = demux_dir / "read_demux"
     if not reads_dir.is_dir():
-        raise FileNotFoundError(
-            f"demux output missing reads/: {demux_dir}"
-        )
+        raise FileNotFoundError(f"demux output missing reads/: {demux_dir}")
     if not demux_part_dir.is_dir():
-        raise FileNotFoundError(
-            f"demux output missing read_demux/: {demux_dir}"
-        )
+        raise FileNotFoundError(f"demux output missing read_demux/: {demux_dir}")
 
     if only_complete:
         filt = (
@@ -173,10 +214,22 @@ def _iter_demux_read_batches(
             pc.field("transcript_end") > pc.field("transcript_start")
         )
 
-    demux_table = pa_ds.dataset(demux_part_dir).to_table(
+    demux_ds = pa_ds.dataset(demux_part_dir)
+    if "orientation" not in set(demux_ds.schema.names):
+        # Pre-orientation demux output. Slicing without it silently
+        # extracts the wrong strand over the wrong interval for every
+        # reverse-oriented read, so refuse rather than quietly mis-slice.
+        raise ValueError(
+            f"{demux_part_dir} predates the `orientation` column in "
+            f"READ_DEMUX_TABLE, so transcript windows on reverse-oriented "
+            f"reads cannot be sliced correctly. Re-run `constellation "
+            f"transcriptome demultiplex` to regenerate this directory."
+        )
+    demux_table = demux_ds.to_table(
         columns=[
             "read_id",
             "sample_id",
+            "orientation",
             "transcript_start",
             "transcript_end",
         ],
@@ -186,8 +239,18 @@ def _iter_demux_read_batches(
         return
 
     reads_ds = pa_ds.dataset(reads_dir)
-    has_quality = "quality" in set(reads_ds.schema.names)
-    reads_columns = ["read_id", "sequence"] + (["quality"] if has_quality else [])
+    reads_names = set(reads_ds.schema.names)
+    reads_columns = ["read_id", "sequence"]
+    if "quality" in reads_names:
+        reads_columns.append("quality")
+    if "dorado_quality" in reads_names:
+        # The per-read `qs:f` tag. Carried because the EM seeder ranks
+        # representatives on it (it selects read accuracy ~4x where length
+        # selects it not at all), and because the round-1 assignment rule
+        # tie-breaks candidate templates on their seed read's quality.
+        # Presence-guarded: READ_TABLE has carried it since S1 ingest, but
+        # demux dirs written before that predate the column.
+        reads_columns.append("dorado_quality")
 
     # Build the streaming plan: dataset scan -> hashjoin with the
     # in-memory demux table on the right (build) side.
@@ -207,7 +270,12 @@ def _iter_demux_read_batches(
         "table_source",
         pa_ac.TableSourceNodeOptions(demux_table),
     )
-    right_output = ["sample_id", "transcript_start", "transcript_end"]
+    right_output = [
+        "sample_id",
+        "orientation",
+        "transcript_start",
+        "transcript_end",
+    ]
     join_node = pa_ac.Declaration(
         "hashjoin",
         pa_ac.HashJoinNodeOptions(
@@ -239,8 +307,11 @@ def _string_buf_and_offsets(
     """Extract the raw byte buffer + value_offsets from a StringArray.
 
     Acero's join output may be a ChunkedArray with a single chunk
-    (combine before slicing); the returned offsets are int32 with
-    ``len(arr) + 1`` entries, and ``arr[i] == data[offsets[i]:offsets[i+1]]``.
+    (combine before slicing); the returned offsets have ``len(arr) + 1``
+    entries, and ``arr[i] == data[offsets[i]:offsets[i+1]]``. They are int32
+    for ``string`` and int64 for ``large_string``: reading a large_string's
+    offsets as int32 splits each into a value and a zero, which made every
+    other window in a batch silently empty.
     """
     if isinstance(arr, pa.ChunkedArray):
         arr = arr.combine_chunks()
@@ -250,7 +321,10 @@ def _string_buf_and_offsets(
         # Easiest: round-trip through combine_chunks via a 1-chunk Chunked.
         arr = pa.chunked_array([arr]).combine_chunks()
     buffers = arr.buffers()
-    offsets = np.frombuffer(buffers[1], dtype=np.int32, count=len(arr) + 1)
+    wide = pa.types.is_large_string(arr.type) or pa.types.is_large_binary(arr.type)
+    offsets = np.frombuffer(
+        buffers[1], dtype=np.int64 if wide else np.int32, count=len(arr) + 1
+    )
     data = bytes(buffers[2]) if buffers[2] is not None else b""
     return data, offsets
 
@@ -258,50 +332,44 @@ def _string_buf_and_offsets(
 def _format_fastq_bytes(batch: pa.RecordBatch) -> tuple[bytes, int]:
     """Encode a joined batch to FASTQ ASCII bytes (sample identity dropped).
 
-    Output: ``@read_id\\nsequence[ts:te]\\n+\\nquality[ts:te]\\n`` per row.
-    Suitable for piping into a single alignment process (e.g. minimap2
-    stdin).  Operates on Arrow buffer offsets directly — no per-row
-    Python string allocation.
+    Output: ``@read_id\ntranscript_window\n+\nquality_window\n`` per
+    row. Suitable for piping into a single alignment process (e.g.
+    minimap2 stdin).
+
+    The window is taken via :func:`transcript_window_buffers`, so a
+    ``'-'`` read is emitted reverse-complemented into the sense strand
+    with its quality reversed to match. Slicing the stored bytes
+    directly emitted the wrong strand over the wrong interval for every
+    reverse-oriented read.
     """
     rid_data, rid_off = _string_buf_and_offsets(batch.column("read_id"))
-    seq_data, seq_off = _string_buf_and_offsets(batch.column("sequence"))
+    seq_buf, seq_off = transcript_window_buffers(batch)
     has_quality = "quality" in batch.schema.names
     if has_quality:
-        qual_data, qual_off = _string_buf_and_offsets(batch.column("quality"))
+        qual_buf, qual_off = transcript_window_buffers(
+            batch, column="quality", complement=False
+        )
     else:
-        qual_data, qual_off = b"", None
-    ts = batch.column("transcript_start").to_numpy()
-    te = batch.column("transcript_end").to_numpy()
+        qual_buf, qual_off = None, None
 
     out = bytearray()
     n = 0
     for i in range(batch.num_rows):
-        ts_i = int(ts[i])
-        te_i = int(te[i])
-        if te_i <= ts_i:
-            continue
-        seq_start = seq_off[i] + ts_i
-        seq_end = seq_off[i] + te_i
-        # Defend against malformed windows that walk past the row's data.
-        row_data_end = seq_off[i + 1]
-        if seq_end > row_data_end:
+        start, end = int(seq_off[i]), int(seq_off[i + 1])
+        width = end - start
+        if width <= 0:
             continue
         out.append(0x40)  # '@'
-        out += rid_data[rid_off[i]:rid_off[i + 1]]
+        out += rid_data[rid_off[i] : rid_off[i + 1]]
         out.append(0x0A)  # '\n'
-        out += seq_data[seq_start:seq_end]
+        out += seq_buf[start:end].tobytes()
         out += b"\n+\n"
-        if qual_off is not None:
-            q_start = qual_off[i] + ts_i
-            q_end = qual_off[i] + te_i
-            if q_end - q_start == te_i - ts_i:
-                out += qual_data[q_start:q_end]
-            else:
-                # Source had a quality column but this row's value was
-                # null or wrong-length — synthesise Q40 over the window.
-                out += b"I" * (te_i - ts_i)
+        if qual_off is not None and int(qual_off[i + 1]) - int(qual_off[i]) == width:
+            out += qual_buf[int(qual_off[i]) : int(qual_off[i + 1])].tobytes()
         else:
-            out += b"I" * (te_i - ts_i)
+            # No quality column, or this row's value was null / the wrong
+            # length — synthesise Q40 across the window.
+            out += b"I" * width
         out.append(0x0A)  # '\n'
         n += 1
     return bytes(out), n
@@ -314,6 +382,7 @@ def map_to_genome(
     output_dir: Path,
     threads: int = 8,
     only_complete: bool = True,
+    minimap2_args: tuple[str, ...] | None = None,
     extra_minimap2_args: tuple[str, ...] = (),
     progress_cb: ProgressCallback | None = None,
 ) -> Path:
@@ -340,6 +409,23 @@ def map_to_genome(
     and a ``.mmi`` index at ``output_dir/genome.mmi``; both reuse on
     subsequent calls (cache-busted by contig count).
 
+    Parameters
+    ----------
+    minimap2_args
+        Full minimap2 argument tuple. When provided, this is used
+        verbatim (and ``extra_minimap2_args`` is ignored). Typically
+        constructed by
+        :func:`constellation.sequencing.align.presets.resolve_minimap2_args`
+        at the CLI layer so the splice-mode base flags + preset +
+        explicit overrides + escape-hatch extra args compose
+        consistently. When ``None``, the function falls back to
+        ``_GENOME_MODE_ARGS + extra_minimap2_args`` for backward
+        compatibility with callers that don't use the resolver.
+    extra_minimap2_args
+        Back-compat path. Only consulted when ``minimap2_args`` is
+        ``None``. New callers should construct the full arg list via
+        the resolver and pass it through ``minimap2_args`` instead.
+
     Returns the final sorted, indexed BAM path.
     """
     demux_dir = Path(demux_dir)
@@ -362,7 +448,10 @@ def map_to_genome(
 
     minimap2_bin = _resolve_minimap2()
     samtools_bin = _resolve_samtools()
-    args = _GENOME_MODE_ARGS + tuple(extra_minimap2_args)
+    if minimap2_args is None:
+        args = _GENOME_MODE_ARGS + tuple(extra_minimap2_args)
+    else:
+        args = tuple(minimap2_args)
     final_bam = bam_dir / "aligned.bam"
 
     cmd_mm2 = [
@@ -398,9 +487,7 @@ def map_to_genome(
 
     procs: list[tuple[subprocess.Popen, list[str]]] = []
     try:
-        mm2 = subprocess.Popen(
-            cmd_mm2, stdin=subprocess.PIPE, stdout=subprocess.PIPE
-        )
+        mm2 = subprocess.Popen(cmd_mm2, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         procs.append((mm2, cmd_mm2))
         sort = subprocess.Popen(cmd_sort, stdin=mm2.stdout)
         procs.append((sort, cmd_sort))

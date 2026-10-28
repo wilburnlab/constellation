@@ -7,6 +7,8 @@
 - **PR 1.6** (release CI + URL-fetch addition) — **SHIPPED** (code; first tag push enables the publishing path). Three things landed together: `.github/workflows/release.yml` (tag-push → frontend pack → wheel + sdist build → GitHub Release attachment → OIDC publish to PyPI or TestPyPI based on tag pattern); `install_frontend_from_url(version, entry, force, verify, dest_root, cache_dir, github_owner_repo)` in `constellation/viz/install.py` with on-disk caching at `~/.cache/constellation/viz-frontend/` and a stdlib-only `urllib.request` fetcher; switch to setuptools-scm with PyPI distribution name `constellation-bio` (import path stays `constellation`). 5 new URL-fetch tests + 17 existing install/imports tests all green; full repo suite 1364 passing (was 1363), no regressions.
 - **PR 2** (dashboard shell wrapping the CLI as soft GUI) — **SHIPPED** (lean v1). Bare `constellation` → JupyterLab-style dashboard via dockview-core (vanilla TS, no React; **revised from the original `dockview-react` choice** after confirming dockview-core is framework-agnostic). 5 dashboard frontend components (`DashboardShell`, `Sidebar`, `CommandForm`, `Terminal`, `StatusBar`); 2 new backend modules (`viz.introspect` walks argparse → JSON; `viz.runner` spawns subprocesses + holds the single-job lock); 2 new endpoints (`/api/cli/schema`, `/api/commands*` including WS stream). Release CI now packs both `genome` and `dashboard` entries into one tarball. 31 new backend tests; full suite 1401 passing. Out of scope for v1 (deferred to follow-up PRs): IPython panel, sandboxed FilePicker, embedded genome browser as dock panel, desktop shortcut generator. See the PR 2 section below for the locked-in scope rationale.
 
+- **Follow-on** — the viz layer's "generic" contracts were genome-shaped; [viz-modality-generalization.md](viz-modality-generalization.md) is the plan that makes genome one modality among several (pre-work for a mass-spec data browser). Several details below (`session.toml`, `--session DIR`, the `TrackQuery` sketch, the anywidget bundle, `dockview-react`) describe the original design, not the code as shipped; [constellation/viz/CLAUDE.md](../../constellation/viz/CLAUDE.md) is authoritative for current state.
+
 ## Context
 
 Constellation has a substantial CLI pipeline producing rich parquet datasets (alignments, coverage, derived exons, transcript clusters, peptides, etc.) but no GUI for exploring those outputs. Existing inspection workflows are either ad-hoc Jupyter notebooks or large precomputed file dumps — neither suits the project's breadth or its dual audience (lab scientists + external collaborators).
@@ -87,7 +89,7 @@ Locked decisions vs the original draft (after framework re-evaluation):
 - **Layout library**: `dockview-core` (vanilla TS, zero deps, MIT). The original draft said `dockview-react`; once we confirmed dockview's *core* package is framework-agnostic, we kept the vanilla-TS paradigm from PR 1 instead of introducing React. Lumino was a viable alternative (BSD-3, JupyterLab's framework) — slightly higher theoretical ceiling but less batteries-included theming and a larger v1 footprint.
 - **Layout scope**: full splittable docking from day one (`DockviewComponent` with the `createComponent` factory), not a tab strip. Avoids a state-model rewrite when a second terminal + viz panel co-exist.
 - **What ships in v1**: bare `constellation` no-arg dispatch + sidebar + form generator + xterm.js terminal + subprocess runner + lock + 2 endpoints (`/api/cli/schema`, `/api/commands*`).
-- **What's deferred**: IPython panel (would reuse runner plumbing with `python -m IPython --simple-prompt`), sandboxed FilePicker + `/api/fs/list`, embedded-genome-as-dock-panel (v1 deep-links to `/static/genome/`), desktop shortcut generator. None of these are blockers for the launch UX; each is a focused follow-up PR.
+- **What's deferred**: IPython panel (would reuse runner plumbing with `python -m IPython --simple-prompt`), ~~sandboxed FilePicker + `/api/fs/list`~~ (**SHIPPED** in the file-picker PR — `server/endpoints/fs.py` + `widgets/{PathInput,FilePicker}.ts`; see `viz/CLAUDE.md`), embedded-genome-as-dock-panel (**SHIPPED** PR 3), desktop shortcut generator. None of these are blockers for the launch UX; each is a focused follow-up PR.
 - **Theming**: dockview-core's dark theme as v1 default; ~40 `--dv-*` CSS variables exposed for palette tweaks; corners softened via `--dv-tab-border-radius: 6px`.
 
 Concrete deliverables:
@@ -407,7 +409,7 @@ constellation/viz/
 
 ### CLI changes (PR 2)
 
-`_build_dashboard_parser` adds `dashboard` subcommand: `--port`, `--host`, `--no-browser`, `--root DIR` (sandboxed root for the file picker; defaults to `$HOME`).
+`_build_dashboard_parser` adds `dashboard` subcommand: `--port`, `--host`, `--no-browser`, `--root DIR` (**shipped**: repeatable; *widens* the file-picker sandbox on top of the default roots — home + cwd + WSL `/mnt/*` drives — rather than replacing `$HOME`; the same flag is on `viz genome`).
 
 Modify `main()` to handle bare invocation:
 

@@ -9,12 +9,19 @@ given acquisition. Constellation models that with two Arrow tables:
 
     PEPTIDE_SCORE_TABLE   one row per (peptide, acquisition, engine)
     PROTEIN_SCORE_TABLE   one row per (protein, acquisition, engine)
+    PSM_TABLE             one row per peptide-spectrum match
+    RT_ALIGNMENT          a search's retention-time alignment, one row
+                          per peptide it was fitted on
+    MASS_CALIBRATION      a search's mass calibration, one row per
+                          identification and MS level
 
-PSM-level (one row per spectrum) is **deliberately deferred** — the
-encyclopedia file format aggregates at the peptide/protein level, not
-per spectrum, so manufacturing PSM rows from it would invent data.
-``PSM_TABLE`` lands when an actual PSM-emitting reader (mzIdentML,
-the Counter port) drives the schema design.
+PSM-level scores (one row per spectrum) live in ``PSM_TABLE``. It is
+populated by readers whose source genuinely emits per-spectrum matches —
+MaxQuant ``msms.txt`` (via ``massspec.io.maxquant``) was the first such
+driver; ScribeTwo's reports (``massspec.io.encyclopedia``) the second. Aggregating-only formats — e.g. the encyclopedia file format,
+which records peptide/protein-level scores rather than per-spectrum
+matches — leave ``Search.psms`` empty rather than manufacture PSM rows
+that would invent data.
 
 ``acquisition_id`` is nullable to support run-agnostic scores
 (e.g. inference-time peptide priors that don't tie to a specific
@@ -54,6 +61,178 @@ PROTEIN_SCORE_TABLE: pa.Schema = pa.schema(
         pa.field("engine", pa.string(), nullable=False),
     ],
     metadata={b"schema_name": b"ProteinScoreTable"},
+)
+
+
+# ──────────────────────────────────────────────────────────────────────
+# Per-precursor scores
+# ──────────────────────────────────────────────────────────────────────
+
+
+# One row per scored precursor per acquisition, decoys included. This is
+# the level a library search engine actually scores at (EncyclopeDIA's
+# ``peptidescores`` has one row per modified sequence and charge), and
+# the level at which a target/decoy analysis can be redone. The
+# peptide-level table above is a roll-up of it.
+#
+# Self-describing on purpose: ``modified_sequence`` (ProForma 2.0) and
+# ``charge`` say what was scored, so a decoy row, which has no precursor
+# in any library, still means something. ``precursor_id`` is the library
+# precursor where there is one and null otherwise.
+#
+# Primary key: ``(modified_sequence, charge, acquisition_id, engine,
+# is_decoy)``.
+PRECURSOR_SCORE_TABLE: pa.Schema = pa.schema(
+    [
+        pa.field("precursor_id", pa.int64(), nullable=True),
+        pa.field("acquisition_id", pa.int64(), nullable=True),
+        pa.field("modified_sequence", pa.string(), nullable=False),
+        pa.field("charge", pa.int32(), nullable=False),
+        pa.field("score", pa.float64(), nullable=True),
+        pa.field("qvalue", pa.float64(), nullable=True),
+        pa.field("pep", pa.float64(), nullable=True),  # posterior error probability
+        pa.field("is_decoy", pa.bool_(), nullable=False),
+        pa.field("engine", pa.string(), nullable=False),
+    ],
+    metadata={b"schema_name": b"PrecursorScoreTable"},
+)
+
+
+# ──────────────────────────────────────────────────────────────────────
+# Per-spectrum matches (PSMs)
+# ──────────────────────────────────────────────────────────────────────
+
+
+# One row per peptide-spectrum match, as emitted by a search engine that
+# reports per-spectrum results (MaxQuant ``msms.txt`` is the first
+# driver). The primary key is ``(raw_file, psm_id)``: ``psm_id`` is the
+# engine's per-export row id (MaxQuant's ``id`` is contiguous 0..N-1
+# *within one export*, so it collides across the one-export-per-run
+# merges), and ``(raw_file, scan)`` is NOT unique because a single MS/MS
+# scan can yield more than one match (MaxQuant ``Type=MULTI-SECPEP``).
+#
+# The table is built to enable **scan-level join-back** to a converted
+# acquisition bundle: ``(raw_file, scan)`` joins ``SCAN_METADATA_TABLE``
+# (same int32 ``scan``), and the ``mass_analyzer`` / ``fragmentation``
+# columns cross-validate ``SCAN_METADATA_TABLE.analyzer`` /
+# ``activation_type``.
+#
+# NOTE on ``peptide_id``: this is the *engine's internal* peptide index
+# (e.g. MaxQuant's ``Peptide ID`` joining its own ``peptides.txt``). It
+# is NOT a Constellation ``Library.peptides.peptide_id`` and must NEVER
+# be fed into ``Search.validate_against(library)`` as a library FK.
+PSM_TABLE: pa.Schema = pa.schema(
+    [
+        # identity / acquisition join-back
+        pa.field("psm_id", pa.int64(), nullable=False),
+        pa.field("raw_file", pa.string(), nullable=False),
+        # nullable pre-link: resolved against the Acquisitions table.
+        pa.field("acquisition_id", pa.int64(), nullable=True),
+        pa.field("scan", pa.int32(), nullable=False),
+        pa.field("precursor_scan", pa.int32(), nullable=True),
+        # peptide identity
+        pa.field("sequence", pa.string(), nullable=False),
+        # ProForma 2.0 (incl. any reconstructed fixed mods); null when the
+        # source modseq couldn't be resolved.
+        pa.field("modified_sequence", pa.string(), nullable=True),
+        # engine-internal peptide index — see NOTE above (NOT a library FK).
+        pa.field("peptide_id", pa.int64(), nullable=True),
+        # Content-derived precursor id (``massspec.library.ids``) of
+        # ``modified_sequence`` at ``charge``: the same id the precursor
+        # tables of a content-keyed result use, so PSMs join to them.
+        # Null for decoys and where the reader does not derive it. (v2)
+        pa.field("precursor_id", pa.int64(), nullable=True),
+        pa.field("mod_peptide_id", pa.int64(), nullable=True),
+        pa.field("evidence_id", pa.int64(), nullable=True),
+        # ";"-delimited protein accessions, verbatim from the source.
+        pa.field("proteins", pa.string(), nullable=True),
+        pa.field("charge", pa.int8(), nullable=False),
+        # measured vs theoretical
+        pa.field("mz", pa.float64(), nullable=True),
+        pa.field("mass", pa.float64(), nullable=True),
+        pa.field("mass_error_ppm", pa.float64(), nullable=True),
+        # SECONDS (normalized from MaxQuant's minutes) to match
+        # SCAN_METADATA_TABLE.rt / MS_PEAK_TABLE.rt.
+        pa.field("retention_time_s", pa.float64(), nullable=True),
+        # acquisition context (cross-check vs SCAN_METADATA_TABLE)
+        # stored verbatim: fragmentation is UPPER (HCD/CID/ETD), whereas
+        # SCAN_METADATA_TABLE.activation_type is lowercase.
+        pa.field("fragmentation", pa.string(), nullable=True),
+        pa.field("mass_analyzer", pa.string(), nullable=True),
+        pa.field("psm_type", pa.string(), nullable=True),
+        # scores / confidence
+        pa.field("score", pa.float64(), nullable=True),
+        pa.field("delta_score", pa.float64(), nullable=True),
+        pa.field("pep", pa.float64(), nullable=True),  # posterior error probability
+        # q-value where the engine reports one for this match (v2).
+        pa.field("qvalue", pa.float64(), nullable=True),
+        pa.field("is_decoy", pa.bool_(), nullable=False),
+        # derived: any "CON__" accession in ``proteins`` (MaxQuant's
+        # contaminant convention; there is no dedicated msms.txt column).
+        pa.field("is_contaminant", pa.bool_(), nullable=False),
+        # engine name: "maxquant", ... (matches PEPTIDE_SCORE_TABLE.engine).
+        pa.field("engine", pa.string(), nullable=False),
+    ],
+    metadata={b"schema_name": b"PsmTable", b"schema_version": b"2"},
+)
+
+
+# ──────────────────────────────────────────────────────────────────────
+# A search's calibration of its library to the acquisition
+# ──────────────────────────────────────────────────────────────────────
+
+
+# How a search mapped its library's retention times onto the
+# acquisition's, from the points it fitted that map on: one row per
+# identified peptide, per pass. Times in seconds. ``fitted_rt`` is where
+# the alignment puts the peptide, ``residual`` = observed - fitted.
+# ``pass`` is the engine's own name for the fit (EncyclopeDIA:
+# ``first`` / ``final``; ScribeTwo: ``prealign`` / ``main``).
+# ``peptide_id`` is content-derived (``massspec.library.ids``), null for
+# decoys; ``charge`` where the engine says it.
+RT_ALIGNMENT: pa.Schema = pa.schema(
+    [
+        pa.field("acquisition_id", pa.int64(), nullable=True),
+        pa.field("engine", pa.string(), nullable=False),
+        pa.field("pass", pa.string(), nullable=False),
+        pa.field("modified_sequence", pa.string(), nullable=False),
+        pa.field("peptide_id", pa.int64(), nullable=True),
+        pa.field("charge", pa.int32(), nullable=True),
+        pa.field("library_rt", pa.float64(), nullable=False),
+        pa.field("observed_rt", pa.float64(), nullable=False),
+        pa.field("fitted_rt", pa.float64(), nullable=False),
+        pa.field("residual", pa.float64(), nullable=False),
+        pa.field("within_95", pa.bool_(), nullable=True),
+        pa.field("is_decoy", pa.bool_(), nullable=True),
+    ],
+    metadata={b"schema_name": b"RtAlignment"},
+)
+
+
+# How a search modelled its mass error along the run: one row per
+# identification and MS level (1: precursor, 2: fragments), per pass.
+# ``mass_error`` is what was measured, ``predicted_mass_error`` the
+# model's value at that retention time (seconds), ``corrected_mass_error``
+# the difference; all three in ``unit`` (``Da`` or ``ppm``). Peptide and
+# charge where the engine says them.
+MASS_CALIBRATION: pa.Schema = pa.schema(
+    [
+        pa.field("acquisition_id", pa.int64(), nullable=True),
+        pa.field("engine", pa.string(), nullable=False),
+        pa.field("pass", pa.string(), nullable=False),
+        pa.field("ms_level", pa.int8(), nullable=False),
+        pa.field("rt", pa.float64(), nullable=False),
+        pa.field("mass_error", pa.float64(), nullable=False),
+        pa.field("predicted_mass_error", pa.float64(), nullable=False),
+        pa.field("corrected_mass_error", pa.float64(), nullable=False),
+        pa.field("unit", pa.string(), nullable=False),
+        pa.field("within_95", pa.bool_(), nullable=True),
+        pa.field("modified_sequence", pa.string(), nullable=True),
+        pa.field("peptide_id", pa.int64(), nullable=True),
+        pa.field("charge", pa.int32(), nullable=True),
+        pa.field("is_decoy", pa.bool_(), nullable=True),
+    ],
+    metadata={b"schema_name": b"MassCalibration"},
 )
 
 
@@ -100,12 +279,21 @@ NOVEL_PEPTIDE_TABLE: pa.Schema = pa.schema(
         # mmseqs2 CIGAR string for the hit (query-centric, 1-indexed
         # inclusive coordinates). Empty when no hit.
         pa.field("cigar", pa.string(), nullable=True),
-        # Which target database the hit belongs to: ``"refseq"`` (target
-        # in the reference proteome) vs ``"swissprot"`` (rescued by
-        # the Swiss-Prot competitive target). Null when the upstream
-        # alignment carried no tier annotation. Matches the
-        # ``[aligned_to=...]`` tag in the transcriptome→proteome
-        # combined.fasta header.
+        # Result of the classifier's membership check: ``"reference"``
+        # when the alignment target is in the reference proteome the
+        # classifier was handed (CIGAR-walked into snp/indel/...);
+        # ``"non_reference"`` when it isn't (the peptide's
+        # ``classification`` short-circuits to ``"non_reference"``).
+        # Null only on rows assembled outside the classifier. NOTE:
+        # the values intentionally use cartographer's vocabulary
+        # rather than ``ALIGNMENT_HIT_TABLE``'s upstream
+        # ``"refseq"`` / ``"swissprot"`` — the classifier always
+        # recomputes from membership, so foreign tier labels are
+        # replaced. The ``[aligned_to=...]`` tag in the
+        # transcriptome→proteome combined.fasta header is computed
+        # separately at the orchestrator level using
+        # ``refseq``/``swissprot`` membership; the two columns are
+        # complementary, not identical.
         pa.field("aligned_to", pa.string(), nullable=True),
         # Full novel protein sequence — present for downstream
         # validation / re-classification without needing the
@@ -134,11 +322,19 @@ NOVEL_PEPTIDE_TABLE: pa.Schema = pa.schema(
 
 register_schema("PeptideScoreTable", PEPTIDE_SCORE_TABLE)
 register_schema("ProteinScoreTable", PROTEIN_SCORE_TABLE)
+register_schema("PsmTable", PSM_TABLE)
+register_schema("PrecursorScoreTable", PRECURSOR_SCORE_TABLE)
 register_schema("NovelPeptideTable", NOVEL_PEPTIDE_TABLE)
+register_schema("RtAlignment", RT_ALIGNMENT)
+register_schema("MassCalibration", MASS_CALIBRATION)
 
 
 __all__ = [
     "NOVEL_PEPTIDE_TABLE",
     "PEPTIDE_SCORE_TABLE",
     "PROTEIN_SCORE_TABLE",
+    "PRECURSOR_SCORE_TABLE",
+    "PSM_TABLE",
+    "RT_ALIGNMENT",
+    "MASS_CALIBRATION",
 ]

@@ -18,9 +18,9 @@ import pyarrow.parquet as pq
 import pytest
 
 from constellation.sequencing.samples import Samples
-from constellation.sequencing.transcriptome.classify import ReadStatus
-from constellation.sequencing.transcriptome.designs import CDNA_WILBURN_V1
-from constellation.sequencing.transcriptome.simulator import (
+from constellation.sequencing.transcriptome.demux.classify import ReadStatus
+from constellation.sequencing.transcriptome.demux.designs import CDNA_WILBURN_V1
+from constellation.sequencing.transcriptome.demux.simulator import (
     GROUND_TRUTH_TABLE,
     ReadSpec,
     assemble_sequence,
@@ -160,14 +160,8 @@ def test_assemble_polyA_artifact_expanded_runs_long() -> None:
         **{**spec.__dict__, "polyA_artifact": "expanded"}
     )
     seq, _ = assemble_sequence(spec_expanded, CDNA_WILBURN_V1, rng=rng)
-    # Find the longest A-run.
-    longest = max(
-        (run for run in seq.split("A") if run == ""),
-        default="",
-        key=len,
-    )
-    # Longest A-run = transcript may have stretches; check that we have
-    # at least nominal+8 = 30 consecutive A's somewhere.
+    # Transcript may have stretches; check we have at least nominal+8 = 30
+    # consecutive A's somewhere.
     assert "A" * 30 in seq
 
 

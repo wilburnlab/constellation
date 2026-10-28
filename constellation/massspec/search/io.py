@@ -17,6 +17,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from constellation.massspec.acquisitions import ACQUISITION_TABLE, Acquisitions
+from constellation.massspec.search.schemas import PRECURSOR_SCORE_TABLE, PSM_TABLE
 from constellation.massspec.search.search import Search
 
 
@@ -132,9 +133,15 @@ class ParquetDirWriter:
         pq.write_table(search.acquisitions.table, path / "acquisitions.parquet")
         for name in _PARQUET_TABLES:
             pq.write_table(getattr(search, name), path / f"{name}.parquet")
+        # psms is written unconditionally (an empty table when absent); the
+        # reader tolerates a missing psms.parquet for back-compat with
+        # bundles written before the PSM table existed.
+        pq.write_table(search.psms, path / "psms.parquet")
+        # Same arrangement for the per-precursor scores.
+        pq.write_table(search.precursor_scores, path / "precursor_scores.parquet")
         manifest = {
             "format": self.format_name,
-            "tables": ["acquisitions", *_PARQUET_TABLES],
+            "tables": ["acquisitions", *_PARQUET_TABLES, "psms", "precursor_scores"],
             "metadata": search.metadata_extras,
         }
         (path / "manifest.json").write_text(json.dumps(manifest, indent=2))
@@ -161,10 +168,26 @@ class ParquetDirReader:
             name: pq.read_table(path / f"{name}.parquet")
             for name in _PARQUET_TABLES
         }
+        # Back-compat: bundles written before the PSM table existed have no
+        # psms.parquet — fall back to an empty table rather than error.
+        psms_path = path / "psms.parquet"
+        psms = (
+            pq.read_table(psms_path)
+            if psms_path.exists()
+            else PSM_TABLE.empty_table()
+        )
+        precursor_scores_path = path / "precursor_scores.parquet"
+        precursor_scores = (
+            pq.read_table(precursor_scores_path)
+            if precursor_scores_path.exists()
+            else PRECURSOR_SCORE_TABLE.empty_table()
+        )
         return Search(
             acquisitions=acquisitions,
             peptide_scores=tables["peptide_scores"],
             protein_scores=tables["protein_scores"],
+            psms=psms,
+            precursor_scores=precursor_scores,
             metadata_extras=dict(manifest.get("metadata", {})),
         )
 
