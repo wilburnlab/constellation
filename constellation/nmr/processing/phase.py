@@ -1,7 +1,7 @@
 """NMR-conventional zero + first-order phase correction.
 
 The actual math is the polynomial phase ramp implemented in
-:func:`constellation.core.signal.phase.apply_polynomial_phase`. This
+:func:`constellation.core.signal.phase_correction.apply_polynomial_phase`. This
 module is the NMR-fluent wrapper: ``ph0`` and ``ph1`` named for the
 NMR convention (zero-order, first-order), expressed in **degrees** by
 default (the spectrometer convention; pass ``unit='rad'`` to bypass
@@ -14,7 +14,7 @@ The thin wrapper just packs them into a coefficient list and forwards.
 Higher-order phase (quadratic, cubic, ...) shows up in radar pulse
 compression, optics wavefront sensing, and FT-MS calibration, but is
 not commonly used in NMR. Callers who want higher-order corrections
-should use :func:`constellation.core.signal.phase.apply_polynomial_phase`
+should use :func:`constellation.core.signal.phase_correction.apply_polynomial_phase`
 directly.
 """
 
@@ -24,7 +24,7 @@ import math
 
 import pyarrow as pa
 
-from constellation.core.signal.phase import apply_polynomial_phase
+from constellation.core.signal.phase_correction import apply_polynomial_phase
 from constellation.nmr.io.schemas import fid_to_complex, log_step, replace_fid_data
 
 

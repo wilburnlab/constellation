@@ -9,7 +9,11 @@ Residents:
     baseline      polynomial, spline, arpls (peak-aware penalized LS)
     calibration   find_peak_in_window, linear_axis_calibration
     windows       sine_bell + DSP standards (hann/hamming/blackman/tukey)
-    phase         apply_polynomial_phase (arbitrary order; NMR's 0+1 is
+    phase         PhaseFold / WindowPhase — the phase of one periodic
+                  component of a signal on a continuous axis (the m/z
+                  axis's generic core, `massspec.mz_axis`)
+    phase_correction
+                  apply_polynomial_phase (arbitrary order; NMR's 0+1 is
                   the special case [c0, c1])
     matching      the tolerance-gated matching kernel shared by MS
                   chromatogram extraction, peak annotation, and search
@@ -65,7 +69,8 @@ from constellation.core.signal.matching import (
     tolerance_window,
 )
 from constellation.core.signal.modal_path import PathPosterior, greedy_walk, monotone_path
-from constellation.core.signal.phase import apply_polynomial_phase
+from constellation.core.signal.phase import PhaseFold, WindowPhase
+from constellation.core.signal.phase_correction import apply_polynomial_phase
 from constellation.core.signal.windows import blackman, hamming, hann, sine_bell, tukey
 
 
@@ -102,6 +107,9 @@ __all__ = [
     "find_peak_in_window",
     "linear_axis_calibration",
     # phase
+    "PhaseFold",
+    "WindowPhase",
+    # phase_correction
     "apply_polynomial_phase",
     # windows
     "blackman",

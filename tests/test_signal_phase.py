@@ -1,4 +1,4 @@
-"""Tests for `constellation.core.signal.phase.apply_polynomial_phase`.
+"""Tests for `constellation.core.signal.phase_correction.apply_polynomial_phase`.
 
 Verifies the polynomial-phase generalization at orders 0, 1, 2:
 
@@ -16,7 +16,7 @@ import math
 import pytest
 import torch
 
-from constellation.core.signal.phase import apply_polynomial_phase
+from constellation.core.signal.phase_correction import apply_polynomial_phase
 
 
 def _make_complex_spectrum(n: int = 16, seed: int = 0) -> torch.Tensor:

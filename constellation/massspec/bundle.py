@@ -1,18 +1,30 @@
-"""The peaks of a converted acquisition (a ``massspec convert`` bundle).
+"""What a converted acquisition is on disk (a ``massspec convert`` bundle).
 
 A bundle is a directory holding ``manifest.json``, ``scan_metadata.parquet``,
-``acquisition_metadata.parquet`` and the peaks, one row per peak
-(:data:`MS_PEAK_TABLE`) in scan order. The peaks are either
+``acquisition_metadata.parquet`` and one set of points, one row per point
+(:data:`MS_PEAK_TABLE`) in scan order, as parts whose names sort in scan
+order, each a contiguous range of scans. There are two kinds:
 
-- ``peaks/part-NNNNN.parquet``: parts whose names sort in scan order, each a
-  contiguous range of scans (bundles written since manifest v2), or
-- ``peaks.parquet``: one file (earlier bundles).
+- a **peak bundle** holds ``peaks/part-NNNNN.parquet``: centroids, always. A
+  run can have any number of them, one per way of centroiding it;
+- a **profile bundle** holds ``profile/part-NNNNN.parquet``: what each scan
+  stored, kept so that peak lists can be made from it later. Its manifest's
+  kind is ``thermo_profile``.
 
-This module is the one definition of where a bundle's peaks are and how
-peak rows are made and written. Code that reads peaks goes through
+They are separate directories, and every consumer treats a bundle as one
+list of points, so nothing has to ask which layer it was given. Bundles of
+one run are tied together by the ``source_sha256`` their manifests record.
+
+This module is the one definition of what a bundle holds and how its rows
+are made and written. Code that reads peaks goes through
 :func:`peaks_dataset` / :func:`iter_peak_batches` (or :func:`open_peaks` for
-"a bundle, a directory of parts, or a Parquet file") rather than naming
-files:
+"a bundle, a directory of parts, or a Parquet file"), which refuse a profile
+bundle; code that reads either kind goes through :func:`points_dataset`.
+:func:`iter_scan_blocks` streams either kind as blocks of whole scans, and
+:func:`scan_range_shards` cuts a bundle into scan ranges for workers to
+stream separately. None of them names files. Only the current format opens: an older bundle is
+refused with :class:`OutdatedBundleError` rather than read as if it were
+current, because what its files mean has changed.
 
 - :func:`peak_rows` turns one block of scans (their metadata as an Arrow
   table, their peaks as numpy arrays) into peak rows, repeating each scan's
@@ -23,10 +35,13 @@ files:
 
 from __future__ import annotations
 
+import functools
+import json
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterator, Mapping, Sequence
+from typing import Any, Iterator, Mapping, Sequence
 
 import numpy as np
 import pyarrow as pa
@@ -36,7 +51,20 @@ import pyarrow.parquet as pq
 from constellation.massspec.schemas import MS_PEAK_TABLE
 
 PEAKS_DIR = "peaks"
-LEGACY_PEAKS_FILE = "peaks.parquet"
+PROFILE_DIR = "profile"
+#: Where a bundle keeps its measured m/z curves (``massspec.mz_axis``).
+MZ_AXES_DIR = "mz_axes"
+MANIFEST_FILENAME = "manifest.json"
+#: A run's profile bundle sits beside its peak bundle, named by this suffix.
+PROFILE_SUFFIX = ".profile"
+PEAK_BUNDLE_KINDS = ("thermo_acquisition", "encyclopedia_dia_acquisition")
+PROFILE_BUNDLE_KIND = "thermo_profile"
+BUNDLE_KINDS = (*PEAK_BUNDLE_KINDS, PROFILE_BUNDLE_KIND)
+#: The only format that opens. v3 (2026-10-31): ``peaks/`` always means
+#: centroids and profile points have their own bundle; a blank trailer is
+#: null rather than zero; ``profile_mode`` is gone. Before that, ``peaks/``
+#: could hold either, so an older bundle cannot be read as a current one.
+BUNDLE_SCHEMA_VERSION = 3
 DEFAULT_RT_BIN_WIDTH_S = 60.0
 # pyarrow's own ceiling on a row group when write_table is given none.
 MAX_ROW_GROUP_ROWS = 1 << 20
@@ -48,45 +76,191 @@ _SCAN_COLUMNS: tuple[str, ...] = tuple(
 )
 
 
-# ── where a bundle's peaks are ────────────────────────────────────────
+# ── what a bundle is ──────────────────────────────────────────────────
+
+
+class OutdatedBundleError(ValueError):
+    """A bundle written in a format that no longer opens."""
+
+
+def _refuse_outdated(bundle: Path, manifest: Mapping[str, Any]) -> None:
+    version = manifest.get("schema_version")
+    if version != BUNDLE_SCHEMA_VERSION:
+        raise OutdatedBundleError(
+            f"{bundle} was written by an older Constellation (bundle format {version!r}; "
+            f"this one reads {BUNDLE_SCHEMA_VERSION}). Convert the run again with "
+            f"`constellation massspec convert`."
+        )
+
+
+def read_bundle_manifest(bundle_dir: Path | str) -> dict[str, Any]:
+    """A bundle's manifest, checked to be a bundle in the current format.
+
+    Everything that takes a bundle reads its manifest through this.
+    """
+    bundle = Path(bundle_dir)
+    path = bundle / MANIFEST_FILENAME
+    if not path.is_file():
+        raise ValueError(f"{bundle} is not a converted acquisition (no {MANIFEST_FILENAME})")
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    if manifest.get("kind") not in BUNDLE_KINDS:
+        raise ValueError(
+            f"{bundle} holds a {manifest.get('kind')!r}, not a converted acquisition "
+            f"({' or '.join(BUNDLE_KINDS)})"
+        )
+    _refuse_outdated(bundle, manifest)
+    return manifest
+
+
+@functools.lru_cache(maxsize=512)
+def _manifest_version(path: str, mtime_ns: int) -> Any:
+    # A Thermo manifest runs to 100 KB and every spectrum read checks it.
+    return json.loads(Path(path).read_text(encoding="utf-8")).get("schema_version")
+
+
+def _check_current(bundle: Path) -> None:
+    """Refuse a bundle in an older format. A directory with no manifest has
+    no format to check: an unfinished conversion, or a directory of parts."""
+    path = bundle / MANIFEST_FILENAME
+    try:
+        mtime_ns = path.stat().st_mtime_ns
+    except (FileNotFoundError, NotADirectoryError):
+        return
+    _refuse_outdated(bundle, {"schema_version": _manifest_version(str(path), mtime_ns)})
+
+
+def list_mz_axes(bundle_dir: Path | str) -> list[str]:
+    """The keys of a bundle's measured m/z curves, oldest first."""
+    directory = Path(bundle_dir) / MZ_AXES_DIR
+    if not directory.is_dir():
+        return []
+    files = sorted(directory.glob("*.parquet"), key=lambda p: (p.stat().st_mtime_ns, p.name))
+    return [p.stem for p in files]
+
+
+def peak_list_name(manifest: Mapping[str, Any]) -> str:
+    """What to call a bundle's list of points: ``profile``, the name a derived
+    peak list was given, or else what made it (``thermo``, ``imported``)."""
+    if manifest.get("kind") == PROFILE_BUNDLE_KIND:
+        return PROFILE_DIR
+    derived = manifest.get("derived_from") or {}
+    if derived.get("name"):
+        return str(derived["name"])
+    return str((manifest.get("parameters") or {}).get("centroider") or "imported")
+
+
+def _names_each_other(a: Path, a_manifest: Mapping[str, Any], b: Path, b_manifest: Mapping[str, Any]) -> bool:
+    for source, manifest, other in ((a, a_manifest, b), (b, b_manifest, a)):
+        parameters = manifest.get("parameters") or {}
+        if other.name in (parameters.get("profile_bundle"), parameters.get("peak_bundle")):
+            return True
+        derived_from = (manifest.get("derived_from") or {}).get("source")
+        if derived_from and (source.parent / str(derived_from)).resolve() == other.resolve():
+            return True
+    return False
+
+
+def related_bundles(bundle_dir: Path | str) -> list[dict[str, Any]]:
+    """The run's other bundles beside this one, without recursing: directories
+    named for the run whose manifest has the same ``source_sha256``, or which
+    are tied to this bundle by naming each other, directly or through another
+    of the run's bundles (a conversion with no hash: a derived list names the
+    profile, and the profile names the conversion's peak list). Each is
+    ``name``, ``bundle``, ``holds_profile`` and ``mz_axes``. A bundle in an
+    older format is passed over."""
+    bundle = Path(bundle_dir).resolve()
+    manifest = read_bundle_manifest(bundle)
+    source = str(manifest.get("source_file") or bundle.name).replace("\\", "/").rsplit("/", 1)[-1]
+    run = Path(source).stem
+    sha = manifest.get("source_sha256")
+    candidates: dict[Path, Mapping[str, Any]] = {}
+    for candidate in sorted(bundle.parent.iterdir()):
+        if candidate == bundle or not candidate.is_dir():
+            continue
+        if candidate.name != run and not candidate.name.startswith(run + "."):
+            continue
+        try:
+            candidates[candidate] = read_bundle_manifest(candidate)
+        except (ValueError, OSError):
+            continue
+
+    tied = {c for c, other in candidates.items() if sha and other.get("source_sha256") == sha}
+    reached = [(bundle, manifest), *((c, candidates[c]) for c in tied)]
+    while reached:
+        member, member_manifest = reached.pop()
+        for candidate, other in candidates.items():
+            if candidate not in tied and _names_each_other(member, member_manifest, candidate, other):
+                tied.add(candidate)
+                reached.append((candidate, other))
+    return [
+        {
+            "name": peak_list_name(candidates[c]),
+            "bundle": c,
+            "holds_profile": is_profile_bundle(c),
+            "mz_axes": list_mz_axes(c),
+        }
+        for c in sorted(tied)
+    ]
 
 
 def part_name(index: int) -> str:
-    """The file name of a bundle's ``index``-th peak part."""
+    """The file name of a bundle's ``index``-th part."""
     return f"part-{index:05d}.parquet"
 
 
-def peak_paths(bundle_dir: Path | str) -> list[Path]:
-    """A bundle's peak files, in scan order.
+def is_profile_bundle(bundle_dir: Path | str) -> bool:
+    """Whether ``bundle_dir`` holds profile points rather than peaks."""
+    return (Path(bundle_dir) / PROFILE_DIR).is_dir()
 
-    Raises ``FileNotFoundError`` for a directory with neither layout.
+
+def peak_paths(bundle_dir: Path | str) -> list[Path]:
+    """A peak bundle's files, in scan order.
+
+    Raises ``ValueError`` for a profile bundle, whose points are not peaks,
+    and ``FileNotFoundError`` for a directory with neither.
     """
     bundle = Path(bundle_dir)
+    _check_current(bundle)
     parts = bundle / PEAKS_DIR
     if parts.is_dir():
         return sorted(parts.glob("part-*.parquet"))
-    legacy = bundle / LEGACY_PEAKS_FILE
-    if legacy.is_file():
-        return [legacy]
-    raise FileNotFoundError(
-        f"{bundle} holds no peaks (neither {PEAKS_DIR}/ nor {LEGACY_PEAKS_FILE})"
-    )
+    if is_profile_bundle(bundle):
+        raise ValueError(
+            f"{bundle} is a profile bundle: it holds profile points, not peaks. Make a "
+            f"peak list from it with `constellation massspec centroid`."
+        )
+    raise FileNotFoundError(f"{bundle} holds no peaks (no {PEAKS_DIR}/)")
+
+
+def point_paths(bundle_dir: Path | str) -> list[Path]:
+    """A bundle's files of either kind, in scan order: for reading a scan as
+    it is, whatever the bundle holds."""
+    bundle = Path(bundle_dir)
+    if is_profile_bundle(bundle):
+        _check_current(bundle)
+        return sorted((bundle / PROFILE_DIR).glob("part-*.parquet"))
+    return peak_paths(bundle)
 
 
 def has_peaks(bundle_dir: Path | str) -> bool:
-    """Whether ``bundle_dir`` holds peaks in either layout."""
-    bundle = Path(bundle_dir)
-    return (bundle / PEAKS_DIR).is_dir() or (bundle / LEGACY_PEAKS_FILE).is_file()
+    """Whether ``bundle_dir`` holds peaks."""
+    return (Path(bundle_dir) / PEAKS_DIR).is_dir()
+
+
+def _dataset_of(paths: Sequence[Path]) -> ds.Dataset:
+    # Built from the file list, so nothing else in the bundle directory
+    # (scan metadata, a peak index) is mistaken for points.
+    return ds.dataset([str(p) for p in paths], schema=_schema_of(paths), format="parquet")
 
 
 def peaks_dataset(bundle_dir: Path | str) -> ds.Dataset:
-    """A bundle's peaks as one dataset, its files in scan order.
+    """A peak bundle's peaks as one dataset, its files in scan order."""
+    return _dataset_of(peak_paths(bundle_dir))
 
-    Built from the file list, so nothing else in the bundle directory
-    (scan metadata, a peak index) is mistaken for peaks.
-    """
-    paths = peak_paths(bundle_dir)
-    return ds.dataset([str(p) for p in paths], schema=_schema_of(paths), format="parquet")
+
+def points_dataset(bundle_dir: Path | str) -> ds.Dataset:
+    """A bundle's points of either kind as one dataset, in scan order."""
+    return _dataset_of(point_paths(bundle_dir))
 
 
 def _schema_of(paths: Sequence[Path]) -> pa.Schema:
@@ -96,7 +270,7 @@ def _schema_of(paths: Sequence[Path]) -> pa.Schema:
 def open_peaks(path: Path | str) -> ds.Dataset:
     """Peaks from a bundle, a directory of peak parts, or one Parquet file."""
     p = Path(path)
-    if p.is_dir() and has_peaks(p):
+    if p.is_dir() and (has_peaks(p) or is_profile_bundle(p)):
         return peaks_dataset(p)
     return ds.dataset(p)
 
@@ -112,6 +286,150 @@ def iter_peak_batches(
         yield from pq.ParquetFile(path).iter_batches(
             batch_size=batch_rows, columns=list(columns) if columns is not None else None
         )
+
+
+# ── whole scans, in blocks ────────────────────────────────────────────
+
+
+@dataclass(frozen=True, slots=True)
+class ScanBlock:
+    """Consecutive whole scans in stored order. Scan ``scan[i]``'s points are
+    ``columns[name][offsets[i]:offsets[i + 1]]``, in the order they are stored."""
+
+    scan: np.ndarray  # (n_scans,) int64
+    offsets: np.ndarray  # (n_scans + 1,) int64
+    columns: dict[str, np.ndarray]
+
+    @property
+    def n_scans(self) -> int:
+        return int(self.scan.size)
+
+    @property
+    def n_points(self) -> int:
+        return int(self.offsets[-1])
+
+
+def _scan_column_index(file: pq.ParquetFile) -> int:
+    return file.schema_arrow.get_field_index("scan")
+
+
+def _row_group_scan_bounds(file: pq.ParquetFile) -> list[tuple[int, int] | None]:
+    """Each row group's (min, max) scan number from the footer, None where the
+    footer has no statistics for it."""
+    column = _scan_column_index(file)
+    bounds: list[tuple[int, int] | None] = []
+    for i in range(file.metadata.num_row_groups):
+        stats = file.metadata.row_group(i).column(column).statistics
+        if stats is None or not stats.has_min_max:
+            bounds.append(None)
+        else:
+            bounds.append((int(stats.min), int(stats.max)))
+    return bounds
+
+
+def _row_groups_in(file: pq.ParquetFile, lo: int, hi: int) -> list[int]:
+    """Row groups that can hold scans in ``[lo, hi)``."""
+    return [
+        i
+        for i, b in enumerate(_row_group_scan_bounds(file))
+        if b is None or (b[1] >= lo and b[0] < hi)
+    ]
+
+
+def iter_scan_blocks(
+    bundle_dir: Path | str,
+    *,
+    columns: Sequence[str] = ("mz", "intensity"),
+    block_rows: int = 1 << 20,
+    scan_range: tuple[int, int] | None = None,
+    points: bool = False,
+) -> Iterator[ScanBlock]:
+    """A bundle's points as blocks of whole scans, in stored order.
+
+    Row groups are cut on retention-time bins and on a row cap, neither of
+    which respects scan boundaries, so the trailing scan of each record batch
+    is carried into the next. Blocks hold about ``block_rows`` points; a
+    scan larger than that is still yielded whole. ``scan_range=(lo, hi)``
+    keeps scans ``lo <= scan < hi``, reading only the row groups whose footer
+    statistics allow such scans. A scan with no points has none to yield.
+    ``points=True`` reads a profile bundle's points as well as peaks.
+    """
+    paths = point_paths(bundle_dir) if points else peak_paths(bundle_dir)
+    wanted = ["scan", *(c for c in columns if c != "scan")]
+    lo, hi = scan_range if scan_range is not None else (None, None)
+    carry: dict[str, np.ndarray] | None = None
+
+    def block_of(rows: dict[str, np.ndarray]) -> ScanBlock:
+        scan = rows["scan"]
+        starts = np.concatenate(([0], np.flatnonzero(np.diff(scan)) + 1))
+        offsets = np.append(starts, scan.size).astype(np.int64)
+        return ScanBlock(
+            scan=scan[starts].astype(np.int64),
+            offsets=offsets,
+            columns={c: rows[c] for c in wanted[1:]},
+        )
+
+    for path in paths:
+        file = pq.ParquetFile(path)
+        groups = (
+            list(range(file.metadata.num_row_groups))
+            if scan_range is None
+            else _row_groups_in(file, lo, hi)
+        )
+        if not groups:
+            continue
+        for batch in file.iter_batches(batch_size=block_rows, row_groups=groups, columns=wanted):
+            rows = {c: batch.column(i).to_numpy(zero_copy_only=False) for i, c in enumerate(wanted)}
+            if scan_range is not None:
+                scan = rows["scan"]
+                a, b = np.searchsorted(scan, lo, "left"), np.searchsorted(scan, hi, "left")
+                if a or b < scan.size:
+                    rows = {c: v[a:b] for c, v in rows.items()}
+            if rows["scan"].size == 0:
+                continue
+            if carry is not None:
+                rows = {c: np.concatenate((carry[c], rows[c])) for c in wanted}
+            scan = rows["scan"]
+            last = int(np.searchsorted(scan, scan[-1], "left"))
+            if last == 0:  # one scan so far, not known to be complete
+                carry = rows
+                continue
+            carry = {c: v[last:] for c, v in rows.items()}
+            yield block_of({c: v[:last] for c, v in rows.items()})
+    if carry is not None and carry["scan"].size:
+        yield block_of(carry)
+
+
+def scan_range_shards(
+    bundle_dir: Path | str,
+    *,
+    target_rows: int = 16 << 20,
+    points: bool = False,
+) -> list[tuple[int, int]]:
+    """Cut a bundle into contiguous scan ranges ``[lo, hi)`` of about
+    ``target_rows`` points each, at row-group starts, from footer statistics
+    alone. The cut depends on the data, not on how many workers will read it.
+    A bundle whose footers lack scan statistics is one range."""
+    paths = point_paths(bundle_dir) if points else peak_paths(bundle_dir)
+    starts: list[tuple[int, int]] = []  # (first scan, rows) per row group
+    for path in paths:
+        file = pq.ParquetFile(path)
+        for i, b in enumerate(_row_group_scan_bounds(file)):
+            if b is None:
+                return [(np.iinfo(np.int32).min, np.iinfo(np.int32).max)]
+            starts.append((b[0], file.metadata.row_group(i).num_rows))
+    if not starts:
+        return []
+    cuts = [starts[0][0]]
+    rows = 0
+    for first, n in starts:
+        if rows >= target_rows and first > cuts[-1]:
+            cuts.append(first)
+            rows = 0
+        rows += n
+    last_file = pq.ParquetFile(paths[-1])
+    end = max(b[1] for b in _row_group_scan_bounds(last_file) if b is not None) + 1
+    return list(zip(cuts, [*cuts[1:], end]))
 
 
 # ── making and writing peak rows ──────────────────────────────────────
@@ -162,7 +480,9 @@ class PeakWriter:
     one retention-time window touches few row groups. Rows must arrive in
     scan order. Encoding and compression run in a background thread, which
     pyarrow lets run without the GIL, so the caller goes on reading scans
-    while a row group is written.
+    while a row group is written. ``byte_stream_split`` stores ``mz`` and
+    ``intensity`` with that encoding, which on Stellar profile points gave
+    3.13 against 4.90 MiB per million rows.
     """
 
     def __init__(
@@ -171,11 +491,16 @@ class PeakWriter:
         *,
         rt_bin_width_s: float = DEFAULT_RT_BIN_WIDTH_S,
         max_row_group_rows: int = MAX_ROW_GROUP_ROWS,
+        byte_stream_split: bool = False,
     ):
         if rt_bin_width_s <= 0:
             raise ValueError(f"rt_bin_width_s must be positive, got {rt_bin_width_s}")
         self._writer = pq.ParquetWriter(
-            str(path), MS_PEAK_TABLE, compression="zstd", use_dictionary=False
+            str(path),
+            MS_PEAK_TABLE,
+            compression="zstd",
+            use_dictionary=False,
+            use_byte_stream_split=["mz", "intensity"] if byte_stream_split else False,
         )
         self._width = float(rt_bin_width_s)
         self._max_rows = int(max_row_group_rows)
@@ -251,16 +576,31 @@ class PeakWriter:
 
 
 __all__ = [
+    "BUNDLE_KINDS",
+    "BUNDLE_SCHEMA_VERSION",
     "DEFAULT_RT_BIN_WIDTH_S",
-    "LEGACY_PEAKS_FILE",
+    "MANIFEST_FILENAME",
     "MAX_ROW_GROUP_ROWS",
+    "MZ_AXES_DIR",
+    "OutdatedBundleError",
     "PEAKS_DIR",
+    "PEAK_BUNDLE_KINDS",
+    "PROFILE_BUNDLE_KIND",
+    "PROFILE_DIR",
+    "PROFILE_SUFFIX",
     "PeakWriter",
     "has_peaks",
+    "is_profile_bundle",
     "iter_peak_batches",
+    "list_mz_axes",
     "open_peaks",
     "part_name",
+    "peak_list_name",
     "peak_paths",
     "peak_rows",
     "peaks_dataset",
+    "point_paths",
+    "points_dataset",
+    "read_bundle_manifest",
+    "related_bundles",
 ]

@@ -11,7 +11,7 @@ import pytest
 import torch
 
 from constellation.core.io.schemas import unpack_metadata
-from constellation.core.signal.phase import apply_polynomial_phase
+from constellation.core.signal.phase_correction import apply_polynomial_phase
 from constellation.nmr.io.bruker import BrukerReader
 from constellation.nmr.io.schemas import fid_to_complex
 from constellation.nmr.processing import fourier, phase
