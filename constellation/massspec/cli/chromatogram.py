@@ -10,7 +10,8 @@ from pathlib import Path
 # ── chromatogram (XIC extraction) ────────────────────────────────────────
 
 
-_DEFAULT_CHARGE_RANGE = (1, 4)
+#: The charges a target with no charge of its own is looked for at in MS1.
+_FALLBACK_CHARGE_RANGE = (1, 4)
 _DEFAULT_N_ISOTOPES = 3
 _DEFAULT_MAX_FRAG_CHARGE = 2
 
@@ -77,8 +78,10 @@ def _build_chromatogram_extract_parser(subs: argparse._SubParsersAction) -> None
     common.add_argument("--level", choices=("1", "2", "both"), required=True,
                         help="MS level to extract from (1 = precursor isotopes, 2 = fragments, "
                              "both = the two in one sweep).")
-    common.add_argument("--acquisition-id", type=int, default=0,
-                        help="acquisition_id stamped on output rows (FK; default 0).")
+    common.add_argument("--acquisition-id", type=int, default=None,
+                        help="acquisition_id stamped on output rows (FK; default 0), and the run whose "
+                             "targets are taken from a source of several (an experiment, PSMs). Targets "
+                             "identified in another run than --peaks-dir's are refused without it.")
     common.add_argument("--tolerance", type=float, default=20.0,
                         help="Match tolerance at every level without its own (default 20).")
     common.add_argument("--tolerance-unit", choices=("ppm", "Da"), default="ppm")
@@ -99,7 +102,14 @@ def _build_chromatogram_extract_parser(subs: argparse._SubParsersAction) -> None
                         help="Keep unmatched query rows (intensity 0) instead of dropping.")
     common.add_argument("--no-progress", action="store_true")
 
-    sweepg = p.add_argument_group("sweep (default mode)")
+    sweepg = p.add_argument_group("sweep")
+    sweepg.add_argument("--layout", choices=("scan-major", "precursor-major"), default="scan-major",
+                        help="How the bundle is read: scan-major (its peaks in scan ranges, every match "
+                             "shuffled to the targets; output in target order) or precursor-major (its "
+                             "precursor_major/ layout a unit of targets at a time, nothing shuffled; the "
+                             "same rows per target, in units of targets by precursor m/z). "
+                             "Precursor-major scales with the targets, not their matches: the layout for "
+                             "a search at proteome scale.")
     sweepg.add_argument("--mz-axis", default=None, metavar="KEY",
                         help="Correct observed m/z with the bundle's measured m/z axis KEY "
                              "(or `latest`) before matching.")
@@ -120,14 +130,15 @@ def _build_chromatogram_extract_parser(subs: argparse._SubParsersAction) -> None
     gateg = p.add_argument_group(
         "evidence gate (sweep; any of these turns it on)",
         "A target counts as seen when a run of its MS2 scans each match enough distinct "
-        "fragment bonds among the scan's most intense peaks. At low-resolution tolerances "
+        "fragment ions among the scan's most intense peaks. At low-resolution tolerances "
         "a bare count passes almost anything; see the summary's counts to set it.",
     )
     gateg.add_argument("--gate", action="store_true",
-                       help="Turn the gate on with its defaults (6 bonds among each scan's 50 most "
+                       help="Turn the gate on with its defaults (6 fragment ions among each scan's 50 most "
                             "intense peaks, 3 scans in a row).")
     gateg.add_argument("--min-fragments", type=int, default=None,
-                       help="Distinct fragment bonds a scan must show (default 6).")
+                       help="Distinct fragment ions (type and number, any charge or loss) a scan "
+                            "must show (default 6).")
     gateg.add_argument("--evidence-top-peaks", type=int, default=None,
                        help="Count only each scan's most intense N peaks; 0 for all (default 50).")
     gateg.add_argument("--min-consecutive-scans", type=int, default=None,
@@ -140,37 +151,61 @@ def _build_chromatogram_extract_parser(subs: argparse._SubParsersAction) -> None
     gateg.add_argument("--only-passing", action="store_true",
                        help="Write only the targets the gate passed into the trace.")
 
-    idxg = p.add_argument_group("index (Mode B)")
-    idxg.add_argument("--use-index", action="store_true",
-                      help="Use the mass index (Mode B); build it in-line if absent.")
-    idxg.add_argument("--index-dir", type=Path, default=None,
-                      help="Index location override (default <peaks-dir>/mz_index/).")
-    idxg.add_argument("--rebuild-index", action="store_true",
-                      help="Force-rebuild the index (implies --use-index).")
-    idxg.add_argument("--downcast", default="",
-                      help="f32 axes when building the index (subset of {mz,rt,intensity}).")
-    idxg.add_argument("--exact-error", action="store_true",
-                      help="Mode B + f32-m/z index: re-derive f64 mz error for survivors "
-                           "from --peaks-dir.")
+    # Mode B (the m/z-sorted index, target by target) was retired on
+    # 2026-11-09; its flags stay to say what replaces them.
+    for flag in _REMOVED_EXTRACT_FLAGS:
+        p.add_argument(flag, default=None, nargs="?", const=True, help=argparse.SUPPRESS)
 
     ms1g = p.add_argument_group("MS1 precursor-isotope options (with --level 1 or both)")
-    ms1g.add_argument("--n-isotopes", type=int, default=_DEFAULT_N_ISOTOPES,
+    ms1g.add_argument("--n-isotopes", type=int, default=None,
                       help="Isotope peaks M+0..M+(n-1) (default 3).")
+    ms1g.add_argument("--top-isotopes", type=int, default=None, metavar="N",
+                      help="Each precursor's N most abundant isotopes, from its envelope (for a "
+                           "heavy peptide these need not include M+0); instead of --n-isotopes.")
     ms1g.add_argument("--charge-range", type=int, nargs=2, metavar=("LO", "HI"), default=None,
-                      help="Precursor charge sweep: every target is matched in MS1 at each "
-                           "charge LO..HI (default 1 4). Counter models a peptide across "
-                           "charges and wants this.")
+                      help="Match every target in MS1 at each charge LO..HI: the evidence for an "
+                           "analyte across its charge states, as when one precursor of a "
+                           "peptide was identified and its others are wanted too (a peptide's "
+                           "precursors then share their MS1 channels). Counter models a peptide "
+                           "across charges and wants --charge-range 1 4. Default: each target "
+                           "at its own charge, and 1-4 for a target with none.")
     ms1g.add_argument("--own-charge", action="store_true",
-                      help="Match each target in MS1 at its own charge only: one query per "
-                           "precursor and no copies of a peptide's MS1 channels across its "
-                           "precursors (what a search space's targets want). Every target "
-                           "needs a charge.")
+                      help="Match each target in MS1 at its own charge (the default since "
+                           "2026-11-07; accepted for scripts that pass it).")
 
     ms2g = p.add_argument_group("MS2 fragment options (with --level 2 or both)")
-    ms2g.add_argument("--ion-types", default="b,y",
-                      help="Comma-separated fragment ion types (default b,y).")
-    ms2g.add_argument("--max-fragment-charge", type=int, default=_DEFAULT_MAX_FRAG_CHARGE,
-                      help="Max fragment charge, capped by precursor charge (default 2).")
+    ms2g.add_argument("--ion-types", default=None,
+                      help="Comma-separated fragment ion types (default b,y, or the fragment "
+                           "library's).")
+    ms2g.add_argument("--max-fragment-charge", type=int, default=None,
+                      help="Max fragment charge, capped by precursor charge (default 2, or the "
+                           "fragment library's).")
+    ms2g.add_argument("--fragment-charge-below-precursor", type=int, default=None, metavar="K",
+                      help="Fragment charges below the precursor's by at least K: up to z - K for a precursor "
+                           "of charge z, at least 1 (EncyclopeDIA: 1; default 0, up to z).")
+    ms2g.add_argument("--min-fragment-mz", type=float, default=None, metavar="MZ",
+                      help="Make no fragment channel below this m/z, before --top-fragments chooses "
+                           "(default none).")
+    ms2g.add_argument("--precursor-exclusion", type=float, default=None, metavar="TH",
+                      help="Make no fragment channel within this many Th of the precursor m/z, before "
+                           "--top-fragments chooses (EncyclopeDIA's XCorr leaves out 10; default none).")
+    ms2g.add_argument("--no-acquired-ranges", dest="acquired_ranges", action="store_false",
+                      help="Make fragment channels outside the m/z range the MS2 scans acquired too. By "
+                           "default a bundle's ranges (by isolation window) are read and no channel is made "
+                           "outside them, so --top-fragments chooses among ions that can be measured.")
+    ms2g.add_argument("--fragment-abundance", choices=("none", "uniform", "library"), default="none",
+                      help="Where fragment channels' abundances come from: none; uniform (equal "
+                           "intensity for every ion asked, the classic pre-Prosit assumption); "
+                           "or library (a predicted or empirical library's intensities, by "
+                           "precursor id; see --fragment-library). Default none.")
+    ms2g.add_argument("--fragment-library", type=Path, default=None, metavar="DIR",
+                      help="The library (a library directory, or a predict-library output) to take "
+                           "fragment abundances from (default: --targets, when it is one).")
+    ms2g.add_argument("--top-fragments", type=int, default=None, metavar="N",
+                      help="Keep each target's N most abundant fragment ions (EncyclopeDIA traces "
+                           "10); needs --fragment-abundance library.")
+    ms2g.add_argument("--ion-weights", default=None, metavar="TYPE=W,...",
+                      help="With --fragment-abundance uniform, weights per ion type, e.g. a=0.1.")
     ms2g.add_argument("--neutral-losses", default=None,
                       help="Comma-separated neutral-loss ids (default none).")
     ms2g.add_argument("--assigned-scans-only", action="store_true",
@@ -184,6 +219,20 @@ def _default_workers() -> int:
     import os
 
     return max(1, min(4, os.cpu_count() or 1))
+
+
+#: Flags of the retired Mode B, and what to say when one is given.
+_REMOVED_EXTRACT_FLAGS = {
+    "--use-index": "--use-index was removed (Mode B, retired 2026-11-09): read a bundle by isolation "
+                   "window with --layout precursor-major, which gives each target the rows the default "
+                   "sweep gives it",
+    "--rebuild-index": "--rebuild-index was removed with Mode B: --layout precursor-major reads "
+                       "<bundle>/precursor_major/ (`massspec precursor-major BUNDLE` writes it)",
+    "--index-dir": "--index-dir was removed with Mode B: --layout precursor-major reads the bundle's own "
+                   "precursor_major/",
+    "--downcast": "--downcast was removed with Mode B: traces are always the bundle's f64 values",
+    "--exact-error": "--exact-error was removed with Mode B: traces are always the bundle's f64 values",
+}
 
 
 def _parse_downcast(s: str) -> tuple[str, ...]:
@@ -226,16 +275,14 @@ def _resolve_ion_types(spec: str):
 def _cmd_chromatogram_extract(args: argparse.Namespace) -> int:
     import shutil
 
-    from constellation.massspec.quant.chromatogram import (
-        extract_xic,
-        extract_xic_indexed,
-        save_xic,
-        write_xic_manifest,
-    )
-    from constellation.massspec.quant.peak_index import INDEX_DIRNAME, build_peak_index
+    from constellation.massspec.quant.chromatogram import extract_xic, write_xic_manifest
     from constellation.massspec.quant.targets import load_targets
     from constellation.massspec.sweep import ChannelSettings
 
+    for flag, message in _REMOVED_EXTRACT_FLAGS.items():
+        if getattr(args, flag.lstrip("-").replace("-", "_"), None) is not None:
+            print(f"error: {message}", file=sys.stderr)
+            return 2
     if not args.peaks_dir.exists():
         print(f"error: peaks not found: {args.peaks_dir}", file=sys.stderr)
         return 2
@@ -273,58 +320,87 @@ def _cmd_chromatogram_extract(args: argparse.Namespace) -> int:
     }  # fmt: skip
 
     _warn_level_flag_mismatch(args)
-    targets = load_targets(args.targets)
+    targets = load_targets(args.targets, acquisition_id=args.acquisition_id)
+    mismatch = _other_run(targets, args.peaks_dir)
+    if mismatch is not None:
+        # Until 2026-11-11 one run's identifications were swept against any
+        # bundle, stamped acquisition 0 (review of 2026-11-10, C7).
+        if args.acquisition_id is None:
+            print(f"error: {mismatch}; pass --acquisition-id to sweep them against this run anyway",
+                  file=sys.stderr)  # fmt: skip
+            return 2
+        print(f"warning: {mismatch}; swept against it as --acquisition-id says", file=sys.stderr)
+    if args.rt_window is not None:
+        from constellation.massspec.sweep.queries import check_rt_window
+
+        try:
+            check_rt_window(targets)
+        except ValueError as exc:
+            print(f"error: --rt-window: {exc}", file=sys.stderr)
+            return 2
     if args.own_charge and args.charge_range is not None:
         print("error: --own-charge and --charge-range contradict each other", file=sys.stderr)
         return 2
-    charge_range = None if args.own_charge else tuple(args.charge_range or _DEFAULT_CHARGE_RANGE)
-    if args.own_charge and 1 in levels:
-        missing = targets.column("precursor_charge").null_count
-        if missing:
-            print(f"error: --own-charge needs every target's charge; {missing} have none",
+    charge_range = tuple(args.charge_range) if args.charge_range is not None else None
+    if 1 in levels and not args.no_progress:
+        if charge_range is not None:
+            print(f"MS1: every target at charges {charge_range[0]}-{charge_range[1]}", file=sys.stderr)
+        else:
+            none = targets.column("precursor_charge").null_count
+            lo, hi = _FALLBACK_CHARGE_RANGE
+            print(f"MS1: {targets.num_rows - none} targets at their own charge"
+                  + (f", {none} without one at charges {lo}-{hi}" if none else ""), file=sys.stderr)  # fmt: skip
+    neutral_losses = _parse_downcast(args.neutral_losses) if args.neutral_losses else None
+    try:
+        source = _fragment_abundance(args)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    coverage = getattr(source, "coverage", None) or {}
+    if args.fragment_abundance == "library" and not coverage and 2 in levels and (
+        args.ion_types is None or args.max_fragment_charge is None
+    ):
+        # Until 2026-11-09 this fell back to b/y at fragment charge 2, which
+        # cost 13-16 % of 3+/4+ precursors an ion of their top 10.
+        print(
+            "error: the fragment library records no coverage (which ion series and fragment charges its "
+            "spectra speak for; an empirical library's do not say): give --ion-types and "
+            "--max-fragment-charge",
+            file=sys.stderr,
+        )
+        return 2
+    # A library's model says which ions it speaks for: unless told
+    # otherwise, its ion series and charge ceiling are the channels'.
+    ion_types = _resolve_ion_types(args.ion_types or ",".join(coverage.get("ion_types") or ["b", "y"]))
+    max_fragment_charge = (
+        args.max_fragment_charge if args.max_fragment_charge is not None
+        else int(coverage.get("max_fragment_charge") or _DEFAULT_MAX_FRAG_CHARGE)
+    )  # fmt: skip
+    try:
+        settings = ChannelSettings(
+            n_isotopes=args.n_isotopes if args.n_isotopes is not None else _DEFAULT_N_ISOTOPES,
+            top_isotopes=args.top_isotopes, charge_range=charge_range, ion_types=ion_types,
+            max_fragment_charge=max_fragment_charge, neutral_losses=neutral_losses,
+            top_fragments=args.top_fragments,
+            fragment_charge_below_precursor=given(args.fragment_charge_below_precursor, 0),
+            min_fragment_mz=args.min_fragment_mz, precursor_exclusion_th=args.precursor_exclusion,
+        )  # fmt: skip
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    if args.top_isotopes is not None and args.n_isotopes is not None:
+        print("error: --top-isotopes and --n-isotopes choose the isotopes two ways; give one", file=sys.stderr)
+        return 2
+
+    layout = args.layout.replace("-", "_")
+    if layout == "precursor_major":
+        refused = [flag for flag, on in {"--claims": args.claims, "--min-isotopes": args.min_isotopes is not None}.items()
+                   if on]  # fmt: skip
+        if refused:
+            print(f"error: {', '.join(refused)} need the scan-major sweep (claims need every target that matched "
+                  "a point; MS1 isotope evidence ranks a whole MS1 scan): drop --layout precursor-major",
                   file=sys.stderr)  # fmt: skip
             return 2
-    ion_types = _resolve_ion_types(args.ion_types)
-    neutral_losses = _parse_downcast(args.neutral_losses) if args.neutral_losses else None
-
-    use_index = args.use_index or args.rebuild_index
-    if use_index:
-        if len(levels) > 1 or rule == "sum":
-            print("error: the mass index (--use-index) extracts one level at a time, by the "
-                  "nearest peak or all peaks in a window", file=sys.stderr)  # fmt: skip
-            return 2
-        sweep_only = [flag for flag, on in {
-            **gate_flags, "--only-passing": args.only_passing, "--mz-axis": args.mz_axis is not None,
-            "--claims": args.claims, "--summary": args.summary, "--work-dir": args.work_dir is not None,
-        }.items() if on]  # fmt: skip
-        if sweep_only:
-            print(f"error: {', '.join(sweep_only)} belong to the sweep; the mass index "
-                  "(--use-index) does not apply them", file=sys.stderr)  # fmt: skip
-            return 2
-        level = levels[0]
-        tolerance, tolerance_unit = tolerances[level]
-        index_dir = args.index_dir or (args.peaks_dir / INDEX_DIRNAME)
-        manifest_exists = (index_dir / "manifest.json").exists()
-        if args.rebuild_index or not manifest_exists:
-            if not args.no_progress:
-                print(f"building peak index at {index_dir}", file=sys.stderr)
-            build_peak_index(args.peaks_dir, index_dir, downcast=_parse_downcast(args.downcast))
-        table = extract_xic_indexed(
-            index_dir, targets, exact_error=args.exact_error, peaks_dir=args.peaks_dir,
-            acquisition_id=args.acquisition_id, level=level, n_isotopes=args.n_isotopes,
-            ion_types=ion_types, max_fragment_charge=args.max_fragment_charge,
-            neutral_losses=neutral_losses, charge_range=charge_range, rt_window=args.rt_window,
-            tolerance=tolerance, tolerance_unit=tolerance_unit,
-            all_in_window=rule == "all", assigned_scans_only=args.assigned_scans_only,
-            drop_unmatched=args.drop_unmatched,
-        )  # fmt: skip
-        save_xic(table, args.output_dir, metadata={
-            "level": level, "mode": "indexed", "tolerance": tolerance, "tolerance_unit": tolerance_unit,
-        })  # fmt: skip
-        if not args.no_progress:
-            print(f"extracted {table.num_rows} XIC rows → {args.output_dir}", file=sys.stderr)
-        return 0
-
     bundle = (args.peaks_dir / "manifest.json").is_file()
     if bundle:
         _warn_tolerance_against_analyzer(args.peaks_dir, tolerances)
@@ -344,27 +420,48 @@ def _cmd_chromatogram_extract(args: argparse.Namespace) -> int:
             max_gap_s=args.max_gap_s,
             min_isotopes=args.min_isotopes,
         )
+    if gate is not None and 2 in levels and settings.top_fragments is not None \
+            and settings.top_fragments < gate.min_fragments:  # fmt: skip
+        print(
+            f"error: --top-fragments {settings.top_fragments} keeps fewer ions than the gate's "
+            f"--min-fragments {gate.min_fragments}, so no query could pass",
+            file=sys.stderr,
+        )
+        return 2
     if args.only_passing and gate is None:
         print("error: --only-passing needs a gate (--gate, or --min-fragments and friends)", file=sys.stderr)
         return 2
     on_disk = bundle and (args.workers > 1 or args.work_dir is not None)
     work = (args.work_dir or args.output_dir / ".sweep") if on_disk else None
+    if layout == "precursor_major" and not bundle:
+        print("error: --layout precursor-major reads a converted bundle's precursor_major/; give a bundle as "
+              "--peaks-dir", file=sys.stderr)  # fmt: skip
+        return 2
     progress = None
     if not args.no_progress:
         from constellation.core.progress import StreamProgress
 
         progress = StreamProgress()
-    result = extract_xic(
-        args.peaks_dir, targets, acquisition_id=args.acquisition_id, levels=levels,
-        tolerances=tolerances,
-        channels=ChannelSettings(n_isotopes=args.n_isotopes, charge_range=charge_range,
-                                 ion_types=ion_types, max_fragment_charge=args.max_fragment_charge,
-                                 neutral_losses=neutral_losses),
-        rt_window=args.rt_window, rule=rule, assigned_scans_only=args.assigned_scans_only,
-        drop_unmatched=args.drop_unmatched, mz_axis=args.mz_axis, gate=gate,
-        only_passing=args.only_passing, claims=args.claims, summary=args.summary,
-        workers=args.workers if on_disk else 1, work_dir=work, progress=progress,
-    )  # fmt: skip
+    try:
+        result = extract_xic(
+            args.peaks_dir, targets, acquisition_id=0 if args.acquisition_id is None else args.acquisition_id,
+            levels=levels,
+            tolerances=tolerances,
+            channels=settings, fragment_abundance=source,
+            rt_window=args.rt_window, rule=rule, assigned_scans_only=args.assigned_scans_only,
+            drop_unmatched=args.drop_unmatched, mz_axis=args.mz_axis, gate=gate,
+            only_passing=args.only_passing, claims=args.claims, summary=args.summary,
+            workers=args.workers if on_disk else 1, work_dir=work, progress=progress, layout=layout,
+            # A sweep that outgrows memory carries on beside the outputs, as
+            # one on disk does, rather than in the system's temporary directory.
+            spill_dir=args.output_dir,
+            acquired_ranges="bundle" if args.acquired_ranges else None,
+        )  # fmt: skip
+    except ValueError as exc:
+        if layout != "precursor_major":
+            raise
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     # The result stamps each output with the tolerances (Counter reads the trace's).
     out = result.write("xic_trace", args.output_dir / "xic_trace.parquet")
     tables = ["xic_trace.parquet"]
@@ -373,9 +470,11 @@ def _cmd_chromatogram_extract(args: argparse.Namespace) -> int:
             result.write(name, args.output_dir / f"{name}.parquet")
             tables.append(f"{name}.parquet")
     metadata = {
-        "levels": levels, "mode": "scan_major", "engine": "sweep", "rule": rule,
+        "levels": levels, "mode": layout, "engine": "sweep", "rule": rule,
         "tolerances": {str(lv): {"value": t, "unit": u} for lv, (t, u) in tolerances.items()},
         "mz_axis": result.mz_axis, "tables": tables,
+        "channels": settings.to_dict(), "fragment_abundance": source.describe(),
+        "acquired_ranges": "bundle" if args.acquired_ranges and bundle and 2 in levels else None,
         "gate": None if gate is None else {
             "min_fragments": gate.min_fragments, "top_peaks": gate.top_peaks,
             "min_consecutive": gate.min_consecutive, "max_gap_s": gate.max_gap_s,
@@ -394,6 +493,27 @@ def _cmd_chromatogram_extract(args: argparse.Namespace) -> int:
         rows = pq.ParquetFile(out).metadata.num_rows
         print(f"extracted {rows} XIC rows → {args.output_dir}", file=sys.stderr)
     return 0
+
+
+def _other_run(targets, peaks_dir: Path) -> str | None:
+    """What is wrong when ``targets`` are one run's identifications and
+    ``peaks_dir`` is a bundle of another (by the source file each names),
+    else None (a source of no run, or a bundle that names none)."""
+    from constellation.massspec.quant.targets import same_run, target_run
+
+    run = target_run(targets)
+    if run is None or not (peaks_dir / "manifest.json").is_file():
+        return None
+    from constellation.massspec.acquisitions import acquisition_record_from_bundle
+
+    try:
+        swept = str(acquisition_record_from_bundle(peaks_dir)["source_file"])
+    except (FileNotFoundError, ValueError):
+        return None
+    if same_run(run, swept):
+        return None
+    return (f"the targets are identifications in run {run!r} and --peaks-dir is a bundle of {swept!r}: their "
+            f"retention times and scans are the other run's")  # fmt: skip
 
 
 def _warn_tolerance_against_analyzer(bundle: Path, tolerances: dict[int, tuple[float, str]]) -> None:
@@ -415,12 +535,49 @@ def _warn_tolerance_against_analyzer(bundle: Path, tolerances: dict[int, tuple[f
             )
 
 
+def _fragment_abundance(args: argparse.Namespace):
+    """The fragment abundance source the flags ask for (raises ValueError)."""
+    from constellation.massspec.peptide.channels import UNMODELLED, Uniform
+
+    choice = args.fragment_abundance
+    if args.ion_weights is not None and choice != "uniform":
+        raise ValueError("--ion-weights weigh the uniform series: give --fragment-abundance uniform")
+    if args.fragment_library is not None and choice != "library":
+        raise ValueError("--fragment-library is read with --fragment-abundance library")
+    if args.top_fragments is not None and choice != "library":
+        raise ValueError(
+            "--top-fragments keeps the most abundant ions, which needs abundances that rank them: "
+            "give --fragment-abundance library"
+        )
+    if choice == "uniform":
+        weights = None
+        if args.ion_weights:
+            from constellation.massspec.peptide.ions import IonType
+
+            weights = {}
+            for item in args.ion_weights.split(","):
+                name, _, value = item.partition("=")
+                try:
+                    weights[IonType[name.strip().upper()]] = float(value)
+                except (KeyError, ValueError):
+                    raise ValueError(f"--ion-weights: {item!r} is not TYPE=WEIGHT (a, b, c, x, y, z)") from None
+        return Uniform(ion_type_weights=weights)
+    if choice == "library":
+        from constellation.massspec.library.fragment_abundance import LibraryFragments
+
+        return LibraryFragments.from_directory(args.fragment_library or args.targets)
+    return UNMODELLED
+
+
 def _warn_level_flag_mismatch(args: argparse.Namespace) -> None:
     """Warn when a flag from the inactive level's group was set."""
     if args.level == "1":
-        if args.ion_types != "b,y" or args.max_fragment_charge != _DEFAULT_MAX_FRAG_CHARGE \
-                or args.neutral_losses or args.assigned_scans_only:
+        if args.ion_types is not None or args.max_fragment_charge is not None \
+                or args.neutral_losses or args.assigned_scans_only \
+                or args.fragment_charge_below_precursor is not None or args.min_fragment_mz is not None \
+                or args.precursor_exclusion is not None:
             print("warning: MS2 fragment options ignored with --level 1", file=sys.stderr)
     elif args.level == "2":
-        if args.n_isotopes != _DEFAULT_N_ISOTOPES or args.charge_range is not None or args.own_charge:
+        if args.n_isotopes is not None or args.top_isotopes is not None or args.charge_range is not None \
+                or args.own_charge:
             print("warning: MS1 isotope options ignored with --level 2", file=sys.stderr)

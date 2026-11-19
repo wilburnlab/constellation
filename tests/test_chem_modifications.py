@@ -72,6 +72,35 @@ def test_unknown_modification_raises():
         UNIMOD["nonsense"]
 
 
+@pytest.mark.parametrize("key", ["phospho", "PHOSPHO", "unimod:21", "Unimod:21"])
+def test_a_name_or_id_is_found_in_any_case(key):
+    """ProForma 2.1: readers SHOULD look CV names up case-insensitively
+    where no two entries clash (none known), so `[phospho]` is Phospho."""
+    assert key in UNIMOD
+    assert UNIMOD[key] is UNIMOD["UNIMOD:21"]
+
+
+def test_unimod_has_no_names_that_clash_once_case_is_ignored():
+    folded = {}
+    for mod in UNIMOD:
+        for key in (mod.id, *mod.aliases):
+            folded.setdefault(key.casefold(), set()).add(mod.id)
+    assert not {k: ids for k, ids in folded.items() if len(ids) > 1}
+
+
+def test_a_spelling_two_modifications_share_once_case_is_ignored_is_refused():
+    vocab = ModVocab()
+    vocab.register_custom("CUSTOM:a", "a", Composition.from_formula("C"), aliases=("Tag",))
+    vocab.register_custom("CUSTOM:b", "b", Composition.from_formula("N"), aliases=("TAG",))
+    # As written, each is its own.
+    assert vocab["Tag"].id == "CUSTOM:a" and vocab["TAG"].id == "CUSTOM:b"
+    assert "tag" not in vocab
+    with pytest.raises(KeyError, match="more than one modification"):
+        vocab["tag"]
+    # A subset holding one of them finds it in any case.
+    assert vocab.subset(["CUSTOM:a"])["tag"].id == "CUSTOM:a"
+
+
 # ──────────────────────────────────────────────────────────────────────
 # Subsetting — first-class API for per-tool enablement
 # ──────────────────────────────────────────────────────────────────────
@@ -359,3 +388,20 @@ def test_schema_1_vocab_files_still_load(tmp_path):
     mod = ModVocab.load(path)["CUSTOM:x"]
     assert mod.specificities == (Specificity(position="Anywhere", site="K"),)
     assert mod.hidden_specificities == ()
+    assert dict(mod.heavy_atoms) == {}  # schema 3's field, absent before
+
+
+def test_unimod_keeps_the_heavy_isotopes_each_modification_names(tmp_path):
+    """Review of 2026-11-10, C8: the build folded 13C / 15N into C / N and
+    kept no record of them, so an envelope gave them natural variance.
+    Every modification whose mass is not its skeleton's names them, and
+    no other does."""
+    assert dict(UNIMOD["UNIMOD:259"].heavy_atoms) == {"13C": 6, "15N": 2}  # SILAC K +8
+    assert dict(UNIMOD["UNIMOD:737"].heavy_atoms) == {"13C": 4, "15N": 1}  # TMT6plex
+    assert dict(UNIMOD["UNIMOD:4"].heavy_atoms) == {}
+    assert all(bool(m.heavy_atoms) == (m.mass_override is not None) for m in UNIMOD)
+    sub = UNIMOD.subset(["UNIMOD:259", "UNIMOD:35"])
+    sub.save(tmp_path / "vocab.json")
+    reloaded = ModVocab.load(tmp_path / "vocab.json")
+    assert reloaded["UNIMOD:259"].heavy_atoms == sub["UNIMOD:259"].heavy_atoms
+    assert reloaded["UNIMOD:259"] == sub["UNIMOD:259"] and hash(reloaded["UNIMOD:259"]) == hash(sub["UNIMOD:259"])

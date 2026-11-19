@@ -12,8 +12,9 @@ exists per channel as a Python object.
 
 The channels are the m/z values the scan-major extractor always queried, value for value:
 isotopes from the binned :func:`~constellation.massspec.peptide.envelope.peptide_envelope`
-at each charge of ``charge_range`` (or the target's own charge), or spaced
-off a bare precursor m/z; fragments from the batched ladder, up to the
+at the target's own charge (or at each charge of ``charge_range`` when one
+is asked for, and of ``fallback_charge_range`` for a target with no
+charge), or spaced off a bare precursor m/z; fragments from the batched ladder, up to the
 lower of ``max_fragment_charge`` and the precursor's charge. Two things
 differ from that extractor, both on purpose: a target with a sequence and a
 charge but no precursor m/z has one computed, so its fragments are gated by
@@ -24,24 +25,34 @@ number of the MS2 scan a match was made in.
 
 from __future__ import annotations
 
+import copy
+import json
+from typing import Any
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from functools import cached_property
 
 import numpy as np
 import pyarrow as pa
+import pyarrow.compute as pc
 
 from constellation.core.io.schemas import cast_to_schema
 from constellation.core.sequence.proforma import Peptidoform, parse_proforma
-from constellation.core.stats.units import ISOTOPE_MASS_DIFF
-from constellation.massspec.peptide.envelope import envelope_mz, neutral_envelope
-from constellation.massspec.peptide.ions import IonType, fragment_ladder_arrays_batch
-from constellation.massspec.peptide.mz import precursor_mz as _precursor_mz
+from constellation.core.sequence.protein import peptide_masses
+from constellation.massspec.peptide.channels import (
+    FRAGMENTS,
+    ISOTOPES,
+    UNMODELLED,
+    Channels,
+    ChannelSettings,
+    FragmentAbundance,
+    concat_channels,
+    fragment_channels,
+    isotope_channels,
+)
+from constellation.massspec.peptide.mz import PROTON_MASS
 from constellation.massspec.quant.schemas import XIC_TARGET_TABLE
 from constellation.massspec.sweep.schemas import SWEEP_CHANNEL_TABLE, SWEEP_QUERY_TABLE
-
-if TYPE_CHECKING:
-    import torch
 
 __all__ = [
     "ISOTOPES",
@@ -49,67 +60,14 @@ __all__ = [
     "ChannelSettings",
     "Channels",
     "QueryPlan",
+    "check_rt_window",
     "compile_queries",
 ]
 
-#: Channel kinds: precursor isotopes are matched in MS1 scans, fragments in the rest.
-ISOTOPES = 1
-FRAGMENTS = 2
-
-
-@dataclass(frozen=True)
-class ChannelSettings:
-    """Which channels a query is matched at: the isotopes and charges of its
-    precursor in MS1, the fragment ions in MS2."""
-
-    n_isotopes: int = 3
-    #: Isotope offsets to use instead of ``range(n_isotopes)``. Negative
-    #: offsets (M−1, M−2) are for labelled peptides, whose incomplete
-    #: labelling puts intensity below the fully labelled mass.
-    isotope_offsets: tuple[int, ...] | None = None
-    #: Charges to look for each sequence at in MS1; None for the target's own.
-    charge_range: tuple[int, int] | None = (1, 4)
-    ion_types: tuple[IonType, ...] = (IonType.B, IonType.Y)
-    max_fragment_charge: int = 2
-    neutral_losses: tuple[str, ...] | None = None
-
-    def offsets(self) -> tuple[int, ...]:
-        if self.isotope_offsets is not None:
-            return tuple(sorted(set(int(k) for k in self.isotope_offsets)))
-        return tuple(range(self.n_isotopes))
-
-
-@dataclass(frozen=True)
-class Channels:
-    """One kind of channel for every query, in compressed-row form."""
-
-    kind: int
-    offsets: np.ndarray  # (n_queries + 1,) int64
-    mz: np.ndarray  # float64
-    precursor_charge: np.ndarray  # int8
-    isotope: np.ndarray  # int8; isotopes only
-    ion_type: np.ndarray  # int8 IonType value; fragments only
-    position: np.ndarray  # int32; fragments only
-    fragment_charge: np.ndarray  # int32; fragments only
-    loss: np.ndarray  # int16: 0 for none, k for loss_ids[k - 1]; fragments only
-    abundance: np.ndarray  # float32; NaN where not modelled
-    evidence_key: np.ndarray  # int32
-    loss_ids: tuple[str, ...] = ()
-
-    @property
-    def n(self) -> int:
-        return int(self.mz.size)
-
-    def counts(self) -> np.ndarray:
-        return np.diff(self.offsets)
-
-    def query_of(self) -> np.ndarray:
-        """The query each channel belongs to."""
-        return np.repeat(np.arange(self.offsets.size - 1, dtype=np.int64), self.counts())
-
-    def ordinal(self) -> np.ndarray:
-        """Each channel's position among its query's channels of this kind."""
-        return np.arange(self.n, dtype=np.int64) - np.repeat(self.offsets[:-1], self.counts())
+#: Where a written plan keeps its ``ChannelSettings`` (channel table metadata).
+_SETTINGS_KEY = b"x.massspec.sweep.channel_settings"
+#: And what its fragment abundances came from.
+_ABUNDANCE_KEY = b"x.massspec.sweep.fragment_abundance"
 
 
 @dataclass(frozen=True)
@@ -128,10 +86,48 @@ class QueryPlan:
     isotopes: Channels | None
     fragments: Channels | None
     settings: ChannelSettings = field(default_factory=ChannelSettings)
+    #: What the fragment abundances came from (``FragmentAbundance.describe``).
+    fragment_abundance: dict = field(default_factory=lambda: dict(UNMODELLED.describe()))
+    #: For a plan taken from another (:meth:`take`), each query's number in
+    #: that plan, which is what outputs name it by; None: its own numbers.
+    query_ids: np.ndarray | None = None
 
     @property
     def n_queries(self) -> int:
         return int(self.rt_lo.size)
+
+    def global_query(self, queries: np.ndarray) -> np.ndarray:
+        """The number each of ``queries`` has in the plan this one was taken
+        from (its own number for a whole plan)."""
+        queries = np.asarray(queries, dtype=np.int64)
+        return queries if self.query_ids is None else self.query_ids[queries]
+
+    def take(self, queries: np.ndarray) -> QueryPlan:
+        """The plan of ``queries`` alone (positions, in the order given), as
+        queries 0, 1, ... that remember their numbers here: what a unit of
+        work is sent, so no worker holds the whole plan."""
+        queries = np.asarray(queries, dtype=np.int64)
+        return QueryPlan(
+            targets=self.targets.take(pa.array(queries)),
+            levels=self.levels,
+            precursor_charge=self.precursor_charge[queries],
+            precursor_mz=self.precursor_mz[queries],
+            precursor_mz_derived=self.precursor_mz_derived[queries],
+            rt_lo=self.rt_lo[queries],
+            rt_hi=self.rt_hi[queries],
+            assigned_scan=self.assigned_scan[queries],
+            isotopes=None if self.isotopes is None else self.isotopes.take(queries),
+            fragments=None if self.fragments is None else self.fragments.take(queries),
+            settings=self.settings,
+            fragment_abundance=self.fragment_abundance,
+            query_ids=self.global_query(queries),
+        )
+
+    @cached_property
+    def precursor_order(self) -> np.ndarray:
+        """Every query by precursor m/z (a stable sort, those with none
+        last): computed once per plan, not per block."""
+        return np.argsort(self.precursor_mz, kind="stable")
 
     def channels_for_level(self, level: int) -> Channels | None:
         return self.isotopes if level == 1 else self.fragments
@@ -143,6 +139,7 @@ class QueryPlan:
         queries = pa.table(
             {
                 "query": pa.array(np.arange(self.n_queries, dtype=np.int32)),
+                "source_query": pa.array(self.global_query(np.arange(self.n_queries)).astype(np.int32)),
                 "target_id": t.column("target_id"),
                 "modified_sequence": t.column("modified_sequence"),
                 "precursor_charge": pa.array(charge.astype(np.int8), mask=charge < 0),
@@ -156,6 +153,7 @@ class QueryPlan:
                 "precursor_id": t.column("precursor_id"),
                 "peptide_id": t.column("peptide_id"),
                 "is_decoy": t.column("is_decoy"),
+                "decoy_set": t.column("decoy_set"),
             },
             schema=SWEEP_QUERY_TABLE,
         )
@@ -168,30 +166,81 @@ class QueryPlan:
         meta[b"x.massspec.sweep.loss_ids"] = ",".join(
             self.fragments.loss_ids if self.fragments is not None else ()
         ).encode()
+        meta[_SETTINGS_KEY] = json.dumps(self.settings.to_dict()).encode()
+        meta[_ABUNDANCE_KEY] = json.dumps(self.fragment_abundance).encode()
         return queries, channels.replace_schema_metadata(meta)
 
+    def write(self, directory) -> None:
+        """Write the plan as ``queries.parquet``, ``channels.parquet`` and
+        ``targets.parquet`` (the whole target table, every column a
+        reducer may read) in ``directory``: what a sweep on disk hands its
+        worker processes, so they see the plan a sweep in memory does."""
+        from pathlib import Path
+
+        import pyarrow.parquet as pq
+
+        d = Path(directory)
+        d.mkdir(parents=True, exist_ok=True)
+        queries, channels = self.to_tables()
+        for name, table in (("queries", queries), ("channels", channels), ("targets", self.targets)):
+            tmp = d / f".{name}.parquet.tmp"
+            pq.write_table(table, tmp)
+            tmp.replace(d / f"{name}.parquet")
+
     @classmethod
-    def from_tables(cls, queries: pa.Table, channels: pa.Table) -> QueryPlan:
-        """Rebuild a plan written by :meth:`to_tables`."""
+    def read(cls, directory) -> QueryPlan:
+        """A plan written by :meth:`write`."""
+        from pathlib import Path
+
+        import pyarrow.parquet as pq
+
+        d = Path(directory)
+        return cls.from_tables(
+            pq.read_table(d / "queries.parquet"),
+            pq.read_table(d / "channels.parquet"),
+            pq.read_table(d / "targets.parquet"),
+        )
+
+    @classmethod
+    def from_tables(cls, queries: pa.Table, channels: pa.Table, targets: pa.Table | None = None) -> QueryPlan:
+        """Rebuild a plan written by :meth:`to_tables`, with its targets
+        (``plan.targets``) when given. Without them the targets are what
+        the query table holds, which leaves out their retention-time
+        columns, scan and anything else a reducer may read (as a plan on
+        disk did until 2026-11-07, so reducers there saw another plan)."""
         meta = channels.schema.metadata or {}
         levels = tuple(int(x) for x in meta[b"x.massspec.sweep.levels"].decode().split(",") if x)
         loss_text = meta.get(b"x.massspec.sweep.loss_ids", b"").decode()
         loss_ids = tuple(x for x in loss_text.split(",") if x)
-        n = queries.num_rows
-        targets = cast_to_schema(
-            pa.table(
-                {
-                    "target_id": queries.column("target_id"),
-                    "modified_sequence": queries.column("modified_sequence"),
-                    "precursor_charge": queries.column("precursor_charge"),
-                    "precursor_mz": queries.column("precursor_mz"),
-                    "precursor_id": queries.column("precursor_id"),
-                    "peptide_id": queries.column("peptide_id"),
-                    "is_decoy": queries.column("is_decoy"),
-                }
-            ),
-            XIC_TARGET_TABLE,
+        settings = (
+            ChannelSettings.from_dict(json.loads(meta[_SETTINGS_KEY].decode()))
+            if _SETTINGS_KEY in meta
+            else ChannelSettings()
         )
+        n = queries.num_rows
+        if targets is not None:
+            if targets.num_rows != n:
+                raise ValueError(f"{targets.num_rows} targets for a plan of {n} queries")
+            targets = cast_to_schema(targets, XIC_TARGET_TABLE)
+        else:
+            targets = cast_to_schema(
+                pa.table(
+                    {
+                        "target_id": queries.column("target_id"),
+                        "modified_sequence": queries.column("modified_sequence"),
+                        "precursor_charge": queries.column("precursor_charge"),
+                        "precursor_mz": queries.column("precursor_mz"),
+                        "precursor_id": queries.column("precursor_id"),
+                        "peptide_id": queries.column("peptide_id"),
+                        "is_decoy": queries.column("is_decoy"),
+                        **(
+                            {"decoy_set": queries.column("decoy_set")}
+                            if "decoy_set" in queries.column_names else {}
+                        ),
+                    }
+                ),
+                XIC_TARGET_TABLE,
+            )
         kinds = channels.column("kind").to_numpy()
 
         def of(kind: int, ids: tuple[str, ...]) -> Channels:
@@ -208,14 +257,30 @@ class QueryPlan:
             assigned_scan=queries.column("assigned_scan").fill_null(-1).to_numpy().astype(np.int64),
             isotopes=of(ISOTOPES, ()) if 1 in levels else None,
             fragments=of(FRAGMENTS, loss_ids) if any(level >= 2 for level in levels) else None,
+            settings=settings,
+            fragment_abundance=(
+                json.loads(meta[_ABUNDANCE_KEY].decode()) if _ABUNDANCE_KEY in meta else dict(UNMODELLED.describe())
+            ),
+            query_ids=_source_queries(queries),
         )
+
+
+def _source_queries(queries: pa.Table) -> np.ndarray | None:
+    """A plan taken from another's query numbers there (None when they are
+    its own). Until 2026-11-09 a plan on disk forgot them, so a taken plan
+    swept on disk named its queries 0, 1, ... and in memory by their
+    numbers in the whole plan (review by Codex)."""
+    if "source_query" not in queries.column_names:
+        return None
+    ids = queries.column("source_query").to_numpy().astype(np.int64)
+    return None if np.array_equal(ids, np.arange(ids.size)) else ids
 
 
 def _channel_table(c: Channels) -> pa.Table:
     frag = c.kind == FRAGMENTS
     n = c.n
     none = np.ones(n, dtype=bool)
-    loss_names = np.array([None, *c.loss_ids], dtype=object)
+    loss_names = pa.array([None, *c.loss_ids], pa.string())
     return pa.table(
         {
             "kind": pa.array(np.full(n, c.kind, np.int8)),
@@ -227,7 +292,7 @@ def _channel_table(c: Channels) -> pa.Table:
             "ion_type": pa.array(c.ion_type, mask=None if frag else none),
             "position": pa.array(c.position, mask=None if frag else none),
             "fragment_charge": pa.array(c.fragment_charge, mask=None if frag else none),
-            "loss_id": pa.array(loss_names[c.loss] if frag else [None] * n, pa.string()),
+            "loss_id": loss_names.take(pa.array(c.loss.astype(np.int64))) if frag else pa.nulls(n, pa.string()),
             "abundance": pa.array(c.abundance, mask=np.isnan(c.abundance)),
             "evidence_key": pa.array(c.evidence_key),
         },
@@ -242,8 +307,13 @@ def _channels_from_table(kind: int, rows: pa.Table, n_queries: int, loss_ids: tu
     query = rows.column("query").to_numpy()
     offsets = np.zeros(n_queries + 1, dtype=np.int64)
     np.cumsum(np.bincount(query, minlength=n_queries), out=offsets[1:])
-    names = rows.column("loss_id").to_pylist()
-    lookup = {name: k + 1 for k, name in enumerate(loss_ids)}
+    names = rows.column("loss_id")
+    found = pc.index_in(names, value_set=pa.array(list(loss_ids), pa.string()))
+    unknown = pc.and_(names.is_valid(), found.is_null())
+    if pc.any(unknown).as_py():
+        raise ValueError(f"channels name losses the plan does not list ({loss_ids}): "
+                         f"{pc.unique(names.filter(unknown)).to_pylist()[:5]}")  # fmt: skip
+    loss = found.fill_null(-1).to_numpy(zero_copy_only=False).astype(np.int16) + 1
     return Channels(
         kind=kind,
         offsets=offsets,
@@ -253,7 +323,7 @@ def _channels_from_table(kind: int, rows: pa.Table, n_queries: int, loss_ids: tu
         ion_type=col("ion_type", np.int8, -1),
         position=col("position", np.int32, -1),
         fragment_charge=col("fragment_charge", np.int32, -1),
-        loss=np.array([0 if x is None else lookup[x] for x in names], dtype=np.int16),
+        loss=loss,
         abundance=rows.column("abundance").to_numpy(zero_copy_only=False).astype(np.float32),
         evidence_key=col("evidence_key", np.int32, 0),
         loss_ids=loss_ids,
@@ -299,6 +369,40 @@ def _rt_bounds(t: pa.Table, rt_window: float | None) -> tuple[np.ndarray, np.nda
     return np.where(np.isnan(lo), -np.inf, lo), np.where(np.isnan(hi), np.inf, hi)
 
 
+def check_rt_window(targets: pa.Table) -> None:
+    """Raise ``ValueError`` when an RT window cannot be drawn for these
+    targets. A window is drawn around ``rt_center``, which is in the
+    run's own seconds; a target whose only time is a library's on a
+    model's scale (``rt_library`` on ``rt_scale``) has none, and
+    windowing it would gate on the wrong clock. Refused rather than done,
+    or silently widened to the whole run."""
+    import pyarrow.compute as pc
+
+    t = cast_to_schema(targets, XIC_TARGET_TABLE)
+    scale = t.column("rt_scale")
+    model = pc.and_(
+        pc.and_(pc.is_valid(scale), pc.not_equal(pc.fill_null(scale, ""), "observed")),
+        pc.and_(pc.is_valid(t.column("rt_library")), pc.is_null(t.column("rt_center"))),
+    )
+    explicit = pc.and_(pc.is_valid(t.column("rt_start")), pc.is_valid(t.column("rt_end")))
+    model = pc.and_(model, pc.invert(explicit))
+    n = pc.sum(model).as_py() or 0
+    if n:
+        scales = sorted(set(scale.filter(model).to_pylist()))
+        raise ValueError(
+            f"{n} targets carry retention times on {', '.join(scales)}, not this run's seconds: an "
+            f"RT window cannot be drawn around them until they are mapped onto the run (calibration "
+            f"comes with the search); drop the RT window, or give rt_start / rt_end"
+        )
+
+
+#: Targets compiled at once. What a compile holds per target (its parsed
+#: peptide, its whole candidate ladder of some 80 ions before the top N are
+#: kept) is bounded by this, not by the number of targets: at 964k targets
+#: the ladder alone took over 10 GB before 2026-11-09.
+COMPILE_CHUNK = 1 << 16
+
+
 def compile_queries(
     targets: pa.Table,
     *,
@@ -307,77 +411,376 @@ def compile_queries(
     rt_window: float | None = None,
     assigned_scans_only: bool = False,
     derive_precursor_mz: bool = True,
+    fragment_abundance: FragmentAbundance = UNMODELLED,
+    chunk_targets: int | None = COMPILE_CHUNK,
+    acquired_ranges: Any = None,
 ) -> QueryPlan:
     """Compile extraction targets into a sweep's queries.
 
     ``levels`` are the MS levels to match at: 1 for precursor isotopes,
     2 (or higher) for fragments; ``channels`` says which isotopes and
-    fragment ions they are. A target that can define no channels of a
-    level asked for is an error when it would then be matched at nothing,
-    as the scan-major extractor's were (a bare m/z at MS2 alone, a sequence
-    with no charge); otherwise it simply has none of that kind.
+    fragment ions they are (``massspec.peptide.channels``), and
+    ``fragment_abundance`` where fragment abundances come from (looked up
+    by each target's ``precursor_id``). A target that can define no
+    channels of a level asked for is an error when it would then be
+    matched at nothing, as the scan-major extractor's were (a bare m/z at
+    MS2 alone, a sequence with no charge); otherwise it simply has none of
+    that kind.
+
+    ``acquired_ranges`` is the m/z range the MS2 scans acquire: a table of
+    ranges by isolation window
+    (:func:`~constellation.massspec.acquisition_structure.acquired_ranges`,
+    ``isolation_lower`` / ``isolation_upper`` / ``scan_window_lower`` /
+    ``scan_window_upper``), a mapping ``{(isolation_lower,
+    isolation_upper): (lower, upper)}``, or one ``(lower, upper)`` for every
+    MS2 scan. A fragment channel outside the range of every window its
+    query is matched in is not made, and the top N are chosen among the
+    rest (review of 2026-11-10, C6); a window that records no range
+    restricts nothing. None (the default) makes every channel.
+
+    Vectorized over targets: each distinct sequence is parsed once and
+    its envelope and ladder built once; nothing else runs per target in
+    Python (1.3 ms a target at proteome scale until 2026-11-07). Targets
+    are compiled ``chunk_targets`` at a time, in order of precursor id (so
+    a fragment library sorted by precursor is read a few row groups per
+    chunk), and the plan is the same, bit for bit, whatever the chunk.
+    The abundance source's ``report`` is the whole compile's, every
+    chunk's counts summed; until 2026-11-11 it held the last chunk's
+    (review of 2026-11-10, C11).
+
+    A compile in which decoys have no fragment of positive abundance far
+    more often than targets (at least 5 % of decoys, and 10 times the
+    targets' rate) is refused: the decoys have lost their library link (a
+    PSM decoy without its precursor id, a library without decoys), and
+    target-decoy competition on such queries passes nearly every target
+    (review of 2026-11-10, C5). Nothing is dropped; scattered precursors
+    without a fragment compile as before.
     """
     levels = tuple(sorted(set(int(x) for x in levels)))
     if not levels or min(levels) < 1:
         raise ValueError(f"levels must be MS levels ≥ 1; got {levels!r}")
     t = cast_to_schema(targets, XIC_TARGET_TABLE)
-    d = t.to_pydict()
+    n = t.num_rows
+    if rt_window is not None:
+        check_rt_window(t)
+    want_frag = any(level >= 2 for level in levels)
+    if want_frag and 1 not in levels:
+        _check_fragment_targets(t)
+    ranges = _ranges_table(acquired_ranges) if want_frag and acquired_ranges is not None else None
+    key = t.column("precursor_id").fill_null(np.iinfo(np.int64).max).to_numpy().astype(np.int64)
+    report = getattr(fragment_abundance, "report", None)
+    if want_frag and isinstance(report, dict):
+        report.clear()  # this compile's, from its first chunk
+    prepare = getattr(fragment_abundance, "prepare", None) if want_frag else None
+    if prepare is not None:
+        prepare(key[key != np.iinfo(np.int64).max])
+    try:
+        kwargs = dict(levels=levels, channels=channels, rt_window=rt_window, assigned_scans_only=assigned_scans_only,
+                      derive_precursor_mz=derive_precursor_mz, fragment_abundance=fragment_abundance,
+                      acquired_ranges=ranges)  # fmt: skip
+        if chunk_targets is None or n <= chunk_targets:
+            plan = _compile(t, **kwargs)
+        else:
+            if chunk_targets < 1:
+                raise ValueError(f"chunk_targets must be at least 1, got {chunk_targets}")
+            order = np.argsort(key, kind="stable")
+            plans = [_compile(t.take(pa.array(order[i:i + chunk_targets])), **kwargs)
+                     for i in range(0, n, chunk_targets)]  # fmt: skip
+            plan = _join_plans(t, order, plans)
+            whole = plan.fragment_abundance.get("report")
+            current = getattr(fragment_abundance, "report", None)
+            if isinstance(whole, dict) and isinstance(current, dict):
+                current.clear()
+                current.update(copy.deepcopy(whole))
+    finally:
+        release = getattr(fragment_abundance, "release", None)
+        if prepare is not None and release is not None:
+            release()
+    _refuse_lopsided_decoys(plan.fragment_abundance.get("report"))
+    return plan
+
+
+#: A compile is refused when at least this share of its decoys has no
+#: fragment of positive abundance, and that is at least
+#: :data:`LOPSIDED_DECOY_RATIO` times the targets' share (C5).
+LOPSIDED_DECOY_SHARE = 0.05
+LOPSIDED_DECOY_RATIO = 10.0
+
+
+def _refuse_lopsided_decoys(report: dict | None) -> None:
+    """Raise when the decoys of a compile have lost their library link
+    (:func:`compile_queries`): a report's ``no_positive_fragment`` split by
+    target and decoy is lopsided."""
+    if not report:
+        return
+    decoys = int(report.get("fragment_queries_decoys") or 0)
+    targets = int(report.get("fragment_queries_targets") or 0)
+    if decoys == 0 or targets == 0:
+        return
+    decoy_rate = int(report.get("no_positive_fragment_decoys") or 0) / decoys
+    target_rate = int(report.get("no_positive_fragment_targets") or 0) / targets
+    if decoy_rate >= LOPSIDED_DECOY_SHARE and decoy_rate >= LOPSIDED_DECOY_RATIO * target_rate:
+        raise ValueError(
+            f"{decoy_rate:.1%} of decoys ({report.get('no_positive_fragment_decoys')} of {decoys}) have no fragment "
+            f"the library gives a positive abundance, against {target_rate:.1%} of targets: the decoys have lost "
+            f"their library link (decoy targets without their precursor ids, or a library that holds no decoys), "
+            f"and competition between targets and such decoys passes nearly every target"
+        )
+
+
+#: The columns of a table of acquired ranges by isolation window.
+_RANGE_COLUMNS = ("isolation_lower", "isolation_upper", "scan_window_lower", "scan_window_upper")
+
+
+def _ranges_table(ranges: Any) -> pa.Table:
+    """``compile_queries``'s ``acquired_ranges`` as one table of
+    :data:`_RANGE_COLUMNS` (null isolation bounds: every query's window;
+    a null range: unknown)."""
+    if isinstance(ranges, pa.Table):
+        missing = [c for c in _RANGE_COLUMNS if c not in ranges.column_names]
+        if missing:
+            raise ValueError(f"acquired_ranges needs the columns {', '.join(_RANGE_COLUMNS)}; missing {missing}")
+        return ranges.select(list(_RANGE_COLUMNS)).cast(pa.schema([(c, pa.float64()) for c in _RANGE_COLUMNS]))
+    if isinstance(ranges, dict):
+        rows = [(float(w[0]), float(w[1]), r[0], r[1]) for w, r in ranges.items()]
+    else:
+        lo, hi = ranges
+        rows = [(None, None, lo, hi)]
+    cols = list(zip(*rows)) if rows else [[], [], [], []]
+    return pa.table({c: pa.array([None if v is None else float(v) for v in col], pa.float64())
+                     for c, col in zip(_RANGE_COLUMNS, cols, strict=True)})  # fmt: skip
+
+
+def _query_ranges(ranges: pa.Table, precursor_mz: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Each query's acquired m/z range at MS2: the envelope of the ranges of
+    the windows it is matched in (a window covering its precursor m/z, as
+    the sweep decides it, inclusive at both ends; every window for a query
+    with no precursor m/z, and every window without bounds for any query).
+    ``(-inf, inf)`` where one of them records no range, or none holds it."""
+    def col(name: str) -> np.ndarray:
+        return ranges.column(name).fill_null(np.nan).to_numpy(zero_copy_only=False).astype(np.float64)
+
+    ilo, ihi, slo, shi = (col(c) for c in _RANGE_COLUMNS)
+    n = precursor_mz.size
+    lo = np.full(n, np.inf)
+    hi = np.full(n, -np.inf)
+    unknown = np.zeros(n, dtype=bool)
+    seen = np.zeros(n, dtype=bool)
+    unknown_w = np.isnan(slo) | np.isnan(shi)
+    # An unknown range is flagged, not compared: no NaN enters a minimum.
+    slo, shi = np.where(unknown_w, np.inf, slo), np.where(unknown_w, -np.inf, shi)
+    free = np.isnan(ilo) | np.isnan(ihi)
+    gated = np.flatnonzero(~np.isnan(precursor_mz))
+    everyone = np.flatnonzero(np.isnan(precursor_mz))
+
+    def apply(windows: np.ndarray, queries: np.ndarray) -> None:
+        if windows.size == 0 or queries.size == 0:
+            return
+        np.minimum.at(lo, queries, slo[windows])
+        np.maximum.at(hi, queries, shi[windows])
+        np.logical_or.at(unknown, queries, unknown_w[windows])
+        seen[queries] = True
+
+    # A window without bounds holds every query, and a query without a
+    # precursor m/z is in every window: the envelope of them all.
+    for w in np.flatnonzero(free):
+        apply(np.full(n, w, np.int64), np.arange(n, dtype=np.int64))
+    if everyone.size and slo.size:
+        np.minimum.at(lo, everyone, np.min(slo))
+        np.maximum.at(hi, everyone, np.max(shi))
+        unknown[everyone] |= bool(unknown_w.any())
+        seen[everyone] = True
+    if gated.size:
+        by = np.argsort(precursor_mz[gated], kind="stable")
+        sorted_q, sorted_mz = gated[by], precursor_mz[gated][by]
+        bounded = np.flatnonzero(~free)
+        a = np.searchsorted(sorted_mz, ilo[bounded], side="left")
+        b = np.searchsorted(sorted_mz, ihi[bounded], side="right")
+        count = np.maximum(b - a, 0)
+        # In blocks of windows, so a DDA run's many narrow windows never
+        # make one huge array of pairs.
+        limit = 1 << 22
+        start = 0
+        cum = np.cumsum(count)
+        while start < bounded.size:
+            stop = int(np.searchsorted(cum, (cum[start - 1] if start else 0) + limit, side="right"))
+            stop = max(stop, start + 1)
+            block = slice(start, stop)
+            c = count[block]
+            windows = np.repeat(bounded[block], c)
+            offsets = np.repeat(a[block] - np.concatenate([[0], np.cumsum(c)[:-1]]), c)
+            apply(windows, sorted_q[np.arange(int(c.sum()), dtype=np.int64) + offsets])
+            start = stop
+    unrestricted = unknown | ~seen
+    return np.where(unrestricted, -np.inf, lo), np.where(unrestricted, np.inf, hi)
+
+
+def _check_fragment_targets(t: pa.Table) -> None:
+    """At MS2 alone, a target that can define no fragments is an error, the
+    first in target order named (as the extractor did before matching)."""
+    modseq = t.column("modified_sequence")
+    present = np.asarray(pc.fill_null(pc.not_equal(modseq, ""), False).to_numpy(zero_copy_only=False), dtype=bool)
+    charge = t.column("precursor_charge").fill_null(-1).to_numpy().astype(np.int64)
+    bad = np.flatnonzero(~present | (charge < 1))
+    if bad.size:
+        i = int(bad[0])
+        target = t.column("target_id")[i].as_py()
+        if not present[i]:
+            raise ValueError(
+                f"target {target}: MS2 fragment extraction requires "
+                "modified_sequence (a bare-m/z target cannot define fragments)"
+            )
+        raise ValueError(f"target {target}: MS2 extraction requires precursor_charge")
+
+
+def _join_plans(t: pa.Table, order: np.ndarray, plans: list[QueryPlan]) -> QueryPlan:
+    """Plans compiled from ``t.take(order)`` chunk by chunk, as one plan of
+    ``t`` in its own order."""
+    inverse = np.empty(order.size, dtype=np.int64)
+    inverse[order] = np.arange(order.size, dtype=np.int64)
+
+    def per_query(name: str) -> np.ndarray:
+        return np.concatenate([getattr(p, name) for p in plans])[inverse]
+
+    def channels(name: str) -> Channels | None:
+        parts = [getattr(p, name) for p in plans]
+        return None if parts[0] is None else concat_channels(parts).take(inverse)
+
+    described = dict(plans[0].fragment_abundance)
+    if "report" in described:
+        report: dict[str, Any] = {}
+        for p in plans:
+            _merge_report(report, p.fragment_abundance.get("report") or {})
+        described["report"] = report
+    first = plans[0]
+    return QueryPlan(
+        targets=t,
+        levels=first.levels,
+        precursor_charge=per_query("precursor_charge"),
+        precursor_mz=per_query("precursor_mz"),
+        precursor_mz_derived=per_query("precursor_mz_derived"),
+        rt_lo=per_query("rt_lo"),
+        rt_hi=per_query("rt_hi"),
+        assigned_scan=per_query("assigned_scan"),
+        isotopes=channels("isotopes"),
+        fragments=channels("fragments"),
+        settings=first.settings,
+        fragment_abundance=described,
+    )
+
+
+def _merge_report(into: dict[str, Any], part: dict[str, Any]) -> None:
+    """Add one chunk's abundance report to the whole compile's: counts
+    sum, a ``max_`` value is the largest, examples gather (up to 5), and
+    anything else keeps its first value."""
+    for name, value in part.items():
+        have = into.get(name)
+        if have is None:
+            into[name] = dict(value) if isinstance(value, dict) else list(value) if isinstance(value, list) else value
+        elif isinstance(value, dict):
+            _merge_report(have, value)
+        elif isinstance(value, list):
+            have.extend(value[: max(0, 5 - len(have))])
+        elif isinstance(value, bool) or not isinstance(value, (int, float)):
+            continue
+        elif name.startswith("max_"):
+            into[name] = max(have, value)
+        else:
+            into[name] = have + value
+
+
+def _compile(
+    t: pa.Table,
+    *,
+    levels: tuple[int, ...],
+    channels: ChannelSettings,
+    rt_window: float | None,
+    assigned_scans_only: bool,
+    derive_precursor_mz: bool,
+    fragment_abundance: FragmentAbundance,
+    acquired_ranges: pa.Table | None,
+) -> QueryPlan:
+    """:func:`compile_queries` on one chunk of cast targets."""
     n = t.num_rows
     want_ms1 = 1 in levels
     want_frag = any(level >= 2 for level in levels)
+    target_ids = t.column("target_id").to_pylist()
 
-    modseq = d["modified_sequence"]
-    charge_in = d["precursor_charge"]
-    pmz_in = d["precursor_mz"]
-    parsed: dict[str, Peptidoform] = {}
-
-    def pf(s: str) -> Peptidoform:
-        p = parsed.get(s)
-        if p is None:
-            p = parsed[s] = _peptidoform(s)
-        return p
+    # Each distinct sequence once, in order of first appearance.
+    modseq = t.column("modified_sequence")
+    present = np.asarray(pc.fill_null(pc.not_equal(modseq, ""), False).to_numpy(zero_copy_only=False), dtype=bool)
+    distinct = pc.unique(modseq.filter(pa.array(present))).to_pylist() if present.any() else []
+    peptide = np.full(n, -1, dtype=np.int64)
+    if distinct:
+        at = pc.index_in(modseq, value_set=pa.array(distinct, pa.string())).to_numpy(zero_copy_only=False)
+        peptide = np.where(present, np.nan_to_num(np.asarray(at, dtype=np.float64), nan=-1), -1).astype(np.int64)
+    charge_col = t.column("precursor_charge")
+    precursor_charge = charge_col.fill_null(-1).to_numpy().astype(np.int16)
+    # A charge below 1 is no charge (-1 here, null on disk). Until 2026-11-09
+    # charge 0 counted as one: its precursor m/z came out infinite and the
+    # query was never matched at MS2, with no word.
+    precursor_charge[precursor_charge < 1] = -1
+    has_charge = precursor_charge >= 1
 
     # Fragments are checked first and in target order, as the extractor did
     # before matching anything; they are the only errors raised before MS1's.
-    frag_targets: list[int] = []
+    frag = np.zeros(n, dtype=bool)
     if want_frag:
-        for i in range(n):
-            if not modseq[i]:
-                if not want_ms1:
+        if not want_ms1:
+            bad = np.flatnonzero(~present | ~has_charge)
+            if bad.size:
+                i = int(bad[0])
+                if not present[i]:
                     raise ValueError(
-                        f"target {d['target_id'][i]}: MS2 fragment extraction requires "
+                        f"target {target_ids[i]}: MS2 fragment extraction requires "
                         "modified_sequence (a bare-m/z target cannot define fragments)"
                     )
-                continue
-            if charge_in[i] is None:
-                if not want_ms1:
-                    raise ValueError(
-                        f"target {d['target_id'][i]}: MS2 extraction requires precursor_charge"
-                    )
-                continue
-            pf(modseq[i])
-            frag_targets.append(i)
+                raise ValueError(f"target {target_ids[i]}: MS2 extraction requires precursor_charge")
+        frag = present & has_charge
+    parsed = [_peptidoform(m) for m in distinct]
 
-    precursor_charge = np.array([-1 if z is None else int(z) for z in charge_in], dtype=np.int16)
-    pmz = np.array([np.nan if m is None else float(m) for m in pmz_in], dtype=np.float64)
+    pmz = t.column("precursor_mz").fill_null(np.nan).to_numpy().astype(np.float64)
     derived = np.zeros(n, dtype=bool)
     if derive_precursor_mz:
-        for i in range(n):
-            if pmz_in[i] is None and modseq[i] and charge_in[i] is not None:
-                pmz[i] = _precursor_mz(pf(modseq[i]), charge=int(charge_in[i]))
-                derived[i] = True
+        want = np.flatnonzero(np.isnan(pmz) & present & has_charge)
+        if want.size:
+            used = np.unique(peptide[want])
+            masses = peptide_masses([parsed[p] for p in used.tolist()]).numpy()
+            z = precursor_charge[want].astype(np.int64)
+            # precursor_mz's (mass + z·proton) / z, elementwise.
+            pmz[want] = (masses[np.searchsorted(used, peptide[want])] + z * PROTON_MASS) / z.astype(np.float64)
+            derived[want] = True
 
     rt_lo, rt_hi = _rt_bounds(t, rt_window)
-    scan_in = d["scan"]
-    assigned = np.array(
-        [-1 if (not assigned_scans_only or s is None) else int(s) for s in scan_in],
-        dtype=np.int64,
+    assigned = (
+        t.column("scan").fill_null(-1).to_numpy().astype(np.int64)
+        if assigned_scans_only
+        else np.full(n, -1, dtype=np.int64)
     )
 
-    isotopes = _isotopes(d, n, channels, pf) if want_ms1 else None
-    fragments = (
-        _fragments(d, n, frag_targets, precursor_charge, channels, pf) if want_frag else None
+    isotopes = (
+        isotope_channels(parsed, peptide, precursor_charge.astype(np.int64), pmz, channels,
+                         target_ids=target_ids)  # fmt: skip
+        if want_ms1
+        else None
     )
+    fragments = None
+    if want_frag:
+        # A target with no sequence or no charge has no fragment candidates,
+        # so it asks the library for nothing: until 2026-11-10 its precursor
+        # id was still asked, its library rows matched no candidate, and the
+        # whole compile was refused as "the library and the query describe
+        # different molecules".
+        key = np.where(frag, t.column("precursor_id").fill_null(-1).to_numpy().astype(np.int64), -1)
+        decoy = np.asarray(t.column("is_decoy").fill_null(False).to_numpy(zero_copy_only=False), dtype=bool)
+        fragments = fragment_channels(
+            parsed, np.where(frag, peptide, -1), precursor_charge.astype(np.int64), channels, fragment_abundance,
+            key=key, target_ids=target_ids, precursor_mz=pmz, decoy=decoy,
+            acquired=None if acquired_ranges is None else _query_ranges(acquired_ranges, pmz),
+        )  # fmt: skip
+        report = getattr(fragment_abundance, "report", None)
+        if isinstance(report, dict):  # the abundance source's report of this compile
+            report["no_fragment_candidates"] = int((~frag).sum())
     return QueryPlan(
         targets=t,
         levels=levels,
@@ -390,139 +793,5 @@ def compile_queries(
         isotopes=isotopes,
         fragments=fragments,
         settings=channels,
-    )
-
-
-def _isotopes(d: dict, n: int, settings: ChannelSettings, pf) -> Channels:
-    offsets_k = settings.offsets()
-    n_peaks = max(max(offsets_k) + 1, 1)
-    neutral: dict[str, tuple[torch.Tensor, np.ndarray]] = {}
-    envelopes: dict[tuple[str, int], tuple[np.ndarray, np.ndarray]] = {}
-    mz_l: list[np.ndarray] = []
-    z_l: list[np.ndarray] = []
-    k_l: list[np.ndarray] = []
-    ab_l: list[np.ndarray] = []
-    counts = np.zeros(n, dtype=np.int64)
-    for i in range(n):
-        modseq = d["modified_sequence"][i]
-        charge = d["precursor_charge"][i]
-        if modseq:
-            if settings.charge_range is not None:
-                charges = list(range(settings.charge_range[0], settings.charge_range[1] + 1))
-            elif charge is not None:
-                charges = [int(charge)]
-            else:
-                raise ValueError(
-                    f"target {d['target_id'][i]}: MS1 extraction needs a charge "
-                    "(charge_range or precursor_charge)"
-                )
-            for z in charges:
-                key = (modseq, z)
-                if key not in envelopes:
-                    # One envelope per peptide, put at each charge (what
-                    # peptide_envelope does at one charge).
-                    if modseq not in neutral:
-                        masses, ab_e = neutral_envelope(pf(modseq), n_peaks=n_peaks)
-                        neutral[modseq] = (masses, ab_e.numpy())
-                    masses, ab_np = neutral[modseq]
-                    envelopes[key] = (envelope_mz(masses, z).numpy(), ab_np)
-                mz_e, ab_e = envelopes[key]
-                mz = np.empty(len(offsets_k))
-                ab = np.full(len(offsets_k), np.nan, dtype=np.float32)
-                for j, k in enumerate(offsets_k):
-                    if 0 <= k < mz_e.size:
-                        mz[j] = mz_e[k]
-                        ab[j] = ab_e[k]
-                    else:
-                        mz[j] = mz_e[0] + k * ISOTOPE_MASS_DIFF / z
-                mz_l.append(mz)
-                z_l.append(np.full(len(offsets_k), z, np.int8))
-                k_l.append(np.array(offsets_k, np.int8))
-                ab_l.append(ab)
-                counts[i] += len(offsets_k)
-            continue
-        pmz = d["precursor_mz"][i]
-        if pmz is None:
-            raise ValueError(f"target {d['target_id'][i]}: needs modified_sequence or precursor_mz")
-        z = int(charge) if charge is not None else 1
-        ks = offsets_k if charge is not None else (0,)
-        mz_l.append(np.array([pmz + k * ISOTOPE_MASS_DIFF / z for k in ks], dtype=np.float64))
-        z_l.append(np.full(len(ks), z, np.int8))
-        k_l.append(np.array(ks, np.int8))
-        ab_l.append(np.full(len(ks), np.nan, np.float32))
-        counts[i] += len(ks)
-    offsets = np.zeros(n + 1, dtype=np.int64)
-    np.cumsum(counts, out=offsets[1:])
-    total = int(offsets[-1])
-
-    def cat(parts, dtype):
-        return np.concatenate(parts).astype(dtype) if parts else np.empty(0, dtype)
-
-    isotope = cat(k_l, np.int8)
-    return Channels(
-        kind=ISOTOPES,
-        offsets=offsets,
-        mz=cat(mz_l, np.float64),
-        precursor_charge=cat(z_l, np.int8),
-        isotope=isotope,
-        ion_type=np.full(total, -1, np.int8),
-        position=np.full(total, -1, np.int32),
-        fragment_charge=np.full(total, -1, np.int32),
-        loss=np.zeros(total, np.int16),
-        abundance=cat(ab_l, np.float32),
-        evidence_key=isotope.astype(np.int32),
-    )
-
-
-def _fragments(
-    d: dict,
-    n: int,
-    frag_targets: list[int],
-    precursor_charge: np.ndarray,
-    settings: ChannelSettings,
-    pf,
-) -> Channels:
-    # One ladder per distinct sequence; targets sharing a sequence share it.
-    seqs = list(dict.fromkeys(d["modified_sequence"][i] for i in frag_targets))
-    ladder = fragment_ladder_arrays_batch(
-        [pf(s) for s in seqs],
-        ion_types=settings.ion_types,
-        max_fragment_charge=settings.max_fragment_charge,
-        neutral_losses=settings.neutral_losses,
-    )
-    which = {s: k for k, s in enumerate(seqs)}
-    rows: list[np.ndarray] = []
-    counts = np.zeros(n, dtype=np.int64)
-    for i in frag_targets:
-        k = which[d["modified_sequence"][i]]
-        a, b = ladder.offsets[k], ladder.offsets[k + 1]
-        ceiling = min(settings.max_fragment_charge, int(precursor_charge[i]))
-        keep = a + np.flatnonzero(ladder.charge[a:b] <= ceiling)
-        rows.append(keep)
-        counts[i] = keep.size
-    take = np.concatenate(rows) if rows else np.empty(0, np.int64)
-    offsets = np.zeros(n + 1, dtype=np.int64)
-    np.cumsum(counts, out=offsets[1:])
-    query = np.repeat(np.arange(n, dtype=np.int64), counts)
-    ion_type = ladder.ion_type[take]
-    position = ladder.position[take]
-    # Rank of (ion type, position) within each query: one bond seen at two
-    # charges or with a loss is one piece of evidence.
-    bond = (query << 24) | (ion_type.astype(np.int64) << 16) | position.astype(np.int64)
-    distinct, key = np.unique(bond, return_inverse=True)
-    first = np.searchsorted(distinct, np.arange(n, dtype=np.int64) << 24)
-    evidence = (key - first[query]).astype(np.int32)
-    return Channels(
-        kind=FRAGMENTS,
-        offsets=offsets,
-        mz=ladder.mz[take],
-        precursor_charge=np.repeat(precursor_charge.astype(np.int8), counts),
-        isotope=np.zeros(take.size, np.int8),
-        ion_type=ion_type,
-        position=position,
-        fragment_charge=ladder.charge[take],
-        loss=ladder.loss[take],
-        abundance=np.full(take.size, np.nan, np.float32),
-        evidence_key=evidence,
-        loss_ids=ladder.loss_ids,
+        fragment_abundance=dict(fragment_abundance.describe()),
     )

@@ -20,7 +20,20 @@ from constellation.core.io.schemas import register_schema
 
 #: 2 (2026-11-04): the vocabulary renames (ion → channel, peak → point).
 #: 3 (2026-11-05): ``is_decoy`` on queries and the query summary.
-SWEEP_SCHEMA_VERSION: int = 3
+#: 4 (2026-11-07): channel abundance is a share of the group's whole modelled
+#: distribution and channels may be a top-N selection; the scan ledger
+#: carries each scan's TIC and injection time; the cell view
+#: (:data:`SWEEP_CELL_TABLE`).
+#: 5 (2026-11-09): ``decoy_set`` on queries and the query summary; ``source_query`` on queries.
+#: 6 (2026-11-10): the scan ledger carries each scan's acquired m/z range and
+#: its parent scan; a cell outside its scan's range is not zero-filled.
+#: 7 (2026-11-11): the scan ledger carries each scan's stored point count and
+#: whether the sweep read it; a scan read with no points is a slot of zeros
+#: (it was a gap). It also carries each scan's injection time imputed or not,
+#: its intensity floor and where that came from, its centroider, and the
+#: ranges of a scan acquired over several (a cell between them is not
+#: acquired).
+SWEEP_SCHEMA_VERSION: int = 7
 
 
 def _meta(name: str) -> dict[bytes, bytes]:
@@ -33,6 +46,10 @@ def _meta(name: str) -> dict[bytes, bytes]:
 SWEEP_QUERY_TABLE: pa.Schema = pa.schema(
     [
         pa.field("query", pa.int32(), nullable=False),
+        # The query's number in the plan this one was taken from
+        # (``QueryPlan.take``), which outputs name it by; ``query`` for a
+        # whole plan.
+        pa.field("source_query", pa.int32(), nullable=False),
         pa.field("target_id", pa.int64(), nullable=False),
         pa.field("modified_sequence", pa.string(), nullable=True),
         pa.field("precursor_charge", pa.int8(), nullable=True),
@@ -49,6 +66,8 @@ SWEEP_QUERY_TABLE: pa.Schema = pa.schema(
         pa.field("peptide_id", pa.int64(), nullable=True),
         # The target's decoy flag; null where its source did not say.
         pa.field("is_decoy", pa.bool_(), nullable=True),
+        # The decoy's set (`XIC_TARGET_TABLE.decoy_set`); null for a target.
+        pa.field("decoy_set", pa.int16(), nullable=True),
     ],
     metadata=_meta("SweepQuery"),
 )
@@ -72,7 +91,7 @@ SWEEP_CHANNEL_TABLE: pa.Schema = pa.schema(
         pa.field("abundance", pa.float32(), nullable=True),
         # What a match counts as evidence for: the isotope, or the rank of
         # the fragment's (ion type, position) within the query, so that one
-        # bond seen at two charges counts once.
+        # fragment ion seen at two charges or with a loss counts once.
         pa.field("evidence_key", pa.int32(), nullable=False),
     ],
     metadata=_meta("SweepChannel"),
@@ -87,6 +106,36 @@ SWEEP_SCAN_TABLE: pa.Schema = pa.schema(
         pa.field("isolation_lower", pa.float64(), nullable=True),
         pa.field("isolation_upper", pa.float64(), nullable=True),
         pa.field("n_points", pa.int32(), nullable=False),
+        # The scan's total ion current and ion injection time (ms), from the
+        # bundle's scan metadata; null where it records none.
+        pa.field("tic", pa.float64(), nullable=True),
+        pa.field("iit", pa.float64(), nullable=True),
+        # The m/z range the scan acquired, from the bundle's scan metadata;
+        # null where it records none.
+        pa.field("scan_window_lower", pa.float64(), nullable=True),
+        pa.field("scan_window_upper", pa.float64(), nullable=True),
+        # The scan one level down it was taken from (recorded, or derived:
+        # ``acquisition_structure.parent_scans``); null for none.
+        pa.field("parent_scan", pa.int32(), nullable=True),
+        # The points the bundle holds for the scan (scan metadata's
+        # ``peak_count``); null where it does not say.
+        pa.field("peak_count", pa.int64(), nullable=True),
+        # Whether the sweep read the scan (inside its scan or RT range).
+        pa.field("read", pa.bool_(), nullable=False),
+        # Whether ``iit`` was estimated from the TIC, not recorded.
+        pa.field("iit_imputed", pa.bool_(), nullable=False),
+        # The scan's lowest stored intensity; null where unknown. Its source:
+        # 0 none, 1 recorded in the bundle, 2 found by the map.
+        pa.field("intensity_floor", pa.float64(), nullable=True),
+        pa.field("floor_source", pa.int8(), nullable=False),
+        # What made the scan's peaks (scan metadata's ``centroider``).
+        pa.field("centroider", pa.string(), nullable=True),
+        # Every range of a scan acquired over several; null for one range.
+        pa.field(
+            "scan_windows",
+            pa.list_(pa.struct([pa.field("lower", pa.float64()), pa.field("upper", pa.float64())])),
+            nullable=True,
+        ),
     ],
     metadata=_meta("SweepScan"),
 )
@@ -158,6 +207,8 @@ SWEEP_QUERY_SUMMARY_TABLE: pa.Schema = pa.schema(
         pa.field("precursor_charge", pa.int8(), nullable=True),
         # Null where the target's source did not say (a decoy rate needs it).
         pa.field("is_decoy", pa.bool_(), nullable=True),
+        # Which set a decoy belongs to; which sets compete is FDR's choice.
+        pa.field("decoy_set", pa.int16(), nullable=True),
         # The evidence gate's verdict; null without a gate.
         pa.field("gate_applicable", pa.bool_(), nullable=True),
         pa.field("passed", pa.bool_(), nullable=True),
@@ -165,7 +216,7 @@ SWEEP_QUERY_SUMMARY_TABLE: pa.Schema = pa.schema(
         pa.field("longest_run", pa.int32(), nullable=True),
         pa.field("best_scan", pa.int32(), nullable=True),
         pa.field("best_rt", pa.float64(), nullable=True),
-        # Distinct bonds (or isotopes) at the best scan.
+        # Distinct fragment ions (or isotopes) at the best scan.
         pa.field("best_n_keys", pa.int32(), nullable=True),
         # Scans each level could have matched it in, and cells matched.
         pa.field("n_eligible_ms1", pa.int32(), nullable=False),
@@ -206,7 +257,40 @@ SWEEP_POINT_CLAIM_TABLE: pa.Schema = pa.schema(
 )
 
 
+# The cell view a reducer reads (`QueryBatch.cells`): one row per match of a
+# cell, and one per eligible cell with none (`matched` false: intensity 0,
+# m/z and errors NaN). Errors are signed observed − theoretical.
+SWEEP_CELL_TABLE: pa.Schema = pa.schema(
+    [
+        pa.field("query", pa.int32(), nullable=False),
+        pa.field("level", pa.int8(), nullable=False),
+        pa.field("scan", pa.int32(), nullable=False),
+        pa.field("rt", pa.float64(), nullable=False),
+        pa.field("tic", pa.float64(), nullable=True),
+        pa.field("iit", pa.float64(), nullable=True),
+        pa.field("channel", pa.int32(), nullable=False),
+        pa.field("precursor_charge", pa.int8(), nullable=False),
+        pa.field("isotope", pa.int8(), nullable=True),
+        pa.field("ion_type", pa.int8(), nullable=True),
+        pa.field("position", pa.int32(), nullable=True),
+        pa.field("fragment_charge", pa.int32(), nullable=True),
+        pa.field("loss_id", pa.string(), nullable=True),
+        pa.field("abundance", pa.float32(), nullable=True),
+        pa.field("evidence_key", pa.int32(), nullable=False),
+        pa.field("mz_theoretical", pa.float64(), nullable=False),
+        pa.field("matched", pa.bool_(), nullable=False),
+        pa.field("point_index", pa.int32(), nullable=True),
+        pa.field("n_points", pa.int32(), nullable=False),
+        pa.field("mz_observed", pa.float64(), nullable=False),
+        pa.field("intensity", pa.float64(), nullable=False),
+        pa.field("mz_error_da", pa.float64(), nullable=False),
+        pa.field("mz_error_ppm", pa.float64(), nullable=False),
+    ],
+    metadata=_meta("SweepCell"),
+)
+
 register_schema("SweepQuery", SWEEP_QUERY_TABLE)
+register_schema("SweepCell", SWEEP_CELL_TABLE)
 register_schema("SweepChannel", SWEEP_CHANNEL_TABLE)
 register_schema("SweepScan", SWEEP_SCAN_TABLE)
 register_schema("SweepMatch", SWEEP_MATCH_TABLE)
@@ -217,6 +301,7 @@ register_schema("SweepPointClaim", SWEEP_POINT_CLAIM_TABLE)
 
 __all__ = [
     "SWEEP_SCHEMA_VERSION",
+    "SWEEP_CELL_TABLE",
     "SWEEP_QUERY_TABLE",
     "SWEEP_CHANNEL_TABLE",
     "SWEEP_SCAN_TABLE",

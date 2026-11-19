@@ -2,25 +2,39 @@
 
 The sweep's map reads scans and writes matches; once it is done, each
 query's matches are complete, whichever scans (and workers) they came
-from, and a :class:`Reducer` turns a :class:`QueryBatch` of them into a
-table. This is the hook the scorer plugs into. A reducer that needs to
-know which cells could have matched but did not (to zero-fill a trace,
-or to count a non-detection) asks :meth:`QueryBatch.eligible`, which uses
-the same schedule the map did.
+from, and a :class:`Reducer` turns a :class:`QueryBatch` of them into one
+table or several. This is the hook the scorer plugs into. What a reducer
+reads: :meth:`QueryBatch.cells`, every cell a query could have matched in
+(its channels in each scan it was eligible for and that acquired them)
+with what matched there, each channel's identity and abundance, and each
+scan's time, TIC and injection time; :meth:`QueryBatch.dense`, the same
+cells as padded ``[queries, scans, channels]`` tensors with masks, each
+MS2 scan linked to its parent MS1 scan (``sweep.dense``);
+:meth:`QueryBatch.eligible` for the (scan, query) pairs alone, from the
+same schedule the map used.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from collections.abc import Mapping
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Protocol
 
 import numpy as np
 import pyarrow as pa
 
 from constellation.massspec.sweep.evidence import Decision, Evidence
-from constellation.massspec.sweep.queries import QueryPlan
-from constellation.massspec.sweep.schedule import isolation_groups, pair_eligible, ragged_arange
+from constellation.massspec.sweep.queries import Channels, QueryPlan
+from constellation.massspec.sweep.schedule import (
+    WindowIndex,
+    eligible_pairs,
+    order_by,
+    pair_eligible,
+    ragged_arange,
+    window_index,
+)
 from constellation.massspec.sweep.schemas import (
+    SWEEP_CELL_TABLE,
     SWEEP_MATCH_TABLE,
     SWEEP_QUERY_SUMMARY_TABLE,
     SWEEP_SCAN_TABLE,
@@ -29,7 +43,32 @@ from constellation.massspec.sweep.schemas import (
 if TYPE_CHECKING:
     from constellation.massspec.sweep.engine import SweepSettings
 
-__all__ = ["Ledger", "Matches", "QueryBatch", "Reducer", "QuerySummaryReducer"]
+__all__ = ["Cells", "Ledger", "Matches", "QueryBatch", "Reducer", "QuerySummaryReducer",
+           "FLOOR_NONE", "FLOOR_RECORDED", "FLOOR_MAP", "gaps_from_windows"]
+
+#: Where a scan's floor came from (``Ledger.floor_source``).
+FLOOR_NONE, FLOOR_RECORDED, FLOOR_MAP = 0, 1, 2
+
+
+def gaps_from_windows(windows: list) -> tuple[np.ndarray | None, np.ndarray, np.ndarray]:
+    """``Ledger`` gaps (offsets, lower, upper) from each scan's list of
+    ``(lower, upper)`` ranges (None, or a list of one, for a scan of one
+    range): None offsets when no scan has several."""
+    if not any(w is not None and len(w) > 1 for w in windows):
+        return None, np.empty(0), np.empty(0)
+    offsets = [0]
+    lower: list[float] = []
+    upper: list[float] = []
+    for w in windows:
+        if w is not None and len(w) > 1:
+            ranges = sorted((float(r["lower"] if isinstance(r, dict) else r[0]),
+                             float(r["upper"] if isinstance(r, dict) else r[1])) for r in w)  # fmt: skip
+            for (_, hi), (lo, _) in zip(ranges[:-1], ranges[1:]):
+                if lo > hi:
+                    lower.append(hi)
+                    upper.append(lo)
+        offsets.append(len(lower))
+    return np.asarray(offsets, np.int64), np.asarray(lower, np.float64), np.asarray(upper, np.float64)
 
 
 @dataclass(frozen=True)
@@ -42,24 +81,166 @@ class Ledger:
     lower: np.ndarray  # float64, NaN without bounds
     upper: np.ndarray
     n_points: np.ndarray  # int64
+    #: Each scan's total ion current and ion injection time (ms), NaN where
+    #: the bundle records none (and for a table of points).
+    tic: np.ndarray | None = None
+    iit: np.ndarray | None = None
+    #: Each scan's acquired m/z range (``scan_window_lower/upper`` of the
+    #: bundle's scan metadata), NaN where it records none: a channel outside
+    #: it was never measured, which is not the same as measured and empty.
+    scan_lower: np.ndarray | None = None
+    scan_upper: np.ndarray | None = None
+    #: The ledger row of the scan one level down each scan was taken from
+    #: (``acquisition_structure.parent_scans``), -1 for none.
+    parent: np.ndarray | None = None
+    #: How many points the bundle holds for each scan (scan metadata's
+    #: ``peak_count``), -1 where it does not say; and whether the sweep read
+    #: the scan (inside its ``scan_range`` / ``rt_range``). A scan read and
+    #: holding no points was measured and found nothing, so it is a slot of
+    #: zeros on its queries' axes; one not read is no slot (review V3).
+    peak_count: np.ndarray | None = None
+    read: np.ndarray | None = None
+    #: Which injection times were estimated, not recorded
+    #: (``acquisition_structure.impute_injection_times``).
+    iit_imputed: np.ndarray | None = None
+    #: Each scan's lowest stored intensity (NaN unknown), and where it came
+    #: from: :data:`FLOOR_NONE`, :data:`FLOOR_RECORDED` (scan metadata's
+    #: ``intensity_floor``) or :data:`FLOOR_MAP` (found by the map in the
+    #: points it read whole).
+    floor: np.ndarray | None = None
+    floor_source: np.ndarray | None = None
+    #: What made each scan's peaks, as a code into ``centroiders`` (-1 not
+    #: recorded): scan metadata's ``centroider``.
+    centroider: np.ndarray | None = None
+    centroiders: tuple[str, ...] = ()
+    #: The gaps of scans acquired over several ranges, ragged: scan ``i``'s
+    #: gaps are ``gap_lower/upper[gap_offsets[i]:gap_offsets[i + 1]]``, open
+    #: intervals between its ranges (None when no scan has several).
+    gap_offsets: np.ndarray | None = None
+    gap_lower: np.ndarray | None = None
+    gap_upper: np.ndarray | None = None
+    #: Built on first use: each level's WindowIndex (eligibility is
+    #: decided on it at every call, so it is built once, not regrouped).
+    _cache: dict = field(default_factory=dict, compare=False, repr=False)
+
+    def __post_init__(self) -> None:
+        for name in ("tic", "iit", "scan_lower", "scan_upper"):
+            if getattr(self, name) is None:
+                object.__setattr__(self, name, np.full(self.scan.size, np.nan))
+        if self.parent is None:
+            object.__setattr__(self, "parent", np.full(self.scan.size, -1, np.int64))
+        if self.peak_count is None:
+            object.__setattr__(self, "peak_count", np.full(self.scan.size, -1, np.int64))
+        if self.read is None:
+            object.__setattr__(self, "read", np.ones(self.scan.size, bool))
+        if self.iit_imputed is None:
+            object.__setattr__(self, "iit_imputed", np.zeros(self.scan.size, bool))
+        if self.floor is None:
+            object.__setattr__(self, "floor", np.full(self.scan.size, np.nan))
+        if self.floor_source is None:
+            source = np.where(np.isnan(self.floor), FLOOR_NONE, FLOOR_RECORDED).astype(np.int8)
+            object.__setattr__(self, "floor_source", source)
+        if self.centroider is None:
+            object.__setattr__(self, "centroider", np.full(self.scan.size, -1, np.int16))
+
+    @property
+    def range_known(self) -> np.ndarray:
+        """Whether each scan records the m/z range it acquired (one that
+        does not counts as having acquired every m/z)."""
+        return ~(np.isnan(self.scan_lower) | np.isnan(self.scan_upper))
+
+    def fill_floor(self, rows: np.ndarray, floor: np.ndarray) -> None:
+        """Floors the map found (``FLOOR_MAP``) for scans with none recorded."""
+        rows = np.asarray(rows, np.int64)
+        todo = self.floor_source[rows] == FLOOR_NONE
+        self.floor[rows[todo]] = np.asarray(floor, np.float64)[todo]
+        self.floor_source[rows[todo]] = FLOOR_MAP
+
+    def in_gap(self, rows: np.ndarray, mz: np.ndarray) -> np.ndarray:
+        """Whether each m/z falls between two of its scan's (``rows``)
+        acquired ranges: never measured, though inside the envelope."""
+        rows = np.asarray(rows, np.int64)
+        mz = np.asarray(mz, np.float64)
+        out = np.zeros(mz.shape, bool)
+        if self.gap_offsets is None or mz.size == 0:
+            return out
+        flat_rows = np.broadcast_to(rows, mz.shape).reshape(-1)
+        flat_mz = mz.reshape(-1)
+        count = self.gap_offsets[flat_rows + 1] - self.gap_offsets[flat_rows]
+        has = np.flatnonzero(count > 0)
+        if has.size == 0:
+            return out
+        n = count[has]
+        element = np.repeat(has, n)
+        gap = np.repeat(self.gap_offsets[flat_rows[has]], n) + ragged_arange(np.zeros(has.size, np.int64), n)
+        inside = (flat_mz[element] > self.gap_lower[gap]) & (flat_mz[element] < self.gap_upper[gap])
+        hit = np.zeros(flat_mz.size, bool)
+        np.logical_or.at(hit, element[inside], True)
+        return hit.reshape(mz.shape)
+
+    @property
+    def present(self) -> np.ndarray:
+        """Each scan can be a slot: it has points, or it was read and holds
+        none (an empty scan, a measured zero). Until 2026-11-11 only scans
+        with points were, so an empty scan was a gap in every trace and an
+        MS2 slot whose parent was empty had none."""
+        return (self.n_points > 0) | (self.read & (self.peak_count == 0))
 
     @property
     def n(self) -> int:
         return int(self.scan.size)
 
+    def window_index(self, level: int) -> WindowIndex:
+        """The level's scans that can be slots (:attr:`present`) and have a
+        time, by isolation window (MS1 as one unbounded window). Keyed by
+        the points the map has recorded, so an index is never used before
+        they are all in."""
+        present = self.present
+        key = ("windows", int(level), int(self.n_points.sum()), int(present.sum()), self.n)
+        found = self._cache.get(key)
+        if found is None:
+            found = window_index(self.scan, self.level, self.rt, self.lower, self.upper, present,
+                                 int(level), gate=level > 1)  # fmt: skip
+            self._cache[key] = found
+        return found
+
+    def _by_scan(self) -> np.ndarray:
+        """The ledger rows sorted by scan number, built once (every search
+        by scan number sorted the whole ledger again; review V7)."""
+        found = self._cache.get("by_scan")
+        if found is None:
+            found = np.argsort(self.scan, kind="stable")
+            self._cache["by_scan"] = found
+        return found
+
+    def scan_rows(self, scans: np.ndarray) -> np.ndarray:
+        """Ledger row of each scan number, -1 for one not in the ledger or
+        negative (no scan)."""
+        scans = np.asarray(scans, dtype=np.int64)
+        by = self._by_scan()
+        pos = np.searchsorted(self.scan[by], scans)
+        at = by[np.minimum(pos, max(by.size - 1, 0))] if by.size else np.zeros(scans.size, np.int64)
+        found = (scans >= 0) & (pos < by.size) & (self.scan[at] == scans) if by.size else np.zeros(scans.size, bool)
+        return np.where(found, at, -1).astype(np.int64)
+
     def order(self) -> np.ndarray:
         """Each scan's rank by (retention time, scan number): the order a
         query's rows come in."""
-        rank = np.empty(self.n, dtype=np.int64)
-        rank[np.lexsort((self.scan, self.rt))] = np.arange(self.n, dtype=np.int64)
-        return rank
+        found = self._cache.get("order")
+        if found is None:
+            found = np.empty(self.n, dtype=np.int64)
+            found[np.lexsort((self.scan, self.rt))] = np.arange(self.n, dtype=np.int64)
+            found.setflags(write=False)
+            self._cache["order"] = found
+        return found
 
     def rows_of(self, scans: np.ndarray) -> np.ndarray:
         """Ledger rows of scan numbers (all of which must be in it)."""
-        by = np.argsort(self.scan, kind="stable")
+        by = self._by_scan()
         return by[np.searchsorted(self.scan[by], scans)]
 
     def table(self) -> pa.Table:
+        parent = np.where(self.parent >= 0, self.scan[np.maximum(self.parent, 0)], -1) if self.n else self.parent
         return pa.table(
             {
                 "scan": pa.array(self.scan.astype(np.int32)),
@@ -68,9 +249,51 @@ class Ledger:
                 "isolation_lower": pa.array(self.lower, mask=np.isnan(self.lower)),
                 "isolation_upper": pa.array(self.upper, mask=np.isnan(self.upper)),
                 "n_points": pa.array(self.n_points.astype(np.int32)),
+                "tic": pa.array(self.tic, mask=np.isnan(self.tic)),
+                "iit": pa.array(self.iit, mask=np.isnan(self.iit)),
+                "scan_window_lower": pa.array(self.scan_lower, mask=np.isnan(self.scan_lower)),
+                "scan_window_upper": pa.array(self.scan_upper, mask=np.isnan(self.scan_upper)),
+                "parent_scan": pa.array(parent.astype(np.int32), mask=parent < 0),
+                "peak_count": pa.array(self.peak_count.astype(np.int64), mask=self.peak_count < 0),
+                "read": pa.array(self.read.astype(bool)),
+                "iit_imputed": pa.array(self.iit_imputed.astype(bool)),
+                "intensity_floor": pa.array(self.floor, mask=np.isnan(self.floor)),
+                "floor_source": pa.array(self.floor_source.astype(np.int8)),
+                "centroider": pa.array(
+                    [self.centroiders[c] if c >= 0 else None for c in self.centroider.tolist()], pa.string()
+                ),
+                "scan_windows": self._windows_column(),
             },
             schema=SWEEP_SCAN_TABLE,
         )
+
+    def _windows_column(self) -> pa.Array:
+        """Each scan's ranges when it has several (null otherwise), from its
+        envelope and gaps."""
+        windows_type = SWEEP_SCAN_TABLE.field("scan_windows").type
+        if self.gap_offsets is None:
+            return pa.nulls(self.n, windows_type)
+        out = []
+        for i in range(self.n):
+            a, b = int(self.gap_offsets[i]), int(self.gap_offsets[i + 1])
+            if a == b:
+                out.append(None)
+                continue
+            edges = [self.scan_lower[i], *np.ravel(np.stack([self.gap_lower[a:b], self.gap_upper[a:b]], 1)),
+                     self.scan_upper[i]]  # fmt: skip
+            out.append([{"lower": float(lo), "upper": float(hi)} for lo, hi in zip(edges[0::2], edges[1::2])])
+        return pa.array(out, windows_type)
+
+    def acquired(self, rows: np.ndarray, mz: np.ndarray) -> np.ndarray:
+        """Whether each m/z lies inside its scan's (ledger ``rows``)
+        acquired range, inclusive, and not between two of its ranges; a
+        scan with no recorded range counts as having acquired everything
+        (:attr:`range_known` says which do)."""
+        lo, hi = self.scan_lower[rows], self.scan_upper[rows]
+        inside = ~((mz < lo) | (mz > hi))
+        if self.gap_offsets is not None:
+            inside &= ~self.in_gap(rows, mz)
+        return inside
 
 
 _MATCH_FIELDS = ("query", "level", "scan", "channel", "point_index", "mz", "intensity", "n_points")
@@ -116,7 +339,7 @@ class Matches:
     def sorted(self, scan_order: np.ndarray) -> Matches:
         """Sorted by (query, level, scan order, channel, point); ``scan_order``
         is each match's scan's rank."""
-        by = np.lexsort((self.point_index, self.channel, scan_order, self.level, self.query))
+        by = order_by(self.query, self.level, scan_order, self.channel, self.point_index)
         return self.take(by)
 
     def table(self) -> pa.Table:
@@ -156,59 +379,80 @@ class Matches:
 
 def _eligible_ranges(plan: QueryPlan, s: Ledger, level: int, queries: np.ndarray):
     """The (scan, query) pairs ``level`` could match ``queries`` in, as
-    ranges: per window group of the level's scans with points, the group's
-    queries, its ledger rows in (retention time, scan) order, and for each
-    query the first of those rows inside its interval and how many are. A
-    query with an assigned scan (fragments) has that one row or none. So
-    the pairs are never built as a queries × scans product: what is built
-    is only what is eligible, and counting needs nothing built at all.
+    ranges: the level's ledger rows by window and (retention time, scan)
+    (:meth:`Ledger.window_index`), and for each (window, query) pair its
+    query, the first of those rows inside its interval and how many are.
+    A query with an assigned scan (fragments) has that one row or none.
+    So the pairs are never built as a queries × scans product: what is
+    built is only what is eligible, and counting needs nothing built at
+    all. Until 2026-11-07 the windows were regrouped at every call, which
+    cost windows × scans (5.4 s a call on a 100,000-scan DDA run).
 
-    The interval test is :func:`pair_eligible`'s, inclusive at both ends:
-    on rows sorted by time, ``searchsorted`` left of the lower bound and
-    right of the upper one take exactly the rows with ``lo <= rt <= hi``
-    (bounds are never NaN; a scan without a time sorts last and is never
-    inside)."""
+    The interval test is :func:`pair_eligible`'s, inclusive at both ends
+    (bounds are never NaN; a scan without a time is not in the index)."""
     channels = plan.channels_for_level(level)
     if channels is None or queries.size == 0:
         return
     queries = queries[channels.counts()[queries] > 0]
-    rows = np.flatnonzero((s.level == level) & (s.n_points > 0))
-    groups = isolation_groups(queries, plan.precursor_mz, s.lower[rows], s.upper[rows], rows, gate=level > 1)
-    for g in groups:
-        r = g.rows[np.lexsort((s.scan[g.rows], s.rt[g.rows]))]
-        rt = s.rt[r]
-        q = g.queries
-        start = np.searchsorted(rt, plan.rt_lo[q], side="left").astype(np.int64)
-        stop = np.searchsorted(rt, plan.rt_hi[q], side="right").astype(np.int64)
-        count = np.maximum(stop - start, 0)
-        if level > 1:
-            assigned = plan.assigned_scan[q]
-            fixed = np.flatnonzero(assigned >= 0)
-            if fixed.size:
-                scans = s.scan[r]
-                by = np.argsort(scans, kind="stable")
-                pos = np.searchsorted(scans[by], assigned[fixed])
-                at = by[np.minimum(pos, by.size - 1)]
-                found = (pos < by.size) & (scans[at] == assigned[fixed])
-                inside = (start[fixed] <= at) & (at < stop[fixed])
-                start[fixed] = at
-                count[fixed] = (found & inside).astype(np.int64)
-        yield q, r, start, count
+    index = s.window_index(level)
+    fragments = level > 1
+    assigned = plan.assigned_scan if fragments else None
+    scan_rows = s.scan_rows(plan.assigned_scan) if fragments and (plan.assigned_scan >= 0).any() else None
+    q, start, count = eligible_pairs(index, queries, plan.precursor_mz, plan.rt_lo, plan.rt_hi, assigned,
+                                     gate=fragments, scan_rows=scan_rows)  # fmt: skip
+    if q.size:
+        yield q, index.rows, start, count
+
+
+#: The most (window, query) pairs :func:`eligible_counts` builds at once.
+PAIR_BUDGET = 1 << 22
 
 
 def eligible_counts(plan: QueryPlan, s: Ledger, level: int, queries: np.ndarray) -> np.ndarray:
     """Per query of ``queries`` (ascending), how many (scan, query) pairs
-    ``level`` could match it in, without building them."""
+    ``level`` could match it in, without building them. The (window,
+    query) pairs the count is made from are built for chunks of queries of
+    at most about :data:`PAIR_BUDGET` pairs: on a DDA run every scan is a
+    window of its own, and building them for every query at once was
+    killed at 10.3 GB (until 2026-11-09)."""
     out = np.zeros(queries.size, np.int64)
-    for q, _, _, count in _eligible_ranges(plan, s, level, queries):
-        np.add.at(out, np.searchsorted(queries, q), count)
+    if queries.size == 0 or plan.channels_for_level(level) is None:
+        return out
+    windows = _windows_per_query(plan, s, level, queries)
+    cum = np.cumsum(np.maximum(windows, 1))
+    edges = [0]
+    while edges[-1] < queries.size:
+        base = cum[edges[-1] - 1] if edges[-1] else 0
+        edges.append(max(int(np.searchsorted(cum, base + PAIR_BUDGET, side="right")), edges[-1] + 1))
+    for a, b in zip(edges[:-1], edges[1:], strict=True):
+        chunk = queries[a:b]
+        for q, _, _, count in _eligible_ranges(plan, s, level, chunk):
+            out[a:b] += np.bincount(np.searchsorted(chunk, q), weights=count, minlength=chunk.size).astype(np.int64)
     return out
+
+
+def _windows_per_query(plan: QueryPlan, s: Ledger, level: int, queries: np.ndarray) -> np.ndarray:
+    """How many of ``level``'s windows each query falls in (what building
+    its (window, query) pairs costs), counted from the windows' sorted
+    bounds alone."""
+    index = s.window_index(level)
+    if level == 1:
+        return np.full(queries.size, index.n_windows, np.int64)
+    free = int(index.unbounded.sum())
+    lower = np.sort(index.lower[~index.unbounded])
+    upper = np.sort(index.upper[~index.unbounded])
+    pmz = plan.precursor_mz[queries]
+    finite = ~np.isnan(pmz)
+    inside = np.searchsorted(lower, pmz, side="right") - np.searchsorted(upper, pmz, side="left")
+    return np.where(finite, inside, lower.size).astype(np.int64) + free
 
 
 @dataclass(frozen=True)
 class QueryBatch:
-    """A contiguous range of queries and everything the sweep matched for
-    them, sorted by (query, level, scan order, channel, point)."""
+    """Queries, ascending, and everything the sweep matched for them, sorted
+    by (query, level, scan order, channel, point). Its plan may be one
+    taken for the batch (``QueryPlan.take``): the queries are then that
+    plan's, and an output names them by ``plan.global_query``."""
 
     plan: QueryPlan
     queries: np.ndarray  # the batch's queries, ascending
@@ -222,6 +466,14 @@ class QueryBatch:
     shared: np.ndarray | None = None
     #: The gate's verdict per query; with a gate.
     decision: Decision | None = None
+    #: Whether the sweep sized this batch by its cells (some reducer
+    #: declares ``zero_fills``), as a dense or filled view needs: without
+    #: it a bucket is sized by matches alone and its dense views can be
+    #: many times larger (5× in a test; review V6).
+    sized_for_cells: bool = True
+    #: Built on first use (not copied by ``replace``): facts about the
+    #: matches a dense view asks again at every call.
+    _cache: dict = field(default_factory=dict, init=False, compare=False, repr=False)
 
     def passing(self) -> QueryBatch:
         """The batch narrowed to the queries the gate passed (all of them
@@ -270,7 +522,7 @@ class QueryBatch:
             return np.empty(0, np.int64), np.empty(0, np.int64)
         q = np.concatenate(q_parts)
         r = np.concatenate(r_parts)
-        by = np.lexsort((self.scan_order[r], q))
+        by = order_by(q, self.scan_order[r])
         return q[by], r[by]
 
     def eligible_counts(self, level: int) -> np.ndarray:
@@ -278,28 +530,318 @@ class QueryBatch:
         could match it in: the sizes of :meth:`eligible`, without building it."""
         return eligible_counts(self.plan, self.scans, level, self.queries)
 
+    def dense(self, level: int, *, queries: np.ndarray | None = None, dtype=None):
+        """The batch's queries (or ``queries``, an ascending subset) at
+        ``level`` as padded ``[queries, scans, channels]`` tensors with
+        masks (``sweep.dense.Dense``): the same cells as :meth:`cells`, laid
+        out for a scorer. A reducer that builds it declares ``zero_fills``,
+        so buckets are sized by the cells it holds; :meth:`dense_chunks`
+        cuts a batch into runs of queries under a budget."""
+        import torch
+
+        from constellation.massspec.sweep.dense import dense_view
+
+        self._check_sized_for_cells("dense")
+        return dense_view(self, level, queries=queries, dtype=torch.float32 if dtype is None else dtype)
+
+    def _check_sized_for_cells(self, what: str) -> None:
+        if not self.sized_for_cells:
+            raise ValueError(
+                f"QueryBatch.{what}() builds every cell, but no reducer of this sweep declares zero_fills, "
+                "so its buckets were sized by matches alone: set zero_fills = True on the reducer that builds it"
+            )
+
+    def _match_rows(self, queries: np.ndarray, level: int) -> np.ndarray:
+        """Rows of ``matches`` of ``queries`` (ascending) at ``level``: the
+        matches are sorted by (query, level, ...), so each query's at a
+        level is one range, found by a search."""
+        m = self.matches
+        if m.n == 0 or queries.size == 0:
+            return np.empty(0, np.int64)
+        ordered = self._cache.get("matches_by_query")
+        if ordered is None:
+            ordered = self._cache["matches_by_query"] = bool((np.diff(m.query) >= 0).all())
+        if not ordered:  # not sorted: the general form
+            return np.flatnonzero((m.level == level) & np.isin(m.query, queries))
+        lo = np.searchsorted(m.query, queries, side="left")
+        hi = np.searchsorted(m.query, queries, side="right")
+        rows = np.repeat(lo, hi - lo) + ragged_arange(np.zeros(lo.size, np.int64), hi - lo)
+        return rows[m.level[rows] == level]
+
+    def dense_chunks(self, max_cells: int, levels=None):
+        """The batch's queries in contiguous ascending runs whose dense views
+        (padded, summed over ``levels``) hold at most ``max_cells`` cells
+        each (``sweep.dense.dense_chunks``)."""
+        from constellation.massspec.sweep.dense import dense_chunks
+
+        self._check_sized_for_cells("dense_chunks")
+        return dense_chunks(self, max_cells, levels)
+
     def eligible_cells(self, level: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """(query, ledger row, channel) of every eligible cell, in output
-        order: query, scan order, channel."""
+        """(query, ledger row, channel) of every eligible cell its scan
+        acquired, in output order: query, scan order, channel. A cell whose
+        channel lies outside its scan's acquired m/z range was never
+        measured, so it is not a cell to fill with a zero (until
+        2026-11-10 it was: 31% of the MS1 cells at charges 1–4 of a
+        350–1250 scan); one with no recorded range counts as acquired."""
         q, r = self.eligible(level)
+        return self._acquired_cells(level, q, r)
+
+    def _acquired_cells(self, level: int, q: np.ndarray, r: np.ndarray):
         channels = self.plan.channels_for_level(level)
         n = channels.counts()[q]
         channel = ragged_arange(np.zeros(q.size, np.int64), n)
-        return np.repeat(q, n), np.repeat(r, n), channel
+        cq, cr = np.repeat(q, n), np.repeat(r, n)
+        keep = self.scans.acquired(cr, channels.mz[channels.offsets[cq] + channel])
+        if keep.all():
+            return cq, cr, channel
+        return cq[keep], cr[keep], channel[keep]
+
+    def cells(self, level: int, *, fill: bool = True, queries: np.ndarray | None = None) -> Cells:
+        """The batch's cells at ``level`` (:class:`Cells`), for its queries
+        or ``queries`` (an ascending subset): one row per match, and with
+        ``fill`` one per eligible cell that nothing matched, so a trace is
+        dense over the scans each query could have been matched in (a cell
+        outside its scan's acquired m/z range is not one: it was never
+        measured; :meth:`eligible_cells`). A rule
+        that gives several points a cell (``all``) gives several rows."""
+        channels = self.plan.channels_for_level(level)
+        if channels is None:
+            raise ValueError(f"the plan has no channels at MS{level}")
+        m = self.matches
+        sel = m.level == level
+        if queries is not None:
+            sel &= np.isin(m.query, queries)
+        at = np.flatnonzero(sel)
+        mq, mr, mc = m.query[at], self.scans.rows_of(m.scan[at]), m.channel[at]
+        parts = dict(query=mq, row=mr, channel=mc, matched=np.ones(at.size, dtype=bool),
+                     point_index=m.point_index[at], n_points=m.n_points[at], mz_observed=m.mz[at],
+                     intensity=m.intensity[at])  # fmt: skip
+        order = self.scan_order
+        # Matches come sorted by (query, scan order, channel, point) and the
+        # eligible cells by (query, scan order, channel): a cell key makes
+        # both one sequence, and the unmatched cells are merged in by one
+        # search (until 2026-11-09 both were re-sorted on four keys, twice).
+        sub = self.queries if queries is None else queries
+        width = int(channels.counts().max()) + 1 if channels.n else 1
+        span = int(order.max()) + 1 if order.size else 1
+        fits = float(sub.size + 1) * span * width < 2.0**62
+
+        def cell_key(q, r, c):
+            return (np.searchsorted(sub, q).astype(np.int64) * span + order[r]) * width + c
+
+        mk = cell_key(mq, mr, mc) if fits else None
+        in_order = fits and bool(np.all(np.diff(mk) >= 0)) and bool(
+            np.all((np.diff(mk) > 0) | (np.diff(parts["point_index"]) >= 0)))  # fmt: skip
+        if fill:
+            cq, cr, ci = self.eligible_cells_of(level, sub)
+            if in_order:
+                ck = cell_key(cq, cr, ci)
+                at = np.searchsorted(mk, ck, side="left")
+                hit = (at < mk.size) & (mk[np.minimum(at, mk.size - 1)] == ck) if mk.size else np.zeros(ck.size, bool)
+                empty = np.flatnonzero(~hit)
+                # Each unmatched cell lands before the first match after it.
+                dest = at[empty] + np.arange(empty.size)
+                n_out = mq.size + empty.size
+                is_cell = np.zeros(n_out, dtype=bool)
+                is_cell[dest] = True
+                src = np.empty(n_out, dtype=np.int64)
+                src[~is_cell] = np.arange(mq.size)
+                src[is_cell] = mq.size + np.arange(empty.size)
+                columns = {
+                    "query": np.concatenate([mq, cq[empty]]), "row": np.concatenate([mr, cr[empty]]),
+                    "channel": np.concatenate([mc, ci[empty]]),
+                    "matched": np.concatenate([parts["matched"], np.zeros(empty.size, bool)]),
+                    "point_index": np.concatenate([parts["point_index"], np.full(empty.size, -1, np.int64)]),
+                    "n_points": np.concatenate([parts["n_points"], np.zeros(empty.size, np.int64)]),
+                    "mz_observed": np.concatenate([parts["mz_observed"], np.full(empty.size, np.nan)]),
+                    "intensity": np.concatenate([parts["intensity"], np.zeros(empty.size)]),
+                }  # fmt: skip
+                return Cells(level=int(level), channels=channels, scans=self.scans, query_ids=self.plan.query_ids,
+                             **{k: np.asarray(v)[src] for k, v in columns.items()})  # fmt: skip
+            return self._cells_by_sort(level, channels, parts, cq, cr, ci)
+        if in_order:
+            return Cells(level=int(level), channels=channels, scans=self.scans, query_ids=self.plan.query_ids,
+                         **{k: np.asarray(v) for k, v in parts.items()})  # fmt: skip
+        by = order_by(parts["query"], order[parts["row"]], parts["channel"], parts["point_index"])
+        return Cells(level=int(level), channels=channels, scans=self.scans, query_ids=self.plan.query_ids,
+                     **{k: np.asarray(v)[by] for k, v in parts.items()})  # fmt: skip
+
+    def _cells_by_sort(self, level, channels, parts, cq, cr, ci) -> Cells:
+        """:meth:`cells` by sorting, for matches out of order or keys too
+        wide to combine (the general form the merge is held to)."""
+        order = self.scan_order
+        mq, mr, mc = parts["query"], parts["row"], parts["channel"]
+        key_q = np.concatenate([mq, cq])
+        key_s = np.concatenate([order[mr], order[cr]])
+        key_c = np.concatenate([mc, ci])
+        is_cell = np.concatenate([np.zeros(mq.size, bool), np.ones(cq.size, bool)])
+        by = order_by(key_q, key_s, key_c, is_cell)
+        kq, ks, kc, flag = key_q[by], key_s[by], key_c[by], is_cell[by]
+        new = np.r_[True, (kq[1:] != kq[:-1]) | (ks[1:] != ks[:-1]) | (kc[1:] != kc[:-1])] if by.size else by.astype(bool)
+        group = np.cumsum(new) - 1
+        has_match = np.zeros(int(new.sum()), dtype=bool)
+        np.logical_or.at(has_match, group[~flag], True)
+        empty = flag & ~has_match[group]
+        take = by[empty] - mq.size
+        parts = {
+            "query": np.concatenate([mq, cq[take]]), "row": np.concatenate([mr, cr[take]]),
+            "channel": np.concatenate([mc, ci[take]]),
+            "matched": np.concatenate([parts["matched"], np.zeros(take.size, bool)]),
+            "point_index": np.concatenate([parts["point_index"], np.full(take.size, -1, np.int64)]),
+            "n_points": np.concatenate([parts["n_points"], np.zeros(take.size, np.int64)]),
+            "mz_observed": np.concatenate([parts["mz_observed"], np.full(take.size, np.nan)]),
+            "intensity": np.concatenate([parts["intensity"], np.zeros(take.size)]),
+        }  # fmt: skip
+        by = order_by(parts["query"], order[parts["row"]], parts["channel"], parts["point_index"])
+        return Cells(level=int(level), channels=channels, scans=self.scans, query_ids=self.plan.query_ids,
+                     **{k: np.asarray(v)[by] for k, v in parts.items()})  # fmt: skip
+
+    def eligible_cells_of(self, level: int, queries: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """:meth:`eligible_cells` for ``queries``, an ascending subset."""
+        q, r = self.eligible(level, queries)
+        return self._acquired_cells(level, q, r)
+
+
+@dataclass(frozen=True)
+class Cells:
+    """A batch's cells at one level (:meth:`QueryBatch.cells`): one row per
+    match of a cell, and, with ``fill``, one per eligible cell with none
+    (``matched`` false). Rows in output order: query, scan order, channel,
+    point. What is stored is what the sweep found; the rest (the channel's
+    identity and abundance, the scan's time and context, the m/z error) is
+    looked up as asked."""
+
+    level: int
+    query: np.ndarray  # int64
+    row: np.ndarray  # int64, ledger row of the scan
+    channel: np.ndarray  # int64, ordinal among the query's channels of this kind
+    matched: np.ndarray  # bool
+    point_index: np.ndarray  # int64, -1 when unmatched or aggregated
+    n_points: np.ndarray  # int64, points the match stands for (0 unmatched)
+    mz_observed: np.ndarray  # float64, NaN unmatched
+    intensity: np.ndarray  # float64, 0 unmatched
+    channels: Channels
+    scans: Ledger
+    #: Each query's number in the whole plan, for a batch of a plan taken
+    #: from it (``QueryPlan.query_ids``); None: the numbers are the plan's.
+    query_ids: np.ndarray | None = None
+
+    @property
+    def n(self) -> int:
+        return int(self.query.size)
+
+    @property
+    def global_query(self) -> np.ndarray:
+        """Each row's query by its number in the whole plan."""
+        return self.query if self.query_ids is None else self.query_ids[self.query]
+
+    @property
+    def channel_index(self) -> np.ndarray:
+        """Each row's channel as an index into :attr:`channels`' arrays."""
+        return self.channels.offsets[self.query] + self.channel
+
+    def _of(self, name: str) -> np.ndarray:
+        return getattr(self.channels, name)[self.channel_index]
+
+    @property
+    def mz_theoretical(self) -> np.ndarray:
+        return self._of("mz")
+
+    @property
+    def abundance(self) -> np.ndarray:
+        return self._of("abundance")
+
+    @property
+    def evidence_key(self) -> np.ndarray:
+        return self._of("evidence_key")
+
+    @property
+    def mz_error_da(self) -> np.ndarray:
+        """Observed − theoretical, NaN where unmatched."""
+        return np.where(self.matched, self.mz_observed - self.mz_theoretical, np.nan)
+
+    @property
+    def mz_error_ppm(self) -> np.ndarray:
+        theo = self.mz_theoretical
+        return np.where(self.matched, (self.mz_observed - theo) / theo * 1e6, np.nan)
+
+    @property
+    def scan(self) -> np.ndarray:
+        return self.scans.scan[self.row]
+
+    @property
+    def rt(self) -> np.ndarray:
+        return self.scans.rt[self.row]
+
+    @property
+    def tic(self) -> np.ndarray:
+        return self.scans.tic[self.row]
+
+    @property
+    def iit(self) -> np.ndarray:
+        return self.scans.iit[self.row]
+
+    def table(self) -> pa.Table:
+        """The cells as :data:`SWEEP_CELL_TABLE` rows."""
+        g = self.channel_index
+        c = self.channels
+        frag = self.level > 1
+        none = np.ones(self.n, dtype=bool)
+        names = np.array([None, *c.loss_ids], dtype=object)
+        tic, iit = self.tic, self.iit
+        return pa.table(
+            {
+                "query": pa.array(self.global_query.astype(np.int32)),
+                "level": pa.array(np.full(self.n, self.level, np.int8)),
+                "scan": pa.array(self.scan.astype(np.int32)),
+                "rt": pa.array(self.rt),
+                "tic": pa.array(tic, mask=np.isnan(tic)),
+                "iit": pa.array(iit, mask=np.isnan(iit)),
+                "channel": pa.array(self.channel.astype(np.int32)),
+                "precursor_charge": pa.array(c.precursor_charge[g].astype(np.int8)),
+                "isotope": pa.array(c.isotope[g], mask=none if frag else None),
+                "ion_type": pa.array(c.ion_type[g], mask=None if frag else none),
+                "position": pa.array(c.position[g], mask=None if frag else none),
+                "fragment_charge": pa.array(c.fragment_charge[g], mask=None if frag else none),
+                "loss_id": pa.array(names[c.loss[g]] if frag else [None] * self.n, pa.string()),
+                "abundance": pa.array(c.abundance[g], mask=np.isnan(c.abundance[g])),
+                "evidence_key": pa.array(c.evidence_key[g].astype(np.int32)),
+                "mz_theoretical": pa.array(c.mz[g]),
+                "matched": pa.array(self.matched),
+                "point_index": pa.array(self.point_index.astype(np.int32), mask=self.point_index < 0),
+                "n_points": pa.array(self.n_points.astype(np.int32)),
+                "mz_observed": pa.array(self.mz_observed),
+                "intensity": pa.array(self.intensity),
+                "mz_error_da": pa.array(self.mz_error_da),
+                "mz_error_ppm": pa.array(self.mz_error_ppm),
+            },
+            schema=SWEEP_CELL_TABLE,
+        )
 
 
 class Reducer(Protocol):
-    """Turns a bucket of queries' matches into a table. ``gated`` reducers
-    see only the queries that passed the evidence gate. A reducer that
-    builds a row for every eligible cell (zero-filling) says so with a true
-    ``zero_fills`` attribute, so that a sweep on disk sizes its buckets by
-    those rows rather than by matches alone."""
+    """Turns a bucket of queries' matches into a table, or several: a
+    reducer of one output has ``name`` and ``schema`` and returns a table;
+    one of several also has ``outputs`` (output name → schema) and returns
+    a mapping of output name → table (one pass of a scorer can write its
+    candidates, its per-ion quantities and its verdicts). Every table is
+    held to its schema by column name. ``gated`` reducers see only the
+    queries that passed the evidence gate. A reducer that builds a row for
+    every eligible cell (zero-filling, or the dense view) says so with a
+    true ``zero_fills`` attribute, so that a sweep sizes its buckets by
+    those rows rather than by matches alone, in memory and on disk.
+
+    A query's rows may depend only on that query (and the scans), never on
+    which other queries share its batch: batches are cut by size, and a
+    precursor-major sweep cuts them by precursor m/z. Name queries in an
+    output by ``batch.plan.global_query`` (or a target column)."""
 
     name: str
     schema: pa.Schema
     gated: bool
 
-    def reduce(self, batch: QueryBatch) -> pa.Table: ...
+    def reduce(self, batch: QueryBatch) -> pa.Table | Mapping[str, pa.Table]: ...
 
 
 @dataclass(frozen=True)
@@ -343,10 +885,11 @@ class QuerySummaryReducer:
             {
                 "acquisition_id": pa.array(np.full(n, batch.settings.acquisition_id, np.int64)),
                 "target_id": plan.targets.column("target_id").take(query),
-                "query": pa.array(q.astype(np.int32)),
+                "query": pa.array(plan.global_query(q).astype(np.int32)),
                 "modified_sequence": plan.targets.column("modified_sequence").take(query),
                 "precursor_charge": pa.array(charge.astype(np.int8), mask=charge < 0),
                 "is_decoy": plan.targets.column("is_decoy").take(query),
+                "decoy_set": plan.targets.column("decoy_set").take(query),
                 "gate_applicable": pa.array(d.applicable if d is not None else np.zeros(n, bool),
                                             mask=none if d is None else None),  # fmt: skip
                 "passed": pa.array(d.passed if d is not None else np.zeros(n, bool),

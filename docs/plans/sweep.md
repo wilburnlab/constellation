@@ -1,7 +1,14 @@
 # The sweep: matching queries against an acquisition in one pass
 
-Status: P0–P6 built on `feat/sweep` (2026-11-03; vocabulary renamed 2026-11-04); P7 (the two-pass
-gate at proteome scale) is what the measurements below call for.
+Status: P0–P6 built on `feat/sweep` (2026-11-03; vocabulary renamed 2026-11-04). Plumbing for a scorer
+(2026-11-07, `feat/query-plumbing`): channels from one generator with abundances (a library's
+predictions, or a uniform series) and top-N, MS1 at each target's own charge, the reducer's cell view
+and scan context, reducers of several outputs, sweeping a scan or RT range, and the review's sweep
+defects ("Plumbing for a scorer" below). The sweep read precursor-major (2026-11-09,
+`feat/precursor-major-sweep`): a bundle's points also stored by isolation window, a unit of queries
+read and reduced at a time with nothing shuffled, the two-pass gate (P7) inside a unit, and the match
+path's sorts and nearest rule made cheaper ("Precursor-major" below); for a DIA search this replaces
+the map/reduce below.
 
 ## Why
 
@@ -94,8 +101,12 @@ the gate, claims, a summary and workers. `extract_xic_scan_major` (Mode A) is on
   rebuild for DIA) with exact comparisons at window edges, and its build is amortized over the block's
   visits of the window. The bucket layout stays the option if measurements show the index build
   dominating.
-- **Map/reduce, not finalizing a query when it leaves the active set.** A global XIC never leaves; a
-  query's trace crosses shards; claims are per scan. So shards (contiguous scan ranges cut from the
+- **Map/reduce, not finalizing a query when it leaves the active set.** (Superseded for DIA search on
+  2026-11-09, "Precursor-major" below: the reason given here, that a query's trace crosses shards "in
+  any parallel scheme", holds for scan-range shards, not for DIA MS2, where a window over the whole
+  gradient holds every scan a query can be matched in; the cost of the shuffle at proteome scale was
+  about 16 bytes on disk per match, some 100 GB for one GPF fraction against the human proteome.)
+  A global XIC never leaves; a query's trace crosses shards; claims are per scan. So shards (contiguous scan ranges cut from the
   footers) write their matches sorted by query, and the reduce takes contiguous ranges of queries sized
   by match counts. Determinism: shard and bucket boundaries depend on the data alone, sums run in m/z
   order within a scan, every sort has a total key, and workers use one torch thread. Output is
@@ -130,9 +141,12 @@ the gate, claims, a summary and workers. `extract_xic_scan_major` (Mode A) is on
   (`tests/_xic_scan_major_oracle.py`) over planted DIA, staggered-DIA and DDA runs and every option. That
   includes NaN, not null, on unmatched values and MS1 isolation bounds, and a NaN RT bound gating nothing
   (Mode A bisected on it).
-- **The gate counts bonds, not channels.** A scan's evidence for a query is the number of distinct
-  (ion type, position) pairs with a channel within tolerance of one of the scan's `top_peaks` most
-  intense peaks, capped by the distinct peaks that matched them. A query passes with a run of `min_consecutive`
+- **The gate counts distinct fragment ions, not channels.** A scan's evidence for a query is the
+  number of distinct (ion type, position) pairs, an ion at any charge or with any loss counting once,
+  with a channel within tolerance of one of the scan's `top_peaks` most intense peaks, capped by the
+  distinct peaks that matched them. Complementary b and y ions of one bond count twice: they sit at
+  different m/z, so each is a match of its own (these words said "bonds" until 2026-11-07; the
+  behaviour was always this). A query passes with a run of `min_consecutive`
   such scans, each with at least `min_fragments`, within `max_gap_s`. Counting runs in the map, the
   verdict in the reduce. Gated reducers see only passing queries, with their whole traces.
 - **Per-level tolerances** go in the trace's schema metadata as `x.massspec.extraction_tolerance.ms<L>`
@@ -283,26 +297,416 @@ scan (rows) and scans in a row (columns), on the purified run:
   purified and GPF sets, natural and with negative isotope offsets), and tests hold both to the
   uncached computation. 180 s and 1.7 GB now, 9.3×; the GPF set 92 → 9 s.
 
+## Plumbing for a scorer (2026-11-07, `feat/query-plumbing`)
+
+Built before any scoring, because a scorer is a reducer and would have inherited what it reads.
+Scoring, FDR and retention-time calibration are the next plans.
+
+### What a reducer gets
+
+- **The cell view.** `QueryBatch.cells(level, fill=True, queries=None)` gives every cell a query
+  could have matched: its channels in each scan it was eligible for. Each cell has one row per match,
+  plus one row (`matched=False`, intensity 0) for an eligible cell with none. Rows are in output order:
+  query, scan, channel, point. Stored on each row: the ledger row, the channel, the point and its m/z
+  and intensity. Derived from them: the channel's theoretical m/z, abundance, identity and evidence
+  key, the error signed observed − theoretical in Da and ppm, and the scan's number, time, TIC and
+  injection time. `Cells.table()` is `SWEEP_CELL_TABLE`. Under the `all` rule a cell keeps every
+  point it was given; the private join the trace reducer used kept only the last, and the trace
+  reducer is now built on the cell view, its output unchanged byte for byte.
+- **Scan context.** The ledger carries each scan's TIC and injection time from the bundle's scan
+  metadata (NaN where there is none, and for a table of points).
+- **Several outputs.** A reducer either declares `outputs` (name → schema) and returns a mapping, or
+  keeps `name` + `schema` and returns one table. On disk each output is `reduce/<name>/`. Every output
+  is held to its schema by name at reduce time: a missing or extra column is refused, naming the
+  reducer. Until now a disk write bound columns by position, so two float columns returned in
+  another order were written swapped. Two reducers may not share an output name.
+- **The same plan on disk as in memory.** A plan on disk (a spilled sweep, or workers) was rebuilt
+  from the query table alone: the targets lost every column but the query's, and `ChannelSettings`
+  went back to their defaults. `QueryPlan.write` / `read` now keep the whole target table, the
+  settings and the abundance source's record.
+- **Part of a run.** `sweep(..., scan_range=(first, last))` or `rt_range=(t0, t1)`, inclusive. Only
+  the scans read are eligible, so zero-filled traces, the gate and the summary cover them alone, and
+  every output records the range (`x.massspec.sweep.scan_range`). A general feature (PI); the
+  calibration pass is expected to use calibrant queries rather than a range.
+
+### Channels: one generator, one abundance convention
+
+- **`massspec.peptide.channels`** makes the channels for every consumer: the sweep's queries, the
+  indexed extraction (Mode B), `spectra.annotate` (the browser's ladders, annotation and trace
+  targets) and the consensus basis. Each used to build its own, with its own defaults. Isotopes are
+  matched at MS1 and fragment ions at MS2 and above; a per-level mapping is where MS3 (reporter ions,
+  say) would go. Counter keeps its own, frozen for its revision.
+- **Abundance is a channel's share of its group's whole modelled distribution**, computed before any
+  selection. A group is a (query, charge) for isotopes and the query for fragments. 0 means modelled and
+  predicted absent; NaN means not modelled. An isotope's abundance is its share of the full envelope,
+  so `n_isotopes` no longer changes it.
+- **Fragment sources.** `UNMODELLED` (NaN, the default); `Uniform`, the classic equal-intensity b/y
+  series of pre-Prosit scoring, with optional weights per ion type, charge and loss; and
+  `library.fragment_abundance.LibraryFragments`, a predicted or empirical library's intensities:
+  - joined exactly on (precursor, ion type, bond, charge, loss);
+  - 0 for an ion inside the coverage the predictor recorded (`x.massspec.prediction.fragment_coverage`)
+    that it did not report, NaN outside it;
+  - streamed from a library directory, keeping only the precursors compiled;
+  - a loss the model covers gets a channel at every bond: the model, not the loss rules, says where
+    its losses are;
+  - a row's m/z must be the ladder's (1e-9 relative for our own libraries, 5 ppm otherwise), and an
+    intact ion inside the settings that matches no channel is refused, since the library and the query
+    then describe different molecules.
+- **Top-N** (`top_isotopes`, `top_fragments`) keeps a group's N most abundant channels in the group's
+  own order, and never changes an abundance. The top isotopes of a heavy peptide need not include
+  M+0. Top fragments need a source that ranks them, so they are refused under `UNMODELLED` or
+  `Uniform` (the browser's "longest y ions first" stays a display rule in `spectra.annotate`).
+- **MS1 at each target's own charge by default** (PI). `charge_range` asks for every target at each
+  charge in a range, the evidence for an analyte across its charges, which is what Counter wants. The
+  old default, (1, 4) for every target, replaced a target's own charge: a 5+ precursor had no MS1 at
+  5+, and a peptide's 2+ and 3+ precursors shared their channels. A target with no charge falls back
+  to 1–4.
+- **Times on a model's clock.** `XIC_TARGET_TABLE` v3 carries `rt_library` and `rt_scale`.
+  `rt_center` is set only on the run's own clock (`observed`, or unstated), and an `rt_window` around
+  model-scale times is refused until calibration lands.
+
+### Defects fixed (from the 2026-11-06 review)
+
+The plan on disk and outputs by name (above); NaN retention times (one scan without a time made a
+block's bounds NaN and left every query of its level inactive for the block; now `nanmin` / `nanmax`,
+and a scan without a time is never eligible); an empty isotope selection or a fragment charge ceiling
+below 1 refused at `ChannelSettings`; a table of points too large for memory refused ("write it as a
+bundle"); the gate's wording (it counts distinct fragment ions, not bonds; above); and the two costs
+below.
+
+### Measurements
+
+- **Compiling queries is vectorized.** Distinct sequences are parsed once, envelopes and ladders
+  built once, and nothing is done per target in Python. Envelopes come many at a time from one
+  Fourier transform (`core.chem.isotopes.isotope_distributions`), with masses identical to the
+  single-peptide function's to the bit: Python 3.12's `sum` is compensated, and the batched mass
+  repeats that sum. On 209,952 targets of 1,000 human proteins (`bench-sweep.py compile`):
+
+  | Levels | Before | After |
+  |---|---|---|
+  | MS1 | 174 s | 4.8 s |
+  | MS2 | 8.9 s | 7.4 s |
+  | both | — | 9.4 s |
+
+- **The reduce reads its own row groups.** Every bucket of a sweep on disk decoded whole 2¹⁸-row
+  groups of every sorted run, growing with the square of the matches. Runs are now written in
+  groups of `run_row_group_rows` (2¹⁵), and a bucket reads only the groups whose query statistics
+  overlap it. On a test sweep of 7 runs and 6 buckets, 1.1× the matches are decoded, against 5.8×.
+- **Eligibility is indexed once.** Grouping scans by isolation window at every call was windows ×
+  scans, quadratic on DDA. A `WindowIndex` is built once per ledger and level, and eligibility is one
+  vectorized search over it with exact integer keys. On a 100,000-scan DDA ledger, 5.5 s a call
+  becomes 0.35 s (0.17 s once built), with the same pairs.
+- **Real data: the full ladder against the top 10 predicted fragments.** The purified BSA/lysin run
+  (bovine serum albumin and *Haliotis* egg lysin; CID, ion trap, 0.35 Da) against its search space as JChronologer predicts it: 3,512 precursors,
+  1,756 targets and as many interior-reversed decoys. `chromatogram extract --level 2 --gate`, 4 workers:
+
+  | Channels | Sweep | Trace | Default gate (50 peaks / 6 ions / 3 scans) |
+  |---|---|---|---|
+  | full b/y ladder, fragment charge ≤ 2 | 237 s | 83.1M rows, 3.2 GB | 231 targets, 34 decoys |
+  | top 10 predicted (`--fragment-abundance library --top-fragments 10`), charge ≤ 3 | 60 s | 17.7M rows, 676 MB | 96 targets, 0 decoys |
+
+  Every query the top-10 gate passed, the ladder's passed too. The top-10 output is the same bytes from
+  one process as from 4 workers, and the same tables, value for value, as a sweep held wholly in
+  memory (whose file differs in its row groups alone).
+
+  Both levels (`--level both`, top 10) took 62 s, adding 9.45M MS1 matches to the 17.7M of MS2, with
+  the same verdicts (the gate reads MS2); each target's MS1 sat at its own charge, one M+0 channel per
+  target at its precursor m/z.
+
+  The gate grid (`bench-sweep.py gate`, targets / decoys passing, of 1,756 each; 1,589 of each are
+  eligible in some MS2 scan):
+
+  | Gate (top peaks / ions / scans) | Full ladder | Top 10 |
+  |---|---|---|
+  | 50 / 6 / 3 (the default) | 231 / 34 | 96 / 0 |
+  | 50 / 8 / 2 | 161 / 2 | 47 / 0 |
+  | 50 / 6 / 2 | 306 / 71 | 118 / 0 |
+  | 50 / 5 / 3 | 374 / 171 | 137 / 0 |
+  | 50 / 5 / 2 | 533 / 354 | 161 / 0 |
+  | 50 / 4 / 3 | 804 / 685 | 177 / 10 |
+  | 50 / 4 / 2 | 1,057 / 974 | 230 / 25 |
+  | 150 / 6 / 3 | 1,471 / 1,424 | 201 / 9 |
+  | 150 / 5 / 3 | 1,574 / 1,568 | 318 / 76 |
+  | 150 / 6 / 1 | 1,589 / 1,587 | 404 / 140 |
+  | 20 / 6 / 2 | 88 / 1 | 47 / 0 |
+  | 20 / 5 / 3 | 101 / 4 | 51 / 0 |
+  | 20 / 4 / 3 | 171 / 34 | 89 / 1 |
+  | 20 / 3 / 3 | 458 / 304 | 140 / 6 |
+
+  With no peak cap every target and decoy passes the ladder's gate, and nearly every one the top 10's.
+
+  Ranking the ions by the prediction separates targets from decoys at least as well as the whole
+  ladder, at a quarter of the sweep's time and a fifth of its trace. But six of ten is a stricter bar
+  than six of a ladder: the default gate passes 96 targets under top 10 against 231. At two decoys or
+  fewer, top 10 at 50 / 5 / 2 passes as many targets (161, none of the decoys) as the ladder does at
+  its best (50 / 8 / 2, 161 and 2). Targets less decoys, the estimate of the true passes, is best
+  under top 10 at 150 / 6 / 1 (264, against the ladder's best 235 at 50 / 6 / 1–2). The defaults are
+  unchanged: this is one run of a two-protein sample, the gate is a pre-filter whose job (P7) is to be
+  settled on a complex sample, and the fragment charge ceilings differ between the two columns. Under
+  top 10, five ions is the place to start.
+
+## Precursor-major (2026-11-09, `feat/precursor-major-sweep`)
+
+Why: at proteome scale with no retention-time window, three quarters of a GPF run's cells hold a
+peak within 0.35 Th, so the scan-major sweep's map wrote every one of them (6.5 billion matches for one
+GPF fraction against the human proteome: about 104 GB and an estimated 2.8 h), and its workers held
+10.5–11 GB. A DIA query is only matched in scans of the windows holding its precursor, so read by
+window the trace crosses nothing, and a unit of queries can be read, matched and reduced in one task,
+writing the reducers' rows only (EncyclopeDIA's design). A scratch prototype of that (dense traces by
+`bincount`, a stand-in scorer) ran the GPF fraction in 7.3 min and 16 MB.
+
+**The layout** (`massspec.precursor_major`; named to pair with scan-major, PI). The same points again,
+ordered by the precursor m/z each can be evidence for: `precursor_major/ms<L>/part-RRRRR.parquet` (L ≥ 2:
+`lower`, `scan`, `mz`, `intensity`, sorted by the scan's isolation lower bound, so a scan's points stay
+together in stored order) and `ms1/part-RRRRR.parquet` (`mz`, `intensity`, `scan`, `point`, sorted by
+m/z), one file per peak part, so no DIA/DDA scheme is decided; `scans.parquet` (every scan's point
+count); a stage key over a digest of every byte of the peak parts and the scan metadata. A copy, not
+an index into `peaks/`: Parquet reads pages, and every row group of `peaks/` holds every window.
+One build writes it (`build_precursor_major`, one process per peak part at a time): `convert` runs it as
+its last step, on by default (`--no-precursor-major` to skip, as `--no-profile` skips the profile), and
+`centroid`, the spectra-file import and `massspec precursor-major BUNDLE` run the same build. It was first
+written by convert's range workers as they read; built afterwards it is as fast and holds far less
+(measurements below; PI, 2026-11-09).
+
+**The sweep** (`sweep(..., layout='precursor_major')`, `sweep.precursor_major`). A unit is a run of
+queries in (precursor m/z, query) order: whole window segments while its cells stay within
+`unit_cells` (or the plan's over 16, so a small plan is still spread) and its windows within 4M points,
+a segment over the budget cut by cells. It reads every scan any of its queries is eligible in (their
+windows, inclusive; unbounded scans; every scan for a query without a precursor m/z) and at MS1 each
+isotope channel's m/z ± its tolerance and the m/z axis's largest correction, so where units are cut
+never changes what a query is matched against. Its blocks span at most half its queries' typical RT
+window. Inside, batches in m/z order (`batch_cells`) run the scan-major sweep's own `_map_block`,
+`_batch` and `_reduce` on a plan taken for the batch (`QueryPlan.take`, numbering queries as in the
+whole plan), one part per unit and output. With every reducer gated the batch decides the gate first
+and matches only what it passed (`gate_first`, P7's intent). Refused: claims (a point is claimed across
+units), the gate's MS1 isotope evidence (a unit reads a slice of each MS1 scan), a table of points.
+
+**Held to scan-major.** For every query the same rows, bit for bit: 41 synthetic cases (DIA, staggered,
+DDA; both levels; every rule; RT windows, ppm and Da, the gate, ranges, a 0.3 Th m/z correction,
+windows overlapping by 1 Th, a precursor on a bound, scans without bounds, queries without a precursor
+m/z, tiny units and batches, two workers) and the XIC parity oracle (72 more). On real data:
+the GPF fraction with the chromatogram library's 7,540 targets and decoys at ±120 s, both levels,
+0.35 Da: the same 36,052,672 zero-filled trace rows and the same summaries (precursor-major 21.6 s and
+23.0 s against 13.8–24.7 s and 24.2 s scan-major on 4 workers; it took 65.7 s before units were spread
+and blocks bounded in time); the wide-window run with the library's 152,895 targets and decoys, the
+same way: the same summaries (418M MS2 matches; precursor-major 103 s against 172 s) and the same
+33,716,272 trace rows for 10,000 of them; the full human space on a 2-minute slice of the GPF run (526k
+queries, 105M matches): the same summaries.
+
+**Measured** (this machine, 12 logical cores, WSL2; scratch inputs):
+
+| | before | now |
+|---|---|---|
+| GPF 900–1000 × full human space (526,013 queries, top 10, 0.35 Th, no RT window, MS2, summary) | scan-major estimate ≈ 2.8 h, ≈ 104 GB of matches | 21.7 min on 4 workers, 7.6 GB peak, 27 MB written; 6,490,106,805 matches (the cells holding a peak, as counted independently); 0.61 µs per cell per worker |
+| One unit of that (a 2-minute slice, 105M matches, one process) | 108 s | 42 s: the five-key match sort (57 %) became one combined-key sort (`order_by`), and the point-driven nearest no longer sorts its candidates |
+| Scan-major map on the same slice, 4 workers | 10.5–11 GB per worker | 2.3 GB per worker (flushed per window group, runs capped at `run_rows`) |
+| `convert`, GPF / wide-window, 8 workers (two rounds, alternated) | 28–29 s / 60–67 s, 8.6–8.9 / 10.9–11.2 GB | with the layout (the same size as `peaks/`): built afterwards 45–46 s / 101–105 s at 8.5 / 11.0 GB; written by the range workers as they read (first version) 41–43 s / 94–96 s at 10.4–10.6 / 16.8–17.7 GB; byte-identical |
+| The layout built afterwards, 4 workers | `mz_index`: 2 / 12 min | 11 s / about 30 s |
+| Compile of the GPF prediction (526k targets, MS2 top 10) | 76 s (chunked by hand; the compile itself aborted on unpredicted precursors) | 72 s, 3.9 GB from an unsorted file; 56 s, 2.9 GB from one sorted by precursor |
+| Prediction of the GPF library (JChronologer, 4 threads) | 300 s, 7.9 GB | 332 s, 4.8 GB; the same predictions bit for bit, written sorted by precursor |
+
+The prototype's 7.3 min had a lighter workload (no RT test, the sum rule, no explicit match rows); the
+remaining factor of three is the long-format match rows and their sort, which a dense kernel and view
+for the scorer would avoid (deferred to the scorer, which decides their shape; PI). Not run: the
+wide-window run against the full space unscheduled (about 177B cells, estimated 45–60 min on 4–8
+workers) and the full space predicted (9.56M precursors, about 100 min at 4 threads), both beyond this
+machine's run budget; nothing measured suggests either would not fit in memory.
+
+**Review by Codex (2026-11-09).** Five defects, each fixed with a test that fails on the code before:
+a precursor-major sweep's workers kept what they read by bundle, range and the literal `mz_axis`, so a
+second sweep in the same process with `latest` used an older curve and named the newer one (now kept
+for one sweep, with the curve and layout the parent resolved); the layout's key hashed each peak part's
+size and footer, which two values swapped inside a page keep (now xxh3-128 of every byte, about 1 s for
+the wide-window run's 2 GB); a scan missing only its upper isolation bound kept a finite `lower`, so its
+points were never read for the queries the sweep holds it eligible for (layout version 2: either bound
+missing is unbounded); a library's annotation tolerance recorded as `da` was read as ppm; and a plan
+taken from another lost its query numbers on disk (`source_query` on `SWEEP_QUERY_TABLE`).
+
+## Pre-scoring fixes and the dense view (2026-11-10, `fix/pre-scoring`)
+
+The review of 2026-11-09 ([../reviews/pre-scoring-2026-11-09.md](../reviews/pre-scoring-2026-11-09.md))
+found 25 defects on the path a scorer reads. All are fixed or refused here, one commit per phase, each
+with a test that fails on the code before. The plan was the PI's, 2026-11-10; trace operations
+(smoothing, peaks, boundaries) wait for a scorer session of their own.
+
+**What a reducer gets**
+- **Bounded in memory (E3).** An in-memory sweep tests `memory_rows` after every window group, on
+  everything it holds (matches, evidence, claims), and carries on on disk from the next window group;
+  it used to test after a whole block, on matches only (942 held at a limit of 100). Its reduce is
+  bucketed by `_reduce_weights` and `reduce_rows`, as on disk, where it handed the whole plan to one
+  call (1,962,000 cells against the disk path's largest, 48,000). Outputs are the one call's, row for
+  row, and stay held: the review had also suggested spilling on the weights, but `table()` loads an
+  output whole anyway, so that spill would cost disk time and save nothing. `zero_fills` now means
+  "builds every eligible cell" (the dense view's reducers declare it).
+- **Where it spills.** `spill_dir=` on `sweep()` and `extract_xic()`; the CLI spills beside its outputs.
+  A spill is refused first if its estimated size does not fit the directory.
+- **A directory per sweep (E1).** Each sweep writes `work_dir/sweep-<id>/` (`SweepResult.work`), so a
+  later sweep into one `work_dir` no longer rewrites an earlier result's parts.
+- **Claims on disk (D2).** Claims are written for whole blocks only (a block's window groups
+  interleave scan numbers), so runs follow in scan order, are made into the table one at a time, and the
+  on-disk `point_claims` is the in-memory table under any run size. (Sorting a shard's claims as one,
+  the first fix, held them all at once, which a spilled sweep's single shard made unbounded; Codex.)
+- **The ledger's scan context (E2).** Each scan's acquired m/z range and its parent scan one level down
+  (`acquisition_structure.parent_scans`, the browser's rule too: the recorded master scan, else the last
+  scan of the level below, at the same FAIMS voltage); `SWEEP_SCAN_TABLE`, sweep schemas v6. A cell
+  whose channel lies outside its scan's range is not zero-filled, since it was never measured (PI: left
+  out, not flagged). A matched cell is always kept. XIC trace schema v2; the frozen oracle's output is
+  held to the rule in the tests (`drop_unacquired`), not edited.
+- **Refused.** A run of several FAIMS compensation voltages (A1; PI: refuse for now). Keying windows by
+  voltage alone would not fix the gate, because a query stays eligible at both and its evidence runs
+  interleave. Also refused: a run of multiplexed (MSX) isolation (A4), and an m/z curve at a level whose
+  branch is undetermined (A5).
+
+**The dense view (`sweep.dense`, `QueryBatch.dense(level)`)**
+- **Layout.** A batch's cells at one level as padded `[queries, scans, channels]` torch tensors:
+  intensity, signed m/z error, `matched` and `acquired` (exactly the cells `cells()` gives).
+- **Per slot:** row, scan, time, TIC, injection time, isolation window and parent row; padding is
+  marked by `slot_valid`.
+- **Per channel:** m/z, abundance and identity; padding is marked by `channel_valid`.
+- **One scan axis per level** (PI: per-level axes with interpolation along RT, not one cycle axis).
+  `Dense.parent_slots` finds each MS2 slot's parent on the query's MS1 axis.
+- **Built from the matches and the eligible pairs**, not the long cells. A 600-query synthetic batch
+  (15.8M padded cells) builds in 0.34 s, where its cell view takes 2.1 s.
+- **Chunked.** `dense_chunks` cuts a batch under a cell budget.
+- **One value per cell.** The `all` rule is refused.
+- **Not yet:** the dense match kernel, which would write matches straight into tensors.
+
+**Precursor-major reads**
+- **A3.** A scan without isolation bounds is read by its own row groups, and no longer widens the range
+  of lower bounds read. One-window units decoded 9.8× the layout's rows and now decode 1.5× (that
+  scan's rows, which every unit needs).
+- **E4 and E5.** The units a segment is cut into, and those of queries without a precursor m/z, read
+  the same points at MS2 and above. They are now one task, its fragment levels read once, halved only
+  to give every worker work; each unit still writes its own parts, and reads its own MS1, which is read
+  by m/z (an MS1-only plan is one segment, and a group read of it held every unit's slices; Codex).
+- **E6.** A block cut by time holds at least `MIN_BLOCK_POINTS` (2^16) points. The one-second floor
+  held one scan of a window a block, and ±0.4 s windows ran 8× slower than scan-major; they are now at
+  parity.
+
+**Elsewhere**
+- **Search space (B1–B7).** Resume keyed by `SEARCH_SPACE_LAYOUT`, the vocabulary's SHA-256 and the
+  id scheme, not `__version__`. Peptide-level decoys on decoy proteins (`DECOY_<accession>`), so
+  `subset_proteins` keeps a decoy whose target was filtered. A variable modification replaces a fixed
+  one on its site (PI). `reverse-c-fixed` keeps a ringed first residue. A `:max=` limit per rule. A
+  second set of an unseeded decoy method is refused, and protein-level decoys are counted as decoys.
+  `<D>` and `<2H>` share one key. The scheme keeps its name, `content-v1`: no id written here changes,
+  and the name is in the EncyclopeDIA workflow's stage keys.
+- **Targets (C1–C4).** PSM targets keep `is_decoy`, `decoy_set` and `precursor_id`, and are of one
+  run. Quantity targets are of one run and keep their windows. A target without fragment candidates
+  asks the library for nothing. An ion named twice in a library takes its most intense row. The
+  EncyclopeDIA projection keeps one row per stored peak, as round-tripping needs, and the MSP reader
+  already gave isotope peaks no ion key.
+- **Conversion (A2, A6).** The layout writer writes what it holds past `MAX_HELD_POINTS` (2^23), at a
+  scan's end, as files of their own. A 30M-point part peaked at 3.4 GB and took 11.7 s; it now peaks
+  at 1.6 GB and takes 6.4 s. `scan_range_shards` copes with an empty last part.
+- **S1.** `l1_normalize` follows the losses module's masking rule.
+
+**Measured on RF30.** Stellar DIA: 100 windows of 8 Th, 280M points, 234,000 MS2 scans, no recorded
+master scan. A copy of the bundle in scratch, with its layout built in 66 s on 4 workers. The plan was
+3,000 JChronologer-predicted precursors of 100 human proteins (targets and decoys): MS1 + MS2 top 10,
+no RT window, 0.35 Da, with a query summary and a dense probe that held each process's first batch to
+the cell view, 2.2M cells in the in-memory run.
+
+| Path | Time | Peak RSS | Outputs |
+|---|---|---|---|
+| In memory (one worker, no `work_dir`; spilled past 8M rows, as it should) | 146 s | 2.6 GB | — |
+| Scan-major on disk, 4 workers | 92 s | 1.8 GB (largest process) | identical to in memory |
+| Precursor-major, 4 workers | 66 s | 1.6 GB (largest process) | identical to in memory |
+
+- **Parent links.** Every one of the 7,015,320 MS2 slots found its parent on its query's MS1 axis.
+- **Lags.** The parent comes 0.022 to 10.27 s earlier: cycles run 2.46 s median and up to 10.29 s,
+  since the method allows 100 ms of injection a scan.
+- **Matched cells.** 79% of the 62.6M acquired MS2 cells were matched at 0.35 Da.
+
+**Left open**
+- **Residue case: settled the same day.** The spec says "ProForma is case insensitive" (2.0 and 2.1;
+  2.1 excepts CV names, written as the CV writes them but looked up in any case, and element symbols).
+  Read as written, `pepTIDEK` parsed and then failed every mass, `[unimod:21]` and `[phospho]` were
+  unknown modifications, and `<[Carbamidomethyl]@c>` modified nothing (57 Da light, silently). The
+  parser now holds residues, residue locations, CV prefixes and group labels in one spelling,
+  `ModVocab.get` finds a name in any case unless two clash (UNIMOD has none), and the id key upper-cases
+  a hand-built `Peptidoform`. No producer here wrote another case, so no id on disk changes.
+- **MS3 and MSX** are tested on fakes only, since no such file is on this machine.
+
+## The second review's fixes, the peak layer and scorer v1 (2026-11-11, `feat/kl-scorer`)
+
+The second pre-scoring review ([../reviews/pre-scoring-2026-11-10.md](../reviews/pre-scoring-2026-11-10.md))
+found about 40 defects; every one is fixed except S3 (Counter's censored term: Counter is revised on
+its own), each with a test that fails on the code before (the review's §9 lists where). Then §8's
+steps 2 and 3, with scorer v1 redefined by the PI as a KL trace over MS2 whose peaks a picker finds.
+
+**What changed under a reducer.**
+- The dense view: `Dense.observed()` (NaN where not acquired), `point_index`, `overlap_group`,
+  `n_slots`, why a slot has no parent (`parent_slots(reasons=True)`) and the MS1 slots either side
+  (`brackets`), injection times imputed from the TIC (`iit_imputed`), each scan's floor and
+  centroider, and whether its range is known; a 74 % duplicate check gone, per-call sorting cached.
+- Ledger and schemas: an empty scan read is a slot of zeros (XIC trace v3, sweep schemas v7);
+  outputs of an in-memory sweep spill past `memory_rows`; claims are bounded runs merged in scan
+  order; the spill estimate scales by cells; a failed sweep stops its workers and removes its
+  directory; `mz_axis='latest'` is resolved once.
+- Scan context: several scan ranges, MS2 ranges of an imported `.dia` from its method text (the
+  imported GPF run now gives the converted run's cells exactly), scan metadata v5's
+  `intensity_floor` / `scan_windows`, validated parents, one test of unsupported runs.
+- Queries: decoy PSMs with content ids and a guard against decoys without fragments; top-N among the
+  acquirable ions (`compile_queries(acquired_ranges=)`, on by default in `extract`);
+  `ChannelSettings.for_scoring()`; heavy atoms out of the MS1 envelope.
+
+**The peak layer** (`core.signal`; [peak-detection.md](peak-detection.md)): masked, batched smoothing
+(an exact masked Savitzky–Golay), baselines, noise, a multi-trace consensus and range tables, and
+`core.signal.peaks`: detectors (`LocalMaxima`, which is `find_peaks` batched; `MatchedFilter`;
+`RobustZ`), boundary rules, refiners and a `PeakPicker` of interchangeable, registered stages with a
+provenance key; `core.optim.batched_least_squares` and `core.stats.peaks.PEAK_FORMS` for shape fits.
+
+**Scorer v1** (`massspec.search.score`, `KlScorer`, `score_acquisition`): KL(observed fragment shares
+‖ library shares) at every MS2 slot, `exp(−KL)` as the trace, peaks by `PeakPicker`, bounded on the
+k-th largest intensity over share; `CANDIDATE_TABLE` / `CANDIDATE_FRAGMENT_TABLE`. The score is the
+negative KL at the apex on the picker's smoothed trace.
+
+**Defaults from the GPF bench** (`scripts/bench-scorer-v1.py`; the review's subsets: 1,200 of
+EncyclopeDIA's 1 % identifications in the 900–1000 fraction, 300 other targets, 1,500 decoys sampled
+by charge and m/z; library top 10, 0.35 Da, precursor-major, 4 workers). One factor at a time from a
+base, with and without the calibrated RT window (26 runs): a sliding sum over slots hurt (AUC 0.80 →
+0.72 at ±1), as did `−KL` against `exp(−KL)`; `min_observed` 2–4 changed little; a Gaussian
+smoother (σ = 1 slot) placed apexes best, Savitzky–Golay rang on flat-topped stretches; the
+matched-filter and robust-z detectors ranked candidates by response or z and chose the wrong peak
+without an RT window (median apex error 480–560 s); walk-out boundaries beat a height fraction; and
+the KL on the smoothed trace separated better than the raw KL in every setting, so it is the score.
+Final settings, with `for_scoring()` channels and top-N among acquired ions:
+
+| | No RT window | Calibrated window (±234.5 s) |
+|---|---|---|
+| AUC, found targets vs decoys (score) | 0.848 | 0.890 |
+| Found targets' apex within 30 s of EncyclopeDIA's (median) | 84.1 % (3.1 s) | 81.1 % (3.2 s) |
+| Apex inside EncyclopeDIA's boundaries | 74.6 % | 71.8 % |
+| Crude target–decoy count at 1 % / 5 % | 339 / 523 | 413 / 731 |
+| Wall, largest process | 78.5 s, 1.70 GB | 20.6 s, 0.89 GB |
+
+Against the review's toy scorer (smoothed cosine, co-elution, a combined score) on the same subsets:
+its AUCs were higher (0.877 / 0.915) and its apexes closer (91 % within 30 s), but it found 0 / 91 and
+202 / 414 at 1 % / 5%; this finds several times that, without a window too. The counts are sampling,
+not FDR: most targets are EncyclopeDIA's own, and the decoys a sample. The apex misses are a
+different peak chosen, not a misplaced one: the KL is blind to intensity, so a clean match on a
+peak's tail or a neighbour's can win (planted runs show it for two peptides that share most
+fragments). Co-elution (`n_coeluting`, AUC 0.87–0.89) is the strongest single column; combining
+columns is the rescoring step.
+
 ## Still to do
 
-- P7, only if the measurements call for it:
-  - the two-pass gate at proteome scale (evidence only, then traces for the survivors). The timing table
-    calls for it: at 139k queries the sweep's time follows the 476M matches it writes;
-  - query compilation without Python per target. Two steps are done, both exact: ProForma parsing
-    (2,187 purified-run targets took 10 s, nearly all of it lark's Earley parser at about 10 ms a string;
-    `parse_proforma` now reads the simple form — labels, residues with UNIMOD accessions, signed masses
-    or plain names, terminal mods, a charge — with a regular expression into identical objects, about
-    200 times faster, and leaves the rest to the grammar, `tests/test_proforma_fast_path.py`), and the
-    isotope envelopes above. What is left, 1.3 ms a target at proteome scale, is the per-target loop
-    itself;
-  - the bucket index layout, if a profile shows the per-group index build mattering. Not measured on
-    its own yet; the kernel is a minority of a sweep's time.
-- The purified-sample scorer (elution peaks, co-elution evidence, a verdict rule) as a gated reducer,
-  and output as an experiment directory the browser reads: the next plan.
+- P7: the two-pass gate is built inside a precursor-major unit (`gate_first`, above); the scan-major
+  sweep still writes every match. The bucket index layout, if a profile shows the per-group index
+  build mattering.
+- Precursor-major: claims across units, units cut by retention time as well (for calibrated windows),
+  and the dense match kernel, with the scorer. (The dense view is in: 2026-11-10, above.)
+- FAIMS runs of several voltages (refused since 2026-11-10): windows keyed by voltage, and evidence
+  runs counted per (query, voltage). MSX scans (refused): several isolation windows a scan.
+- After scorer v1 (2026-11-11, above): FDR (q-values with π₀ = 1, PAVA PEP, sets and entrapment),
+  two passes (calibrants, `rt.align`, ppm(RT), windows cut by RT), the native engine writer and verb,
+  rescoring over the candidate columns, and the review's §7 decisions D4–D8 and D10–D13.
 - Targets from FASTA files are built (2026-11-05): `massspec search-space`
   ([search-space.md](search-space.md)) writes a library `chromatogram extract --targets` reads, with
   decoys flagged `is_decoy` through the queries and the query summary (schemas v3) instead of the
-  bench's `target_id` offset, and `--own-charge` for one MS1 query per precursor.
+  bench's `target_id` offset. One MS1 query per precursor at its own charge is the default since
+  2026-11-07 (`--charge-range` asks for a range).
 - Profile-points rule, and with it a kernel choice that sees the points within tolerance of a channel
   (above) and an evidence gate for scans without peaks; isolation gating by the whole isotope envelope;
   mixture fits on a scan's competing queries.

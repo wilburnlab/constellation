@@ -95,6 +95,32 @@ def test_a_search_space_is_predicted_and_written(fake, search_space, tmp_path):
     assert prediction["collision_energy"]["nce"] == 27.0
     assert set(prediction["predictors"]) == {"fragments", "retention_time", "charge_state", "ccs"}
     assert (out / "_SUCCESS").read_text() == manifest["stage_key"]
+    # Written sorted by precursor, so a compile reads a range of them from a few row groups.
+    import pyarrow.parquet as pq
+
+    from constellation.massspec.library.fragment_abundance import _sorted_by_precursor
+
+    written = pq.read_table(out / "library_pqdir" / "fragments.parquet")
+    ids = written.column("precursor_id").to_numpy()
+    assert (ids[1:] >= ids[:-1]).all()
+    assert _sorted_by_precursor(pq.ParquetFile(out / "library_pqdir" / "fragments.parquet"))
+
+
+def test_a_search_space_older_code_made_is_predicted_with_a_warning(fake, search_space, tmp_path):
+    """Until 2026-11-11 one with no layout (built before PR #110, with no
+    decoy proteins) was predicted without a word (review of 2026-11-10, B8)."""
+    import warnings
+
+    source = load_library(search_space)
+    record = {k: v for k, v in source.metadata["x.constellation.search_space"].items() if k != "layout"}
+    old = tmp_path / "old_space"
+    save_library(source.with_metadata({"x.constellation.search_space": record}), old, format="parquet_dir")
+    with pytest.warns(UserWarning, match=r"search space records no layout.*rebuild it with `massspec search-space`"):
+        assert _jc(old, tmp_path / "old_out") == 0
+    with warnings.catch_warnings(record=True) as seen:
+        warnings.simplefilter("always")
+        assert _jc(search_space, tmp_path / "out") == 0
+    assert not [w for w in seen if "layout" in str(w.message)]
 
 
 def test_resume_reuses_only_the_same_prediction(fake, search_space, tmp_path, capsys):
@@ -183,11 +209,15 @@ def test_properties_can_be_left_out_and_charges_filtered(fake, search_space, tmp
     assert _jc(search_space, tmp_path / "b", "--min-charge-probability", "0.3") == 0
     filtered = load_library(tmp_path / "b" / "library_pqdir")
     report = json.loads((tmp_path / "b" / "manifest.json").read_text())["prediction"]
-    targets = filtered.precursors.join(filtered.peptides.select(["peptide_id", "is_decoy"]), keys="peptide_id")
-    targets = targets.filter(pc.invert(targets.column("is_decoy")))
-    assert pc.min(targets.column("charge_probability")).as_py() >= 0.3
+    kept = filtered.precursors.join(filtered.peptides.select(["peptide_id", "is_decoy"]), keys="peptide_id")
+    # Targets and decoys alike are judged on their own predictions (until
+    # 2026-11-07 decoys were never judged and followed their targets).
+    for decoy in (False, True):
+        part = kept.filter(pc.equal(kept.column("is_decoy"), decoy))
+        assert part.num_rows and pc.min(part.column("charge_probability")).as_py() >= 0.3
     assert report["refused"]["charge_state"]["below_min_charge_probability"] > 0
-    assert report["dropped_with_partner"] > 0  # decoys follow their target
+    assert report["dropped_targets"] > 0 and report["dropped_decoys"] > 0
+    assert "dropped_with_partner" not in report
 
 
 def test_a_peptide_list(fake, tmp_path):

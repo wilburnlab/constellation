@@ -36,9 +36,15 @@ What "canonical" settles
 
 Two strings for one molecule must give one key:
 
+- residues are upper case: ProForma is case-insensitive (spec 2.0 and
+  2.1), so ``pepTIDEK`` is ``PEPTIDEK`` (the parser reads it so; a
+  ``Peptidoform`` built by hand is upper-cased here);
 - a modification is written by accession (``[UNIMOD:35]``), whether it
-  arrived as an accession or as a name the vocabulary knows
-  (``[Oxidation]``); names the vocabulary does not know are kept;
+  arrived as an accession, with its prefix in any case
+  (``[unimod:35]``), or as a name the vocabulary knows in any case
+  (``[Oxidation]``, ``[oxidation]``, ``[U:Oxidation]``); names the
+  vocabulary does not know are kept, and so is a name under another CV's
+  prefix (``[M:phospho]`` is PSI-MOD's to define, not UNIMOD:21);
 - a bare mass is rounded to ``MASS_DECIMALS`` places, so ``+57.02146``
   and ``+57.0214635`` agree (it is still not *resolved*: deciding which
   modification a mass stands for needs the residue and belongs to the
@@ -73,6 +79,7 @@ from constellation.core.sequence.proforma import (
     Peptidoform,
     TaggedMod,
     format_proforma,
+    normalize_isotopes,
     parse_proforma,
 )
 from constellation.massspec.library.library import Library
@@ -91,6 +98,10 @@ ID_SCHEME_METADATA_KEY = "x.constellation.id_scheme"
 MASS_DECIMALS = 4
 
 _ID_MASK = (1 << 63) - 1
+
+#: The CVs a modification name is UNIMOD's under: none given, or UNIMOD's
+#: own prefix in either spelling.
+_UNIMOD_NAME_CVS = frozenset({None, "UNIMOD", "U"})
 
 # A string that is already canonical and needs no parsing: uppercase
 # residues, at most one accession-form UNIMOD modification per site.
@@ -123,7 +134,13 @@ def _canonical_modref(mod: ModRef, vocab: ModVocab) -> ModRef:
     if mod.accession is not None:
         return ModRef(cv=mod.cv, accession=mod.accession)
     if mod.name is not None:
-        for candidate in (f"{mod.cv}:{mod.name}" if mod.cv else None, mod.name):
+        # The bare name is looked up in the vocabulary only for a name of no
+        # CV or of UNIMOD's: a name under another CV's prefix (PSI-MOD
+        # ``M:``, RESID ``R:``, XLMOD ``X:``, GNO ``G:``) is that CV's to
+        # define, and is kept. Until 2026-11-11 it was found in UNIMOD too,
+        # so ``[M:phospho]`` became UNIMOD:21 (review of 2026-11-10, B13).
+        unimod_name = mod.cv in _UNIMOD_NAME_CVS
+        for candidate in (f"{mod.cv}:{mod.name}" if mod.cv else None, mod.name if unimod_name else None):
             if candidate is not None and candidate in vocab:
                 cv, _, accession = vocab.get(candidate).id.partition(":")
                 return ModRef(cv=cv, accession=accession)
@@ -163,8 +180,18 @@ def _canonical_peptidoform(peptide: Peptidoform, vocab: ModVocab) -> Peptidoform
         (_canonical_modref(m, vocab) for m in peptide.labile_mods),
         key=lambda m: format_proforma(Peptidoform("A", labile_mods=(m,))),
     )
+    # One spelling of a label: <D> and <2H> are one molecule (until
+    # 2026-11-10 they had two keys). No producer here wrote <D> or <T> (search
+    # spaces normalise their labels), so no id on disk changes, and the
+    # scheme keeps its name: ``ID_SCHEME`` is part of the EncyclopeDIA
+    # workflow's stage keys, so a new name would make every finished search
+    # look unfinished.
+    try:
+        isotopes = normalize_isotopes(peptide.global_isotopes)
+    except ValueError as exc:
+        raise NoCanonicalKeyError(str(exc)) from None
     return Peptidoform(
-        sequence=peptide.sequence,
+        sequence=peptide.sequence.upper(),
         residue_mods={
             position: _canonical_site(mods, vocab)
             for position, mods in sorted(peptide.residue_mods.items())
@@ -173,7 +200,7 @@ def _canonical_peptidoform(peptide: Peptidoform, vocab: ModVocab) -> Peptidoform
         n_term_mods=_canonical_site(peptide.n_term_mods, vocab),
         c_term_mods=_canonical_site(peptide.c_term_mods, vocab),
         labile_mods=tuple(labile),
-        global_isotopes=tuple(sorted(peptide.global_isotopes)),
+        global_isotopes=isotopes,
     )
 
 
@@ -333,14 +360,18 @@ def with_content_ids(library: Library, *, vocab: ModVocab = UNIMOD) -> Library:
 
     ``protein_id``, ``peptide_id`` and ``precursor_id`` are recomputed
     from the accession, the modified sequence, and the modified sequence
-    plus charge; the foreign keys in ``precursors``, ``fragments`` and
-    ``protein_peptide`` follow. ``modified_sequence`` is rewritten to
-    its canonical key, so a reader of the tables can check an id against
-    the row it sits on. The scheme is recorded in the metadata.
+    plus charge; every table naming them follows (``precursors``,
+    ``fragments``, ``protein_peptide``, the spans and their edges, the
+    modification rows, and ``decoy_of``). ``modified_sequence`` is
+    rewritten to its canonical key, so a reader of the tables can check
+    an id against the row it sits on. The scheme is recorded in the
+    metadata.
 
     Raises ``ValueError`` when two rows turn out to be the same entity
     (two spellings of one peptide; the same peptide and charge twice),
-    since the result could not have unique ids.
+    since the result could not have unique ids, and when ``decoy_of``
+    names a peptide the library does not hold under ids that are not
+    already content ids.
     """
     accessions = library.proteins.column("accession").to_pylist()
     protein_keys = [canonical_protein_key(a) for a in accessions]
@@ -396,6 +427,34 @@ def with_content_ids(library: Library, *, vocab: ModVocab = UNIMOD) -> Library:
         "peptide_id",
         _remap(library.protein_peptide.column("peptide_id"), old_peptide, new_peptide),
     )
+    # ``decoy_of`` names the peptide a decoy was made from, which a library
+    # need not hold (a subset may keep a decoy without its target): one it
+    # holds is re-keyed with it; one it does not can be kept only if it is
+    # already a content id. Until 2026-11-07 decoy_of, the spans, their
+    # edges and the modification rows kept their old ids.
+    decoy_of = library.peptides.column("decoy_of")
+    held = pc.fill_null(pc.is_in(decoy_of, value_set=old_peptide), False)
+    dangling = pc.and_(pc.is_valid(decoy_of), pc.invert(held))
+    if pc.any(dangling).as_py() and library.metadata_extras.get(ID_SCHEME_METADATA_KEY) != ID_SCHEME:
+        raise ValueError(
+            "decoy_of names peptides this library does not hold, and its ids are not content ids, "
+            "so theirs cannot be computed"
+        )
+    peptides = _set(
+        peptides, "decoy_of", pc.if_else(dangling, decoy_of, _remap(decoy_of, old_peptide, new_peptide))
+    )
+    spans = library.peptide_spans
+    if spans.num_rows:
+        spans = _set(spans, "protein_id", _remap(spans.column("protein_id"), old_protein, new_protein))
+    span_edges = library.span_peptide
+    if span_edges.num_rows:
+        span_edges = _set(span_edges, "protein_id", _remap(span_edges.column("protein_id"), old_protein, new_protein))
+        span_edges = _set(span_edges, "peptide_id", _remap(span_edges.column("peptide_id"), old_peptide, new_peptide))
+    modifications = library.peptide_modifications
+    if modifications.num_rows:
+        modifications = _set(
+            modifications, "peptide_id", _remap(modifications.column("peptide_id"), old_peptide, new_peptide)
+        )
     return replace(
         library,
         proteins=proteins,
@@ -403,6 +462,9 @@ def with_content_ids(library: Library, *, vocab: ModVocab = UNIMOD) -> Library:
         precursors=precursors,
         fragments=fragments,
         protein_peptide=edges,
+        peptide_spans=spans,
+        span_peptide=span_edges,
+        peptide_modifications=modifications,
         metadata_extras={**library.metadata_extras, ID_SCHEME_METADATA_KEY: ID_SCHEME},
     )
 

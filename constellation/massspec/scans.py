@@ -30,6 +30,7 @@ Retention times are seconds throughout, as in the bundle.
 from __future__ import annotations
 
 import logging
+import warnings
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -45,6 +46,8 @@ from constellation.massspec.acquisition_structure import (
     MIN_VISITS_PER_DIA_WINDOW,
     AcquisitionType,
     infer_acquisition_structure,
+    parent_scans,
+    unsupported,
 )
 from constellation.massspec.bundle import (
     BUNDLE_KINDS,
@@ -205,30 +208,40 @@ def scan_table(
     file stores them; it is null for MS1 and for a level whose windows are
     not revisited (DDA, where nearly every scan has its own). ``parent_scan``
     (int32) is the scan a higher-level scan was taken from: its recorded
-    precursor scan, else the last scan of the level below before it. Columns
-    a bundle predates are null.
+    precursor scan, else the last scan of the level below before it, at the
+    same FAIMS voltage (``acquisition_structure.parent_scans``). Columns a
+    bundle predates are null.
     """
     path = Path(bundle_dir) / "scan_metadata.parquet"
     available = set(pq.read_schema(path).names)
     wanted = list(dict.fromkeys(["scan", "level", "rt", "isolation_lower", "isolation_upper",
-                                 "precursor_scan", *columns]))  # fmt: skip
+                                 "precursor_scan", "faims_cv", *columns]))  # fmt: skip
     table = pq.read_table(path, columns=[c for c in wanted if c in available])
     for name in wanted:
         if name not in available:
             table = table.append_column(name, pa.nulls(table.num_rows, pa.float64()))
-    if levels is not None:
-        table = table.filter(pc.is_in(table.column("level"), pa.array(list(levels), pa.int8())))
     table = table.sort_by("scan")
 
     level = table.column("level").to_numpy(zero_copy_only=False).astype(np.int64)
     window = _window_ids(table, level)
+    # Derived over every level, then filtered: filtering first left an MS2
+    # scan of ``levels=[2]`` no MS1 scan to be the parent of (review A12).
     parent = _parent_scans(table, level)
+    reasons = unsupported(pq.read_table(path, columns=[c for c in ("faims_cv", "filter_string") if c in available]))
+    if reasons:
+        # The browser shows such a run, but no parent can be trusted in it
+        # (the sweep and the .dia export refuse it; review A13).
+        warnings.warn(f"{Path(bundle_dir).name}: " + "; and ".join(reasons) + ": parent scans are not given",
+                      stacklevel=2)  # fmt: skip
+        parent = pa.nulls(table.num_rows, pa.int32())
     keep = [c for c in dict.fromkeys(columns) if c in table.column_names]
     for required in ("scan", "level", "rt"):
         if required not in keep:
             keep.insert(0, required)
-    out = table.select(keep)
-    return out.append_column("window", window).append_column("parent_scan", parent)
+    out = table.select(keep).append_column("window", window).append_column("parent_scan", parent)
+    if levels is not None:
+        out = out.filter(pc.is_in(out.column("level"), pa.array(list(levels), pa.int8())))
+    return out
 
 
 def _window_ids(table: pa.Table, level: np.ndarray) -> pa.Array:
@@ -247,20 +260,15 @@ def _window_ids(table: pa.Table, level: np.ndarray) -> pa.Array:
 
 
 def _parent_scans(table: pa.Table, level: np.ndarray) -> pa.Array:
-    scan = table.column("scan").to_numpy(zero_copy_only=False).astype(np.int64)
-    recorded = table.column("precursor_scan").to_numpy(zero_copy_only=False)
-    parent = np.full(scan.size, -1, dtype=np.int64)
-    for lvl in np.unique(level[level > 1]):
-        below = np.flatnonzero(level == lvl - 1)
-        at = np.flatnonzero(level == lvl)
-        if below.size:
-            # Rows are in scan order, so the last lower-level row before each
-            # scan is found by position.
-            before = np.searchsorted(below, at, side="left") - 1
-            ok = before >= 0
-            parent[at[ok]] = scan[below[before[ok]]]
-        given = ~np.isnan(recorded[at]) & (recorded[at] > 0)
-        parent[at[given]] = recorded[at[given]].astype(np.int64)
+    """Each scan's parent (``acquisition_structure.parent_scans``: the
+    recorded master scan, else the last scan of the level below before it,
+    at the same FAIMS voltage)."""
+    parent = parent_scans(
+        table.column("scan").to_numpy(zero_copy_only=False),
+        level,
+        table.column("precursor_scan").to_numpy(zero_copy_only=False),
+        table.column("faims_cv").to_numpy(zero_copy_only=False),
+    )
     return pa.array(parent.astype(np.int32), pa.int32(), mask=parent < 0)
 
 
@@ -585,7 +593,7 @@ def locate_precursor(
     scans: pa.Table,
     *,
     precursor_mz: float,
-    rt: float,
+    rt: float | None,
     level: int = 2,
 ) -> dict[str, object]:
     """Where a precursor at ``precursor_mz`` eluting at ``rt`` was measured.
@@ -596,7 +604,9 @@ def locate_precursor(
     (the scan of ``level`` nearest ``rt`` that isolated the precursor) and
     ``parent_scan`` (the scan of the level below nearest ``rt``). A
     peptide-centric search reports the apex at a scan of the covering
-    window, so ``ms_scan`` is that apex scan exactly.
+    window, so ``ms_scan`` is that apex scan exactly. Without ``rt`` (an
+    identification with no apex) the window and its isolation are found
+    from the m/z alone, and the scans are None.
     """
     windows = isolation_window_table(scans)
     windows = windows.filter(pc.equal(windows.column("level"), level))
@@ -607,7 +617,10 @@ def locate_precursor(
             w = min(rows, key=lambda r: abs(r["center"] - precursor_mz))
             found["window"] = w["window"]
             found["isolation"] = (w["isolation_lower"], w["isolation_upper"])
-            found["ms_scan"] = nearest_scan(scans, rt, level=level, window=w["window"])
+            if rt is not None:
+                found["ms_scan"] = nearest_scan(scans, rt, level=level, window=w["window"])
+    elif rt is None:
+        pass  # a DDA scan is found by its time; with none there is nothing to find
     else:
         sub = _select(scans, level, None)
         lo = sub.column("isolation_lower").to_numpy(zero_copy_only=False)
@@ -619,7 +632,7 @@ def locate_precursor(
             best = int(idx[int(np.argmin(np.abs(times - rt)))])
             found["ms_scan"] = int(sub.column("scan")[best].as_py())
             found["isolation"] = (float(lo[best]), float(hi[best]))
-    found["parent_scan"] = nearest_scan(scans, rt, level=level - 1) if level > 1 else None
+    found["parent_scan"] = nearest_scan(scans, rt, level=level - 1) if level > 1 and rt is not None else None
     return found
 
 

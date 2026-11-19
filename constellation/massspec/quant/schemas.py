@@ -154,7 +154,9 @@ TRANSMISSION_PEPTIDE_PRECURSOR: pa.Schema = pa.schema(
 
 
 #: 2 (2026-11-05): ``is_decoy``.
-XIC_TARGET_SCHEMA_VERSION: int = 2
+#: 3 (2026-11-07): ``rt_library`` and ``rt_scale``.
+#: 4 (2026-11-09): ``decoy_set``.
+XIC_TARGET_SCHEMA_VERSION: int = 4
 
 
 # The normalized extraction-target contract: the single thing the
@@ -170,6 +172,10 @@ XIC_TARGET_SCHEMA_VERSION: int = 2
 # modseq+charge pair (required for MS2 fragment ladders). The extractor
 # enforces that, not the schema. RT gating: explicit `[rt_start, rt_end]`
 # overrides `rt_center ± rt_window`; all-null → all-RT (untargeted).
+# `rt_center` is a time in the run's own seconds; a library's time on a
+# model's scale (`rt_scale`: `chronologer_hi_seconds`, `irt`, ...) is
+# carried as `rt_library` and gates nothing until it has been mapped onto
+# the run (`massspec.rt`).
 XIC_TARGET_TABLE: pa.Schema = pa.schema(
     [
         # Caller's id for output join-back (precursor_id / psm_id / row index).
@@ -191,6 +197,18 @@ XIC_TARGET_TABLE: pa.Schema = pa.schema(
         # A decoy target (from a search space's decoys); null where the
         # source does not say. Carried into the sweep's queries and summary.
         pa.field("is_decoy", pa.bool_(), nullable=True),
+        # Which set of decoys a decoy belongs to (`PEPTIDE_TABLE.decoy_set`:
+        # 0 the search's own decoys, 1, 2, ... extra or entrapment sets);
+        # null for a target and where the source does not say. Which sets
+        # compete in an FDR estimate is the estimate's decision, not this
+        # table's, so every set is carried as it is.
+        pa.field("decoy_set", pa.int16(), nullable=True),
+        # The source library's own retention time and the clock it is on
+        # (`x.massspec.prediction.rt_scale`): `observed` (a run's seconds,
+        # which is then also `rt_center`) or a model's scale, for the
+        # calibration that maps it onto this run.
+        pa.field("rt_library", pa.float64(), nullable=True),
+        pa.field("rt_scale", pa.string(), nullable=True),
     ],
     metadata={
         b"schema_name": b"XICTarget",
@@ -199,7 +217,11 @@ XIC_TARGET_TABLE: pa.Schema = pa.schema(
 )
 
 
-XIC_TRACE_SCHEMA_VERSION: int = 1
+#: 2 (2026-11-10): with zero-filling (``drop_unmatched=False``), a channel outside
+#: its scan's acquired m/z range gets no zero row: it was never measured.
+#: 3 (2026-11-11): with zero-filling, a scan read and holding no points gives
+#: its zero rows (it gave none, a gap in the trace).
+XIC_TRACE_SCHEMA_VERSION: int = 3
 
 
 # Long-form XIC extraction output — one row per matched (target, scan,
@@ -212,8 +234,10 @@ XIC_TRACE_SCHEMA_VERSION: int = 1
 # precision guarantee: extracted against an f32-m/z peak index, the
 # *realized* precision of `mz_observed` / `mz_error_*` is f32 unless the
 # extractor's `exact_error` path re-derives them from the canonical
-# table. `mz_error_*` are SIGNED, conventional (observed - theoretical) —
-# derived from the matching kernel's `signed_delta` — so downstream
+# table. `mz_error_*` are SIGNED, conventional (observed - theoretical),
+# computed from the matched point and the channel's m/z (the matching
+# kernel's own `signed_delta` is query − axis, the other way round, and the
+# sweep does not use it), so downstream
 # probabilistic scoring stays re-extraction-free. This is the terminal artifact;
 # trace → PRECURSOR_QUANT reduction is a separate downstream step.
 XIC_TRACE_TABLE: pa.Schema = pa.schema(

@@ -22,8 +22,10 @@ each scan's first row, as the scan-major extractor took them. Terms
 
 from __future__ import annotations
 
+import logging
 import shutil
 import tempfile
+import uuid
 import weakref
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import Future, ProcessPoolExecutor, as_completed
@@ -48,17 +50,31 @@ from constellation.massspec.sweep.claims import Claims, claims_table, find_claim
 from constellation.massspec.sweep.evidence import Evidence, EvidenceGate, count_evidence, decide
 from constellation.massspec.sweep.kernel import match_group
 from constellation.massspec.sweep.queries import QueryPlan
-from constellation.massspec.sweep.reduce import Ledger, Matches, QueryBatch, Reducer, eligible_counts
+from constellation.massspec.sweep.reduce import Ledger, Matches, QueryBatch, Reducer, eligible_counts, gaps_from_windows
 from constellation.massspec.sweep.rules import AllWithin, MatchRule, Nearest
 from constellation.massspec.sweep.schemas import SWEEP_EVIDENCE_TABLE, SWEEP_POINT_CLAIM_TABLE
 from constellation.massspec.sweep.schedule import (
     active_queries,
     isolation_groups,
+    order_by,
     pair_eligible,
     ragged_arange,
 )
 
-__all__ = ["SweepSettings", "SweepResult", "sweep", "CLAIMS"]
+__all__ = ["SweepSettings", "SweepResult", "sweep", "CLAIMS", "LAYOUTS"]
+
+_LOG = logging.getLogger(__name__)
+
+#: Bytes a spilled row (a match, an evidence count, a claim) takes on disk,
+#: compressed, for the free-space check before a spill: about what a run
+#: file of matches measures (eight columns, two of them float64).
+SPILL_BYTES_PER_ROW = 48
+
+#: How a sweep reads a bundle: ``scan_major`` (its scan-ordered peaks in
+#: scan ranges, every match written and shuffled to the reducers) or
+#: ``precursor_major`` (its precursor-major layout a unit of queries at a
+#: time, reduced where read; ``sweep.precursor_major``).
+LAYOUTS = ("scan_major", "precursor_major")
 
 #: The name of the claims output, beside the reducers'.
 CLAIMS = "point_claims"
@@ -92,14 +108,37 @@ class SweepSettings:
     kernel_elements: int = 1 << 21
     #: Points per map shard when the sweep runs on disk.
     shard_rows: int = 16 << 20
-    #: Matches per reduce bucket when the sweep runs on disk.
+    #: Rows a reduce bucket builds (``_reduce_weights``: matches, gate pairs,
+    #: and every eligible cell for a reducer that ``zero_fills``), on disk and
+    #: in memory alike.
     reduce_rows: int = 1 << 22
     #: Matches a map shard holds before writing them out as a sorted run.
     run_rows: int = 4 << 20
-    #: Matches a sweep in memory holds before it carries on on disk. A held
+    #: Rows per row group of a sorted run. A bucket reads, from every run,
+    #: the row groups its query range overlaps: whole 2^18-row groups made
+    #: each bucket decode far more than its own rows, growing with the
+    #: square of the matches (an estimated 8-15x at 476M; review of
+    #: 2026-11-06).
+    run_row_group_rows: int = 1 << 15
+    #: Rows (matches, evidence counts and claims) a sweep in memory holds
+    #: before it carries on on disk, tested after every window group. A held
     #: match costs some 200–500 bytes at peak (sorting, the reducers' tables),
-    #: so this keeps an in-memory sweep near a disk worker's 3 GB.
+    #: so this keeps an in-memory sweep near a disk worker's 3 GB. Until
+    #: 2026-11-10 it was tested after a whole block of points and counted
+    #: matches alone (a GPF fraction makes about 61 matches a point).
     memory_rows: int = 8 << 20
+    #: Eligible cells per unit of a precursor-major sweep: a run of queries
+    #: in precursor m/z order, read and reduced in one task. Bounds the
+    #: queries a task holds; what it reads is the scans they can match in.
+    unit_cells: int = 1 << 28
+    #: Eligible cells per batch inside a unit: what bounds a task's matches
+    #: and the reducers' input at once.
+    batch_cells: int = 1 << 22
+    #: In a precursor-major sweep whose reducers are all gated, count each
+    #: batch's evidence and decide the gate first, then match only the
+    #: queries it passed (the two-pass gate, in one pass over the points it
+    #: has in memory). The outputs are the same either way.
+    gate_first: bool = True
 
     def tolerance(self, level: int) -> Tolerance:
         if level in self.tolerances:
@@ -124,6 +163,9 @@ class SweepResult:
     #: Schema metadata of an output beyond its schema's own (such as the
     #: tolerances a trace was extracted at), carried by ``table`` and ``write``.
     metadata: dict[str, dict[bytes, bytes]] = field(default_factory=dict)
+    #: The directory this sweep wrote, its own (under a ``work_dir``, a
+    #: ``sweep-<id>/`` that no later sweep touches); None in memory.
+    work: Path | None = None
 
     def table(self, name: str) -> pa.Table:
         """A reducer's whole output, read into memory from its parts if the
@@ -161,7 +203,10 @@ class SweepResult:
         with pq.ParquetWriter(tmp, schema) as writer:
             for f in self.parts[name]:
                 for batch in pq.ParquetFile(f).iter_batches():
-                    writer.write_batch(pa.RecordBatch.from_arrays(batch.columns, schema=schema))
+                    # By name, not position.
+                    writer.write_batch(
+                        pa.RecordBatch.from_arrays([batch.column(c.name).cast(c.type) for c in schema], schema=schema)
+                    )
         tmp.replace(out)
         return out
 
@@ -186,20 +231,96 @@ def _f64(col: pa.ChunkedArray) -> np.ndarray:
     return col.to_numpy(zero_copy_only=False).astype(np.float64)
 
 
-def _scan_metadata(bundle: Path) -> Ledger:
-    t = pq.read_table(
-        bundle / "scan_metadata.parquet",
-        columns=["scan", "level", "rt", "isolation_lower", "isolation_upper"],
-    ).sort_by("scan")
+#: Scan metadata the ledger carries beyond its own columns, when a bundle has them.
+_SCAN_CONTEXT = ("tic", "iit", "scan_window_lower", "scan_window_upper", "precursor_scan", "faims_cv", "peak_count",
+                 "intensity_floor", "centroider", "scan_windows", "filter_string")
+
+
+def _refuse_several_voltages(where: str, cv: np.ndarray | None) -> None:
+    """A run of several FAIMS compensation voltages is refused: the sweep
+    keys a scan's window by its isolation bounds alone, so both voltages'
+    scans would be one window, and a peptide transmitted at one shows
+    evidence in every other scan of it (the gate passed 0 of 6 planted
+    peptides with two voltages, 6 of 6 with one; review of 2026-11-09, A1).
+    Keying windows by voltage would not be enough: a query stays eligible
+    at both, and its evidence runs would still interleave."""
+    if cv is None:
+        return
+    seen = np.unique(cv[~np.isnan(cv)])
+    if seen.size > 1:
+        raise ValueError(
+            f"{where} is a multi-CV FAIMS run (compensation voltages {', '.join(f'{v:g}' for v in seen)}); "
+            f"the sweep does not separate voltages yet. Split it by CV first."
+        )
+
+
+def _scan_metadata(bundle: Path, window: tuple[int, int] | None = None) -> Ledger:
+    """The bundle's scans as a ledger, with no points counted yet; a scan
+    outside ``window`` (the half-open scan range a sweep reads) is marked
+    not read."""
+    path = bundle / "scan_metadata.parquet"
+    context = [c for c in _SCAN_CONTEXT if c in pq.read_schema(path).names]
+    t = pq.read_table(path, columns=["scan", "level", "rt", "isolation_lower", "isolation_upper", *context]).sort_by("scan")
     n = t.num_rows
-    return Ledger(
-        scan=t.column("scan").to_numpy().astype(np.int64),
-        level=t.column("level").to_numpy().astype(np.int8),
+
+    def opt(name):
+        return _f64(t.column(name).cast(pa.float64()).fill_null(np.nan)) if name in context else None
+
+    cv = opt("faims_cv")
+    from constellation.massspec.acquisition_structure import impute_injection_times, refuse_unsupported
+
+    # The one test the browser and the .dia export use too (review A13).
+    refuse_unsupported(t, f"{bundle} cannot be swept")
+    scan = t.column("scan").to_numpy().astype(np.int64)
+    level = t.column("level").to_numpy().astype(np.int8)
+    tic, iit = opt("tic"), opt("iit")
+    imputed = None
+    if iit is not None and tic is not None:
+        iit, imputed = impute_injection_times(level, iit, tic)
+    floor = opt("intensity_floor")
+    centroider, vocabulary = None, ()
+    if "centroider" in context:
+        made = t.column("centroider")
+        vocabulary = tuple(sorted(v for v in pc.unique(made).to_pylist() if v is not None))
+        code = {v: i for i, v in enumerate(vocabulary)}
+        centroider = np.array([code.get(v, -1) if v is not None else -1 for v in made.to_pylist()], np.int16)
+    gaps = gaps_from_windows(t.column("scan_windows").to_pylist()) if "scan_windows" in context else (None, None, None)
+    ledger = Ledger(
+        scan=scan,
+        level=level,
         rt=_f64(t.column("rt")),
         lower=_f64(t.column("isolation_lower")),
         upper=_f64(t.column("isolation_upper")),
         n_points=np.zeros(n, dtype=np.int64),
+        tic=tic,
+        iit=iit,
+        scan_lower=opt("scan_window_lower"),
+        scan_upper=opt("scan_window_upper"),
+        parent=_parent_rows(scan, level, opt("precursor_scan"), cv),
+        peak_count=(t.column("peak_count").cast(pa.int64()).fill_null(-1).to_numpy().astype(np.int64)
+                    if "peak_count" in context else None),
+        read=None if window is None else (scan >= window[0]) & (scan < window[1]),
+        iit_imputed=imputed,
+        floor=floor,
+        centroider=centroider,
+        centroiders=vocabulary,
+        gap_offsets=gaps[0],
+        gap_lower=gaps[1],
+        gap_upper=gaps[2],
     )
+    return ledger
+
+
+def _parent_rows(scan: np.ndarray, level: np.ndarray, recorded, cv) -> np.ndarray:
+    """Each scan's parent (``parent_scans``) as a row of a ledger of
+    ``scan`` (in scan order), -1 for none or one not in it."""
+    from constellation.massspec.acquisition_structure import parent_scans
+
+    parent = parent_scans(scan, level, recorded, cv)
+    pos = np.searchsorted(scan, parent)
+    pos_c = np.minimum(pos, max(scan.size - 1, 0))
+    found = (parent >= 0) & (pos < scan.size) & (scan[pos_c] == parent) if scan.size else parent >= 0
+    return np.where(found, pos_c, -1).astype(np.int64)
 
 
 def _sorted_within_scans(offsets: np.ndarray, mz: np.ndarray) -> np.ndarray | None:
@@ -220,7 +341,8 @@ def _sorted_within_scans(offsets: np.ndarray, mz: np.ndarray) -> np.ndarray | No
 
 
 def _bundle_blocks(
-    bundle: Path, meta: Ledger, settings: SweepSettings, axis, *, blocks: Iterable[ScanBlock] | None = None
+    bundle: Path, meta: Ledger, settings: SweepSettings, axis, *, blocks: Iterable[ScanBlock] | None = None,
+    levels: Sequence[int] | None = None,
 ) -> Iterator[_Block]:
     if blocks is None:
         blocks = iter_scan_blocks(bundle, columns=("mz", "intensity"), block_rows=settings.block_rows)
@@ -234,30 +356,56 @@ def _bundle_blocks(
             )
         counts = np.diff(b.offsets)
         meta.n_points[at] = counts
-        mz = b.columns["mz"].astype(np.float64, copy=False)
-        intensity = b.columns["intensity"].astype(np.float64, copy=False)
-        level = meta.level[at]
-        if axis is not None:
-            point_level = np.repeat(level, counts)
-            mz = mz.copy()
-            for lvl in np.unique(level):
-                sel = point_level == lvl
-                mz[sel] = axis.corrected(int(lvl), mz[sel])
-        point_index = ragged_arange(np.zeros(b.n_scans, np.int64), counts)
-        perm = _sorted_within_scans(b.offsets, mz)
-        if perm is not None:
-            mz, intensity, point_index = mz[perm], intensity[perm], point_index[perm]
-        yield _Block(
-            scan=b.scan,
-            level=level,
-            rt=meta.rt[at],
-            lower=meta.lower[at],
-            upper=meta.upper[at],
-            offsets=b.offsets,
-            mz=mz,
-            intensity=intensity,
-            point_index=point_index,
-        )
+        _fill_floors(meta, at, b.offsets, b.columns["intensity"])
+        yield _make_block(meta, at, b.scan, b.offsets, b.columns["mz"], b.columns["intensity"],
+                          ragged_arange(np.zeros(b.n_scans, np.int64), counts), axis, levels)  # fmt: skip
+
+
+def _fill_floors(meta: Ledger, at: np.ndarray, offsets: np.ndarray, intensity: np.ndarray) -> None:
+    """Each whole scan's lowest intensity, for scans whose bundle recorded
+    none (``Ledger.fill_floor``)."""
+    counts = np.diff(offsets)
+    has = counts > 0
+    if not has.any() or not (meta.floor_source[at[has]] == 0).any():
+        return
+    lowest = np.minimum.reduceat(np.asarray(intensity, np.float64), offsets[:-1][has])
+    meta.fill_floor(at[has], lowest)
+
+
+def _make_block(meta: Ledger, at: np.ndarray, scan: np.ndarray, offsets: np.ndarray, mz: np.ndarray,
+                intensity: np.ndarray, point_index: np.ndarray, axis,
+                levels: Sequence[int] | None = None) -> _Block:  # fmt: skip
+    """A block of whole scans (ledger rows ``at``), each scan's points in
+    stored order: the m/z axis corrected and each scan's points sorted by
+    the corrected m/z, each keeping its stored position. Only ``levels``
+    (all, when not given) are corrected, the levels a plan matches: the
+    others are never matched, and correcting them refused a sweep of MS2
+    whose curve could not be applied at MS1 (Codex, 2026-11-10)."""
+    mz = mz.astype(np.float64, copy=False)
+    intensity = intensity.astype(np.float64, copy=False)
+    level = meta.level[at]
+    if axis is not None:
+        point_level = np.repeat(level, np.diff(offsets))
+        mz = mz.copy()
+        for lvl in np.unique(level):
+            if levels is not None and int(lvl) not in levels:
+                continue
+            sel = point_level == lvl
+            mz[sel] = axis.corrected(int(lvl), mz[sel])
+    perm = _sorted_within_scans(offsets, mz)
+    if perm is not None:
+        mz, intensity, point_index = mz[perm], intensity[perm], point_index[perm]
+    return _Block(
+        scan=scan,
+        level=level,
+        rt=meta.rt[at],
+        lower=meta.lower[at],
+        upper=meta.upper[at],
+        offsets=offsets,
+        mz=mz,
+        intensity=intensity,
+        point_index=point_index,
+    )
 
 
 def _table_blocks(table: pa.Table, block_rows: int, levels: Sequence[int]) -> tuple[list[_Block], Ledger]:
@@ -276,14 +424,25 @@ def _table_blocks(table: pa.Table, block_rows: int, levels: Sequence[int]) -> tu
     nan = np.full(n, np.nan)
     lower = _f64(t.column("isolation_lower")) if "isolation_lower" in names else nan
     upper = _f64(t.column("isolation_upper")) if "isolation_upper" in names else nan
+    cv = _f64(t.column("faims_cv").cast(pa.float64()).fill_null(np.nan))[starts] if "faims_cv" in names else None
+    _refuse_several_voltages("the table of points", cv)
+    level = t.column("level").to_numpy(zero_copy_only=False).astype(np.int8)[starts]
+    # The table's scans are in time order; the parent rule wants scan order.
+    by_scan = np.argsort(scan[starts], kind="stable")
+    parent = np.full(starts.size, -1, np.int64)
+    rows = _parent_rows(scan[starts][by_scan], level[by_scan], None, None if cv is None else cv[by_scan])
+    parent[by_scan] = np.where(rows >= 0, by_scan[np.maximum(rows, 0)], -1)
     ledger = Ledger(
         scan=scan[starts],
-        level=t.column("level").to_numpy(zero_copy_only=False).astype(np.int8)[starts],
+        level=level,
         rt=_f64(t.column("rt"))[starts],
         lower=lower[starts],
         upper=upper[starts],
         n_points=np.diff(offsets),
+        parent=parent,
     )
+    if starts.size:
+        ledger.fill_floor(np.arange(starts.size), np.minimum.reduceat(_f64(t.column("intensity")), starts))
     mz = _f64(t.column("mz"))
     intensity = _f64(t.column("intensity"))
     point_index = ragged_arange(np.zeros(starts.size, np.int64), np.diff(offsets))
@@ -318,6 +477,12 @@ class _MapOut:
     matches: Matches
     evidence: Evidence
     claims: Claims
+    #: The marker that follows a block's last window group (an empty part).
+    ends_block: bool = False
+    #: The cells this part's window group could match: its queries'
+    #: channels times its scans, ignoring retention-time intervals (the
+    #: spill's estimate scales by them; :func:`_cells_by_window`).
+    cells: int = 0
 
     @classmethod
     def concat(cls, parts: list[_MapOut]) -> _MapOut:
@@ -325,26 +490,66 @@ class _MapOut:
             Matches.concat([p.matches for p in parts]),
             Evidence.concat([p.evidence for p in parts]),
             Claims.concat([p.claims for p in parts]),
+            cells=sum(p.cells for p in parts),
         )
 
+    @property
+    def rows(self) -> int:
+        """What it holds, in rows: matches, evidence counts and claims."""
+        return self.matches.n + self.evidence.n + self.claims.n
 
-def _map_block(block: _Block, plan: QueryPlan, settings: SweepSettings) -> _MapOut:
-    matches, evidence, claims = [], [], []
-    gate = settings.gate
+
+def _map_block(block: _Block, plan: QueryPlan, settings: SweepSettings, *, matches: bool = True,
+               evidence: bool = True, only: np.ndarray | None = None) -> _MapOut:  # fmt: skip
+    """A block's matches, evidence and claims, all its window groups at once."""
+    return _MapOut.concat(list(_map_block_parts(block, plan, settings, matches=matches, evidence=evidence,
+                                                only=only)))  # fmt: skip
+
+
+def _map_parts(blocks: Iterable[_Block], plan: QueryPlan, settings: SweepSettings) -> Iterator[_MapOut]:
+    """Every block's matches, evidence and claims, a window group at a time:
+    one stream, so a sweep that has to stop holding them part way through a
+    block hands the rest of it on (to the disk map) instead of finishing the
+    block in memory first."""
+    for block in blocks:
+        yield from _map_block_parts(block, plan, settings)
+        yield _BLOCK_END
+
+
+_BLOCK_END = _MapOut(Matches.concat([]), Evidence.concat([]), Claims.empty(), ends_block=True)
+
+
+def _map_block_parts(block: _Block, plan: QueryPlan, settings: SweepSettings, *, matches: bool = True,
+                     evidence: bool = True, only: np.ndarray | None = None) -> Iterator[_MapOut]:  # fmt: skip
+    """A block's matches, evidence and claims one window group at a time, so
+    a caller can write them out before the next group's are made: a block
+    is sized in points, and at proteome scale its matches (61 per point on
+    a GPF run) outgrew any run size until 2026-11-09. ``matches`` and
+    ``evidence`` say which to make (claims come with matches); ``only`` (a
+    mask over the plan's queries) matches those queries alone, as when the
+    gate has already been decided."""
+    gate = settings.gate if evidence else None
+    want_matches = matches
     for level in plan.levels:
         channels = plan.channels_for_level(level)
         if channels is None or channels.n == 0:
             continue
         rows = np.flatnonzero(block.level == level)
-        if rows.size == 0:
+        timed = rows[~np.isnan(block.rt[rows])]
+        if timed.size == 0:
+            # A scan without a retention time is never eligible
+            # (pair_eligible); one of them used to make min/max NaN and
+            # leave every scan of the level in the block unmatched.
             continue
         tolerance, unit = settings.tolerance(level)
         counts = channels.counts()
         active = active_queries(
-            plan.rt_lo, plan.rt_hi, counts > 0, float(block.rt[rows].min()), float(block.rt[rows].max())
-        )
+            plan.rt_lo, plan.rt_hi, counts > 0 if only is None else (counts > 0) & only,
+            float(block.rt[timed].min()), float(block.rt[timed].max()),
+        )  # fmt: skip
         groups = isolation_groups(
-            active, plan.precursor_mz, block.lower[rows], block.upper[rows], rows, gate=level > 1
+            active, plan.precursor_mz, block.lower[rows], block.upper[rows], rows, gate=level > 1,
+            order=plan.precursor_order if level > 1 else None,
         )
         assigned = plan.assigned_scan if level > 1 else None
 
@@ -356,15 +561,16 @@ def _map_block(block: _Block, plan: QueryPlan, settings: SweepSettings) -> _MapO
             return np.where(point >= 0, block.point_index[at], -1)
 
         for g in groups:
+            matches_out, evidence_out, claims = [], [], []
             n = counts[g.queries]
             channel_at = ragged_arange(channels.offsets[g.queries], n)
             channel_query = np.repeat(g.queries, n)
             channel_mz = channels.mz[channel_at]
             kw = dict(kernel=settings.kernel, crossover=settings.crossover,
                       max_elements=settings.kernel_elements)  # fmt: skip
-            m = match_group(block.mz, block.intensity, block.offsets, g.rows, channel_mz, settings.rule,
-                            tolerance, unit, **kw)  # fmt: skip
-            if m.n:
+            m = (match_group(block.mz, block.intensity, block.offsets, g.rows, channel_mz, settings.rule,
+                             tolerance, unit, **kw) if want_matches else None)  # fmt: skip
+            if m is not None and m.n:
                 row = g.rows[m.row]
                 query = channel_query[m.channel]
                 ok = eligible(query, row)
@@ -372,7 +578,7 @@ def _map_block(block: _Block, plan: QueryPlan, settings: SweepSettings) -> _MapO
                     row, query, sel = row[ok], query[ok], np.flatnonzero(ok)
                     channel = channel_at[m.channel[sel]] - channels.offsets[query]
                     point = stored(row, m.point[sel])
-                    matches.append(
+                    matches_out.append(
                         Matches(query=query, level=np.full(sel.size, level, np.int8),
                                 scan=block.scan[row], channel=channel, point_index=point, mz=m.mz[sel],
                                 intensity=m.intensity[sel], n_points=m.n_points[sel])  # fmt: skip
@@ -380,7 +586,7 @@ def _map_block(block: _Block, plan: QueryPlan, settings: SweepSettings) -> _MapO
                     if settings.claims and settings.rule.name != "sum":
                         claims.append(find_claims(level, block.scan[row], point, query, channel,
                                                   m.mz[sel], m.intensity[sel]))  # fmt: skip
-            if settings.claims and settings.rule.name == "sum":
+            if want_matches and settings.claims and settings.rule.name == "sum":
                 # A sum is one match per window; its claims are the window's points.
                 a = match_group(block.mz, block.intensity, block.offsets, g.rows, channel_mz,
                                 AllWithin(), tolerance, unit, **kw)  # fmt: skip
@@ -392,12 +598,13 @@ def _map_block(block: _Block, plan: QueryPlan, settings: SweepSettings) -> _MapO
                                           channel_at[a.channel[sel]] - channels.offsets[query], a.mz[sel],
                                           a.intensity[sel]))  # fmt: skip
             if gate is not None and (level > 1 or gate.min_isotopes is not None):
-                evidence.append(
+                evidence_out.append(
                     count_evidence(block.mz, block.intensity, block.offsets, g.rows, block.scan, channels,
                                    channel_at, channel_query, eligible, tolerance, unit, gate.top_peaks,
                                    by_charge=level == 1)  # fmt: skip
                 )
-    return _MapOut(Matches.concat(matches), Evidence.concat(evidence), Claims.concat(claims))
+            yield _MapOut(Matches.concat(matches_out), Evidence.concat(evidence_out), Claims.concat(claims),
+                          cells=int(counts[g.queries].sum()) * int(g.rows.size))  # fmt: skip
 
 
 def _load_axis(bundle: Path, settings: SweepSettings):
@@ -415,12 +622,21 @@ def _fragment_level(plan: QueryPlan) -> int | None:
     return next((lv for lv in plan.levels if lv > 1), None)
 
 
-def _batch(plan, queries, out: _MapOut, ledger, order, settings, shared) -> QueryBatch:
-    """A bucket's batch: matches sorted for reducers, and the gate decided."""
-    matches = out.matches.sorted(order[ledger.rows_of(out.matches.scan)])
-    evidence = out.evidence.take(np.lexsort((out.evidence.scan, out.evidence.query)))
+def _batch(plan, queries, out: _MapOut, ledger, order, settings, shared, *, presorted: bool = False,
+           sized_for_cells: bool = True) -> QueryBatch:  # fmt: skip
+    """A bucket's batch: matches sorted for reducers, and the gate decided.
+    ``presorted``: the matches and evidence already are (a slice of a
+    sweep's sorted whole), so they are not sorted again.
+    ``sized_for_cells``: whether the bucket was sized by its cells
+    (``QueryBatch.sized_for_cells``)."""
+    if presorted:
+        matches, evidence = out.matches, out.evidence
+    else:
+        matches = out.matches.sorted(order[ledger.rows_of(out.matches.scan)])
+        evidence = out.evidence.take(order_by(out.evidence.query, out.evidence.scan))
     batch = QueryBatch(plan=plan, queries=queries, matches=matches, scans=ledger, scan_order=order,
-                       settings=settings, evidence=evidence, shared=shared)  # fmt: skip
+                       settings=settings, evidence=evidence, shared=shared,
+                       sized_for_cells=sized_for_cells)  # fmt: skip
     if settings.gate is None:
         return batch
     frag = _fragment_level(plan)
@@ -443,9 +659,79 @@ def _batch(plan, queries, out: _MapOut, ledger, order, settings, shared) -> Quer
     return replace(batch, decision=decision)
 
 
-def _reduce(batch: QueryBatch, reducers: Sequence[Reducer]) -> list[pa.Table]:
+def _conform(table: pa.Table, schema: pa.Schema, who: str) -> pa.Table:
+    """``table`` as ``schema``: the same column names, in its order and
+    types. A missing or extra column is the reducer's mistake and is
+    refused, naming it; columns are matched by name, never by position
+    (a reducer returning two columns in another order had them written
+    swapped until 2026-11-07)."""
+    names, want = set(table.column_names), set(schema.names)
+    if names != want:
+        missing, extra = sorted(want - names), sorted(names - want)
+        raise ValueError(
+            f"reducer {who!r} returned a table that is not its schema"
+            + (f"; missing {missing}" if missing else "")
+            + (f"; not in its schema {extra}" if extra else "")
+        )
+    try:
+        return pa.table([table.column(f.name).cast(f.type) for f in schema], schema=schema)
+    except (pa.ArrowInvalid, pa.ArrowTypeError, pa.ArrowNotImplementedError) as exc:
+        raise ValueError(f"reducer {who!r} returned columns its schema does not take: {exc}") from exc
+
+
+def outputs_of(reducer: Reducer) -> dict[str, pa.Schema]:
+    """A reducer's outputs, by name: its ``outputs``, or the one named
+    ``name`` of ``schema`` (a reducer of one table)."""
+    outputs = getattr(reducer, "outputs", None)
+    if outputs is not None:
+        return dict(outputs)
+    return {reducer.name: reducer.schema}
+
+
+def _reduce(batch: QueryBatch, reducers: Sequence[Reducer]) -> list[dict[str, pa.Table]]:
+    """Each reducer's output tables by name, each held to its schema."""
     passing = batch.passing() if any(r.gated for r in reducers) else None
-    return [r.reduce(passing if r.gated else batch) for r in reducers]
+    out = []
+    for r in reducers:
+        got = r.reduce(passing if r.gated else batch)
+        schemas = outputs_of(r)
+        if isinstance(got, pa.Table):
+            if len(schemas) != 1:
+                raise ValueError(f"reducer {r.name!r} declares outputs {sorted(schemas)} but returned one table")
+            got = {next(iter(schemas)): got}
+        if set(got) != set(schemas):
+            raise ValueError(f"reducer {r.name!r} returned outputs {sorted(got)}, not its {sorted(schemas)}")
+        out.append({name: _conform(got[name], schemas[name], f"{r.name}:{name}" if name != r.name else name)
+                    for name in schemas})  # fmt: skip
+    return out
+
+
+def _check_outputs(reducers: Sequence[Reducer], settings: SweepSettings) -> None:
+    """Output names are unique across reducers, and not the claims'."""
+    seen: dict[str, str] = {}
+    for r in reducers:
+        for name in outputs_of(r):
+            if name == CLAIMS and settings.claims:
+                raise ValueError(f"reducer {r.name!r} names an output {CLAIMS!r}, the claims' own")
+            if name in seen:
+                raise ValueError(f"reducers {seen[name]!r} and {r.name!r} both name an output {name!r}")
+            seen[name] = r.name
+
+
+def _check_gate(plan: QueryPlan, settings: SweepSettings) -> None:
+    """Refuse a gate no query could pass: the gate counts distinct fragment
+    ions, so a plan keeping fewer than ``min_fragments`` channels per query
+    passes nothing (until 2026-11-09 a top 5 passed 0 of 1,756 targets
+    with no word)."""
+    gate = settings.gate
+    top = getattr(plan.settings, "top_fragments", None)
+    if gate is None or top is None or not any(level > 1 for level in plan.levels):
+        return
+    if top < gate.min_fragments:
+        raise ValueError(
+            f"the plan keeps the top {top} fragments of each query, fewer than the gate's min_fragments "
+            f"{gate.min_fragments}: no query could pass"
+        )
 
 
 def sweep(
@@ -457,62 +743,293 @@ def sweep(
     workers: int = 1,
     work_dir: Path | str | None = None,
     progress: ProgressCallback | None = None,
+    scan_range: tuple[int, int] | None = None,
+    rt_range: tuple[float, float] | None = None,
+    layout: str = "scan_major",
+    spill_dir: Path | str | None = None,
 ) -> SweepResult:
     """Sweep ``source`` for ``plan``'s queries and reduce the matches.
 
-    In memory unless ``workers > 1`` or a ``work_dir`` is given, or the
-    matches outgrow ``settings.memory_rows``. Then the bundle is cut into
+    In memory unless ``workers > 1`` or a ``work_dir`` is given, or what the
+    map holds outgrows ``settings.memory_rows`` (tested after every window
+    group). In memory the queries are still reduced in buckets of about
+    ``settings.reduce_rows`` built rows, as on disk; the outputs are held.
+    On disk the bundle is cut into
     scan ranges (from its footers, so the cut does not depend on
     ``workers``), each range's matches are written to ``work_dir`` in sorted
     runs of at most ``settings.run_rows``, and each bucket of queries is
     reduced from them, ``workers`` processes at a time for both. The outputs
-    are the same either way, byte for byte, whatever the number of workers.
-    Without a ``work_dir`` a temporary one is used, kept while the result
-    is, so its outputs are read as asked. With ``settings.claims`` the
-    claims table is the ``point_claims`` output.
+    are the same tables either way, and the same bytes whatever the number
+    of workers; a file written from a sweep on disk keeps its parts' row
+    groups, so it differs from an in-memory sweep's file in those alone.
+    Each sweep writes a directory of its own, ``work_dir/sweep-<id>/``
+    (``SweepResult.work``), which no later sweep into the same
+    ``work_dir`` removes or rewrites; it is the caller's to remove. Without
+    a ``work_dir`` a temporary one is made in ``spill_dir`` (the system's
+    temporary directory by default), kept while the result is, so its
+    outputs are read as asked; a spill the directory has no room for is
+    refused before it starts. With ``settings.claims`` the
+    claims table is the ``point_claims`` output. A reducer gives one output
+    (``name``, ``schema``) or several (``outputs``, a name → schema mapping,
+    with ``reduce`` returning a name → table mapping); output names are
+    unique across reducers.
+
+    ``scan_range=(first, last)`` or ``rt_range=(t0, t1)`` (inclusive) sweeps
+    part of the run: only those scans are read, so only they are eligible
+    (zero-filled, gated, counted); an RT range reads the scans between the
+    first and last whose time falls in it. The range is recorded in every
+    output's metadata (``x.massspec.sweep.scan_range``).
+
+    ``layout='precursor_major'`` reads the bundle's precursor-major layout
+    a unit of queries at a time and reduces each unit where it is read
+    (``sweep.precursor_major``): no match is written, so a search's sweep
+    costs its reducers' rows and not its matches. A query's rows are the
+    ones the scan-major sweep gives it; an output's parts come in units of
+    queries in precursor m/z order (``x.massspec.sweep.layout`` in its
+    metadata), and the in-memory matches are not kept (``matches`` None).
     """
+    _check_outputs(reducers, settings)
+    _check_gate(plan, settings)
+    if layout not in LAYOUTS:
+        raise ValueError(f"layout must be one of {LAYOUTS}, not {layout!r}")
+    if scan_range is not None and rt_range is not None:
+        raise ValueError("give a scan_range or an rt_range, not both")
+    window = _window(source, scan_range, rt_range)
+    if settings.mz_axis is not None and not isinstance(source, pa.Table):
+        # A curve that cannot be applied at a level the plan matches is refused
+        # here, before any work, not from inside a worker.
+        axis = _load_axis(Path(source), settings)
+        for level in plan.levels:
+            axis.check_level(level)
+        # Resolved once, here: every worker of either layout and the result
+        # name the same curve. Scan-major resolved ``latest`` again in each
+        # worker, so a curve saved mid-sweep was named on a result corrected
+        # with the older one (until 2026-11-11; review E10).
+        settings = replace(settings, mz_axis=axis.key)
+    if layout == "precursor_major":
+        from constellation.massspec.sweep.precursor_major import sweep_precursor_major
+
+        result = sweep_precursor_major(source, plan, settings, reducers, workers, work_dir, progress, window,
+                                       spill_dir=spill_dir)  # fmt: skip
+    else:
+        result = _sweep(source, plan, settings, reducers, workers, work_dir, progress, window, spill_dir=spill_dir)
+    if window is not None:
+        stamp = {b"x.massspec.sweep.scan_range": f"{window[0]},{window[1] - 1}".encode()}
+        if rt_range is not None:
+            stamp[b"x.massspec.sweep.rt_range"] = f"{float(rt_range[0])!r},{float(rt_range[1])!r}".encode()
+        for name in result.schemas:
+            result.metadata[name] = {**result.metadata.get(name, {}), **stamp}
+    return result
+
+
+def _window(source, scan_range, rt_range) -> tuple[int, int] | None:
+    """The half-open scan range ``[lo, hi)`` a sweep reads, or None for all."""
+    if scan_range is None and rt_range is None:
+        return None
+    if scan_range is not None:
+        first, last = (int(x) for x in scan_range)
+        if last < first:
+            raise ValueError(f"scan_range must be (first, last) with first <= last; got {scan_range!r}")
+        return first, last + 1
+    t0, t1 = (float(x) for x in rt_range)
+    if t1 < t0:
+        raise ValueError(f"rt_range must be (start, end) with start <= end; got {rt_range!r}")
     if isinstance(source, pa.Table):
+        scan, rt = source.column("scan").to_numpy(), _f64(source.column("rt"))
+    else:
+        meta = pq.read_table(Path(source) / "scan_metadata.parquet", columns=["scan", "rt"])
+        scan, rt = meta.column("scan").to_numpy(), _f64(meta.column("rt"))
+    inside = scan[(rt >= t0) & (rt <= t1)]
+    if inside.size == 0:
+        return 0, 0
+    return int(inside.min()), int(inside.max()) + 1
+
+
+def _sweep(source, plan, settings, reducers, workers, work_dir, progress, window, *, spill_dir=None) -> SweepResult:
+    if isinstance(source, pa.Table):
+        if window is not None:
+            scans = source.column("scan")
+            source = source.filter(pc.and_(pc.greater_equal(scans, window[0]), pc.less(scans, window[1])))
         if settings.mz_axis is not None:
             raise ValueError("an m/z axis belongs to a bundle; a table of points has none to apply")
         if workers > 1 or work_dir is not None:
             raise ValueError("a table of points is swept in memory; give a bundle to use workers")
         blocks, ledger = _table_blocks(source, settings.block_rows, plan.levels)
-        out = _MapOut.concat([_map_block(b, plan, settings) for b in blocks])
-        return _reduce_in_memory(out, plan, ledger, settings, reducers, None)
+        parts, held = [], 0
+        for part in _map_parts(blocks, plan, settings):
+            parts.append(part)
+            held += part.rows
+            if held > settings.memory_rows:
+                # A table of points has no disk path to carry on along.
+                raise MemoryError(
+                    f"over {settings.memory_rows} rows (matches, evidence, claims) from a table of points, "
+                    f"which is swept in memory: write it as a bundle to sweep it on disk, or raise memory_rows"
+                )
+        out = _MapOut.concat(parts)
+        return _reduce_in_memory(out, plan, ledger, settings, reducers, None, spill_dir=spill_dir)
     bundle = Path(source)
     read_bundle_manifest(bundle)
     if workers <= 1 and work_dir is None:
         axis = _load_axis(bundle, settings)
-        ledger = _scan_metadata(bundle)
+        ledger = _scan_metadata(bundle, window)
         emit_start(progress, "sweep", total=0, message=bundle.name)
-        parts, held = [], 0
-        blocks = _bundle_blocks(bundle, ledger, settings, axis)
-        for b in blocks:
-            parts.append(_map_block(b, plan, settings))
-            held += parts[-1].matches.n
+        parts, held, matched_cells = [], 0, 0
+        stream = (
+            iter_scan_blocks(bundle, columns=("mz", "intensity"), block_rows=settings.block_rows, scan_range=window)
+            if window is not None
+            else None
+        )
+        mapped = _map_parts(_bundle_blocks(bundle, ledger, settings, axis, blocks=stream, levels=plan.levels),
+                            plan, settings)  # fmt: skip
+        for part in mapped:
+            parts.append(part)
+            held += part.rows
+            matched_cells += part.cells
             if held > settings.memory_rows:
                 # Too much to hold: what is held becomes the first run of a
-                # sweep on disk, which carries on from the next block.
-                emit_done(progress, "sweep", message=f"over {settings.memory_rows} matches; on disk")
+                # sweep on disk, which carries on from the next window group
+                # (until 2026-11-10, from the next whole block).
+                need = _spill_estimate(bundle, ledger, held, window, matched_cells, plan)
+                emit_done(progress, "sweep", message=f"over {settings.memory_rows} rows; on disk")
                 return _on_temporary_disk(bundle, plan, settings, reducers, 1, progress,
-                                          resume=(ledger, blocks, parts))  # fmt: skip
+                                          resume=(ledger, mapped, parts), window=window, spill_dir=spill_dir,
+                                          need=need)  # fmt: skip
         out = _MapOut.concat(parts)
-        result = _reduce_in_memory(out, plan, ledger, settings, reducers, axis)
+        result = _reduce_in_memory(out, plan, ledger, settings, reducers, axis, spill_dir=spill_dir)
         emit_done(progress, "sweep", message=f"{out.matches.n} matches")
         return result
     if work_dir is None:
-        return _on_temporary_disk(bundle, plan, settings, reducers, workers, progress)
-    return _sweep_on_disk(bundle, plan, settings, reducers, workers, Path(work_dir), progress)
+        return _on_temporary_disk(bundle, plan, settings, reducers, workers, progress, window=window,
+                                  spill_dir=spill_dir)  # fmt: skip
+    return _sweep_on_disk(bundle, plan, settings, reducers, workers, own_dir(work_dir), progress, window=window)
 
 
-def _on_temporary_disk(bundle, plan, settings, reducers, workers, progress, resume=None) -> SweepResult:
-    """A sweep on disk in a temporary directory, which lives as long as its
-    result: outputs are read from it as asked, and it is removed after.
-    ``resume`` is (ledger, the rest of the block stream, matches held) of an
-    in-memory sweep to carry on, as one shard."""
-    tmp = Path(tempfile.mkdtemp(prefix="sweep-"))
+def own_dir(work_dir: Path | str) -> Path:
+    """A new directory under ``work_dir`` for one sweep: ``sweep-<id>/``. A
+    sweep writes only there, so a later sweep into the same ``work_dir``
+    never removes or rewrites what an earlier result reads (until
+    2026-11-10 both layouts cleared and reused ``work_dir`` itself, so an
+    earlier result read the later sweep's rows)."""
+    work = Path(work_dir) / f"sweep-{uuid.uuid4().hex[:16]}"
+    work.mkdir(parents=True)
+    return work
+
+
+def _cells_by_window(plan: QueryPlan, ledger: Ledger, rows: np.ndarray) -> int:
+    """The cells the plan could match in ledger ``rows`` (a mask): per level
+    and isolation window, its queries' channels times its scans, retention
+    -time intervals ignored. A rough measure of the matches a stretch of
+    the run will give, for the spill's estimates: matches follow the queries
+    a window holds, not its points (scaling by points put a spill at 300×
+    what it wrote where most windows held no query)."""
+    total = 0
+    for level in plan.levels:
+        channels = plan.channels_for_level(level)
+        if channels is None:
+            continue
+        counts = channels.counts().astype(np.int64)
+        at = np.flatnonzero(rows & (ledger.level == level) & ~np.isnan(ledger.rt))
+        if at.size == 0:
+            continue
+        if level == 1:
+            total += int(counts.sum()) * int(at.size)
+            continue
+        lo, hi = ledger.lower[at], ledger.upper[at]
+        free = np.isnan(lo) | np.isnan(hi)
+        total += int(counts.sum()) * int(free.sum())
+        if (~free).any():
+            pairs, n_scans = np.unique(np.stack([lo[~free], hi[~free]], axis=1), axis=0, return_counts=True)
+            pmz = plan.precursor_mz
+            known = ~np.isnan(pmz)
+            order = np.argsort(pmz[known])
+            cum = np.r_[0, np.cumsum(counts[known][order])]
+            sorted_mz = pmz[known][order]
+            a = np.searchsorted(sorted_mz, pairs[:, 0], side="left")
+            b = np.searchsorted(sorted_mz, pairs[:, 1], side="right")
+            per_window = cum[b] - cum[a] + int(counts[~known].sum())
+            total += int((per_window * n_scans).sum())
+    return total
+
+
+def _spill_estimate(bundle: Path, ledger: Ledger, held: int, window, matched_cells: int | None = None,
+                    plan: QueryPlan | None = None) -> int:  # fmt: skip
+    """Bytes a spilled sweep is likely to write: the rows held so far, scaled
+    by the cells the plan could match in the scans read (:func:`_cells_by_window`)
+    against those of the window groups matched so far (``matched_cells``),
+    at :data:`SPILL_BYTES_PER_ROW`. An estimate for a free-space check, not
+    a bound. Until 2026-11-11 it scaled by the points read, which a whole
+    block counts before its window groups are matched and which include
+    levels the plan does not match: a spill early in a block was estimated
+    at 0.16 of what it wrote (review E9)."""
+    if matched_cells and plan is not None:
+        total = _cells_by_window(plan, ledger, ledger.read)
+        return int(held * max(total / matched_cells, 1.0) * SPILL_BYTES_PER_ROW)
+    read = int(ledger.n_points.sum())
+    total = None
+    path = bundle / "scan_metadata.parquet"
+    if "peak_count" in pq.read_schema(path).names:
+        t = pq.read_table(path, columns=["scan", "peak_count"])
+        scan = t.column("scan").to_numpy().astype(np.int64)
+        count = t.column("peak_count").to_numpy(zero_copy_only=False)
+        if not np.isnan(count.astype(np.float64)).any():
+            inside = np.ones(scan.size, bool) if window is None else (scan >= window[0]) & (scan < window[1])
+            total = int(count[inside].astype(np.int64).sum())
+    if total is None:
+        from constellation.massspec.bundle import peak_paths
+
+        total = sum(pq.read_metadata(p).num_rows for p in peak_paths(bundle))
+    scale = max(total / max(read, 1), 1.0)
+    return int(held * scale * SPILL_BYTES_PER_ROW)
+
+
+def _check_room_on_disk(work: Path, ledger: Ledger, shards, done: int, plan: QueryPlan) -> None:
+    """A sweep on disk, once its first shard has written: the bytes written
+    so far, scaled by the cells the plan could match in the run against
+    those in that shard (:func:`_cells_by_window`), checked against the
+    room left (until 2026-11-11 a sweep on disk was never checked; review
+    E9)."""
+    if shards[done] is None:
+        return
+    lo, hi = shards[done]
+    in_shard = ledger.read & (ledger.scan >= lo) & (ledger.scan < hi)
+    shard_cells = _cells_by_window(plan, ledger, in_shard)
+    total = _cells_by_window(plan, ledger, ledger.read)
+    written = sum(f.stat().st_size for kind in ("matches", "evidence", "claims")
+                  for f in (work / kind).glob("*.parquet"))  # fmt: skip
+    if shard_cells == 0 or written == 0:
+        return
+    _check_room(work, int(written * total / shard_cells) - written)
+
+
+def _check_room(where: Path, need: int) -> None:
+    """Refuse a spill ``where`` has no room for, before it starts: a spill
+    at GPF scale is about 100 GB, and a disk filled part way leaves a
+    sweep's files behind with nothing to show for them."""
+    free = shutil.disk_usage(where).free
+    if need > free:
+        raise OSError(
+            f"a sweep that no longer fits in memory would spill about {need / 1e9:.1f} GB to {where}, "
+            f"which has {free / 1e9:.1f} GB free: pass spill_dir= (or work_dir=) on a disk with room, "
+            f"a narrower plan, or a larger memory_rows"
+        )
+
+
+def _on_temporary_disk(bundle, plan, settings, reducers, workers, progress, resume=None, window=None, *,
+                       spill_dir=None, need: int | None = None) -> SweepResult:  # fmt: skip
+    """A sweep on disk in a temporary directory (in ``spill_dir``, else the
+    system's), which lives as long as its result: outputs are read from it
+    as asked, and it is removed after. ``resume`` is (ledger, the rest of
+    the map's stream of window groups, what is held) of an in-memory sweep
+    to carry on, as one shard; ``need`` the bytes it is expected to write,
+    checked against the directory's free space first."""
+    where = Path(spill_dir) if spill_dir is not None else Path(tempfile.gettempdir())
+    where.mkdir(parents=True, exist_ok=True)
+    if need is not None:
+        _check_room(where, need)
+    tmp = Path(tempfile.mkdtemp(prefix="sweep-", dir=where))
+    _LOG.info("sweep on disk in %s", tmp)
     try:
-        result = _sweep_on_disk(bundle, plan, settings, reducers, workers, tmp, progress, resume=resume)
+        result = _sweep_on_disk(bundle, plan, settings, reducers, workers, tmp, progress, resume=resume, window=window)
     except BaseException:
         shutil.rmtree(tmp, ignore_errors=True)
         raise
@@ -536,32 +1053,106 @@ def _shared_counts(claims: Claims, n_queries: int, *, per_cell: bool) -> np.ndar
     return np.bincount(query, minlength=n_queries).astype(np.int64)
 
 
-def _reduce_in_memory(out: _MapOut, plan, ledger, settings, reducers, axis) -> SweepResult:
+def _reduce_in_memory(out: _MapOut, plan, ledger, settings, reducers, axis, *, spill_dir=None) -> SweepResult:
+    """Reduce what an in-memory sweep matched, in buckets of queries of about
+    ``settings.reduce_rows`` built rows (:func:`_reduce_weights`), as a
+    sweep on disk does. Buckets are contiguous ascending query ranges and a
+    query's rows depend only on that query, so each output is the one call's
+    over the whole plan, row for row; what a call builds is bounded. Until
+    2026-11-10 the whole plan went to the reducers at once (1,962,000 cells
+    in one call where the disk path's largest was 48,000).
+
+    The outputs are held while they fit ``settings.memory_rows`` rows in
+    all; past it they are written as parts to a temporary directory (in
+    ``spill_dir``, else the system's), which lives as long as the result,
+    and every later bucket's are written there too. Until 2026-11-11 they
+    were held whole, so a per-cell output outgrew the bound the map is held
+    to (1.11 GB held at 5 % of ``memory_rows`` on real data; review E7)."""
     order = ledger.order()
-    queries = np.arange(plan.n_queries, dtype=np.int64)
     shared = (_shared_counts(out.claims, plan.n_queries, per_cell=settings.rule.name == "sum")
               if settings.claims else None)  # fmt: skip
-    batch = _batch(plan, queries, out, ledger, order, settings, shared)
-    result = SweepResult(scans=ledger, matches=batch.matches, mz_axis=None if axis is None else axis.key)
-    for reducer, table in zip(reducers, _reduce(batch, reducers)):
-        result.tables[reducer.name] = table
-        result.schemas[reducer.name] = reducer.schema
+    matches = out.matches.sorted(order[ledger.rows_of(out.matches.scan)])
+    evidence = out.evidence.take(order_by(out.evidence.query, out.evidence.scan))
+    counts = np.bincount(matches.query, minlength=plan.n_queries).astype(np.int64)
+    buckets = _buckets(_reduce_weights(plan, ledger, settings, reducers, counts), settings.reduce_rows)
+    result = SweepResult(scans=ledger, matches=matches, mz_axis=None if axis is None else axis.key)
+    collected: list[dict[str, list[pa.Table]]] = [{name: [] for name in outputs_of(r)} for r in reducers]
+    spill = _OutputSpill(settings.memory_rows, spill_dir)
+    for q0, q1 in buckets or [(0, 0)]:
+        m0, m1 = np.searchsorted(matches.query, [q0, q1], side="left")
+        e0, e1 = np.searchsorted(evidence.query, [q0, q1], side="left")
+        part = _MapOut(matches.take(np.arange(m0, m1)), evidence.take(np.arange(e0, e1)), Claims.empty())
+        batch = _batch(plan, np.arange(q0, q1, dtype=np.int64), part, ledger, order, settings,
+                       None if shared is None else shared[q0:q1], presorted=True,
+                       sized_for_cells=_fills(reducers))  # fmt: skip
+        for into, tables in zip(collected, _reduce(batch, reducers)):
+            for name, table in tables.items():
+                into[name].append(table)
+        spill.offer(collected)
+    for reducer, tables in zip(reducers, collected):
+        schemas = outputs_of(reducer)
+        for name, parts in tables.items():
+            result.schemas[name] = schemas[name]
+            if spill.directory is not None:
+                result.parts[name] = spill.parts[name]
+                continue
+            # The caller's in-memory result: a terminal table, made of one
+            # bucket's table after another.
+            result.tables[name] = parts[0] if len(parts) == 1 else pa.concat_tables(parts)
+    if spill.directory is not None:
+        result.work = spill.directory
+        weakref.finalize(result, shutil.rmtree, spill.directory, True)
     if settings.claims:
         result.tables[CLAIMS] = claims_table(out.claims, plan, ledger, settings.acquisition_id)
         result.schemas[CLAIMS] = SWEEP_POINT_CLAIM_TABLE
     return result
 
 
+class _OutputSpill:
+    """The reducers' outputs of an in-memory sweep, held until they pass
+    ``limit`` rows in all and then written as parts (``_reduce_in_memory``)."""
+
+    def __init__(self, limit: int, spill_dir) -> None:
+        self.limit = int(limit)
+        self.spill_dir = spill_dir
+        self.directory: Path | None = None
+        self.parts: dict[str, list[Path]] = {}
+        self._n = 0
+
+    def offer(self, collected: list[dict[str, list[pa.Table]]]) -> None:
+        """After a bucket: write what is held, if it is too much or the
+        outputs are already being written."""
+        held = sum(t.num_rows for tables in collected for ts in tables.values() for t in ts)
+        if self.directory is None and held <= self.limit:
+            return
+        if self.directory is None:
+            where = Path(self.spill_dir) if self.spill_dir is not None else Path(tempfile.gettempdir())
+            where.mkdir(parents=True, exist_ok=True)
+            self.directory = Path(tempfile.mkdtemp(prefix="sweep-outputs-", dir=where))
+            _LOG.info("sweep outputs over %d rows; written to %s", self.limit, self.directory)
+        for tables in collected:
+            for name, ts in tables.items():
+                if not ts:
+                    continue
+                path = self.directory / name / f"part-{self._n:05d}.parquet"
+                _write(ts[0] if len(ts) == 1 else pa.concat_tables(ts), path)
+                self.parts.setdefault(name, []).append(path)
+                ts.clear()
+        self._n += 1
+
+
 # ── on disk ───────────────────────────────────────────────────────────
 #
-# work_dir/plan/{queries,channels}.parquet   the plan, read by every worker
-# work_dir/matches/shard-SSSSS-RRRR.parquet   a shard's matches, in runs sorted by query
-# work_dir/evidence/shard-SSSSS-RRRR.parquet  its evidence counts, sorted by query
-# work_dir/claims/shard-SSSSS-RRRR.parquet    its claims, sorted by scan and point
-# work_dir/shared/shard-SSSSS.parquet    its shared matches per query
-# work_dir/scans/shard-SSSSS.parquet     the scans a shard read, with points
-# work_dir/scans.parquet                 the ledger, written after the map
-# work_dir/reduce/<name>/part-BBBBB.parquet   a bucket's output per reducer
+# A sweep's own directory (work_dir/sweep-<id>/, or a temporary one):
+# plan/{queries,channels}.parquet        the plan, read by every worker
+# matches/shard-SSSSS-RRRR.parquet       a shard's matches, in runs sorted by query
+# evidence/shard-SSSSS-RRRR.parquet      its evidence counts, sorted by query
+# claims/shard-SSSSS-RRRR.parquet        its claims, each run sorted by scan and point
+# shared/shard-SSSSS.parquet             its shared matches per query
+# scans/shard-SSSSS.parquet              the scans a shard read, with points
+# scans.parquet                          the ledger, written after the map
+# reduce/<name>/part-BBBBB.parquet       a bucket's output per reducer
+# reduce/point_claims/part-SSSSS.parquet a shard's claims, sorted as one
 
 _WORKER: dict[str, object] = {}
 
@@ -570,29 +1161,87 @@ def _init_worker() -> None:
     import torch
 
     torch.set_num_threads(1)
+    _die_with_parent()
+
+
+def _die_with_parent() -> None:
+    """Have the kernel stop this worker if the sweep's process dies (Linux
+    ``PR_SET_PDEATHSIG``): a sweep killed outright left its spawned workers
+    running (until 2026-11-11; review E12). Elsewhere a no-op."""
+    import signal
+    import sys
+
+    if not sys.platform.startswith("linux"):
+        return
+    try:
+        import ctypes
+
+        libc = ctypes.CDLL("libc.so.6", use_errno=True)
+        pr_set_pdeathsig = 1
+        libc.prctl(pr_set_pdeathsig, signal.SIGTERM, 0, 0, 0)
+    except OSError:  # no libc to ask: the parent's own cleanup still runs
+        pass
+
+
+def stop_pool(executor) -> None:
+    """Stop a pool now, on a failure or an interrupt: queued work is
+    cancelled and running workers are terminated, so nothing keeps working
+    for a sweep that will not use it (until 2026-11-11 the pool's exit
+    waited for every running task, and a KeyboardInterrupt left the workers
+    running; review E12). An inline pool has nothing to stop."""
+    if not isinstance(executor, ProcessPoolExecutor):
+        return
+    processes = list((getattr(executor, "_processes", None) or {}).values())
+    executor.shutdown(wait=False, cancel_futures=True)
+    for p in processes:
+        if p.is_alive():
+            p.terminate()
+    for p in processes:
+        p.join(timeout=10)
 
 
 def _worker_plan(work: Path) -> QueryPlan:
     key = f"plan:{work}"
     if key not in _WORKER:
         _WORKER.clear()
-        _WORKER[key] = QueryPlan.from_tables(
-            pq.read_table(work / "plan" / "queries.parquet"),
-            pq.read_table(work / "plan" / "channels.parquet"),
-        )
+        _WORKER[key] = QueryPlan.read(work / "plan")
     return _WORKER[key]  # type: ignore[return-value]
 
 
 def _read_ledger(path: Path) -> Ledger:
     t = pq.read_table(path)
-    return Ledger(
-        scan=t.column("scan").to_numpy().astype(np.int64),
+    scan = t.column("scan").to_numpy().astype(np.int64)
+    ledger = Ledger(
+        scan=scan,
         level=t.column("level").to_numpy().astype(np.int8),
         rt=t.column("rt").to_numpy(),
         lower=_f64(t.column("isolation_lower")),
         upper=_f64(t.column("isolation_upper")),
         n_points=t.column("n_points").to_numpy().astype(np.int64),
+        tic=_f64(t.column("tic").fill_null(np.nan)),
+        iit=_f64(t.column("iit").fill_null(np.nan)),
+        scan_lower=_f64(t.column("scan_window_lower").fill_null(np.nan)),
+        scan_upper=_f64(t.column("scan_window_upper").fill_null(np.nan)),
+        peak_count=t.column("peak_count").fill_null(-1).to_numpy().astype(np.int64),
+        read=t.column("read").to_numpy(zero_copy_only=False).astype(bool),
+        iit_imputed=t.column("iit_imputed").to_numpy(zero_copy_only=False).astype(bool),
+        floor=_f64(t.column("intensity_floor").fill_null(np.nan)),
+        floor_source=t.column("floor_source").to_numpy().astype(np.int8),
     )
+    made = t.column("centroider")
+    vocabulary = tuple(sorted(v for v in pc.unique(made).to_pylist() if v is not None))
+    codes = np.full(t.num_rows, -1, np.int16)
+    if vocabulary:
+        index = {v: i for i, v in enumerate(vocabulary)}
+        codes = np.array([index.get(v, -1) if v is not None else -1 for v in made.to_pylist()], np.int16)
+    gaps = gaps_from_windows(t.column("scan_windows").to_pylist())
+    for name, value in (("centroider", codes), ("centroiders", vocabulary), ("gap_offsets", gaps[0]),
+                        ("gap_lower", gaps[1]), ("gap_upper", gaps[2])):  # fmt: skip
+        object.__setattr__(ledger, name, value)
+    parent = t.column("parent_scan").fill_null(-1).to_numpy().astype(np.int64)
+    rows = ledger.scan_rows(parent)
+    object.__setattr__(ledger, "parent", np.where(parent >= 0, rows, -1).astype(np.int64))
+    return ledger
 
 
 def _worker_ledger(work: Path) -> tuple[Ledger, np.ndarray]:
@@ -642,11 +1291,12 @@ def _map_shard(bundle: str, work: str, index: int, scan_range: tuple[int, int], 
     b, w = Path(bundle), Path(work)
     meta = _scan_metadata(b)
     axis = _load_axis(b, settings)
+    plan = _worker_plan(w)
     blocks = iter_scan_blocks(
         b, columns=("mz", "intensity"), block_rows=settings.block_rows, scan_range=scan_range
     )
-    return _map_stream(w, index, _worker_plan(w), meta, _bundle_blocks(b, meta, settings, axis, blocks=blocks),
-                       settings)  # fmt: skip
+    parts = _map_parts(_bundle_blocks(b, meta, settings, axis, blocks=blocks, levels=plan.levels), plan, settings)
+    return _map_stream(w, index, plan, meta, parts, settings)
 
 
 def _map_stream(
@@ -654,44 +1304,65 @@ def _map_stream(
     index: int,
     plan: QueryPlan,
     meta: Ledger,
-    blocks: Iterable[_Block],
+    parts: Iterable[_MapOut],
     settings: SweepSettings,
     pending: list[_MapOut] | None = None,
 ) -> int:
-    """Match ``blocks`` (whose scans ``meta`` counts the points of) as shard
-    ``index``, starting from ``pending`` matches already made, and write the
-    shard's runs and scans."""
+    """Write the stream of window groups ``parts`` (whose scans ``meta``
+    counts the points of, as they are read) as shard ``index``, starting
+    from ``pending`` parts already made, and the shard's scans. A run is
+    written once ``run_rows`` rows are held (matches, evidence and claims
+    alike). Returns the number of matches.
+
+    Claims are written with the rest, as sorted runs. A block's window
+    groups interleave scan numbers, so runs are not in scan order with one
+    another: the claims stage merges them (:func:`_claims_part`). Every
+    claim of a point comes in one window group, so each run's shared
+    counts are whole. Until 2026-11-11 a whole block's claims were held,
+    whatever ``run_rows`` said (14.9× it in a test; review E8)."""
     shared = np.zeros(plan.n_queries, dtype=np.int64) if settings.claims else None
     # The caller's list is emptied as it is written, so what was held in
     # memory is freed rather than kept for the rest of the shard.
-    pending = pending if pending is not None else []
-    held = total = sum(p.matches.n for p in pending)
-    run = 0
+    given = pending if pending is not None else []
+    pending: list[_MapOut] = []
+    held = total = run = 0
+
+    def take(part: _MapOut) -> None:
+        nonlocal held, total
+        held += part.rows
+        total += part.matches.n
+        pending.append(part)
 
     def flush() -> None:
         nonlocal held, run
         if not pending:
             return
         out = _MapOut.concat(pending)
+        claims = out.claims
         pending.clear()
         held = 0
         name = _run_name(index, run)
-        run += 1
         m = out.matches
-        m = m.take(np.lexsort((m.point_index, m.channel, m.scan, m.level, m.query)))
-        _write(m.table(), w / "matches" / name, row_group_size=1 << 18)
+        m = m.take(order_by(m.query, m.level, m.scan, m.channel, m.point_index))
+        # Sorted runs of at most run_rows each (one window group can hold more).
+        for start in range(0, max(m.n, 1), settings.run_rows):
+            stop = min(start + settings.run_rows, m.n)
+            _write(m.take(np.arange(start, stop)).table(), w / "matches" / _run_name(index, run),
+                   row_group_size=settings.run_row_group_rows)  # fmt: skip
+            run += 1
         if settings.gate is not None:
             e = out.evidence
-            _write(_evidence_table(e.take(np.lexsort((e.scan, e.group, e.query)))),
-                   w / "evidence" / name, row_group_size=1 << 18)  # fmt: skip
-        if settings.claims:
-            _write(out.claims.sorted().table(), w / "claims" / name, row_group_size=1 << 18)
-            shared[:] += _shared_counts(out.claims, plan.n_queries, per_cell=settings.rule.name == "sum")
+            _write(_evidence_table(e.take(order_by(e.query, e.group, e.scan))),
+                   w / "evidence" / name, row_group_size=settings.run_row_group_rows)  # fmt: skip
+        if settings.claims and claims.n:
+            _write(claims.sorted().table(), w / "claims" / name, row_group_size=1 << 18)
+            shared[:] += _shared_counts(claims, plan.n_queries, per_cell=settings.rule.name == "sum")
 
-    for block in blocks:
-        pending.append(_map_block(block, plan, settings))
-        held += pending[-1].matches.n
-        total += pending[-1].matches.n
+    for part in given:
+        take(part)
+    given.clear()
+    for part in parts:
+        take(part)
         if held >= settings.run_rows:
             flush()
     flush()
@@ -700,11 +1371,14 @@ def _map_stream(
         _write(pa.table({"query": pa.array(at.astype(np.int32)), "n": pa.array(shared[at])}),
                w / "shared" / _shard_name(index))  # fmt: skip
     seen = meta.n_points > 0
+    found = seen & (meta.floor_source == 2)
     _write(
         pa.table(
             {
                 "scan": pa.array(meta.scan[seen].astype(np.int32)),
                 "n_points": pa.array(meta.n_points[seen].astype(np.int32)),
+                # A floor the map found, where the bundle records none.
+                "floor": pa.array(meta.floor[seen], mask=~found[seen]),
             }
         ),
         w / "scans" / _shard_name(index),
@@ -719,14 +1393,42 @@ def _write(table: pa.Table, path: Path, **kw) -> None:
     tmp.replace(path)
 
 
-def _read_range(files: list[Path], q0: int, q1: int) -> pa.Table | None:
-    import pyarrow.dataset as ds
+#: Rows a reduce has decoded from sorted runs, in this process (for tests
+#: and benchmarks of how much more than its own rows a bucket reads).
+READ_STATS = {"rows_decoded": 0, "claims_held": 0}
 
+
+def _footer(path: Path):
+    """A run's footer, read once per process."""
+    key = f"footer:{path}"
+    if key not in _WORKER:
+        _WORKER[key] = pq.read_metadata(path)
+    return _WORKER[key]
+
+
+def _read_range(files: list[Path], q0: int, q1: int) -> pa.Table | None:
+    """The rows of queries ``[q0, q1)`` from sorted runs: in each run, only
+    the row groups whose ``query`` statistics overlap the range are read."""
     if not files:
         return None
-    return ds.dataset([str(f) for f in files], format="parquet").to_table(
-        filter=(ds.field("query") >= q0) & (ds.field("query") < q1)
-    )
+    parts = []
+    schema = None
+    for f in files:
+        meta = _footer(f)
+        schema = schema or meta.schema.to_arrow_schema()
+        column = meta.schema.to_arrow_schema().get_field_index("query")
+        groups = []
+        for i in range(meta.num_row_groups):
+            stats = meta.row_group(i).column(column).statistics
+            if stats is None or not stats.has_min_max or (stats.max >= q0 and stats.min < q1):
+                groups.append(i)
+        if groups:
+            table = pq.ParquetFile(f, metadata=meta).read_row_groups(groups)
+            READ_STATS["rows_decoded"] += table.num_rows
+            q = table.column("query")
+            parts.append(table.filter(pc.and_(pc.greater_equal(q, q0), pc.less(q, q1))))
+    # One bucket's rows, for one reducer call: not a hand-off between stages.
+    return pa.concat_tables(parts) if parts else schema.empty_table()
 
 
 def _reduce_bucket(
@@ -753,27 +1455,85 @@ def _reduce_bucket(
             np.add.at(shared, t.column("query").to_numpy() - q0, t.column("n").to_numpy())
     queries = np.arange(q0, q1, dtype=np.int64)
     batch = _batch(plan, queries, _MapOut(matches, evidence, Claims.empty()), ledger, order, settings,
-                   shared)  # fmt: skip
-    out = []
-    for reducer, table in zip(reducers, _reduce(batch, reducers)):
-        path = w / "reduce" / reducer.name / f"part-{index:05d}.parquet"
-        _write(table, path)
-        out.append(str(path))
+                   shared, sized_for_cells=_fills(reducers))  # fmt: skip
+    out: dict[str, str] = {}
+    for tables in _reduce(batch, reducers):
+        for name, table in tables.items():
+            path = w / "reduce" / name / f"part-{index:05d}.parquet"
+            _write(table, path)
+            out[name] = str(path)
     return out
 
 
+#: Rows a claims run is read in, while the runs are merged.
+CLAIMS_MERGE_ROWS = 1 << 16
+
+
 def _claims_part(work: str, index: int, acquisition_id: int) -> list[str]:
-    """A shard's claims with their claimants, run by run, in scan order."""
+    """A shard's claims with their claimants, in scan order, a part per
+    merged chunk.
+
+    Each run is sorted (``_map_stream``) but runs interleave scans, so they
+    are merged: each run is read :data:`CLAIMS_MERGE_ROWS` rows at a time,
+    and every row up to the lowest (scan, point) any run's batch ends on is
+    taken, sorted and written. So what is held is a batch per run, never a
+    run or the shard (holding them all to sort them as one undid the
+    memory bound of a sweep spilled to disk, 2026-11-10). A point's claims
+    are all in one run, so the merge on (scan, point) is the full order."""
     w = Path(work)
     plan = _worker_plan(w)
     ledger, _ = _worker_ledger(w)
     out = []
-    for f in sorted((w / "claims").glob(f"shard-{index:05d}-*.parquet")):
-        claims = Claims.from_table(pq.read_table(f))
-        path = w / "reduce" / CLAIMS / f"part-{f.stem.removeprefix('shard-')}.parquet"
+    for n, claims in enumerate(_merged_claims(_shard_runs(w / "claims", index))):
+        READ_STATS["claims_held"] = max(READ_STATS["claims_held"], claims.n)
+        path = w / "reduce" / CLAIMS / f"part-{index:05d}-{n:04d}.parquet"
         _write(claims_table(claims, plan, ledger, acquisition_id), path)
         out.append(str(path))
     return out
+
+
+def _merged_claims(files: Sequence[Path]) -> Iterator[Claims]:
+    """Claims runs (each sorted, ``Claims.sorted``) merged into one sorted
+    stream of chunks (:func:`_claims_part`)."""
+    readers = [pq.ParquetFile(f).iter_batches(batch_size=CLAIMS_MERGE_ROWS) for f in files]
+    buffers: list[Claims | None] = [None] * len(readers)
+
+    def refill(i: int) -> None:
+        while buffers[i] is None or buffers[i].n == 0:
+            batch = next(readers[i], None)
+            if batch is None:
+                buffers[i] = None
+                return
+            buffers[i] = Claims.from_table(pa.Table.from_batches([batch]))
+
+    def key(c: Claims) -> np.ndarray:
+        return (c.scan.astype(np.int64) << 32) | c.point_index.astype(np.int64)
+
+    for i in range(len(readers)):
+        refill(i)
+    while any(b is not None for b in buffers):
+        frontier = min(int(key(b)[-1]) for b in buffers if b is not None)
+        taken = []
+        for i, b in enumerate(buffers):
+            if b is None:
+                continue
+            k = key(b)
+            cut = int(np.searchsorted(k, frontier, side="right"))
+            if cut:
+                taken.append(b.take(np.arange(cut)))
+                buffers[i] = b.take(np.arange(cut, b.n))
+                refill(i)
+        yield Claims.concat(taken).sorted()
+
+
+def _shard_runs(directory: Path, index: int) -> list[Path]:
+    """A shard's runs in ``directory``, in the order they were written."""
+    return sorted(directory.glob(f"shard-{index:05d}-*.parquet"), key=lambda f: int(f.stem.rsplit("-", 1)[1]))
+
+
+def _fills(reducers) -> bool:
+    """Whether a reducer of the sweep builds every cell (declares ``zero_fills``)."""
+    return any(getattr(r, "zero_fills", False) for r in reducers)
 
 
 def _reduce_weights(plan: QueryPlan, ledger: Ledger, settings: SweepSettings, reducers, matches: np.ndarray) -> np.ndarray:
@@ -784,7 +1544,7 @@ def _reduce_weights(plan: QueryPlan, ledger: Ledger, settings: SweepSettings, re
     thousand unmatched global queries cost nothing to gate, and their
     zero-filled trace is sized as the trace it is."""
     weight = matches.astype(np.int64).copy()
-    fills = any(getattr(r, "zero_fills", False) for r in reducers)
+    fills = _fills(reducers)
     if settings.gate is None and not fills:
         return weight
     every = np.arange(plan.n_queries, dtype=np.int64)
@@ -816,10 +1576,14 @@ def _buckets(weights: np.ndarray, target: int) -> list[tuple[int, int]]:
     return list(zip(edges[:-1], edges[1:]))
 
 
-def _run(executor, fn, jobs, progress, stage) -> list:
+def _run(executor, fn, jobs, progress, stage, *, first=None) -> list:
+    """Run ``jobs`` in ``executor``; ``first`` (if given) is called with the
+    first job to finish's index and result, before the rest are waited on."""
     futures = [executor.submit(fn, *job) for job in jobs]
     emit_start(progress, stage, total=len(futures))
-    for done, _ in enumerate(as_completed(futures), 1):
+    for done, future in enumerate(as_completed(futures), 1):
+        if done == 1 and first is not None:
+            first(futures.index(future), future.result())
         emit_progress(progress, stage, done, len(futures))
     results = [f.result() for f in futures]
     emit_done(progress, stage, completed=len(futures), total=len(futures))
@@ -844,57 +1608,82 @@ class _Inline:
         return False
 
 
-def _sweep_on_disk(bundle, plan, settings, reducers, workers, work: Path, progress, resume=None) -> SweepResult:
+def _sweep_on_disk(bundle, plan, settings, reducers, workers, work: Path, progress, resume=None,
+                   window=None) -> SweepResult:  # fmt: skip
     _WORKER.clear()  # an inline sweep reads its plan through the same cache
-    for sub in ("matches", "evidence", "claims", "shared", "scans", "reduce"):
-        if (work / sub).exists():
-            shutil.rmtree(work / sub)
-    queries, channels = plan.to_tables()
-    _write(queries, work / "plan" / "queries.parquet")
-    _write(channels, work / "plan" / "channels.parquet")
+    # ``work`` is this sweep's own new directory (``own_dir``, or a temporary
+    # one): nothing in it to clear, and nothing of another sweep's to touch.
+    plan.write(work / "plan")
     axis = _load_axis(bundle, settings)
-    shards = scan_range_shards(bundle, target_rows=settings.shard_rows) if resume is None else [None]
+    # Read (and checked: a multi-CV run is refused) before any worker starts;
+    # its point counts are the shards', filled in after the map.
+    ledger = _scan_metadata(bundle, window)
+    # A range is cut into shards of its own (until 2026-11-09 the whole run's
+    # shards were trimmed to it, so a range inside one shard ran in one process).
+    shards = (
+        scan_range_shards(bundle, target_rows=settings.shard_rows, scan_range=window) if resume is None else [None]
+    )
     pool = (
         ProcessPoolExecutor(max_workers=workers, mp_context=get_context("spawn"), initializer=_init_worker)
         if workers > 1
         else _Inline()
     )
-    with pool as executor:
-        if resume is None:
-            _run(executor, _map_shard,
-                 [(str(bundle), str(work), i, r, settings) for i, r in enumerate(shards)],
-                 progress, "sweep: matching")  # fmt: skip
-        else:
-            meta, blocks, held = resume
-            _map_stream(work, 0, plan, meta, blocks, settings, pending=held)
-        ledger = _scan_metadata(bundle)
-        for f in sorted((work / "scans").glob("shard-*.parquet")):
-            t = pq.read_table(f)
-            ledger.n_points[ledger.rows_of(t.column("scan").to_numpy().astype(np.int64))] = t.column(
-                "n_points"
-            ).to_numpy()
-        _write(ledger.table(), work / "scans.parquet")
-        counts = np.zeros(plan.n_queries, dtype=np.int64)
-        for f in sorted((work / "matches").glob("shard-*.parquet")):
-            q = pq.read_table(f, columns=["query"]).column("query").to_numpy()
-            counts += np.bincount(q, minlength=plan.n_queries)
-        buckets = _buckets(_reduce_weights(plan, ledger, settings, reducers, counts), settings.reduce_rows)
-        paths = _run(executor, _reduce_bucket,
-                     [(str(work), i, q0, q1, tuple(reducers), settings) for i, (q0, q1) in enumerate(buckets)],
-                     progress, "sweep: reducing")  # fmt: skip
-        claim_parts = (
-            _run(executor, _claims_part,
-                 [(str(work), i, settings.acquisition_id) for i in range(len(shards))],
-                 progress, "sweep: claims")  # fmt: skip
-            if settings.claims
-            else []
-        )
+    try:
+        with pool as executor:
+            try:
+                paths, claim_parts = _on_disk_stages(executor, bundle, plan, settings, reducers, work, progress,
+                                                     resume, ledger, shards)  # fmt: skip
+            except BaseException:
+                stop_pool(executor)
+                raise
+    except BaseException:
+        # Nothing will read a failed sweep's directory: it is this sweep's
+        # own (``own_dir``, or a temporary one), so it is removed.
+        shutil.rmtree(work, ignore_errors=True)
+        raise
     _WORKER.clear()
-    result = SweepResult(scans=ledger, matches=None, mz_axis=None if axis is None else axis.key)
-    for k, reducer in enumerate(reducers):
-        result.parts[reducer.name] = [Path(p[k]) for p in paths]
-        result.schemas[reducer.name] = reducer.schema
+    result = SweepResult(scans=ledger, matches=None, mz_axis=None if axis is None else axis.key, work=work)
+    for reducer in reducers:
+        for name, schema in outputs_of(reducer).items():
+            result.parts[name] = [Path(p[name]) for p in paths]
+            result.schemas[name] = schema
     if settings.claims:
         result.parts[CLAIMS] = [Path(p) for part in claim_parts for p in part]
         result.schemas[CLAIMS] = SWEEP_POINT_CLAIM_TABLE
     return result
+
+
+def _on_disk_stages(executor, bundle, plan, settings, reducers, work: Path, progress, resume, ledger, shards):
+    """The on-disk sweep's map, reduce and claims stages, in ``executor``:
+    each reducer's part paths per bucket, and the claims' parts."""
+    if resume is None:
+        _run(executor, _map_shard,
+             [(str(bundle), str(work), i, r, settings) for i, r in enumerate(shards)],
+             progress, "sweep: matching", first=lambda i, _: _check_room_on_disk(work, ledger, shards, i, plan))  # fmt: skip
+    else:
+        meta, blocks, held = resume
+        _map_stream(work, 0, plan, meta, blocks, settings, pending=held)
+    for f in sorted((work / "scans").glob("shard-*.parquet")):
+        t = pq.read_table(f)
+        rows = ledger.rows_of(t.column("scan").to_numpy().astype(np.int64))
+        ledger.n_points[rows] = t.column("n_points").to_numpy()
+        found = pc.is_valid(t.column("floor")).to_numpy(zero_copy_only=False)
+        if found.any():
+            ledger.fill_floor(rows[found], t.column("floor").to_numpy(zero_copy_only=False)[found])
+    _write(ledger.table(), work / "scans.parquet")
+    counts = np.zeros(plan.n_queries, dtype=np.int64)
+    for f in sorted((work / "matches").glob("shard-*.parquet")):
+        q = pq.read_table(f, columns=["query"]).column("query").to_numpy()
+        counts += np.bincount(q, minlength=plan.n_queries)
+    buckets = _buckets(_reduce_weights(plan, ledger, settings, reducers, counts), settings.reduce_rows)
+    paths = _run(executor, _reduce_bucket,
+                 [(str(work), i, q0, q1, tuple(reducers), settings) for i, (q0, q1) in enumerate(buckets)],
+                 progress, "sweep: reducing")  # fmt: skip
+    claim_parts = (
+        _run(executor, _claims_part,
+             [(str(work), i, settings.acquisition_id) for i in range(len(shards))],
+             progress, "sweep: claims")  # fmt: skip
+        if settings.claims
+        else []
+    )
+    return paths, claim_parts

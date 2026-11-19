@@ -15,7 +15,9 @@ finds by chance. The methods (``DECOY_METHODS``):
     grow a decoy database past one decoy per target, for entrapment.
 ``reverse-c-fixed``
     The classic pseudo-reverse: everything but the C-terminal residue
-    reversed. For comparison.
+    reversed. For comparison. A sequence with an N-terminal modification
+    tied to its first residue (a side-chain ring, or any modification UNIMOD
+    places at an N-terminus only on a residue) keeps that residue first too.
 ``reverse-protein``
     Whole protein sequences reversed before digestion, as FragPipe-style
     analyses do; the decoy proteins are then digested and modified like
@@ -48,13 +50,52 @@ records its set (``PEPTIDE_TABLE.decoy_set``) and its target
 
 from __future__ import annotations
 
+import functools
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from typing import Literal
 
 import numpy as np
 
-from constellation.core.sequence.proforma import Peptidoform, permute_peptidoform
+from constellation.core.chem.modifications import TERMINI, UNIMOD
+from constellation.core.sequence.proforma import Peptidoform, TaggedMod, permute_peptidoform
+from constellation.core.sequence.protein import SIDE_CHAIN_CYCLIZATIONS
+
+
+def _ring_key(tagged: TaggedMod) -> str | None:
+    """A terminal modification's UNIMOD key, as SIDE_CHAIN_CYCLIZATIONS holds them."""
+    mod = tagged.mod
+    if mod is None or mod.accession is None:
+        return None
+    return f"{mod.cv or 'UNIMOD'}:{mod.accession}"
+
+
+_N_TERM_POSITIONS = ("Any N-term", "Protein N-term")
+
+
+@functools.cache
+def _residue_specific_n_term(key: str) -> bool:
+    """Whether UNIMOD places the modification ``key`` at an N-terminus only
+    on a residue: it has an N-terminal placement (``Any N-term`` /
+    ``Protein N-term``), and every one names a residue site, none the
+    ``N-term`` site itself. Such a modification is the first residue's
+    chemistry (UNIMOD:385, ammonia loss: Any N-term on C, Protein N-term on
+    S and T), so it cannot move to another residue. False for a key UNIMOD
+    does not hold."""
+    if not key.startswith("UNIMOD:") or key not in UNIMOD:
+        return False
+    placements = [s for s in UNIMOD[key].all_specificities if s.position in _N_TERM_POSITIONS]
+    return bool(placements) and all(s.site not in TERMINI for s in placements)
+
+
+def _anchors_first_residue(tagged: TaggedMod) -> bool:
+    """Whether an N-terminal modification holds the first residue in place:
+    a side-chain cyclization (:data:`SIDE_CHAIN_CYCLIZATIONS`) or any other
+    residue-specific N-terminal modification. One with no accession, or not
+    UNIMOD's, does not."""
+    key = _ring_key(tagged)
+    return key is not None and (key in SIDE_CHAIN_CYCLIZATIONS or _residue_specific_n_term(key))
+
 
 __all__ = [
     "DECOY_METHODS",
@@ -104,10 +145,17 @@ def _reverse_c_fixed(n: int) -> list[int]:
 
 
 def _with_fallback(first: Callable[[int], list[int]] | None):
-    def orders(sequence: str, set_index: int, seed: int) -> Iterator[list[int]]:
+    def orders(sequence: str, set_index: int, seed: int, keep_first: bool = False) -> Iterator[list[int]]:
         n = len(sequence)
         if first is not None:
-            yield first(n)
+            order = first(n)
+            if keep_first and order and order[0] != 0:
+                # An N-terminal modification is tied to the first residue (a
+                # side-chain ring, pyro-Glu from Q or E; ammonia loss from
+                # C): it cannot move, or the decoy would carry the
+                # modification on a residue that cannot make it.
+                order = _reverse_interior(n)
+            yield order
         for attempt in range(MAX_ATTEMPTS):
             yield _interior_shuffle(n, _rng(sequence, set_index, seed, attempt))
 
@@ -123,6 +171,9 @@ class DecoyMethod:
     level: DecoyLevel
     description: str
     orders: Callable[[str, int, int], Iterator[list[int]]] | None = None
+    #: Its decoys depend on the set's index and seed: only such a method can
+    #: make a second set that is not a copy of the first.
+    seeded: bool = False
 
 
 DECOY_METHODS: dict[str, DecoyMethod] = {
@@ -139,6 +190,7 @@ DECOY_METHODS: dict[str, DecoyMethod] = {
             "peptide",
             "first and last residue kept, the interior shuffled (seeded; for entrapment sets)",
             _with_fallback(None),
+            seeded=True,
         ),
         DecoyMethod(
             "reverse-c-fixed",
@@ -208,21 +260,41 @@ def peptide_decoys(
     method = DECOY_METHODS[decoy_set.method]
     if method.level != "peptide" or method.orders is None:
         raise ValueError(f"{decoy_set.method} is not a peptide-level method")
-    # Each target sequence's order is decided once, in sorted sequence order:
-    # two sequences can propose the same decoy, and which keeps it must not
-    # depend on the order the FASTA listed them in.
+    # The order is decided once per I/L class of target sequences, in sorted
+    # order: two sequences can propose the same decoy, and which keeps it
+    # must not depend on the order the FASTA listed them in. Targets that
+    # differ only by I/L have one mass and one spectrum, so their decoys
+    # take one order and are I/L twins too; until 2026-11-09 the second
+    # twin's proposal collided with the first's and fell back to a shuffle,
+    # so one signal counted for two targets against two unrelated decoys.
+    classes: dict[str, list[str]] = {}
+    for seq in sorted({pf.sequence for pf in targets}):
+        classes.setdefault(il_key(seq), []).append(seq)
+    # Sequences some form of which has an N-terminal modification tied to its
+    # first residue: that residue stays where it is. Under reverse-c-fixed it
+    # moved and the modification stayed at the N-terminus, on a residue that
+    # cannot carry it, so the predictor refused those decoys and no target
+    # (437 of them on one test, until 2026-11-10, when the side-chain
+    # cyclizations were kept in place; until 2026-11-11 every other
+    # residue-specific one still moved, UNIMOD:385 on C among them, the
+    # EncyclopeDIA reader's pyro-carbamidomethyl, in 524 of 32,683 decoys:
+    # review of 2026-11-10, B10).
+    anchored = {pf.sequence for pf in targets if any(_anchors_first_residue(t) for t in pf.n_term_mods)}
     chosen: dict[str, list[int] | None] = {}  # target sequence → order (None: dropped)
     n_fallback = n_dropped = 0
-    for seq in sorted({pf.sequence for pf in targets}):
+    for members in classes.values():
+        seq = members[0]
         pick = None
-        for attempt, order in enumerate(method.orders(seq, decoy_set.index, decoy_set.seed)):
+        keep_first = any(m in anchored for m in members)
+        for attempt, order in enumerate(method.orders(seq, decoy_set.index, decoy_set.seed, keep_first)):
             candidate = il_key("".join(seq[k] for k in order))
             if candidate not in taken:
                 pick = order
                 n_fallback += attempt > 0
                 taken.add(candidate)
                 break
-        chosen[seq] = pick
+        for member in members:
+            chosen[member] = pick
     made: set[str] = set()
     target: list[int] = []
     decoy: list[Peptidoform] = []

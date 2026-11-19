@@ -80,6 +80,7 @@ from constellation.massspec.io.encyclopedia._modseq import (
     encyclopedia_residue_form,
     parse_encyclopedia_modseq,
 )
+from constellation.massspec.library.fragment_abundance import ANNOTATION_TOLERANCE_KEY, COVERAGE_KEY
 from constellation.massspec.library.library import Library
 from constellation.massspec.library.schemas import (
     LIBRARY_FRAGMENT_TABLE,
@@ -524,6 +525,48 @@ def _acquisitions_for(
     return Acquisitions(table), {**{s: i for i, s in enumerate(ordered)}, **agnostic}
 
 
+#: The ``SourceFile`` EncyclopeDIA 6.9.23 writes on the entries of a library
+#: it predicted from a FASTA file with its bundled JChronologer models.
+JCHRONOLOGER_SOURCE = "JChronologer"
+
+
+def _rt_scale(con, tables: set[str], sources: Sequence[str], metadata: dict[str, Any]) -> str:
+    """What clock a file's ``RTInSeconds`` (``rt_predicted``) is on.
+
+    A file Constellation wrote says so in its metadata table (the scale
+    of the library it was written from); otherwise:
+
+    A chromatogram library or search result holds quantities from runs, so
+    its retention times are seconds of those runs (``observed``). A
+    library without any (a ``.dlib`` predicted from a FASTA file) holds a
+    model's times: the jar's own JChronologer prediction is on
+    ``chronologer_hi_seconds``, the scale Constellation's JChronologer
+    predictor reproduces; anything else is ``encyclopedia_library``, a
+    library's own scale, which is not a run's clock either."""
+    from constellation.massspec.io.encyclopedia._write import RT_SCALE_ROW
+
+    if metadata.get(RT_SCALE_ROW):
+        return str(metadata[RT_SCALE_ROW])
+    if "peptidequants" in tables and _mirror.count_rows(con, "peptidequants"):
+        return "observed"
+    if list(sources) == [JCHRONOLOGER_SOURCE]:
+        return "chronologer_hi_seconds"
+    return "encyclopedia_library"
+
+
+def _written_coverage(metadata: dict[str, Any]) -> dict[str, Any]:
+    """The fragment coverage a library Constellation wrote recorded (a
+    predicted library's), as ``x.massspec.prediction.fragment_coverage``."""
+    import json
+
+    from constellation.massspec.io.encyclopedia._write import COVERAGE_ROW
+
+    value = metadata.get(COVERAGE_ROW)
+    if not value:
+        return {}
+    return {COVERAGE_KEY: json.loads(value) if isinstance(value, str) else value}
+
+
 def project_library_file(
     path: Path | str,
     *,
@@ -662,8 +705,9 @@ def project_library_file(
 
         # ── fragments ───────────────────────────────────────────────
         engine = engine_of(metadata)
-        if annotate_fragments and len(kept_rows):
-            tolerance: tuple[float, str] = (fragment_tolerance_ppm, "ppm")
+        tolerance: tuple[float, str] = (fragment_tolerance_ppm, "ppm")
+        annotated = bool(annotate_fragments and len(kept_rows))
+        if annotated:
             matched_only = engine == SCRIBETWO_ENGINE
             if matched_only:
                 tolerance = _recorded_tolerance(metadata, "-ftol", "-ftolunits") or tolerance
@@ -693,7 +737,15 @@ def project_library_file(
             precursors=precursors,
             fragments=fragments,
             protein_peptide=protein_peptide,
-            metadata_extras={"x.encyclopedia.metadata": metadata},
+            metadata_extras={
+                "x.encyclopedia.metadata": metadata,
+                "x.massspec.prediction.rt_scale": _rt_scale(con, tables, sources, metadata),
+                **_written_coverage(metadata),
+                # An annotated peak keeps its stored m/z, up to this far from its ion's.
+                **({ANNOTATION_TOLERANCE_KEY: {"value": float(tolerance[0]),
+                                               "unit": "ppm" if str(tolerance[1]).lower() == "ppm" else "Da"}}
+                   if annotated else {}),  # fmt: skip
+            },
         )
 
         # ── join key of every precursor, for the tables that use it ──
@@ -1098,7 +1150,8 @@ def _project_search(
                 f"carry no precursor_id (their modified_sequence and charge identify them)"
             )
         n = len(modseqs)
-        precursor_score_table = pa.table(
+        # The jar scores once: no pass, role or decoy set (null).
+        precursor_score_table = cast_to_schema(pa.table(
             {
                 "precursor_id": pa.array(precursor_ids, type=pa.int64()),
                 "acquisition_id": pa.array([acquisition_of[s] for s in row_sources], type=pa.int64()),
@@ -1109,9 +1162,8 @@ def _project_search(
                 "pep": peptide_scores.column("PosteriorErrorProbability"),
                 "is_decoy": pa.array([bool(d) for d in decoy], type=pa.bool_()),
                 "engine": pa.array([engine] * n, type=pa.string()),
-            },
-            schema=PRECURSOR_SCORE_TABLE,
-        )
+            }
+        ), PRECURSOR_SCORE_TABLE)
         # Peptide level: the best q-value across charge states, over the
         # rows that have a precursor in the library.
         peptide_of_precursor = dict(

@@ -69,6 +69,20 @@ def test_the_id_recipe_is_pinned() -> None:
         ("PEPC[+57.0214635]TIDEK", "PEPC[+57.0215]TIDEK"),  # at one precision
         ("PEPQ[-17.026549]K", "PEPQ[-17.0265]K"),
         ("<13C>PEPTIDEK", "<13C>PEPTIDEK"),
+        ("<D>PEPTIDEK", "<2H>PEPTIDEK"),  # one label, two spellings (until 2026-11-10, two keys)
+        ("<T>PEPTIDEK", "<3H>PEPTIDEK"),
+        ("<15N><13C>PEPTIDEK", "<13C><15N>PEPTIDEK"),
+        # ProForma is case-insensitive (2.0 and 2.1); until 2026-11-10 each
+        # of these was a key of its own, or a name left unresolved.
+        ("pepTIDEK", "PEPTIDEK"),
+        ("pepm[Oxidation]tidek/2", "PEPM[UNIMOD:35]TIDEK"),
+        ("PEPM[unimod:35]TIDEK", "PEPM[UNIMOD:35]TIDEK"),
+        ("PEPM[oxidation]TIDEK", "PEPM[UNIMOD:35]TIDEK"),
+        ("PEPM[u:OXIDATION]TIDEK", "PEPM[UNIMOD:35]TIDEK"),
+        ("[acetyl]-PEPTIDEK", "[UNIMOD:1]-PEPTIDEK"),
+        # A labile glycan's prefix too (until 2026-11-11, two keys; B14).
+        ("{glycan:Hex}PEPTIDEK", "{Glycan:Hex}PEPTIDEK"),
+        ("{Glycan:Hex}PEPTIDEK", "{Glycan:Hex}PEPTIDEK"),
     ],
 )
 def test_spellings_of_one_peptide_share_a_key(spelling: str, key: str) -> None:
@@ -79,10 +93,38 @@ def test_spellings_of_one_peptide_share_a_key(spelling: str, key: str) -> None:
     assert format_proforma(parse_proforma(key)) == key
 
 
+@pytest.mark.parametrize(
+    ("spelling", "key"),
+    [
+        ("PEPTS[M:phospho]IDEK", "PEPTS[M:phospho]IDEK"),  # PSI-MOD's, not UNIMOD:21
+        ("PEPTK[m:Biotin]IDEK", "PEPTK[M:Biotin]IDEK"),
+        ("PEPTK[R:biotin]IDEK", "PEPTK[R:biotin]IDEK"),
+        ("PEPTK[X:Biotin]IDEK", "PEPTK[X:Biotin]IDEK"),
+        ("PEPTN[G:Hex]IDEK", "PEPTN[G:Hex]IDEK"),
+    ],
+)
+def test_a_name_under_another_cvs_prefix_is_not_looked_up_in_unimod(spelling: str, key: str) -> None:
+    """Until 2026-11-11 the bare name was looked up in UNIMOD whatever its
+    CV, so `[M:phospho]` became UNIMOD:21 and shared its id (review of
+    2026-11-10, B13). UNIMOD's own prefix (`U:`) is still looked up."""
+    assert canonical_peptide_key(spelling) == key
+    assert canonical_peptide_key(key) == key
+    assert "UNIMOD" not in key
+    assert canonical_peptide_key("PEPTS[U:phospho]IDEK") == "PEPTS[UNIMOD:21]IDEK"
+    assert peptide_id("PEPTS[M:phospho]IDEK") != peptide_id("PEPTS[UNIMOD:21]IDEK")
+
+
 def test_modifications_on_one_site_have_a_fixed_order() -> None:
     a = canonical_peptide_key("C[UNIMOD:4][UNIMOD:35]PEPK")
     b = canonical_peptide_key("C[UNIMOD:35][UNIMOD:4]PEPK")
     assert a == b
+
+
+def test_a_peptidoform_built_with_lower_case_residues_has_the_upper_case_key() -> None:
+    from constellation.core.sequence.proforma import Peptidoform
+
+    assert canonical_peptide_key(Peptidoform("pepTIDEK")) == "PEPTIDEK"
+    assert peptide_id(Peptidoform("pepTIDEK")) == peptide_id("PEPTIDEK")
 
 
 def test_terminal_and_side_chain_placement_are_different_molecules() -> None:
@@ -100,6 +142,7 @@ def test_terminal_and_side_chain_placement_are_different_molecules() -> None:
         "<[Carbamidomethyl]@C>PEPCK",  # global fixed modification
         "PEPTIDEK//KEDITPEP",  # two chains
         "PEPT[INFO:odd]IDEK",
+        "<33S><34S>PEPTIDEK",  # two isotopes of one element: no whole-element label
     ],
 )
 def test_what_names_no_single_molecule_has_no_key(spelling: str) -> None:
@@ -341,3 +384,59 @@ def test_every_sample_modified_sequence_has_a_stable_key() -> None:
         assert format_proforma(parse_proforma(key)) == key, keys[key]
         assert canonical_peptide_key(parse_proforma(key)) == key, keys[key]
     content_ids(list(keys))  # raises on a collision
+
+
+def test_content_ids_follow_decoy_of_and_the_provenance_tables(tmp_path) -> None:
+    """decoy_of, the spans, their edges and the modification rows kept
+    their old ids (review of 2026-11-06): a search space read from
+    sequential ids pointed its decoys at peptides that were not there."""
+    from dataclasses import replace
+
+    import pyarrow.compute as pc
+
+    from constellation.massspec.library.search_space import Digestion, SearchSpaceSettings, build_search_space
+    from constellation.massspec.library.decoys import DecoySet
+
+    fasta = tmp_path / "p.fa"
+    fasta.write_text(">P1\nMPEPTIDEKLVNELTEFAKSAMPLERHLVDEPQNLIK\n")
+    space = build_search_space([fasta], SearchSpaceSettings(
+        digestion=Digestion(missed_cleavages=0, min_length=6, max_length=30, excise_initiator_met=False),
+        charges=(2,), min_mz=0, max_mz=1e6, decoys=(DecoySet(),),
+    ))  # fmt: skip
+    # The same library under sequential ids, then re-keyed by content.
+    seq = {old: i for i, old in enumerate(space.peptides.column("peptide_id").to_pylist())}
+    prot = {old: i for i, old in enumerate(space.proteins.column("protein_id").to_pylist())}
+
+    def renumber(table, column, mapping):
+        values = [None if v is None else mapping[v] for v in table.column(column).to_pylist()]
+        return table.set_column(table.schema.get_field_index(column), column, pa.array(values, pa.int64()))
+
+    peptides = renumber(renumber(space.peptides, "peptide_id", seq), "decoy_of", seq)
+    sequential = replace(
+        space,
+        proteins=renumber(space.proteins, "protein_id", prot),
+        peptides=peptides,
+        precursors=renumber(space.precursors, "peptide_id", seq),
+        protein_peptide=renumber(renumber(space.protein_peptide, "peptide_id", seq), "protein_id", prot),
+        peptide_spans=renumber(space.peptide_spans, "protein_id", prot),
+        span_peptide=renumber(renumber(space.span_peptide, "peptide_id", seq), "protein_id", prot),
+        peptide_modifications=renumber(space.peptide_modifications, "peptide_id", seq),
+        metadata_extras={k: v for k, v in space.metadata_extras.items() if k != ID_SCHEME_METADATA_KEY},
+    )
+    back = with_content_ids(sequential)
+    assert sorted(back.peptides.column("decoy_of").drop_null().to_pylist()) == sorted(
+        space.peptides.column("decoy_of").drop_null().to_pylist())  # fmt: skip
+    assert set(back.span_peptide.column("peptide_id").to_pylist()) <= set(back.peptides.column("peptide_id").to_pylist())
+    assert set(back.peptide_spans.column("protein_id").to_pylist()) == set(back.proteins.column("protein_id").to_pylist())
+    back.validate()
+    # A decoy whose target this library does not hold cannot be re-keyed
+    # from sequential ids, and is refused; under content ids it is kept.
+    target = space.peptides.filter(pc.is_valid(space.peptides.column("decoy_of"))).column("decoy_of")[0].as_py()
+    keep = pc.invert(pc.equal(space.precursors.column("peptide_id"), target))
+    lone = space.subset_precursors(space.precursors.filter(keep).column("precursor_id"))
+    assert with_content_ids(lone).peptides.column("decoy_of").drop_null().to_pylist()
+    lone_seq = replace(sequential.subset_precursors(
+        sequential.precursors.filter(pc.invert(pc.equal(sequential.precursors.column("peptide_id"), seq[target])))
+        .column("precursor_id")))  # fmt: skip
+    with pytest.raises(ValueError, match="decoy_of names peptides"):
+        with_content_ids(lone_seq)

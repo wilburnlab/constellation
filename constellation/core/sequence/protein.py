@@ -476,12 +476,18 @@ class PlacedMod:
 
     ``slot`` is a 0-based residue index, or ``"N-term"`` / ``"C-term"``;
     ``site`` is the key of the ``fixed`` / ``variable`` mapping that placed
-    it (a residue letter, ``N-term``, ``Protein N-term``, ...)."""
+    it (a residue letter, ``N-term``, ``Protein N-term``, ...), the first
+    in the mapping's order; ``sites`` is every key through which it reaches
+    its slot, sorted (``N-term`` and ``Protein N-term`` both reach a
+    protein's N-terminus), so that provenance can name each rule behind a
+    placement whatever order the rules came in (since 2026-11-11; review
+    of 2026-11-10, B11)."""
 
     slot: int | str
     key: str
     origin: ModOrigin
     site: str
+    sites: tuple[str, ...] = ()
 
 
 def _normalize_mod_spec(
@@ -596,16 +602,24 @@ def _where(pos: int | str) -> str:
 class _ModPlan:
     """One peptide's modification spec laid out as slots: the fixed
     assignment, each variable slot's candidates (mod key, site) in their
-    order, the slot order, how many may be occupied, the per-key limits,
-    and whether a cyclization candidate at the N-terminus excludes a
-    variable modification of residue 0 (``guard``)."""
+    order, the slot order, how many may be occupied, the limits (one per
+    group of placements) and the groups each candidate counts toward,
+    whether a cyclization at the N-terminus excludes a variable
+    modification of residue 0 (``guard``), and whether the N-terminus left
+    as it is holds a fixed cyclization (``fixed_cyclized``: residue 0 is
+    then free only in forms where a variable modification replaces it).
+    ``reached`` gives, for each (slot, mod key) placed, every site of the
+    spec through which it reaches the slot, sorted."""
 
     fixed: dict[_Slot, tuple[str, str]]
     candidates: dict[_Slot, list[tuple[str, str]]]
     ordered: list[_Slot]
     k_max: int
-    limits: dict[str, int]
+    limits: tuple[int, ...]
+    groups: dict[_Slot, list[tuple[int, ...]]]
     guard: bool
+    fixed_cyclized: bool = False
+    reached: dict[tuple[_Slot, str], tuple[str, ...]] = field(default_factory=dict)
 
 
 def _plan_modforms(
@@ -620,6 +634,7 @@ def _plan_modforms(
     context: SiteContext | None,
     max_per_mod: Mapping[str, int] | None,
     skip_unlicensed: bool,
+    limit_groups: Sequence[tuple[str, Sequence[str], int]] | None = None,
 ) -> _ModPlan:
     """Validate a modification spec against one peptide and lay out its
     slots. Shared by :func:`enumerate_modforms` and :func:`count_modforms`."""
@@ -630,10 +645,14 @@ def _plan_modforms(
 
     fixed_spec = _normalize_mod_spec(fixed)
     var_spec = _normalize_mod_spec(variable)
-    limits = dict(max_per_mod or {})
-    for key, limit in limits.items():
+    # A limit is on a group of placements: one key at every site
+    # (``max_per_mod``) or at the sites of one rule (``limit_groups``).
+    limit_specs: list[tuple[str, frozenset[str] | None, int]] = [
+        (key, None, int(limit)) for key, limit in (max_per_mod or {}).items()
+    ] + [(key, frozenset(sites), int(limit)) for key, sites, limit in (limit_groups or ())]
+    for key, _sites, limit in limit_specs:
         if limit < 0:
-            raise ValueError(f"max_per_mod[{key!r}] must be >= 0, got {limit}")
+            raise ValueError(f"the limit on {key!r} must be >= 0, got {limit}")
 
     for site, keys in (*fixed_spec.items(), *var_spec.items()):
         if site in (PROTEIN_N_TERM, PROTEIN_C_TERM) and context is None:
@@ -669,6 +688,11 @@ def _plan_modforms(
     # modifications landing on one slot (N-term and Protein N-term rules at
     # a protein's N-terminus) is a contradiction, not a precedence.
     fixed_slots: dict[_Slot, tuple[str, str]] = {}
+    # Every site through which each placement reaches its slot, fixed and
+    # variable: provenance names each rule behind it (since 2026-11-11; the
+    # first site in the spec's order alone made the provenance depend on the
+    # order of the rules, review of 2026-11-10, B11).
+    reached: dict[tuple[_Slot, str], list[str]] = {}
     for site, keys in fixed_spec.items():
         for key in keys:
             for pos in _slots_for_site(site, peptide, context):
@@ -683,66 +707,99 @@ def _plan_modforms(
                     )
                 if have is None:
                     fixed_slots[slot] = (key, site)
+                sites_here = reached.setdefault((slot, key), [])
+                if site not in sites_here:
+                    sites_here.append(site)
+    # A fixed cyclization takes residue 0's side chain and what was on it,
+    # in the forms that keep it; residue 0's fixed modification stays in the
+    # plan, so a form whose N-terminus a variable modification takes instead
+    # has it (until 2026-11-10 it was dropped from every form: [UNIMOD:1]-C
+    # without the cysteine's carbamidomethyl, Codex).
     n_fixed = fixed_slots.get(_N_SLOT)
     fixed_cyclized = n_fixed is not None and n_fixed[0] in SIDE_CHAIN_CYCLIZATIONS
-    if fixed_cyclized:
-        fixed_slots.pop(_R0_SLOT, None)
 
-    # Variable candidates — slot → the (mod key, site) pairs that may occupy it.
+    # Variable candidates — slot → the (mod key, site) pairs that may occupy
+    # it. On a slot a fixed modification holds, a variable one is an
+    # alternative to it, replacing it in the forms that carry it: TMT on
+    # every lysine with acetyl variable gives lysines TMT-labelled or
+    # acetylated, never both (an acetylated amine cannot take the TMT); until
+    # 2026-11-10 the fixed one shadowed the variable one, which was never
+    # applied. The fixed modification itself is not offered again.
     candidates: dict[_Slot, list[tuple[str, str]]] = {}
+    # Every site through which each candidate reaches its slot: N-term and
+    # Protein N-term name one slot at a protein's N-terminus, and a placement
+    # counts toward the limit of each rule that reaches it (until 2026-11-10,
+    # only the first rule's, so the forms depended on the rules' order).
     for site, keys in var_spec.items():
         for pos in _slots_for_site(site, peptide, context):
             for key in keys:
                 slot = (layer_of(key), pos)
-                if slot in fixed_slots or (fixed_cyclized and slot == _R0_SLOT):
+                if fixed_slots.get(slot, ("",))[0] == key:
                     continue
                 if not licensed(key, site, pos):
                     continue
                 have = candidates.setdefault(slot, [])
                 if all(key != k for k, _ in have):
                     have.append((key, site))
+                sites_here = reached.setdefault((slot, key), [])
+                if site not in sites_here:
+                    sites_here.append(site)
+    if fixed_cyclized and all(k in SIDE_CHAIN_CYCLIZATIONS for k, _ in candidates.get(_N_SLOT, ())):
+        # Every form keeps a cyclization, which takes residue 0.
+        candidates.pop(_R0_SLOT, None)
     candidates = {slot: c for slot, c in candidates.items() if c}
+    groups = {
+        slot: [tuple(g for g, (k, sites, _limit) in enumerate(limit_specs)
+                     if k == key and (sites is None or any(s in sites for s in reached[(slot, key)])))
+               for key, _site in c]
+        for slot, c in candidates.items()
+    }  # fmt: skip
 
     ordered = sorted(candidates, key=_slot_order)
-    guard = _R0_SLOT in candidates and any(
-        k in SIDE_CHAIN_CYCLIZATIONS for k, _ in candidates.get(_N_SLOT, ())
+    guard = _R0_SLOT in candidates and (
+        fixed_cyclized or any(k in SIDE_CHAIN_CYCLIZATIONS for k, _ in candidates.get(_N_SLOT, ()))
     )
     return _ModPlan(
         fixed=fixed_slots,
         candidates=candidates,
         ordered=ordered,
         k_max=min(max_variable, len(ordered)),
-        limits=limits,
+        limits=tuple(limit for _k, _s, limit in limit_specs),
+        groups=groups,
         guard=guard,
+        fixed_cyclized=fixed_cyclized,
+        reached={k: tuple(sorted(v)) for k, v in reached.items()},
     )
 
 
 def _count_planned(plan: _ModPlan) -> int:
     """How many variable assignments a plan has: up to ``k_max`` slots
-    occupied, each by one of its candidates, no limited key over its limit,
-    no cyclization beside a variable modification of residue 0. A DP over
-    the slots, polynomial in their number: states are (occupied, counts of
-    the limited keys, residue 0 occupied)."""
-    limited = sorted(plan.limits)
-    index = {key: j for j, key in enumerate(limited)}
-    states: dict[tuple[int, tuple[int, ...], bool], int] = {(0, (0,) * len(limited), False): 1}
+    occupied, each by one of its candidates, no group of placements over
+    its limit, no cyclization beside a variable modification of residue 0.
+    A DP over the slots, polynomial in their number: states are (occupied,
+    counts of the limited groups, residue 0 occupied). Residue 0 comes
+    before the N-terminus in the slot order."""
+    limits = plan.limits
+    states: dict[tuple[int, tuple[int, ...], bool], int] = {(0, (0,) * len(limits), False): 1}
     for slot in plan.ordered:
-        nxt = dict(states)  # the slot left empty
         cyclizes = plan.guard and slot == _N_SLOT
+        if cyclizes and plan.fixed_cyclized:
+            # Left empty, the N-terminus keeps its fixed cyclization.
+            nxt = {state: ways for state, ways in states.items() if not state[2]}
+        else:
+            nxt = dict(states)  # the slot left empty
         marks_r0 = plan.guard and slot == _R0_SLOT
         for (k, counts, r0), ways in states.items():
             if k == plan.k_max:
                 continue
-            for key, _site in plan.candidates[slot]:
+            for (key, _site), in_groups in zip(plan.candidates[slot], plan.groups[slot], strict=True):
                 if cyclizes and r0 and key in SIDE_CHAIN_CYCLIZATIONS:
                     continue
-                j = index.get(key)
-                if j is None:
-                    c = counts
-                elif counts[j] == plan.limits[key]:
+                if any(counts[g] == limits[g] for g in in_groups):
                     continue
-                else:
-                    c = (*counts[:j], counts[j] + 1, *counts[j + 1 :])
+                c = counts
+                if in_groups:
+                    c = tuple(n + (g in in_groups) for g, n in enumerate(counts))
                 state = (k + 1, c, r0 or marks_r0)
                 nxt[state] = nxt.get(state, 0) + ways
         states = nxt
@@ -757,10 +814,12 @@ def _assignments(plan: _ModPlan) -> Iterator[tuple[tuple[int, ...], tuple[int, .
     candidates give, which is how they are made when nothing can rule a
     combination out. With limits or a cyclization guard, a depth-first walk
     refuses a choice the moment it breaks one, so the work is proportional
-    to what is returned (leaving the remaining slots empty is always valid,
-    so every node of the walk is an assignment), and its result is sorted
-    into the same order."""
+    to what is returned (leaving the remaining slots empty is valid, so
+    every node of the walk is an assignment, except one with residue 0
+    taken and an N-terminus still to be taken from a fixed cyclization),
+    and its result is sorted into the same order."""
     ordered, cands, limits, k_max = plan.ordered, plan.candidates, plan.limits, plan.k_max
+    groups = plan.groups
     n = len(ordered)
     if not limits and not plan.guard:
         sizes = [range(len(cands[slot])) for slot in ordered]
@@ -771,31 +830,35 @@ def _assignments(plan: _ModPlan) -> Iterator[tuple[tuple[int, ...], tuple[int, .
         return
     n_index = ordered.index(_N_SLOT) if plan.guard else -1
     r0_index = ordered.index(_R0_SLOT) if plan.guard else -1
-    used = dict.fromkeys(limits, 0)
+    # Residue 0 occupied needs the N-terminus taken by a variable
+    # modification when, left empty, it keeps a fixed cyclization.
+    needs_n = plan.guard and plan.fixed_cyclized
+    used = [0] * len(limits)
     slots: list[int] = []
     picks_now: list[int] = []
     out: list[tuple[int, tuple[int, ...], tuple[int, ...]]] = []
 
     def walk(start: int) -> None:
-        out.append((len(slots), tuple(slots), tuple(picks_now)))
+        if not (needs_n and r0_index in slots and n_index not in slots):
+            out.append((len(slots), tuple(slots), tuple(picks_now)))
         if len(slots) == k_max:
             return
         for i in range(start, n):
             for j, (key, _site) in enumerate(cands[ordered[i]]):
                 if i == n_index and key in SIDE_CHAIN_CYCLIZATIONS and r0_index in slots:
                     continue
-                limit = limits.get(key)
-                if limit is not None:
-                    if used[key] == limit:
-                        continue
-                    used[key] += 1
+                in_groups = groups[ordered[i]][j]
+                if any(used[g] == limits[g] for g in in_groups):
+                    continue
+                for g in in_groups:
+                    used[g] += 1
                 slots.append(i)
                 picks_now.append(j)
                 walk(i + 1)
                 slots.pop()
                 picks_now.pop()
-                if limit is not None:
-                    used[key] -= 1
+                for g in in_groups:
+                    used[g] -= 1
 
     walk(0)
     out.sort()
@@ -816,6 +879,7 @@ def count_modforms(
     context: SiteContext | None = None,
     max_per_mod: Mapping[str, int] | None = None,
     skip_unlicensed: bool = False,
+    limit_groups: Sequence[tuple[str, Sequence[str], int]] | None = None,
 ) -> int:
     """How many forms :func:`enumerate_modforms` would return with these
     arguments, without building them (so a budget can be checked first).
@@ -833,6 +897,7 @@ def count_modforms(
             context=context,
             max_per_mod=max_per_mod,
             skip_unlicensed=skip_unlicensed,
+            limit_groups=limit_groups,
         )
     )
 
@@ -852,6 +917,7 @@ def enumerate_modforms(
     max_per_mod: Mapping[str, int] | None = None,
     skip_unlicensed: bool = False,
     return_origin: bool = False,
+    limit_groups: Sequence[tuple[str, Sequence[str], int]] | None = None,
 ) -> list[Peptidoform] | list[tuple[Peptidoform, tuple[PlacedMod, ...]]]:
     """Enumerate the modified forms of one peptide.
 
@@ -871,16 +937,21 @@ def enumerate_modforms(
     SILAC lysine and arginine, which make the residue's own atoms heavier
     and leave its reactive groups free): ``fixed={"K": "UNIMOD:259"}`` with
     ``variable={"K": "UNIMOD:1"}`` gives heavy lysine and heavy acetylated
-    lysine. A slot already carrying a fixed mod of its kind is not offered
-    to the variable enumeration, so ``fixed={"C": "UNIMOD:4"}`` and
-    ``variable={"C": ...}`` do not stack on the same cysteine; two
-    different fixed mods on one slot (an ``N-term`` and a ``Protein
-    N-term`` rule at a protein's N-terminus) raise. An N-terminal
+    lysine. On a slot carrying a fixed mod of its kind a variable mod is an
+    alternative to it, replacing it in the forms that carry it, never
+    stacked: ``fixed={"K": TMT}`` with ``variable={"K": acetyl}`` gives each
+    lysine TMT-labelled or acetylated (until 2026-11-10 the variable mod was
+    never applied there); two different fixed mods on one slot (an
+    ``N-term`` and a ``Protein N-term`` rule at a protein's N-terminus)
+    raise. An N-terminal
     cyclization of the first residue's side chain
     (:data:`SIDE_CHAIN_CYCLIZATIONS`) replaces that residue's chemical
     modification rather than adding to it. ``max_per_mod`` limits how many
     sites one variable key occupies in a form (``{"UNIMOD:21": 2}``),
-    within the overall ``max_variable``.
+    within the overall ``max_variable``; ``limit_groups`` limits a key at
+    some of its sites only (``[("UNIMOD:35", ["W"], 1)]``: one oxidized
+    tryptophan, any number of methionines), as one rule of a search space
+    does. A placement counts toward every limit that covers it.
 
     Returns forms ordered by increasing variable-mod count, the
     fixed-only form first. Mod keys are validated against ``vocab``, and
@@ -896,7 +967,7 @@ def enumerate_modforms(
 
     With ``return_origin=True`` each form comes with the
     :class:`PlacedMod` of every modification it carries, fixed and
-    variable, in slot order.
+    variable, in slot order, each with every site that reaches it.
 
     The work is proportional to the forms returned: a limit prunes a
     choice before it is extended. Raises ``ValueError`` if the
@@ -915,6 +986,7 @@ def enumerate_modforms(
         context=context,
         max_per_mod=max_per_mod,
         skip_unlicensed=skip_unlicensed,
+        limit_groups=limit_groups,
     )
     if max_forms is not None:
         total = _count_planned(plan)
@@ -929,7 +1001,7 @@ def enumerate_modforms(
     def entry(slot: _Slot, key: str, site: str, origin: ModOrigin) -> tuple:
         # (position, layer, tag, its PlacedMod, where it is listed, key)
         layer, pos = slot
-        placed = PlacedMod(pos, key, origin, site) if return_origin else None
+        placed = PlacedMod(pos, key, origin, site, plan.reached.get((slot, key), (site,))) if return_origin else None
         return (pos, layer, _tagged(key), placed, (_place_order(pos, length), layer), key)
 
     entries = [[entry(slot, key, site, "variable") for key, site in plan.candidates[slot]] for slot in plan.ordered]
@@ -939,16 +1011,23 @@ def enumerate_modforms(
     simple = (
         all(layer == _CHEM for layer, _ in (*plan.fixed, *plan.candidates))
         and not plan.guard
+        and not plan.fixed_cyclized
         and not any(k in SIDE_CHAIN_CYCLIZATIONS for k, _ in plan.candidates.get(_N_SLOT, ()))
     )
     fixed_res = {e[0]: (e[2],) for e in fixed_entries if isinstance(e[0], int)}
     fixed_n = tuple(e[2] for e in fixed_entries if e[0] == N_TERM)
     fixed_c = tuple(e[2] for e in fixed_entries if e[0] == C_TERM)
     by_listing = itemgetter(4)
+    # A variable modification may stand in for a fixed one on its slot.
+    replaces = any(slot in plan.fixed for slot in plan.candidates)
+    fixed_all = fixed_entries
 
     forms: list = []
     for slot_index, picks in _assignments(plan):
         chosen = [entries[i][j] for i, j in zip(slot_index, picks, strict=True)]
+        if replaces:
+            taken = {(e[1], e[0]) for e in chosen}
+            fixed_entries = [e for e in fixed_all if (e[1], e[0]) not in taken]
         if simple:
             residue_mods = dict(fixed_res)
             n_term, c_term = fixed_n, fixed_c
@@ -1061,6 +1140,16 @@ def _walk_modrefs(p: Peptidoform) -> Iterator[ModRef]:
     one chemical entity across all anchor positions, so the contribution
     counts once. Bare label references (``mod=None``) are skipped.
 
+    An ambiguity group (any label but ``XL…`` and ``BRANCH``) whose
+    modification is declared on more than one of its members raises
+    ``ValueError``: whether it is one modification over several positions
+    or several is not said, and since group labels are read in any case
+    (2026-11-10) ``#G1`` and ``#g1`` are one group. Until 2026-11-11 the
+    second declaration was dropped from the mass
+    (``PEPT[Phospho#g1]S[#g1]IDEK[Phospho#G1]``: 1094.45, one phospho;
+    review of 2026-11-10, B12). A cross-link or branch may carry its
+    modification on both ends and counts it once, as before.
+
     Excludes ``fixed_mods`` because their location-rule expansion depends
     on per-residue overrides (handled separately at the call site).
     """
@@ -1071,6 +1160,13 @@ def _walk_modrefs(p: Peptidoform) -> Iterator[ModRef]:
             return
         if tm.group_id is not None:
             if tm.group_id in seen:
+                label = tm.group_id.upper()
+                if not (label.startswith("XL") or label == "BRANCH"):
+                    raise ValueError(
+                        f"ambiguity group #{tm.group_id} declares its modification on more than one "
+                        "member, so whether it holds one modification or several is not said; write "
+                        "the modification on one member and the bare label on the others"
+                    )
                 return
             seen.add(tm.group_id)
         yield tm.mod
@@ -1156,13 +1252,43 @@ def _residue_matrix() -> tuple[np.ndarray, np.ndarray]:
     return _RESIDUE_COMPOSITIONS, _H2O_COUNTS
 
 
-def _check_peptidoform(peptidoform: Peptidoform, what: str) -> None:
+def _check_peptidoform(peptidoform: Peptidoform, what: str, vocab: ModVocab = UNIMOD) -> None:
     if isinstance(peptidoform, MultiPeptidoform):
         plural = "compositions" if what == "composition" else "masses"
         raise NotImplementedError(
             f"joint multi-chain {what} is not yet supported; iterate "
             f"peptidoform.chains for per-chain {plural}"
         )
+    if getattr(peptidoform, "global_isotopes", ()):
+        _refuse_label_with_heavy_modification(peptidoform, vocab)
+
+
+def _refuse_label_with_heavy_modification(peptidoform: Peptidoform, vocab: ModVocab) -> None:
+    """A global isotope label with a modification that makes the residue's
+    own atoms heavy is refused: an isotopic substitution (SILAC,
+    ``Modification.is_isotopic_substitution``) or a combination of one with
+    another modification (UNIMOD's ``Label:...+GG``, ``Label:...+Acetyl``,
+    ...). Which atoms the label covers and which the modification makes
+    heavy is not settled there: ``<13C>`` with 13C6 lysine shifted the
+    lysine's carbons twice in the mass, and a combined modification's
+    formula does not say which of its heavy atoms are the residue's (review
+    of 2026-11-11). Isotope labelling with SILAC is not in use yet; the
+    search space refuses the combination too. A modification whose heavy
+    atoms are its own added atoms (TMT) is fine: a label never covers them."""
+    fixed = (modref for modref, _ in getattr(peptidoform, "fixed_mods", ()))
+    for modref in (*_walk_modrefs(peptidoform), *fixed):
+        if modref.cv == "INFO" or modref.formula is not None or (modref.accession is None and modref.name is None):
+            continue
+        try:
+            mod = vocab.get(_modref_lookup_key(modref))
+        except KeyError:
+            continue  # the walk refuses an unknown key itself
+        if mod.heavy_atoms and (mod.is_isotopic_substitution or any(a.startswith("Label:") for a in mod.aliases)):
+            raise ValueError(
+                f"a global isotope label ({', '.join(peptidoform.global_isotopes)}) with {mod.id} "
+                f"({mod.aliases[0] if mod.aliases else mod.name}), which makes the residue's own atoms heavy, "
+                "is not supported: both would claim the same atoms"
+            )
 
 
 def _batched(
@@ -1172,16 +1298,23 @@ def _batched(
     monoisotopic: bool,
     for_mass: bool,
     labelled: bool = False,
+    heavy: np.ndarray | None = None,
+    substituted: np.ndarray | None = None,
 ) -> tuple[np.ndarray, list[float], np.ndarray | None]:
     """(N, E) int64 compositions; per peptidoform, the mass the composition
     does not carry (``mass_override`` corrections and bare mass deltas),
     accumulated in the scalar code's order; and with ``labelled``, the
-    (N, E) atoms a global isotope label covers (:func:`labelled_compositions`)."""
+    (N, E) atoms a global isotope label covers (:func:`labelled_compositions`).
+    ``heavy``, an (N, E) int64 array of zeros, is filled in the same walk
+    with the heavy atoms modifications name (:func:`heavy_atom_compositions`),
+    and ``substituted`` (with ``heavy``) with those of them that are the
+    residue's own atoms: the heavy atoms of isotopic substitutions
+    (``Modification.is_isotopic_substitution``: SILAC), part of the chain."""
     what = "mass" if for_mass else "composition"
     n = len(peptidoforms)
     seqs: list[str] = []
     for pf in peptidoforms:
-        _check_peptidoform(pf, what)
+        _check_peptidoform(pf, what, vocab)
         seqs.append(pf.sequence)
     residue_comp, h2o = _residue_matrix()
     joined = "".join(seqs)
@@ -1202,14 +1335,15 @@ def _batched(
     # global isotope label covers, less what modifications take off it.
     chain = comp.copy() if labelled else None
 
-    resolved: dict[ModRef, tuple[np.ndarray, float]] = {}
+    resolved: dict[ModRef, tuple[np.ndarray, float, np.ndarray | None, bool]] = {}
     extra = [0.0] * n
 
-    def resolve(modref: ModRef) -> tuple[np.ndarray, float]:
+    def resolve(modref: ModRef) -> tuple[np.ndarray, float, np.ndarray | None, bool]:
         hit = resolved.get(modref)
         if hit is None:
             d_comp, d_mass = _modref_contribution(modref, vocab, monoisotopic=monoisotopic)
-            hit = resolved[modref] = (d_comp.counts.numpy(), d_mass)  # int32 view
+            atoms, own = _modref_heavy_atoms(modref, vocab) if heavy is not None else (None, False)
+            hit = resolved[modref] = (d_comp.counts.numpy(), d_mass, atoms, own)  # int32 view
         return hit
 
     for i, pf in enumerate(peptidoforms):
@@ -1227,13 +1361,17 @@ def _batched(
                     "mods, but peptide_composition needs a UNIMOD/name/formula "
                     "payload to determine element counts"
                 )
-            d_comp, d_mass = resolve(modref)
+            d_comp, d_mass, h, own = resolve(modref)
             row += d_comp
             acc += d_mass
             if chain is not None:
                 chain[i] += np.minimum(d_comp, 0)
+            if h is not None:
+                heavy[i] += h  # type: ignore[index]
+                if own and substituted is not None:
+                    substituted[i] += h
         for modref, locations in pf.fixed_mods:
-            d_comp, d_mass = resolve(modref)
+            d_comp, d_mass, h, own = resolve(modref)
             for loc in locations:
                 count = _count_fixed_mod_locations(pf.sequence, loc, pf)
                 if count:
@@ -1241,8 +1379,31 @@ def _batched(
                     acc += d_mass * count
                     if chain is not None:
                         chain[i] += np.minimum(d_comp, 0) * count
+                    if h is not None:
+                        heavy[i] += h * count
+                        if own and substituted is not None:
+                            substituted[i] += h * count
         extra[i] = acc
     return comp, extra, chain
+
+
+def _modref_heavy_atoms(modref: ModRef, vocab: ModVocab) -> tuple[np.ndarray | None, bool]:
+    """The heavy atoms a modification names (``Modification.heavy_atoms``),
+    counted under each light element, those it adds only; None for none (a
+    formula, a mass, a modification without heavy atoms). And whether they
+    are the residue's own atoms made heavy (an isotopic substitution: SILAC)
+    rather than atoms the modification adds (TMT's)."""
+    if modref.cv == "INFO" or modref.formula is not None or (modref.accession is None and modref.name is None):
+        return None, False
+    mod = vocab.get(_modref_lookup_key(modref))
+    atoms = mod.heavy_atoms
+    if not atoms:
+        return None, False
+    out = np.zeros(len(ELEMENTS), dtype=np.int64)
+    for label, count in atoms.items():
+        if int(count) > 0:
+            out[ELEMENTS.index(parse_isotope_label(label)[1])] += int(count)
+    return (out, mod.is_isotopic_substitution) if out.any() else (None, False)
 
 
 @requires_canonical
@@ -1289,6 +1450,69 @@ def labelled_compositions(
             e = ELEMENTS.index(sym)
             out[i, e] = chain[i, e]
     return torch.from_numpy(out.astype(np.int32))
+
+
+@requires_canonical
+def heavy_atom_compositions(
+    peptidoforms: Sequence[Peptidoform],
+    *,
+    vocab: ModVocab = UNIMOD,
+) -> torch.Tensor:
+    """The atoms each peptidoform's modifications make fixed heavy isotopes:
+    an ``(N, E)`` int32 tensor counting, under each light element, the heavy
+    atoms its modifications' formulas name (``Modification.heavy_atoms``:
+    SILAC's ¹³C₆¹⁵N₂ is 6 C and 2 N, TMT's ¹³C₄¹⁵N 4 C and 1 N), each
+    modification as often as it is placed. Those atoms are counted in
+    :func:`peptide_composition` under their light element and carry their
+    mass through ``mass_override``; they are one isotope each, so an isotope
+    envelope distributes only the rest. A modification that removes heavy
+    atoms (a negative count) adds none here: it can only take them off a
+    labelled chain, which :func:`labelled_compositions` already accounts for.
+
+    Until 2026-11-11 nothing said which atoms these were, and the MS1
+    envelope gave them natural variance: M+0's share 7-9 % low, M+2's
+    11-16 % high on SILAC and TMT peptides (review of 2026-11-10, C8)."""
+    out = np.zeros((len(peptidoforms), len(ELEMENTS)), dtype=np.int64)
+    _batched(peptidoforms, vocab, monoisotopic=True, for_mass=True, heavy=out)
+    return torch.from_numpy(out.astype(np.int32))
+
+
+@requires_canonical
+def natural_abundance_compositions(
+    peptidoforms: Sequence[Peptidoform],
+    *,
+    vocab: ModVocab = UNIMOD,
+) -> torch.Tensor:
+    """The atoms of each peptidoform whose isotopes follow natural
+    abundance: an ``(N, E)`` int32 tensor, its composition
+    (:func:`peptide_compositions`, same rules and errors) less the atoms
+    that are one isotope each, each atom once: those a global label covers
+    (:func:`labelled_compositions`, the chain's atoms of its element) and
+    the heavy atoms its modifications name (:func:`heavy_atom_compositions`)
+    that the label does not cover. What an isotope envelope distributes;
+    the others carry only mass. One walk of the modifications for all.
+
+    An isotopic substitution's heavy atoms (SILAC's) are its residue's own,
+    so of an element a global label names they are among the chain's atoms
+    the label covers already; the heavy atoms a modification adds (TMT's)
+    are not. Until 2026-11-11 a substitution's atoms of a labelled element
+    were taken off twice, and the clamp at zero took the deficit from atoms
+    that are natural: ``<13C>`` with SILAC lysine lost carbamidomethyl's two
+    carbons (Codex review of the scorer). The clamp stays for a substitution
+    placed on a residue that lacks the atoms it names."""
+    labelled = any(getattr(pf, "global_isotopes", ()) for pf in peptidoforms)
+    heavy = np.zeros((len(peptidoforms), len(ELEMENTS)), dtype=np.int64)
+    substituted = np.zeros_like(heavy) if labelled else None
+    comp, _, chain = _batched(peptidoforms, vocab, monoisotopic=True, for_mass=False, labelled=labelled, heavy=heavy,
+                              substituted=substituted)  # fmt: skip
+    fixed = heavy
+    if labelled:
+        assert chain is not None and substituted is not None
+        for i, pf in enumerate(peptidoforms):
+            for e in {ELEMENTS.index(parse_isotope_label(label)[1]) for label in pf.global_isotopes}:
+                # The chain's atoms of e, of which a substitution's are in ``heavy`` already.
+                fixed[i, e] += chain[i, e] - substituted[i, e]
+    return torch.from_numpy(np.maximum(comp - fixed, 0).astype(np.int32))
 
 
 def _masses(peptidoforms: Sequence[Peptidoform], vocab: ModVocab, monoisotopic: bool) -> np.ndarray:
@@ -1356,7 +1580,8 @@ def peptide_composition(
       contribute their ``delta_composition``.
     - Cross-link / ambiguity / branch groups (TaggedMod ``group_id``)
       contribute exactly once across all anchor positions — the chemistry
-      is shared between participants.
+      is shared between participants. An ambiguity group declaring its
+      modification on more than one member raises ``ValueError``.
     - Heavy-isotope modifications (``mass_override``) contribute the
       *light-atom skeleton*; ``peptide_mass`` resolves the canonical mass.
     - Global isotope labels (``<13C>``, ``<15N>``, ...) contribute zero
@@ -1430,7 +1655,9 @@ __all__ = [
     "peptide_composition",
     "peptide_compositions",
     "SIDE_CHAIN_CYCLIZATIONS",
+    "heavy_atom_compositions",
     "labelled_compositions",
+    "natural_abundance_compositions",
     "peptide_mass",
     "peptide_masses",
     "protein_composition",
