@@ -97,6 +97,9 @@ KERNEL_COUNTERS: tuple[str, ...] = (
     # Signatures of homopolymer-length columns only, not resolved
     # (2026-11-28; null before).
     "n_signatures_homopolymer",
+    # Lone sites split on their own minor allele (the single-site route,
+    # 2026-11-28; null before).
+    "n_signatures_single_site",
     # Signatures of one column whose partners were all taken by other
     # signatures: a split on one column that no single-site gate saw
     # (2026-11-28; null before).
@@ -124,6 +127,7 @@ KERNEL_COUNTERS_ADDED: frozenset[str] = frozenset(
         "n_pairs_below_linkage",
         "n_signatures_homopolymer",
         "n_folded_homopolymer",
+        "n_signatures_single_site",
     }
 )
 

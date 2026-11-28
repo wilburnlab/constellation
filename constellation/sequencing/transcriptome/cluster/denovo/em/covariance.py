@@ -985,15 +985,7 @@ def resolve_signature(
     readily a template is allowed to split.
     """
     cols = np.asarray(columns, dtype=np.int64)
-    x = dense_states(states, cols)
-    if gap_unobserved is not None:
-        gu = np.asarray(gap_unobserved, dtype=bool)
-        if gu.shape != cols.shape:
-            raise ValueError("gap_unobserved must have one value per column")
-        if gu.any():
-            sub = x[:, gu]
-            sub[sub == GAP_STATE] = UNOBSERVED
-            x[:, gu] = sub
+    x = _site_states(states, cols, gap_unobserved)
     w = states.weight
     eps = np.clip(np.asarray(eps, dtype=np.float64), 1e-9, 0.5 - 1e-9)
     wc = np.log((1.0 - eps) / eps)
@@ -1042,6 +1034,82 @@ def resolve_signature(
     return Assignment(
         columns=cols, patterns=patterns, mass=prior, labels=labels, margin=margin
     )
+
+
+def _site_states(states: ReadStates, columns, gap_unobserved) -> np.ndarray:
+    """``(M, S)`` states at a site's columns, a gap unobserved where marked."""
+    cols = np.asarray(columns, dtype=np.int64)
+    x = dense_states(states, cols)
+    if gap_unobserved is not None:
+        gu = np.asarray(gap_unobserved, dtype=bool)
+        if gu.shape != cols.shape:
+            raise ValueError("gap_unobserved must have one value per column")
+        if gu.any():
+            sub = x[:, gu]
+            sub[sub == GAP_STATE] = UNOBSERVED
+            x[:, gu] = sub
+    return x
+
+
+def site_minor(
+    states: ReadStates, columns, *, gap_unobserved=None
+) -> tuple[np.ndarray | None, float, float]:
+    """``(minor_pattern, minor_mass, depth)`` of one site.
+
+    A site is one or more candidate columns read as one thing (a homopolymer
+    run's deletion and insertion columns; a lone substitution is one column).
+    ``depth`` is the weight of reads observing every column of it; the minor
+    pattern is the departure pattern (states at its columns) those reads
+    carry most, by weight, ties to the smallest pattern. ``None`` when no
+    observing read departs.
+    """
+    x = _site_states(states, columns, gap_unobserved)
+    w = np.asarray(states.weight, dtype=np.float64)
+    observed = (x != UNOBSERVED).all(axis=1)
+    depth = float(w[observed].sum())
+    departs = observed & (x != MAJOR).any(axis=1)
+    if not departs.any():
+        return None, 0.0, depth
+    keys, inv = np.unique(x[departs], axis=0, return_inverse=True)
+    mass = np.bincount(inv.ravel(), weights=w[departs], minlength=keys.shape[0])
+    k = int(np.argmax(mass))
+    return keys[k].astype(np.int8), float(mass[k]), depth
+
+
+def resolve_site(
+    states: ReadStates,
+    columns,
+    minor_pattern: np.ndarray,
+    *,
+    eps: np.ndarray,
+    gap_unobserved=None,
+) -> Assignment:
+    """Two patterns at one site: its minor pattern, and everything else.
+
+    Not grown by BIC like :func:`resolve_signature`: a site with no partner
+    splits only on its own minor allele (review finding 10 — a one-column
+    signature has the smallest penalty there is, and a few percent of reads
+    in a third state, a deletion error at the SNP, would grow a third
+    pattern). A read carrying the minor pattern exactly is pattern 1; every
+    other read, including one that does not observe the site, is pattern 0,
+    the prior. ``margin`` is the log-likelihood of its pattern over the
+    other's under the column weights, ``log pi_j`` included.
+    """
+    cols = np.asarray(columns, dtype=np.int64)
+    x = _site_states(states, cols, gap_unobserved)
+    w = np.asarray(states.weight, dtype=np.float64)
+    minor = np.asarray(minor_pattern, dtype=np.int8)
+    observed_all = (x != UNOBSERVED).all(axis=1)
+    is_minor = observed_all & (x == minor[None, :]).all(axis=1)
+    labels = is_minor.astype(np.int32)
+    patterns = np.stack([np.full(cols.shape[0], MAJOR, dtype=np.int8), minor])
+    prior = np.array([float(w[~is_minor].sum()), float(w[is_minor].sum())])
+    e = np.clip(np.asarray(eps, dtype=np.float64), 1e-9, 0.5 - 1e-9)
+    wc = np.log((1.0 - e) / e)
+    ll = _score(x, x != UNOBSERVED, wc, patterns, prior)
+    rows = np.arange(x.shape[0])
+    margin = ll[rows, labels] - ll[rows, 1 - labels]
+    return Assignment(columns=cols, patterns=patterns, mass=prior, labels=labels, margin=margin)
 
 
 def _reestimate(x, observed, labels, w, patterns):
@@ -1107,4 +1175,6 @@ __all__ = [
     "quasi_cliques",
     "read_states",
     "resolve_signature",
+    "resolve_site",
+    "site_minor",
 ]

@@ -424,10 +424,29 @@ def test_the_orf_floor_is_not_semantic_and_every_kernel_knob_is():
     )
 
     p = MStepParams()
-    sem = p.semantic(1)
+    sem = p.semantic(2)
     assert "min_aa_length" not in sem
     assert set(p.kernel_kwargs()) - {"min_aa_length"} <= set(sem)
-    assert p.effective(1) == p
+    assert p.effective(2) == p
+
+
+def test_a_round_gated_route_is_off_and_unread_before_its_round():
+    """Round 1 runs the single-site route off and used none of its
+    settings, so a resume may change them there and nowhere else."""
+    from constellation.sequencing.transcriptome.cluster.denovo.em.mstep_pool import (
+        MStepParams,
+    )
+
+    p = MStepParams()
+    assert p.effective(1).single_site_min_frac == 0.0
+    assert p.effective(2).single_site_min_frac == p.single_site_min_frac
+    gated = {"single_site_from_round", "single_site_min_frac", "single_site_min_reads",
+             "single_site_indels", "single_site_max_sites"}
+    assert not gated & set(p.semantic(1))
+    assert gated <= set(p.semantic(2))
+    other = MStepParams(single_site_min_frac=0.1, single_site_from_round=3)
+    assert other.semantic(1) == p.semantic(1)
+    assert other.semantic(2) != p.semantic(2)
 
 
 def test_member_samples_run_parallel_to_the_sampled_members():
@@ -453,3 +472,39 @@ def test_member_samples_run_parallel_to_the_sampled_members():
     assert np.array_equal(got, sample[read_row])
     no_col = table.drop_columns(["sample_id"])
     assert _member_samples(no_col, pos) is None
+
+
+def test_the_single_site_route_waits_for_its_round_in_the_worker_body():
+    """refine_one_template is what the loop and replay both run; it calls the
+    kernel under the round's effective parameters."""
+    from constellation.sequencing.transcriptome.cluster.denovo.em.mstep_pool import (
+        MStepParams,
+        refine_one_template,
+    )
+
+    rng = np.random.default_rng(47)
+    frame = list(rng.choice(list("ACGT"), 600))
+    frame[299], frame[300], frame[301] = "A", "G", "C"
+    frame = "".join(frame).replace("ATG", "ATC")
+    var = frame[:300] + "T" + frame[301:]
+    seqs = [frame] * 120 + [var] * 80
+
+    class _Store:
+        template_id = np.array([9], dtype=np.int64)
+
+        def sequence(self, row):
+            return frame
+
+    class _Reads:
+        def take_sequences(self, rows):
+            return [seqs[int(r)] for r in rows]
+
+    rows = _assignments([(i, 0, f"{len(frame)}=", 0, 0, 1.0) for i in range(200)])
+    params = MStepParams()
+    one = refine_one_template(rows, _Reads(), _Store(), 0, params, round_index=1, on_error="raise")
+    two = refine_one_template(rows, _Reads(), _Store(), 0, params, round_index=2, on_error="raise")
+    assert len(one.nodes) == 1
+    assert sorted(n.n_reads for n in two.nodes) == [80, 120]
+    assert two.record.counters["n_signatures_single_site"] == 1
+    late = MStepParams(single_site_from_round=3)
+    assert len(refine_one_template(rows, _Reads(), _Store(), 0, late, round_index=2, on_error="raise").nodes) == 1

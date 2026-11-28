@@ -450,6 +450,23 @@ class EmParams:
         }
         if any(getattr(self.mstep, k) != v for k, v in same.items()):
             object.__setattr__(self, "mstep", dataclasses.replace(self.mstep, **same))
+        # A split on one site must not be undone by the next E-step. Round 2+
+        # lets a template `support_ratio` times better supported take a read
+        # inside the near-tie window, and a homopolymer site is worth less
+        # than that window. A minor share above 1/(1 + support_ratio) keeps
+        # the major child's support below the ratio, so the escape cannot
+        # fire between the two children (review finding 11).
+        floor = 1.0 / (1.0 + float(self.support_ratio))
+        frac = float(self.mstep.single_site_min_frac)
+        if 0.0 < frac <= floor:
+            raise ValueError(
+                f"single_site_min_frac {frac:g} is at or below "
+                f"1/(1 + support_ratio) = {floor:.4g}: the E-step's abundance "
+                f"escape (--support-ratio {self.support_ratio:g}) would hand "
+                f"the minor child's reads back to the major one, which the "
+                f"next M-step splits again. Raise the fraction, or raise "
+                f"--support-ratio."
+            )
 
     def round1_rule(self) -> str:
         """The seeder's round-1 ranking rule (`scheduler.ROUND1_RULES`).

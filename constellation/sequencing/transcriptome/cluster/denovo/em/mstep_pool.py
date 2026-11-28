@@ -210,6 +210,30 @@ class MStepParams:
     #: length column for that rule (and for the sequence comparison of
     #: children). Not the error model's class: is_hp and epsilon are unchanged.
     homopolymer_min_run: int = 2
+    #: The single-site route (2026-11-28, ledger #85): a site with no
+    #: covarying partner — a substitution; a non-homopolymer indel under
+    #: `single_site_indels`; a homopolymer run under `homopolymer_splits` —
+    #: splits on its own minor allele when it is at least this frequent and
+    #: carried by at least `single_site_min_reads` reads. 226 one-node
+    #: templates of em_261125's round 12 held such a substitution at >= 20%
+    #: with >= 20 minor reads: genotype-perfect alleles (Mkrn1, Rab3ip) and
+    #: paralog differences (Dynlt2a, Tssk6). Substitution error is ~0.15%
+    #: (per-template p99 0.27%), so 0.2 is conservative; the read floor is
+    #: what keeps a lower fraction safe at depth. 0 switches the route off;
+    #: a run recorded before the field replays without it. RNA editing
+    #: (A>G) splits edited from unedited molecules, which is defensible for
+    #: proteoforms.
+    single_site_min_frac: float = 0.2
+    single_site_min_reads: float = 20.0
+    single_site_indels: bool = False
+    #: At most this many single sites per template, strongest first: k of
+    #: them make up to 2^k state-tuples, and `max_nodes` caps the rest.
+    single_site_max_sites: int = 3
+    #: The first round the route acts in (`MStepParams.effective`). Round-1
+    #: templates are single seed reads; from round 2 every template is a
+    #: consensus, and the lone columns measured persist to round 12, so
+    #: starting at 2 costs nothing.
+    single_site_from_round: int = 2
 
     def __post_init__(self) -> None:
         if not 0.0 <= float(self.min_linkage_phi) <= 1.0:
@@ -224,6 +248,18 @@ class MStepParams:
             raise ValueError(
                 f"homopolymer_min_run must be an integer >= 2, got {self.homopolymer_min_run!r}"
             )
+        if not 0.0 <= float(self.single_site_min_frac) <= 0.5:
+            raise ValueError(
+                f"single_site_min_frac must be in [0, 0.5], got {self.single_site_min_frac!r}"
+            )
+        if float(self.single_site_min_reads) < 1:
+            raise ValueError(
+                f"single_site_min_reads must be at least 1, got {self.single_site_min_reads!r}"
+            )
+        for name in ("single_site_max_sites", "single_site_from_round"):
+            value = getattr(self, name)
+            if int(value) != value or int(value) < 1:
+                raise ValueError(f"{name} must be an integer >= 1, got {value!r}")
 
     def effective(self, round_index: int) -> "MStepParams":
         """What round ``round_index``'s kernel actually runs under.
@@ -289,6 +325,10 @@ class MStepParams:
             "depletion_max_ratio": self.depletion_max_ratio,
             "homopolymer_splits": self.homopolymer_splits,
             "homopolymer_min_run": self.homopolymer_min_run,
+            "single_site_min_frac": self.single_site_min_frac,
+            "single_site_min_reads": self.single_site_min_reads,
+            "single_site_indels": self.single_site_indels,
+            "single_site_max_sites": self.single_site_max_sites,
         }
 
 
@@ -300,7 +340,18 @@ ANNOTATION_ONLY: frozenset[str] = frozenset({"min_aa_length"})
 #: the route's own fields, the values that switch it off)``. Read by
 #: :meth:`MStepParams.effective` (the kernel's view of a round) and
 #: :meth:`MStepParams.semantic` (what a resume compares).
-ROUND_GATED: tuple[tuple[str, tuple[str, ...], dict[str, Any]], ...] = ()
+ROUND_GATED: tuple[tuple[str, tuple[str, ...], dict[str, Any]], ...] = (
+    (
+        "single_site_from_round",
+        (
+            "single_site_min_frac",
+            "single_site_min_reads",
+            "single_site_indels",
+            "single_site_max_sites",
+        ),
+        {"single_site_min_frac": 0.0},
+    ),
+)
 
 #: How a recorded M-step record without a field reads: what the code did
 #: before the field existed. One map, read by replay and by the resume check,
@@ -318,6 +369,8 @@ MSTEP_LEGACY_DEFAULTS: dict[str, Any] = {
     "min_linkage_phi": 0.0,
     # Before 2026-11-28: a homopolymer length difference could split alone.
     "homopolymer_splits": True,
+    # Before 2026-11-28: a site needed a covarying partner to split.
+    "single_site_min_frac": 0.0,
 }
 
 

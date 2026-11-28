@@ -311,16 +311,20 @@ def test_a_minority_with_no_edge_is_not_split_off():
     linked = refine_template(
         frame, _specs(frame, [frame] * 60 + [_alt(2)] * 20)
     )
-    lone = refine_template(
-        frame, _specs(frame, [frame] * 60 + [_alt(1)] * 20)
-    )
+    lone_reads = _specs(frame, [frame] * 60 + [_alt(1)] * 20)
+    lone = refine_template(frame, lone_reads, single_site_min_frac=0.0)
     tiny = refine_template(
         frame, _specs(frame, [frame] * 60 + [_alt(2)] * 2)
     )
     assert len(linked) == 2, "two linked columns split"
-    assert len(lone) == 1, "one column alone does not"
+    assert len(lone) == 1, "one column alone does not, by covariance"
     assert len(tiny) == 1, "and two reads give an expected cell below 5"
     assert tiny[0].n_reads == 62, "unsplit reads keep their weight"
+    # Since 2026-11-28 a lone substitution at 25% of 80 reads, carried by 20,
+    # splits through the single-site route.
+    route = refine_template(frame, lone_reads)
+    assert sorted(n.n_reads for n in route) == [20, 60]
+    assert route[0].stats["n_signatures_single_site"] == 1
 
 
 def test_a_minority_is_kept_by_evidence_not_by_fraction_of_the_template():
@@ -1267,3 +1271,129 @@ def test_a_run_recorded_before_the_length_rule_replays_with_homopolymer_splits()
     assert MStepParams().homopolymer_splits is False
     with pytest.raises(ValueError, match="homopolymer_min_run"):
         MStepParams(homopolymer_min_run=1)
+
+
+# ── the single-site route (2026-11-28, ledger #85) ────────────────────
+
+
+def _lone(rng, *, n=200, frac=0.4, pos=300, kind="sub", run=None):
+    """A template whose minority differs at ONE site: a substitution, a
+    run-1 deletion, or a homopolymer length change."""
+    if kind == "hp":
+        left, right = _run_frame(rng, run)
+        frame = left + run + right
+        var = left + run[:-1] + right
+        cig = f"{len(left) + len(run) - 1}M1D{len(right)}M"
+    else:
+        frame = list(_flank(rng, 600))
+        frame[pos - 1], frame[pos], frame[pos + 1] = "A", "G", "C"  # not in a run
+        frame = "".join(frame)
+        if kind == "sub":
+            var, cig = frame[:pos] + "T" + frame[pos + 1 :], None
+        else:  # a deletion of the lone G
+            var, cig = frame[:pos] + frame[pos + 1 :], f"{pos}M1D{len(frame) - pos - 1}M"
+    k = int(round(frac * n))
+    members = [_at(frame, frame, 0, i) for i in range(n - k)] + [
+        _at(frame, var, 0, n - k + i, cigar=cig) for i in range(k)
+    ]
+    return frame, var, members
+
+
+def test_a_lone_substitution_splits_through_the_route():
+    """Mkrn1 / Rab3ip: a genotype-perfect allele alone in its template."""
+    frame, var, members = _lone(np.random.default_rng(40))
+    nodes = refine_template(frame, members)
+    assert sorted(n.n_reads for n in nodes) == [80, 120]
+    assert next(n for n in nodes if n.n_reads == 80).consensus == var
+    assert nodes[0].stats["n_signatures_single_site"] == 1
+    assert len(refine_template(frame, members, single_site_min_frac=0.0)) == 1
+
+
+def test_the_frequency_and_read_floors_bound_the_route():
+    frame, _var, members = _lone(np.random.default_rng(41), frac=0.15)
+    assert len(refine_template(frame, members)) == 1
+    assert len(refine_template(frame, members, single_site_min_frac=0.1)) == 2
+    frame, _var, few = _lone(np.random.default_rng(42), n=50, frac=0.3)
+    assert len(refine_template(frame, few)) == 1  # 15 minor reads < 20
+    assert len(refine_template(frame, few, single_site_min_reads=10)) == 2
+
+
+def test_a_lone_homopolymer_length_never_splits_by_frequency():
+    frame, _var, members = _lone(np.random.default_rng(43), kind="hp", run="GGGGG")
+    for kw in ({}, {"single_site_min_frac": 0.05}, {"single_site_indels": True}):
+        assert len(refine_template(frame, members, **kw)) == 1
+    allowed = refine_template(frame, members, homopolymer_splits=True)
+    assert sorted(n.n_reads for n in allowed) == [80, 120]
+
+
+def test_a_lone_run_one_indel_splits_only_when_indels_are_admitted():
+    frame, var, members = _lone(np.random.default_rng(44), kind="indel")
+    assert len(refine_template(frame, members)) == 1
+    nodes = refine_template(frame, members, single_site_indels=True)
+    assert sorted(n.n_reads for n in nodes) == [80, 120]
+    assert next(n for n in nodes if n.n_reads == 80).consensus == var
+
+
+def test_a_gap_at_the_lone_substitution_makes_no_third_node():
+    """A two-state split: the minor allele against everything else. Six of
+    the minor reads carry a deletion there instead; they are not a third
+    pattern of their own."""
+    rng = np.random.default_rng(45)
+    frame, var, members = _lone(rng)
+    pos = 300
+    gapped = frame[:pos] + frame[pos + 1 :]
+    cig = f"{pos}M1D{len(frame) - pos - 1}M"
+    members = members[:-6] + [
+        _at(frame, gapped, 0, len(members) - 6 + i, cigar=cig) for i in range(6)
+    ]
+    nodes = refine_template(frame, members)
+    assert sorted(n.n_reads for n in nodes) == [74, 126]
+
+
+def test_at_most_max_sites_lone_sites_split_a_template():
+    rng = np.random.default_rng(46)
+    frame = list(_flank(rng, 900))
+    sites = [100, 250, 400, 550, 700]
+    for p in sites:
+        frame[p - 1], frame[p], frame[p + 1] = "A", "G", "C"
+    frame = "".join(frame)
+    members = []
+    for i in range(300):
+        s = list(frame)
+        for k, p in enumerate(sites):
+            if (i >> k) & 1 and rng.random() < 0.8:
+                s[p] = "T"
+        members.append(_at(frame, "".join(s), 0, i))
+    nodes = refine_template(frame, members, max_nodes=64, min_node_reads=1)
+    assert nodes[0].stats["n_signatures_single_site"] == 3
+    one = refine_template(frame, members, single_site_max_sites=1)
+    assert one[0].stats["n_signatures_single_site"] == 1 and len(one) == 2
+
+
+def test_a_floor_the_estep_would_undo_is_refused():
+    from constellation.sequencing.transcriptome.cluster.denovo.em.mstep_pool import (
+        MStepParams,
+    )
+    from constellation.sequencing.transcriptome.cluster.denovo.em.rounds import EmParams
+
+    with pytest.raises(ValueError, match="support_ratio"):
+        EmParams(mstep=MStepParams(single_site_min_frac=0.04))
+    EmParams(mstep=MStepParams(single_site_min_frac=0.05))
+    EmParams(mstep=MStepParams(single_site_min_frac=0.04), support_ratio=30.0)
+    EmParams(mstep=MStepParams(single_site_min_frac=0.0))
+
+
+def test_a_run_recorded_before_the_route_replays_without_it():
+    from dataclasses import asdict
+
+    from constellation.sequencing.transcriptome.cluster.denovo.em import replay
+    from constellation.sequencing.transcriptome.cluster.denovo.em.mstep_pool import (
+        MStepParams,
+    )
+
+    old = {
+        k: v
+        for k, v in asdict(MStepParams()).items()
+        if not k.startswith("single_site")
+    }
+    assert replay._mstep_params(old, MStepParams).single_site_min_frac == 0.0

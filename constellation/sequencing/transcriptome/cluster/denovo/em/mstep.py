@@ -204,6 +204,69 @@ def _candidate_sites(stats, cand) -> np.ndarray | None:
     return np.where(gap & allelic, np.asarray(stats.site_id)[cols], -1).astype(np.int64)
 
 
+#: What a lone site is (:func:`_lone_sites`).
+SITE_SUBSTITUTION = "substitution"
+SITE_INDEL = "indel"
+SITE_HOMOPOLYMER = "homopolymer"
+
+
+def _lone_sites(
+    stats, cand, graph, signatures, signature_kind, *, homopolymer_min_run: int
+) -> list[tuple[np.ndarray, str]]:
+    """``[(candidate indices, kind), ...]``: the sites no resolved signature holds.
+
+    A site is a homopolymer run's allelic gap columns together (their
+    ``site_id``), else one candidate column. It is *lone* when none of its
+    columns is in a resolved signature (a column of an unresolved,
+    homopolymer-only signature is), every column is an allelic candidate the
+    co-occurrence budget kept, and none is a terminal extension column (an
+    explicit mask: replays of older rounds admit those as candidates). A
+    homopolymer column inside a resolved signature rides with that
+    signature's real site and is never lone. ``kind``: a ``substitution``
+    (neither allele a gap), an ``indel`` (gap columns in a run shorter than
+    ``homopolymer_min_run``) or a ``homopolymer`` run. Ordered by first column.
+    """
+    cols = np.asarray(cand.columns, dtype=np.int64)
+    n_v = cols.size
+    if n_v == 0:
+        return []
+    in_resolved = np.zeros(n_v, dtype=bool)
+    for k, sig in enumerate(signatures):
+        if signature_kind[k] != "homopolymer_unresolved":
+            in_resolved[np.asarray(sig, dtype=np.int64)] = True
+    allelic = (np.asarray(cand.route) & ROUTE_ALLELIC) != 0
+    budget = (
+        np.asarray(graph.budget_kept, dtype=bool)
+        if graph is not None and graph.budget_kept is not None
+        else np.ones(n_v, dtype=bool)
+    )
+    ext = np.isin(np.asarray(stats.column_kind)[cols], (COL_EXT_5P, COL_EXT_3P))
+    ok = allelic & budget & ~ext & ~in_resolved
+    site = _candidate_sites(stats, cand)
+    if site is None:
+        site = np.full(n_v, -1, dtype=np.int64)
+    is_gap = np.asarray(stats.is_gap, dtype=bool)[cols]
+    hp_run = np.asarray(stats.hp_run)[cols]
+    groups: dict[tuple, list[int]] = {}
+    for v in range(n_v):
+        key = ("run", int(site[v])) if site[v] >= 0 else ("col", v)
+        groups.setdefault(key, []).append(v)
+    out = []
+    for members in groups.values():
+        m = np.asarray(members, dtype=np.int64)
+        if not ok[m].all():
+            continue
+        if not is_gap[m].any():
+            kind = SITE_SUBSTITUTION
+        elif (hp_run[m] >= int(homopolymer_min_run)).any():
+            kind = SITE_HOMOPOLYMER
+        else:
+            kind = SITE_INDEL
+        out.append((m, kind))
+    out.sort(key=lambda site_kind: int(site_kind[0][0]))
+    return out
+
+
 def _signature_kinds(graph, signatures) -> list[str]:
     """The kind of each ``quasi_cliques`` signature (see :data:`SIGNATURE_KINDS`)."""
     edges = np.asarray(graph.edges, dtype=np.int64).reshape(-1, 2)
@@ -716,6 +779,10 @@ def refine_template_with_internals(
     depletion_max_ratio: float = 0.25,
     homopolymer_splits: bool = False,
     homopolymer_min_run: int = 2,
+    single_site_min_frac: float = 0.2,
+    single_site_min_reads: float = 20.0,
+    single_site_indels: bool = False,
+    single_site_max_sites: int = 3,
     member_sample: np.ndarray | None = None,
 ) -> tuple[list[RefinedTemplate], KernelInternals | None]:
     """:func:`refine_template`, also returning what it computed on the way.
@@ -861,6 +928,46 @@ def refine_template_with_internals(
             )
             internals.resolved.append(res)
             internals.resolved_of.append(k)
+        if single_site_min_frac > 0:
+            # A site with no covarying partner splits on its own minor allele
+            # when that allele is frequent and supported enough (2026-11-28,
+            # ledger #85): genotype-perfect alleles and paralog differences
+            # that covariance can never sort. Substitutions, unless indels are
+            # admitted; homopolymer runs only when their lengths may split.
+            allowed = {SITE_SUBSTITUTION}
+            if single_site_indels:
+                allowed.add(SITE_INDEL)
+            if homopolymer_splits:
+                allowed.add(SITE_HOMOPOLYMER)
+            chosen = []
+            for site_cols, kind in _lone_sites(
+                stats,
+                cand,
+                graph,
+                signatures,
+                internals.signature_kind,
+                homopolymer_min_run=homopolymer_min_run,
+            ):
+                if kind not in allowed:
+                    continue
+                gu = ~is_gap[site_cols] if hp_site is not None else None
+                minor, mass, depth = cv.site_minor(states, site_cols, gap_unobserved=gu)
+                if minor is None or depth <= 0:
+                    continue
+                frac = mass / depth
+                if frac >= single_site_min_frac and mass >= single_site_min_reads:
+                    chosen.append((frac, mass, site_cols, minor, gu))
+            chosen.sort(key=lambda c: (-c[0], -c[1], int(c[2][0])))
+            for _frac, _mass, site_cols, minor, gu in chosen[: int(single_site_max_sites)]:
+                assignments.append(
+                    cv.resolve_site(
+                        states, site_cols, minor, eps=cand.eps[site_cols], gap_unobserved=gu
+                    )
+                )
+                signatures.append(np.asarray(site_cols, dtype=np.int32))
+                internals.signature_kind.append("single_site")
+                internals.resolved.append(np.asarray(site_cols, dtype=np.int64))
+                internals.resolved_of.append(len(signatures) - 1)
         internals.states = states
         internals.graph = graph
         internals.signatures = signatures
@@ -871,6 +978,7 @@ def refine_template_with_internals(
     diag["n_signatures_homopolymer"] = internals.signature_kind.count(
         "homopolymer_unresolved"
     )
+    diag["n_signatures_single_site"] = internals.signature_kind.count("single_site")
 
     # Only the columns that distinguish a node are declared on it.
     declared = (
@@ -1059,6 +1167,10 @@ def refine_template(
     depletion_max_ratio: float = 0.25,
     homopolymer_splits: bool = False,
     homopolymer_min_run: int = 2,
+    single_site_min_frac: float = 0.2,
+    single_site_min_reads: float = 20.0,
+    single_site_indels: bool = False,
+    single_site_max_sites: int = 3,
     member_sample: np.ndarray | None = None,
 ) -> list[RefinedTemplate]:
     """Refine one template into its state-tuple nodes.
@@ -1102,6 +1214,10 @@ def refine_template(
         depletion_max_ratio=depletion_max_ratio,
         homopolymer_splits=homopolymer_splits,
         homopolymer_min_run=homopolymer_min_run,
+        single_site_min_frac=single_site_min_frac,
+        single_site_min_reads=single_site_min_reads,
+        single_site_indels=single_site_indels,
+        single_site_max_sites=single_site_max_sites,
         member_sample=member_sample,
     )
     return nodes
