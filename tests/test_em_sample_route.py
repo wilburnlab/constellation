@@ -309,3 +309,132 @@ def test_the_report_says_what_each_rule_did(run) -> None:
     assert "Profile *default*" in body and "sample_splits True" in body
     row2 = next(ln for ln in body.splitlines() if ln.startswith("| 2 |") and "—" not in ln.split("|")[2])
     assert row2  # round 2 recorded the counters
+
+
+# ── a run's allele is its length change, wherever it was placed (Codex's review) ──
+
+
+def _placed(rng, carriers_of, place_of, n=100, samples=12):
+    left, right = _run_frame(rng, "GGGGGG")
+    frame = left + "GGGGGG" + right
+    var = left + "GGGGG" + right
+    members, sample = [], []
+    for sid in range(samples):
+        for k in range(n):
+            if k < carriers_of(sid):
+                at = len(left) + place_of(sid, k)
+                cig = f"{at}M1D{len(frame) - at - 1}M"
+                members.append(_at(frame, var, len(members), cig))
+            else:
+                members.append(_at(frame, frame, len(members)))
+            sample.append(sid)
+    return frame, var, members, np.array(sample, dtype=np.int64)
+
+
+def test_a_uniform_error_placed_differently_by_sample_is_not_split():
+    """One deletion, 30% in every sample, aligned at the run's first column in
+    six samples and at its last in the other six. Read as exact column
+    patterns that was two alleles with a sample-structured share (two nodes,
+    1,020 / 180, p 9.5e-18); read as a length change it is one, uniform."""
+    rng = np.random.default_rng(7)
+    frame, _var, members, sample = _placed(
+        rng, lambda s: 30, lambda s, k: 0 if s < 6 else 5
+    )
+    nodes, internals = refine_template_with_internals(frame, members, member_sample=sample)
+    assert [n.n_reads for n in nodes] == [1200]
+    site = internals.sample_sites[0]
+    assert not site["split"] and site["effect"] < 0.05
+
+
+def test_a_real_length_allele_placed_two_ways_still_splits():
+    rng = np.random.default_rng(8)
+    frame, var, members, sample = _placed(
+        rng, lambda s: 70 if 4 <= s < 8 else 5, lambda s, k: k % 2
+    )
+    nodes = refine_template(frame, members, member_sample=sample)
+    assert sorted(n.n_reads for n in nodes) == [320, 880]
+    assert next(n for n in nodes if n.n_reads == 320).consensus == var
+
+
+def test_site_alleles_read_a_run_as_its_net_length_change():
+    from constellation.sequencing.transcriptome.cluster.denovo.em.covariance import (
+        GAP_STATE,
+        MAJOR,
+        ReadStates,
+        site_alleles,
+    )
+
+    # Three candidate columns of one run: two base columns (deletions) and an
+    # insertion column (gap-major). Reads: none; a deletion at the first; a
+    # deletion at the second; an insertion; a deletion and an insertion.
+    rows = [[], [(0, GAP_STATE)], [(1, GAP_STATE)], [(2, 3)], [(0, GAP_STATE), (2, 3)]]
+    ptr = np.cumsum([0] + [len(r) for r in rows])
+    st = ReadStates(
+        ptr=ptr.astype(np.int64),
+        v=np.array([v for r in rows for v, _ in r], np.int32),
+        state=np.array([s for r in rows for _, s in r], np.int8),
+        obs_lo=np.zeros(5, np.int32),
+        obs_hi=np.full(5, 3, np.int32),
+        weight=np.ones(5),
+        is_coverage=np.zeros(3, bool),
+        n_members=5,
+        n_candidates=3,
+    )
+    _x, seen, allele = site_alleles(st, [0, 1, 2], length_of=np.array([2, 2, 4]))
+    assert seen.all() and allele.tolist() == [0, -1, -1, 1, 0]
+    _x, _seen, pattern = site_alleles(st, [0, 1, 2])
+    assert pattern[1] != pattern[2]  # as exact patterns, two placements are two
+    assert MAJOR == 0
+
+
+def test_the_beta_binomial_test_works_across_the_dispersions_it_accepts():
+    """Its optimizer started only at fixed points below 0.4, so from a null
+    dispersion of 0.4 the alternative never moved and every p was 1."""
+    x, n = [0] * 6 + [100] * 6, [100] * 12
+    below = sample_heterogeneity(x, n, test="beta-binomial", overdispersion=0.39999)[0]
+    at = sample_heterogeneity(x, n, test="beta-binomial", overdispersion=0.4)[0]
+    assert below < 1e-10 and at == pytest.approx(below, rel=1e-3)
+    assert sample_heterogeneity(x, n, test="beta-binomial", overdispersion=0.6)[0] < 1e-4
+    with pytest.raises(ValueError, match="sample_split_overdispersion"):
+        MStepParams(sample_split_overdispersion=0.95)
+
+
+def test_the_offline_screen_groups_by_the_units_the_run_recorded(tmp_path):
+    """Replicates 0 and 1 of one animal pooled by the run: per sample the
+    site looks sample-structured (60% / 0% / 30%), in the run's units it is
+    not (30% / 30%). The screen must default to what the run tested."""
+    import importlib.util
+    import json
+
+    import pyarrow as pa
+
+    spec = importlib.util.spec_from_file_location(
+        "screen", Path(__file__).parent.parent / "scripts" / "screen-sample-tests.py"
+    )
+    screen = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(screen)
+
+    rd = tmp_path / "rounds" / "r02"
+    rd.mkdir(parents=True)
+    units = [[0, "A"], [1, "A"], [2, "B"]]
+    params = asdict(MStepParams(sample_units=units))
+    (rd / "params.json").write_text(json.dumps({"params": {"mstep": params}}, default=list))
+    alpha, min_effect, min_n, recorded = screen._gate(tmp_path)
+    assert [list(p) for p in recorded] == units
+    sites = pa.table(
+        {
+            "round": [2, 2, 2],
+            "template_id": [9, 9, 9],
+            "site": [0, 0, 0],
+            "sample_id": [0, 1, 2],
+            "n_minor": [24.0, 0.0, 12.0],
+            "n_total": [40.0, 40.0, 40.0],
+            "split": [False, False, False],
+        }
+    )
+    pooled = list(screen._groups(sites, screen._unit_index(recorded)))[0]
+    assert pooled[1].tolist() == [24.0, 12.0] and pooled[2].tolist() == [80.0, 40.0]
+    p_pooled = sample_heterogeneity(pooled[1], pooled[2])[0]
+    alone = list(screen._groups(sites, None))[0]
+    p_alone = sample_heterogeneity(alone[1], alone[2])[0]
+    assert p_alone < alpha < p_pooled

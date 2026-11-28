@@ -1065,63 +1065,126 @@ def _site_states(states: ReadStates, columns, gap_unobserved) -> np.ndarray:
     return x
 
 
-def site_minor(
-    states: ReadStates, columns, *, gap_unobserved=None
-) -> tuple[np.ndarray | None, float, float]:
-    """``(minor_pattern, minor_mass, depth)`` of one site.
+def site_alleles(
+    states: ReadStates, columns, *, gap_unobserved=None, length_of=None
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """``(x, observed, allele)``: each read's allele at one site.
 
     A site is one or more candidate columns read as one thing (a homopolymer
     run's deletion and insertion columns; a lone substitution is one column).
-    ``depth`` is the weight of reads observing every column of it; the minor
-    pattern is the departure pattern (states at its columns) those reads
-    carry most, by weight, ties to the smallest pattern. ``None`` when no
-    observing read departs.
+    ``observed`` is a read observing every column of it; ``allele`` is 0 for
+    the major allele and for an unobserved read.
+
+    ``length_of`` (``(S,)``, the columns' major alleles, 4 a gap) marks a site
+    of gap columns, a run: its allele is the read's NET LENGTH CHANGE — bases
+    it carries at gap-major (insertion) columns minus gaps at base-major
+    columns — whichever of the run's columns an aligner wrote the change at.
+    Exact column patterns made one deletion placed at two columns two alleles,
+    and a placement that differed between samples (flanking errors align
+    differently) a "sample-structured" split of a uniform error (Codex's
+    review, 2026-11-28). Otherwise the allele is the read's exact pattern of
+    states, numbered from 1 in sorted order.
     """
     x = _site_states(states, columns, gap_unobserved)
-    w = np.asarray(states.weight, dtype=np.float64)
     observed = (x != UNOBSERVED).all(axis=1)
+    allele = np.zeros(x.shape[0], dtype=np.int64)
+    if length_of is not None:
+        base_col = np.asarray(length_of, dtype=np.int64) < 4
+        if base_col.shape[0] != x.shape[1]:
+            raise ValueError("length_of must have one value per column")
+        dele = ((x == GAP_STATE) & base_col[None, :]).sum(axis=1)
+        ins = ((x >= 1) & (x <= 4) & ~base_col[None, :]).sum(axis=1)
+        allele = (ins - dele).astype(np.int64)
+    else:
+        departs = (x != MAJOR).any(axis=1)
+        if departs.any():
+            _keys, inv = np.unique(x[departs], axis=0, return_inverse=True)
+            allele[departs] = inv.ravel() + 1
+    allele[~observed] = 0
+    return x, observed, allele
+
+
+def site_minor(
+    states: ReadStates, columns, *, gap_unobserved=None, length_of=None
+) -> tuple[int | None, float, float]:
+    """``(minor, minor_mass, depth)`` of one site (:func:`site_alleles`).
+
+    ``depth`` is the weight of reads observing the site; ``minor`` is the
+    allele (a length change, or a pattern number) the observing reads carry
+    most other than the major one, ties to the smallest; ``None`` when no
+    observing read departs.
+    """
+    _x, observed, allele = site_alleles(
+        states, columns, gap_unobserved=gap_unobserved, length_of=length_of
+    )
+    w = np.asarray(states.weight, dtype=np.float64)
     depth = float(w[observed].sum())
-    departs = observed & (x != MAJOR).any(axis=1)
-    if not departs.any():
+    dep = observed & (allele != 0)
+    if not dep.any():
         return None, 0.0, depth
-    keys, inv = np.unique(x[departs], axis=0, return_inverse=True)
-    mass = np.bincount(inv.ravel(), weights=w[departs], minlength=keys.shape[0])
+    keys, inv = np.unique(allele[dep], return_inverse=True)
+    mass = np.bincount(inv.ravel(), weights=w[dep], minlength=keys.shape[0])
     k = int(np.argmax(mass))
-    return keys[k].astype(np.int8), float(mass[k]), depth
+    return int(keys[k]), float(mass[k]), depth
 
 
 def resolve_site(
     states: ReadStates,
     columns,
-    minor_pattern: np.ndarray,
+    minor: int,
     *,
     eps: np.ndarray,
     gap_unobserved=None,
+    length_of=None,
 ) -> Assignment:
-    """Two patterns at one site: its minor pattern, and everything else.
+    """Two patterns at one site: its minor allele, and everything else.
 
     Not grown by BIC like :func:`resolve_signature`: a site with no partner
     splits only on its own minor allele (review finding 10 — a one-column
     signature has the smallest penalty there is, and a few percent of reads
     in a third state, a deletion error at the SNP, would grow a third
-    pattern). A read carrying the minor pattern exactly is pattern 1; every
-    other read, including one that does not observe the site, is pattern 0,
-    the prior. ``margin`` is the log-likelihood of its pattern over the
-    other's under the column weights, ``log pi_j`` included.
+    pattern). A read carrying the minor allele (:func:`site_alleles`: for a
+    run, the same length change wherever it was placed) is pattern 1; every
+    other read, including one that does not observe the site, is pattern 0.
+    Pattern 1 is written as the minor allele's commonest column pattern.
+    ``margin`` is the log-likelihood of a read's pattern over the other's,
+    ``log pi_j`` included: under the column weights for a pattern site, and
+    under the run's mean column weight per base of length difference for a
+    run, so that a placement makes no difference to it either.
     """
     cols = np.asarray(columns, dtype=np.int64)
-    x = _site_states(states, cols, gap_unobserved)
+    x, observed, allele = site_alleles(
+        states, cols, gap_unobserved=gap_unobserved, length_of=length_of
+    )
     w = np.asarray(states.weight, dtype=np.float64)
-    minor = np.asarray(minor_pattern, dtype=np.int8)
-    observed_all = (x != UNOBSERVED).all(axis=1)
-    is_minor = observed_all & (x == minor[None, :]).all(axis=1)
+    is_minor = observed & (allele == int(minor))
     labels = is_minor.astype(np.int32)
-    patterns = np.stack([np.full(cols.shape[0], MAJOR, dtype=np.int8), minor])
+    rows_m = x[is_minor]
+    if rows_m.shape[0]:
+        keys, inv = np.unique(rows_m, axis=0, return_inverse=True)
+        canon = keys[int(np.argmax(np.bincount(inv.ravel(), weights=w[is_minor])))]
+    else:
+        canon = np.full(cols.shape[0], MAJOR, dtype=np.int8)
+    patterns = np.stack(
+        [np.full(cols.shape[0], MAJOR, dtype=np.int8), canon.astype(np.int8)]
+    )
     prior = np.array([float(w[~is_minor].sum()), float(w[is_minor].sum())])
     e = np.clip(np.asarray(eps, dtype=np.float64), 1e-9, 0.5 - 1e-9)
     wc = np.log((1.0 - e) / e)
-    ll = _score(x, x != UNOBSERVED, wc, patterns, prior)
     rows = np.arange(x.shape[0])
+    if length_of is not None:
+        log_prior = np.log(np.maximum(prior, 1e-12))
+        per_base = float(wc.mean()) if wc.size else 0.0
+        ll = np.stack(
+            [
+                log_prior[0] - per_base * np.abs(allele),
+                log_prior[1] - per_base * np.abs(allele - int(minor)),
+            ],
+            axis=1,
+        )
+        ll[~observed] = log_prior[None, :]
+    else:
+        ll = _score(x, x != UNOBSERVED, wc, patterns, prior)
     margin = ll[rows, labels] - ll[rows, 1 - labels]
     return Assignment(columns=cols, patterns=patterns, mass=prior, labels=labels, margin=margin)
 
@@ -1154,9 +1217,11 @@ def _beta_binomial_lrt(x: np.ndarray, n: np.ndarray, rho0: float) -> float:
         lambda t: nll(sig(t), rho0), bounds=(-12, 12), method="bounded"
     ).fun
     best = f0
-    for start in (0.02, 0.05, 0.1, 0.2, 0.4):
-        if start <= rho0:
-            continue
+    # Starts spread across the alternative's own interval (rho0, 0.95): fixed
+    # starts below rho0 were all skipped from rho0 0.4 on, the alternative's
+    # likelihood stayed the null's and every p was 1 (Codex's review).
+    for frac in (0.02, 0.08, 0.2, 0.45, 0.8):
+        start = rho0 + (0.95 - rho0) * frac
         res = optimize.minimize(
             lambda th: nll(sig(th[0]), rho0 + (0.95 - rho0) * sig(th[1])),
             [np.log(mu0 / (1 - mu0)), np.log((start - rho0) / (0.95 - start))],
@@ -1303,5 +1368,6 @@ __all__ = [
     "resolve_signature",
     "resolve_site",
     "sample_heterogeneity",
+    "site_alleles",
     "site_minor",
 ]

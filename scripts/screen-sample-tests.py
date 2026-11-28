@@ -16,9 +16,11 @@ This reads them and asks, for each candidate test:
   technical library differences). The beta-binomial test costs ~80 ms a
   site.
 
-``--sample-units TSV`` (with ``--demux-dir``) re-tests every site under
-another grouping of samples, without re-running anything; ``--site
-TEMPLATE_ID:SITE`` prints one site's per-sample table.
+Sites are grouped into the units the run itself recorded (its
+``sample_units``), as its own test was. ``--sample-units TSV`` (with
+``--demux-dir``) re-tests every site under another grouping of samples,
+without re-running anything, and ``--per-sample`` tests each sample alone;
+``--site TEMPLATE_ID:SITE`` prints one site's per-sample table.
 
     python scripts/screen-sample-tests.py RUN_DIR
     python scripts/screen-sample-tests.py RUN_DIR --demux-dir DEMUX --sample-units units.tsv
@@ -59,8 +61,10 @@ def _sites(run: Path) -> pa.Table:
     return pa.concat_tables(pieces)
 
 
-def _gate(run: Path) -> tuple[float, float, float]:
-    """``(alpha, min_effect, min_sample_reads)`` the run's last round used."""
+def _gate(run: Path) -> tuple[float, float, float, list | None]:
+    """``(alpha, min_effect, min_sample_reads, sample_units)`` the run's last
+    round used; ``sample_units`` are its recorded ``(sample_id, unit)`` pairs,
+    ``None`` when every sample was its own unit."""
     for rd in sorted((run / "rounds").glob("r[0-9]*"), reverse=True):
         p = rd / "params.json"
         if p.exists():
@@ -69,8 +73,17 @@ def _gate(run: Path) -> tuple[float, float, float]:
                 float(m.get("sample_split_alpha", 1e-4)),
                 float(m.get("sample_split_min_effect", 0.3)),
                 float(m.get("sample_split_min_sample_reads", 5.0)),
+                m.get("sample_units"),
             )
-    return 1e-4, 0.3, 5.0
+    return 1e-4, 0.3, 5.0, None
+
+
+def _unit_index(pairs) -> dict[int, int]:
+    """``{sample_id: unit index}`` from ``(sample_id, unit)`` pairs, ``-1``
+    for an excluded sample; a sample not listed is a unit of its own."""
+    names = sorted({u for _s, u in pairs if u != "-"})
+    index = {u: i for i, u in enumerate(names)}
+    return {int(sid): (-1 if u == "-" else index[u]) for sid, u in pairs}
 
 
 def _groups(sites: pa.Table, unit_of: dict[int, int] | None):
@@ -101,10 +114,7 @@ def _units(demux: Path, tsv: Path) -> dict[int, int]:
         read_sample_units,
     )
 
-    pairs = read_sample_units(tsv, load_samples(demux / "samples"))
-    names = sorted({u for _s, u in pairs if u != "-"})
-    index = {u: i for i, u in enumerate(names)}
-    return {sid: (-1 if u == "-" else index[u]) for sid, u in pairs}
+    return _unit_index(read_sample_units(tsv, load_samples(demux / "samples")))
 
 
 def main() -> int:
@@ -112,6 +122,11 @@ def main() -> int:
     ap.add_argument("run")
     ap.add_argument("--demux-dir", default=None)
     ap.add_argument("--sample-units", default=None)
+    ap.add_argument(
+        "--per-sample",
+        action="store_true",
+        help="test each demux sample alone, not in the run's recorded units",
+    )
     ap.add_argument("--null-max-effect", type=float, default=0.1)
     ap.add_argument("--site", default=None, help="TEMPLATE_ID:SITE")
     a = ap.parse_args()
@@ -134,14 +149,20 @@ def main() -> int:
         for r in rows:
             print(f"  sample {r['sample_id']:3d}  {r['n_minor']:7.0f} / {r['n_total']:7.0f}")
         return 0
-    unit_of = None
+    alpha, min_effect, min_n, recorded = _gate(run)
+    if a.sample_units and a.per_sample:
+        raise SystemExit("--sample-units and --per-sample are two different groupings")
     if a.sample_units:
         if not a.demux_dir:
             raise SystemExit("--sample-units needs --demux-dir (its names are the demux's)")
-        unit_of = _units(Path(a.demux_dir), Path(a.sample_units))
-    alpha, min_effect, min_n = _gate(run)
+        unit_of, grouping = _units(Path(a.demux_dir), Path(a.sample_units)), a.sample_units
+    elif a.per_sample or not recorded:
+        unit_of, grouping = None, "each sample its own unit"
+    else:
+        unit_of, grouping = _unit_index(recorded), "the run's recorded sample units"
     groups = list(_groups(sites, unit_of))
-    print(f"{len(groups):,} tested sites; the run's gate: p < {alpha:g} and V >= {min_effect:g}")
+    print(f"{len(groups):,} tested sites, grouped by {grouping}; the run's gate: "
+          f"p < {alpha:g} and V >= {min_effect:g}")
     for label, test, rho in TESTS:
         null_p, hits, agree, per_df = [], 0, 0, []
         for _key, x, n, split in groups:

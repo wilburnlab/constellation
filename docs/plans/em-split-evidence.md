@@ -45,6 +45,26 @@ round's assignments, nodes, node membership and templates, and the final cluster
 byte-identical, for kmer and for ORF seeding. (The evidence tables gained columns and are not compared.) Wall time is
 unchanged: kmer 211.5 s on main, 212.4 s pure-covariance, 210.1 s default; ORF 56.0, 57.4 and 57.0 s.
 
+### Review (Codex, 2026-11-28): five findings, all fixed
+
+1. *A run's allele depended on where an aligner placed it* (P1-grade). Lone sites grouped reads by exact column
+   pattern, so one deletion placed at two columns of a run was two alleles. A uniform 30% deletion in 12 samples,
+   placed at the run's first column in six and its last in six, split 1,020 / 180 at p 9.5e-18. Now a site of gap
+   columns reads each read's allele as its net length change (`covariance.site_alleles`), for gating, labelling and
+   the per-sample counts alike: the uniform case is one node (V 0.00), and a KO-only allele placed two ways splits.
+   **Measured limit, left as a follow-up:** placements spread over three or more columns of a run still defeat the
+   per-column PWM. Over three, the split is made but each column's consensus vote calls the base, so the two
+   children emit the same run and the sameness fold rejoins them; over six, no column reaches candidacy (4.7% each).
+   The general fix is to normalize indel placement within runs when reads are projected.
+2. *`split_history` lost ancestry through final merges and folds.* It now starts from every node that contributed
+   reads: the cluster's own, each the final merge absorbed, each the closing fold folded in.
+3. *The beta-binomial test stopped working from a null dispersion of 0.4*: its fixed optimizer starts all fell
+   below rho0. Starts now spread over the alternative's own interval; the CLI accepts at most 0.9.
+4. *The bench scored discarded alleles as recovered*: unassigned reads (cluster -1) could count as the allele's
+   cluster. They stay in the denominator and are never a cluster.
+5. *The offline screen ignored the run's recorded units.* It now groups by them by default (`--per-sample` and
+   `--sample-units` choose otherwise).
+
 ## Context
 
 em_261125 (PR #117, 9.43M reads) has two kinds of oversplitting and one kind of undersplitting.
@@ -596,6 +616,9 @@ that dominate the M-step.
 - Short tandem repeats as sites (period 2–3). The `site_id` design extends to them.
 - A merge kin mode and an edit-type-aware merge cap (ledger #55), using a threshold-free homopolymer measure on graph
   edges.
+- Normalizing indel placement within homopolymer runs when reads are projected (the review's measured limit: an
+  allele whose placements spread over three or more columns of a run is diluted below candidacy, or outvoted in
+  each child's consensus).
 - Collapsing a site's columns into one multi-state candidate.
 - The E-step's homopolymer ε refit (ledger #40).
 - 5′-end bins.

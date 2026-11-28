@@ -1527,3 +1527,26 @@ def test_a_round_recorded_before_a_counter_existed_still_verifies(
     )
     rep = R.replay_template(out, 1, split_template_id)
     assert "record n_folded_same differs" in rep.mismatch
+
+
+def test_split_history_follows_every_node_a_cluster_absorbed(runs):
+    """A final merge folds nodes into a survivor; a sample split among THEIR
+    ancestors makes the cluster as selection-biased as one among its own
+    (Codex's review, 2026-11-28). The history starts from each of them."""
+    from constellation.sequencing.transcriptome.cluster.denovo.em import results as R
+    from constellation.sequencing.transcriptome.cluster.denovo.em.refine import (
+        _ROUND_SHIFT,
+    )
+
+    out = runs[1]  # its final merge absorbs nodes (test above)
+    cn = R.cluster_nodes(out)
+    merged = cn.filter(pa.compute.greater(cn.column("n_absorbed"), 0)).to_pylist()
+    assert merged, "the fixture's final merge absorbed nothing"
+    for row in merged:
+        history = {(h["round"], h["template_id"]) for h in R.split_history(out, row["cluster_id"]).to_pylist()}
+        assert (row["round"], row["parent_template_id"]) in history
+        for node_tid in row["absorbed_node_template_ids"]:
+            r = (node_tid >> _ROUND_SHIFT) - 1
+            parents = R.nodes(out, r, columns=["parent_template_id"]).column("parent_template_id")
+            parent = parents[node_tid & ((1 << _ROUND_SHIFT) - 1)].as_py()
+            assert (r, parent) in history

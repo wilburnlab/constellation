@@ -305,9 +305,18 @@ class MStepParams:
             raise ValueError(
                 f"sample_split_alpha must be in (0, 1), got {self.sample_split_alpha!r}"
             )
-        for name in ("sample_split_min_effect", "sample_split_overdispersion"):
-            if not 0.0 <= float(getattr(self, name)) < 1.0:
-                raise ValueError(f"{name} must be in [0, 1), got {getattr(self, name)!r}")
+        if not 0.0 <= float(self.sample_split_min_effect) < 1.0:
+            raise ValueError(
+                f"sample_split_min_effect must be in [0, 1), got {self.sample_split_min_effect!r}"
+            )
+        # The tests' own range: the beta-binomial alternative is rho in
+        # (rho0, 0.95), and a null tolerating more than this much per-sample
+        # dispersion would be a null of no information.
+        if not 0.0 <= float(self.sample_split_overdispersion) <= 0.9:
+            raise ValueError(
+                f"sample_split_overdispersion must be in [0, 0.9], "
+                f"got {self.sample_split_overdispersion!r}"
+            )
         if not 0.0 <= float(self.sample_split_min_frac) <= 0.5:
             raise ValueError(
                 f"sample_split_min_frac must be in [0, 0.5], got {self.sample_split_min_frac!r}"

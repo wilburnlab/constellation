@@ -273,6 +273,14 @@ def _lone_sites(
     return out
 
 
+def _site_length_of(cand, site_cols, kind: str) -> np.ndarray | None:
+    """The major alleles of a gap site's columns, which make its allele a
+    length change (`covariance.site_alleles`); ``None`` for a substitution."""
+    if kind == SITE_SUBSTITUTION:
+        return None
+    return np.asarray(cand.major, dtype=np.int64)[np.asarray(site_cols, dtype=np.int64)]
+
+
 def _member_units(member_sample: np.ndarray, sample_units) -> np.ndarray:
     """``(M,)`` the unit each member counts in for the sample route; ``-1``
     for an unknown sample and for a sample its unit excludes (``"-"``).
@@ -818,12 +826,12 @@ def _sample_route(
         homopolymer_min_run=homopolymer_min_run,
     ):
         gu = ~is_gap[site_cols] if hp_site is not None else None
-        minor, mass, depth = cv.site_minor(states, site_cols, gap_unobserved=gu)
+        lo = _site_length_of(cand, site_cols, kind)
+        minor, mass, depth = cv.site_minor(states, site_cols, gap_unobserved=gu, length_of=lo)
         if minor is None or depth <= 0 or mass < min_reads or mass / depth < min_frac:
             continue
-        x = cv._site_states(states, site_cols, gu)
-        seen = (x != cv.UNOBSERVED).all(axis=1)
-        carries = seen & (x == minor[None, :]).all(axis=1)
+        _x, seen, allele = cv.site_alleles(states, site_cols, gap_unobserved=gu, length_of=lo)
+        carries = seen & (allele == minor)
         ok_u = seen & (units >= 0)
         n_units = int(units.max()) + 1 if (units >= 0).any() else 0
         nu = np.bincount(units[ok_u], weights=w[ok_u], minlength=n_units)
@@ -849,14 +857,23 @@ def _sample_route(
             }
         )
         if split:
-            split_queue.append((v_eff, mass, site_cols, minor, gu, len(internals.sample_sites) - 1))
+            split_queue.append(
+                (v_eff, mass, site_cols, minor, gu, lo, len(internals.sample_sites) - 1)
+            )
     split_queue.sort(key=lambda c: (-c[0], -c[1], int(c[2][0])))
     for site in internals.sample_sites:
         site["split"] = False
-    for _v, _m, site_cols, minor, gu, at in split_queue[: max(0, int(max_sites))]:
+    for _v, _m, site_cols, minor, gu, lo, at in split_queue[: max(0, int(max_sites))]:
         internals.sample_sites[at]["split"] = True
         assignments.append(
-            cv.resolve_site(states, site_cols, minor, eps=cand.eps[site_cols], gap_unobserved=gu)
+            cv.resolve_site(
+                states,
+                site_cols,
+                minor,
+                eps=cand.eps[site_cols],
+                gap_unobserved=gu,
+                length_of=lo,
+            )
         )
         signatures.append(np.asarray(site_cols, dtype=np.int32))
         internals.signature_kind.append("sample")
@@ -1081,17 +1098,25 @@ def refine_template_with_internals(
                 if kind not in allowed:
                     continue
                 gu = ~is_gap[site_cols] if hp_site is not None else None
-                minor, mass, depth = cv.site_minor(states, site_cols, gap_unobserved=gu)
+                lo = _site_length_of(cand, site_cols, kind)
+                minor, mass, depth = cv.site_minor(
+                    states, site_cols, gap_unobserved=gu, length_of=lo
+                )
                 if minor is None or depth <= 0:
                     continue
                 frac = mass / depth
                 if frac >= single_site_min_frac and mass >= single_site_min_reads:
-                    chosen.append((frac, mass, site_cols, minor, gu))
+                    chosen.append((frac, mass, site_cols, minor, gu, lo))
             chosen.sort(key=lambda c: (-c[0], -c[1], int(c[2][0])))
-            for _frac, _mass, site_cols, minor, gu in chosen[: int(single_site_max_sites)]:
+            for _frac, _mass, site_cols, minor, gu, lo in chosen[: int(single_site_max_sites)]:
                 assignments.append(
                     cv.resolve_site(
-                        states, site_cols, minor, eps=cand.eps[site_cols], gap_unobserved=gu
+                        states,
+                        site_cols,
+                        minor,
+                        eps=cand.eps[site_cols],
+                        gap_unobserved=gu,
+                        length_of=lo,
                     )
                 )
                 signatures.append(np.asarray(site_cols, dtype=np.int32))

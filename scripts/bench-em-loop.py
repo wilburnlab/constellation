@@ -228,7 +228,9 @@ def score_splits(demux: Path, out: Path) -> dict:
     A real allele is *recovered* when some cluster holds at least 80% of its
     reads and they are at least 80% of that cluster's reads of the gene. A
     gene with no real allele is *falsely split* when its second-largest
-    cluster holds at least 10% of its reads.
+    cluster holds at least 10% of its reads. Reads no cluster holds (the
+    final round left them unassigned) stay in every denominator and are
+    never a cluster: an allele whose reads were all dropped is not recovered.
     """
     truth = pq.read_table(demux / "truth.parquet").to_pylist()
     mem = pq.read_table(out / "cluster_membership.parquet").select(["read_id", "cluster_id"])
@@ -245,15 +247,16 @@ def score_splits(demux: Path, out: Path) -> dict:
             c = cluster_of.get(t["read_id"], -1)
             clusters.setdefault(c, {}).setdefault(t["allele"], 0)
             clusters[c][t["allele"]] += 1
+        held = {c: v for c, v in clusters.items() if c != -1}
         if SPLIT_KINDS[kind]:
             alt = sum(v.get("alt", 0) for v in clusters.values())
-            ok = any(
+            ok = alt > 0 and any(
                 v.get("alt", 0) >= 0.8 * alt and v.get("alt", 0) >= 0.8 * sum(v.values())
-                for v in clusters.values()
+                for v in held.values()
             )
         else:
-            sizes = sorted((sum(v.values()) for v in clusters.values()), reverse=True)
-            ok = len(sizes) < 2 or sizes[1] < 0.1 * len(reads)
+            sizes = sorted((sum(v.values()) for v in held.values()), reverse=True)
+            ok = bool(sizes) and (len(sizes) < 2 or sizes[1] < 0.1 * len(reads))
         report[kind]["ok"] += int(ok)
     return report
 
