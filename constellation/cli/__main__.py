@@ -946,7 +946,14 @@ def _build_transcriptome_parser(subs) -> None:
             "how multi-barcode multiplexing and multi-flowcell "
             "aggregation are expressed. The resolved Samples container "
             "is persisted under <output-dir>/samples/ so downstream "
-            "stages (align, cluster) don't need --samples re-supplied."
+            "stages (align, cluster) don't need --samples re-supplied. "
+            "Think about it here: give each biological individual one "
+            "sample_name and let its technical replicates share it. The "
+            "de novo clusterer (cluster --mode em-*) treats samples as "
+            "independent individuals and splits a site whose allele share "
+            "differs between them, so its reference depends on this sheet; "
+            "cluster --sample-units can regroup samples later without "
+            "re-demultiplexing."
         ),
     )
     p_dem.add_argument(
@@ -1515,8 +1522,8 @@ def _build_transcriptome_parser(subs) -> None:
         action="store_true",
         help="em: let templates an M-step split apart be merged again. Off by "
         "default: 51.6%% of the old merge's pairs were exactly that, a "
-        "split/merge cycle moving ~7.5%% of reads a round. Byte-identical "
-        "templates are mergeable either way.",
+        "split/merge cycle moving ~7.5%% of reads a round. Templates that are "
+        "the same (equivalent, no edits) are mergeable either way.",
     )
     p_cluster.add_argument(
         "--merge-from-round",
@@ -1728,6 +1735,158 @@ def _build_transcriptome_parser(subs) -> None:
         "allele (default: --no-coverage-route). Off is the operating point "
         "every bench result since 2026-09-23 was measured at; with it the "
         "templates split on alleles and never on extent.",
+    )
+    # ── how much evidence an M-step split needs (2026-11-28) ─────────
+    # Every flag defaults to None: a --split-profile sets them all, and a flag
+    # given explicitly overrides its field (the --organism-profile pattern).
+    p_cluster.add_argument(
+        "--split-profile",
+        choices=["default", "strict", "sensitive", "pure-covariance"],
+        default=None,
+        help="em: how much evidence an M-step split needs, as one choice "
+        "(default: default, the calibrated rule). strict asks for more "
+        "(fewer splits), sensitive for less (more splits); both are "
+        "unmeasured brackets of default. pure-covariance is the rule before "
+        "2026-11-28 exactly: every column pair tested, no effect size, "
+        "homopolymer length splitting like any change, no single-site or "
+        "sample route (for comparing against it, and for resuming a run made "
+        "before). Each flag below overrides its own field of the profile; "
+        "the resolved values are recorded and compared on --resume.",
+    )
+    p_cluster.add_argument(
+        "--min-linkage-phi",
+        type=float,
+        default=None,
+        help="em: a covariance edge needs an effect, not only a significant "
+        "p-value: phi at least this for co-occurring columns (default 0.5; "
+        "0 switches the effect floor off). Real splits sit at |phi| ~ 1; "
+        "low-quality reads erring at two homopolymers together co-vary at "
+        "0.1-0.3.",
+    )
+    p_cluster.add_argument(
+        "--depletion-max-ratio",
+        type=float,
+        default=None,
+        help="em: for columns that co-occur LESS than independence expects "
+        "(two minor alleles on different molecules), the edge needs "
+        "co-occurrence at most this fraction of the expectation, or "
+        "-phi >= --min-linkage-phi (default 0.25).",
+    )
+    p_cluster.add_argument(
+        "--homopolymer-splits",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="em: let a homopolymer run-length difference on its own separate "
+        "two nodes (default: --no-homopolymer-splits). Per-site homopolymer "
+        "error runs at 2-25%% on nanopore cDNA; off, run lengths never "
+        "distinguish a pattern, children differing only in run length are one "
+        "node, and a length allele splits only when it rides with another "
+        "site or differs between samples (--sample-splits). On also lets a "
+        "run split through the single-site route.",
+    )
+    p_cluster.add_argument(
+        "--homopolymer-min-run",
+        type=int,
+        default=None,
+        help="em: a gap column in a run at least this long is a homopolymer "
+        "length change for --no-homopolymer-splits (default 2). The error "
+        "model's homopolymer class is unchanged.",
+    )
+    p_cluster.add_argument(
+        "--single-site-min-frac",
+        type=float,
+        default=None,
+        help="em: a site with no covarying partner (a substitution) splits on "
+        "its own minor allele when that allele is at least this frequent "
+        "(default 0.2; 0 switches the route off). Substitution error is "
+        "~0.15%%; --single-site-min-reads is what keeps a lower fraction safe. "
+        "RNA editing (A>G) splits edited from unedited molecules.",
+    )
+    p_cluster.add_argument(
+        "--single-site-min-reads",
+        type=float,
+        default=None,
+        help="em: ...and carried by at least this many reads (default 20).",
+    )
+    p_cluster.add_argument(
+        "--single-site-indels",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="em: let a non-homopolymer single-base indel split through the "
+        "single-site route too (default: substitutions only).",
+    )
+    p_cluster.add_argument(
+        "--single-site-from-round",
+        type=int,
+        default=None,
+        help="em: the first round the single-site and sample routes act in "
+        "(default 2: round-1 templates are single seed reads; 1 includes "
+        "them).",
+    )
+    p_cluster.add_argument(
+        "--sample-splits",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="em: let a site with no covarying partner split when its minor "
+        "allele's share differs between samples beyond one shared error rate "
+        "(default on: per-sample variation is taken as biological; inert with "
+        "one sample). This is what keeps a real homopolymer length allele "
+        "(Atp11b: KO 67%% vs 6-11%%). The reference then depends on the sample "
+        "sheet, and a later genotype test on a cluster split this way is "
+        "selection-biased: such splits are recorded (results.split_history). "
+        "--no-sample-splits gives a reference that depends on the reads alone.",
+    )
+    p_cluster.add_argument(
+        "--sample-split-test",
+        choices=["adjusted-chi2", "beta-binomial"],
+        default=None,
+        help="em: the sample route's test (default adjusted-chi2: Pearson with "
+        "each sample allowed a little technical dispersion). beta-binomial is "
+        "robust to PCR duplicates sharing a state at shallow depth, at ~80 ms "
+        "a site and some power. Chosen by a screen of tests, "
+        "docs/plans/em-split-evidence.md.",
+    )
+    p_cluster.add_argument(
+        "--sample-split-alpha",
+        type=float,
+        default=None,
+        help="em: the sample route splits at p below this (default 1e-4)...",
+    )
+    p_cluster.add_argument(
+        "--sample-split-min-effect",
+        type=float,
+        default=None,
+        help="em: ...and Cramér's V at least this across samples (default "
+        "0.3): the effect, which stops a technical per-sample difference "
+        "splitting at depth.",
+    )
+    p_cluster.add_argument(
+        "--sample-split-overdispersion",
+        type=float,
+        default=None,
+        help="em: the between-sample dispersion the sample route's null "
+        "tolerates (rho, default 0.01).",
+    )
+    p_cluster.add_argument(
+        "--sample-split-min-reads",
+        type=float,
+        default=None,
+        help="em: the sample route tests a site only when at least this many "
+        "reads carry its minor allele (default 10).",
+    )
+    p_cluster.add_argument(
+        "--sample-units",
+        default=None,
+        metavar="TSV",
+        help="em: regroup the demux samples for the sample route without "
+        "re-demultiplexing: a TSV with header 'sample_name<TAB>unit'; samples "
+        "sharing a unit are one individual (technical replicates entered "
+        "under different names), '-' excludes a sample from the test (its "
+        "reads are still clustered), a sample not listed is its own unit. "
+        "Better still, give replicates one sample_name at demux. The units "
+        "are recorded and checked on --resume; the route is off in round 1, "
+        "so a copy of a run's corpus/, seed/ and rounds/r01/ resumes under "
+        "other units and reuses round 1.",
     )
     # ── kmer (--mode kmer) flags ────────────────────────────────────
     # The read-to-read gate. Shared by --mode kmer and --mode em-kmer, whose
@@ -3854,6 +4013,40 @@ def _reject_inapplicable(args, mode: str, seeding: str) -> str | None:
             "the probes",
         ),
     ]
+    for flag in (
+        "--split-profile",
+        "--min-linkage-phi",
+        "--depletion-max-ratio",
+        "--homopolymer-splits",
+        "--homopolymer-min-run",
+        "--single-site-min-frac",
+        "--single-site-min-reads",
+        "--single-site-indels",
+        "--single-site-from-round",
+        "--sample-splits",
+        "--sample-split-test",
+        "--sample-split-alpha",
+        "--sample-split-min-effect",
+        "--sample-split-overdispersion",
+        "--sample-split-min-reads",
+        "--sample-units",
+    ):
+        value = getattr(args, flag[2:].replace("-", "_"), None)
+        if isinstance(value, bool) and flag in (
+            "--homopolymer-splits",
+            "--single-site-indels",
+            "--sample-splits",
+        ):
+            shown = flag if value else "--no-" + flag[2:]
+        else:
+            shown = flag
+        banned.append(
+            (
+                shown,
+                value is not None and not em,
+                "nothing — only the --mode em-* M-step splits on this evidence",
+            )
+        )
     graph_mode = "rounds" if args.template_graph is None else args.template_graph
     graph_on = em and graph_mode != "off"
     # Merge is on by default wherever there is a graph; `--template-graph
@@ -4055,6 +4248,42 @@ def _end_tolerance_kwargs(args) -> dict:
     return {"end_tolerance": None if value == "none" else int(value)}
 
 
+def _split_evidence_kwargs(args) -> dict:
+    """The M-step's split-evidence fields: ``--split-profile``'s values, each
+    overridden by its flag when given, and ``--sample-units`` resolved
+    against the demux's samples. Refuses a flag the resolved settings ignore.
+    """
+    from constellation.sequencing.transcriptome.cluster.denovo.em.mstep_pool import (
+        MStepParams,
+    )
+    from constellation.sequencing.transcriptome.cluster.denovo.em.profiles import (
+        SPLIT_FLAGS,
+        check_split_flags,
+        read_sample_units,
+        split_settings,
+    )
+
+    explicit = {}
+    for flag, name in SPLIT_FLAGS.items():
+        value = getattr(args, flag[2:].replace("-", "_"), None)
+        if value is not None:
+            explicit[name] = value
+    kwargs = split_settings(getattr(args, "split_profile", None), explicit)
+    units_path = getattr(args, "sample_units", None)
+    if units_path is not None:
+        from constellation.sequencing.samples import load_samples
+
+        samples_dir = Path(args.demux_dir) / "samples"
+        if not samples_dir.is_dir():
+            raise ValueError(
+                f"--sample-units names samples, and {args.demux_dir} has no "
+                f"samples/ (demultiplexed without --samples)"
+            )
+        kwargs["sample_units"] = read_sample_units(units_path, load_samples(samples_dir))
+    check_split_flags(explicit, MStepParams(**kwargs))
+    return kwargs
+
+
 def _em_params(args, seeding, EmParams, GraphParams, MStepParams):  # noqa: N803
     """`EmParams` from the parsed flags, every `None` resolved for this mode.
 
@@ -4065,6 +4294,22 @@ def _em_params(args, seeding, EmParams, GraphParams, MStepParams):  # noqa: N803
         DEFAULT_MAX_CLUSTER_READ_FRAC,
         DEFAULT_MIN_CHAIN_CLUSTER_READS,
         DEFAULT_SEED_IDENTITY,
+    )
+
+    mstep = MStepParams(
+        # `min_aa_length` comes from EmParams, which sets it here itself.
+        # OFF unless asked for: the operating point of every bench result
+        # since 2026-09-23.
+        coverage_route=bool(args.coverage_route),
+        # rho defaults ON for the EM path's candidate-column test: at 1,525
+        # reads a point binomial under a 1% null admits 1,924 columns where
+        # rho=0.01 admits none. The shared flag's None default is resolved
+        # per mode for exactly this reason.
+        overdispersion=(
+            0.01 if args.overdispersion is None else float(args.overdispersion)
+        ),
+        max_members_per_template=int(args.max_members_per_template),
+        **_split_evidence_kwargs(args),
     )
 
     return EmParams(
@@ -4195,20 +4440,8 @@ def _em_params(args, seeding, EmParams, GraphParams, MStepParams):  # noqa: N803
         ),
         threads=int(args.threads),
         mstep_workers=int(args.mstep_workers),
-        mstep=MStepParams(
-            # `min_aa_length` comes from EmParams, which sets it here itself.
-            # OFF unless asked for: the operating point of every bench
-            # result since 2026-09-23.
-            coverage_route=bool(args.coverage_route),
-            # rho defaults ON for the EM path's candidate-column test: at
-            # 1,525 reads a point binomial under a 1% null admits 1,924
-            # columns where rho=0.01 admits none. The shared flag's None
-            # default is resolved per mode for exactly this reason.
-            overdispersion=(
-                0.01 if args.overdispersion is None else float(args.overdispersion)
-            ),
-            max_members_per_template=int(args.max_members_per_template),
-        ),
+        mstep=mstep,
+        split_profile=getattr(args, "split_profile", None),
     )
 
 

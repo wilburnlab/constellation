@@ -16,10 +16,21 @@ exact:
              clusters and membership).
 ``compare``  two ``run`` outputs: timings side by side, and every digest that
              differs (none, for an exact change).
+``build-splits``  a corpus with planted split truth (2026-11-28,
+             docs/plans/em-split-evidence.md): genes with a homopolymer
+             error hotspot (must not split), a lone SNP (must, by
+             frequency), a length allele carried by some samples and a rare
+             SNP carried by two (must, by sample), and plain genes; writes
+             ``truth.parquet`` beside the demux directory's parts.
+``score``    a ``run`` over a ``build-splits`` corpus against its truth:
+             per kind of gene, how many were split as they should be.
 
     python scripts/bench-em-loop.py build /tmp/emb/demux --reads 5000
     python scripts/bench-em-loop.py run /tmp/emb/demux /tmp/emb/before --seeding kmer
     python scripts/bench-em-loop.py compare /tmp/emb/before /tmp/emb/after
+    python scripts/bench-em-loop.py build-splits /tmp/ems/demux
+    python scripts/bench-em-loop.py run /tmp/ems/demux /tmp/ems/default --split-profile default
+    python scripts/bench-em-loop.py score /tmp/ems/demux /tmp/ems/default
 
 The corpus is generated from ``--seed`` alone, so two checkouts build the
 same one. Nothing here is imported by the package.
@@ -134,6 +145,119 @@ def build_corpus(out: Path, *, n_reads: int, n_genes: int, seed: int) -> Path:
     return _write_demux(out, rows, n_samples=3)
 
 
+#: The kinds of gene ``build-splits`` plants, and whether each holds a real
+#: allele the loop should give a cluster of its own.
+SPLIT_KINDS = {
+    "hotspot": False,  # a G6 run read as G5 or G7 in 10-30% of reads, every sample; deep
+    "lone_snp": True,  # one substitution at 25-45%, uniform across samples
+    "sample_hp": True,  # G6 -> G4 in 80% of samples 0-3's reads, error elsewhere
+    "sample_snp": True,  # one substitution in 75% of samples 0-1's reads (~12%)
+    "plain": False,
+}
+
+
+def build_split_corpus(
+    out: Path, *, n_genes: int, reads_per_gene: int, n_samples: int, seed: int
+) -> Path:
+    """Genes of each kind in :data:`SPLIT_KINDS`, full-length reads only (no
+    truncation), errors homopolymer-biased as in :func:`build_corpus`."""
+    rng = np.random.default_rng(seed)
+    kinds = list(SPLIT_KINDS)
+    rows, truth = [], []
+    for g in range(n_genes):
+        kind = kinds[g % len(kinds)]
+        five = _utr(rng, int(rng.integers(60, 150)))
+        orf = _orf(rng, int(rng.integers(120, 300)))
+        three = _utr(rng, 400)
+        site = 120
+        three = three[:site] + "A" + "GGGGGG" + "C" + three[site + 8 :]
+        base = five + orf + three
+        run_at = len(five) + len(orf) + site + 1
+        snp_at = len(five) + len(orf) + 300
+        snp_base = "T" if base[snp_at] != "T" else "C"
+        hot = float(rng.uniform(0.1, 0.3))
+        freq = float(rng.uniform(0.25, 0.45))
+        # A hotspot gene is deep: a run's shorter and longer alleles exclude
+        # each other only where their expected co-occurrence reaches the
+        # covariance test's minimum, as at the real ones (1700010I14Rik: 25%
+        # and 18% at 2,123 reads).
+        n_reads = reads_per_gene * (8 if kind == "hotspot" else 1)
+        for i in range(n_reads):
+            sample = i % n_samples
+            allele, seq = "ref", base
+            u = rng.random()
+            if kind == "hotspot" and u < hot:
+                # The run read one base short or one long: its deletion and
+                # insertion columns exclude each other, an edge before P1.
+                allele = "hp_error"
+                if u < hot / 2:
+                    seq = base[:run_at] + base[run_at + 1 :]
+                else:
+                    seq = base[:run_at] + "G" + base[run_at:]
+            elif kind == "lone_snp" and u < freq:
+                allele, seq = "alt", base[:snp_at] + snp_base + base[snp_at + 1 :]
+            elif kind == "sample_hp":
+                if sample < 4 and u < 0.8:
+                    allele, seq = "alt", base[:run_at] + base[run_at + 2 :]
+                elif sample >= 4 and u < 0.08:
+                    allele, seq = "hp_error", base[:run_at] + base[run_at + 1 :]
+            elif kind == "sample_snp" and sample < 2 and u < 0.75:
+                allele, seq = "alt", base[:snp_at] + snp_base + base[snp_at + 1 :]
+            rid = f"g{g:03d}_{kind}_r{i:04d}"
+            rows.append((rid, _errors(rng, seq, 0.008), float(rng.uniform(18, 35)), sample))
+            truth.append((rid, g, kind, allele, sample))
+    d = _write_demux(out, rows, n_samples=n_samples)
+    pq.write_table(
+        pa.table(
+            {
+                "read_id": [t[0] for t in truth],
+                "gene": pa.array([t[1] for t in truth], pa.int32()),
+                "kind": [t[2] for t in truth],
+                "allele": [t[3] for t in truth],
+                "sample_id": pa.array([t[4] for t in truth], pa.int64()),
+            }
+        ),
+        d / "truth.parquet",
+    )
+    return d
+
+
+def score_splits(demux: Path, out: Path) -> dict:
+    """Per kind of planted gene: genes split as they should be.
+
+    A real allele is *recovered* when some cluster holds at least 80% of its
+    reads and they are at least 80% of that cluster's reads of the gene. A
+    gene with no real allele is *falsely split* when its second-largest
+    cluster holds at least 10% of its reads.
+    """
+    truth = pq.read_table(demux / "truth.parquet").to_pylist()
+    mem = pq.read_table(out / "cluster_membership.parquet").select(["read_id", "cluster_id"])
+    cluster_of = dict(zip(mem.column("read_id").to_pylist(), mem.column("cluster_id").to_pylist()))
+    by_gene: dict[int, list] = {}
+    for t in truth:
+        by_gene.setdefault(t["gene"], []).append(t)
+    report: dict[str, dict] = {k: {"genes": 0, "ok": 0} for k in SPLIT_KINDS}
+    for reads in by_gene.values():
+        kind = reads[0]["kind"]
+        report[kind]["genes"] += 1
+        clusters: dict[int, dict[str, int]] = {}
+        for t in reads:
+            c = cluster_of.get(t["read_id"], -1)
+            clusters.setdefault(c, {}).setdefault(t["allele"], 0)
+            clusters[c][t["allele"]] += 1
+        if SPLIT_KINDS[kind]:
+            alt = sum(v.get("alt", 0) for v in clusters.values())
+            ok = any(
+                v.get("alt", 0) >= 0.8 * alt and v.get("alt", 0) >= 0.8 * sum(v.values())
+                for v in clusters.values()
+            )
+        else:
+            sizes = sorted((sum(v.values()) for v in clusters.values()), reverse=True)
+            ok = len(sizes) < 2 or sizes[1] < 0.1 * len(reads)
+        report[kind]["ok"] += int(ok)
+    return report
+
+
 def _write_demux(d: Path, rows, *, n_samples: int) -> Path:
     lead, trail = "GGGGGGGGGG", "CCCCCCCCCC"
     reads = pa.table(
@@ -149,7 +273,10 @@ def _write_demux(d: Path, rows, *, n_samples: int) -> Path:
         {
             "read_id": [r[0] for r in rows],
             "transcript_segment_index": [0] * n,
-            "sample_id": pa.array([i % n_samples for i in range(n)], pa.int64()),
+            "sample_id": pa.array(
+                [r[3] if len(r) > 3 else i % n_samples for i, r in enumerate(rows)],
+                pa.int64(),
+            ),
             "orientation": ["+"] * n,
             "transcript_start": pa.array([len(lead)] * n, pa.int32()),
             "transcript_end": pa.array([len(lead) + len(r[1]) for r in rows], pa.int32()),
@@ -190,7 +317,8 @@ def run_digests(out: Path) -> dict[str, str]:
     digests: dict[str, str] = {}
     for rd in sorted((out / "rounds").glob("r[0-9]*")):
         for name in ("assignments", "mstep/nodes", "mstep/node_membership",
-                     "mstep/templates", "mstep/columns", "mstep/covariance"):
+                     "mstep/templates", "mstep/columns", "mstep/covariance",
+                     "mstep/sample_sites"):
             t = _read(rd / name)
             if t is not None:
                 digests[f"{rd.name}/{name}"] = _digest(t)
@@ -228,6 +356,19 @@ def cmd_run(a) -> int:
         run_em,
     )
 
+    extra = {}
+    if a.split_profile is not None:
+        from constellation.sequencing.transcriptome.cluster.denovo.em.mstep_pool import (
+            MStepParams,
+        )
+        from constellation.sequencing.transcriptome.cluster.denovo.em.profiles import (
+            split_settings,
+        )
+
+        extra = {
+            "mstep": MStepParams(**split_settings(a.split_profile, {})),
+            "split_profile": a.split_profile,
+        }
     params = EmParams(
         rounds=a.rounds,
         seeding=a.seeding,
@@ -236,6 +377,7 @@ def cmd_run(a) -> int:
         mstep_workers=a.workers,
         max_window_length=None,
         min_aa_length=30,
+        **extra,
     )
     out = Path(a.out)
     if out.exists() and any(out.iterdir()):
@@ -260,7 +402,8 @@ def cmd_run(a) -> int:
     (out / "bench.json").write_text(json.dumps(
         {"wall_s": round(wall, 2), "stages_s": stage_seconds(out), "top": top,
          "params": {"seeding": a.seeding, "aligner": a.aligner, "rounds": a.rounds,
-                    "threads": a.threads, "workers": a.workers}}, indent=1))
+                    "threads": a.threads, "workers": a.workers,
+                    "split_profile": a.split_profile}}, indent=1))
     (out / "digests.json").write_text(json.dumps(run_digests(out), indent=1))
     print(f"wall {wall:.1f} s; stages {stage_seconds(out)}")
     return 0
@@ -296,13 +439,42 @@ def main() -> int:
     r.add_argument("--threads", type=int, default=1)
     r.add_argument("--workers", type=int, default=1)
     r.add_argument("--top", type=int, default=40)
+    r.add_argument(
+        "--split-profile",
+        choices=("default", "strict", "sensitive", "pure-covariance"),
+        default=None,
+        help="the M-step's split-evidence profile (default: EmParams' own)",
+    )
     c = sub.add_parser("compare")
     c.add_argument("a")
     c.add_argument("b")
+    bs = sub.add_parser("build-splits")
+    bs.add_argument("out")
+    bs.add_argument("--genes", type=int, default=40)
+    bs.add_argument("--reads-per-gene", type=int, default=120)
+    bs.add_argument("--samples", type=int, default=12)
+    bs.add_argument("--seed", type=int, default=20261128)
+    sc = sub.add_parser("score")
+    sc.add_argument("demux")
+    sc.add_argument("out")
     a = ap.parse_args()
     if a.cmd == "build":
         d = build_corpus(Path(a.out), n_reads=a.reads, n_genes=a.genes, seed=a.seed)
         print(f"wrote {d}")
+        return 0
+    if a.cmd == "build-splits":
+        d = build_split_corpus(
+            Path(a.out), n_genes=a.genes, reads_per_gene=a.reads_per_gene,
+            n_samples=a.samples, seed=a.seed,
+        )
+        print(f"wrote {d}")
+        return 0
+    if a.cmd == "score":
+        report = score_splits(Path(a.demux), Path(a.out))
+        (Path(a.out) / "score.json").write_text(json.dumps(report, indent=1))
+        for kind, r in report.items():
+            what = "recovered" if SPLIT_KINDS[kind] else "kept whole"
+            print(f"  {kind:12s} {r['ok']:3d} / {r['genes']:3d} {what}")
         return 0
     return cmd_run(a) if a.cmd == "run" else cmd_compare(a)
 

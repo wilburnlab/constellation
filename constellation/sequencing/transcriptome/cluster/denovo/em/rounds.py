@@ -275,6 +275,10 @@ class EmParams:
     #: their 2x2 counts, and per-read margins of split templates. Report-
     #: only: it changes no node, so it is not a resume commitment.
     mstep_evidence: Literal["compact", "none"] = "compact"
+    #: The `--split-profile` the M-step's split-evidence fields were resolved
+    #: from (`em.profiles`), for the record. Resume compares the resolved
+    #: fields, never this name.
+    split_profile: str | None = None
 
     def __post_init__(self) -> None:
         if self.end_tolerance is not None and (
@@ -450,6 +454,16 @@ class EmParams:
         }
         if any(getattr(self.mstep, k) != v for k, v in same.items()):
             object.__setattr__(self, "mstep", dataclasses.replace(self.mstep, **same))
+        if self.split_profile is not None:
+            from constellation.sequencing.transcriptome.cluster.denovo.em.profiles import (
+                SPLIT_PROFILE_NAMES,
+            )
+
+            if self.split_profile not in SPLIT_PROFILE_NAMES:
+                raise ValueError(
+                    f"split_profile must be one of {SPLIT_PROFILE_NAMES}, "
+                    f"got {self.split_profile!r}"
+                )
         # A split on one site must not be undone by the next E-step. Round 2+
         # lets a template `support_ratio` times better supported take a read
         # inside the near-tie window, and a homopolymer site is worth less

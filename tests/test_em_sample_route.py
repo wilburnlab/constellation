@@ -297,3 +297,15 @@ def test_the_length_allele_ends_in_its_own_cluster_and_says_why(run) -> None:
     sites = mstep_record(run, 2, "sample_sites")
     assert sites is not None and sites.num_rows >= 12
     assert set(sites.column("sample_id").to_pylist()) == set(range(12))
+
+
+def test_the_report_says_what_each_rule_did(run) -> None:
+    from constellation.sequencing.transcriptome.cluster.denovo.em.diagnostics import (
+        section_mstep,
+    )
+
+    body = section_mstep(run).body
+    assert "**Split evidence**" in body and "sample splits" in body
+    assert "Profile *default*" in body and "sample_splits True" in body
+    row2 = next(ln for ln in body.splitlines() if ln.startswith("| 2 |") and "—" not in ln.split("|")[2])
+    assert row2  # round 2 recorded the counters

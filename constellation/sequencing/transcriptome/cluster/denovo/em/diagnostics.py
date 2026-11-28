@@ -582,10 +582,13 @@ def section_template_graph(em_dir: Path) -> ReportSection:
             )
         refused_same = int(record.get("n_kin_refused_same", 0))
         if refused_same:
+            # Only the byte-identical exemption refuses a same pair.
+            exempt = predicate.get("kin_exempt", "identical")
             flags.append(
                 f"r{r}: {refused_same:,} pairs that are the same (equivalent, "
                 f"no edits) were kept apart only because one split made them "
-                f"(kin exempt when byte-identical, the rule before 2026-11-24)"
+                f"(kin_exempt={exempt!r}: only byte-identical kin merge, the "
+                f"rule before 2026-11-24)"
             )
 
     parts = []
@@ -836,7 +839,121 @@ def section_mstep(em_dir: Path) -> ReportSection:
         "template graph would call the same (equivalent, no edits), emitted "
         "as one node. Both are blank for rounds recorded before the rules."
     )
-    return ReportSection(title="M-step", body=body, flags=flags)
+    evidence, ev_flags = _split_evidence(em_dir)
+    if evidence:
+        body += "\n\n" + evidence
+    return ReportSection(title="M-step", body=body, flags=flags + ev_flags)
+
+
+#: Split-evidence counters, by column of the report's table (2026-11-28).
+_SPLIT_COUNTERS = (
+    ("n_pairs_same_site", "same-site pairs"),
+    ("n_pairs_below_linkage", "weak pairs refused"),
+    ("n_signatures_homopolymer", "length-only signatures"),
+    ("n_folded_homopolymer", "length-only children folded"),
+    ("n_signatures_leftover", "leftover signatures"),
+    ("n_signatures_single_site", "single-site splits"),
+    ("n_signatures_sample", "sample splits"),
+    ("n_sample_sites_tested", "sample sites tested"),
+)
+
+
+def _split_evidence(em_dir: Path) -> tuple[str, list[str]]:
+    """The split-evidence table: what each rule of 2026-11-28 did, per round,
+    with the profile and resolved values it ran under, and the sample route's
+    own dispersion (the median chi-square per df over the sites it tested and
+    did not split, ~1 when its null holds)."""
+    from constellation.sequencing.transcriptome.cluster.denovo.em.round_io import (
+        StaleShardsError,
+        read_round_sample_sites,
+        read_round_templates,
+    )
+
+    rows, flags, last_params = [], [], None
+    for r, d in _rounds(em_dir):
+        try:
+            t = read_round_templates(d)
+            sites = read_round_sample_sites(d)
+        except StaleShardsError:
+            continue
+        if t is None or not t.num_rows:
+            continue
+        sums = [_counter_sum(t, name) for name, _ in _SPLIT_COUNTERS]
+        if all(v is None for v in sums):
+            continue
+        disp = None
+        if sites is not None and sites.num_rows:
+            # Over the sites the route did NOT split: the ones its null is
+            # about. Real sample-structured alleles would inflate it.
+            unsplit = sites.filter(pc.invert(sites.column("split")))
+            per_site = (
+                unsplit.group_by(["template_id", "site"])
+                .aggregate([("chi2_per_df", "max")])
+                .column("chi2_per_df_max")
+                .drop_null()
+                .to_numpy(zero_copy_only=False)
+                if unsplit.num_rows
+                else np.zeros(0)
+            )
+            if per_site.size:
+                disp = float(np.median(per_site))
+                if per_site.size >= 20 and disp > 1.3:
+                    flags.append(
+                        f"round {r}: the sites the sample route tested and did "
+                        f"not split have a median chi-square/df of {disp:.2f} "
+                        f"over {per_site.size:,} sites, above the ~1 its null "
+                        f"expects — reads may not be independent (PCR "
+                        f"duplicates) or libraries differ technically; consider "
+                        f"--sample-split-test beta-binomial or a larger "
+                        f"--sample-split-overdispersion"
+                    )
+        rows.append((r, sums, disp))
+        params_path = d / "params.json"
+        if params_path.exists():
+            try:
+                last_params = json.loads(params_path.read_text()).get("params")
+            except ValueError:
+                pass
+    if not rows:
+        return "", flags
+    head = "| round | " + " | ".join(label for _, label in _SPLIT_COUNTERS)
+    head += " | unsplit sample sites, chi²/df (median) |"
+    sep = "|---:|" + "---:|" * (len(_SPLIT_COUNTERS) + 1)
+    lines = ["**Split evidence**", "", head, sep]
+    for r, sums, disp in rows:
+        cells = " | ".join(_fmt(v) for v in sums)
+        lines.append(f"| {r} | {cells} | {'—' if disp is None else f'{disp:.2f}'} |")
+    if last_params:
+        m = last_params.get("mstep") or {}
+        profile = last_params.get("split_profile") or "default"
+        keys = (
+            "homopolymer_one_site", "min_linkage_phi", "depletion_max_ratio",
+            "homopolymer_splits", "homopolymer_min_run", "single_site_min_frac",
+            "single_site_min_reads", "single_site_indels", "single_site_from_round",
+            "sample_splits", "sample_split_test", "sample_split_alpha",
+            "sample_split_min_effect", "sample_split_overdispersion",
+        )
+        shown = ", ".join(f"{k} {m[k]}" for k in keys if k in m)
+        units = m.get("sample_units")
+        lines += [
+            "",
+            f"Profile *{profile}*: {shown}"
+            + (f"; {len(units)} samples regrouped by --sample-units" if units else "")
+            + ".",
+        ]
+    lines += [
+        "",
+        "*Same-site pairs*: two gap columns of one homopolymer run, never tested "
+        "as a pair. *Weak pairs refused*: significant, but under the linkage "
+        "effect floor. *Length-only signatures* / *children folded*: "
+        "homopolymer run length never separated two nodes. *Leftover "
+        "signatures*: one column whose partners went to other signatures. "
+        "*Single-site* / *sample splits*: lone sites split on a frequent "
+        "minor allele, or on a share that differs between samples (a cluster "
+        "so split is selection-biased for a genotype test; "
+        "`results.split_history`). Blank for rounds recorded before the rules.",
+    ]
+    return "\n".join(lines), flags
 
 
 def _counter_sum(t, name: str) -> int | None:

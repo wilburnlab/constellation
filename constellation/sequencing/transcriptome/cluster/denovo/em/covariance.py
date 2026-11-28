@@ -1,12 +1,26 @@
 """Covariance over candidate columns: which of them earn a node, and how
 reads partition across the ones that do.
 
-The organising principle is that **a column earns a node only by co-varying
-with another column**. That is what kills the homopolymers with no special
+The organising principle was that **a column earns a node only by co-varying
+with another column**, which was to kill the homopolymers with no special
 case: a systematic 22% indel at a 5-G run passes candidacy easily and then
-covaries with nothing, so it never becomes a node. It has a stated cost — a
-lone real frameshift with no covarying partner dies the same way (see the
-module guide and the plan's "cost of pure covariance").
+covaries with nothing. Measured on em_261125 (2026-11-28, ledger #84 / #85;
+docs/plans/em-split-evidence.md) both halves failed. A homopolymer DOES
+co-vary — with itself: one length change is written at two columns of one
+run, and they are perfectly linked, so homopolymer-only splits were 44% of
+every round's. And the stated cost was large: a genotype-perfect allele
+alone in its template was never sorted. So now:
+
+* a site is not a column — two gap columns of one run are one site and never
+  a pair (``site_id``);
+* an edge needs an effect size as well as a significant p-value
+  (``min_linkage_phi``), judged after BH;
+* homopolymer length alone never distinguishes a pattern, and children that
+  differ only in run length are one node (:mod:`.mstep`);
+* a site with no partner can still split, on a frequent minor allele (the
+  single-site route) or on a share that differs between samples (the sample
+  route, :func:`sample_heterogeneity`), resolved two-state
+  (:func:`resolve_site`).
 
 Written against plain arrays in ``(candidate index, read index)`` space only:
 no :class:`ConsensusResult`, no ``MemberSpec``, no ORFs, no edlib. The clique

@@ -670,3 +670,131 @@ def test_graph_parameters_have_no_effect_with_the_graph_off():
 def test_the_mstep_keeps_compact_evidence_unless_told_not_to():
     assert _resolved().mstep_evidence == "compact"
     assert _resolved("--mstep-evidence", "none").mstep_evidence == "none"
+
+
+# ── how much evidence a split needs (2026-11-28) ──────────────────────
+
+
+def test_the_default_profile_is_the_calibrated_rule():
+    from constellation.sequencing.transcriptome.cluster.denovo.em.mstep_pool import (
+        MStepParams,
+    )
+
+    p = _resolved()
+    assert p.mstep == MStepParams(
+        overdispersion=0.01, coverage_route=False, min_aa_length=p.mstep.min_aa_length,
+        same_tol_5p=p.mstep.same_tol_5p, same_tol_3p=p.mstep.same_tol_3p,
+        same_short_tol_div=p.mstep.same_short_tol_div,
+    )
+    assert p.split_profile is None
+    assert _resolved("--split-profile", "default").mstep == p.mstep
+
+
+def test_pure_covariance_is_the_rule_before_and_a_flag_overrides_a_profile():
+    pc = _resolved("--split-profile", "pure-covariance")
+    m = pc.mstep
+    assert (m.homopolymer_one_site, m.min_linkage_phi, m.homopolymer_splits) == (False, 0.0, True)
+    assert (m.single_site_min_frac, m.sample_splits) == (0.0, False)
+    assert pc.split_profile == "pure-covariance"
+    over = _resolved("--split-profile", "pure-covariance", "--min-linkage-phi", "0.4")
+    assert over.mstep.min_linkage_phi == 0.4 and over.mstep.homopolymer_splits is True
+    strict = _resolved("--split-profile", "strict", "--sample-split-test", "adjusted-chi2")
+    assert strict.mstep.min_linkage_phi == 0.7
+    assert strict.mstep.sample_split_test == "adjusted-chi2"
+    sens = _resolved("--split-profile", "sensitive")
+    assert sens.mstep.single_site_indels is True and sens.mstep.single_site_min_frac == 0.1
+
+
+def test_a_split_flag_the_settings_ignore_is_refused():
+    with pytest.raises(ValueError, match="sample route, which is off"):
+        _resolved("--no-sample-splits", "--sample-split-alpha", "1e-3")
+    with pytest.raises(ValueError, match="sample route, which is off"):
+        _resolved("--split-profile", "pure-covariance", "--sample-split-min-effect", "0.2")
+    with pytest.raises(ValueError, match="single-site route"):
+        _resolved("--single-site-min-frac", "0", "--single-site-min-reads", "5")
+    with pytest.raises(ValueError, match="both are off"):
+        _resolved(
+            "--single-site-min-frac", "0", "--no-sample-splits",
+            "--single-site-from-round", "3",
+        )
+    with pytest.raises(ValueError, match="--min-linkage-phi 0 switches it off|effect floor"):
+        _resolved("--min-linkage-phi", "0", "--depletion-max-ratio", "0.1")
+    # Given alone, each is fine.
+    _resolved("--single-site-min-frac", "0")
+    _resolved("--no-sample-splits")
+
+
+def test_a_lone_site_floor_the_estep_would_undo_is_refused_on_the_command_line():
+    with pytest.raises(ValueError, match="support_ratio"):
+        _resolved("--single-site-min-frac", "0.04")
+    _resolved("--single-site-min-frac", "0.04", "--support-ratio", "30")
+
+
+@pytest.mark.parametrize(
+    "flag",
+    [
+        ["--split-profile", "strict"],
+        ["--min-linkage-phi", "0.5"],
+        ["--no-homopolymer-splits"],
+        ["--single-site-min-frac", "0.1"],
+        ["--sample-splits"],
+        ["--sample-units", "u.tsv"],
+    ],
+)
+def test_split_evidence_flags_are_em_only(flag):
+    from constellation.cli.__main__ import _reject_inapplicable
+
+    args = _args("--mode", "kmer", *flag)
+    problem = _reject_inapplicable(args, "kmer", "kmer")
+    assert problem is not None and "does not use" in problem
+
+
+def _demux_with_samples(tmp_path, names):
+    import pyarrow as pa
+
+    from constellation.sequencing.samples import Samples, save_samples
+
+    d = tmp_path / "demux"
+    samples = Samples(
+        samples=pa.table(
+            {
+                "sample_id": pa.array(list(range(len(names))), pa.int64()),
+                "sample_name": names,
+                "description": pa.nulls(len(names), pa.string()),
+            }
+        ),
+        edges=pa.table(
+            {
+                "sample_id": pa.array([], pa.int64()),
+                "acquisition_id": pa.array([], pa.int64()),
+                "barcode_id": pa.array([], pa.int32()),
+            }
+        ),
+    )
+    save_samples(samples, d / "samples")
+    return d
+
+
+def test_sample_units_resolve_names_against_the_demux(tmp_path):
+    from constellation.sequencing.transcriptome.cluster.denovo.em.profiles import (
+        read_sample_units,
+    )
+    from constellation.sequencing.samples import load_samples
+
+    d = _demux_with_samples(tmp_path, ["KO_1842", "KO_1842b", "WT_438"])
+    tsv = tmp_path / "units.tsv"
+    tsv.write_text("sample_name\tunit\nKO_1842\tKO_1842\nKO_1842b\tKO_1842\nWT_438\t-\n")
+    units = read_sample_units(tsv, load_samples(d / "samples"))
+    assert units == ((0, "KO_1842"), (1, "KO_1842"), (2, "-"))
+    bad = tmp_path / "bad.tsv"
+    bad.write_text("sample_name\tunit\nKO_9999\tA\n")
+    with pytest.raises(ValueError, match="no sample named 'KO_9999'"):
+        read_sample_units(bad, load_samples(d / "samples"))
+    twice = tmp_path / "twice.tsv"
+    twice.write_text("sample_name\tunit\nWT_438\tA\nWT_438\tB\n")
+    with pytest.raises(ValueError, match="listed twice"):
+        read_sample_units(twice, load_samples(d / "samples"))
+    headless = tmp_path / "headless.tsv"
+    headless.write_text("KO_1842\tA\n")
+    with pytest.raises(ValueError, match="header"):
+        read_sample_units(headless, load_samples(d / "samples"))

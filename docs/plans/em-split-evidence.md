@@ -4,6 +4,47 @@ Branch `fix/em-split-evidence`, one PR, one commit per phase (P0–P6). Approved
 `handoff_homopolymer_and_single_site_splits.md` (2026-11-28, ledger #84 / #85), reviewed against the code. The PI's
 decisions of 2026-11-28 are folded in.
 
+## Status (2026-11-28)
+
+Built on `fix/em-split-evidence`, one commit per phase: P0 `9bf4761`, P1 `a04f312`, P2 `1483d14`, P3 `f12cbc1`,
+P4 `a6b671f`, P5 `99fe010`, P6 (profiles, CLI, report, docs, bench). The three-gene golden digests are unchanged at
+every phase. Departures from the plan as written, found while building it:
+
+- The homopolymer-same relation of P3 holds only pairs that differ in at least one run length. A pair the same over
+  its shared span is `fold_same`'s to decide; letting the length rule decide it folded children under
+  `fold_same=False`.
+- `sample_units` is an `MStepParams` field, not an `EmParams` one: the worker needs it, replay rebuilds it from the
+  round's record, and the resume check covers it with the rest of the M-step.
+- A lineage row's `round` is its CHILD's round (`refine._lineage_table`), which `results.split_history` reads.
+- The report's sample-route dispersion is the median chi-square per df over the sites the route tested and did NOT
+  split: those are what its null describes. Real sample-structured alleles would inflate a median over every site
+  (6.9 on the synthetic corpus below).
+
+### Synthetic validation (`scripts/bench-em-loop.py build-splits`, 40 genes, 12 samples, 4 rounds, ORF seeding)
+
+Planted truth per gene, scored by `bench-em-loop.py score`. Hotspot genes are deep (960 reads): a G6 run read as
+G5 or G7 in 10–30% of reads in every sample, so its shorter and longer alleles exclude each other as at the real
+hotspots. The other genes have 120 reads: a lone SNP at 25–45%; a G6 → G4 length allele in 80% of the reads of
+samples 0–3 (8% hotspot error elsewhere); a SNP in 75% of the reads of samples 0–1 (~12% pooled); plain.
+
+| profile | hotspot kept whole | lone SNP recovered | sample length allele | sample rare SNP | plain kept whole | wall |
+|---|---|---|---|---|---|---|
+| default | 8 / 8 | 8 / 8 | 8 / 8 | 8 / 8 | 8 / 8 | 66 s |
+| pure-covariance (main's rule) | **2 / 8** | 0 / 8 | 8 / 8 | 0 / 8 | 8 / 8 | 69 s |
+| strict | 8 / 8 | 5 / 8 (bar 0.3) | 8 / 8 | 8 / 8 | 8 / 8 | 68 s |
+| sensitive | 8 / 8 | 8 / 8 | 8 / 8 | 8 / 8 | 8 / 8 | 69 s |
+
+Under main's rule the deep hotspots split falsely (6 of 8, the em_261125 failure), the lone and sample-structured
+SNPs are never sorted, and the 2-base length allele splits only because main splits any run written at two columns.
+This corpus has no noisier cases where `sensitive` should cost precision; that is for the bench.
+
+### The opt-out is exact (`scripts/bench-em-loop.py`, the standard 5,000-read corpus, 3 rounds, native E-step)
+
+Main (`4b471b9`) against this branch under `--split-profile pure-covariance`: every table a node depends on — each
+round's assignments, nodes, node membership and templates, and the final clusters and membership, 14 tables — is
+byte-identical, for kmer and for ORF seeding. (The evidence tables gained columns and are not compared.) Wall time is
+unchanged: kmer 211.5 s on main, 212.4 s pure-covariance, 210.1 s default; ORF 56.0, 57.4 and 57.0 s.
+
 ## Context
 
 em_261125 (PR #117, 9.43M reads) has two kinds of oversplitting and one kind of undersplitting.
