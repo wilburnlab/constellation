@@ -180,6 +180,12 @@ class MStepParams:
     same_tol_5p: int = 30
     same_tol_3p: int = 30
     same_short_tol_div: int = 10
+    #: Two gap columns of one homopolymer run are one site: never tested as a
+    #: pair, so a run's length change written at two columns cannot co-vary
+    #: with itself into a split (`covariance.covariance_graph`'s `site_id`).
+    #: On (2026-11-28, ledger #84); a run recorded before the field replays
+    #: without it.
+    homopolymer_one_site: bool = True
 
     def effective(self, round_index: int) -> "MStepParams":
         """What round ``round_index``'s kernel actually runs under.
@@ -240,6 +246,7 @@ class MStepParams:
             "same_tol_5p": self.same_tol_5p,
             "same_tol_3p": self.same_tol_3p,
             "same_short_tol_div": self.same_short_tol_div,
+            "homopolymer_one_site": self.homopolymer_one_site,
         }
 
 
@@ -263,6 +270,8 @@ MSTEP_LEGACY_DEFAULTS: dict[str, Any] = {
     "candidate_extensions": True,
     # Before 2026-11-24: children were emitted however alike.
     "fold_same": False,
+    # Before 2026-11-28: every pair of candidate columns was tested.
+    "homopolymer_one_site": False,
 }
 
 

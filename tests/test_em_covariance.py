@@ -578,3 +578,29 @@ def test_a_star_leaves_leftover_single_column_signatures():
     assert sorted(kinds) == ["clique", "leftover", "leftover"]
     self_g = _graph(2, [(0, 0), (0, 1)])
     assert _signature_kinds(self_g, [np.array([0], np.int32)]) == ["coverage_run"]
+
+
+def test_two_columns_of_one_site_are_never_a_pair():
+    """One change written at two columns co-varies with itself (phi 1): with
+    a site id the pair is not tested, and leaves the BH family; without, it
+    is an edge, as before."""
+    rows = [[(0, 5), (1, 5)]] * 20 + [[]] * 80
+    g = covariance_graph(_states(rows, 2), _cand(2))
+    assert g.n_significant == 1 and g.n_pairs_same_site == 0
+    one = covariance_graph(_states(rows, 2), _cand(2), site_id=np.array([7, 7]))
+    assert one.n_significant == 0 and one.n_tested == 0
+    assert one.n_pairs_same_site == 1 and not one.keep.any()
+    # -1 is a site of its own.
+    apart = covariance_graph(_states(rows, 2), _cand(2), site_id=np.array([-1, -1]))
+    assert apart.n_significant == 1
+    with pytest.raises(ValueError, match="one value per candidate"):
+        covariance_graph(_states(rows, 2), _cand(2), site_id=np.array([1]))
+
+
+def test_a_same_site_pair_does_not_hide_the_sites_other_partners():
+    """Columns 0 and 1 are one site; each still pairs with column 2."""
+    rows = [[(0, 5), (1, 5), (2, 2)]] * 20 + [[]] * 80
+    g = covariance_graph(_states(rows, 3), _cand(3), site_id=np.array([3, 3, -1]))
+    pairs = {tuple(sorted(map(int, e))) for e in g.edges}
+    assert pairs == {(0, 2), (1, 2)}
+    assert g.n_pairs_same_site == 1

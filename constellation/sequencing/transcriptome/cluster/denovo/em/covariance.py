@@ -116,6 +116,9 @@ class CovarianceGraph:
     # :func:`phi_log_odds`; the evidence tables read them.
     edge_phi: np.ndarray = field(default_factory=lambda: np.zeros(0))
     edge_log_odds: np.ndarray = field(default_factory=lambda: np.zeros(0))
+    # Co-occurring pairs never tested because both columns are one site
+    # (``site_id``): not evidence of two variants, and not in the BH family.
+    n_pairs_same_site: int = 0
 
 
 def phi_log_odds(
@@ -501,8 +504,20 @@ def covariance_graph(
     min_n11: float = 3.0,
     min_mode_mass: float = 3.0,
     max_cooccurrence_budget: float = 2e8,
+    site_id: np.ndarray | None = None,
 ) -> CovarianceGraph:
     """Test every co-occurring candidate pair and retain what earns an edge.
+
+    ``site_id`` (``(V,)`` int, optional) names the site each candidate is a
+    column of, ``-1`` for a site of its own. Two candidates of one site are
+    never tested as a pair: one change written at two columns co-varies with
+    itself perfectly, and a site's shorter and longer alleles at its two
+    columns exclude each other perfectly, and neither is evidence of two
+    variants (2026-11-28, ledger #84: one homopolymer run counted twice was
+    95% of the run's homopolymer-only splits). Such pairs leave the BH family
+    as well — a structural exclusion, decided before any count is looked at,
+    like the eligible family of candidacy — and are counted
+    (``n_pairs_same_site``). What a site is stays the caller's business.
 
     The co-occurrence pass costs ``Σ kᵢ²``, and on a template with many
     allelic columns that can run away. The control is ``max_cooccurrence_
@@ -560,6 +575,14 @@ def covariance_graph(
     # the budget control replaced, wearing a different hat. Dropped means
     # dropped: not counted, and not tested against.
     seen &= column_mask[uu] & column_mask[vv]
+    n_same_site = 0
+    if site_id is not None:
+        sid = np.asarray(site_id, dtype=np.int64)
+        if sid.shape != (n_v,):
+            raise ValueError(f"site_id must have one value per candidate ({n_v})")
+        same = (sid[uu] >= 0) & (sid[uu] == sid[vv])
+        n_same_site = int((seen & same).sum())
+        seen &= ~same
     uu, vv = uu[seen], vv[seen]
     n_pairs_seen = int(seen.sum())
 
@@ -603,6 +626,7 @@ def covariance_graph(
             n_columns_dropped=n_budget_dropped,
             sum_k2=sum_k2,
             budget_kept=column_mask.copy(),
+            n_pairs_same_site=n_same_site,
         )
     p = pvals[t_idx]
     sig, q_cut = benjamini_hochberg(p, q_edge)
@@ -636,6 +660,7 @@ def covariance_graph(
         budget_kept=column_mask.copy(),
         edge_phi=phi,
         edge_log_odds=lor,
+        n_pairs_same_site=n_same_site,
     )
 
 

@@ -80,6 +80,8 @@ KERNEL_COUNTERS: tuple[str, ...] = (
     # terminal extensions (2026-11-24); null in rounds recorded before.
     "n_excluded_extension",
     "n_pairs_seen",
+    # Co-occurring pairs of one site, never tested (2026-11-28; null before).
+    "n_pairs_same_site",
     "n_tested_pairs",
     "n_significant_edges",
     "n_retained",
@@ -102,7 +104,12 @@ KERNEL_COUNTERS: tuple[str, ...] = (
 #: null for any other counter means the kernel did not get that far, which
 #: a replay must agree with.
 KERNEL_COUNTERS_ADDED: frozenset[str] = frozenset(
-    {"n_excluded_extension", "n_folded_same", "n_signatures_leftover"}
+    {
+        "n_excluded_extension",
+        "n_folded_same",
+        "n_signatures_leftover",
+        "n_pairs_same_site",
+    }
 )
 
 MSTEP_TEMPLATE_TABLE: pa.Schema = pa.schema(

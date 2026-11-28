@@ -80,6 +80,7 @@ from constellation.sequencing.transcriptome.cluster.denovo.consensus import (
 from constellation.sequencing.transcriptome.cluster.denovo.orf import best_sense_orf
 from constellation.sequencing.transcriptome.cluster.denovo.em import covariance as cv
 from constellation.sequencing.transcriptome.cluster.denovo.em.columns import (
+    ROUTE_ALLELIC,
     candidate_columns,
     column_stats,
 )
@@ -169,6 +170,24 @@ SIGNATURE_KINDS = (
     "single_site",
     "sample",
 )
+
+
+def _candidate_sites(stats, cand) -> np.ndarray | None:
+    """``(V,)`` the site of each candidate for ``covariance_graph``: its
+    homopolymer run (``ColumnStats.site_id``) when it is an allelic GAP column
+    — a length change of the run — and ``-1`` (a site of its own) otherwise.
+
+    A substitution inside a run is a different base, not a length change,
+    and pairs normally; so does a coverage column. Not gated on
+    ``homopolymer_min_run``: two gap columns of one run are one site whatever
+    the threshold for believing a length change.
+    """
+    if stats.site_id is None:
+        return None
+    cols = np.asarray(cand.columns, dtype=np.int64)
+    allelic = (np.asarray(cand.route) & ROUTE_ALLELIC) != 0
+    gap = np.asarray(stats.is_gap, dtype=bool)[cols]
+    return np.where(gap & allelic, np.asarray(stats.site_id)[cols], -1).astype(np.int64)
 
 
 def _signature_kinds(graph, signatures) -> list[str]:
@@ -581,6 +600,7 @@ def refine_template_with_internals(
     same_tol_5p: int = 30,
     same_tol_3p: int = 30,
     same_short_tol_div: int = 10,
+    homopolymer_one_site: bool = True,
     member_sample: np.ndarray | None = None,
 ) -> tuple[list[RefinedTemplate], KernelInternals | None]:
     """:func:`refine_template`, also returning what it computed on the way.
@@ -679,9 +699,11 @@ def refine_template_with_internals(
             cand,
             q_edge=q_edge,
             max_cooccurrence_budget=max_cooccurrence_budget,
+            site_id=_candidate_sites(stats, cand) if homopolymer_one_site else None,
         )
         diag.update(
             n_pairs_seen=graph.n_pairs_seen,
+            n_pairs_same_site=graph.n_pairs_same_site,
             n_tested_pairs=graph.n_tested,
             n_significant_edges=graph.n_significant,
             n_retained=int(graph.keep.sum()),
@@ -873,6 +895,7 @@ def refine_template(
     same_tol_5p: int = 30,
     same_tol_3p: int = 30,
     same_short_tol_div: int = 10,
+    homopolymer_one_site: bool = True,
     member_sample: np.ndarray | None = None,
 ) -> list[RefinedTemplate]:
     """Refine one template into its state-tuple nodes.
@@ -911,6 +934,7 @@ def refine_template(
         same_tol_5p=same_tol_5p,
         same_tol_3p=same_tol_3p,
         same_short_tol_div=same_short_tol_div,
+        homopolymer_one_site=homopolymer_one_site,
         member_sample=member_sample,
     )
     return nodes

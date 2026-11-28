@@ -782,13 +782,20 @@ def test_children_with_one_sequence_in_different_columns_are_the_same():
     members = [_at(frame, read, 0, i, cigar=first) for i in range(70)] + [
         _at(frame, read, 0, 70 + i, cigar=last) for i in range(30)
     ]
-    apart = refine_template(frame, members, fold_same=False)
+    # Under the rule before 2026-11-28 the two columns are tested as a pair
+    # and split the template, and the fold undoes it.
+    apart = refine_template(frame, members, fold_same=False, homopolymer_one_site=False)
     assert [n.n_reads for n in apart] == [70, 30]
     assert apart[0].consensus == apart[1].consensus == read
-    folded = refine_template(frame, members)
+    folded = refine_template(frame, members, homopolymer_one_site=False)
     assert [n.n_reads for n in folded] == [100]
     assert folded[0].consensus == read
     assert folded[0].stats["n_folded_same"] == 1
+    # Now the two columns are one site: never a pair, never a split.
+    one = refine_template(frame, members, fold_same=False)
+    assert [n.n_reads for n in one] == [100] and one[0].consensus == read
+    assert one[0].stats["n_pairs_same_site"] == 1
+    assert one[0].stats["n_signatures"] == 0
 
 
 def test_a_child_related_to_none_does_not_change_whether_others_fold():
@@ -833,3 +840,91 @@ def test_a_group_holds_every_pair_to_sameness():
         [short, full, variant], tol_5p=30, tol_3p=30, short_tol_div=10
     ).tolist()
     assert head == [0, 0, 2]
+
+
+# ── a homopolymer run is one site (2026-11-28, ledger #84) ────────────
+
+
+def _run_frame(rng, run: str, n_left=300, n_right=300):
+    """A frame with ``run`` between flanks that do not extend it."""
+    left, right = _flank(rng, n_left), _flank(rng, n_right)
+    b = run[0]
+    other = "C" if b != "C" else "A"
+    left = left[:-1] + (other if left[-1] == b else left[-1])
+    right = (other if right[0] == b else right[0]) + right[1:]
+    return left, right
+
+
+def test_a_two_base_deletion_written_at_two_columns_does_not_split():
+    """Tubb4b 479's mechanism: 10% of reads are two G short of a G6, and the
+    two missing bases are two gap columns of one run that co-vary perfectly
+    (phi 1). Before, that was an edge and a split; one site, it is neither."""
+    rng = np.random.default_rng(84)
+    left, right = _run_frame(rng, "GGGGGG")
+    frame = left + "GGGGGG" + right
+    short = left + "GGGG" + right
+    cig = f"{len(left)}M2D{len(right) + 4}M"
+    members = [_at(frame, frame, 0, i) for i in range(180)] + [
+        _at(frame, short, 0, 180 + i, cigar=cig) for i in range(20)
+    ]
+    one = refine_template(frame, members)
+    assert [n.n_reads for n in one] == [200]
+    assert one[0].stats["n_pairs_same_site"] >= 1
+    before = refine_template(frame, members, homopolymer_one_site=False, fold_same=False)
+    assert len(before) == 2 and sorted(n.n_reads for n in before) == [20, 180]
+
+
+def test_a_runs_shorter_and_longer_alleles_are_one_site():
+    """1700010I14Rik / Chchd6: a run's deletion column and its insertion
+    column carry its shorter and longer alleles. They exclude each other
+    perfectly, which the depletion tail calls an edge; one site, they are
+    not a pair."""
+    rng = np.random.default_rng(85)
+    left, right = _run_frame(rng, "AAAAAA")
+    frame = left + "AAAAAA" + right
+    shorter = left + "AAAAA" + right
+    longer = left + "AAAAAAA" + right
+    cut = len(left) + 6
+    members = (
+        [_at(frame, frame, 0, i) for i in range(140)]
+        + [
+            _at(frame, shorter, 0, 140 + i, cigar=f"{len(left) + 5}M1D{len(right)}M")
+            for i in range(30)
+        ]
+        + [
+            _at(frame, longer, 0, 170 + i, cigar=f"{cut}M1I{len(right)}M")
+            for i in range(30)
+        ]
+    )
+    one = refine_template(frame, members)
+    assert [n.n_reads for n in one] == [200]
+    assert one[0].stats["n_pairs_same_site"] >= 1
+
+
+def test_a_substitution_inside_a_run_still_pairs():
+    """Ccl27a: a base change inside a run is a different base, not a length
+    change, and is a site of its own. Two linked ones split as before."""
+    rng = np.random.default_rng(86)
+    left, right = _run_frame(rng, "GGGGGG")
+    frame = left + "GGGGGG" + right
+    var = left + "GGAGGG" + right
+    var = var[:100] + ("T" if var[100] != "T" else "C") + var[101:]
+    members = [_at(frame, frame, 0, i) for i in range(150)] + [
+        _at(frame, var, 0, 150 + i) for i in range(50)
+    ]
+    nodes = refine_template(frame, members)
+    assert sorted(n.n_reads for n in nodes) == [50, 150]
+    assert nodes[0].stats["n_pairs_same_site"] == 0
+
+
+def test_a_run_recorded_before_one_site_replays_without_it():
+    from dataclasses import asdict
+
+    from constellation.sequencing.transcriptome.cluster.denovo.em import replay
+    from constellation.sequencing.transcriptome.cluster.denovo.em.mstep_pool import (
+        MStepParams,
+    )
+
+    old = {k: v for k, v in asdict(MStepParams()).items() if k != "homopolymer_one_site"}
+    assert replay._mstep_params(old, MStepParams).homopolymer_one_site is False
+    assert MStepParams().homopolymer_one_site is True
