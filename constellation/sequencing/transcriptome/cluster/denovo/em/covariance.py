@@ -1112,6 +1112,117 @@ def resolve_site(
     return Assignment(columns=cols, patterns=patterns, mass=prior, labels=labels, margin=margin)
 
 
+#: The sample route's tests (``sample_heterogeneity``), chosen by the screen
+#: in docs/plans/em-split-evidence.md: a Pearson chi-square whose null lets
+#: each sample vary a little (beta-binomial variance), and a beta-binomial
+#: likelihood-ratio test that is robust to PCR duplicates at shallow depth.
+SAMPLE_TESTS = ("adjusted-chi2", "beta-binomial")
+
+
+def _beta_binomial_lrt(x: np.ndarray, n: np.ndarray, rho0: float) -> float:
+    """One-sided p of H0: rho <= rho0 against rho > rho0 (beta-binomial), on
+    integer counts. Deterministic starts; the boundary chi-square mixture."""
+    from scipy import optimize, stats
+
+    xi, ni = np.rint(x).astype(np.int64), np.rint(n).astype(np.int64)
+    rho0 = float(min(max(rho0, 1e-6), 0.9))
+
+    def nll(mu: float, rho: float) -> float:
+        a = mu * (1.0 - rho) / rho
+        b = (1.0 - mu) * (1.0 - rho) / rho
+        return float(-stats.betabinom.logpmf(xi, ni, a, b).sum())
+
+    def sig(t):
+        return 1.0 / (1.0 + np.exp(-t))
+
+    mu0 = float(np.clip(xi.sum() / max(ni.sum(), 1), 1e-6, 1 - 1e-6))
+    f0 = optimize.minimize_scalar(
+        lambda t: nll(sig(t), rho0), bounds=(-12, 12), method="bounded"
+    ).fun
+    best = f0
+    for start in (0.02, 0.05, 0.1, 0.2, 0.4):
+        if start <= rho0:
+            continue
+        res = optimize.minimize(
+            lambda th: nll(sig(th[0]), rho0 + (0.95 - rho0) * sig(th[1])),
+            [np.log(mu0 / (1 - mu0)), np.log((start - rho0) / (0.95 - start))],
+            method="Nelder-Mead",
+            options={"maxiter": 400, "xatol": 1e-4, "fatol": 1e-6},
+        )
+        best = min(best, float(res.fun))
+    stat = max(0.0, 2.0 * (f0 - best))
+    return float(0.5 * stats.chi2.sf(stat, 1)) if stat > 0 else 1.0
+
+
+def sample_heterogeneity(
+    x,
+    n,
+    *,
+    test: str = "adjusted-chi2",
+    overdispersion: float = 0.01,
+    min_sample_reads: float = 5.0,
+) -> tuple[float, float, float, int]:
+    """``(p, V, chi2_per_df, n_tested)``: does a site's minor-allele share
+    differ between samples beyond what one shared rate explains?
+
+    ``x`` / ``n`` are each sample's (or unit's) minor-allele weight and the
+    weight observing the site. The null is a systematic error: one rate in
+    every sample, each sample's count allowed a variance of
+    ``n·p(1−p)·(1 + (n−1)·overdispersion)`` — the same rho the candidacy test
+    uses — so a little technical variation between libraries, and some PCR
+    duplicates sharing a state, are not called biology.
+
+    * ``adjusted-chi2`` (default): Pearson's statistic with each sample
+      weighted by the inverse of that inflation, on ``k − 1`` df, over samples
+      with at least one read. Closed form.
+    * ``beta-binomial``: a likelihood-ratio test of ``rho <= overdispersion``,
+      robust to duplicates at shallow depth (0% false positives in the
+      screen's duplicate null against 2% for the adjusted chi-square), at a
+      cost of ~80 ms a site and some power.
+
+    ``V`` is Cramér's V of the plain table over samples with at least
+    ``min_sample_reads``: the effect, depth-free, which is what stops a
+    technical per-sample difference from splitting at depth (31% false
+    positives at rho 0.01 over 1,000 reads without it, 0% with V >= 0.3).
+    ``chi2_per_df`` is the adjusted statistic over its df, the run's own
+    dispersion when summed over sites (~1 when the null holds).
+    """
+    from scipy import stats
+
+    if test not in SAMPLE_TESTS:
+        raise ValueError(f"test must be one of {SAMPLE_TESTS}, got {test!r}")
+    x = np.asarray(x, dtype=np.float64)
+    n = np.asarray(n, dtype=np.float64)
+    live = n > 0
+    k = int(live.sum())
+    if k < 2:
+        return 1.0, 0.0, float("nan"), k
+    X, N = x[live], n[live]
+    if not 0.0 < X.sum() < N.sum():
+        return 1.0, 0.0, float("nan"), k
+    big = n >= float(min_sample_reads)
+    v_eff = 0.0
+    if int(big.sum()) >= 2:
+        xb, nb = x[big], n[big]
+        pb = xb.sum() / nb.sum()
+        if 0.0 < pb < 1.0:
+            chi_b = float((((xb - nb * pb) ** 2) / (nb * pb * (1.0 - pb))).sum())
+            v_eff = float(np.sqrt(chi_b / nb.sum()))
+    rho = float(max(overdispersion, 0.0))
+    wv = 1.0 / (1.0 + (N - 1.0) * rho)
+    pw = float((wv * X).sum() / (wv * N).sum())
+    if not 0.0 < pw < 1.0:
+        return 1.0, v_eff, float("nan"), k
+    stat = float((wv * (X - N * pw) ** 2 / (N * pw * (1.0 - pw))).sum())
+    df = k - 1
+    per_df = stat / df
+    if test == "adjusted-chi2":
+        p = float(stats.chi2.sf(stat, df))
+    else:
+        p = _beta_binomial_lrt(X, N, rho)
+    return p, v_eff, per_df, k
+
+
 def _reestimate(x, observed, labels, w, patterns):
     """Weighted per-column majority over each pattern's own members.
 
@@ -1173,8 +1284,10 @@ __all__ = [
     "dense_states",
     "phi_log_odds",
     "quasi_cliques",
+    "SAMPLE_TESTS",
     "read_states",
     "resolve_signature",
     "resolve_site",
+    "sample_heterogeneity",
     "site_minor",
 ]

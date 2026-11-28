@@ -100,3 +100,19 @@ def test_the_split_is_stable_not_remade_every_round(run) -> None:
     split: a split undone by the E-step would show as another single-site
     signature here."""
     assert _counter(run, 3, "n_signatures_single_site") == 0
+
+
+def test_the_minor_clusters_history_names_the_single_site_split(run) -> None:
+    from constellation.sequencing.transcriptome.cluster.denovo.em.results import (
+        split_history,
+    )
+
+    mem = pq.read_table(run / "cluster_membership.parquet").to_pylist()
+    counts: dict[int, int] = {}
+    for row in mem:
+        if row["read_id"].startswith("minor"):
+            counts[row["cluster_id"]] = counts.get(row["cluster_id"], 0) + 1
+    history = split_history(run, max(counts, key=counts.get)).to_pylist()
+    split = [h for h in history if h["split_kinds"]]
+    assert split and split[0]["round"] == 2 and split[0]["split_kinds"] == "single_site"
+    assert min(h["round"] for h in history) == 1

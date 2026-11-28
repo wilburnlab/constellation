@@ -241,6 +241,18 @@ def read_round_reads(rd: Path) -> pa.Table | None:
     return read_round_table(rd, "reads", MSTEP_READ_TABLE, ["template_id", "read_row"])
 
 
+def read_round_sample_sites(rd: Path) -> pa.Table | None:
+    """Lone sites the round's sample route tested, per sample (compact
+    evidence, since 2026-11-28)."""
+    from constellation.sequencing.transcriptome.cluster.denovo.em.evidence import (
+        MSTEP_SAMPLE_SITE_TABLE,
+    )
+
+    return read_round_table(
+        rd, "sample_sites", MSTEP_SAMPLE_SITE_TABLE, ["template_id", "site", "sample_id"]
+    )
+
+
 def read_round_membership(rd: Path) -> pa.Table:
     """A finished round's per-node read membership, in membership order."""
     rd = Path(rd)
@@ -307,6 +319,7 @@ __all__ = [
     "read_round_membership",
     "read_round_nodes",
     "read_round_reads",
+    "read_round_sample_sites",
     "read_round_table",
     "read_round_templates",
     "round_mstep_shards",

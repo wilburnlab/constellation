@@ -100,6 +100,10 @@ KERNEL_COUNTERS: tuple[str, ...] = (
     # Lone sites split on their own minor allele (the single-site route,
     # 2026-11-28; null before).
     "n_signatures_single_site",
+    # Lone sites split because their share differed between samples (the
+    # sample route), and lone sites it tested (2026-11-28; null before).
+    "n_signatures_sample",
+    "n_sample_sites_tested",
     # Signatures of one column whose partners were all taken by other
     # signatures: a split on one column that no single-site gate saw
     # (2026-11-28; null before).
@@ -128,6 +132,8 @@ KERNEL_COUNTERS_ADDED: frozenset[str] = frozenset(
         "n_signatures_homopolymer",
         "n_folded_homopolymer",
         "n_signatures_single_site",
+        "n_signatures_sample",
+        "n_sample_sites_tested",
     }
 )
 
@@ -149,6 +155,12 @@ MSTEP_TEMPLATE_TABLE: pa.Schema = pa.schema(
         # Nodes the template emitted, whatever the status.
         pa.field("n_nodes_emitted", pa.int32(), nullable=False),
         *(pa.field(name, pa.int64(), nullable=True) for name in KERNEL_COUNTERS),
+        # The kinds of the signatures it split on (`mstep.SIGNATURE_KINDS`),
+        # sorted and comma-joined; null when it emitted one node, and in
+        # rounds recorded before 2026-11-28. A cluster with a "sample"
+        # ancestor split is selection-biased for a genotype test
+        # (`results.split_history`).
+        pa.field("split_kinds", pa.string(), nullable=True),
     ],
     metadata={b"schema_name": b"EmMStepTemplateTable"},
 )
@@ -279,10 +291,37 @@ MSTEP_READ_TABLE: pa.Schema = pa.schema(
 )
 register_schema("EmMStepReadTable", MSTEP_READ_TABLE)
 
+#: One row per (lone site the sample route tested, sample observing it): the
+#: substrate for re-running the screen of tests on a whole run, and for
+#: re-testing a site under another grouping of samples
+#: (`scripts/screen-sample-tests.py`). Counts are per demux SAMPLE; the test
+#: on the row was run per UNIT (`sample_units`). Since 2026-11-28.
+MSTEP_SAMPLE_SITE_TABLE: pa.Schema = pa.schema(
+    [
+        pa.field("round", pa.int32(), nullable=False),
+        pa.field("template_id", pa.int64(), nullable=False),
+        # Ordinal of the site among the template's tested sites.
+        pa.field("site", pa.int32(), nullable=False),
+        pa.field("frame_cols", pa.list_(pa.int32()), nullable=False),
+        # `mstep.SITE_*`: substitution / indel / homopolymer.
+        pa.field("site_kind", pa.string(), nullable=False),
+        pa.field("sample_id", pa.int64(), nullable=False),
+        pa.field("n_minor", pa.float64(), nullable=False),
+        pa.field("n_total", pa.float64(), nullable=False),
+        pa.field("p_value", pa.float64(), nullable=False),
+        # Cramér's V over units with enough reads.
+        pa.field("effect", pa.float64(), nullable=False),
+        pa.field("chi2_per_df", pa.float64(), nullable=True),
+        pa.field("split", pa.bool_(), nullable=False),
+    ],
+    metadata={b"schema_name": b"EmMStepSampleSiteTable"},
+)
+register_schema("EmMStepSampleSiteTable", MSTEP_SAMPLE_SITE_TABLE)
+
 #: Output keys of the M-step worker that are always written.
 ACCOUNTING_KEYS: tuple[str, ...] = ("templates", "disagreements")
 #: ...and the compact evidence's.
-COMPACT_KEYS: tuple[str, ...] = ("columns", "covariance", "reads")
+COMPACT_KEYS: tuple[str, ...] = ("columns", "covariance", "reads", "sample_sites")
 EVIDENCE_MODES: tuple[str, ...] = ("compact", "none")
 
 
@@ -308,8 +347,35 @@ def empty_compact() -> dict[str, pa.Table]:
             "columns": MSTEP_COLUMN_TABLE.empty_table(),
             "covariance": MSTEP_COVARIANCE_TABLE.empty_table(),
             "reads": MSTEP_READ_TABLE.empty_table(),
+            "sample_sites": MSTEP_SAMPLE_SITE_TABLE.empty_table(),
         }
     return dict(_EMPTY_COMPACT)
+
+
+def _sample_site_rows(round_index: int, template_id: int, cols: np.ndarray, sites) -> pa.Table:
+    """``mstep/sample_sites`` rows of one template: each tested site, per sample."""
+    out: dict[str, list] = {f.name: [] for f in MSTEP_SAMPLE_SITE_TABLE}
+    for k, site in enumerate(sites):
+        frame_cols = cols[np.asarray(site["columns"], dtype=np.int64)].astype(int).tolist()
+        per_df = site["chi2_per_df"]
+        for sid, nm, nt in zip(
+            np.asarray(site["sample_id"]).tolist(),
+            np.asarray(site["n_minor"], dtype=np.float64).tolist(),
+            np.asarray(site["n_total"], dtype=np.float64).tolist(),
+        ):
+            out["round"].append(int(round_index))
+            out["template_id"].append(int(template_id))
+            out["site"].append(k)
+            out["frame_cols"].append(frame_cols)
+            out["site_kind"].append(site["kind"])
+            out["sample_id"].append(int(sid))
+            out["n_minor"].append(nm)
+            out["n_total"].append(nt)
+            out["p_value"].append(float(site["p"]))
+            out["effect"].append(float(site["effect"]))
+            out["chi2_per_df"].append(None if not np.isfinite(per_df) else float(per_df))
+            out["split"].append(bool(site["split"]))
+    return pa.table(out, schema=MSTEP_SAMPLE_SITE_TABLE)
 
 
 def _covariance_rows(round_index: int, template_id: int, cols: np.ndarray, graph) -> pa.Table:
@@ -448,6 +514,9 @@ def compact_evidence(
     )
     if graph is not None and (len(graph.edges) or graph.n_pairs_below_linkage):
         out["covariance"] = _covariance_rows(round_index, template_id, cols, graph)
+    sites = list(getattr(internals, "sample_sites", None) or [])
+    if sites:
+        out["sample_sites"] = _sample_site_rows(round_index, template_id, cols, sites)
     multi = [a for a in internals.assignments if np.asarray(a.patterns).shape[0] >= 2]
     if multi:
         m = int(np.asarray(member_pos).size)
@@ -503,6 +572,7 @@ class TemplateRecord:
     evidence_status: str = EVIDENCE_NONE
     n_nodes_emitted: int = 0
     counters: dict = field(default_factory=dict)
+    split_kinds: str | None = None
     #: ``{(class_code, run_len): (minor_sum, total_sum)}``.
     disagreements: dict = field(default_factory=dict)
 
@@ -532,6 +602,7 @@ def template_table(records: list[TemplateRecord]) -> pa.Table:
             None if r.counters.get(name) is None else int(r.counters[name])
             for r in records
         ]
+    cols["split_kinds"] = [r.split_kinds for r in records]
     return pa.table(cols, schema=MSTEP_TEMPLATE_TABLE)
 
 
@@ -557,6 +628,7 @@ __all__ = [
     "MSTEP_COLUMN_TABLE",
     "MSTEP_COVARIANCE_TABLE",
     "MSTEP_READ_TABLE",
+    "MSTEP_SAMPLE_SITE_TABLE",
     "compact_evidence",
     "empty_compact",
     "evidence_keys",

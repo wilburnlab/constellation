@@ -230,7 +230,16 @@ def index_round(round_dir: Path) -> RoundIndex:
             _INDEX_CACHE.move_to_end(key)
             return _INDEX_CACHE[key]
     shards: dict = {}
-    for k in (NODES_KEY, MEMBERSHIP_KEY, "templates", "disagreements", "columns", "covariance", "reads"):
+    for k in (
+        NODES_KEY,
+        MEMBERSHIP_KEY,
+        "templates",
+        "disagreements",
+        "columns",
+        "covariance",
+        "reads",
+        "sample_sites",
+    ):
         if (rd / MSTEP_DIR / k).exists():
             shards[k] = round_mstep_shards(rd, k)
         else:
@@ -590,6 +599,7 @@ def _verify_template(index: RoundIndex, rep: TemplateReplay) -> list[str]:
         "columns": ["frame_col"],
         "covariance": ["u_frame_col", "v_frame_col"],
         "reads": ["read_row"],
+        "sample_sites": ["site", "sample_id"],
     }
     evidence = rep.result.evidence or {}
     for key, sort in sorts.items():

@@ -168,6 +168,12 @@ class KernelInternals:
     #: related to the head of the node it folded into (``FOLD_SAME`` /
     #: ``FOLD_HOMOPOLYMER``), ``None`` for a head.
     fold_kind: list = field(default_factory=list)
+    #: Every lone site the sample route tested: dicts with its candidate
+    #: columns, kind, per-SAMPLE minor and observing weight (``sample_id``,
+    #: ``n_minor``, ``n_total``), the unit-level test (``p``, ``effect``,
+    #: ``chi2_per_df``) and whether it split. Kept per sample, not per unit,
+    #: so a grouping can be re-tested offline.
+    sample_sites: list = field(default_factory=list)
 
 
 #: What made a signature. ``clique``: a quasi-clique of two or more columns.
@@ -264,6 +270,26 @@ def _lone_sites(
             kind = SITE_INDEL
         out.append((m, kind))
     out.sort(key=lambda site_kind: int(site_kind[0][0]))
+    return out
+
+
+def _member_units(member_sample: np.ndarray, sample_units) -> np.ndarray:
+    """``(M,)`` the unit each member counts in for the sample route; ``-1``
+    for an unknown sample and for a sample its unit excludes (``"-"``).
+
+    ``sample_units`` are ``(sample_id, unit)`` pairs; a sample not listed is a
+    unit of its own; ``None`` makes every sample its own unit.
+    """
+    s = np.asarray(member_sample, dtype=np.int64)
+    if sample_units is None:
+        return np.where(s >= 0, s, -1)
+    names = sorted({u for _sid, u in sample_units if u != "-"})
+    index = {u: i for i, u in enumerate(names)}
+    of = {int(sid): (-1 if u == "-" else index[u]) for sid, u in sample_units}
+    out = np.full(s.shape[0], -1, dtype=np.int64)
+    base = len(names)
+    for sid in np.unique(s[s >= 0]).tolist():
+        out[s == sid] = of.get(int(sid), base + int(sid))
     return out
 
 
@@ -743,6 +769,101 @@ def pooled_node(
     return node
 
 
+def _sample_route(
+    internals,
+    states,
+    stats,
+    cand,
+    graph,
+    signatures,
+    assignments,
+    *,
+    is_gap,
+    hp_site,
+    member_sample,
+    sample_units,
+    test,
+    alpha,
+    min_effect,
+    overdispersion,
+    min_reads,
+    min_sample_reads,
+    min_frac,
+    homopolymer_min_run,
+    max_sites,
+) -> None:
+    """Split lone sites whose minor-allele share differs between samples.
+
+    The lone sites the frequency route did not take — homopolymer runs, and
+    substitutions or indels below its bar — are tested when their minor
+    pattern clears ``min_reads`` and ``min_frac``: per unit (an individual;
+    `_member_units`), the minor weight against the weight observing the site,
+    by `covariance.sample_heterogeneity`. A site splits (two-state, as the
+    frequency route) at ``p < alpha`` and ``V >= min_effect``; at most
+    ``max_sites``, strongest effect first. Every tested site is recorded per
+    sample in ``internals.sample_sites``. Nothing else in the M-step reads a
+    read's sample.
+    """
+    units = _member_units(member_sample, sample_units)
+    if np.unique(units[units >= 0]).size < 2:
+        return
+    w = np.asarray(states.weight, dtype=np.float64)
+    split_queue = []
+    for site_cols, kind in _lone_sites(
+        stats,
+        cand,
+        graph,
+        signatures,
+        internals.signature_kind,
+        homopolymer_min_run=homopolymer_min_run,
+    ):
+        gu = ~is_gap[site_cols] if hp_site is not None else None
+        minor, mass, depth = cv.site_minor(states, site_cols, gap_unobserved=gu)
+        if minor is None or depth <= 0 or mass < min_reads or mass / depth < min_frac:
+            continue
+        x = cv._site_states(states, site_cols, gu)
+        seen = (x != cv.UNOBSERVED).all(axis=1)
+        carries = seen & (x == minor[None, :]).all(axis=1)
+        ok_u = seen & (units >= 0)
+        n_units = int(units.max()) + 1 if (units >= 0).any() else 0
+        nu = np.bincount(units[ok_u], weights=w[ok_u], minlength=n_units)
+        xu = np.bincount(units[ok_u & carries], weights=w[ok_u & carries], minlength=n_units)
+        p, v_eff, per_df, k = cv.sample_heterogeneity(
+            xu, nu, test=test, overdispersion=overdispersion, min_sample_reads=min_sample_reads
+        )
+        split = k >= 2 and p < alpha and v_eff >= min_effect
+        samples = np.unique(member_sample[seen & (member_sample >= 0)])
+        n_total = np.array([w[seen & (member_sample == sid)].sum() for sid in samples])
+        n_minor = np.array([w[carries & (member_sample == sid)].sum() for sid in samples])
+        internals.sample_sites.append(
+            {
+                "columns": np.asarray(site_cols, dtype=np.int64),
+                "kind": kind,
+                "sample_id": samples.astype(np.int64),
+                "n_minor": n_minor,
+                "n_total": n_total,
+                "p": float(p),
+                "effect": float(v_eff),
+                "chi2_per_df": float(per_df),
+                "split": bool(split),
+            }
+        )
+        if split:
+            split_queue.append((v_eff, mass, site_cols, minor, gu, len(internals.sample_sites) - 1))
+    split_queue.sort(key=lambda c: (-c[0], -c[1], int(c[2][0])))
+    for site in internals.sample_sites:
+        site["split"] = False
+    for _v, _m, site_cols, minor, gu, at in split_queue[: max(0, int(max_sites))]:
+        internals.sample_sites[at]["split"] = True
+        assignments.append(
+            cv.resolve_site(states, site_cols, minor, eps=cand.eps[site_cols], gap_unobserved=gu)
+        )
+        signatures.append(np.asarray(site_cols, dtype=np.int32))
+        internals.signature_kind.append("sample")
+        internals.resolved.append(np.asarray(site_cols, dtype=np.int64))
+        internals.resolved_of.append(len(signatures) - 1)
+
+
 def refine_template_with_internals(
     frame: str,
     members: list[MemberSpec],
@@ -783,6 +904,15 @@ def refine_template_with_internals(
     single_site_min_reads: float = 20.0,
     single_site_indels: bool = False,
     single_site_max_sites: int = 3,
+    sample_splits: bool = True,
+    sample_split_test: str = "adjusted-chi2",
+    sample_split_alpha: float = 1e-4,
+    sample_split_min_effect: float = 0.3,
+    sample_split_overdispersion: float = 0.01,
+    sample_split_min_reads: float = 10.0,
+    sample_split_min_sample_reads: float = 5.0,
+    sample_split_min_frac: float = 0.05,
+    sample_units: tuple | None = None,
     member_sample: np.ndarray | None = None,
 ) -> tuple[list[RefinedTemplate], KernelInternals | None]:
     """:func:`refine_template`, also returning what it computed on the way.
@@ -968,6 +1098,32 @@ def refine_template_with_internals(
                 internals.signature_kind.append("single_site")
                 internals.resolved.append(np.asarray(site_cols, dtype=np.int64))
                 internals.resolved_of.append(len(signatures) - 1)
+        n_lone_signatures = internals.signature_kind.count("single_site")
+        if sample_splits and member_sample is not None and n_lone_signatures < int(
+            single_site_max_sites
+        ):
+            _sample_route(
+                internals,
+                states,
+                stats,
+                cand,
+                graph,
+                signatures,
+                assignments,
+                is_gap=is_gap,
+                hp_site=hp_site,
+                member_sample=np.asarray(member_sample, dtype=np.int64),
+                sample_units=sample_units,
+                test=sample_split_test,
+                alpha=sample_split_alpha,
+                min_effect=sample_split_min_effect,
+                overdispersion=sample_split_overdispersion,
+                min_reads=sample_split_min_reads,
+                min_sample_reads=sample_split_min_sample_reads,
+                min_frac=sample_split_min_frac,
+                homopolymer_min_run=homopolymer_min_run,
+                max_sites=int(single_site_max_sites) - n_lone_signatures,
+            )
         internals.states = states
         internals.graph = graph
         internals.signatures = signatures
@@ -979,6 +1135,8 @@ def refine_template_with_internals(
         "homopolymer_unresolved"
     )
     diag["n_signatures_single_site"] = internals.signature_kind.count("single_site")
+    diag["n_signatures_sample"] = internals.signature_kind.count("sample")
+    diag["n_sample_sites_tested"] = len(internals.sample_sites)
 
     # Only the columns that distinguish a node are declared on it.
     declared = (
@@ -1089,6 +1247,17 @@ def refine_template_with_internals(
     built = [_child(idx) for idx in idx_of]
     head = np.arange(len(built), dtype=np.int64)
     fold_kind: list = [None] * len(built)
+    # Children a sample-route split separated are never folded by the length
+    # rule: that split was made on purpose, on evidence the rule cannot see.
+    protected = None
+    sample_j = [
+        j
+        for j, k in enumerate(internals.resolved_of)
+        if internals.signature_kind[k] == "sample"
+    ]
+    if sample_j and len(built) > 1:
+        tup = keys[surv][order][:, sample_j]
+        protected = (tup[:, None, :] != tup[None, :, :]).any(axis=2)
     if (fold_same or not homopolymer_splits) and len(built) > 1:
         # Children that are the same, and — unless homopolymer splits are
         # allowed — children whose emitted sequences differ only in run
@@ -1102,6 +1271,7 @@ def refine_template_with_internals(
             short_tol_div=same_short_tol_div,
             same=fold_same,
             hp_min_run=None if homopolymer_splits else int(homopolymer_min_run),
+            protected=protected,
         )
     internals.fold_kind = fold_kind
     groups = [np.flatnonzero(head == g) for g in np.unique(head)]
@@ -1171,6 +1341,15 @@ def refine_template(
     single_site_min_reads: float = 20.0,
     single_site_indels: bool = False,
     single_site_max_sites: int = 3,
+    sample_splits: bool = True,
+    sample_split_test: str = "adjusted-chi2",
+    sample_split_alpha: float = 1e-4,
+    sample_split_min_effect: float = 0.3,
+    sample_split_overdispersion: float = 0.01,
+    sample_split_min_reads: float = 10.0,
+    sample_split_min_sample_reads: float = 5.0,
+    sample_split_min_frac: float = 0.05,
+    sample_units: tuple | None = None,
     member_sample: np.ndarray | None = None,
 ) -> list[RefinedTemplate]:
     """Refine one template into its state-tuple nodes.
@@ -1218,6 +1397,15 @@ def refine_template(
         single_site_min_reads=single_site_min_reads,
         single_site_indels=single_site_indels,
         single_site_max_sites=single_site_max_sites,
+        sample_splits=sample_splits,
+        sample_split_test=sample_split_test,
+        sample_split_alpha=sample_split_alpha,
+        sample_split_min_effect=sample_split_min_effect,
+        sample_split_overdispersion=sample_split_overdispersion,
+        sample_split_min_reads=sample_split_min_reads,
+        sample_split_min_sample_reads=sample_split_min_sample_reads,
+        sample_split_min_frac=sample_split_min_frac,
+        sample_units=sample_units,
         member_sample=member_sample,
     )
     return nodes

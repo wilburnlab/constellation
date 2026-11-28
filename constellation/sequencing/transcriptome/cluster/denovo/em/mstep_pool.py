@@ -234,6 +234,38 @@ class MStepParams:
     #: consensus, and the lone columns measured persist to round 12, so
     #: starting at 2 costs nothing.
     single_site_from_round: int = 2
+    #: The sample route (PI, 2026-11-28): a lone site the frequency route did
+    #: not take — a homopolymer run, or a substitution or indel below its bar
+    #: — splits when its minor allele's share differs between samples (mice)
+    #: beyond what one shared error rate explains: per-sample variation is
+    #: taken as biological. On by default; does nothing with fewer than two
+    #: samples. A cluster it splits is selection-biased for a later genotype
+    #: test, and is tagged (`signature_kind = "sample"`). Same round gate as
+    #: the frequency route. A run recorded before the field replays without.
+    sample_splits: bool = True
+    #: `covariance.SAMPLE_TESTS`; chosen by a screen of tests on em_261125
+    #: (docs/plans/em-split-evidence.md): a dispersion-adjusted chi-square,
+    #: or the PCR-duplicate-robust beta-binomial LRT.
+    sample_split_test: str = "adjusted-chi2"
+    #: p below this, and Cramér's V at least `sample_split_min_effect` over
+    #: samples with `sample_split_min_sample_reads`: on em_261125's sibling
+    #: pairs this kept Atp11b and Ccl27a and none of 618 homopolymer-error
+    #: pairs, and refused Spa17 (graded, V 0.22) and Tcp1 (V 0.04).
+    sample_split_alpha: float = 1e-4
+    sample_split_min_effect: float = 0.3
+    #: The between-sample dispersion the null tolerates (rho; the
+    #: candidacy test's value).
+    sample_split_overdispersion: float = 0.01
+    sample_split_min_reads: float = 10.0
+    sample_split_min_sample_reads: float = 5.0
+    #: Held above 1/(1 + support_ratio) by `EmParams`, as for the frequency
+    #: route: below it the E-step would hand the minority back.
+    sample_split_min_frac: float = 0.05
+    #: What counts as one individual for the test: ``(sample_id, unit)``
+    #: pairs, ``unit == "-"`` excluded from the test (its reads are still
+    #: clustered); a sample not listed is a unit of its own. ``None``: every
+    #: demux sample is a unit. Set from `--sample-units`.
+    sample_units: tuple | None = None
 
     def __post_init__(self) -> None:
         if not 0.0 <= float(self.min_linkage_phi) <= 1.0:
@@ -260,6 +292,34 @@ class MStepParams:
             value = getattr(self, name)
             if int(value) != value or int(value) < 1:
                 raise ValueError(f"{name} must be an integer >= 1, got {value!r}")
+        from constellation.sequencing.transcriptome.cluster.denovo.em.covariance import (
+            SAMPLE_TESTS,
+        )
+
+        if self.sample_split_test not in SAMPLE_TESTS:
+            raise ValueError(
+                f"sample_split_test must be one of {SAMPLE_TESTS}, "
+                f"got {self.sample_split_test!r}"
+            )
+        if not 0.0 < float(self.sample_split_alpha) < 1.0:
+            raise ValueError(
+                f"sample_split_alpha must be in (0, 1), got {self.sample_split_alpha!r}"
+            )
+        for name in ("sample_split_min_effect", "sample_split_overdispersion"):
+            if not 0.0 <= float(getattr(self, name)) < 1.0:
+                raise ValueError(f"{name} must be in [0, 1), got {getattr(self, name)!r}")
+        if not 0.0 <= float(self.sample_split_min_frac) <= 0.5:
+            raise ValueError(
+                f"sample_split_min_frac must be in [0, 0.5], got {self.sample_split_min_frac!r}"
+            )
+        if self.sample_units is not None:
+            units = tuple(
+                (int(sid), str(unit)) for sid, unit in self.sample_units
+            )
+            ids = [sid for sid, _ in units]
+            if len(set(ids)) != len(ids):
+                raise ValueError("sample_units lists a sample more than once")
+            object.__setattr__(self, "sample_units", tuple(sorted(units)))
 
     def effective(self, round_index: int) -> "MStepParams":
         """What round ``round_index``'s kernel actually runs under.
@@ -329,6 +389,15 @@ class MStepParams:
             "single_site_min_reads": self.single_site_min_reads,
             "single_site_indels": self.single_site_indels,
             "single_site_max_sites": self.single_site_max_sites,
+            "sample_splits": self.sample_splits,
+            "sample_split_test": self.sample_split_test,
+            "sample_split_alpha": self.sample_split_alpha,
+            "sample_split_min_effect": self.sample_split_min_effect,
+            "sample_split_overdispersion": self.sample_split_overdispersion,
+            "sample_split_min_reads": self.sample_split_min_reads,
+            "sample_split_min_sample_reads": self.sample_split_min_sample_reads,
+            "sample_split_min_frac": self.sample_split_min_frac,
+            "sample_units": self.sample_units,
         }
 
 
@@ -351,6 +420,21 @@ ROUND_GATED: tuple[tuple[str, tuple[str, ...], dict[str, Any]], ...] = (
         ),
         {"single_site_min_frac": 0.0},
     ),
+    (
+        "single_site_from_round",
+        (
+            "sample_splits",
+            "sample_split_test",
+            "sample_split_alpha",
+            "sample_split_min_effect",
+            "sample_split_overdispersion",
+            "sample_split_min_reads",
+            "sample_split_min_sample_reads",
+            "sample_split_min_frac",
+            "sample_units",
+        ),
+        {"sample_splits": False},
+    ),
 )
 
 #: How a recorded M-step record without a field reads: what the code did
@@ -371,6 +455,8 @@ MSTEP_LEGACY_DEFAULTS: dict[str, Any] = {
     "homopolymer_splits": True,
     # Before 2026-11-28: a site needed a covarying partner to split.
     "single_site_min_frac": 0.0,
+    # Before 2026-11-28: nothing read which sample a read came from.
+    "sample_splits": False,
 }
 
 
@@ -686,6 +772,20 @@ def _fallback_nodes(frame, members, template_id, params) -> tuple[list, str]:
     return [node], STATUS_FALLBACK_TEMPLATE
 
 
+def _split_kinds(internals, n_nodes: int) -> str | None:
+    """The kinds of the signatures a template split on, sorted and joined:
+    those whose read assignment has two or more patterns, when it emitted
+    more than one node."""
+    if internals is None or n_nodes < 2:
+        return None
+    kinds = {
+        internals.signature_kind[k]
+        for a, k in zip(internals.assignments, internals.resolved_of)
+        if np.asarray(a.patterns).shape[0] >= 2
+    }
+    return ",".join(sorted(kinds)) or None
+
+
 def _member_samples(rows: pa.Table, member_pos: np.ndarray) -> np.ndarray | None:
     """Each PWM member's ``sample_id`` (-1 where unknown), parallel to the
     members; ``None`` when the slice carries no sample column."""
@@ -777,6 +877,7 @@ def refine_one_template(
             record.status = STATUS_OK
             stats = nodes[0].stats or {}
             record.counters = {k: stats.get(k) for k in KERNEL_COUNTERS}
+            record.split_kinds = _split_kinds(internals, len(nodes))
             record.disagreements = dict(stats.get("disagreements") or {})
         except Exception as exc:  # noqa: BLE001 — one template never kills a unit
             if on_error == "raise":
