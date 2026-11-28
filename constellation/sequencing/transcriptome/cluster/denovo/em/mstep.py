@@ -151,6 +151,39 @@ class KernelInternals:
     #: the same (``fold_same``); otherwise one tuple per node.
     node_of_survivor: np.ndarray | None = None
     children: list = field(default_factory=list)
+    #: ``signature_kind[k]`` (:data:`SIGNATURE_KINDS`) for ``signatures[k]``.
+    signature_kind: list = field(default_factory=list)
+
+
+#: What made a signature. ``clique``: a quasi-clique of two or more columns.
+#: ``coverage_run``: a collapsed coverage run, kept by its own self-edge.
+#: ``leftover``: one column whose partners all went to other signatures, a
+#: split on one column that no single-site gate saw (recorded since
+#: 2026-11-28). The rest are added by the single-site and sample routes and
+#: by the homopolymer rule.
+SIGNATURE_KINDS = (
+    "clique",
+    "coverage_run",
+    "leftover",
+    "homopolymer_unresolved",
+    "single_site",
+    "sample",
+)
+
+
+def _signature_kinds(graph, signatures) -> list[str]:
+    """The kind of each ``quasi_cliques`` signature (see :data:`SIGNATURE_KINDS`)."""
+    edges = np.asarray(graph.edges, dtype=np.int64).reshape(-1, 2)
+    self_v = set(edges[edges[:, 0] == edges[:, 1], 0].tolist())
+    out = []
+    for s in signatures:
+        if len(s) >= 2:
+            out.append("clique")
+        elif int(s[0]) in self_v:
+            out.append("coverage_run")
+        else:
+            out.append("leftover")
+    return out
 
 
 def specs_from_assignments(
@@ -548,6 +581,7 @@ def refine_template_with_internals(
     same_tol_5p: int = 30,
     same_tol_3p: int = 30,
     same_short_tol_div: int = 10,
+    member_sample: np.ndarray | None = None,
 ) -> tuple[list[RefinedTemplate], KernelInternals | None]:
     """:func:`refine_template`, also returning what it computed on the way.
 
@@ -580,6 +614,9 @@ def refine_template_with_internals(
     once more on the pooled plan; the node's ``allele_string`` is its
     heaviest child's. Haplotype ids stay ordered by weight, and a template
     with no same children is emitted exactly as before.
+
+    ``member_sample`` (``(M,)`` int, -1 where unknown) is each member's
+    demux sample, parallel to ``members``. Only the sample route reads it.
     """
     if not members:
         return [], None
@@ -652,6 +689,7 @@ def refine_template_with_internals(
             sum_k2=graph.sum_k2,
         )
         signatures = cv.quasi_cliques(graph, gamma=gamma)
+        internals.signature_kind = _signature_kinds(graph, signatures)
         assignments = [
             cv.resolve_signature(
                 states, s, eps=cand.eps[s], a_min=a_min, max_patterns=max_nodes
@@ -663,6 +701,7 @@ def refine_template_with_internals(
         internals.signatures = signatures
         internals.assignments = assignments
     diag["n_signatures"] = len(signatures)
+    diag["n_signatures_leftover"] = internals.signature_kind.count("leftover")
 
     declared = (
         np.concatenate([cand.columns[s] for s in signatures])
@@ -834,6 +873,7 @@ def refine_template(
     same_tol_5p: int = 30,
     same_tol_3p: int = 30,
     same_short_tol_div: int = 10,
+    member_sample: np.ndarray | None = None,
 ) -> list[RefinedTemplate]:
     """Refine one template into its state-tuple nodes.
 
@@ -871,11 +911,13 @@ def refine_template(
         same_tol_5p=same_tol_5p,
         same_tol_3p=same_tol_3p,
         same_short_tol_div=same_short_tol_div,
+        member_sample=member_sample,
     )
     return nodes
 
 
 __all__ = [
+    "SIGNATURE_KINDS",
     "KernelInternals",
     "RefinedTemplate",
     "pooled_node",

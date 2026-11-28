@@ -82,10 +82,12 @@ from constellation.sequencing.transcriptome.cluster.denovo.em.mstep_pool import 
     NODE_MEMBERSHIP_TABLE,
     REFINED_NODE_TABLE,
     MStepParams,
+    UnknownMStepFields,
     in_membership_order,
     in_node_order,
     iter_unit_batches,
     mstep_output_keys,
+    mstep_params_from_record,
     mstep_worker,
     plan_mstep_units,
     sort_assignments_by_template,
@@ -544,6 +546,10 @@ def _loop(corpus, reads, output_dir, demux_dir, params, resume, report, log) -> 
         _check_seed_stamp(output_dir / "seed", params, log)
     _check_estep_stamp(rounds_dir, params, resume)
     _check_merge_state(rounds_dir, params, resume)
+    # A finalize-only resume (--rounds 0) runs no round's M-step: the final
+    # stage runs under the invoking command and records it
+    # (final_params.json), as designed.
+    _check_mstep_state(rounds_dir, params, resume and params.rounds > 0)
 
     if resume and params.rounds == 0:
         # Finalize only: every round the run owes is done, the final stage
@@ -1483,6 +1489,57 @@ ROUND_PARAMS_VERSION = 1
 #: ``Generator.choice`` (the M-step's member subsample) is not promised
 #: stable across releases, and the kernels are numpy / edlib throughout.
 _RECORDED_LIBRARIES = ("numpy", "scipy", "pyarrow", "edlib")
+
+
+def _check_mstep_state(rounds_dir: Path, params: EmParams, resume: bool) -> None:
+    """Refuse a resume whose M-step would split templates under other rules.
+
+    Each finished round's ``params.json`` records the M-step it ran. A
+    resume continues that run, so the rules that decided which templates
+    split must be the ones it ran under; otherwise the rounds disagree about
+    what a split needs while the manifest records one of them. Compared per
+    round, on what that round actually used (``MStepParams.semantic``): an
+    annotation floor may change, and a route the round had not switched on
+    yet used none of its settings, so a run copied after round 1 may resume
+    under others. A field a record lacks reads as the code before it did
+    (``mstep_pool.MSTEP_LEGACY_DEFAULTS``, the map replay uses). A round
+    recorded before ``params.json`` existed is not compared. Not called for
+    a finalize-only resume, which runs no round.
+    """
+    if not resume or not rounds_dir.is_dir():
+        return
+    for marker in sorted(rounds_dir.glob(f"r*/{_SUCCESS}")):
+        rd = marker.parent
+        path = rd / ROUND_PARAMS
+        try:
+            r = int(rd.name[1:])
+        except ValueError:
+            continue
+        if not path.exists():
+            continue
+        recorded = json.loads(path.read_text()).get("params", {}).get("mstep")
+        if recorded is None:
+            continue
+        try:
+            have = mstep_params_from_record(recorded).semantic(r)
+        except UnknownMStepFields as exc:
+            raise ValueError(
+                f"--resume would continue {rounds_dir.parent}: round {r}'s "
+                f"M-step record cannot be read by this code ({exc}). Choose "
+                f"another --output-dir."
+            ) from None
+        want = params.mstep.semantic(r)
+        differ = sorted(k for k in set(have) | set(want) if have.get(k) != want.get(k))
+        if differ:
+            shown = ", ".join(
+                f"{k} = {have.get(k)!r} (now {want.get(k)!r})" for k in differ
+            )
+            raise ValueError(
+                f"--resume would continue {rounds_dir.parent}, whose round {r} "
+                f"ran the M-step with {shown}. The rounds would split templates "
+                f"under different rules while the manifest records one. Choose "
+                f"another --output-dir, or restore the original values."
+            )
 
 
 def _round_params_record(params: EmParams, corpus_digest: str) -> dict:

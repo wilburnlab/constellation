@@ -546,3 +546,35 @@ def test_pattern_penalty_is_the_annealing_knob():
     assert resolve_signature(st, cols, eps=eps).patterns.shape[0] == 2
     strict = resolve_signature(st, cols, eps=eps, pattern_penalty=500.0)
     assert strict.patterns.shape[0] == 1, "a heavy penalty refuses to split"
+
+
+# ── effect sizes on the graph, and what made a signature (2026-11-28) ──
+
+
+def test_phi_is_computed_once_on_the_graph_from_the_edge_tables():
+    from constellation.sequencing.transcriptome.cluster.denovo.em.covariance import (
+        phi_log_odds,
+    )
+
+    rows = [[(0, 2), (1, 2)]] * 20 + [[]] * 80
+    g = covariance_graph(_states(rows, 2), _cand(2))
+    assert g.n_significant == 1
+    phi, lor = phi_log_odds(g.edge_n11, g.edge_n1x, g.edge_nx1, g.edge_n)
+    assert np.array_equal(g.edge_phi, phi) and np.array_equal(g.edge_log_odds, lor)
+    assert g.edge_phi[0] == pytest.approx(1.0)
+
+
+def test_a_star_leaves_leftover_single_column_signatures():
+    """quasi_cliques emits a retained column as a singleton when its partners
+    were taken: a split on one column that no single-site gate saw. Recorded
+    as such, not as a clique."""
+    from constellation.sequencing.transcriptome.cluster.denovo.em.mstep import (
+        _signature_kinds,
+    )
+
+    g = _graph(4, [(0, 1), (0, 2), (0, 3)])
+    sigs = quasi_cliques(g)
+    kinds = _signature_kinds(g, sigs)
+    assert sorted(kinds) == ["clique", "leftover", "leftover"]
+    self_g = _graph(2, [(0, 0), (0, 1)])
+    assert _signature_kinds(self_g, [np.array([0], np.int32)]) == ["coverage_run"]

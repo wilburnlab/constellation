@@ -86,6 +86,10 @@ KERNEL_COUNTERS: tuple[str, ...] = (
     "n_columns_dropped",
     "sum_k2",
     "n_signatures",
+    # Signatures of one column whose partners were all taken by other
+    # signatures: a split on one column that no single-site gate saw
+    # (2026-11-28; null before).
+    "n_signatures_leftover",
     "n_tuples_observed",
     "n_nodes",
     # Surviving tuples folded into another because their children were the
@@ -98,7 +102,7 @@ KERNEL_COUNTERS: tuple[str, ...] = (
 #: null for any other counter means the kernel did not get that far, which
 #: a replay must agree with.
 KERNEL_COUNTERS_ADDED: frozenset[str] = frozenset(
-    {"n_excluded_extension", "n_folded_same"}
+    {"n_excluded_extension", "n_folded_same", "n_signatures_leftover"}
 )
 
 MSTEP_TEMPLATE_TABLE: pa.Schema = pa.schema(
@@ -179,6 +183,9 @@ MSTEP_COLUMN_TABLE: pa.Schema = pa.schema(
         pa.field("budget_kept", pa.bool_(), nullable=False),
         # Index of the signature (quasi-clique) it belongs to, -1 for none.
         pa.field("signature", pa.int32(), nullable=False),
+        # What kind of signature that is (2026-11-28; null for no signature,
+        # and in rounds recorded before): `mstep.SIGNATURE_KINDS`.
+        pa.field("signature_kind", pa.string(), nullable=True),
     ],
     metadata={b"schema_name": b"EmMStepColumnTable"},
 )
@@ -268,17 +275,6 @@ def empty_compact() -> dict[str, pa.Table]:
     return dict(_EMPTY_COMPACT)
 
 
-def _phi_log_odds(n11, n1x, nx1, n):
-    n10 = n1x - n11
-    n01 = nx1 - n11
-    n00 = n - n1x - nx1 + n11
-    with np.errstate(invalid="ignore", divide="ignore"):
-        den = np.sqrt(n1x * (n - n1x) * nx1 * (n - nx1))
-        phi = np.where(den > 0, (n11 * n00 - n10 * n01) / den, np.nan)
-        lor = np.log(((n11 + 0.5) * (n00 + 0.5)) / ((n10 + 0.5) * (n01 + 0.5)))
-    return phi, lor
-
-
 def _nullable(values: np.ndarray, kind) -> pa.Array:
     values = np.asarray(values, dtype=np.float64)
     return pa.array(values, type=kind, mask=~np.isfinite(values))
@@ -307,8 +303,14 @@ def compact_evidence(
     cols = np.asarray(cand.columns, dtype=np.int64)
     tof = np.asarray(pooled.template_of_frame, dtype=np.int64)
     signature = np.full(v, -1, dtype=np.int32)
+    kind_of: list[str | None] = [None] * v
+    kinds = list(getattr(internals, "signature_kind", None) or [])
     for k, members in enumerate(internals.signatures):
-        signature[np.asarray(members, dtype=np.int64)] = k
+        at = np.asarray(members, dtype=np.int64)
+        signature[at] = k
+        if k < len(kinds):
+            for c in at.tolist():
+                kind_of[c] = kinds[k]
     keep = (
         np.asarray(graph.keep, dtype=bool) if graph is not None else np.zeros(v, bool)
     )
@@ -343,6 +345,7 @@ def compact_evidence(
             "kept": pa.array(keep),
             "budget_kept": pa.array(budget),
             "signature": pa.array(signature),
+            "signature_kind": pa.array(kind_of, type=pa.string()),
         },
         schema=MSTEP_COLUMN_TABLE,
     )
@@ -355,7 +358,14 @@ def compact_evidence(
             else np.full(e, np.nan)
             for a in (graph.edge_n11, graph.edge_n1x, graph.edge_nx1, graph.edge_n)
         ]
-        phi, lor = _phi_log_odds(*counts)
+        phi = np.asarray(graph.edge_phi, dtype=np.float64)
+        lor = np.asarray(graph.edge_log_odds, dtype=np.float64)
+        if phi.size != e or lor.size != e:  # a graph built by hand
+            from constellation.sequencing.transcriptome.cluster.denovo.em.covariance import (
+                phi_log_odds,
+            )
+
+            phi, lor = phi_log_odds(*counts)
         out["covariance"] = pa.table(
             {
                 "round": pa.array(np.full(e, round_index, np.int32)),

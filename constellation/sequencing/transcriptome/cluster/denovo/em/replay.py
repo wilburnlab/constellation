@@ -27,7 +27,6 @@ consensus and is replayed as that node, with the absorbed reads listed.
 
 from __future__ import annotations
 
-import dataclasses
 import json
 import math
 import threading
@@ -40,12 +39,16 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
-#: Assignment columns a replay reads: the worker's, and the E-step's own
-#: account of each read, which the support view shows beside it.
-WORKER_COLUMNS = ("template_row", "read_row", "cigar", "t_start", "q_start", "weight")
+from constellation.sequencing.transcriptome.cluster.denovo.em.mstep_pool import (
+    MSTEP_WORKER_COLUMNS,
+)
+
+#: Assignment columns a replay reads: the worker's (one list, the M-step's
+#: own), and the E-step's account of each read, which the support view shows
+#: beside it.
+WORKER_COLUMNS = MSTEP_WORKER_COLUMNS
 DISPLAY_COLUMNS = (
     "read_id",
-    "sample_id",
     "identity",
     "aligned_len",
     "as_score",
@@ -124,7 +127,7 @@ def _read_rows(loc: AssignmentLocator, global_rows: np.ndarray) -> pa.Table:
     for f in np.unique(file_of).tolist():
         path = loc.files[f]
         names = set(pq.read_schema(path).names)
-        cols = [c for c in (*WORKER_COLUMNS, *DISPLAY_COLUMNS) if c in names]
+        cols = [c for c in dict.fromkeys((*WORKER_COLUMNS, *DISPLAY_COLUMNS)) if c in names]
         local = global_rows[file_of == f] - loc.offsets[f]
         pieces.append(pq.read_table(path, columns=cols).take(pa.array(local)))
     if not pieces:
@@ -324,23 +327,21 @@ def final_params(run_dir: Path, round_index: int):
 
 
 def _mstep_params(d: dict, cls):
-    known = {f.name for f in dataclasses.fields(cls)}
-    if "node_extent" in known and "node_extent" not in d:
-        # Recorded before 2026-11-20: a node was every column its reads covered.
-        d = {**d, "node_extent": "union"}
-    if "candidate_extensions" in known and "candidate_extensions" not in d:
-        # Recorded before 2026-11-24: terminal extension columns were candidates.
-        d = {**d, "candidate_extensions": True}
-    if "fold_same" in known and "fold_same" not in d:
-        # Recorded before 2026-11-24: children were emitted however alike.
-        d = {**d, "fold_same": False}
-    unknown = sorted(set(d) - known)
-    if unknown:
-        raise ReplayError(
-            f"the run's M-step parameters name fields this code does not have "
-            f"({unknown}): it was made by a different M-step"
-        )
-    return cls(**{k: v for k, v in d.items() if k in known})
+    """``cls`` from a recorded ``mstep`` dict, a field the record lacks read as
+    the code before it did (``mstep_pool.MSTEP_LEGACY_DEFAULTS``, shared with
+    the resume check)."""
+    from constellation.sequencing.transcriptome.cluster.denovo.em.mstep_pool import (
+        MStepParams,
+        UnknownMStepFields,
+        mstep_params_from_record,
+    )
+
+    if cls is not MStepParams:
+        raise TypeError(f"_mstep_params reads MStepParams records, not {cls!r}")
+    try:
+        return mstep_params_from_record(d)
+    except UnknownMStepFields as exc:
+        raise ReplayError(str(exc)) from None
 
 
 # ── one template ──────────────────────────────────────────────────────

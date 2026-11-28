@@ -392,3 +392,64 @@ def test_nodes_and_membership_are_put_in_their_own_order():
         )
     ) == sorted(members)
     assert in_membership_order(NODE_MEMBERSHIP_TABLE.empty_table()).num_rows == 0
+
+
+# ── what a round ran under (2026-11-28) ───────────────────────────────
+
+
+def test_a_record_without_a_field_reads_as_the_code_before_it():
+    from dataclasses import asdict
+
+    from constellation.sequencing.transcriptome.cluster.denovo.em.mstep_pool import (
+        MSTEP_LEGACY_DEFAULTS,
+        MStepParams,
+        UnknownMStepFields,
+        mstep_params_from_record,
+    )
+
+    rec = asdict(MStepParams())
+    for name in MSTEP_LEGACY_DEFAULTS:
+        rec.pop(name)
+    old = mstep_params_from_record(rec)
+    for name, before in MSTEP_LEGACY_DEFAULTS.items():
+        assert getattr(old, name) == before
+    assert mstep_params_from_record(asdict(MStepParams())) == MStepParams()
+    with pytest.raises(UnknownMStepFields):
+        mstep_params_from_record({**asdict(MStepParams()), "not_a_field": 1})
+
+
+def test_the_orf_floor_is_not_semantic_and_every_kernel_knob_is():
+    from constellation.sequencing.transcriptome.cluster.denovo.em.mstep_pool import (
+        MStepParams,
+    )
+
+    p = MStepParams()
+    sem = p.semantic(1)
+    assert "min_aa_length" not in sem
+    assert set(p.kernel_kwargs()) - {"min_aa_length"} <= set(sem)
+    assert p.effective(1) == p
+
+
+def test_member_samples_run_parallel_to_the_sampled_members():
+    """The cap samples members; each member's sample must be its own read's."""
+    from constellation.sequencing.transcriptome.cluster.denovo.em.mstep_pool import (
+        _member_samples,
+        member_specs,
+    )
+
+    class _Reads:
+        def take_sequences(self, rows):
+            return ["ACGT" * 25 for _ in rows]
+
+    rows = [(i, 0, "100=", 0, 0, 1.0) for i in range(50)]
+    table = _assignments(rows)
+    sample = np.arange(50, dtype=np.int64) % 7
+    table = table.set_column(
+        table.schema.get_field_index("sample_id"), "sample_id", pa.array(sample)
+    )
+    members, read_row, _frac, pos = member_specs(table, _Reads(), max_members=20, seed=3)
+    got = _member_samples(table, pos)
+    assert got.shape == (len(members),)
+    assert np.array_equal(got, sample[read_row])
+    no_col = table.drop_columns(["sample_id"])
+    assert _member_samples(no_col, pos) is None

@@ -110,6 +110,33 @@ class CovarianceGraph:
     edge_n: np.ndarray = field(default_factory=lambda: np.zeros(0))
     # (V,) False where the budget dropped the column from the pass.
     budget_kept: np.ndarray | None = None
+    # Effect sizes of each edge's 2x2, edge-aligned (NaN on a self-edge):
+    # the phi coefficient, signed (+ co-occurring, - exclusive), and the
+    # Haldane-corrected log odds ratio. Computed here, once, by
+    # :func:`phi_log_odds`; the evidence tables read them.
+    edge_phi: np.ndarray = field(default_factory=lambda: np.zeros(0))
+    edge_log_odds: np.ndarray = field(default_factory=lambda: np.zeros(0))
+
+
+def phi_log_odds(
+    n11: np.ndarray, n1x: np.ndarray, nx1: np.ndarray, n: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """``(phi, log_odds)`` of many weighted 2x2 tables.
+
+    ``n11`` co-observed non-major at both columns, ``n1x`` / ``nx1`` non-major
+    at each, ``n`` the weight observing both. ``phi`` is the signed phi
+    coefficient (NaN where a margin is empty); the log odds ratio is
+    Haldane-corrected (0.5 in every cell). A p-value conflates depth with
+    association; these are the effect sizes.
+    """
+    n10 = n1x - n11
+    n01 = nx1 - n11
+    n00 = n - n1x - nx1 + n11
+    with np.errstate(invalid="ignore", divide="ignore"):
+        den = np.sqrt(n1x * (n - n1x) * nx1 * (n - nx1))
+        phi = np.where(den > 0, (n11 * n00 - n10 * n01) / den, np.nan)
+        lor = np.log(((n11 + 0.5) * (n00 + 0.5)) / ((n10 + 0.5) * (n01 + 0.5)))
+    return phi, lor
 
 
 def read_states(events, cand: CandidateSet, weight: np.ndarray) -> ReadStates:
@@ -591,6 +618,7 @@ def covariance_graph(
         col = np.full(hit.size, np.nan, dtype=np.float64)
         col[pair] = np.asarray(full[seen], dtype=np.float64)[hit[pair]]
         counts.append(col)
+    phi, lor = phi_log_odds(*counts)
     return CovarianceGraph(
         edges=np.stack([eu[hit], ev[hit]], axis=1),
         p_value=p[sig],
@@ -606,6 +634,8 @@ def covariance_graph(
         edge_nx1=counts[2],
         edge_n=counts[3],
         budget_kept=column_mask.copy(),
+        edge_phi=phi,
+        edge_log_odds=lor,
     )
 
 
@@ -969,6 +999,7 @@ __all__ = [
     "ReadStates",
     "covariance_graph",
     "dense_states",
+    "phi_log_odds",
     "quasi_cliques",
     "read_states",
     "resolve_signature",
