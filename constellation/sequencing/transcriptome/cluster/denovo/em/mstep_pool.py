@@ -196,6 +196,20 @@ class MStepParams:
     #: recorded before the field replays with 0.
     min_linkage_phi: float = 0.5
     depletion_max_ratio: float = 0.25
+    #: Allow a homopolymer length difference, on its own, to separate two
+    #: nodes. Off (2026-11-28, ledger #84): homopolymer-only splits were 44% of
+    #: every round's splits from round 2 on and made 862 frameshifted
+    #: satellites; per-site homopolymer error runs at 2-25% and no run-length
+    #: curve captures it. Off means a signature's homopolymer columns never
+    #: distinguish a pattern, a signature of nothing else is not resolved, a
+    #: gap at a substitution column is unobserved, and children differing
+    #: only in run length are one node (`mstep.refine_template_with_internals`).
+    #: A run recorded before the field replays with it on.
+    homopolymer_splits: bool = False
+    #: A gap column in a context run at least this long is a homopolymer-
+    #: length column for that rule (and for the sequence comparison of
+    #: children). Not the error model's class: is_hp and epsilon are unchanged.
+    homopolymer_min_run: int = 2
 
     def __post_init__(self) -> None:
         if not 0.0 <= float(self.min_linkage_phi) <= 1.0:
@@ -205,6 +219,10 @@ class MStepParams:
         if not 0.0 <= float(self.depletion_max_ratio) <= 1.0:
             raise ValueError(
                 f"depletion_max_ratio must be in [0, 1], got {self.depletion_max_ratio!r}"
+            )
+        if int(self.homopolymer_min_run) < 2 or int(self.homopolymer_min_run) != self.homopolymer_min_run:
+            raise ValueError(
+                f"homopolymer_min_run must be an integer >= 2, got {self.homopolymer_min_run!r}"
             )
 
     def effective(self, round_index: int) -> "MStepParams":
@@ -269,6 +287,8 @@ class MStepParams:
             "homopolymer_one_site": self.homopolymer_one_site,
             "min_linkage_phi": self.min_linkage_phi,
             "depletion_max_ratio": self.depletion_max_ratio,
+            "homopolymer_splits": self.homopolymer_splits,
+            "homopolymer_min_run": self.homopolymer_min_run,
         }
 
 
@@ -296,6 +316,8 @@ MSTEP_LEGACY_DEFAULTS: dict[str, Any] = {
     "homopolymer_one_site": False,
     # Before 2026-11-28: an edge needed only a BH-significant p-value.
     "min_linkage_phi": 0.0,
+    # Before 2026-11-28: a homopolymer length difference could split alone.
+    "homopolymer_splits": True,
 }
 
 

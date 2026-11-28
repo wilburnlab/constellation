@@ -91,7 +91,12 @@ KERNEL_COUNTERS: tuple[str, ...] = (
     "n_retained",
     "n_columns_dropped",
     "sum_k2",
+    # Signatures RESOLVED into patterns (since 2026-11-28 a signature of
+    # homopolymer columns alone is not; before, every signature was).
     "n_signatures",
+    # Signatures of homopolymer-length columns only, not resolved
+    # (2026-11-28; null before).
+    "n_signatures_homopolymer",
     # Signatures of one column whose partners were all taken by other
     # signatures: a split on one column that no single-site gate saw
     # (2026-11-28; null before).
@@ -101,6 +106,9 @@ KERNEL_COUNTERS: tuple[str, ...] = (
     # Surviving tuples folded into another because their children were the
     # same (2026-11-24); `n_nodes` counts after the fold. Null before.
     "n_folded_same",
+    # ...because their children differed only in homopolymer run length
+    # (2026-11-28; null before).
+    "n_folded_homopolymer",
 )
 
 #: Counters added after runs had been recorded without them. A stored null
@@ -114,6 +122,8 @@ KERNEL_COUNTERS_ADDED: frozenset[str] = frozenset(
         "n_signatures_leftover",
         "n_pairs_same_site",
         "n_pairs_below_linkage",
+        "n_signatures_homopolymer",
+        "n_folded_homopolymer",
     }
 )
 
@@ -198,6 +208,10 @@ MSTEP_COLUMN_TABLE: pa.Schema = pa.schema(
         # What kind of signature that is (2026-11-28; null for no signature,
         # and in rounds recorded before): `mstep.SIGNATURE_KINDS`.
         pa.field("signature_kind", pa.string(), nullable=True),
+        # The column distinguished the signature's patterns (2026-11-28): a
+        # homopolymer-length column rides in its signature without. Null for
+        # no signature, and in rounds recorded before.
+        pa.field("resolving", pa.bool_(), nullable=True),
     ],
     metadata={b"schema_name": b"EmMStepColumnTable"},
 )
@@ -385,6 +399,10 @@ def compact_evidence(
         if k < len(kinds):
             for c in at.tolist():
                 kind_of[c] = kinds[k]
+    resolving: list[bool | None] = [None if s < 0 else False for s in signature.tolist()]
+    for res in getattr(internals, "resolved", None) or []:
+        for c in np.asarray(res, dtype=np.int64).tolist():
+            resolving[c] = True
     keep = (
         np.asarray(graph.keep, dtype=bool) if graph is not None else np.zeros(v, bool)
     )
@@ -420,6 +438,7 @@ def compact_evidence(
             "budget_kept": pa.array(budget),
             "signature": pa.array(signature),
             "signature_kind": pa.array(kind_of, type=pa.string()),
+            "resolving": pa.array(resolving, type=pa.bool_()),
         },
         schema=MSTEP_COLUMN_TABLE,
     )

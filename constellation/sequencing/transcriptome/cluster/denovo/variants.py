@@ -79,6 +79,56 @@ def homopolymer_runs(codes: np.ndarray) -> np.ndarray:
 _homopolymer_runs = homopolymer_runs
 
 
+def _run_length_encode(seq: str) -> tuple[np.ndarray, np.ndarray]:
+    """``(letters, lengths)`` of ``seq``'s homopolymer runs, as uint8 / int64."""
+    arr = np.frombuffer(seq.encode("ascii"), dtype=np.uint8)
+    if arr.size == 0:
+        return arr, np.zeros(0, dtype=np.int64)
+    starts = np.flatnonzero(np.concatenate([[True], arr[1:] != arr[:-1]]))
+    lengths = np.diff(np.concatenate([starts, [arr.size]])).astype(np.int64)
+    return arr[starts], lengths
+
+
+def homopolymer_equivalent(a: str, b: str, *, min_run: int = 2) -> int | None:
+    """How many homopolymer-length changes turn ``a`` into ``b``, or ``None``
+    when they differ in anything else.
+
+    ``a`` and ``b`` must cover the same region: both cut at the same column
+    at each end (the M-step cuts two children of one column plan at their
+    shared span). Nothing is aligned, so the answer does not depend on where
+    an aligner placed an indel within a run. The two differ only in
+    homopolymer length when:
+
+    * their run-length encodings have the same letters — a substitution, or
+      a base of a new letter inserted or deleted, changes the letters;
+    * every run whose length differs is at least ``min_run`` long in one of
+      the two (with 2, A -> AA is a length change; a base out of nothing in a
+      new place is not);
+    * no two neighbouring runs change length in opposite directions.
+      GGGAA / GGAAA is one substitution at the boundary (~1.5e-3 a base for
+      nanopore cDNA) far more often than two length errors (~1e-4), so it is
+      not a homopolymer-only difference. Same-direction changes in
+      neighbouring runs (GGGAA / GGGGAAA) are two length changes.
+
+    Returns the total length change (``sum |delta|``), 0 for identical
+    strings.
+    """
+    if a == b:
+        return 0
+    la, na = _run_length_encode(a)
+    lb, nb = _run_length_encode(b)
+    if la.shape != lb.shape or not np.array_equal(la, lb):
+        return None
+    delta = nb - na
+    changed = delta != 0
+    if not (np.maximum(na, nb)[changed] >= int(min_run)).all():
+        return None
+    sign = np.sign(delta)
+    if sign.size > 1 and (sign[:-1] * sign[1:] < 0).any():
+        return None
+    return int(np.abs(delta).sum())
+
+
 def survival(
     a: np.ndarray, n: np.ndarray, eps: np.ndarray, overdispersion: float = 0.0
 ) -> np.ndarray:
@@ -530,4 +580,5 @@ __all__ = [
     "benjamini_hochberg",
     "survival",
     "homopolymer_runs",
+    "homopolymer_equivalent",
 ]

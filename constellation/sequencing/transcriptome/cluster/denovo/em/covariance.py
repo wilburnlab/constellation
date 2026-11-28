@@ -57,6 +57,7 @@ from constellation.sequencing.transcriptome.cluster.denovo.variants import (
 #: Read-state alphabet. ``MAJOR`` is the implicit default and never stored.
 MAJOR = 0
 #: A base or gap allele ``a ∈ [0, 4]`` is stored as ``a + 1``.
+GAP_STATE = 5  # the gap allele, stored as 4 + 1
 UNCOVERED = 6  # observed *as* a state, at coverage columns only
 UNOBSERVED = -1  # missing data: contributes exactly 0 to every score
 
@@ -930,8 +931,16 @@ def resolve_signature(
     max_patterns: int = 8,
     n_rounds: int = 3,
     pattern_penalty: float = 1.0,
+    gap_unobserved: np.ndarray | None = None,
 ) -> Assignment:
     """Assign every read to one pattern of ``columns`` by likelihood.
+
+    ``gap_unobserved`` (``(S,)`` bool, optional) marks columns where a read's
+    GAP state says nothing: a deletion aligned at a substitution column
+    neither carries the minor base nor the major one, and is read as an N
+    is — unobserved, contributing 0 to every pattern. Without it the gap is
+    a third state, and a few percent of deletion errors there (a hotspot
+    beside a homopolymer) grow a third pattern of their own (2026-11-28).
 
     For read ``r`` and pattern ``P_j``, summed over the columns ``r``
     **observes**::
@@ -977,6 +986,14 @@ def resolve_signature(
     """
     cols = np.asarray(columns, dtype=np.int64)
     x = dense_states(states, cols)
+    if gap_unobserved is not None:
+        gu = np.asarray(gap_unobserved, dtype=bool)
+        if gu.shape != cols.shape:
+            raise ValueError("gap_unobserved must have one value per column")
+        if gu.any():
+            sub = x[:, gu]
+            sub[sub == GAP_STATE] = UNOBSERVED
+            x[:, gu] = sub
     w = states.weight
     eps = np.clip(np.asarray(eps, dtype=np.float64), 1e-9, 0.5 - 1e-9)
     wc = np.log((1.0 - eps) / eps)
@@ -1077,6 +1094,7 @@ def _reestimate_loop(x, observed, labels, w, patterns):
 
 
 __all__ = [
+    "GAP_STATE",
     "MAJOR",
     "UNCOVERED",
     "UNOBSERVED",

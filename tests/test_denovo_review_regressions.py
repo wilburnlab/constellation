@@ -151,7 +151,9 @@ def test_declared_variants_are_mapped_into_each_child_consensus():
     full, short, body = _split_fixture(rng)
     members = [_spec(short, short, i) for i in range(75)]
     members += [_spec(short, full, 75 + i) for i in range(25)]
-    nodes = refine_template(short, members, min_node_reads=3)
+    # The mapping under test is the same whatever distinguishes the nodes;
+    # pinned under the rule it was written for, where both insertions do.
+    nodes = refine_template(short, members, min_node_reads=3, homopolymer_splits=True)
     assert len(nodes) == 2
     by_reads = {n.n_reads: n for n in nodes}
     major, minor = by_reads[75], by_reads[25]
@@ -164,6 +166,15 @@ def test_declared_variants_are_mapped_into_each_child_consensus():
     for pos in minor.declared_variants.tolist():
         assert 0 <= pos < len(minor.consensus)
     assert minor.allele_string.count("=") < len(minor.allele_string)
+
+    # Since 2026-11-28 a homopolymer length change never distinguishes a node.
+    # One of the two inserted bases repeats its neighbour (a run of 1 grown
+    # to 2), so only the other is declared; both are in the consensus.
+    now = {n.n_reads: n for n in refine_template(short, members, min_node_reads=3)}
+    assert sorted(now) == [25, 75]
+    assert now[75].declared_variants.size == 0
+    assert now[25].declared_variants.size == 1
+    assert now[25].consensus == minor.consensus
 
 
 # ── #5 each child reports its ORF in its own coordinates ─────────────
