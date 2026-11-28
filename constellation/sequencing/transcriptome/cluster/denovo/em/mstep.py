@@ -601,6 +601,8 @@ def refine_template_with_internals(
     same_tol_3p: int = 30,
     same_short_tol_div: int = 10,
     homopolymer_one_site: bool = True,
+    min_linkage_phi: float = 0.5,
+    depletion_max_ratio: float = 0.25,
     member_sample: np.ndarray | None = None,
 ) -> tuple[list[RefinedTemplate], KernelInternals | None]:
     """:func:`refine_template`, also returning what it computed on the way.
@@ -700,10 +702,13 @@ def refine_template_with_internals(
             q_edge=q_edge,
             max_cooccurrence_budget=max_cooccurrence_budget,
             site_id=_candidate_sites(stats, cand) if homopolymer_one_site else None,
+            min_linkage_phi=min_linkage_phi,
+            depletion_max_ratio=depletion_max_ratio,
         )
         diag.update(
             n_pairs_seen=graph.n_pairs_seen,
             n_pairs_same_site=graph.n_pairs_same_site,
+            n_pairs_below_linkage=graph.n_pairs_below_linkage,
             n_tested_pairs=graph.n_tested,
             n_significant_edges=graph.n_significant,
             n_retained=int(graph.keep.sum()),
@@ -896,6 +901,8 @@ def refine_template(
     same_tol_3p: int = 30,
     same_short_tol_div: int = 10,
     homopolymer_one_site: bool = True,
+    min_linkage_phi: float = 0.5,
+    depletion_max_ratio: float = 0.25,
     member_sample: np.ndarray | None = None,
 ) -> list[RefinedTemplate]:
     """Refine one template into its state-tuple nodes.
@@ -935,6 +942,8 @@ def refine_template(
         same_tol_3p=same_tol_3p,
         same_short_tol_div=same_short_tol_div,
         homopolymer_one_site=homopolymer_one_site,
+        min_linkage_phi=min_linkage_phi,
+        depletion_max_ratio=depletion_max_ratio,
         member_sample=member_sample,
     )
     return nodes

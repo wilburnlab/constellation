@@ -186,6 +186,26 @@ class MStepParams:
     #: On (2026-11-28, ledger #84); a run recorded before the field replays
     #: without it.
     homopolymer_one_site: bool = True
+    #: An edge needs an effect, not only a BH-significant p-value (which
+    #: grows with depth): phi at least this for a co-occurring pair; for a
+    #: depleted pair, co-occurrence at most `depletion_max_ratio` of what
+    #: independence expects, or -phi at least this (`covariance_graph`).
+    #: 0.5 (2026-11-28, ledger #84): real splits sit at |phi| ~ 1 (genotype-
+    #: linked p10 0.92; paralog-like p10 0.74), homopolymer-only ones at a
+    #: median 0.71 with 31% below 0.5. 0 switches both tests off; a run
+    #: recorded before the field replays with 0.
+    min_linkage_phi: float = 0.5
+    depletion_max_ratio: float = 0.25
+
+    def __post_init__(self) -> None:
+        if not 0.0 <= float(self.min_linkage_phi) <= 1.0:
+            raise ValueError(
+                f"min_linkage_phi must be in [0, 1], got {self.min_linkage_phi!r}"
+            )
+        if not 0.0 <= float(self.depletion_max_ratio) <= 1.0:
+            raise ValueError(
+                f"depletion_max_ratio must be in [0, 1], got {self.depletion_max_ratio!r}"
+            )
 
     def effective(self, round_index: int) -> "MStepParams":
         """What round ``round_index``'s kernel actually runs under.
@@ -247,6 +267,8 @@ class MStepParams:
             "same_tol_3p": self.same_tol_3p,
             "same_short_tol_div": self.same_short_tol_div,
             "homopolymer_one_site": self.homopolymer_one_site,
+            "min_linkage_phi": self.min_linkage_phi,
+            "depletion_max_ratio": self.depletion_max_ratio,
         }
 
 
@@ -272,6 +294,8 @@ MSTEP_LEGACY_DEFAULTS: dict[str, Any] = {
     "fold_same": False,
     # Before 2026-11-28: every pair of candidate columns was tested.
     "homopolymer_one_site": False,
+    # Before 2026-11-28: an edge needed only a BH-significant p-value.
+    "min_linkage_phi": 0.0,
 }
 
 

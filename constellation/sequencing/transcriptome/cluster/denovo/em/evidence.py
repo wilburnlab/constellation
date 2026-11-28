@@ -84,6 +84,10 @@ KERNEL_COUNTERS: tuple[str, ...] = (
     "n_pairs_same_site",
     "n_tested_pairs",
     "n_significant_edges",
+    # BH-significant pairs refused for a weak effect, not edges
+    # (`min_linkage_phi`, 2026-11-28; null before). `n_significant_edges`
+    # counts the edges kept.
+    "n_pairs_below_linkage",
     "n_retained",
     "n_columns_dropped",
     "sum_k2",
@@ -109,6 +113,7 @@ KERNEL_COUNTERS_ADDED: frozenset[str] = frozenset(
         "n_folded_same",
         "n_signatures_leftover",
         "n_pairs_same_site",
+        "n_pairs_below_linkage",
     }
 )
 
@@ -202,6 +207,9 @@ register_schema("EmMStepColumnTable", MSTEP_COLUMN_TABLE)
 #: (weighted counts) and its effect size, so an arc can be drawn by effect
 #: rather than by a p-value that grows with depth. A self-edge is a collapsed
 #: coverage run judged on its delimiting boundary mass: no table, null counts.
+#: Since 2026-11-28 also one row per significant pair the effect floor
+#: refused (``below_linkage``), which is not an edge: a reader that wants
+#: edges filters on ``below_linkage IS NOT TRUE``.
 MSTEP_COVARIANCE_TABLE: pa.Schema = pa.schema(
     [
         pa.field("round", pa.int32(), nullable=False),
@@ -220,6 +228,10 @@ MSTEP_COVARIANCE_TABLE: pa.Schema = pa.schema(
         # Haldane-corrected log odds ratio.
         pa.field("log_odds", pa.float64(), nullable=True),
         pa.field("p_value", pa.float64(), nullable=False),
+        # Significant, but refused as an edge for a weak effect
+        # (`min_linkage_phi`): a row kept so the refusal can be seen. False
+        # for an edge; null in rounds recorded before 2026-11-28.
+        pa.field("below_linkage", pa.bool_(), nullable=True),
     ],
     metadata={b"schema_name": b"EmMStepCovarianceTable"},
 )
@@ -280,6 +292,61 @@ def empty_compact() -> dict[str, pa.Table]:
             "reads": MSTEP_READ_TABLE.empty_table(),
         }
     return dict(_EMPTY_COMPACT)
+
+
+def _covariance_rows(round_index: int, template_id: int, cols: np.ndarray, graph) -> pa.Table:
+    """``mstep/covariance`` rows of one template: every edge, then every pair
+    refused for a weak effect (``below_linkage``)."""
+    edges = np.asarray(graph.edges, dtype=np.int64).reshape(-1, 2)
+    e = edges.shape[0]
+    counts = [
+        np.asarray(a, dtype=np.float64) if np.asarray(a).size == e else np.full(e, np.nan)
+        for a in (graph.edge_n11, graph.edge_n1x, graph.edge_nx1, graph.edge_n)
+    ]
+    phi = np.asarray(graph.edge_phi, dtype=np.float64)
+    lor = np.asarray(graph.edge_log_odds, dtype=np.float64)
+    if phi.size != e or lor.size != e:  # a graph built by hand
+        from constellation.sequencing.transcriptome.cluster.denovo.em.covariance import (
+            phi_log_odds,
+        )
+
+        phi, lor = phi_log_odds(*counts)
+    pv = np.asarray(graph.p_value, dtype=np.float64)
+    weak = np.asarray(graph.weak_edges, dtype=np.int64).reshape(-1, 2)
+    w = weak.shape[0]
+    if w:
+        edges = np.concatenate([edges, weak])
+        counts = [
+            np.concatenate([c, np.asarray(x, dtype=np.float64)])
+            for c, x in zip(
+                counts, (graph.weak_n11, graph.weak_n1x, graph.weak_nx1, graph.weak_n)
+            )
+        ]
+        phi = np.concatenate([phi, np.asarray(graph.weak_phi, dtype=np.float64)])
+        lor = np.concatenate([lor, np.asarray(graph.weak_log_odds, dtype=np.float64)])
+        pv = np.concatenate([pv, np.asarray(graph.weak_p_value, dtype=np.float64)])
+    n = e + w
+    u, v = edges[:, 0], edges[:, 1]
+    return pa.table(
+        {
+            "round": pa.array(np.full(n, round_index, np.int32)),
+            "template_id": pa.array(np.full(n, template_id, np.int64)),
+            "u": pa.array(u.astype(np.int32)),
+            "v": pa.array(v.astype(np.int32)),
+            "u_frame_col": pa.array(cols[u].astype(np.int32)),
+            "v_frame_col": pa.array(cols[v].astype(np.int32)),
+            "self_edge": pa.array(u == v),
+            "n11": _nullable(counts[0], pa.float64()),
+            "n1x": _nullable(counts[1], pa.float64()),
+            "nx1": _nullable(counts[2], pa.float64()),
+            "n": _nullable(counts[3], pa.float64()),
+            "phi": _nullable(phi, pa.float64()),
+            "log_odds": _nullable(lor, pa.float64()),
+            "p_value": pa.array(pv),
+            "below_linkage": pa.array(np.arange(n) >= e),
+        },
+        schema=MSTEP_COVARIANCE_TABLE,
+    )
 
 
 def _nullable(values: np.ndarray, kind) -> pa.Array:
@@ -356,42 +423,8 @@ def compact_evidence(
         },
         schema=MSTEP_COLUMN_TABLE,
     )
-    if graph is not None and len(graph.edges):
-        edges = np.asarray(graph.edges, dtype=np.int64)
-        e = edges.shape[0]
-        u, w = edges[:, 0], edges[:, 1]
-        counts = [
-            np.asarray(a, dtype=np.float64) if np.asarray(a).size == e
-            else np.full(e, np.nan)
-            for a in (graph.edge_n11, graph.edge_n1x, graph.edge_nx1, graph.edge_n)
-        ]
-        phi = np.asarray(graph.edge_phi, dtype=np.float64)
-        lor = np.asarray(graph.edge_log_odds, dtype=np.float64)
-        if phi.size != e or lor.size != e:  # a graph built by hand
-            from constellation.sequencing.transcriptome.cluster.denovo.em.covariance import (
-                phi_log_odds,
-            )
-
-            phi, lor = phi_log_odds(*counts)
-        out["covariance"] = pa.table(
-            {
-                "round": pa.array(np.full(e, round_index, np.int32)),
-                "template_id": pa.array(np.full(e, template_id, np.int64)),
-                "u": pa.array(u.astype(np.int32)),
-                "v": pa.array(w.astype(np.int32)),
-                "u_frame_col": pa.array(cols[u].astype(np.int32)),
-                "v_frame_col": pa.array(cols[w].astype(np.int32)),
-                "self_edge": pa.array(u == w),
-                "n11": _nullable(counts[0], pa.float64()),
-                "n1x": _nullable(counts[1], pa.float64()),
-                "nx1": _nullable(counts[2], pa.float64()),
-                "n": _nullable(counts[3], pa.float64()),
-                "phi": _nullable(phi, pa.float64()),
-                "log_odds": _nullable(lor, pa.float64()),
-                "p_value": pa.array(np.asarray(graph.p_value, np.float64)),
-            },
-            schema=MSTEP_COVARIANCE_TABLE,
-        )
+    if graph is not None and (len(graph.edges) or graph.n_pairs_below_linkage):
+        out["covariance"] = _covariance_rows(round_index, template_id, cols, graph)
     multi = [a for a in internals.assignments if np.asarray(a.patterns).shape[0] >= 2]
     if multi:
         m = int(np.asarray(member_pos).size)

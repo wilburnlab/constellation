@@ -119,6 +119,22 @@ class CovarianceGraph:
     # Co-occurring pairs never tested because both columns are one site
     # (``site_id``): not evidence of two variants, and not in the BH family.
     n_pairs_same_site: int = 0
+    # BH-significant pairs refused for a weak effect (``min_linkage_phi``):
+    # their endpoints, p-values, 2x2s and effect sizes, kept so the evidence
+    # can show what the floor refused. Not edges; nothing retains a column
+    # through them.
+    weak_edges: np.ndarray = field(default_factory=lambda: np.zeros((0, 2), np.int32))
+    weak_p_value: np.ndarray = field(default_factory=lambda: np.zeros(0))
+    weak_n11: np.ndarray = field(default_factory=lambda: np.zeros(0))
+    weak_n1x: np.ndarray = field(default_factory=lambda: np.zeros(0))
+    weak_nx1: np.ndarray = field(default_factory=lambda: np.zeros(0))
+    weak_n: np.ndarray = field(default_factory=lambda: np.zeros(0))
+    weak_phi: np.ndarray = field(default_factory=lambda: np.zeros(0))
+    weak_log_odds: np.ndarray = field(default_factory=lambda: np.zeros(0))
+
+    @property
+    def n_pairs_below_linkage(self) -> int:
+        return int(self.weak_edges.shape[0])
 
 
 def phi_log_odds(
@@ -505,6 +521,8 @@ def covariance_graph(
     min_mode_mass: float = 3.0,
     max_cooccurrence_budget: float = 2e8,
     site_id: np.ndarray | None = None,
+    min_linkage_phi: float = 0.0,
+    depletion_max_ratio: float = 0.25,
 ) -> CovarianceGraph:
     """Test every co-occurring candidate pair and retain what earns an edge.
 
@@ -518,6 +536,24 @@ def covariance_graph(
     as well — a structural exclusion, decided before any count is looked at,
     like the eligible family of candidacy — and are counted
     (``n_pairs_same_site``). What a site is stays the caller's business.
+
+    ``min_linkage_phi`` (``> 0`` to apply) asks an edge for an effect, not
+    only a p-value, which grows with depth (2026-11-28, ledger #84: a weak
+    co-variation of two homopolymers among low-quality reads, phi 0.1–0.3, is
+    significant at a few thousand reads). It applies after BH, over the
+    family tested today, so the edges are always a subset of the edges without
+    it: phi is a function of the same 2x2 as the test statistic (chi² = n·phi²),
+    and dropping weak pairs from the family first would select on the
+    statistic and could ADD edges on a small template. Allelic pairs only: a
+    pair with a coverage column is tested on another observation model, and
+    self-edges are judged on boundary mass. A co-occurring pair needs
+    ``phi >= min_linkage_phi``. A depleted pair — evidence that two minor
+    alleles sit on different molecules — needs its co-occurrence at most
+    ``depletion_max_ratio`` of what independence expects, or
+    ``-phi >= min_linkage_phi``: an exclusive pair at low frequency has a
+    small |phi| (about -0.11 at 10% / 10%), which a phi floor alone would
+    refuse, and a strong 50/50 exclusion must not fail on the ratio. The
+    refused pairs are kept on the graph (``weak_*``) and counted.
 
     The co-occurrence pass costs ``Σ kᵢ²``, and on a template with many
     allelic columns that can run away. The control is ``max_cooccurrence_
@@ -631,8 +667,7 @@ def covariance_graph(
     p = pvals[t_idx]
     sig, q_cut = benjamini_hochberg(p, q_edge)
     hit = t_idx[sig]
-    keep[eu[hit]] = True
-    keep[ev[hit]] = True
+    p_hit = p[sig]
     # Pair tables, edge-aligned: candidate edges 0..n_pair-1 are the seen
     # pairs, the rest self-edges with no table.
     n_pair = int(uu.size)
@@ -643,24 +678,50 @@ def covariance_graph(
         col[pair] = np.asarray(full[seen], dtype=np.float64)[hit[pair]]
         counts.append(col)
     phi, lor = phi_log_odds(*counts)
+    weak = np.zeros(hit.size, dtype=bool)
+    if min_linkage_phi > 0 and pair.any():
+        allelic_pair = np.zeros(hit.size, dtype=bool)
+        allelic_pair[pair] = (~pure_cov[uu] & ~pure_cov[vv])[hit[pair]]
+        c11, c1x, cx1, cn = counts
+        with np.errstate(invalid="ignore", divide="ignore"):
+            expected = np.where(cn > 0, c1x * cx1 / np.maximum(cn, 1e-12), 0.0)
+        co = c11 > expected
+        strong = np.where(
+            co,
+            phi >= float(min_linkage_phi),
+            (c11 <= float(depletion_max_ratio) * expected) | (-phi >= float(min_linkage_phi)),
+        )
+        weak = allelic_pair & ~(strong & np.isfinite(phi))
+    kept_e = ~weak
+    keep[eu[hit[kept_e]]] = True
+    keep[ev[hit[kept_e]]] = True
+    hk, hw = hit[kept_e], hit[weak]
     return CovarianceGraph(
-        edges=np.stack([eu[hit], ev[hit]], axis=1),
-        p_value=p[sig],
+        edges=np.stack([eu[hk], ev[hk]], axis=1),
+        p_value=p_hit[kept_e],
         keep=keep,
         q_cut=q_cut,
         n_pairs_seen=n_pairs_seen,
         n_tested=int(t_idx.size),
-        n_significant=int(hit.size),
+        n_significant=int(hk.size),
         n_columns_dropped=n_budget_dropped,
         sum_k2=sum_k2,
-        edge_n11=counts[0],
-        edge_n1x=counts[1],
-        edge_nx1=counts[2],
-        edge_n=counts[3],
+        edge_n11=counts[0][kept_e],
+        edge_n1x=counts[1][kept_e],
+        edge_nx1=counts[2][kept_e],
+        edge_n=counts[3][kept_e],
         budget_kept=column_mask.copy(),
-        edge_phi=phi,
-        edge_log_odds=lor,
+        edge_phi=phi[kept_e],
+        edge_log_odds=lor[kept_e],
         n_pairs_same_site=n_same_site,
+        weak_edges=np.stack([eu[hw], ev[hw]], axis=1).astype(np.int32),
+        weak_p_value=p_hit[weak],
+        weak_n11=counts[0][weak],
+        weak_n1x=counts[1][weak],
+        weak_nx1=counts[2][weak],
+        weak_n=counts[3][weak],
+        weak_phi=phi[weak],
+        weak_log_odds=lor[weak],
     )
 
 

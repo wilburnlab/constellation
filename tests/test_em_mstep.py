@@ -928,3 +928,95 @@ def test_a_run_recorded_before_one_site_replays_without_it():
     old = {k: v for k, v in asdict(MStepParams()).items() if k != "homopolymer_one_site"}
     assert replay._mstep_params(old, MStepParams).homopolymer_one_site is False
     assert MStepParams().homopolymer_one_site is True
+
+
+# ── an edge needs an effect size (2026-11-28) ─────────────────────────
+
+
+def _with_subs(seq: str, at: list[int]) -> str:
+    s = list(seq)
+    for i in at:
+        s[i] = "T" if s[i] != "T" else "C"
+    return "".join(s)
+
+
+def test_linked_substitutions_at_three_percent_still_split():
+    """phi ~1 at any frequency: 15 of 500 reads carry two linked
+    substitutions. f_min 0.02 keeps 1% columns out of candidacy."""
+    rng = np.random.default_rng(90)
+    frame = _flank(rng, 600)
+    var = _with_subs(frame, [150, 420])
+    members = [_at(frame, frame, 0, i) for i in range(485)] + [
+        _at(frame, var, 0, 485 + i) for i in range(15)
+    ]
+    nodes = refine_template(frame, members)
+    assert sorted(n.n_reads for n in nodes) == [15, 485]
+    assert nodes[0].stats["n_pairs_below_linkage"] == 0
+
+
+def _weakly_covarying(rng, n=2000):
+    """Two substitution-like error columns, each minor in 10% of reads and
+    together in 2% (1% expected): low-quality reads err at both. phi ~0.11,
+    significant at this depth."""
+    frame = _flank(rng, 600)
+    both, only_u, only_v = int(0.02 * n), int(0.08 * n), int(0.08 * n)
+    u, v = 150, 420
+    seqs = (
+        [_with_subs(frame, [u, v])] * both
+        + [_with_subs(frame, [u])] * only_u
+        + [_with_subs(frame, [v])] * only_v
+        + [frame] * (n - both - only_u - only_v)
+    )
+    return frame, [_at(frame, s, 0, i) for i, s in enumerate(seqs)]
+
+
+def test_a_weak_co_variation_does_not_split_a_template():
+    rng = np.random.default_rng(91)
+    frame, members = _weakly_covarying(rng)
+    nodes = refine_template(frame, members)
+    assert [n.n_reads for n in nodes] == [2000]
+    assert nodes[0].stats["n_pairs_below_linkage"] == 1
+    assert nodes[0].stats["n_significant_edges"] == 0
+    before = refine_template(frame, members, min_linkage_phi=0.0)
+    assert len(before) > 1
+
+
+def test_a_refused_pair_is_in_the_evidence_but_not_an_edge():
+    from constellation.sequencing.transcriptome.cluster.denovo.em.evidence import (
+        compact_evidence,
+    )
+    from constellation.sequencing.transcriptome.cluster.denovo.em.mstep import (
+        refine_template_with_internals,
+    )
+
+    rng = np.random.default_rng(92)
+    frame, members = _weakly_covarying(rng)
+    nodes, internals = refine_template_with_internals(frame, members)
+    m = len(members)
+    ev = compact_evidence(
+        round_index=2,
+        template_id=7,
+        internals=internals,
+        read_row=np.arange(m),
+        haplotype_of_read=np.zeros(m, np.int32),
+        member_pos=np.arange(m),
+    )
+    cov = ev["covariance"].to_pylist()
+    assert len(cov) == 1 and cov[0]["below_linkage"] is True
+    assert cov[0]["phi"] == pytest.approx(0.111, abs=0.02)
+    cols = ev["columns"].to_pylist()
+    assert all(c["signature"] == -1 and not c["kept"] for c in cols)
+
+
+def test_a_run_recorded_before_the_effect_floor_replays_without_it():
+    from dataclasses import asdict
+
+    from constellation.sequencing.transcriptome.cluster.denovo.em import replay
+    from constellation.sequencing.transcriptome.cluster.denovo.em.mstep_pool import (
+        MStepParams,
+    )
+
+    old = {k: v for k, v in asdict(MStepParams()).items() if k != "min_linkage_phi"}
+    assert replay._mstep_params(old, MStepParams).min_linkage_phi == 0.0
+    with pytest.raises(ValueError, match="min_linkage_phi"):
+        MStepParams(min_linkage_phi=1.5)

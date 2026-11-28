@@ -28,6 +28,7 @@ from pathlib import Path
 
 import numpy as np
 import pyarrow as pa
+import pyarrow.compute as pc
 
 from constellation.sequencing.transcriptome.cluster.denovo.em.replay import (
     ClusterReplay,
@@ -466,6 +467,9 @@ def support_tables(replay, *, node: int | None = None, space: str = "consensus")
         signature = np.full(n_frame, -1, dtype=np.int32)
         signature[fc] = cols_t.column("signature").to_numpy(zero_copy_only=False)
         cov = ev["covariance"]
+        if "below_linkage" in cov.column_names:
+            # Pairs the effect floor refused are not edges: no arc.
+            cov = cov.filter(pc.invert(pc.fill_null(cov.column("below_linkage"), False)))
         if cov.num_rows:
             arcs = pa.table(
                 {
