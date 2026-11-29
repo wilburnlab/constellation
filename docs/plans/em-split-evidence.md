@@ -56,6 +56,14 @@ unchanged: kmer 211.5 s on main, 212.4 s pure-covariance, 210.1 s default; ORF 5
    per-column PWM. Over three, the split is made but each column's consensus vote calls the base, so the two
    children emit the same run and the sameness fold rejoins them; over six, no column reaches candidacy (4.7% each).
    The general fix is to normalize indel placement within runs when reads are projected.
+   **Measured on em_261125 (native E-step), it does not arise there.** Replaying 300 random round-12 templates with
+   >= 50 reads (median 106, p90 462, max 14,244) and the seven named in the handoff, every homopolymer length allele
+   carried by >= 5% and >= 10 of the reads covering its run — 257 alleles in 140 templates (175 one-base deletions,
+   58 one-base insertions, 20 two-base, 4 larger; runs of 2 to 12+) — uses ONE placement: every carrier's change is at
+   the same column(s). Atp11b's 2-base deletion (an A12 run, 17 of 52 reads) included. The same counting on a
+   synthetic run with deletions deliberately spread over three columns reports three placements, so the instrument
+   can see dispersion; edlib's traceback simply places a run's change consistently. Normalization stays a follow-up,
+   now low priority; a run whose E-step was minimap2 (the shipped default aligner) has not been measured.
 2. *`split_history` lost ancestry through final merges and folds.* It now starts from every node that contributed
    reads: the cluster's own, each the final merge absorbed, each the closing fold folded in.
 3. *The beta-binomial test stopped working from a null dispersion of 0.4*: its fixed optimizer starts all fell
@@ -616,9 +624,10 @@ that dominate the M-step.
 - Short tandem repeats as sites (period 2–3). The `site_id` design extends to them.
 - A merge kin mode and an edit-type-aware merge cap (ledger #55), using a threshold-free homopolymer measure on graph
   edges.
-- Normalizing indel placement within homopolymer runs when reads are projected (the review's measured limit: an
-  allele whose placements spread over three or more columns of a run is diluted below candidacy, or outvoted in
-  each child's consensus).
+- Normalizing indel placement within homopolymer runs when reads are projected (the review's limit: an allele whose
+  placements spread over three or more columns of a run is diluted below candidacy, or outvoted in each child's
+  consensus). Low priority: every one of 257 run alleles measured in em_261125 had one placement; measure a
+  minimap2-aligned run before building it.
 - Collapsing a site's columns into one multi-state candidate.
 - The E-step's homopolymer ε refit (ledger #40).
 - 5′-end bins.
