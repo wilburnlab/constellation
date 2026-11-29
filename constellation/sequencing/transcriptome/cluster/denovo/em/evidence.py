@@ -80,17 +80,42 @@ KERNEL_COUNTERS: tuple[str, ...] = (
     # terminal extensions (2026-11-24); null in rounds recorded before.
     "n_excluded_extension",
     "n_pairs_seen",
+    # Co-occurring pairs of one site, never tested (2026-11-28; null before).
+    "n_pairs_same_site",
     "n_tested_pairs",
     "n_significant_edges",
+    # BH-significant pairs refused for a weak effect, not edges
+    # (`min_linkage_phi`, 2026-11-28; null before). `n_significant_edges`
+    # counts the edges kept.
+    "n_pairs_below_linkage",
     "n_retained",
     "n_columns_dropped",
     "sum_k2",
+    # Signatures RESOLVED into patterns (since 2026-11-28 a signature of
+    # homopolymer columns alone is not; before, every signature was).
     "n_signatures",
+    # Signatures of homopolymer-length columns only, not resolved
+    # (2026-11-28; null before).
+    "n_signatures_homopolymer",
+    # Lone sites split on their own minor allele (the single-site route,
+    # 2026-11-28; null before).
+    "n_signatures_single_site",
+    # Lone sites split because their share differed between samples (the
+    # sample route), and lone sites it tested (2026-11-28; null before).
+    "n_signatures_sample",
+    "n_sample_sites_tested",
+    # Signatures of one column whose partners were all taken by other
+    # signatures: a split on one column that no single-site gate saw
+    # (2026-11-28; null before).
+    "n_signatures_leftover",
     "n_tuples_observed",
     "n_nodes",
     # Surviving tuples folded into another because their children were the
     # same (2026-11-24); `n_nodes` counts after the fold. Null before.
     "n_folded_same",
+    # ...because their children differed only in homopolymer run length
+    # (2026-11-28; null before).
+    "n_folded_homopolymer",
 )
 
 #: Counters added after runs had been recorded without them. A stored null
@@ -98,7 +123,18 @@ KERNEL_COUNTERS: tuple[str, ...] = (
 #: null for any other counter means the kernel did not get that far, which
 #: a replay must agree with.
 KERNEL_COUNTERS_ADDED: frozenset[str] = frozenset(
-    {"n_excluded_extension", "n_folded_same"}
+    {
+        "n_excluded_extension",
+        "n_folded_same",
+        "n_signatures_leftover",
+        "n_pairs_same_site",
+        "n_pairs_below_linkage",
+        "n_signatures_homopolymer",
+        "n_folded_homopolymer",
+        "n_signatures_single_site",
+        "n_signatures_sample",
+        "n_sample_sites_tested",
+    }
 )
 
 MSTEP_TEMPLATE_TABLE: pa.Schema = pa.schema(
@@ -119,6 +155,12 @@ MSTEP_TEMPLATE_TABLE: pa.Schema = pa.schema(
         # Nodes the template emitted, whatever the status.
         pa.field("n_nodes_emitted", pa.int32(), nullable=False),
         *(pa.field(name, pa.int64(), nullable=True) for name in KERNEL_COUNTERS),
+        # The kinds of the signatures it split on (`mstep.SIGNATURE_KINDS`),
+        # sorted and comma-joined; null when it emitted one node, and in
+        # rounds recorded before 2026-11-28. A cluster with a "sample"
+        # ancestor split is selection-biased for a genotype test
+        # (`results.split_history`).
+        pa.field("split_kinds", pa.string(), nullable=True),
     ],
     metadata={b"schema_name": b"EmMStepTemplateTable"},
 )
@@ -179,6 +221,13 @@ MSTEP_COLUMN_TABLE: pa.Schema = pa.schema(
         pa.field("budget_kept", pa.bool_(), nullable=False),
         # Index of the signature (quasi-clique) it belongs to, -1 for none.
         pa.field("signature", pa.int32(), nullable=False),
+        # What kind of signature that is (2026-11-28; null for no signature,
+        # and in rounds recorded before): `mstep.SIGNATURE_KINDS`.
+        pa.field("signature_kind", pa.string(), nullable=True),
+        # The column distinguished the signature's patterns (2026-11-28): a
+        # homopolymer-length column rides in its signature without. Null for
+        # no signature, and in rounds recorded before.
+        pa.field("resolving", pa.bool_(), nullable=True),
     ],
     metadata={b"schema_name": b"EmMStepColumnTable"},
 )
@@ -188,6 +237,9 @@ register_schema("EmMStepColumnTable", MSTEP_COLUMN_TABLE)
 #: (weighted counts) and its effect size, so an arc can be drawn by effect
 #: rather than by a p-value that grows with depth. A self-edge is a collapsed
 #: coverage run judged on its delimiting boundary mass: no table, null counts.
+#: Since 2026-11-28 also one row per significant pair the effect floor
+#: refused (``below_linkage``), which is not an edge: a reader that wants
+#: edges filters on ``below_linkage IS NOT TRUE``.
 MSTEP_COVARIANCE_TABLE: pa.Schema = pa.schema(
     [
         pa.field("round", pa.int32(), nullable=False),
@@ -206,6 +258,10 @@ MSTEP_COVARIANCE_TABLE: pa.Schema = pa.schema(
         # Haldane-corrected log odds ratio.
         pa.field("log_odds", pa.float64(), nullable=True),
         pa.field("p_value", pa.float64(), nullable=False),
+        # Significant, but refused as an edge for a weak effect
+        # (`min_linkage_phi`): a row kept so the refusal can be seen. False
+        # for an edge; null in rounds recorded before 2026-11-28.
+        pa.field("below_linkage", pa.bool_(), nullable=True),
     ],
     metadata={b"schema_name": b"EmMStepCovarianceTable"},
 )
@@ -235,10 +291,37 @@ MSTEP_READ_TABLE: pa.Schema = pa.schema(
 )
 register_schema("EmMStepReadTable", MSTEP_READ_TABLE)
 
+#: One row per (lone site the sample route tested, sample observing it): the
+#: substrate for re-running the screen of tests on a whole run, and for
+#: re-testing a site under another grouping of samples
+#: (`scripts/screen-sample-tests.py`). Counts are per demux SAMPLE; the test
+#: on the row was run per UNIT (`sample_units`). Since 2026-11-28.
+MSTEP_SAMPLE_SITE_TABLE: pa.Schema = pa.schema(
+    [
+        pa.field("round", pa.int32(), nullable=False),
+        pa.field("template_id", pa.int64(), nullable=False),
+        # Ordinal of the site among the template's tested sites.
+        pa.field("site", pa.int32(), nullable=False),
+        pa.field("frame_cols", pa.list_(pa.int32()), nullable=False),
+        # `mstep.SITE_*`: substitution / indel / homopolymer.
+        pa.field("site_kind", pa.string(), nullable=False),
+        pa.field("sample_id", pa.int64(), nullable=False),
+        pa.field("n_minor", pa.float64(), nullable=False),
+        pa.field("n_total", pa.float64(), nullable=False),
+        pa.field("p_value", pa.float64(), nullable=False),
+        # Cramér's V over units with enough reads.
+        pa.field("effect", pa.float64(), nullable=False),
+        pa.field("chi2_per_df", pa.float64(), nullable=True),
+        pa.field("split", pa.bool_(), nullable=False),
+    ],
+    metadata={b"schema_name": b"EmMStepSampleSiteTable"},
+)
+register_schema("EmMStepSampleSiteTable", MSTEP_SAMPLE_SITE_TABLE)
+
 #: Output keys of the M-step worker that are always written.
 ACCOUNTING_KEYS: tuple[str, ...] = ("templates", "disagreements")
 #: ...and the compact evidence's.
-COMPACT_KEYS: tuple[str, ...] = ("columns", "covariance", "reads")
+COMPACT_KEYS: tuple[str, ...] = ("columns", "covariance", "reads", "sample_sites")
 EVIDENCE_MODES: tuple[str, ...] = ("compact", "none")
 
 
@@ -264,19 +347,90 @@ def empty_compact() -> dict[str, pa.Table]:
             "columns": MSTEP_COLUMN_TABLE.empty_table(),
             "covariance": MSTEP_COVARIANCE_TABLE.empty_table(),
             "reads": MSTEP_READ_TABLE.empty_table(),
+            "sample_sites": MSTEP_SAMPLE_SITE_TABLE.empty_table(),
         }
     return dict(_EMPTY_COMPACT)
 
 
-def _phi_log_odds(n11, n1x, nx1, n):
-    n10 = n1x - n11
-    n01 = nx1 - n11
-    n00 = n - n1x - nx1 + n11
-    with np.errstate(invalid="ignore", divide="ignore"):
-        den = np.sqrt(n1x * (n - n1x) * nx1 * (n - nx1))
-        phi = np.where(den > 0, (n11 * n00 - n10 * n01) / den, np.nan)
-        lor = np.log(((n11 + 0.5) * (n00 + 0.5)) / ((n10 + 0.5) * (n01 + 0.5)))
-    return phi, lor
+def _sample_site_rows(round_index: int, template_id: int, cols: np.ndarray, sites) -> pa.Table:
+    """``mstep/sample_sites`` rows of one template: each tested site, per sample."""
+    out: dict[str, list] = {f.name: [] for f in MSTEP_SAMPLE_SITE_TABLE}
+    for k, site in enumerate(sites):
+        frame_cols = cols[np.asarray(site["columns"], dtype=np.int64)].astype(int).tolist()
+        per_df = site["chi2_per_df"]
+        for sid, nm, nt in zip(
+            np.asarray(site["sample_id"]).tolist(),
+            np.asarray(site["n_minor"], dtype=np.float64).tolist(),
+            np.asarray(site["n_total"], dtype=np.float64).tolist(),
+        ):
+            out["round"].append(int(round_index))
+            out["template_id"].append(int(template_id))
+            out["site"].append(k)
+            out["frame_cols"].append(frame_cols)
+            out["site_kind"].append(site["kind"])
+            out["sample_id"].append(int(sid))
+            out["n_minor"].append(nm)
+            out["n_total"].append(nt)
+            out["p_value"].append(float(site["p"]))
+            out["effect"].append(float(site["effect"]))
+            out["chi2_per_df"].append(None if not np.isfinite(per_df) else float(per_df))
+            out["split"].append(bool(site["split"]))
+    return pa.table(out, schema=MSTEP_SAMPLE_SITE_TABLE)
+
+
+def _covariance_rows(round_index: int, template_id: int, cols: np.ndarray, graph) -> pa.Table:
+    """``mstep/covariance`` rows of one template: every edge, then every pair
+    refused for a weak effect (``below_linkage``)."""
+    edges = np.asarray(graph.edges, dtype=np.int64).reshape(-1, 2)
+    e = edges.shape[0]
+    counts = [
+        np.asarray(a, dtype=np.float64) if np.asarray(a).size == e else np.full(e, np.nan)
+        for a in (graph.edge_n11, graph.edge_n1x, graph.edge_nx1, graph.edge_n)
+    ]
+    phi = np.asarray(graph.edge_phi, dtype=np.float64)
+    lor = np.asarray(graph.edge_log_odds, dtype=np.float64)
+    if phi.size != e or lor.size != e:  # a graph built by hand
+        from constellation.sequencing.transcriptome.cluster.denovo.em.covariance import (
+            phi_log_odds,
+        )
+
+        phi, lor = phi_log_odds(*counts)
+    pv = np.asarray(graph.p_value, dtype=np.float64)
+    weak = np.asarray(graph.weak_edges, dtype=np.int64).reshape(-1, 2)
+    w = weak.shape[0]
+    if w:
+        edges = np.concatenate([edges, weak])
+        counts = [
+            np.concatenate([c, np.asarray(x, dtype=np.float64)])
+            for c, x in zip(
+                counts, (graph.weak_n11, graph.weak_n1x, graph.weak_nx1, graph.weak_n)
+            )
+        ]
+        phi = np.concatenate([phi, np.asarray(graph.weak_phi, dtype=np.float64)])
+        lor = np.concatenate([lor, np.asarray(graph.weak_log_odds, dtype=np.float64)])
+        pv = np.concatenate([pv, np.asarray(graph.weak_p_value, dtype=np.float64)])
+    n = e + w
+    u, v = edges[:, 0], edges[:, 1]
+    return pa.table(
+        {
+            "round": pa.array(np.full(n, round_index, np.int32)),
+            "template_id": pa.array(np.full(n, template_id, np.int64)),
+            "u": pa.array(u.astype(np.int32)),
+            "v": pa.array(v.astype(np.int32)),
+            "u_frame_col": pa.array(cols[u].astype(np.int32)),
+            "v_frame_col": pa.array(cols[v].astype(np.int32)),
+            "self_edge": pa.array(u == v),
+            "n11": _nullable(counts[0], pa.float64()),
+            "n1x": _nullable(counts[1], pa.float64()),
+            "nx1": _nullable(counts[2], pa.float64()),
+            "n": _nullable(counts[3], pa.float64()),
+            "phi": _nullable(phi, pa.float64()),
+            "log_odds": _nullable(lor, pa.float64()),
+            "p_value": pa.array(pv),
+            "below_linkage": pa.array(np.arange(n) >= e),
+        },
+        schema=MSTEP_COVARIANCE_TABLE,
+    )
 
 
 def _nullable(values: np.ndarray, kind) -> pa.Array:
@@ -307,8 +461,18 @@ def compact_evidence(
     cols = np.asarray(cand.columns, dtype=np.int64)
     tof = np.asarray(pooled.template_of_frame, dtype=np.int64)
     signature = np.full(v, -1, dtype=np.int32)
+    kind_of: list[str | None] = [None] * v
+    kinds = list(getattr(internals, "signature_kind", None) or [])
     for k, members in enumerate(internals.signatures):
-        signature[np.asarray(members, dtype=np.int64)] = k
+        at = np.asarray(members, dtype=np.int64)
+        signature[at] = k
+        if k < len(kinds):
+            for c in at.tolist():
+                kind_of[c] = kinds[k]
+    resolving: list[bool | None] = [None if s < 0 else False for s in signature.tolist()]
+    for res in getattr(internals, "resolved", None) or []:
+        for c in np.asarray(res, dtype=np.int64).tolist():
+            resolving[c] = True
     keep = (
         np.asarray(graph.keep, dtype=bool) if graph is not None else np.zeros(v, bool)
     )
@@ -343,38 +507,16 @@ def compact_evidence(
             "kept": pa.array(keep),
             "budget_kept": pa.array(budget),
             "signature": pa.array(signature),
+            "signature_kind": pa.array(kind_of, type=pa.string()),
+            "resolving": pa.array(resolving, type=pa.bool_()),
         },
         schema=MSTEP_COLUMN_TABLE,
     )
-    if graph is not None and len(graph.edges):
-        edges = np.asarray(graph.edges, dtype=np.int64)
-        e = edges.shape[0]
-        u, w = edges[:, 0], edges[:, 1]
-        counts = [
-            np.asarray(a, dtype=np.float64) if np.asarray(a).size == e
-            else np.full(e, np.nan)
-            for a in (graph.edge_n11, graph.edge_n1x, graph.edge_nx1, graph.edge_n)
-        ]
-        phi, lor = _phi_log_odds(*counts)
-        out["covariance"] = pa.table(
-            {
-                "round": pa.array(np.full(e, round_index, np.int32)),
-                "template_id": pa.array(np.full(e, template_id, np.int64)),
-                "u": pa.array(u.astype(np.int32)),
-                "v": pa.array(w.astype(np.int32)),
-                "u_frame_col": pa.array(cols[u].astype(np.int32)),
-                "v_frame_col": pa.array(cols[w].astype(np.int32)),
-                "self_edge": pa.array(u == w),
-                "n11": _nullable(counts[0], pa.float64()),
-                "n1x": _nullable(counts[1], pa.float64()),
-                "nx1": _nullable(counts[2], pa.float64()),
-                "n": _nullable(counts[3], pa.float64()),
-                "phi": _nullable(phi, pa.float64()),
-                "log_odds": _nullable(lor, pa.float64()),
-                "p_value": pa.array(np.asarray(graph.p_value, np.float64)),
-            },
-            schema=MSTEP_COVARIANCE_TABLE,
-        )
+    if graph is not None and (len(graph.edges) or graph.n_pairs_below_linkage):
+        out["covariance"] = _covariance_rows(round_index, template_id, cols, graph)
+    sites = list(getattr(internals, "sample_sites", None) or [])
+    if sites:
+        out["sample_sites"] = _sample_site_rows(round_index, template_id, cols, sites)
     multi = [a for a in internals.assignments if np.asarray(a.patterns).shape[0] >= 2]
     if multi:
         m = int(np.asarray(member_pos).size)
@@ -430,6 +572,7 @@ class TemplateRecord:
     evidence_status: str = EVIDENCE_NONE
     n_nodes_emitted: int = 0
     counters: dict = field(default_factory=dict)
+    split_kinds: str | None = None
     #: ``{(class_code, run_len): (minor_sum, total_sum)}``.
     disagreements: dict = field(default_factory=dict)
 
@@ -459,6 +602,7 @@ def template_table(records: list[TemplateRecord]) -> pa.Table:
             None if r.counters.get(name) is None else int(r.counters[name])
             for r in records
         ]
+    cols["split_kinds"] = [r.split_kinds for r in records]
     return pa.table(cols, schema=MSTEP_TEMPLATE_TABLE)
 
 
@@ -484,6 +628,7 @@ __all__ = [
     "MSTEP_COLUMN_TABLE",
     "MSTEP_COVARIANCE_TABLE",
     "MSTEP_READ_TABLE",
+    "MSTEP_SAMPLE_SITE_TABLE",
     "compact_evidence",
     "empty_compact",
     "evidence_keys",

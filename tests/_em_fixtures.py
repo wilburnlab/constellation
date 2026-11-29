@@ -52,6 +52,7 @@ def write_demux(tmp_path: Path, rows, *, n_samples: int = 1) -> Path:
 
     ``rows`` are ``(read_id, window, dorado_quality)``; reads are spread over
     ``n_samples`` sample ids round-robin so per-sample quant is non-trivial.
+    A row may carry a fourth element, its own ``sample_id``, which wins.
     """
     lead, trail = "GGGGGGGGGG", "CCCCCCCCCC"
     reads = pa.table(
@@ -67,7 +68,8 @@ def write_demux(tmp_path: Path, rows, *, n_samples: int = 1) -> Path:
             "read_id": [r[0] for r in rows],
             "transcript_segment_index": [0] * len(rows),
             "sample_id": pa.array(
-                [i % n_samples for i in range(len(rows))], pa.int64()
+                [r[3] if len(r) > 3 else i % n_samples for i, r in enumerate(rows)],
+                pa.int64(),
             ),
             "orientation": ["+"] * len(rows),
             "transcript_start": pa.array([len(lead)] * len(rows), pa.int32()),

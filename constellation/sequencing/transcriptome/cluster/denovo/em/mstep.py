@@ -80,12 +80,14 @@ from constellation.sequencing.transcriptome.cluster.denovo.consensus import (
 from constellation.sequencing.transcriptome.cluster.denovo.orf import best_sense_orf
 from constellation.sequencing.transcriptome.cluster.denovo.em import covariance as cv
 from constellation.sequencing.transcriptome.cluster.denovo.em.columns import (
+    ROUTE_ALLELIC,
     candidate_columns,
     column_stats,
 )
 from constellation.sequencing.transcriptome.cluster.denovo.variants import (
     ErrorModel,
     disagreement_stats,
+    homopolymer_equivalent,
 )
 
 
@@ -151,6 +153,167 @@ class KernelInternals:
     #: the same (``fold_same``); otherwise one tuple per node.
     node_of_survivor: np.ndarray | None = None
     children: list = field(default_factory=list)
+    #: ``signature_kind[k]`` (:data:`SIGNATURE_KINDS`) for ``signatures[k]``.
+    signature_kind: list = field(default_factory=list)
+    #: The columns each assignment was resolved on, and the signature each
+    #: came from: ``assignments[j].columns == resolved[j]``, a subset of
+    #: ``signatures[resolved_of[j]]`` (a signature's homopolymer columns never
+    #: distinguish a pattern; one holding nothing else is not resolved).
+    resolved: list = field(default_factory=list)
+    resolved_of: list = field(default_factory=list)
+    #: (V,) bool, the candidates that are homopolymer-length columns under the
+    #: run's ``homopolymer_min_run``; None when homopolymer splits are allowed.
+    hp_site: np.ndarray | None = None
+    #: Per child, in the order children were built (heaviest first): how it is
+    #: related to the head of the node it folded into (``FOLD_SAME`` /
+    #: ``FOLD_HOMOPOLYMER``), ``None`` for a head.
+    fold_kind: list = field(default_factory=list)
+    #: Every lone site the sample route tested: dicts with its candidate
+    #: columns, kind, per-SAMPLE minor and observing weight (``sample_id``,
+    #: ``n_minor``, ``n_total``), the unit-level test (``p``, ``effect``,
+    #: ``chi2_per_df``) and whether it split. Kept per sample, not per unit,
+    #: so a grouping can be re-tested offline.
+    sample_sites: list = field(default_factory=list)
+
+
+#: What made a signature. ``clique``: a quasi-clique of two or more columns.
+#: ``coverage_run``: a collapsed coverage run, kept by its own self-edge.
+#: ``leftover``: one column whose partners all went to other signatures, a
+#: split on one column that no single-site gate saw (recorded since
+#: 2026-11-28). The rest are added by the single-site and sample routes and
+#: by the homopolymer rule.
+SIGNATURE_KINDS = (
+    "clique",
+    "coverage_run",
+    "leftover",
+    "homopolymer_unresolved",
+    "single_site",
+    "sample",
+)
+
+
+def _candidate_sites(stats, cand) -> np.ndarray | None:
+    """``(V,)`` the site of each candidate for ``covariance_graph``: its
+    homopolymer run (``ColumnStats.site_id``) when it is an allelic GAP column
+    — a length change of the run — and ``-1`` (a site of its own) otherwise.
+
+    A substitution inside a run is a different base, not a length change,
+    and pairs normally; so does a coverage column. Not gated on
+    ``homopolymer_min_run``: two gap columns of one run are one site whatever
+    the threshold for believing a length change.
+    """
+    if stats.site_id is None:
+        return None
+    cols = np.asarray(cand.columns, dtype=np.int64)
+    allelic = (np.asarray(cand.route) & ROUTE_ALLELIC) != 0
+    gap = np.asarray(stats.is_gap, dtype=bool)[cols]
+    return np.where(gap & allelic, np.asarray(stats.site_id)[cols], -1).astype(np.int64)
+
+
+#: What a lone site is (:func:`_lone_sites`).
+SITE_SUBSTITUTION = "substitution"
+SITE_INDEL = "indel"
+SITE_HOMOPOLYMER = "homopolymer"
+
+
+def _lone_sites(
+    stats, cand, graph, signatures, signature_kind, *, homopolymer_min_run: int
+) -> list[tuple[np.ndarray, str]]:
+    """``[(candidate indices, kind), ...]``: the sites no resolved signature holds.
+
+    A site is a homopolymer run's allelic gap columns together (their
+    ``site_id``), else one candidate column. It is *lone* when none of its
+    columns is in a resolved signature (a column of an unresolved,
+    homopolymer-only signature is), every column is an allelic candidate the
+    co-occurrence budget kept, and none is a terminal extension column (an
+    explicit mask: replays of older rounds admit those as candidates). A
+    homopolymer column inside a resolved signature rides with that
+    signature's real site and is never lone. ``kind``: a ``substitution``
+    (neither allele a gap), an ``indel`` (gap columns in a run shorter than
+    ``homopolymer_min_run``) or a ``homopolymer`` run. Ordered by first column.
+    """
+    cols = np.asarray(cand.columns, dtype=np.int64)
+    n_v = cols.size
+    if n_v == 0:
+        return []
+    in_resolved = np.zeros(n_v, dtype=bool)
+    for k, sig in enumerate(signatures):
+        if signature_kind[k] != "homopolymer_unresolved":
+            in_resolved[np.asarray(sig, dtype=np.int64)] = True
+    allelic = (np.asarray(cand.route) & ROUTE_ALLELIC) != 0
+    budget = (
+        np.asarray(graph.budget_kept, dtype=bool)
+        if graph is not None and graph.budget_kept is not None
+        else np.ones(n_v, dtype=bool)
+    )
+    ext = np.isin(np.asarray(stats.column_kind)[cols], (COL_EXT_5P, COL_EXT_3P))
+    ok = allelic & budget & ~ext & ~in_resolved
+    site = _candidate_sites(stats, cand)
+    if site is None:
+        site = np.full(n_v, -1, dtype=np.int64)
+    is_gap = np.asarray(stats.is_gap, dtype=bool)[cols]
+    hp_run = np.asarray(stats.hp_run)[cols]
+    groups: dict[tuple, list[int]] = {}
+    for v in range(n_v):
+        key = ("run", int(site[v])) if site[v] >= 0 else ("col", v)
+        groups.setdefault(key, []).append(v)
+    out = []
+    for members in groups.values():
+        m = np.asarray(members, dtype=np.int64)
+        if not ok[m].all():
+            continue
+        if not is_gap[m].any():
+            kind = SITE_SUBSTITUTION
+        elif (hp_run[m] >= int(homopolymer_min_run)).any():
+            kind = SITE_HOMOPOLYMER
+        else:
+            kind = SITE_INDEL
+        out.append((m, kind))
+    out.sort(key=lambda site_kind: int(site_kind[0][0]))
+    return out
+
+
+def _site_length_of(cand, site_cols, kind: str) -> np.ndarray | None:
+    """The major alleles of a gap site's columns, which make its allele a
+    length change (`covariance.site_alleles`); ``None`` for a substitution."""
+    if kind == SITE_SUBSTITUTION:
+        return None
+    return np.asarray(cand.major, dtype=np.int64)[np.asarray(site_cols, dtype=np.int64)]
+
+
+def _member_units(member_sample: np.ndarray, sample_units) -> np.ndarray:
+    """``(M,)`` the unit each member counts in for the sample route; ``-1``
+    for an unknown sample and for a sample its unit excludes (``"-"``).
+
+    ``sample_units`` are ``(sample_id, unit)`` pairs; a sample not listed is a
+    unit of its own; ``None`` makes every sample its own unit.
+    """
+    s = np.asarray(member_sample, dtype=np.int64)
+    if sample_units is None:
+        return np.where(s >= 0, s, -1)
+    names = sorted({u for _sid, u in sample_units if u != "-"})
+    index = {u: i for i, u in enumerate(names)}
+    of = {int(sid): (-1 if u == "-" else index[u]) for sid, u in sample_units}
+    out = np.full(s.shape[0], -1, dtype=np.int64)
+    base = len(names)
+    for sid in np.unique(s[s >= 0]).tolist():
+        out[s == sid] = of.get(int(sid), base + int(sid))
+    return out
+
+
+def _signature_kinds(graph, signatures) -> list[str]:
+    """The kind of each ``quasi_cliques`` signature (see :data:`SIGNATURE_KINDS`)."""
+    edges = np.asarray(graph.edges, dtype=np.int64).reshape(-1, 2)
+    self_v = set(edges[edges[:, 0] == edges[:, 1], 0].tolist())
+    out = []
+    for s in signatures:
+        if len(s) >= 2:
+            out.append("clique")
+        elif int(s[0]) in self_v:
+            out.append("coverage_run")
+        else:
+            out.append("leftover")
+    return out
 
 
 def specs_from_assignments(
@@ -388,33 +551,114 @@ def same_children(
     return tuple(np.asarray(col, dtype=np.int64) for col in out)
 
 
-def _same_groups(
+def homopolymer_same_children(
     built: list[tuple[ConsensusResult, int, int]],
     *,
     tol_5p: int,
     tol_3p: int,
     short_tol_div: int,
-) -> np.ndarray:
-    """``head[k]``: the child that child ``k`` folds into (itself if none).
+    min_run: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """The pairs of children whose emitted sequences differ ONLY in
+    homopolymer run lengths, with ends within the tolerances.
 
-    ``built`` is heaviest first. The heaviest child not yet in a group
-    starts one, and takes, heaviest first, each child that is the same as
-    EVERY member so far. Sameness is a tolerance and is not transitive: a
+    ``built[k]`` is ``(cres, lo, hi)`` as for :func:`same_children`. Every
+    child is on one column plan, so a pair is cut at the SAME plan columns at
+    both ends of the frame span they share, ``[max(starts), min(ends))``:
+    whatever either reaches beyond that is extent, measured in bases there
+    and judged against the tolerance exactly as :func:`same_children` judges
+    it, and inside it the two strings cover the same region and are compared
+    by :func:`~..variants.homopolymer_equivalent`. No alignment, so the
+    answer does not depend on where an indel was placed within a run.
+
+    Returns ``(a, b, n_edits)``: the pairs, and the length change between
+    them over the shared span, always at least 1 — a pair that is the same
+    there is :func:`same_children`'s, so that ``fold_same`` alone decides it.
+    """
+    spans = [_frame_span(c, lo, hi) for c, lo, hi in built]
+    winners = [np.asarray(c.winner) for c, _lo, _hi in built]
+    seqs = [c.consensus[lo:hi] for c, lo, hi in built]
+
+    def bases(k: int, x: int, y: int) -> int:
+        return int((winners[k][x:y] != _WINNER_GAP).sum())
+
+    out: tuple[list, list, list] = ([], [], [])
+    for i in range(len(built)):
+        for j in range(i + 1, len(built)):
+            if spans[i] is None or spans[j] is None:
+                continue
+            (si, ei), (sj, ej) = spans[i], spans[j]
+            lo_f, hi_f = max(si, sj), min(ei, ej)
+            if hi_f <= lo_f:
+                continue
+            off_5p = bases(j, sj, si) if sj < si else -bases(i, si, sj)
+            off_3p = bases(j, ei, ej) if ej > ei else -bases(i, ej, ei)
+            cap = min(len(seqs[i]), len(seqs[j])) // short_tol_div
+            if abs(off_5p) > min(tol_5p, cap) or abs(off_3p) > min(tol_3p, cap):
+                continue
+            ci, cj = built[i][0].consensus, built[j][0].consensus
+            a_i = bases(i, 0, lo_f)
+            a_j = bases(j, 0, lo_f)
+            shared_i = ci[a_i : a_i + bases(i, lo_f, hi_f)]
+            shared_j = cj[a_j : a_j + bases(j, lo_f, hi_f)]
+            n = homopolymer_equivalent(shared_i, shared_j, min_run=min_run)
+            # At least one run length differs: a pair the same over the span
+            # is sameness, `fold_same`'s to decide, not this rule's.
+            if n is not None and n > 0:
+                for col, v in zip(out, (i, j, n)):
+                    col.append(v)
+    return tuple(np.asarray(col, dtype=np.int64) for col in out)
+
+
+#: How a folded child is related to the head of its node (``fold_kind``).
+FOLD_SAME = "same"
+FOLD_HOMOPOLYMER = "homopolymer"
+
+
+def _fold_groups(
+    built: list[tuple[ConsensusResult, int, int]],
+    *,
+    tol_5p: int,
+    tol_3p: int,
+    short_tol_div: int,
+    same: bool = True,
+    hp_min_run: int | None = None,
+    protected: np.ndarray | None = None,
+) -> tuple[np.ndarray, list]:
+    """``(head, kind)``: the child each child folds into (itself if none),
+    and how a folded child is related to its head (``FOLD_SAME`` /
+    ``FOLD_HOMOPOLYMER``; ``None`` for a head).
+
+    ``built`` is heaviest first. Two children are related when they are the
+    same (:func:`same_children`, if ``same``) or differ only in homopolymer
+    length (:func:`homopolymer_same_children`, if ``hp_min_run`` is given),
+    and a pair marked in ``protected`` (``(n, n)`` bool) is never related by
+    the length rule: a split the sample route made on purpose. The heaviest
+    child not yet in a group starts one, and takes, heaviest first, each
+    child related to EVERY member so far. Neither relation is transitive (a
     child lacking 20 nt at one end can be the same as two that differ inside
-    those 20 nt, and children 25 nt apart in pairs can lie 50 nt apart at
-    the ends of a chain. Holding every pair to it, each at its own length's
-    tolerance, keeps both out, and a child related to none of a group's
-    members cannot change whether they fold (Codex's review, 2026-11-25).
+    those 20 nt; A and B, B and C can differ in length at different runs
+    while A and C also differ by a base), so holding every pair to it keeps
+    a chain of tolerances from joining what no pair would (Codex's review,
+    2026-11-25).
     """
     n = len(built)
     head = np.arange(n, dtype=np.int64)
-    a, b, _, _ = same_children(
-        built, tol_5p=tol_5p, tol_3p=tol_3p, short_tol_div=short_tol_div
-    )
-    if a.size == 0:
-        return head
-    same = np.zeros((n, n), dtype=bool)
-    same[a, b] = same[b, a] = True
+    kind: list = [None] * n
+    is_same = np.zeros((n, n), dtype=bool)
+    is_hp = np.zeros((n, n), dtype=bool)
+    tol = dict(tol_5p=tol_5p, tol_3p=tol_3p, short_tol_div=short_tol_div)
+    if same:
+        a, b, _, _ = same_children(built, **tol)
+        is_same[a, b] = is_same[b, a] = True
+    if hp_min_run is not None:
+        a, b, _n = homopolymer_same_children(built, min_run=int(hp_min_run), **tol)
+        is_hp[a, b] = is_hp[b, a] = True
+        if protected is not None:
+            is_hp &= ~np.asarray(protected, dtype=bool)
+    related = is_same | is_hp
+    if not related.any():
+        return head, kind
     grouped = np.zeros(n, dtype=bool)
     for k in range(n):
         if grouped[k]:
@@ -422,10 +666,26 @@ def _same_groups(
         grouped[k] = True
         members = [k]
         for m in range(k + 1, n):
-            if not grouped[m] and same[m, members].all():
+            if not grouped[m] and related[m, members].all():
                 members.append(m)
                 grouped[m] = True
                 head[m] = k
+                kind[m] = FOLD_SAME if is_same[m, k] else FOLD_HOMOPOLYMER
+    return head, kind
+
+
+def _same_groups(
+    built: list[tuple[ConsensusResult, int, int]],
+    *,
+    tol_5p: int,
+    tol_3p: int,
+    short_tol_div: int,
+) -> np.ndarray:
+    """``head[k]``: the child that child ``k`` folds into (itself if none),
+    by sameness alone — :func:`_fold_groups` without the length rule."""
+    head, _kind = _fold_groups(
+        built, tol_5p=tol_5p, tol_3p=tol_3p, short_tol_div=short_tol_div
+    )
     return head
 
 
@@ -517,6 +777,110 @@ def pooled_node(
     return node
 
 
+def _sample_route(
+    internals,
+    states,
+    stats,
+    cand,
+    graph,
+    signatures,
+    assignments,
+    *,
+    is_gap,
+    hp_site,
+    member_sample,
+    sample_units,
+    test,
+    alpha,
+    min_effect,
+    overdispersion,
+    min_reads,
+    min_sample_reads,
+    min_frac,
+    homopolymer_min_run,
+    max_sites,
+) -> None:
+    """Split lone sites whose minor-allele share differs between samples.
+
+    The lone sites the frequency route did not take — homopolymer runs, and
+    substitutions or indels below its bar — are tested when their minor
+    pattern clears ``min_reads`` and ``min_frac``: per unit (an individual;
+    `_member_units`), the minor weight against the weight observing the site,
+    by `covariance.sample_heterogeneity`. A site splits (two-state, as the
+    frequency route) at ``p < alpha`` and ``V >= min_effect``; at most
+    ``max_sites``, strongest effect first. Every tested site is recorded per
+    sample in ``internals.sample_sites``. Nothing else in the M-step reads a
+    read's sample.
+    """
+    units = _member_units(member_sample, sample_units)
+    if np.unique(units[units >= 0]).size < 2:
+        return
+    w = np.asarray(states.weight, dtype=np.float64)
+    split_queue = []
+    for site_cols, kind in _lone_sites(
+        stats,
+        cand,
+        graph,
+        signatures,
+        internals.signature_kind,
+        homopolymer_min_run=homopolymer_min_run,
+    ):
+        gu = ~is_gap[site_cols] if hp_site is not None else None
+        lo = _site_length_of(cand, site_cols, kind)
+        minor, mass, depth = cv.site_minor(states, site_cols, gap_unobserved=gu, length_of=lo)
+        if minor is None or depth <= 0 or mass < min_reads or mass / depth < min_frac:
+            continue
+        _x, seen, allele = cv.site_alleles(states, site_cols, gap_unobserved=gu, length_of=lo)
+        carries = seen & (allele == minor)
+        ok_u = seen & (units >= 0)
+        n_units = int(units.max()) + 1 if (units >= 0).any() else 0
+        nu = np.bincount(units[ok_u], weights=w[ok_u], minlength=n_units)
+        xu = np.bincount(units[ok_u & carries], weights=w[ok_u & carries], minlength=n_units)
+        p, v_eff, per_df, k = cv.sample_heterogeneity(
+            xu, nu, test=test, overdispersion=overdispersion, min_sample_reads=min_sample_reads
+        )
+        split = k >= 2 and p < alpha and v_eff >= min_effect
+        samples = np.unique(member_sample[seen & (member_sample >= 0)])
+        n_total = np.array([w[seen & (member_sample == sid)].sum() for sid in samples])
+        n_minor = np.array([w[carries & (member_sample == sid)].sum() for sid in samples])
+        internals.sample_sites.append(
+            {
+                "columns": np.asarray(site_cols, dtype=np.int64),
+                "kind": kind,
+                "sample_id": samples.astype(np.int64),
+                "n_minor": n_minor,
+                "n_total": n_total,
+                "p": float(p),
+                "effect": float(v_eff),
+                "chi2_per_df": float(per_df),
+                "split": bool(split),
+            }
+        )
+        if split:
+            split_queue.append(
+                (v_eff, mass, site_cols, minor, gu, lo, len(internals.sample_sites) - 1)
+            )
+    split_queue.sort(key=lambda c: (-c[0], -c[1], int(c[2][0])))
+    for site in internals.sample_sites:
+        site["split"] = False
+    for _v, _m, site_cols, minor, gu, lo, at in split_queue[: max(0, int(max_sites))]:
+        internals.sample_sites[at]["split"] = True
+        assignments.append(
+            cv.resolve_site(
+                states,
+                site_cols,
+                minor,
+                eps=cand.eps[site_cols],
+                gap_unobserved=gu,
+                length_of=lo,
+            )
+        )
+        signatures.append(np.asarray(site_cols, dtype=np.int32))
+        internals.signature_kind.append("sample")
+        internals.resolved.append(np.asarray(site_cols, dtype=np.int64))
+        internals.resolved_of.append(len(signatures) - 1)
+
+
 def refine_template_with_internals(
     frame: str,
     members: list[MemberSpec],
@@ -548,6 +912,25 @@ def refine_template_with_internals(
     same_tol_5p: int = 30,
     same_tol_3p: int = 30,
     same_short_tol_div: int = 10,
+    homopolymer_one_site: bool = True,
+    min_linkage_phi: float = 0.5,
+    depletion_max_ratio: float = 0.25,
+    homopolymer_splits: bool = False,
+    homopolymer_min_run: int = 2,
+    single_site_min_frac: float = 0.2,
+    single_site_min_reads: float = 20.0,
+    single_site_indels: bool = False,
+    single_site_max_sites: int = 3,
+    sample_splits: bool = True,
+    sample_split_test: str = "adjusted-chi2",
+    sample_split_alpha: float = 1e-4,
+    sample_split_min_effect: float = 0.3,
+    sample_split_overdispersion: float = 0.01,
+    sample_split_min_reads: float = 10.0,
+    sample_split_min_sample_reads: float = 5.0,
+    sample_split_min_frac: float = 0.05,
+    sample_units: tuple | None = None,
+    member_sample: np.ndarray | None = None,
 ) -> tuple[list[RefinedTemplate], KernelInternals | None]:
     """:func:`refine_template`, also returning what it computed on the way.
 
@@ -580,6 +963,9 @@ def refine_template_with_internals(
     once more on the pooled plan; the node's ``allele_string`` is its
     heaviest child's. Haplotype ids stay ordered by weight, and a template
     with no same children is emitted exactly as before.
+
+    ``member_sample`` (``(M,)`` int, -1 where unknown) is each member's
+    demux sample, parallel to ``members``. Only the sample route reads it.
     """
     if not members:
         return [], None
@@ -642,9 +1028,14 @@ def refine_template_with_internals(
             cand,
             q_edge=q_edge,
             max_cooccurrence_budget=max_cooccurrence_budget,
+            site_id=_candidate_sites(stats, cand) if homopolymer_one_site else None,
+            min_linkage_phi=min_linkage_phi,
+            depletion_max_ratio=depletion_max_ratio,
         )
         diag.update(
             n_pairs_seen=graph.n_pairs_seen,
+            n_pairs_same_site=graph.n_pairs_same_site,
+            n_pairs_below_linkage=graph.n_pairs_below_linkage,
             n_tested_pairs=graph.n_tested,
             n_significant_edges=graph.n_significant,
             n_retained=int(graph.keep.sum()),
@@ -652,21 +1043,130 @@ def refine_template_with_internals(
             sum_k2=graph.sum_k2,
         )
         signatures = cv.quasi_cliques(graph, gamma=gamma)
-        assignments = [
-            cv.resolve_signature(
-                states, s, eps=cand.eps[s], a_min=a_min, max_patterns=max_nodes
+        internals.signature_kind = _signature_kinds(graph, signatures)
+        cols = np.asarray(cand.columns, dtype=np.int64)
+        is_gap = np.asarray(stats.is_gap, dtype=bool)[cols]
+        hp_site = None
+        if not homopolymer_splits:
+            # A length change of a homopolymer run: either allele a gap, in a
+            # context run of at least `homopolymer_min_run`. is_hp and the
+            # error model are not touched.
+            hp_site = is_gap & (
+                np.asarray(stats.hp_run)[cols] >= int(homopolymer_min_run)
             )
-            for s in signatures
-        ]
+        internals.hp_site = hp_site
+        for k, sig in enumerate(signatures):
+            res = sig if hp_site is None else sig[~hp_site[sig]]
+            if res.size == 0:
+                # Nothing in it but run lengths: recorded, not resolved.
+                internals.signature_kind[k] = "homopolymer_unresolved"
+                continue
+            assignments.append(
+                cv.resolve_signature(
+                    states,
+                    res,
+                    eps=cand.eps[res],
+                    a_min=a_min,
+                    max_patterns=max_nodes,
+                    # A gap at a substitution column says nothing about its
+                    # base (an N does the same); see `resolve_signature`.
+                    gap_unobserved=None if hp_site is None else ~is_gap[res],
+                )
+            )
+            internals.resolved.append(res)
+            internals.resolved_of.append(k)
+        if single_site_min_frac > 0:
+            # A site with no covarying partner splits on its own minor allele
+            # when that allele is frequent and supported enough (2026-11-28,
+            # ledger #85): genotype-perfect alleles and paralog differences
+            # that covariance can never sort. Substitutions, unless indels are
+            # admitted; homopolymer runs only when their lengths may split.
+            allowed = {SITE_SUBSTITUTION}
+            if single_site_indels:
+                allowed.add(SITE_INDEL)
+            if homopolymer_splits:
+                allowed.add(SITE_HOMOPOLYMER)
+            chosen = []
+            for site_cols, kind in _lone_sites(
+                stats,
+                cand,
+                graph,
+                signatures,
+                internals.signature_kind,
+                homopolymer_min_run=homopolymer_min_run,
+            ):
+                if kind not in allowed:
+                    continue
+                gu = ~is_gap[site_cols] if hp_site is not None else None
+                lo = _site_length_of(cand, site_cols, kind)
+                minor, mass, depth = cv.site_minor(
+                    states, site_cols, gap_unobserved=gu, length_of=lo
+                )
+                if minor is None or depth <= 0:
+                    continue
+                frac = mass / depth
+                if frac >= single_site_min_frac and mass >= single_site_min_reads:
+                    chosen.append((frac, mass, site_cols, minor, gu, lo))
+            chosen.sort(key=lambda c: (-c[0], -c[1], int(c[2][0])))
+            for _frac, _mass, site_cols, minor, gu, lo in chosen[: int(single_site_max_sites)]:
+                assignments.append(
+                    cv.resolve_site(
+                        states,
+                        site_cols,
+                        minor,
+                        eps=cand.eps[site_cols],
+                        gap_unobserved=gu,
+                        length_of=lo,
+                    )
+                )
+                signatures.append(np.asarray(site_cols, dtype=np.int32))
+                internals.signature_kind.append("single_site")
+                internals.resolved.append(np.asarray(site_cols, dtype=np.int64))
+                internals.resolved_of.append(len(signatures) - 1)
+        n_lone_signatures = internals.signature_kind.count("single_site")
+        if sample_splits and member_sample is not None and n_lone_signatures < int(
+            single_site_max_sites
+        ):
+            _sample_route(
+                internals,
+                states,
+                stats,
+                cand,
+                graph,
+                signatures,
+                assignments,
+                is_gap=is_gap,
+                hp_site=hp_site,
+                member_sample=np.asarray(member_sample, dtype=np.int64),
+                sample_units=sample_units,
+                test=sample_split_test,
+                alpha=sample_split_alpha,
+                min_effect=sample_split_min_effect,
+                overdispersion=sample_split_overdispersion,
+                min_reads=sample_split_min_reads,
+                min_sample_reads=sample_split_min_sample_reads,
+                min_frac=sample_split_min_frac,
+                homopolymer_min_run=homopolymer_min_run,
+                max_sites=int(single_site_max_sites) - n_lone_signatures,
+            )
         internals.states = states
         internals.graph = graph
         internals.signatures = signatures
         internals.assignments = assignments
-    diag["n_signatures"] = len(signatures)
+    resolved = internals.resolved
+    diag["n_signatures"] = len(resolved)
+    diag["n_signatures_leftover"] = internals.signature_kind.count("leftover")
+    diag["n_signatures_homopolymer"] = internals.signature_kind.count(
+        "homopolymer_unresolved"
+    )
+    diag["n_signatures_single_site"] = internals.signature_kind.count("single_site")
+    diag["n_signatures_sample"] = internals.signature_kind.count("sample")
+    diag["n_sample_sites_tested"] = len(internals.sample_sites)
 
+    # Only the columns that distinguish a node are declared on it.
     declared = (
-        np.concatenate([cand.columns[s] for s in signatures])
-        if signatures
+        np.concatenate([cand.columns[r] for r in resolved])
+        if resolved
         else np.empty(0, dtype=np.int64)
     )
     declared.sort()
@@ -737,6 +1237,7 @@ def refine_template_with_internals(
         return _annotate_orf(node, min_aa_length)
 
     diag["n_folded_same"] = 0
+    diag["n_folded_homopolymer"] = 0
     if not assignments:
         diag["n_nodes"] = 1
         return [_node(0, np.arange(len(members)), "")], internals
@@ -754,7 +1255,7 @@ def refine_template_with_internals(
         inverse,
         _tuple_patterns(assignments, keys),
         w,
-        _log_odds(_sig_eps(cand, signatures)),
+        _log_odds(_sig_eps(cand, resolved)),
         min_node_reads=min_node_reads,
         max_nodes=max_nodes,
     )
@@ -770,13 +1271,34 @@ def refine_template_with_internals(
     idx_of = [np.flatnonzero(labels == t) for t in order.tolist()]
     built = [_child(idx) for idx in idx_of]
     head = np.arange(len(built), dtype=np.int64)
-    if fold_same and len(built) > 1:
-        head = _same_groups(
+    fold_kind: list = [None] * len(built)
+    # Children a sample-route split separated are never folded by the length
+    # rule: that split was made on purpose, on evidence the rule cannot see.
+    protected = None
+    sample_j = [
+        j
+        for j, k in enumerate(internals.resolved_of)
+        if internals.signature_kind[k] == "sample"
+    ]
+    if sample_j and len(built) > 1:
+        tup = keys[surv][order][:, sample_j]
+        protected = (tup[:, None, :] != tup[None, :, :]).any(axis=2)
+    if (fold_same or not homopolymer_splits) and len(built) > 1:
+        # Children that are the same, and — unless homopolymer splits are
+        # allowed — children whose emitted sequences differ only in run
+        # length, are one node: the length rule's guarantee, whatever made
+        # the split (a homopolymer pattern inside a signature with a real
+        # site, a consensus call at a hotspot, a leftover signature).
+        head, fold_kind = _fold_groups(
             built,
             tol_5p=same_tol_5p,
             tol_3p=same_tol_3p,
             short_tol_div=same_short_tol_div,
+            same=fold_same,
+            hp_min_run=None if homopolymer_splits else int(homopolymer_min_run),
+            protected=protected,
         )
+    internals.fold_kind = fold_kind
     groups = [np.flatnonzero(head == g) for g in np.unique(head)]
     group_mass = np.array([float(new_mass[order[k]].sum()) for k in groups])
     # Haplotype ids by weight, as before; with nothing folded this is the
@@ -784,7 +1306,8 @@ def refine_template_with_internals(
     # exactly as it was.
     by_mass = np.argsort(-group_mass, kind="stable")
     diag["n_nodes"] = len(groups)
-    diag["n_folded_same"] = len(built) - len(groups)
+    diag["n_folded_same"] = fold_kind.count(FOLD_SAME)
+    diag["n_folded_homopolymer"] = fold_kind.count(FOLD_HOMOPOLYMER)
     node_of_survivor = np.empty(surv.shape[0], dtype=np.int64)
     out: list[RefinedTemplate] = []
     for hid, g in enumerate(by_mass.tolist()):
@@ -834,6 +1357,25 @@ def refine_template(
     same_tol_5p: int = 30,
     same_tol_3p: int = 30,
     same_short_tol_div: int = 10,
+    homopolymer_one_site: bool = True,
+    min_linkage_phi: float = 0.5,
+    depletion_max_ratio: float = 0.25,
+    homopolymer_splits: bool = False,
+    homopolymer_min_run: int = 2,
+    single_site_min_frac: float = 0.2,
+    single_site_min_reads: float = 20.0,
+    single_site_indels: bool = False,
+    single_site_max_sites: int = 3,
+    sample_splits: bool = True,
+    sample_split_test: str = "adjusted-chi2",
+    sample_split_alpha: float = 1e-4,
+    sample_split_min_effect: float = 0.3,
+    sample_split_overdispersion: float = 0.01,
+    sample_split_min_reads: float = 10.0,
+    sample_split_min_sample_reads: float = 5.0,
+    sample_split_min_frac: float = 0.05,
+    sample_units: tuple | None = None,
+    member_sample: np.ndarray | None = None,
 ) -> list[RefinedTemplate]:
     """Refine one template into its state-tuple nodes.
 
@@ -871,11 +1413,31 @@ def refine_template(
         same_tol_5p=same_tol_5p,
         same_tol_3p=same_tol_3p,
         same_short_tol_div=same_short_tol_div,
+        homopolymer_one_site=homopolymer_one_site,
+        min_linkage_phi=min_linkage_phi,
+        depletion_max_ratio=depletion_max_ratio,
+        homopolymer_splits=homopolymer_splits,
+        homopolymer_min_run=homopolymer_min_run,
+        single_site_min_frac=single_site_min_frac,
+        single_site_min_reads=single_site_min_reads,
+        single_site_indels=single_site_indels,
+        single_site_max_sites=single_site_max_sites,
+        sample_splits=sample_splits,
+        sample_split_test=sample_split_test,
+        sample_split_alpha=sample_split_alpha,
+        sample_split_min_effect=sample_split_min_effect,
+        sample_split_overdispersion=sample_split_overdispersion,
+        sample_split_min_reads=sample_split_min_reads,
+        sample_split_min_sample_reads=sample_split_min_sample_reads,
+        sample_split_min_frac=sample_split_min_frac,
+        sample_units=sample_units,
+        member_sample=member_sample,
     )
     return nodes
 
 
 __all__ = [
+    "SIGNATURE_KINDS",
     "KernelInternals",
     "RefinedTemplate",
     "pooled_node",

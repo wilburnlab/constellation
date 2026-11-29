@@ -94,6 +94,11 @@ class ColumnStats:
     boundary_expected: np.ndarray
     n_assigned: float
     n_columns: int
+    #: int32 — which *site* each column belongs to (:func:`site_ids`). Two
+    #: columns of one homopolymer run are one site: one change of the run's
+    #: length can be written at either, or at both, and those columns are not
+    #: independent evidence. ``None`` on hand-built stats.
+    site_id: np.ndarray | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -240,6 +245,66 @@ def _context_codes(cres, pwm: np.ndarray) -> np.ndarray:
     return np.where(codes < 4, codes, best_base)
 
 
+def site_ids(pwm: np.ndarray, major: np.ndarray, depth: np.ndarray) -> np.ndarray:
+    """``(F,)`` int32: the site each PWM column belongs to.
+
+    A site is a maximal run of the same MAJOR base over the columns whose
+    majority is a base, so a run is read off the sequence the template's
+    reads agree on. Two rules keep it from being cut or invented:
+
+    * A column whose majority is a gap (a planned insertion, or a deletion
+      most reads carry) is transparent to the runs. It joins the run beside
+      it whose base is the base most voted there — an inserted G in a G5 run
+      is that run — and otherwise is a site of its own: an inserted T inside
+      a G run is a T, and the G run's columns either side of it stay one
+      site.
+    * A column with no base votes at all (depth 0, or gap votes only) is a
+      site of its own. ``argmax`` of nothing is A, and letting it extend an
+      A run would invent one.
+
+    Only the homopolymer rule reads this (`covariance_graph`'s ``site_id``),
+    as a grouping of GAP columns; ``hp_run`` and the error model's context are
+    measured as before.
+    """
+    pwm = np.asarray(pwm, dtype=np.float64)
+    f = pwm.shape[0]
+    out = np.full(f, -1, dtype=np.int64)
+    if f == 0:
+        return out.astype(np.int32)
+    major = np.asarray(major, dtype=np.int64)
+    base_votes = pwm[:, :4].sum(axis=1)
+    on_run = (major < _GAP) & (np.asarray(depth) > 0) & (base_votes > 0)
+    idx = np.flatnonzero(on_run)
+    n_runs = 0
+    if idx.size:
+        b = major[idx]
+        change = np.concatenate([[True], b[1:] != b[:-1]])
+        grp = np.cumsum(change) - 1
+        out[idx] = grp
+        n_runs = int(grp[-1]) + 1
+    rest = np.flatnonzero(~on_run)
+    if rest.size:
+        best = np.argmax(pwm[rest, :4], axis=1)
+        voted = base_votes[rest] > 0
+        joined = np.full(rest.size, -1, dtype=np.int64)
+        if idx.size:
+            # The nearest run column on each side.
+            right = np.searchsorted(idx, rest, side="right")
+            left = right - 1
+            has_l = left >= 0
+            has_r = right < idx.size
+            lcol = idx[np.clip(left, 0, idx.size - 1)]
+            rcol = idx[np.clip(right, 0, idx.size - 1)]
+            take_l = voted & has_l & (major[lcol] == best)
+            take_r = voted & ~take_l & has_r & (major[rcol] == best)
+            joined[take_l] = out[lcol[take_l]]
+            joined[take_r] = out[rcol[take_r]]
+        alone = joined < 0
+        joined[alone] = n_runs + np.arange(int(alone.sum()))
+        out[rest] = joined
+    return out.astype(np.int32)
+
+
 def column_stats(
     cres,
     *,
@@ -345,6 +410,7 @@ def column_stats(
         boundary_expected=boundary_expected,
         n_assigned=total,
         n_columns=f,
+        site_id=site_ids(pwm, major, depth),
     )
 
 
@@ -622,4 +688,5 @@ __all__ = [
     "ColumnStats",
     "candidate_columns",
     "column_stats",
+    "site_ids",
 ]

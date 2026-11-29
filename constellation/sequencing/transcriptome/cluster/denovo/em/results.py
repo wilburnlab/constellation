@@ -36,6 +36,7 @@ from constellation.sequencing.transcriptome.cluster.denovo.em.round_io import (
     read_round_membership,
     read_round_nodes,
     read_round_reads,
+    read_round_sample_sites,
     read_round_templates,
 )
 from constellation.sequencing.transcriptome.cluster.denovo.em.support import (
@@ -160,13 +161,15 @@ def node_membership(run_dir: Path, round_index: int) -> pa.Table:
 
 def mstep_record(run_dir: Path, round_index: int, what: str = "templates"):
     """One of a round's M-step tables: ``templates``, ``disagreements``,
-    ``columns``, ``covariance`` or ``reads``; ``None`` if the round predates it."""
+    ``columns``, ``covariance``, ``reads`` or ``sample_sites``; ``None`` if the
+    round predates it."""
     readers = {
         "templates": read_round_templates,
         "disagreements": read_round_disagreements,
         "columns": read_round_columns,
         "covariance": read_round_covariance,
         "reads": read_round_reads,
+        "sample_sites": read_round_sample_sites,
     }
     if what not in readers:
         raise ValueError(f"unknown M-step table {what!r}; one of {sorted(readers)}")
@@ -188,6 +191,106 @@ def lineage(run_dir: Path) -> pa.Table:
 
         return LINEAGE_TABLE.empty_table()
     return pa.concat_tables([pq.read_table(f) for f in files])
+
+
+def split_history(run_dir: Path, cluster_id: int) -> pa.Table:
+    """The splits a final cluster descends from: one row per ancestor
+    template, newest first — its ``round``, ``template_id``,
+    ``n_nodes_emitted`` and ``split_kinds`` (the kinds of signature it split
+    on, ``mstep.SIGNATURE_KINDS``; null where it emitted one node, and in
+    rounds recorded before 2026-11-28).
+
+    From every round node that contributed reads to the cluster — its own,
+    and each the final merge absorbed or the closing fold folded into it —
+    back through the lineage (every parent of a between-round merge survivor
+    too). A ``sample`` among the kinds means a split was made because an
+    allele's share differed between samples: a later test of that difference
+    on the cluster is selection-biased, whichever of its nodes the split was
+    an ancestor of.
+    """
+    from constellation.sequencing.transcriptome.cluster.denovo.em.refine import (
+        _ROUND_SHIFT,
+    )
+
+    run_dir = Path(run_dir)
+    cn = cluster_nodes(run_dir)
+    hit = cn.filter(pc.equal(cn.column("cluster_id"), int(cluster_id))).to_pylist()
+    if not hit:
+        raise ValueError(f"no cluster {cluster_id} in {run_dir}")
+    row = hit[0]
+    contributing = [
+        int(t)
+        for key in ("absorbed_node_template_ids", "folded_node_template_ids")
+        for t in (row.get(key) or [])
+    ]
+    starts = [(int(row["round"]), int(row["parent_template_id"]))]
+    parent_of_node: dict[int, np.ndarray] = {}
+    for node_tid in contributing:
+        # A node's template id is template_id_for(node_round + 1, node row),
+        # its row in the round's node order.
+        r = (node_tid >> _ROUND_SHIFT) - 1
+        if r not in parent_of_node:
+            parent_of_node[r] = (
+                nodes(run_dir, r, columns=["parent_template_id"])
+                .column("parent_template_id")
+                .to_numpy(zero_copy_only=False)
+            )
+        at = node_tid & ((1 << _ROUND_SHIFT) - 1)
+        if 0 <= at < parent_of_node[r].size:
+            starts.append((r, int(parent_of_node[r][at])))
+    lin = lineage(run_dir)
+    parents: dict[tuple[int, int], list[int]] = {}
+    # A lineage row's `round` is its CHILD's round: the refine of round r
+    # writes r + 1 into r's lineage.parquet, with r's templates as parents.
+    for r, child, parent in zip(
+        lin.column("round").to_pylist(),
+        lin.column("child_template_id").to_pylist(),
+        lin.column("parent_template_id").to_pylist(),
+    ):
+        parents.setdefault((int(r), int(child)), []).append(int(parent))
+    records: dict[int, dict] = {}
+
+    def record(r: int) -> dict:
+        if r not in records:
+            t = read_round_templates(_round_dir(run_dir, r))
+            if t is None or not t.num_rows:
+                records[r] = {}
+            else:
+                kinds = (
+                    t.column("split_kinds").to_pylist()
+                    if "split_kinds" in t.column_names
+                    else [None] * t.num_rows
+                )
+                records[r] = dict(
+                    zip(
+                        t.column("template_id").to_pylist(),
+                        zip(t.column("n_nodes_emitted").to_pylist(), kinds),
+                    )
+                )
+        return records[r]
+
+    rows: list[tuple] = []
+    seen: set[tuple[int, int]] = set()
+    frontier = list(starts)
+    while frontier:
+        r, tid = frontier.pop()
+        if (r, tid) in seen or r < 1:
+            continue
+        seen.add((r, tid))
+        n_nodes, kinds = record(r).get(tid, (None, None))
+        rows.append((r, tid, n_nodes, kinds))
+        for p in parents.get((r, tid), []):
+            if p >= 0:
+                frontier.append((r - 1, p))
+    rows.sort(key=lambda x: (-x[0], x[1]))
+    return pa.table(
+        {
+            "round": pa.array([x[0] for x in rows], pa.int32()),
+            "template_id": pa.array([x[1] for x in rows], pa.int64()),
+            "n_nodes_emitted": pa.array([x[2] for x in rows], pa.int32()),
+            "split_kinds": pa.array([x[3] for x in rows], pa.string()),
+        }
+    )
 
 
 def assignments(run_dir: Path, round_index: int, columns: list[str] | None = None):
@@ -379,5 +482,6 @@ __all__ = [
     "replay_template",
     "round_summaries",
     "run_info",
+    "split_history",
     "support_tables",
 ]

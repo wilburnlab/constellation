@@ -433,3 +433,61 @@ def test_empty_candidate_set_is_well_formed():
     assert cand.columns.size == 0
     assert cand.n_allelic == cand.n_coverage == 0
     assert cand.route.dtype == np.int8 and cand.major.dtype == np.int8
+
+
+# ── sites (2026-11-28) ────────────────────────────────────────────────
+
+
+def _pwm(columns):
+    """columns: one dict per frame column, {base or '-': votes}."""
+    idx = {"A": 0, "C": 1, "G": 2, "T": 3, "-": 4}
+    pwm = np.zeros((len(columns), 5))
+    for i, col in enumerate(columns):
+        for k, v in col.items():
+            pwm[i, idx[k]] = v
+    return pwm
+
+
+def _sites(columns):
+    from constellation.sequencing.transcriptome.cluster.denovo.em.columns import (
+        site_ids,
+    )
+
+    pwm = _pwm(columns)
+    return site_ids(pwm, np.argmax(pwm, axis=1), pwm.sum(axis=1)).tolist()
+
+
+def test_a_homopolymer_run_is_one_site_with_its_deletion_column():
+    s = _sites([{"A": 10}, {"G": 10}, {"G": 8, "-": 2}, {"G": 10}, {"T": 10}])
+    assert s[1] == s[2] == s[3]
+    assert len({s[0], s[1], s[4]}) == 3
+
+
+def test_an_inserted_base_of_the_run_belongs_to_the_run():
+    """A gap-winning insertion column whose base is the run's base is the run:
+    the run's shorter and longer alleles are one site."""
+    s = _sites([{"A": 10}, {"G": 10}, {"G": 10}, {"-": 8, "G": 2}, {"G": 10}, {"T": 10}])
+    assert s[1] == s[2] == s[3] == s[4]
+
+
+def test_an_inserted_base_of_another_letter_does_not_cut_the_run():
+    """cres.frame-style context would read G2·T·G2: two runs, so a deletion
+    either side of the insertion would pair. The T is its own site; the G run
+    stays one."""
+    s = _sites([{"G": 10}, {"G": 9, "-": 1}, {"-": 8, "T": 2}, {"G": 10}, {"G": 9, "-": 1}])
+    assert s[0] == s[1] == s[3] == s[4]
+    assert s[2] != s[0]
+
+
+def test_a_column_with_no_base_votes_invents_no_a_run():
+    """argmax of nothing is A; it must not extend the A run beside it."""
+    s = _sites([{"A": 10}, {}, {"-": 5}, {"C": 10}])
+    assert s[1] != s[0] and s[2] != s[0]
+    assert s[1] != s[2]
+
+
+def test_column_stats_carries_site_ids():
+    frame = "ACGT" * 5 + "GGGGG" + "ACGT" * 5
+    _cres, stats = _stats(frame, [(frame, 10.0)])
+    assert stats.site_id is not None and stats.site_id.shape == (stats.n_columns,)
+    assert stats.site_id.dtype == np.int32

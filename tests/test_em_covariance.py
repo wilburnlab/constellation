@@ -546,3 +546,160 @@ def test_pattern_penalty_is_the_annealing_knob():
     assert resolve_signature(st, cols, eps=eps).patterns.shape[0] == 2
     strict = resolve_signature(st, cols, eps=eps, pattern_penalty=500.0)
     assert strict.patterns.shape[0] == 1, "a heavy penalty refuses to split"
+
+
+# ── effect sizes on the graph, and what made a signature (2026-11-28) ──
+
+
+def test_phi_is_computed_once_on_the_graph_from_the_edge_tables():
+    from constellation.sequencing.transcriptome.cluster.denovo.em.covariance import (
+        phi_log_odds,
+    )
+
+    rows = [[(0, 2), (1, 2)]] * 20 + [[]] * 80
+    g = covariance_graph(_states(rows, 2), _cand(2))
+    assert g.n_significant == 1
+    phi, lor = phi_log_odds(g.edge_n11, g.edge_n1x, g.edge_nx1, g.edge_n)
+    assert np.array_equal(g.edge_phi, phi) and np.array_equal(g.edge_log_odds, lor)
+    assert g.edge_phi[0] == pytest.approx(1.0)
+
+
+def test_a_star_leaves_leftover_single_column_signatures():
+    """quasi_cliques emits a retained column as a singleton when its partners
+    were taken: a split on one column that no single-site gate saw. Recorded
+    as such, not as a clique."""
+    from constellation.sequencing.transcriptome.cluster.denovo.em.mstep import (
+        _signature_kinds,
+    )
+
+    g = _graph(4, [(0, 1), (0, 2), (0, 3)])
+    sigs = quasi_cliques(g)
+    kinds = _signature_kinds(g, sigs)
+    assert sorted(kinds) == ["clique", "leftover", "leftover"]
+    self_g = _graph(2, [(0, 0), (0, 1)])
+    assert _signature_kinds(self_g, [np.array([0], np.int32)]) == ["coverage_run"]
+
+
+def test_two_columns_of_one_site_are_never_a_pair():
+    """One change written at two columns co-varies with itself (phi 1): with
+    a site id the pair is not tested, and leaves the BH family; without, it
+    is an edge, as before."""
+    rows = [[(0, 5), (1, 5)]] * 20 + [[]] * 80
+    g = covariance_graph(_states(rows, 2), _cand(2))
+    assert g.n_significant == 1 and g.n_pairs_same_site == 0
+    one = covariance_graph(_states(rows, 2), _cand(2), site_id=np.array([7, 7]))
+    assert one.n_significant == 0 and one.n_tested == 0
+    assert one.n_pairs_same_site == 1 and not one.keep.any()
+    # -1 is a site of its own.
+    apart = covariance_graph(_states(rows, 2), _cand(2), site_id=np.array([-1, -1]))
+    assert apart.n_significant == 1
+    with pytest.raises(ValueError, match="one value per candidate"):
+        covariance_graph(_states(rows, 2), _cand(2), site_id=np.array([1]))
+
+
+def test_a_same_site_pair_does_not_hide_the_sites_other_partners():
+    """Columns 0 and 1 are one site; each still pairs with column 2."""
+    rows = [[(0, 5), (1, 5), (2, 2)]] * 20 + [[]] * 80
+    g = covariance_graph(_states(rows, 3), _cand(3), site_id=np.array([3, 3, -1]))
+    pairs = {tuple(sorted(map(int, e))) for e in g.edges}
+    assert pairs == {(0, 2), (1, 2)}
+    assert g.n_pairs_same_site == 1
+
+
+# ── an edge needs an effect size (2026-11-28, ledger #84) ──────────────
+
+
+def _table(n11, n10, n01, n00, *, states=(2, 2)):
+    """Two allelic columns from a weighted 2x2: four read classes."""
+    rows = [[(0, states[0]), (1, states[1])], [(0, states[0])], [(1, states[1])], []]
+    return _states(rows, 2, weights=[n11, n10, n01, n00])
+
+
+def _edges(g):
+    return {tuple(sorted(map(int, e))) for e in g.edges}
+
+
+def test_a_weak_co_variation_is_significant_but_not_an_edge():
+    """Two error columns among low-quality reads: each minor at 10% of 5,000
+    reads, together in 2% (1% expected). phi 0.11, chi-square p ~ 1e-14."""
+    st = _table(100, 400, 400, 4100)
+    off = covariance_graph(st, _cand(2))
+    assert _edges(off) == {(0, 1)} and off.edge_phi[0] == pytest.approx(0.111, abs=0.01)
+    on = covariance_graph(st, _cand(2), min_linkage_phi=0.5)
+    assert _edges(on) == set() and not on.keep.any()
+    assert on.n_pairs_below_linkage == 1 and on.n_significant == 0
+    assert on.weak_phi[0] == pytest.approx(off.edge_phi[0])
+    assert on.weak_p_value[0] == pytest.approx(off.p_value[0])
+
+
+def test_a_tcp1_like_weak_depletion_is_refused():
+    """Tcp1 1605568's edge: 25 co-observed against 43.9 expected (ratio 0.57,
+    phi -0.03) among 11,664 reads — significant at p ~ 0.003, and nothing."""
+    st = _table(25, 724, 658, 10257)
+    off = covariance_graph(st, _cand(2))
+    assert _edges(off) == {(0, 1)}
+    on = covariance_graph(st, _cand(2), min_linkage_phi=0.5)
+    assert _edges(on) == set() and on.n_pairs_below_linkage == 1
+
+
+def test_an_exclusive_pair_at_low_frequency_is_kept_on_the_ratio():
+    """Three haplotypes: minor alleles at 10% each that never co-occur. |phi|
+    is only ~0.11, which a phi floor alone would refuse; the ratio keeps it."""
+    st = _table(0, 100, 100, 800)
+    on = covariance_graph(st, _cand(2), min_linkage_phi=0.5)
+    assert _edges(on) == {(0, 1)}
+    assert on.edge_phi[0] == pytest.approx(-0.111, abs=0.01)
+
+
+def test_a_strong_even_exclusion_is_kept_on_phi():
+    """50% / 50% minors co-observed at 0.4x what independence expects: the
+    ratio misses it, -phi 0.6 keeps it."""
+    st = _table(100, 400, 400, 100)
+    on = covariance_graph(st, _cand(2), min_linkage_phi=0.5)
+    assert _edges(on) == {(0, 1)}
+    assert on.edge_phi[0] == pytest.approx(-0.6, abs=0.01)
+
+
+def test_a_strongly_linked_pair_is_kept():
+    st = _table(15, 0, 0, 485)
+    on = covariance_graph(st, _cand(2), min_linkage_phi=0.5)
+    assert _edges(on) == {(0, 1)} and on.edge_phi[0] == pytest.approx(1.0)
+
+
+def test_a_pair_with_a_coverage_column_is_not_judged_on_phi():
+    """Cross-route tables mix denominators; phi is not defined on them."""
+    # phi ~0.25: a floor of 0.9 would refuse this pair were both allelic.
+    rows = [[(0, 2), (1, UNCOVERED)]] * 120 + [[(0, 2)]] * 180 + [[(1, UNCOVERED)]] * 180
+    rows += [[]] * 1020
+    route = [ROUTE_ALLELIC, ROUTE_COVERAGE]
+    st = _states(rows, 2, route=route)
+    cand = _cand(2, route=route)
+    off = covariance_graph(st, cand)
+    on = covariance_graph(st, cand, min_linkage_phi=0.9)
+    assert _edges(off) == {(0, 1)}
+    assert _edges(on) == _edges(off)
+    assert on.n_pairs_below_linkage == 0
+    allelic = _table(120, 180, 180, 1020)
+    assert _edges(covariance_graph(allelic, _cand(2), min_linkage_phi=0.9)) == set()
+
+
+@pytest.mark.parametrize("seed", range(6))
+def test_edges_under_a_floor_are_a_subset_of_the_edges_without(seed):
+    """BH first, then the floor: the floor can only remove edges. Filtering
+    weak pairs out of the family first would shrink it and could ADD edges
+    on a small template, since phi is a function of the tested statistic."""
+    rng = np.random.default_rng(seed)
+    n_v, m = 8, int(rng.integers(20, 400))
+    rows = []
+    linked = rng.random(m) < 0.2
+    for i in range(m):
+        r = {}
+        for c in range(n_v):
+            p = 0.9 if (linked[i] and c < 3) else 0.06
+            if rng.random() < p:
+                r[c] = 2
+        rows.append(sorted(r.items()))
+    st = _states(rows, n_v)
+    off = _edges(covariance_graph(st, _cand(n_v)))
+    for phi in (0.2, 0.5, 0.8):
+        assert _edges(covariance_graph(st, _cand(n_v), min_linkage_phi=phi)) <= off

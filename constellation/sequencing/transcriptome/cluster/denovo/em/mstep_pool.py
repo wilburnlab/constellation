@@ -34,7 +34,7 @@ exception.
 from __future__ import annotations
 
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, fields, replace
 from typing import Any
 
 import numpy as np
@@ -180,6 +180,188 @@ class MStepParams:
     same_tol_5p: int = 30
     same_tol_3p: int = 30
     same_short_tol_div: int = 10
+    #: Two gap columns of one homopolymer run are one site: never tested as a
+    #: pair, so a run's length change written at two columns cannot co-vary
+    #: with itself into a split (`covariance.covariance_graph`'s `site_id`).
+    #: On (2026-11-28, ledger #84); a run recorded before the field replays
+    #: without it.
+    homopolymer_one_site: bool = True
+    #: An edge needs an effect, not only a BH-significant p-value (which
+    #: grows with depth): phi at least this for a co-occurring pair; for a
+    #: depleted pair, co-occurrence at most `depletion_max_ratio` of what
+    #: independence expects, or -phi at least this (`covariance_graph`).
+    #: 0.5 (2026-11-28, ledger #84): real splits sit at |phi| ~ 1 (genotype-
+    #: linked p10 0.92; paralog-like p10 0.74), homopolymer-only ones at a
+    #: median 0.71 with 31% below 0.5. 0 switches both tests off; a run
+    #: recorded before the field replays with 0.
+    min_linkage_phi: float = 0.5
+    depletion_max_ratio: float = 0.25
+    #: Allow a homopolymer length difference, on its own, to separate two
+    #: nodes. Off (2026-11-28, ledger #84): homopolymer-only splits were 44% of
+    #: every round's splits from round 2 on and made 862 frameshifted
+    #: satellites; per-site homopolymer error runs at 2-25% and no run-length
+    #: curve captures it. Off means a signature's homopolymer columns never
+    #: distinguish a pattern, a signature of nothing else is not resolved, a
+    #: gap at a substitution column is unobserved, and children differing
+    #: only in run length are one node (`mstep.refine_template_with_internals`).
+    #: A run recorded before the field replays with it on.
+    homopolymer_splits: bool = False
+    #: A gap column in a context run at least this long is a homopolymer-
+    #: length column for that rule (and for the sequence comparison of
+    #: children). Not the error model's class: is_hp and epsilon are unchanged.
+    homopolymer_min_run: int = 2
+    #: The single-site route (2026-11-28, ledger #85): a site with no
+    #: covarying partner — a substitution; a non-homopolymer indel under
+    #: `single_site_indels`; a homopolymer run under `homopolymer_splits` —
+    #: splits on its own minor allele when it is at least this frequent and
+    #: carried by at least `single_site_min_reads` reads. 226 one-node
+    #: templates of em_261125's round 12 held such a substitution at >= 20%
+    #: with >= 20 minor reads: genotype-perfect alleles (Mkrn1, Rab3ip) and
+    #: paralog differences (Dynlt2a, Tssk6). Substitution error is ~0.15%
+    #: (per-template p99 0.27%), so 0.2 is conservative; the read floor is
+    #: what keeps a lower fraction safe at depth. 0 switches the route off;
+    #: a run recorded before the field replays without it. RNA editing
+    #: (A>G) splits edited from unedited molecules, which is defensible for
+    #: proteoforms.
+    single_site_min_frac: float = 0.2
+    single_site_min_reads: float = 20.0
+    single_site_indels: bool = False
+    #: At most this many single sites per template, strongest first: k of
+    #: them make up to 2^k state-tuples, and `max_nodes` caps the rest.
+    single_site_max_sites: int = 3
+    #: The first round the route acts in (`MStepParams.effective`). Round-1
+    #: templates are single seed reads; from round 2 every template is a
+    #: consensus, and the lone columns measured persist to round 12, so
+    #: starting at 2 costs nothing.
+    single_site_from_round: int = 2
+    #: The sample route (PI, 2026-11-28): a lone site the frequency route did
+    #: not take — a homopolymer run, or a substitution or indel below its bar
+    #: — splits when its minor allele's share differs between samples (mice)
+    #: beyond what one shared error rate explains: per-sample variation is
+    #: taken as biological. On by default; does nothing with fewer than two
+    #: samples. A cluster it splits is selection-biased for a later genotype
+    #: test, and is tagged (`signature_kind = "sample"`). Same round gate as
+    #: the frequency route. A run recorded before the field replays without.
+    sample_splits: bool = True
+    #: `covariance.SAMPLE_TESTS`; chosen by a screen of tests on em_261125
+    #: (docs/plans/em-split-evidence.md): a dispersion-adjusted chi-square,
+    #: or the PCR-duplicate-robust beta-binomial LRT.
+    sample_split_test: str = "adjusted-chi2"
+    #: p below this, and Cramér's V at least `sample_split_min_effect` over
+    #: samples with `sample_split_min_sample_reads`: on em_261125's sibling
+    #: pairs this kept Atp11b and Ccl27a and none of 618 homopolymer-error
+    #: pairs, and refused Spa17 (graded, V 0.22) and Tcp1 (V 0.04).
+    sample_split_alpha: float = 1e-4
+    sample_split_min_effect: float = 0.3
+    #: The between-sample dispersion the null tolerates (rho; the
+    #: candidacy test's value).
+    sample_split_overdispersion: float = 0.01
+    sample_split_min_reads: float = 10.0
+    sample_split_min_sample_reads: float = 5.0
+    #: Held above 1/(1 + support_ratio) by `EmParams`, as for the frequency
+    #: route: below it the E-step would hand the minority back.
+    sample_split_min_frac: float = 0.05
+    #: What counts as one individual for the test: ``(sample_id, unit)``
+    #: pairs, ``unit == "-"`` excluded from the test (its reads are still
+    #: clustered); a sample not listed is a unit of its own. ``None``: every
+    #: demux sample is a unit. Set from `--sample-units`.
+    sample_units: tuple | None = None
+
+    def __post_init__(self) -> None:
+        if not 0.0 <= float(self.min_linkage_phi) <= 1.0:
+            raise ValueError(
+                f"min_linkage_phi must be in [0, 1], got {self.min_linkage_phi!r}"
+            )
+        if not 0.0 <= float(self.depletion_max_ratio) <= 1.0:
+            raise ValueError(
+                f"depletion_max_ratio must be in [0, 1], got {self.depletion_max_ratio!r}"
+            )
+        if int(self.homopolymer_min_run) < 2 or int(self.homopolymer_min_run) != self.homopolymer_min_run:
+            raise ValueError(
+                f"homopolymer_min_run must be an integer >= 2, got {self.homopolymer_min_run!r}"
+            )
+        if not 0.0 <= float(self.single_site_min_frac) <= 0.5:
+            raise ValueError(
+                f"single_site_min_frac must be in [0, 0.5], got {self.single_site_min_frac!r}"
+            )
+        if float(self.single_site_min_reads) < 1:
+            raise ValueError(
+                f"single_site_min_reads must be at least 1, got {self.single_site_min_reads!r}"
+            )
+        for name in ("single_site_max_sites", "single_site_from_round"):
+            value = getattr(self, name)
+            if int(value) != value or int(value) < 1:
+                raise ValueError(f"{name} must be an integer >= 1, got {value!r}")
+        from constellation.sequencing.transcriptome.cluster.denovo.em.covariance import (
+            SAMPLE_TESTS,
+        )
+
+        if self.sample_split_test not in SAMPLE_TESTS:
+            raise ValueError(
+                f"sample_split_test must be one of {SAMPLE_TESTS}, "
+                f"got {self.sample_split_test!r}"
+            )
+        if not 0.0 < float(self.sample_split_alpha) < 1.0:
+            raise ValueError(
+                f"sample_split_alpha must be in (0, 1), got {self.sample_split_alpha!r}"
+            )
+        if not 0.0 <= float(self.sample_split_min_effect) < 1.0:
+            raise ValueError(
+                f"sample_split_min_effect must be in [0, 1), got {self.sample_split_min_effect!r}"
+            )
+        # The tests' own range: the beta-binomial alternative is rho in
+        # (rho0, 0.95), and a null tolerating more than this much per-sample
+        # dispersion would be a null of no information.
+        if not 0.0 <= float(self.sample_split_overdispersion) <= 0.9:
+            raise ValueError(
+                f"sample_split_overdispersion must be in [0, 0.9], "
+                f"got {self.sample_split_overdispersion!r}"
+            )
+        if not 0.0 <= float(self.sample_split_min_frac) <= 0.5:
+            raise ValueError(
+                f"sample_split_min_frac must be in [0, 0.5], got {self.sample_split_min_frac!r}"
+            )
+        if self.sample_units is not None:
+            units = tuple(
+                (int(sid), str(unit)) for sid, unit in self.sample_units
+            )
+            ids = [sid for sid, _ in units]
+            if len(set(ids)) != len(ids):
+                raise ValueError("sample_units lists a sample more than once")
+            object.__setattr__(self, "sample_units", tuple(sorted(units)))
+
+    def effective(self, round_index: int) -> "MStepParams":
+        """What round ``round_index``'s kernel actually runs under.
+
+        A round-gated route (:data:`ROUND_GATED`) below its first round is
+        switched off here, so the loop and a replay of the same round derive
+        the same parameters from one record and the round number, and no
+        per-round record is needed.
+        """
+        changes: dict[str, Any] = {}
+        for from_field, _gated, off in ROUND_GATED:
+            if int(round_index) < int(getattr(self, from_field)):
+                changes.update(off)
+        return replace(self, **changes) if changes else self
+
+    def semantic(self, round_index: int) -> dict[str, Any]:
+        """The fields that decided round ``round_index``'s nodes.
+
+        What a resume compares against a finished round's record: every
+        field of :meth:`effective`, except those that only annotate
+        (:data:`ANNOTATION_ONLY`) and the fields of a route the round did not
+        run. A route off in round 1 used none of its settings there, so a run
+        copied after round 1 may resume under others.
+        """
+        eff = self.effective(round_index)
+        out = {f.name: getattr(eff, f.name) for f in fields(eff)}
+        for name in ANNOTATION_ONLY:
+            out.pop(name, None)
+        for from_field, gated, _off in ROUND_GATED:
+            if int(round_index) < int(getattr(self, from_field)):
+                for name in (from_field, *gated):
+                    out.pop(name, None)
+        return out
 
     def kernel_kwargs(self) -> dict[str, Any]:
         return {
@@ -207,7 +389,110 @@ class MStepParams:
             "same_tol_5p": self.same_tol_5p,
             "same_tol_3p": self.same_tol_3p,
             "same_short_tol_div": self.same_short_tol_div,
+            "homopolymer_one_site": self.homopolymer_one_site,
+            "min_linkage_phi": self.min_linkage_phi,
+            "depletion_max_ratio": self.depletion_max_ratio,
+            "homopolymer_splits": self.homopolymer_splits,
+            "homopolymer_min_run": self.homopolymer_min_run,
+            "single_site_min_frac": self.single_site_min_frac,
+            "single_site_min_reads": self.single_site_min_reads,
+            "single_site_indels": self.single_site_indels,
+            "single_site_max_sites": self.single_site_max_sites,
+            "sample_splits": self.sample_splits,
+            "sample_split_test": self.sample_split_test,
+            "sample_split_alpha": self.sample_split_alpha,
+            "sample_split_min_effect": self.sample_split_min_effect,
+            "sample_split_overdispersion": self.sample_split_overdispersion,
+            "sample_split_min_reads": self.sample_split_min_reads,
+            "sample_split_min_sample_reads": self.sample_split_min_sample_reads,
+            "sample_split_min_frac": self.sample_split_min_frac,
+            "sample_units": self.sample_units,
         }
+
+
+#: Fields that only annotate a node (the ORF floor), never decide which nodes
+#: exist: a resume may change them.
+ANNOTATION_ONLY: frozenset[str] = frozenset({"min_aa_length"})
+
+#: Routes that act only from some round on: ``(field naming the first round,
+#: the route's own fields, the values that switch it off)``. Read by
+#: :meth:`MStepParams.effective` (the kernel's view of a round) and
+#: :meth:`MStepParams.semantic` (what a resume compares).
+ROUND_GATED: tuple[tuple[str, tuple[str, ...], dict[str, Any]], ...] = (
+    (
+        "single_site_from_round",
+        (
+            "single_site_min_frac",
+            "single_site_min_reads",
+            "single_site_indels",
+            "single_site_max_sites",
+        ),
+        {"single_site_min_frac": 0.0},
+    ),
+    (
+        "single_site_from_round",
+        (
+            "sample_splits",
+            "sample_split_test",
+            "sample_split_alpha",
+            "sample_split_min_effect",
+            "sample_split_overdispersion",
+            "sample_split_min_reads",
+            "sample_split_min_sample_reads",
+            "sample_split_min_frac",
+            "sample_units",
+        ),
+        {"sample_splits": False},
+    ),
+)
+
+#: How a recorded M-step record without a field reads: what the code did
+#: before the field existed. One map, read by replay and by the resume check,
+#: so both re-create a round from before a field the same way.
+MSTEP_LEGACY_DEFAULTS: dict[str, Any] = {
+    # Before 2026-11-20: a node was every column its reads covered.
+    "node_extent": "union",
+    # Before 2026-11-24: terminal extension columns were candidates.
+    "candidate_extensions": True,
+    # Before 2026-11-24: children were emitted however alike.
+    "fold_same": False,
+    # Before 2026-11-28: every pair of candidate columns was tested.
+    "homopolymer_one_site": False,
+    # Before 2026-11-28: an edge needed only a BH-significant p-value.
+    "min_linkage_phi": 0.0,
+    # Before 2026-11-28: a homopolymer length difference could split alone.
+    "homopolymer_splits": True,
+    # Before 2026-11-28: a site needed a covarying partner to split.
+    "single_site_min_frac": 0.0,
+    # Before 2026-11-28: nothing read which sample a read came from.
+    "sample_splits": False,
+}
+
+
+class UnknownMStepFields(ValueError):
+    """A recorded M-step names fields this code does not have."""
+
+
+def mstep_params_from_record(d: dict) -> "MStepParams":
+    """The :class:`MStepParams` a recorded ``mstep`` dict describes.
+
+    A field the record lacks reads as :data:`MSTEP_LEGACY_DEFAULTS` says (else
+    the dataclass default, which was the value when the field was added
+    without a change of behaviour). A field this code does not know raises
+    :class:`UnknownMStepFields`: the record was made by a different M-step.
+    """
+    known = {f.name for f in fields(MStepParams)}
+    d = dict(d)
+    for name, before in MSTEP_LEGACY_DEFAULTS.items():
+        if name in known and name not in d:
+            d[name] = before
+    unknown = sorted(set(d) - known)
+    if unknown:
+        raise UnknownMStepFields(
+            f"the run's M-step parameters name fields this code does not have "
+            f"({unknown}): it was made by a different M-step"
+        )
+    return MStepParams(**{k: v for k, v in d.items() if k in known})
 
 
 def specs_from_assignment_slice(
@@ -496,6 +781,30 @@ def _fallback_nodes(frame, members, template_id, params) -> tuple[list, str]:
     return [node], STATUS_FALLBACK_TEMPLATE
 
 
+def _split_kinds(internals, n_nodes: int) -> str | None:
+    """The kinds of the signatures a template split on, sorted and joined:
+    those whose read assignment has two or more patterns, when it emitted
+    more than one node."""
+    if internals is None or n_nodes < 2:
+        return None
+    kinds = {
+        internals.signature_kind[k]
+        for a, k in zip(internals.assignments, internals.resolved_of)
+        if np.asarray(a.patterns).shape[0] >= 2
+    }
+    return ",".join(sorted(kinds)) or None
+
+
+def _member_samples(rows: pa.Table, member_pos: np.ndarray) -> np.ndarray | None:
+    """Each PWM member's ``sample_id`` (-1 where unknown), parallel to the
+    members; ``None`` when the slice carries no sample column."""
+    if "sample_id" not in rows.column_names:
+        return None
+    col = pc.fill_null(rows.column("sample_id"), -1)
+    sample = col.to_numpy(zero_copy_only=False).astype(np.int64)
+    return sample[np.asarray(member_pos, dtype=np.int64)]
+
+
 def refine_one_template(
     rows: pa.Table,
     reads,
@@ -569,13 +878,15 @@ def refine_one_template(
                 template_id=template_id,
                 n_assigned=float(sum(m.weight for m in members)),
                 error_model=error_model,
-                **params.kernel_kwargs(),
+                member_sample=_member_samples(rows, member_pos),
+                **params.effective(round_index).kernel_kwargs(),
             )
             if not nodes:
                 raise RuntimeError("the M-step kernel emitted no node")
             record.status = STATUS_OK
             stats = nodes[0].stats or {}
             record.counters = {k: stats.get(k) for k in KERNEL_COUNTERS}
+            record.split_kinds = _split_kinds(internals, len(nodes))
             record.disagreements = dict(stats.get("disagreements") or {})
         except Exception as exc:  # noqa: BLE001 — one template never kills a unit
             if on_error == "raise":
@@ -838,7 +1149,9 @@ def _rows_to_nodes(rows: list[tuple]) -> pa.Table:
 
 
 #: The only columns the worker reads. Projecting before the pickle boundary
-#: drops `read_id` and thirteen others that cross it for nothing.
+#: drops `read_id` and twelve others that cross it for nothing. `sample_id`
+#: is read by the sample route alone (2026-11-28); nothing else in the
+#: M-step may look at it.
 MSTEP_WORKER_COLUMNS: tuple[str, ...] = (
     "template_row",
     "read_row",
@@ -846,6 +1159,7 @@ MSTEP_WORKER_COLUMNS: tuple[str, ...] = (
     "t_start",
     "q_start",
     "weight",
+    "sample_id",
 )
 
 
@@ -893,7 +1207,12 @@ def iter_unit_batches(
 
 
 __all__ = [
+    "ANNOTATION_ONLY",
+    "MSTEP_LEGACY_DEFAULTS",
     "MSTEP_WORKER_COLUMNS",
+    "ROUND_GATED",
+    "UnknownMStepFields",
+    "mstep_params_from_record",
     "TemplateResult",
     "member_specs",
     "mstep_output_keys",

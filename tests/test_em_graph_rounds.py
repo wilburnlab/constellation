@@ -34,6 +34,7 @@ from constellation.sequencing.transcriptome.cluster.denovo.em.outputs import (
 from constellation.sequencing.transcriptome.cluster.denovo.em.rounds import (
     EmParams,
     _check_merge_state,
+    _check_mstep_state,
     _final_graph_and_merge,
     _node_graph,
     _refine_and_merge,
@@ -565,6 +566,73 @@ def _record(params, r, *, merged):
             json.dumps(rounds_mod.gr.graph_stamp(params.graph, "digest"))
         )
     return record
+
+
+def _with_mstep(rounds_dir, r, params, *, drop=()):
+    """Give finished round ``r`` the params.json a round writes, its M-step
+    record lacking the fields in ``drop`` (a record from before them)."""
+    mstep = asdict(params.mstep)
+    for name in drop:
+        mstep.pop(name)
+    rec = {"version": 1, "params": {**asdict(params), "mstep": mstep}}
+    (rounds_dir / f"r{r:02d}" / "params.json").write_text(json.dumps(rec))
+
+
+def test_a_resume_under_another_mstep_rule_is_refused_by_name(tmp_path):
+    """Nothing compared the M-step on resume: a run could split rounds 1-6 by
+    one rule and 7-12 by another while the manifest recorded the second."""
+    from constellation.sequencing.transcriptome.cluster.denovo.em.mstep_pool import (
+        MStepParams,
+    )
+
+    ran = EmParams(merge=False)
+    rounds_dir = _finished(tmp_path, {1: _record(ran, 1, merged=False)})
+    _with_mstep(rounds_dir, 1, ran)
+    _check_mstep_state(rounds_dir, ran, resume=True)
+    _check_mstep_state(rounds_dir, EmParams(merge=False, mstep=MStepParams(q_edge=0.05)), resume=False)
+    with pytest.raises(ValueError, match=r"round 1 ran the M-step with q_edge = 0\.01 \(now 0\.05\)"):
+        _check_mstep_state(
+            rounds_dir, EmParams(merge=False, mstep=MStepParams(q_edge=0.05)), resume=True
+        )
+
+
+def test_the_orf_floor_may_change_on_resume(tmp_path):
+    """The floor annotates nodes; it never decides which exist."""
+    ran = EmParams(merge=False)
+    rounds_dir = _finished(tmp_path, {1: _record(ran, 1, merged=False)})
+    _with_mstep(rounds_dir, 1, ran)
+    _check_mstep_state(rounds_dir, EmParams(merge=False, min_aa_length=60), resume=True)
+
+
+def test_an_mstep_record_without_a_field_reads_as_the_rule_before_it(tmp_path):
+    """A round recorded before fold_same ran without it; resuming it under the
+    fold would mix rules. The same map replay uses decides."""
+    ran = EmParams(merge=False)
+    rounds_dir = _finished(tmp_path, {1: _record(ran, 1, merged=False)})
+    _with_mstep(rounds_dir, 1, ran, drop=("fold_same",))
+    with pytest.raises(ValueError, match="fold_same = False"):
+        _check_mstep_state(rounds_dir, ran, resume=True)
+
+
+def test_an_unreadable_mstep_record_is_refused(tmp_path):
+    ran = EmParams(merge=False)
+    rounds_dir = _finished(tmp_path, {1: _record(ran, 1, merged=False)})
+    rec = {"version": 1, "params": {"mstep": {**asdict(ran.mstep), "from_the_future": 1}}}
+    (rounds_dir / "r01" / "params.json").write_text(json.dumps(rec))
+    with pytest.raises(ValueError, match="cannot be read by this code"):
+        _check_mstep_state(rounds_dir, ran, resume=True)
+
+
+def test_rounds_without_a_params_record_are_not_compared(tmp_path):
+    """Rounds from before params.json (2026-11-14) record no M-step."""
+    from constellation.sequencing.transcriptome.cluster.denovo.em.mstep_pool import (
+        MStepParams,
+    )
+
+    rounds_dir = _finished(tmp_path, {1: _record(EmParams(merge=False), 1, merged=False)})
+    _check_mstep_state(
+        rounds_dir, EmParams(merge=False, mstep=MStepParams(q_edge=0.05)), resume=True
+    )
 
 
 def test_nothing_is_checked_unless_the_run_is_resumed(tmp_path):

@@ -1,12 +1,26 @@
 """Covariance over candidate columns: which of them earn a node, and how
 reads partition across the ones that do.
 
-The organising principle is that **a column earns a node only by co-varying
-with another column**. That is what kills the homopolymers with no special
+The organising principle was that **a column earns a node only by co-varying
+with another column**, which was to kill the homopolymers with no special
 case: a systematic 22% indel at a 5-G run passes candidacy easily and then
-covaries with nothing, so it never becomes a node. It has a stated cost — a
-lone real frameshift with no covarying partner dies the same way (see the
-module guide and the plan's "cost of pure covariance").
+covaries with nothing. Measured on em_261125 (2026-11-28, ledger #84 / #85;
+docs/plans/em-split-evidence.md) both halves failed. A homopolymer DOES
+co-vary — with itself: one length change is written at two columns of one
+run, and they are perfectly linked, so homopolymer-only splits were 44% of
+every round's. And the stated cost was large: a genotype-perfect allele
+alone in its template was never sorted. So now:
+
+* a site is not a column — two gap columns of one run are one site and never
+  a pair (``site_id``);
+* an edge needs an effect size as well as a significant p-value
+  (``min_linkage_phi``), judged after BH;
+* homopolymer length alone never distinguishes a pattern, and children that
+  differ only in run length are one node (:mod:`.mstep`);
+* a site with no partner can still split, on a frequent minor allele (the
+  single-site route) or on a share that differs between samples (the sample
+  route, :func:`sample_heterogeneity`), resolved two-state
+  (:func:`resolve_site`).
 
 Written against plain arrays in ``(candidate index, read index)`` space only:
 no :class:`ConsensusResult`, no ``MemberSpec``, no ORFs, no edlib. The clique
@@ -57,6 +71,7 @@ from constellation.sequencing.transcriptome.cluster.denovo.variants import (
 #: Read-state alphabet. ``MAJOR`` is the implicit default and never stored.
 MAJOR = 0
 #: A base or gap allele ``a ∈ [0, 4]`` is stored as ``a + 1``.
+GAP_STATE = 5  # the gap allele, stored as 4 + 1
 UNCOVERED = 6  # observed *as* a state, at coverage columns only
 UNOBSERVED = -1  # missing data: contributes exactly 0 to every score
 
@@ -110,6 +125,52 @@ class CovarianceGraph:
     edge_n: np.ndarray = field(default_factory=lambda: np.zeros(0))
     # (V,) False where the budget dropped the column from the pass.
     budget_kept: np.ndarray | None = None
+    # Effect sizes of each edge's 2x2, edge-aligned (NaN on a self-edge):
+    # the phi coefficient, signed (+ co-occurring, - exclusive), and the
+    # Haldane-corrected log odds ratio. Computed here, once, by
+    # :func:`phi_log_odds`; the evidence tables read them.
+    edge_phi: np.ndarray = field(default_factory=lambda: np.zeros(0))
+    edge_log_odds: np.ndarray = field(default_factory=lambda: np.zeros(0))
+    # Co-occurring pairs never tested because both columns are one site
+    # (``site_id``): not evidence of two variants, and not in the BH family.
+    n_pairs_same_site: int = 0
+    # BH-significant pairs refused for a weak effect (``min_linkage_phi``):
+    # their endpoints, p-values, 2x2s and effect sizes, kept so the evidence
+    # can show what the floor refused. Not edges; nothing retains a column
+    # through them.
+    weak_edges: np.ndarray = field(default_factory=lambda: np.zeros((0, 2), np.int32))
+    weak_p_value: np.ndarray = field(default_factory=lambda: np.zeros(0))
+    weak_n11: np.ndarray = field(default_factory=lambda: np.zeros(0))
+    weak_n1x: np.ndarray = field(default_factory=lambda: np.zeros(0))
+    weak_nx1: np.ndarray = field(default_factory=lambda: np.zeros(0))
+    weak_n: np.ndarray = field(default_factory=lambda: np.zeros(0))
+    weak_phi: np.ndarray = field(default_factory=lambda: np.zeros(0))
+    weak_log_odds: np.ndarray = field(default_factory=lambda: np.zeros(0))
+
+    @property
+    def n_pairs_below_linkage(self) -> int:
+        return int(self.weak_edges.shape[0])
+
+
+def phi_log_odds(
+    n11: np.ndarray, n1x: np.ndarray, nx1: np.ndarray, n: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """``(phi, log_odds)`` of many weighted 2x2 tables.
+
+    ``n11`` co-observed non-major at both columns, ``n1x`` / ``nx1`` non-major
+    at each, ``n`` the weight observing both. ``phi`` is the signed phi
+    coefficient (NaN where a margin is empty); the log odds ratio is
+    Haldane-corrected (0.5 in every cell). A p-value conflates depth with
+    association; these are the effect sizes.
+    """
+    n10 = n1x - n11
+    n01 = nx1 - n11
+    n00 = n - n1x - nx1 + n11
+    with np.errstate(invalid="ignore", divide="ignore"):
+        den = np.sqrt(n1x * (n - n1x) * nx1 * (n - nx1))
+        phi = np.where(den > 0, (n11 * n00 - n10 * n01) / den, np.nan)
+        lor = np.log(((n11 + 0.5) * (n00 + 0.5)) / ((n10 + 0.5) * (n01 + 0.5)))
+    return phi, lor
 
 
 def read_states(events, cand: CandidateSet, weight: np.ndarray) -> ReadStates:
@@ -474,8 +535,40 @@ def covariance_graph(
     min_n11: float = 3.0,
     min_mode_mass: float = 3.0,
     max_cooccurrence_budget: float = 2e8,
+    site_id: np.ndarray | None = None,
+    min_linkage_phi: float = 0.0,
+    depletion_max_ratio: float = 0.25,
 ) -> CovarianceGraph:
     """Test every co-occurring candidate pair and retain what earns an edge.
+
+    ``site_id`` (``(V,)`` int, optional) names the site each candidate is a
+    column of, ``-1`` for a site of its own. Two candidates of one site are
+    never tested as a pair: one change written at two columns co-varies with
+    itself perfectly, and a site's shorter and longer alleles at its two
+    columns exclude each other perfectly, and neither is evidence of two
+    variants (2026-11-28, ledger #84: one homopolymer run counted twice was
+    95% of the run's homopolymer-only splits). Such pairs leave the BH family
+    as well — a structural exclusion, decided before any count is looked at,
+    like the eligible family of candidacy — and are counted
+    (``n_pairs_same_site``). What a site is stays the caller's business.
+
+    ``min_linkage_phi`` (``> 0`` to apply) asks an edge for an effect, not
+    only a p-value, which grows with depth (2026-11-28, ledger #84: a weak
+    co-variation of two homopolymers among low-quality reads, phi 0.1–0.3, is
+    significant at a few thousand reads). It applies after BH, over the
+    family tested today, so the edges are always a subset of the edges without
+    it: phi is a function of the same 2x2 as the test statistic (chi² = n·phi²),
+    and dropping weak pairs from the family first would select on the
+    statistic and could ADD edges on a small template. Allelic pairs only: a
+    pair with a coverage column is tested on another observation model, and
+    self-edges are judged on boundary mass. A co-occurring pair needs
+    ``phi >= min_linkage_phi``. A depleted pair — evidence that two minor
+    alleles sit on different molecules — needs its co-occurrence at most
+    ``depletion_max_ratio`` of what independence expects, or
+    ``-phi >= min_linkage_phi``: an exclusive pair at low frequency has a
+    small |phi| (about -0.11 at 10% / 10%), which a phi floor alone would
+    refuse, and a strong 50/50 exclusion must not fail on the ratio. The
+    refused pairs are kept on the graph (``weak_*``) and counted.
 
     The co-occurrence pass costs ``Σ kᵢ²``, and on a template with many
     allelic columns that can run away. The control is ``max_cooccurrence_
@@ -533,6 +626,14 @@ def covariance_graph(
     # the budget control replaced, wearing a different hat. Dropped means
     # dropped: not counted, and not tested against.
     seen &= column_mask[uu] & column_mask[vv]
+    n_same_site = 0
+    if site_id is not None:
+        sid = np.asarray(site_id, dtype=np.int64)
+        if sid.shape != (n_v,):
+            raise ValueError(f"site_id must have one value per candidate ({n_v})")
+        same = (sid[uu] >= 0) & (sid[uu] == sid[vv])
+        n_same_site = int((seen & same).sum())
+        seen &= ~same
     uu, vv = uu[seen], vv[seen]
     n_pairs_seen = int(seen.sum())
 
@@ -576,12 +677,12 @@ def covariance_graph(
             n_columns_dropped=n_budget_dropped,
             sum_k2=sum_k2,
             budget_kept=column_mask.copy(),
+            n_pairs_same_site=n_same_site,
         )
     p = pvals[t_idx]
     sig, q_cut = benjamini_hochberg(p, q_edge)
     hit = t_idx[sig]
-    keep[eu[hit]] = True
-    keep[ev[hit]] = True
+    p_hit = p[sig]
     # Pair tables, edge-aligned: candidate edges 0..n_pair-1 are the seen
     # pairs, the rest self-edges with no table.
     n_pair = int(uu.size)
@@ -591,21 +692,51 @@ def covariance_graph(
         col = np.full(hit.size, np.nan, dtype=np.float64)
         col[pair] = np.asarray(full[seen], dtype=np.float64)[hit[pair]]
         counts.append(col)
+    phi, lor = phi_log_odds(*counts)
+    weak = np.zeros(hit.size, dtype=bool)
+    if min_linkage_phi > 0 and pair.any():
+        allelic_pair = np.zeros(hit.size, dtype=bool)
+        allelic_pair[pair] = (~pure_cov[uu] & ~pure_cov[vv])[hit[pair]]
+        c11, c1x, cx1, cn = counts
+        with np.errstate(invalid="ignore", divide="ignore"):
+            expected = np.where(cn > 0, c1x * cx1 / np.maximum(cn, 1e-12), 0.0)
+        co = c11 > expected
+        strong = np.where(
+            co,
+            phi >= float(min_linkage_phi),
+            (c11 <= float(depletion_max_ratio) * expected) | (-phi >= float(min_linkage_phi)),
+        )
+        weak = allelic_pair & ~(strong & np.isfinite(phi))
+    kept_e = ~weak
+    keep[eu[hit[kept_e]]] = True
+    keep[ev[hit[kept_e]]] = True
+    hk, hw = hit[kept_e], hit[weak]
     return CovarianceGraph(
-        edges=np.stack([eu[hit], ev[hit]], axis=1),
-        p_value=p[sig],
+        edges=np.stack([eu[hk], ev[hk]], axis=1),
+        p_value=p_hit[kept_e],
         keep=keep,
         q_cut=q_cut,
         n_pairs_seen=n_pairs_seen,
         n_tested=int(t_idx.size),
-        n_significant=int(hit.size),
+        n_significant=int(hk.size),
         n_columns_dropped=n_budget_dropped,
         sum_k2=sum_k2,
-        edge_n11=counts[0],
-        edge_n1x=counts[1],
-        edge_nx1=counts[2],
-        edge_n=counts[3],
+        edge_n11=counts[0][kept_e],
+        edge_n1x=counts[1][kept_e],
+        edge_nx1=counts[2][kept_e],
+        edge_n=counts[3][kept_e],
         budget_kept=column_mask.copy(),
+        edge_phi=phi[kept_e],
+        edge_log_odds=lor[kept_e],
+        n_pairs_same_site=n_same_site,
+        weak_edges=np.stack([eu[hw], ev[hw]], axis=1).astype(np.int32),
+        weak_p_value=p_hit[weak],
+        weak_n11=counts[0][weak],
+        weak_n1x=counts[1][weak],
+        weak_nx1=counts[2][weak],
+        weak_n=counts[3][weak],
+        weak_phi=phi[weak],
+        weak_log_odds=lor[weak],
     )
 
 
@@ -814,8 +945,16 @@ def resolve_signature(
     max_patterns: int = 8,
     n_rounds: int = 3,
     pattern_penalty: float = 1.0,
+    gap_unobserved: np.ndarray | None = None,
 ) -> Assignment:
     """Assign every read to one pattern of ``columns`` by likelihood.
+
+    ``gap_unobserved`` (``(S,)`` bool, optional) marks columns where a read's
+    GAP state says nothing: a deletion aligned at a substitution column
+    neither carries the minor base nor the major one, and is read as an N
+    is — unobserved, contributing 0 to every pattern. Without it the gap is
+    a third state, and a few percent of deletion errors there (a hotspot
+    beside a homopolymer) grow a third pattern of their own (2026-11-28).
 
     For read ``r`` and pattern ``P_j``, summed over the columns ``r``
     **observes**::
@@ -860,7 +999,7 @@ def resolve_signature(
     readily a template is allowed to split.
     """
     cols = np.asarray(columns, dtype=np.int64)
-    x = dense_states(states, cols)
+    x = _site_states(states, cols, gap_unobserved)
     w = states.weight
     eps = np.clip(np.asarray(eps, dtype=np.float64), 1e-9, 0.5 - 1e-9)
     wc = np.log((1.0 - eps) / eps)
@@ -909,6 +1048,258 @@ def resolve_signature(
     return Assignment(
         columns=cols, patterns=patterns, mass=prior, labels=labels, margin=margin
     )
+
+
+def _site_states(states: ReadStates, columns, gap_unobserved) -> np.ndarray:
+    """``(M, S)`` states at a site's columns, a gap unobserved where marked."""
+    cols = np.asarray(columns, dtype=np.int64)
+    x = dense_states(states, cols)
+    if gap_unobserved is not None:
+        gu = np.asarray(gap_unobserved, dtype=bool)
+        if gu.shape != cols.shape:
+            raise ValueError("gap_unobserved must have one value per column")
+        if gu.any():
+            sub = x[:, gu]
+            sub[sub == GAP_STATE] = UNOBSERVED
+            x[:, gu] = sub
+    return x
+
+
+def site_alleles(
+    states: ReadStates, columns, *, gap_unobserved=None, length_of=None
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """``(x, observed, allele)``: each read's allele at one site.
+
+    A site is one or more candidate columns read as one thing (a homopolymer
+    run's deletion and insertion columns; a lone substitution is one column).
+    ``observed`` is a read observing every column of it; ``allele`` is 0 for
+    the major allele and for an unobserved read.
+
+    ``length_of`` (``(S,)``, the columns' major alleles, 4 a gap) marks a site
+    of gap columns, a run: its allele is the read's NET LENGTH CHANGE — bases
+    it carries at gap-major (insertion) columns minus gaps at base-major
+    columns — whichever of the run's columns an aligner wrote the change at.
+    Exact column patterns made one deletion placed at two columns two alleles,
+    and a placement that differed between samples (flanking errors align
+    differently) a "sample-structured" split of a uniform error (Codex's
+    review, 2026-11-28). Otherwise the allele is the read's exact pattern of
+    states, numbered from 1 in sorted order.
+    """
+    x = _site_states(states, columns, gap_unobserved)
+    observed = (x != UNOBSERVED).all(axis=1)
+    allele = np.zeros(x.shape[0], dtype=np.int64)
+    if length_of is not None:
+        base_col = np.asarray(length_of, dtype=np.int64) < 4
+        if base_col.shape[0] != x.shape[1]:
+            raise ValueError("length_of must have one value per column")
+        dele = ((x == GAP_STATE) & base_col[None, :]).sum(axis=1)
+        ins = ((x >= 1) & (x <= 4) & ~base_col[None, :]).sum(axis=1)
+        allele = (ins - dele).astype(np.int64)
+    else:
+        departs = (x != MAJOR).any(axis=1)
+        if departs.any():
+            _keys, inv = np.unique(x[departs], axis=0, return_inverse=True)
+            allele[departs] = inv.ravel() + 1
+    allele[~observed] = 0
+    return x, observed, allele
+
+
+def site_minor(
+    states: ReadStates, columns, *, gap_unobserved=None, length_of=None
+) -> tuple[int | None, float, float]:
+    """``(minor, minor_mass, depth)`` of one site (:func:`site_alleles`).
+
+    ``depth`` is the weight of reads observing the site; ``minor`` is the
+    allele (a length change, or a pattern number) the observing reads carry
+    most other than the major one, ties to the smallest; ``None`` when no
+    observing read departs.
+    """
+    _x, observed, allele = site_alleles(
+        states, columns, gap_unobserved=gap_unobserved, length_of=length_of
+    )
+    w = np.asarray(states.weight, dtype=np.float64)
+    depth = float(w[observed].sum())
+    dep = observed & (allele != 0)
+    if not dep.any():
+        return None, 0.0, depth
+    keys, inv = np.unique(allele[dep], return_inverse=True)
+    mass = np.bincount(inv.ravel(), weights=w[dep], minlength=keys.shape[0])
+    k = int(np.argmax(mass))
+    return int(keys[k]), float(mass[k]), depth
+
+
+def resolve_site(
+    states: ReadStates,
+    columns,
+    minor: int,
+    *,
+    eps: np.ndarray,
+    gap_unobserved=None,
+    length_of=None,
+) -> Assignment:
+    """Two patterns at one site: its minor allele, and everything else.
+
+    Not grown by BIC like :func:`resolve_signature`: a site with no partner
+    splits only on its own minor allele (review finding 10 — a one-column
+    signature has the smallest penalty there is, and a few percent of reads
+    in a third state, a deletion error at the SNP, would grow a third
+    pattern). A read carrying the minor allele (:func:`site_alleles`: for a
+    run, the same length change wherever it was placed) is pattern 1; every
+    other read, including one that does not observe the site, is pattern 0.
+    Pattern 1 is written as the minor allele's commonest column pattern.
+    ``margin`` is the log-likelihood of a read's pattern over the other's,
+    ``log pi_j`` included: under the column weights for a pattern site, and
+    under the run's mean column weight per base of length difference for a
+    run, so that a placement makes no difference to it either.
+    """
+    cols = np.asarray(columns, dtype=np.int64)
+    x, observed, allele = site_alleles(
+        states, cols, gap_unobserved=gap_unobserved, length_of=length_of
+    )
+    w = np.asarray(states.weight, dtype=np.float64)
+    is_minor = observed & (allele == int(minor))
+    labels = is_minor.astype(np.int32)
+    rows_m = x[is_minor]
+    if rows_m.shape[0]:
+        keys, inv = np.unique(rows_m, axis=0, return_inverse=True)
+        canon = keys[int(np.argmax(np.bincount(inv.ravel(), weights=w[is_minor])))]
+    else:
+        canon = np.full(cols.shape[0], MAJOR, dtype=np.int8)
+    patterns = np.stack(
+        [np.full(cols.shape[0], MAJOR, dtype=np.int8), canon.astype(np.int8)]
+    )
+    prior = np.array([float(w[~is_minor].sum()), float(w[is_minor].sum())])
+    e = np.clip(np.asarray(eps, dtype=np.float64), 1e-9, 0.5 - 1e-9)
+    wc = np.log((1.0 - e) / e)
+    rows = np.arange(x.shape[0])
+    if length_of is not None:
+        log_prior = np.log(np.maximum(prior, 1e-12))
+        per_base = float(wc.mean()) if wc.size else 0.0
+        ll = np.stack(
+            [
+                log_prior[0] - per_base * np.abs(allele),
+                log_prior[1] - per_base * np.abs(allele - int(minor)),
+            ],
+            axis=1,
+        )
+        ll[~observed] = log_prior[None, :]
+    else:
+        ll = _score(x, x != UNOBSERVED, wc, patterns, prior)
+    margin = ll[rows, labels] - ll[rows, 1 - labels]
+    return Assignment(columns=cols, patterns=patterns, mass=prior, labels=labels, margin=margin)
+
+
+#: The sample route's tests (``sample_heterogeneity``), chosen by the screen
+#: in docs/plans/em-split-evidence.md: a Pearson chi-square whose null lets
+#: each sample vary a little (beta-binomial variance), and a beta-binomial
+#: likelihood-ratio test that is robust to PCR duplicates at shallow depth.
+SAMPLE_TESTS = ("adjusted-chi2", "beta-binomial")
+
+
+def _beta_binomial_lrt(x: np.ndarray, n: np.ndarray, rho0: float) -> float:
+    """One-sided p of H0: rho <= rho0 against rho > rho0 (beta-binomial), on
+    integer counts. Deterministic starts; the boundary chi-square mixture."""
+    from scipy import optimize, stats
+
+    xi, ni = np.rint(x).astype(np.int64), np.rint(n).astype(np.int64)
+    rho0 = float(min(max(rho0, 1e-6), 0.9))
+
+    def nll(mu: float, rho: float) -> float:
+        a = mu * (1.0 - rho) / rho
+        b = (1.0 - mu) * (1.0 - rho) / rho
+        return float(-stats.betabinom.logpmf(xi, ni, a, b).sum())
+
+    def sig(t):
+        return 1.0 / (1.0 + np.exp(-t))
+
+    mu0 = float(np.clip(xi.sum() / max(ni.sum(), 1), 1e-6, 1 - 1e-6))
+    f0 = optimize.minimize_scalar(
+        lambda t: nll(sig(t), rho0), bounds=(-12, 12), method="bounded"
+    ).fun
+    best = f0
+    # Starts spread across the alternative's own interval (rho0, 0.95): fixed
+    # starts below rho0 were all skipped from rho0 0.4 on, the alternative's
+    # likelihood stayed the null's and every p was 1 (Codex's review).
+    for frac in (0.02, 0.08, 0.2, 0.45, 0.8):
+        start = rho0 + (0.95 - rho0) * frac
+        res = optimize.minimize(
+            lambda th: nll(sig(th[0]), rho0 + (0.95 - rho0) * sig(th[1])),
+            [np.log(mu0 / (1 - mu0)), np.log((start - rho0) / (0.95 - start))],
+            method="Nelder-Mead",
+            options={"maxiter": 400, "xatol": 1e-4, "fatol": 1e-6},
+        )
+        best = min(best, float(res.fun))
+    stat = max(0.0, 2.0 * (f0 - best))
+    return float(0.5 * stats.chi2.sf(stat, 1)) if stat > 0 else 1.0
+
+
+def sample_heterogeneity(
+    x,
+    n,
+    *,
+    test: str = "adjusted-chi2",
+    overdispersion: float = 0.01,
+    min_sample_reads: float = 5.0,
+) -> tuple[float, float, float, int]:
+    """``(p, V, chi2_per_df, n_tested)``: does a site's minor-allele share
+    differ between samples beyond what one shared rate explains?
+
+    ``x`` / ``n`` are each sample's (or unit's) minor-allele weight and the
+    weight observing the site. The null is a systematic error: one rate in
+    every sample, each sample's count allowed a variance of
+    ``n·p(1−p)·(1 + (n−1)·overdispersion)`` — the same rho the candidacy test
+    uses — so a little technical variation between libraries, and some PCR
+    duplicates sharing a state, are not called biology.
+
+    * ``adjusted-chi2`` (default): Pearson's statistic with each sample
+      weighted by the inverse of that inflation, on ``k − 1`` df, over samples
+      with at least one read. Closed form.
+    * ``beta-binomial``: a likelihood-ratio test of ``rho <= overdispersion``,
+      robust to duplicates at shallow depth (0% false positives in the
+      screen's duplicate null against 2% for the adjusted chi-square), at a
+      cost of ~80 ms a site and some power.
+
+    ``V`` is Cramér's V of the plain table over samples with at least
+    ``min_sample_reads``: the effect, depth-free, which is what stops a
+    technical per-sample difference from splitting at depth (31% false
+    positives at rho 0.01 over 1,000 reads without it, 0% with V >= 0.3).
+    ``chi2_per_df`` is the adjusted statistic over its df, the run's own
+    dispersion when summed over sites (~1 when the null holds).
+    """
+    from scipy import stats
+
+    if test not in SAMPLE_TESTS:
+        raise ValueError(f"test must be one of {SAMPLE_TESTS}, got {test!r}")
+    x = np.asarray(x, dtype=np.float64)
+    n = np.asarray(n, dtype=np.float64)
+    live = n > 0
+    k = int(live.sum())
+    if k < 2:
+        return 1.0, 0.0, float("nan"), k
+    X, N = x[live], n[live]
+    if not 0.0 < X.sum() < N.sum():
+        return 1.0, 0.0, float("nan"), k
+    big = n >= float(min_sample_reads)
+    v_eff = 0.0
+    if int(big.sum()) >= 2:
+        xb, nb = x[big], n[big]
+        pb = xb.sum() / nb.sum()
+        if 0.0 < pb < 1.0:
+            chi_b = float((((xb - nb * pb) ** 2) / (nb * pb * (1.0 - pb))).sum())
+            v_eff = float(np.sqrt(chi_b / nb.sum()))
+    rho = float(max(overdispersion, 0.0))
+    wv = 1.0 / (1.0 + (N - 1.0) * rho)
+    pw = float((wv * X).sum() / (wv * N).sum())
+    if not 0.0 < pw < 1.0:
+        return 1.0, v_eff, float("nan"), k
+    stat = float((wv * (X - N * pw) ** 2 / (N * pw * (1.0 - pw))).sum())
+    df = k - 1
+    per_df = stat / df
+    if test == "adjusted-chi2":
+        p = float(stats.chi2.sf(stat, df))
+    else:
+        p = _beta_binomial_lrt(X, N, rho)
+    return p, v_eff, per_df, k
 
 
 def _reestimate(x, observed, labels, w, patterns):
@@ -961,6 +1352,7 @@ def _reestimate_loop(x, observed, labels, w, patterns):
 
 
 __all__ = [
+    "GAP_STATE",
     "MAJOR",
     "UNCOVERED",
     "UNOBSERVED",
@@ -969,7 +1361,13 @@ __all__ = [
     "ReadStates",
     "covariance_graph",
     "dense_states",
+    "phi_log_odds",
     "quasi_cliques",
+    "SAMPLE_TESTS",
     "read_states",
     "resolve_signature",
+    "resolve_site",
+    "sample_heterogeneity",
+    "site_alleles",
+    "site_minor",
 ]

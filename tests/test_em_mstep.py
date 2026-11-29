@@ -311,16 +311,20 @@ def test_a_minority_with_no_edge_is_not_split_off():
     linked = refine_template(
         frame, _specs(frame, [frame] * 60 + [_alt(2)] * 20)
     )
-    lone = refine_template(
-        frame, _specs(frame, [frame] * 60 + [_alt(1)] * 20)
-    )
+    lone_reads = _specs(frame, [frame] * 60 + [_alt(1)] * 20)
+    lone = refine_template(frame, lone_reads, single_site_min_frac=0.0)
     tiny = refine_template(
         frame, _specs(frame, [frame] * 60 + [_alt(2)] * 2)
     )
     assert len(linked) == 2, "two linked columns split"
-    assert len(lone) == 1, "one column alone does not"
+    assert len(lone) == 1, "one column alone does not, by covariance"
     assert len(tiny) == 1, "and two reads give an expected cell below 5"
     assert tiny[0].n_reads == 62, "unsplit reads keep their weight"
+    # Since 2026-11-28 a lone substitution at 25% of 80 reads, carried by 20,
+    # splits through the single-site route.
+    route = refine_template(frame, lone_reads)
+    assert sorted(n.n_reads for n in route) == [20, 60]
+    assert route[0].stats["n_signatures_single_site"] == 1
 
 
 def test_a_minority_is_kept_by_evidence_not_by_fraction_of_the_template():
@@ -782,13 +786,21 @@ def test_children_with_one_sequence_in_different_columns_are_the_same():
     members = [_at(frame, read, 0, i, cigar=first) for i in range(70)] + [
         _at(frame, read, 0, 70 + i, cigar=last) for i in range(30)
     ]
-    apart = refine_template(frame, members, fold_same=False)
+    # Under the rule before 2026-11-28 the two columns are tested as a pair
+    # and split the template, and the fold undoes it.
+    old_rule = dict(homopolymer_one_site=False, homopolymer_splits=True)
+    apart = refine_template(frame, members, fold_same=False, **old_rule)
     assert [n.n_reads for n in apart] == [70, 30]
     assert apart[0].consensus == apart[1].consensus == read
-    folded = refine_template(frame, members)
+    folded = refine_template(frame, members, **old_rule)
     assert [n.n_reads for n in folded] == [100]
     assert folded[0].consensus == read
     assert folded[0].stats["n_folded_same"] == 1
+    # Now the two columns are one site: never a pair, never a split.
+    one = refine_template(frame, members, fold_same=False)
+    assert [n.n_reads for n in one] == [100] and one[0].consensus == read
+    assert one[0].stats["n_pairs_same_site"] == 1
+    assert one[0].stats["n_signatures"] == 0
 
 
 def test_a_child_related_to_none_does_not_change_whether_others_fold():
@@ -833,3 +845,555 @@ def test_a_group_holds_every_pair_to_sameness():
         [short, full, variant], tol_5p=30, tol_3p=30, short_tol_div=10
     ).tolist()
     assert head == [0, 0, 2]
+
+
+# ── a homopolymer run is one site (2026-11-28, ledger #84) ────────────
+
+
+def _run_frame(rng, run: str, n_left=300, n_right=300):
+    """A frame with ``run`` between flanks that do not extend it."""
+    left, right = _flank(rng, n_left), _flank(rng, n_right)
+    b = run[0]
+    other = "C" if b != "C" else "A"
+    left = left[:-1] + (other if left[-1] == b else left[-1])
+    right = (other if right[0] == b else right[0]) + right[1:]
+    return left, right
+
+
+def test_a_two_base_deletion_written_at_two_columns_does_not_split():
+    """Tubb4b 479's mechanism: 10% of reads are two G short of a G6, and the
+    two missing bases are two gap columns of one run that co-vary perfectly
+    (phi 1). Before, that was an edge and a split; one site, it is neither."""
+    rng = np.random.default_rng(84)
+    left, right = _run_frame(rng, "GGGGGG")
+    frame = left + "GGGGGG" + right
+    short = left + "GGGG" + right
+    cig = f"{len(left)}M2D{len(right) + 4}M"
+    members = [_at(frame, frame, 0, i) for i in range(180)] + [
+        _at(frame, short, 0, 180 + i, cigar=cig) for i in range(20)
+    ]
+    one = refine_template(frame, members)
+    assert [n.n_reads for n in one] == [200]
+    assert one[0].stats["n_pairs_same_site"] >= 1
+    before = refine_template(
+        frame, members, homopolymer_one_site=False, fold_same=False, homopolymer_splits=True
+    )
+    assert len(before) == 2 and sorted(n.n_reads for n in before) == [20, 180]
+    # With the pair tested again but the length rule on, the edge is made
+    # and the signature holds nothing but run lengths: not resolved.
+    caught = refine_template(frame, members, homopolymer_one_site=False)
+    assert [n.n_reads for n in caught] == [200]
+    assert caught[0].stats["n_signatures_homopolymer"] == 1
+    assert caught[0].stats["n_signatures"] == 0
+    assert caught[0].consensus == frame
+
+
+def test_a_runs_shorter_and_longer_alleles_are_one_site():
+    """1700010I14Rik / Chchd6: a run's deletion column and its insertion
+    column carry its shorter and longer alleles. They exclude each other
+    perfectly, which the depletion tail calls an edge; one site, they are
+    not a pair."""
+    rng = np.random.default_rng(85)
+    left, right = _run_frame(rng, "AAAAAA")
+    frame = left + "AAAAAA" + right
+    shorter = left + "AAAAA" + right
+    longer = left + "AAAAAAA" + right
+    cut = len(left) + 6
+    members = (
+        [_at(frame, frame, 0, i) for i in range(140)]
+        + [
+            _at(frame, shorter, 0, 140 + i, cigar=f"{len(left) + 5}M1D{len(right)}M")
+            for i in range(30)
+        ]
+        + [
+            _at(frame, longer, 0, 170 + i, cigar=f"{cut}M1I{len(right)}M")
+            for i in range(30)
+        ]
+    )
+    one = refine_template(frame, members)
+    assert [n.n_reads for n in one] == [200]
+    assert one[0].stats["n_pairs_same_site"] >= 1
+
+
+def test_a_substitution_inside_a_run_still_pairs():
+    """Ccl27a: a base change inside a run is a different base, not a length
+    change, and is a site of its own. Two linked ones split as before."""
+    rng = np.random.default_rng(86)
+    left, right = _run_frame(rng, "GGGGGG")
+    frame = left + "GGGGGG" + right
+    var = left + "GGAGGG" + right
+    var = var[:100] + ("T" if var[100] != "T" else "C") + var[101:]
+    members = [_at(frame, frame, 0, i) for i in range(150)] + [
+        _at(frame, var, 0, 150 + i) for i in range(50)
+    ]
+    nodes = refine_template(frame, members)
+    assert sorted(n.n_reads for n in nodes) == [50, 150]
+    assert nodes[0].stats["n_pairs_same_site"] == 0
+
+
+def test_a_run_recorded_before_one_site_replays_without_it():
+    from dataclasses import asdict
+
+    from constellation.sequencing.transcriptome.cluster.denovo.em import replay
+    from constellation.sequencing.transcriptome.cluster.denovo.em.mstep_pool import (
+        MStepParams,
+    )
+
+    old = {k: v for k, v in asdict(MStepParams()).items() if k != "homopolymer_one_site"}
+    assert replay._mstep_params(old, MStepParams).homopolymer_one_site is False
+    assert MStepParams().homopolymer_one_site is True
+
+
+# ── an edge needs an effect size (2026-11-28) ─────────────────────────
+
+
+def _with_subs(seq: str, at: list[int]) -> str:
+    s = list(seq)
+    for i in at:
+        s[i] = "T" if s[i] != "T" else "C"
+    return "".join(s)
+
+
+def test_linked_substitutions_at_three_percent_still_split():
+    """phi ~1 at any frequency: 15 of 500 reads carry two linked
+    substitutions. f_min 0.02 keeps 1% columns out of candidacy."""
+    rng = np.random.default_rng(90)
+    frame = _flank(rng, 600)
+    var = _with_subs(frame, [150, 420])
+    members = [_at(frame, frame, 0, i) for i in range(485)] + [
+        _at(frame, var, 0, 485 + i) for i in range(15)
+    ]
+    nodes = refine_template(frame, members)
+    assert sorted(n.n_reads for n in nodes) == [15, 485]
+    assert nodes[0].stats["n_pairs_below_linkage"] == 0
+
+
+def _weakly_covarying(rng, n=2000):
+    """Two substitution-like error columns, each minor in 10% of reads and
+    together in 2% (1% expected): low-quality reads err at both. phi ~0.11,
+    significant at this depth."""
+    frame = _flank(rng, 600)
+    both, only_u, only_v = int(0.02 * n), int(0.08 * n), int(0.08 * n)
+    u, v = 150, 420
+    seqs = (
+        [_with_subs(frame, [u, v])] * both
+        + [_with_subs(frame, [u])] * only_u
+        + [_with_subs(frame, [v])] * only_v
+        + [frame] * (n - both - only_u - only_v)
+    )
+    return frame, [_at(frame, s, 0, i) for i, s in enumerate(seqs)]
+
+
+def test_a_weak_co_variation_does_not_split_a_template():
+    rng = np.random.default_rng(91)
+    frame, members = _weakly_covarying(rng)
+    nodes = refine_template(frame, members)
+    assert [n.n_reads for n in nodes] == [2000]
+    assert nodes[0].stats["n_pairs_below_linkage"] == 1
+    assert nodes[0].stats["n_significant_edges"] == 0
+    before = refine_template(frame, members, min_linkage_phi=0.0)
+    assert len(before) > 1
+
+
+def test_a_refused_pair_is_in_the_evidence_but_not_an_edge():
+    from constellation.sequencing.transcriptome.cluster.denovo.em.evidence import (
+        compact_evidence,
+    )
+    from constellation.sequencing.transcriptome.cluster.denovo.em.mstep import (
+        refine_template_with_internals,
+    )
+
+    rng = np.random.default_rng(92)
+    frame, members = _weakly_covarying(rng)
+    nodes, internals = refine_template_with_internals(frame, members)
+    m = len(members)
+    ev = compact_evidence(
+        round_index=2,
+        template_id=7,
+        internals=internals,
+        read_row=np.arange(m),
+        haplotype_of_read=np.zeros(m, np.int32),
+        member_pos=np.arange(m),
+    )
+    cov = ev["covariance"].to_pylist()
+    assert len(cov) == 1 and cov[0]["below_linkage"] is True
+    assert cov[0]["phi"] == pytest.approx(0.111, abs=0.02)
+    cols = ev["columns"].to_pylist()
+    assert all(c["signature"] == -1 and not c["kept"] for c in cols)
+
+
+def test_a_run_recorded_before_the_effect_floor_replays_without_it():
+    from dataclasses import asdict
+
+    from constellation.sequencing.transcriptome.cluster.denovo.em import replay
+    from constellation.sequencing.transcriptome.cluster.denovo.em.mstep_pool import (
+        MStepParams,
+    )
+
+    old = {k: v for k, v in asdict(MStepParams()).items() if k != "min_linkage_phi"}
+    assert replay._mstep_params(old, MStepParams).min_linkage_phi == 0.0
+    with pytest.raises(ValueError, match="min_linkage_phi"):
+        MStepParams(min_linkage_phi=1.5)
+
+
+# ── homopolymer length is not evidence on its own (2026-11-28, P3) ────
+
+
+class _PlanChild:
+    """A child on a plan WITH gaps: ``codes`` are frame winners, 4 a gap."""
+
+    def __init__(self, codes):
+        self.winner = np.asarray(codes, dtype=np.int8)
+        self.frame_of_cons = np.flatnonzero(self.winner != 4)
+        self.consensus = "".join("ACGT"[int(c)] for c in self.winner if c != 4)
+
+
+def _plan_children(rng, *, n=400, run_at=300, snp_at=100):
+    """The worked example's four children on one plan: SNP major/minor by
+    a G5 run read as G5 or G4 (its last column a gap)."""
+    codes = rng.integers(0, 4, n).astype(np.int8)
+    codes[codes == 2] = 0  # no stray G runs
+    codes[run_at : run_at + 5] = 2
+    snp_minor = (int(codes[snp_at]) + 1) % 4
+    if snp_minor == 2:
+        snp_minor = 3
+
+    def child(snp: bool, g4: bool):
+        c = codes.copy()
+        if snp:
+            c[snp_at] = snp_minor
+        if g4:
+            c[run_at + 4] = 4
+        return _PlanChild(c)
+
+    # Heaviest first: (=, G5) 704, (T, G4) 176, (=, G4) 96, (T, G5) 24.
+    return [
+        (child(False, False), 0, n),
+        (child(True, True), 0, n - 1),
+        (child(False, True), 0, n - 1),
+        (child(True, False), 0, n),
+    ]
+
+
+def test_the_length_rule_folds_satellites_whatever_made_them():
+    """Step 5 alone: four children of the worked example fold to two. Each
+    satellite differs from its own allele only in the run; the two alleles
+    differ at the SNP as well, and stay apart."""
+    from constellation.sequencing.transcriptome.cluster.denovo.em.mstep import (
+        FOLD_HOMOPOLYMER,
+        _fold_groups,
+    )
+
+    built = _plan_children(np.random.default_rng(3))
+    kw = dict(tol_5p=30, tol_3p=30, short_tol_div=10)
+    head, kind = _fold_groups(built, hp_min_run=2, **kw)
+    assert head.tolist() == [0, 1, 0, 1]
+    assert kind == [None, None, FOLD_HOMOPOLYMER, FOLD_HOMOPOLYMER]
+    # Without the rule nothing folds: none of them is the same as another.
+    assert _fold_groups(built, **kw)[0].tolist() == [0, 1, 2, 3]
+    # A split the sample route made on purpose is never undone by it.
+    protected = np.zeros((4, 4), dtype=bool)
+    protected[0, 2] = protected[2, 0] = True
+    head, _ = _fold_groups(built, hp_min_run=2, protected=protected, **kw)
+    assert head.tolist() == [0, 1, 2, 1]
+
+
+def test_a_byte_identical_protected_pair_still_folds_as_same():
+    from constellation.sequencing.transcriptome.cluster.denovo.em.mstep import (
+        FOLD_SAME,
+        _fold_groups,
+    )
+
+    built = _plan_children(np.random.default_rng(4))
+    twin = [built[0], (built[0][0], 0, built[0][2])]
+    protected = np.ones((2, 2), dtype=bool)
+    head, kind = _fold_groups(
+        twin, tol_5p=30, tol_3p=30, short_tol_div=10, hp_min_run=2, protected=protected
+    )
+    assert head.tolist() == [0, 0] and kind == [None, FOLD_SAME]
+
+
+def test_the_union_relation_still_holds_every_pair():
+    """A starts 25 nt before B and B 25 before C; each neighbour pair is
+    within 30 nt (and differs in one run), the outer pair is not. B joins A;
+    C stays apart."""
+    from constellation.sequencing.transcriptome.cluster.denovo.em.mstep import (
+        _fold_groups,
+    )
+
+    rng = np.random.default_rng(5)
+    codes = rng.integers(0, 4, 600).astype(np.int8)
+    codes[codes == 2] = 0
+    codes[400:405] = 2
+    short = codes.copy()
+    short[404] = 4
+    a, b, c = _PlanChild(codes), _PlanChild(short), _PlanChild(codes)
+    built = [(a, 0, 600), (b, 25, 599), (c, 50, 600)]
+    head, _ = _fold_groups(built, tol_5p=30, tol_3p=30, short_tol_div=10, hp_min_run=2)
+    assert head.tolist() == [0, 0, 2]
+
+
+def _worked_example(rng):
+    """1,000 reads: a C>T-like SNP at 20% that carries G5 -> G4, and the G5
+    run a hotspot erring 12% of the time in either direction."""
+    left, right = _run_frame(rng, "GGGGG")
+    frame = left + "GGGGG" + right
+    snp = 150
+    swap = "T" if left[snp] != "T" else "C"
+    minor_left = left[:snp] + swap + left[snp + 1 :]
+    g4_cigar = f"{len(left) + 4}M1D{len(right)}M"
+    groups = [
+        (704, left, "GGGGG", None),
+        (96, left, "GGGG", g4_cigar),
+        (176, minor_left, "GGGG", g4_cigar),
+        (24, minor_left, "GGGGG", None),
+    ]
+    members = []
+    for n, lft, run, cig in groups:
+        for _ in range(n):
+            members.append(_at(frame, lft + run + right, 0, len(members), cigar=cig))
+    return frame, members, minor_left + "GGGG" + right
+
+
+def test_a_homopolymer_pattern_inside_a_real_signature_is_not_a_node():
+    """Review finding 1: the SNP and the G run co-vary (phi ~0.68, an edge),
+    so they are one signature, and on main the hotspot's error reads grow
+    their own patterns: four nodes, two of them homopolymer satellites the
+    kin guard would protect for good. Resolved on the SNP alone: two."""
+    rng = np.random.default_rng(1128)
+    frame, members, minor = _worked_example(rng)
+    nodes = refine_template(frame, members)
+    assert sorted(n.n_reads for n in nodes) == [200, 800]
+    major = next(n for n in nodes if n.n_reads == 800)
+    minor_node = next(n for n in nodes if n.n_reads == 200)
+    assert major.consensus == frame
+    assert minor_node.consensus == minor  # the SNP and G4: the length change rides
+    assert len(minor_node.allele_string) == 1  # only the SNP distinguishes it
+    assert len(minor_node.declared_variants) == 1
+    st = nodes[0].stats
+    assert st["n_signatures"] == 1 and st["n_signatures_homopolymer"] == 0
+    old = refine_template(frame, members, homopolymer_splits=True)
+    assert len(old) == 4
+
+
+def test_the_mixed_signature_records_which_columns_resolved():
+    from constellation.sequencing.transcriptome.cluster.denovo.em.evidence import (
+        compact_evidence,
+    )
+    from constellation.sequencing.transcriptome.cluster.denovo.em.mstep import (
+        refine_template_with_internals,
+    )
+
+    rng = np.random.default_rng(1128)
+    frame, members, _minor = _worked_example(rng)
+    _nodes, internals = refine_template_with_internals(frame, members)
+    m = len(members)
+    ev = compact_evidence(
+        round_index=2,
+        template_id=1,
+        internals=internals,
+        read_row=np.arange(m),
+        haplotype_of_read=np.zeros(m, np.int32),
+        member_pos=np.arange(m),
+    )
+    cols = {c["frame_col"]: c for c in ev["columns"].to_pylist()}
+    in_sig = [c for c in cols.values() if c["signature"] == 0]
+    assert sorted(c["resolving"] for c in in_sig) == [False, True]
+    assert all(c["signature_kind"] == "clique" for c in in_sig)
+    gap_col = next(c for c in in_sig if c["minor"] == 4 or c["major"] == 4)
+    assert gap_col["resolving"] is False and gap_col["hp_run"] >= 2
+
+
+def test_a_gap_at_a_substitution_column_grows_no_pattern():
+    """A deletion aligned at the SNP column in 8 of the minor reads is a
+    third state on main and BIC grows a pattern of it; it says nothing about
+    the base, so it is unobserved, and the reads are placed by the linked
+    column."""
+    rng = np.random.default_rng(31)
+    frame = list(_flank(rng, 600))
+    for p in (200, 400):  # bases that are not part of a run
+        frame[p - 1], frame[p + 1] = "A", "C"
+        frame[p] = "G"
+    frame = "".join(frame)
+    var = frame[:200] + "T" + frame[201:400] + "T" + frame[401:]
+    gapped = frame[:200] + frame[201:400] + "T" + frame[401:]
+    members = [_at(frame, frame, 0, i) for i in range(300)]
+    members += [_at(frame, var, 0, 300 + i) for i in range(92)]
+    members += [
+        _at(frame, gapped, 0, 392 + i, cigar=f"200M1D{len(frame) - 201}M") for i in range(8)
+    ]
+    nodes = refine_template(frame, members)
+    assert sorted(n.n_reads for n in nodes) == [100, 300]
+    old = refine_template(frame, members, homopolymer_splits=True)
+    assert len(old) == 3
+
+
+def test_two_runs_weakly_co_varying_do_not_split_even_without_the_floor():
+    """Tcp1-like: two homopolymer columns of different runs, each in error in
+    10% of reads and together in 2%. With the effect floor off the edge is
+    made; the signature holds nothing but run lengths and is not resolved."""
+    rng = np.random.default_rng(32)
+    left, mid = _run_frame(rng, "GGGGG", n_right=200)
+    mid, right = _run_frame(np.random.default_rng(33), "AAAAA", n_left=200)
+    frame = left + "GGGGG" + mid + "AAAAA" + right
+    g = len(left) + 4
+    a = g + 1 + len(mid) + 4
+    cig_g = f"{g}M1D{len(frame) - g - 1}M"
+    cig_a = f"{a}M1D{len(frame) - a - 1}M"
+    cig_b = f"{g}M1D{a - g - 1}M1D{len(frame) - a - 1}M"
+    del_g = frame[:g] + frame[g + 1 :]
+    del_a = frame[:a] + frame[a + 1 :]
+    both = frame[:g] + frame[g + 1 : a] + frame[a + 1 :]
+    n = 2000
+    members = []
+    for k, (seq, cig) in enumerate(
+        [(both, cig_b)] * 40 + [(del_g, cig_g)] * 160 + [(del_a, cig_a)] * 160
+        + [(frame, None)] * (n - 360)
+    ):
+        members.append(_at(frame, seq, 0, k, cigar=cig))
+    nodes = refine_template(frame, members, min_linkage_phi=0.0)
+    assert [x.n_reads for x in nodes] == [n]
+    assert nodes[0].stats["n_signatures_homopolymer"] == 1
+    old = refine_template(frame, members, min_linkage_phi=0.0, homopolymer_splits=True)
+    assert len(old) > 1
+
+
+def test_a_run_recorded_before_the_length_rule_replays_with_homopolymer_splits():
+    from dataclasses import asdict
+
+    from constellation.sequencing.transcriptome.cluster.denovo.em import replay
+    from constellation.sequencing.transcriptome.cluster.denovo.em.mstep_pool import (
+        MStepParams,
+    )
+
+    old = {k: v for k, v in asdict(MStepParams()).items() if k != "homopolymer_splits"}
+    assert replay._mstep_params(old, MStepParams).homopolymer_splits is True
+    assert MStepParams().homopolymer_splits is False
+    with pytest.raises(ValueError, match="homopolymer_min_run"):
+        MStepParams(homopolymer_min_run=1)
+
+
+# ── the single-site route (2026-11-28, ledger #85) ────────────────────
+
+
+def _lone(rng, *, n=200, frac=0.4, pos=300, kind="sub", run=None):
+    """A template whose minority differs at ONE site: a substitution, a
+    run-1 deletion, or a homopolymer length change."""
+    if kind == "hp":
+        left, right = _run_frame(rng, run)
+        frame = left + run + right
+        var = left + run[:-1] + right
+        cig = f"{len(left) + len(run) - 1}M1D{len(right)}M"
+    else:
+        frame = list(_flank(rng, 600))
+        frame[pos - 1], frame[pos], frame[pos + 1] = "A", "G", "C"  # not in a run
+        frame = "".join(frame)
+        if kind == "sub":
+            var, cig = frame[:pos] + "T" + frame[pos + 1 :], None
+        else:  # a deletion of the lone G
+            var, cig = frame[:pos] + frame[pos + 1 :], f"{pos}M1D{len(frame) - pos - 1}M"
+    k = int(round(frac * n))
+    members = [_at(frame, frame, 0, i) for i in range(n - k)] + [
+        _at(frame, var, 0, n - k + i, cigar=cig) for i in range(k)
+    ]
+    return frame, var, members
+
+
+def test_a_lone_substitution_splits_through_the_route():
+    """Mkrn1 / Rab3ip: a genotype-perfect allele alone in its template."""
+    frame, var, members = _lone(np.random.default_rng(40))
+    nodes = refine_template(frame, members)
+    assert sorted(n.n_reads for n in nodes) == [80, 120]
+    assert next(n for n in nodes if n.n_reads == 80).consensus == var
+    assert nodes[0].stats["n_signatures_single_site"] == 1
+    assert len(refine_template(frame, members, single_site_min_frac=0.0)) == 1
+
+
+def test_the_frequency_and_read_floors_bound_the_route():
+    frame, _var, members = _lone(np.random.default_rng(41), frac=0.15)
+    assert len(refine_template(frame, members)) == 1
+    assert len(refine_template(frame, members, single_site_min_frac=0.1)) == 2
+    frame, _var, few = _lone(np.random.default_rng(42), n=50, frac=0.3)
+    assert len(refine_template(frame, few)) == 1  # 15 minor reads < 20
+    assert len(refine_template(frame, few, single_site_min_reads=10)) == 2
+
+
+def test_a_lone_homopolymer_length_never_splits_by_frequency():
+    frame, _var, members = _lone(np.random.default_rng(43), kind="hp", run="GGGGG")
+    for kw in ({}, {"single_site_min_frac": 0.05}, {"single_site_indels": True}):
+        assert len(refine_template(frame, members, **kw)) == 1
+    allowed = refine_template(frame, members, homopolymer_splits=True)
+    assert sorted(n.n_reads for n in allowed) == [80, 120]
+
+
+def test_a_lone_run_one_indel_splits_only_when_indels_are_admitted():
+    frame, var, members = _lone(np.random.default_rng(44), kind="indel")
+    assert len(refine_template(frame, members)) == 1
+    nodes = refine_template(frame, members, single_site_indels=True)
+    assert sorted(n.n_reads for n in nodes) == [80, 120]
+    assert next(n for n in nodes if n.n_reads == 80).consensus == var
+
+
+def test_a_gap_at_the_lone_substitution_makes_no_third_node():
+    """A two-state split: the minor allele against everything else. Six of
+    the minor reads carry a deletion there instead; they are not a third
+    pattern of their own."""
+    rng = np.random.default_rng(45)
+    frame, var, members = _lone(rng)
+    pos = 300
+    gapped = frame[:pos] + frame[pos + 1 :]
+    cig = f"{pos}M1D{len(frame) - pos - 1}M"
+    members = members[:-6] + [
+        _at(frame, gapped, 0, len(members) - 6 + i, cigar=cig) for i in range(6)
+    ]
+    nodes = refine_template(frame, members)
+    assert sorted(n.n_reads for n in nodes) == [74, 126]
+
+
+def test_at_most_max_sites_lone_sites_split_a_template():
+    rng = np.random.default_rng(46)
+    frame = list(_flank(rng, 900))
+    sites = [100, 250, 400, 550, 700]
+    for p in sites:
+        frame[p - 1], frame[p], frame[p + 1] = "A", "G", "C"
+    frame = "".join(frame)
+    members = []
+    for i in range(300):
+        s = list(frame)
+        for k, p in enumerate(sites):
+            if (i >> k) & 1 and rng.random() < 0.8:
+                s[p] = "T"
+        members.append(_at(frame, "".join(s), 0, i))
+    nodes = refine_template(frame, members, max_nodes=64, min_node_reads=1)
+    assert nodes[0].stats["n_signatures_single_site"] == 3
+    one = refine_template(frame, members, single_site_max_sites=1)
+    assert one[0].stats["n_signatures_single_site"] == 1 and len(one) == 2
+
+
+def test_a_floor_the_estep_would_undo_is_refused():
+    from constellation.sequencing.transcriptome.cluster.denovo.em.mstep_pool import (
+        MStepParams,
+    )
+    from constellation.sequencing.transcriptome.cluster.denovo.em.rounds import EmParams
+
+    with pytest.raises(ValueError, match="support_ratio"):
+        EmParams(mstep=MStepParams(single_site_min_frac=0.04))
+    EmParams(mstep=MStepParams(single_site_min_frac=0.05))
+    EmParams(mstep=MStepParams(single_site_min_frac=0.04), support_ratio=30.0)
+    EmParams(mstep=MStepParams(single_site_min_frac=0.0))
+
+
+def test_a_run_recorded_before_the_route_replays_without_it():
+    from dataclasses import asdict
+
+    from constellation.sequencing.transcriptome.cluster.denovo.em import replay
+    from constellation.sequencing.transcriptome.cluster.denovo.em.mstep_pool import (
+        MStepParams,
+    )
+
+    old = {
+        k: v
+        for k, v in asdict(MStepParams()).items()
+        if not k.startswith("single_site")
+    }
+    assert replay._mstep_params(old, MStepParams).single_site_min_frac == 0.0

@@ -82,10 +82,12 @@ from constellation.sequencing.transcriptome.cluster.denovo.em.mstep_pool import 
     NODE_MEMBERSHIP_TABLE,
     REFINED_NODE_TABLE,
     MStepParams,
+    UnknownMStepFields,
     in_membership_order,
     in_node_order,
     iter_unit_batches,
     mstep_output_keys,
+    mstep_params_from_record,
     mstep_worker,
     plan_mstep_units,
     sort_assignments_by_template,
@@ -273,6 +275,10 @@ class EmParams:
     #: their 2x2 counts, and per-read margins of split templates. Report-
     #: only: it changes no node, so it is not a resume commitment.
     mstep_evidence: Literal["compact", "none"] = "compact"
+    #: The `--split-profile` the M-step's split-evidence fields were resolved
+    #: from (`em.profiles`), for the record. Resume compares the resolved
+    #: fields, never this name.
+    split_profile: str | None = None
 
     def __post_init__(self) -> None:
         if self.end_tolerance is not None and (
@@ -448,6 +454,36 @@ class EmParams:
         }
         if any(getattr(self.mstep, k) != v for k, v in same.items()):
             object.__setattr__(self, "mstep", dataclasses.replace(self.mstep, **same))
+        if self.split_profile is not None:
+            from constellation.sequencing.transcriptome.cluster.denovo.em.profiles import (
+                SPLIT_PROFILE_NAMES,
+            )
+
+            if self.split_profile not in SPLIT_PROFILE_NAMES:
+                raise ValueError(
+                    f"split_profile must be one of {SPLIT_PROFILE_NAMES}, "
+                    f"got {self.split_profile!r}"
+                )
+        # A split on one site must not be undone by the next E-step. Round 2+
+        # lets a template `support_ratio` times better supported take a read
+        # inside the near-tie window, and a homopolymer site is worth less
+        # than that window. A minor share above 1/(1 + support_ratio) keeps
+        # the major child's support below the ratio, so the escape cannot
+        # fire between the two children (review finding 11).
+        floor = 1.0 / (1.0 + float(self.support_ratio))
+        for name, on in (
+            ("single_site_min_frac", self.mstep.single_site_min_frac > 0),
+            ("sample_split_min_frac", self.mstep.sample_splits),
+        ):
+            frac = float(getattr(self.mstep, name))
+            if on and frac <= floor:
+                raise ValueError(
+                    f"{name} {frac:g} is at or below 1/(1 + support_ratio) = "
+                    f"{floor:.4g}: the E-step's abundance escape (--support-ratio "
+                    f"{self.support_ratio:g}) would hand the minor child's reads "
+                    f"back to the major one, which the next M-step splits "
+                    f"again. Raise the fraction, or raise --support-ratio."
+                )
 
     def round1_rule(self) -> str:
         """The seeder's round-1 ranking rule (`scheduler.ROUND1_RULES`).
@@ -544,6 +580,10 @@ def _loop(corpus, reads, output_dir, demux_dir, params, resume, report, log) -> 
         _check_seed_stamp(output_dir / "seed", params, log)
     _check_estep_stamp(rounds_dir, params, resume)
     _check_merge_state(rounds_dir, params, resume)
+    # A finalize-only resume (--rounds 0) runs no round's M-step: the final
+    # stage runs under the invoking command and records it
+    # (final_params.json), as designed.
+    _check_mstep_state(rounds_dir, params, resume and params.rounds > 0)
 
     if resume and params.rounds == 0:
         # Finalize only: every round the run owes is done, the final stage
@@ -1483,6 +1523,57 @@ ROUND_PARAMS_VERSION = 1
 #: ``Generator.choice`` (the M-step's member subsample) is not promised
 #: stable across releases, and the kernels are numpy / edlib throughout.
 _RECORDED_LIBRARIES = ("numpy", "scipy", "pyarrow", "edlib")
+
+
+def _check_mstep_state(rounds_dir: Path, params: EmParams, resume: bool) -> None:
+    """Refuse a resume whose M-step would split templates under other rules.
+
+    Each finished round's ``params.json`` records the M-step it ran. A
+    resume continues that run, so the rules that decided which templates
+    split must be the ones it ran under; otherwise the rounds disagree about
+    what a split needs while the manifest records one of them. Compared per
+    round, on what that round actually used (``MStepParams.semantic``): an
+    annotation floor may change, and a route the round had not switched on
+    yet used none of its settings, so a run copied after round 1 may resume
+    under others. A field a record lacks reads as the code before it did
+    (``mstep_pool.MSTEP_LEGACY_DEFAULTS``, the map replay uses). A round
+    recorded before ``params.json`` existed is not compared. Not called for
+    a finalize-only resume, which runs no round.
+    """
+    if not resume or not rounds_dir.is_dir():
+        return
+    for marker in sorted(rounds_dir.glob(f"r*/{_SUCCESS}")):
+        rd = marker.parent
+        path = rd / ROUND_PARAMS
+        try:
+            r = int(rd.name[1:])
+        except ValueError:
+            continue
+        if not path.exists():
+            continue
+        recorded = json.loads(path.read_text()).get("params", {}).get("mstep")
+        if recorded is None:
+            continue
+        try:
+            have = mstep_params_from_record(recorded).semantic(r)
+        except UnknownMStepFields as exc:
+            raise ValueError(
+                f"--resume would continue {rounds_dir.parent}: round {r}'s "
+                f"M-step record cannot be read by this code ({exc}). Choose "
+                f"another --output-dir."
+            ) from None
+        want = params.mstep.semantic(r)
+        differ = sorted(k for k in set(have) | set(want) if have.get(k) != want.get(k))
+        if differ:
+            shown = ", ".join(
+                f"{k} = {have.get(k)!r} (now {want.get(k)!r})" for k in differ
+            )
+            raise ValueError(
+                f"--resume would continue {rounds_dir.parent}, whose round {r} "
+                f"ran the M-step with {shown}. The rounds would split templates "
+                f"under different rules while the manifest records one. Choose "
+                f"another --output-dir, or restore the original values."
+            )
 
 
 def _round_params_record(params: EmParams, corpus_digest: str) -> dict:
