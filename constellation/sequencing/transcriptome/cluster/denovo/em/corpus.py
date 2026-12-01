@@ -125,6 +125,16 @@ class ReadStore:
     def dorado_quality(self) -> np.ndarray:
         return self.table.column("dorado_quality").to_numpy(zero_copy_only=False)
 
+    @property
+    def window_start(self) -> pa.ChunkedArray | None:
+        """Each row's ``window_start`` (with ``read_id``, the window's
+        identity), or ``None`` for a corpus written before the column
+        existed — whose rows are then identified by ``read_id`` alone,
+        which is ambiguous for a read with several windows."""
+        if "window_start" not in self.table.column_names:
+            return None
+        return self.table.column("window_start")
+
     def take_column(self, name: str, rows: np.ndarray) -> np.ndarray:
         """Column ``name`` at ``rows`` (``sample_id``, ``dorado_quality``, …),
         touching only the chunks the rows fall in. The ``sample_id`` /

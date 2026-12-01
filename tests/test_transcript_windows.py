@@ -1,0 +1,313 @@
+"""Transcript-window identity (docs/plans/transcriptome-atlas.md, C1).
+
+A read whose demux record has several windows has several corpus rows and
+several alignments under one ``read_id``; ``(read_id, window_start)`` names
+each. The case that matters: a concatemer whose two windows belong to
+different clusters and different genes. Joined on ``read_id`` it gives four
+rows and both clusters both labels; joined on the window it gives one label
+per window.
+"""
+
+from __future__ import annotations
+
+import shutil
+from pathlib import Path
+
+import numpy as np
+import pyarrow as pa
+import pyarrow.compute as pc
+import pyarrow.parquet as pq
+import pytest
+
+from constellation.sequencing.schemas.reads import READ_TABLE
+from constellation.sequencing.schemas.transcriptome import READ_DEMUX_TABLE
+from constellation.sequencing.transcriptome.windows import (
+    KEYED_BY_READ_ID,
+    KEYED_BY_WINDOW,
+    has_window_key,
+    join_on_windows,
+)
+
+_TOOLS = bool(shutil.which("minimap2") and shutil.which("samtools"))
+
+
+def _members() -> pa.Table:
+    # r1 is a concatemer: window 0 in cluster A, window 330 in cluster B.
+    return pa.table(
+        {
+            "read_id": ["r1", "r1", "r2"],
+            "window_start": pa.array([0, 330, 5], pa.int32()),
+            "cluster_id": [10, 20, 10],
+        }
+    )
+
+
+def _genes() -> pa.Table:
+    return pa.table(
+        {
+            "read_id": ["r1", "r1", "r2"],
+            "window_start": pa.array([0, 330, 5], pa.int32()),
+            "gene_id": [100, 200, 100],
+        }
+    )
+
+
+def test_a_read_id_join_crosses_the_windows_of_a_concatemer():
+    # What a join on read_id alone does (the defect C1 exists for).
+    crossed = _members().drop_columns(["window_start"]).join(
+        _genes().drop_columns(["window_start"]), keys="read_id"
+    )
+    r1 = crossed.filter(pc.equal(crossed.column("read_id"), "r1"))
+    assert r1.num_rows == 4
+
+
+def test_a_window_join_gives_one_label_per_window():
+    got = join_on_windows(_members(), _genes())
+    assert got.keyed_by == KEYED_BY_WINDOW
+    assert (got.n_left_ambiguous, got.n_right_ambiguous) == (0, 0)
+    pairs = sorted(
+        zip(got.table.column("cluster_id").to_pylist(), got.table.column("gene_id").to_pylist())
+    )
+    assert pairs == [(10, 100), (10, 100), (20, 200)]
+
+
+def test_legacy_tables_join_only_unambiguous_reads_and_count_the_rest():
+    legacy_members = _members().drop_columns(["window_start"])
+    legacy_genes = _genes().drop_columns(["window_start"])
+    got = join_on_windows(legacy_members, legacy_genes)
+    assert got.keyed_by == KEYED_BY_READ_ID
+    assert got.table.column("read_id").to_pylist() == ["r2"]
+    assert (got.n_left_ambiguous, got.n_right_ambiguous) == (2, 2)
+
+    # A left outer join drops the ambiguous rows too: a read whose windows
+    # cannot be told apart is not a read without a gene.
+    outer = join_on_windows(legacy_members, legacy_genes, join_type="left outer")
+    assert sorted(outer.table.column("read_id").to_pylist()) == ["r2"]
+    assert outer.n_left_ambiguous == 2
+
+
+def test_a_column_on_one_side_only_falls_back_to_read_id():
+    got = join_on_windows(_members(), _genes().drop_columns(["window_start"]))
+    assert got.keyed_by == KEYED_BY_READ_ID
+    assert got.table.column("read_id").to_pylist() == ["r2"]
+    # The left side's window_start survives.
+    assert got.table.column("window_start").to_pylist() == [5]
+
+
+def test_a_null_window_start_is_not_a_window_key():
+    t = _members().set_column(1, "window_start", pa.array([0, None, 5], pa.int32()))
+    assert not has_window_key(t)
+    assert has_window_key(_members())
+
+
+# ── where window_start comes from ─────────────────────────────────────
+
+
+def _read_row(read_id: str, sequence: str) -> dict:
+    return {
+        "read_id": read_id,
+        "acquisition_id": 1,
+        "sequence": sequence,
+        "quality": "I" * len(sequence),
+        "length": len(sequence),
+        "mean_quality": 40.0,
+        "channel": None,
+        "start_time_s": None,
+        "duration_s": None,
+        "dorado_quality": 30.0,
+        "read_group": None,
+        "duplex_class": None,
+    }
+
+
+def _window_row(read_id: str, segment: int, start: int, end: int) -> dict:
+    return {
+        "read_id": read_id,
+        "transcript_segment_index": segment,
+        "sample_id": 1,
+        "orientation": "+",
+        "transcript_start": start,
+        "transcript_end": end,
+        "score": 0.0,
+        "is_chimera": False,
+        "status": "Complete",
+        "is_fragment": False,
+        "artifact": "none",
+    }
+
+
+def _genome_and_concatemer():
+    rng = np.random.default_rng(20261201)
+    genome = "".join(rng.choice(list("ACGT"), size=2_000))
+    # Window A is genome[100:400], window B genome[1200:1500], joined by a
+    # 30-nt linker that is in neither.
+    read = genome[100:400] + "T" * 30 + genome[1200:1500]
+    return genome, read
+
+
+def _demux_dir(tmp_path: Path, read: str) -> Path:
+    d = tmp_path / "demux"
+    (d / "reads").mkdir(parents=True)
+    (d / "read_demux").mkdir(parents=True)
+    pq.write_table(
+        pa.Table.from_pylist([_read_row("r1", read)], schema=READ_TABLE),
+        d / "reads" / "part-00000.parquet",
+    )
+    pq.write_table(
+        pa.Table.from_pylist(
+            [_window_row("r1", 0, 0, 300), _window_row("r1", 1, 330, 630)],
+            schema=READ_DEMUX_TABLE,
+        ),
+        d / "read_demux" / "part-00000.parquet",
+    )
+    return d
+
+
+def test_the_corpus_records_each_windows_start(tmp_path: Path):
+    from constellation.sequencing.transcriptome.cluster.denovo.em.corpus import (
+        ReadStore,
+        write_corpus,
+    )
+
+    _genome, read = _genome_and_concatemer()
+    corpus = write_corpus(_demux_dir(tmp_path, read), tmp_path / "corpus")
+    store = ReadStore.open(corpus.directory / "reads.arrow")
+    try:
+        assert store.read_id.to_pylist() == ["r1", "r1"]
+        assert store.window_start is not None
+        by_start = dict(zip(store.window_start.to_pylist(), store.take_sequences(np.arange(2))))
+        assert by_start == {0: read[0:300], 330: read[330:630]}
+    finally:
+        store.close()
+
+
+def test_a_corpus_written_before_the_column_has_no_window_start(tmp_path: Path):
+    from constellation.sequencing.transcriptome.cluster.denovo.em.corpus import ReadStore
+
+    old = pa.table(
+        {
+            "read_id": ["r1"],
+            "sequence": pa.array(["ACGT"], pa.large_string()),
+            "sample_id": pa.array([1], pa.int64()),
+            "dorado_quality": pa.array([30.0], pa.float32()),
+        }
+    )
+    path = tmp_path / "reads.arrow"
+    with pa.OSFile(str(path), "wb") as sink, pa.ipc.new_file(sink, old.schema) as w:
+        w.write_table(old)
+    store = ReadStore.open(path)
+    try:
+        assert store.window_start is None
+    finally:
+        store.close()
+
+
+def test_a_bam_records_ws_tag_becomes_its_window_start():
+    pysam = pytest.importorskip("pysam")
+    from constellation.sequencing.readers.sam_bam import _bam_record_to_alignment_row
+
+    header = pysam.AlignmentHeader.from_dict({"SQ": [{"SN": "chr1", "LN": 1000}]})
+    rec = pysam.AlignedSegment(header)
+    rec.query_name = "r1"
+    rec.query_sequence = "ACGT" * 5
+    rec.flag = 0
+    rec.reference_id = 0
+    rec.reference_start = 10
+    rec.mapping_quality = 60
+    rec.cigarstring = "20M"
+    rec.set_tag("ws", 330, "i")
+    row, _tags = _bam_record_to_alignment_row(rec, alignment_id=1, acquisition_id=1)
+    assert row["window_start"] == 330
+
+    rec.set_tag("ws", None)  # remove it
+    row, _tags = _bam_record_to_alignment_row(rec, alignment_id=2, acquisition_id=1)
+    assert row["window_start"] is None
+
+
+def test_gene_overlap_carries_the_window_start():
+    from constellation.sequencing.quant._kernels import compute_gene_overlap
+
+    alignments = pa.table(
+        {
+            "alignment_id": pa.array([1, 2], pa.int64()),
+            "read_id": ["r1", "r1"],
+            "ref_name": ["chr1", "chr1"],
+            "ref_start": pa.array([100, 1200], pa.int64()),
+            "ref_end": pa.array([400, 1500], pa.int64()),
+            "strand": ["+", "+"],
+            "window_start": pa.array([0, 330], pa.int32()),
+        }
+    )
+    genes = pa.table(
+        {
+            "gene_id": pa.array([100, 200], pa.int64()),
+            "contig_name": ["chr1", "chr1"],
+            "start": pa.array([50, 1150], pa.int64()),
+            "end": pa.array([450, 1550], pa.int64()),
+            "strand": ["+", "+"],
+        }
+    )
+    got = compute_gene_overlap(alignments, genes)
+    assert sorted(zip(got.column("window_start").to_pylist(), got.column("gene_id").to_pylist())) == [
+        (0, 100),
+        (330, 200),
+    ]
+
+
+@pytest.mark.skipif(not _TOOLS, reason="minimap2 / samtools not available")
+def test_a_concatemer_aligned_by_transcriptome_align_keeps_its_windows_apart(tmp_path: Path):
+    """The whole path: demux → align FASTQ (ws tag) → minimap2 -y → BAM →
+    alignments → gene overlap → a window join against the corpus."""
+    from constellation.sequencing.align.map import map_to_genome
+    from constellation.sequencing.io.sam_bam import read_bam
+    from constellation.sequencing.quant._kernels import compute_gene_overlap
+    from constellation.sequencing.reference.reference import GenomeReference
+    from constellation.sequencing.transcriptome.cluster.denovo.em.corpus import (
+        ReadStore,
+        write_corpus,
+    )
+
+    genome_seq, read = _genome_and_concatemer()
+    genome = GenomeReference(
+        contigs=pa.Table.from_pylist(
+            [{"contig_id": 0, "name": "chr1", "length": len(genome_seq), "topology": None, "circular": None}]
+        ),
+        sequences=pa.Table.from_pylist([{"contig_id": 0, "sequence": genome_seq}]),
+    )
+    demux = _demux_dir(tmp_path, read)
+    bam = map_to_genome(demux, genome, output_dir=tmp_path / "align", threads=1)
+    alignments = read_bam(bam, genome=genome, acquisition_id=1).alignments
+    primary = alignments.filter(
+        pc.invert(
+            pc.or_(alignments.column("is_secondary"), alignments.column("is_supplementary"))
+        )
+    )
+    assert sorted(primary.column("window_start").to_pylist()) == [0, 330]
+
+    genes = pa.table(
+        {
+            "gene_id": pa.array([100, 200], pa.int64()),
+            "contig_name": ["chr1", "chr1"],
+            "start": pa.array([50, 1150], pa.int64()),
+            "end": pa.array([450, 1550], pa.int64()),
+            "strand": ["+", "+"],
+        }
+    )
+    assignments = compute_gene_overlap(primary, genes)
+
+    corpus = write_corpus(demux, tmp_path / "corpus")
+    store = ReadStore.open(corpus.directory / "reads.arrow")
+    try:
+        members = pa.table(
+            {
+                "read_id": store.read_id.combine_chunks(),
+                "window_start": store.window_start.combine_chunks(),
+                "cluster_id": [10, 20],  # as if each window were its own cluster
+            }
+        )
+    finally:
+        store.close()
+    got = join_on_windows(members, assignments.select(["read_id", "window_start", "gene_id"]))
+    assert got.keyed_by == KEYED_BY_WINDOW
+    labels = sorted(zip(got.table.column("cluster_id").to_pylist(), got.table.column("gene_id").to_pylist()))
+    assert labels == [(10, 100), (20, 200)]

@@ -42,14 +42,22 @@ from constellation.thirdparty.registry import ToolNotFoundError, find
 
 
 # Flag set for forward-stranded full-length cDNA → genome (cdna_wilburn_v1).
-# Lives at the orchestrator layer, not in the minimap2 runner.
+# Lives at the orchestrator layer, not in the minimap2 runner. ``-y`` copies
+# each FASTQ record's comment into its SAM record: the comment is the
+# window's ``ws:i:`` tag (:data:`WINDOW_START_TAG`), which names the window
+# where ``read_id`` alone cannot (a read with several windows).
 _GENOME_MODE_ARGS: tuple[str, ...] = (
     "-ax",
     "splice",
     "-uf",
     "--cs=long",
     "--secondary=no",
+    "-y",
 )
+
+#: The SAM tag carrying a transcript window's start in its oriented read
+#: (lower-case: the SAM spec's namespace for local tags).
+WINDOW_START_TAG = "ws"
 
 
 def _resolve_minimap2() -> Path:
@@ -332,9 +340,10 @@ def _string_buf_and_offsets(
 def _format_fastq_bytes(batch: pa.RecordBatch) -> tuple[bytes, int]:
     """Encode a joined batch to FASTQ ASCII bytes (sample identity dropped).
 
-    Output: ``@read_id\ntranscript_window\n+\nquality_window\n`` per
-    row. Suitable for piping into a single alignment process (e.g.
-    minimap2 stdin).
+    Output: ``@read_id\tws:i:<transcript_start>\ntranscript_window\n+\n
+    quality_window\n`` per row. Suitable for piping into a single
+    alignment process (e.g. minimap2 stdin, which under ``-y`` copies the
+    ``ws`` tag into each SAM record, so an alignment names its window).
 
     The window is taken via :func:`transcript_window_buffers`, so a
     ``'-'`` read is emitted reverse-complemented into the sense strand
@@ -352,6 +361,10 @@ def _format_fastq_bytes(batch: pa.RecordBatch) -> tuple[bytes, int]:
     else:
         qual_buf, qual_off = None, None
 
+    starts = (
+        batch.column("transcript_start").to_numpy(zero_copy_only=False).astype(np.int64)
+    )
+    tag = f"\t{WINDOW_START_TAG}:i:".encode()
     out = bytearray()
     n = 0
     for i in range(batch.num_rows):
@@ -361,6 +374,8 @@ def _format_fastq_bytes(batch: pa.RecordBatch) -> tuple[bytes, int]:
             continue
         out.append(0x40)  # '@'
         out += rid_data[rid_off[i] : rid_off[i + 1]]
+        out += tag
+        out += str(int(starts[i])).encode()
         out.append(0x0A)  # '\n'
         out += seq_buf[start:end].tobytes()
         out += b"\n+\n"

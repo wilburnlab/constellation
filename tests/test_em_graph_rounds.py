@@ -1179,6 +1179,7 @@ def _corpus(tmp_path, nodes, *, mutate=None, quality=30.0) -> Path:
             "sequence": pa.array(seqs, pa.large_string()),
             "sample_id": pa.array(np.zeros(len(seqs), np.int64)),
             "dorado_quality": pa.array(np.full(len(seqs), quality, np.float32)),
+            "window_start": pa.array(np.zeros(len(seqs), np.int32)),
         },
         schema=_READS_SCHEMA,
     )
@@ -1557,6 +1558,7 @@ def test_extent_refusals_answer_for_every_read_and_stop_at_the_first(
             "sequence": pa.array(reads, pa.large_string()),
             "sample_id": pa.array(np.zeros(len(reads), np.int64)),
             "dorado_quality": pa.array(np.full(len(reads), 30.0, np.float32)),
+            "window_start": pa.array(np.zeros(len(reads), np.int32)),
         },
         schema=_READS_SCHEMA,
     )

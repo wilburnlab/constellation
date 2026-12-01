@@ -442,6 +442,7 @@ def test_a_capped_template_still_reports_all_of_its_reads():
                         "chain_score": pa_.nulls(n, pa_.int32()),
                         "shortlist_truncated": pa_.nulls(n, pa_.bool_()),
                         "dorado_quality": pa_.array(np.full(n, 30.0, np.float32)),
+                        "window_start": pa_.array(np.zeros(n, np.int32)),
                     },
                     schema=_READS_SCHEMA,
                 )

@@ -78,6 +78,13 @@ ALIGNMENT_TABLE: pa.Schema = pa.schema(
         pa.field("read_group", pa.string(), nullable=True),
         pa.field("is_secondary", pa.bool_(), nullable=False),
         pa.field("is_supplementary", pa.bool_(), nullable=False),
+        # The transcript window's start in its oriented read, promoted from
+        # the ``ws:i`` tag ``transcriptome align`` writes into each FASTQ
+        # comment (minimap2 -y). With ``read_id`` it names the window: a read
+        # with several windows has several alignments under one name. Null
+        # for alignments made without the tag (before 2026-12-01, or of
+        # reads not from a demux corpus).
+        pa.field("window_start", pa.int32(), nullable=True),
     ],
     metadata={b"schema_name": b"AlignmentTable"},
 )

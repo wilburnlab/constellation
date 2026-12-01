@@ -128,7 +128,9 @@ def test_iter_demux_read_batches_filters_and_slices(tmp_path: Path) -> None:
     fastq_bytes, n_reads = _format_fastq_bytes(batch)
     assert n_reads == 1
     text = fastq_bytes.decode("ascii")
-    assert text.startswith("@r0\n")
+    # The comment names the window (minimap2 -y copies it into the SAM
+    # record): read_id alone is ambiguous for a read with several windows.
+    assert text.startswith("@r0\tws:i:10\n")
     lines = text.strip().split("\n")
     assert len(lines) == 4
     assert lines[1] == seq[10:50]

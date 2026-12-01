@@ -32,6 +32,13 @@ _READS_SCHEMA = pa.schema(
         # the EM seeder (quality selects read accuracy ~4x; length does not)
         # and by the round-1 assignment tie-break.
         pa.field("dorado_quality", pa.float32(), nullable=True),
+        # Where the window starts in the oriented read (the demux record's
+        # ``transcript_start``). ``read_id`` alone is not unique — a read
+        # whose demux record has several windows has several rows — so a
+        # window is ``(read_id, window_start)``: two windows of one read
+        # cannot share a start. Null in corpora written before 2026-12-01.
+        # (``sequencing.transcriptome.windows`` has the joins on it.)
+        pa.field("window_start", pa.int32(), nullable=True),
     ]
 )
 
@@ -73,6 +80,9 @@ def _trim_batch(batch: pa.RecordBatch) -> pa.Table:
             "sequence": window,
             "sample_id": pa.array(sample).cast(pa.int64()),
             "dorado_quality": pa.array(quality).cast(pa.float32()),
+            # Already in the oriented frame: transcript_start indexes the
+            # frame `orientation` names (see transcript_window_buffers).
+            "window_start": pa.array(batch.column("transcript_start")).cast(pa.int32()),
         },
         schema=_READS_SCHEMA,
     )

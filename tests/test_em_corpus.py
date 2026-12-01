@@ -199,6 +199,9 @@ def _chunked_corpus(tmp_path, n_batches=8, per_batch=50):
                             "dorado_quality": pa.array(
                                 np.full(per_batch, 30.0, np.float32)
                             ),
+                            "window_start": pa.array(
+                                np.zeros(per_batch, np.int32)
+                            ),
                         },
                         schema=_READS_SCHEMA,
                     )

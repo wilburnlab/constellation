@@ -70,6 +70,7 @@ def _write_corpus(tmp_path, rows, *, batches=1):
             "sequence": pa.array([r[1] for r in rows], pa.large_string()),
             "sample_id": pa.array(np.zeros(len(rows), np.int64)),
             "dorado_quality": pa.array([r[2] for r in rows], pa.float32()),
+            "window_start": pa.array(np.zeros(len(rows), np.int32)),
         },
         schema=_READS_SCHEMA,
     )

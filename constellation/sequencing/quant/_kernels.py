@@ -90,6 +90,9 @@ GENE_ASSIGNMENT_SCHEMA: pa.Schema = pa.schema(
         pa.field("read_id", pa.string(), nullable=False),
         pa.field("gene_id", pa.int64(), nullable=False),
         pa.field("overlap_fraction", pa.float32(), nullable=False),
+        # With ``read_id``, the transcript window the alignment is of (the
+        # alignment's ``window_start``); null where the alignment has none.
+        pa.field("window_start", pa.int32(), nullable=True),
     ]
 )
 
@@ -208,6 +211,7 @@ def compute_gene_overlap(
     out_read_ids: list[str] = []
     out_gene_ids: list[int] = []
     out_fractions: list[float] = []
+    out_rows: list[int] = []
 
     for i in range(len(a_ids)):
         contig = a_contigs[i]
@@ -270,15 +274,25 @@ def compute_gene_overlap(
         out_read_ids.append(a_reads[i])
         out_gene_ids.append(int(c_ids[best]))
         out_fractions.append(float(fraction))
+        out_rows.append(i)
 
     if not out_alignment_ids:
         return GENE_ASSIGNMENT_SCHEMA.empty_table()
+    if "window_start" in alignments_chunk.column_names:
+        window_start = (
+            alignments_chunk.column("window_start")
+            .take(pa.array(out_rows, pa.int64()))
+            .cast(pa.int32())
+        )
+    else:
+        window_start = pa.nulls(len(out_rows), pa.int32())
     return pa.Table.from_pydict(
         {
             "alignment_id": out_alignment_ids,
             "read_id": out_read_ids,
             "gene_id": out_gene_ids,
             "overlap_fraction": out_fractions,
+            "window_start": window_start,
         },
         schema=GENE_ASSIGNMENT_SCHEMA,
     )
