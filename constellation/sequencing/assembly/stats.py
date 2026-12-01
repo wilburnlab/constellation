@@ -153,11 +153,11 @@ def busco_stats(
 ) -> pa.Table:
     """Run BUSCO and return a one-row table of the ``busco_*`` columns.
 
-    Delegates to :class:`sequencing.annotation.busco.BuscoRunner`; merge
+    Delegates to :class:`sequencing.assembly.busco.BuscoRunner`; merge
     the result into a full ASSEMBLY_STATS row via :func:`apply_busco`.
     Lineage data is resolved via ``busco`` + ``BUSCO_DOWNLOADS_PATH``.
     """
-    from constellation.sequencing.annotation.busco import BuscoRunner
+    from constellation.sequencing.assembly.busco import BuscoRunner
 
     stats_row, _features = BuscoRunner(lineage=lineage, threads=threads).run(
         assembly, Path(output_dir)

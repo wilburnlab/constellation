@@ -10,7 +10,7 @@ import json
 import pyarrow as pa
 import pytest
 
-from constellation.sequencing.annotation.annotation import Annotation
+from constellation.sequencing.reference.annotation import Annotation
 from constellation.sequencing.quant.gene_matrix import (
     build_gene_matrix,
     render_gene_matrix_tsv,

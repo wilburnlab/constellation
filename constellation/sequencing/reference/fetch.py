@@ -47,8 +47,8 @@ from pathlib import Path
 from typing import Any
 
 from constellation import __version__ as _CONSTELLATION_VERSION
-from constellation.sequencing.annotation.annotation import Annotation
-from constellation.sequencing.annotation.io import save_annotation
+from constellation.sequencing.reference.annotation import Annotation
+from constellation.sequencing.reference.annotation_io import save_annotation
 from constellation.sequencing.reference import handle as ref_handle
 from constellation.sequencing.reference.handle import (
     Handle,
@@ -1312,7 +1312,7 @@ def _cache_is_complete(release_dir: Path) -> bool:
 
 def _load_from_cache(release_dir: Path) -> tuple[GenomeReference, Annotation]:
     """Load (GenomeReference, Annotation) from a populated cache slot."""
-    from constellation.sequencing.annotation.io import load_annotation
+    from constellation.sequencing.reference.annotation_io import load_annotation
     from constellation.sequencing.reference.io import load_genome_reference
 
     genome = load_genome_reference(release_dir / "genome")

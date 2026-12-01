@@ -1262,7 +1262,7 @@ def build_derived_annotation(
         - ``exon_psi`` : ``EXON_PSI_TABLE``-shaped.
     """
     # Local import to avoid circular import at module load time.
-    from constellation.sequencing.annotation.annotation import Annotation
+    from constellation.sequencing.reference.annotation import Annotation
 
     metadata = {
         "min_exon_depth": int(min_exon_depth),

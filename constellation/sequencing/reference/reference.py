@@ -8,7 +8,7 @@ Validation on construction: cast both tables to schema; PK uniqueness on
 observations against this reference live in
 :class:`sequencing.alignments.Alignments`, per-feature counts in
 :mod:`sequencing.quant`, and annotation features in
-:class:`sequencing.annotation.Annotation` (which references this
+:class:`sequencing.reference.Annotation` (which references this
 container's contigs by id).
 
 Two origins flow into this container:

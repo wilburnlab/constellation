@@ -216,13 +216,9 @@ import constellation.sequencing.assembly.stats
 import constellation.sequencing.alignments
 import constellation.sequencing.alignments.alignments
 import constellation.sequencing.alignments.io
-import constellation.sequencing.annotation
-import constellation.sequencing.annotation.annotation
-import constellation.sequencing.annotation.busco
-import constellation.sequencing.annotation.io
-import constellation.sequencing.annotation.repeats
-import constellation.sequencing.annotation.telomeres
-import constellation.sequencing.annotation.transcripts
+import constellation.sequencing.reference.annotation
+import constellation.sequencing.assembly.busco
+import constellation.sequencing.reference.annotation_io
 import constellation.sequencing.io
 import constellation.sequencing.io.sam_bam
 import constellation.sequencing.readers

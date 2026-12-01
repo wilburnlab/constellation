@@ -2631,7 +2631,7 @@ def _cmd_transcriptome_align(args: argparse.Namespace) -> int:
 
     from constellation.sequencing.align.map import _GENOME_MODE_ARGS, map_to_genome
     from constellation.sequencing.align.presets import resolve_minimap2_args
-    from constellation.sequencing.annotation.io import load_annotation
+    from constellation.sequencing.reference.annotation_io import load_annotation
     from constellation.sequencing.parallel import run_batched
     from constellation.core.progress import (
         NullProgress,
@@ -2945,7 +2945,7 @@ def _cmd_transcriptome_align(args: argparse.Namespace) -> int:
         from constellation.sequencing.quant.derived_annotation import (
             build_derived_annotation,
         )
-        from constellation.sequencing.annotation.io import save_annotation
+        from constellation.sequencing.reference.annotation_io import save_annotation
 
         block_assignments_path = output_dir / "block_exon_assignments.parquet"
         derived_annotation, _ba_path, exon_psi = build_derived_annotation(
@@ -4591,7 +4591,7 @@ def _cmd_transcriptome_diagnose(args: argparse.Namespace) -> int:
     reference = None
     annotation = None
     if args.reference is not None or args.reference_dir is not None:
-        from constellation.sequencing.annotation.io import load_annotation
+        from constellation.sequencing.reference.annotation_io import load_annotation
         from constellation.sequencing.reference.io import load_genome_reference
 
         ref_path, _ref_handle, _ref_assembly = _resolve_reference_args(
@@ -5581,7 +5581,7 @@ def _cmd_genome_scaffold(args: argparse.Namespace) -> int:
     import sys
     from pathlib import Path
 
-    from constellation.sequencing.annotation.busco import BuscoRunner
+    from constellation.sequencing.assembly.busco import BuscoRunner
     from constellation.sequencing.assembly.diagnostics import generate_assembly_report
     from constellation.sequencing.assembly.io import load_assembly, save_assembly
     from constellation.sequencing.assembly.ragtag import RagTagRunner
@@ -5636,7 +5636,7 @@ def _cmd_genome_polish(args: argparse.Namespace) -> int:
     import sys
     from pathlib import Path
 
-    from constellation.sequencing.annotation.busco import BuscoRunner
+    from constellation.sequencing.assembly.busco import BuscoRunner
     from constellation.sequencing.assembly.diagnostics import generate_assembly_report
     from constellation.sequencing.assembly.io import load_assembly, save_assembly
     from constellation.sequencing.assembly.manifest import read_manifest_dir
@@ -5805,7 +5805,7 @@ def _cmd_reference_import(args: argparse.Namespace) -> int:
     import sys
     from pathlib import Path
 
-    from constellation.sequencing.annotation.io import save_annotation
+    from constellation.sequencing.reference.annotation_io import save_annotation
     from constellation.sequencing.readers.fastx import read_fasta_genome
     from constellation.sequencing.readers.gff import read_gff3
     from constellation.sequencing.reference.handle import (
@@ -6812,7 +6812,7 @@ def _cmd_reference_summary(args: argparse.Namespace) -> int:
     from collections import Counter
     from pathlib import Path
 
-    from constellation.sequencing.annotation.io import load_annotation
+    from constellation.sequencing.reference.annotation_io import load_annotation
     from constellation.sequencing.reference.handle import read_meta_toml
     from constellation.sequencing.reference.io import load_genome_reference
 
@@ -6864,7 +6864,7 @@ def _cmd_reference_validate(args: argparse.Namespace) -> int:
     """Load + run validate() + validate_against on a reference bundle."""
     from pathlib import Path
 
-    from constellation.sequencing.annotation.io import load_annotation
+    from constellation.sequencing.reference.annotation_io import load_annotation
     from constellation.sequencing.reference.io import load_genome_reference
 
     root, _ = _resolve_reference_argument(args.ref_dir)

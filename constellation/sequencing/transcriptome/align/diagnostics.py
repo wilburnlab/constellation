@@ -861,7 +861,7 @@ def build_align_diagnostics_report(
                 from constellation.sequencing.reference.io import (
                     load_genome_reference,
                 )
-                from constellation.sequencing.annotation.io import (
+                from constellation.sequencing.reference.annotation_io import (
                     load_annotation,
                 )
 

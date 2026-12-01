@@ -13,7 +13,7 @@ from typing import Any, ClassVar, Protocol, runtime_checkable
 
 import pyarrow.parquet as pq
 
-from constellation.sequencing.annotation.annotation import Annotation
+from constellation.sequencing.reference.annotation import Annotation
 
 # ──────────────────────────────────────────────────────────────────────
 # Protocols + registries

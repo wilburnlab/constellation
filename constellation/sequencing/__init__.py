@@ -7,7 +7,7 @@ never cross-imports to other domain modules. Cross-modality workflows
 Lab workflows the module serves:
 
     Genomic DNA       POD5 → Dorado → HiFiASM → polish → RagTag →
-                      BUSCO + repeat / telomere annotation
+                      BUSCO (``sequencing.assembly.busco``)
     Transcriptomic    POD5 → Dorado → segmented edlib demux →
                       mmseqs k-mer + abundance-weighted consensus
                       clustering → predicted proteins → bridge to
@@ -51,7 +51,6 @@ from constellation.sequencing.acquisitions import (
     validate_acquisitions,
 )
 from constellation.sequencing.alignments import Alignments
-from constellation.sequencing.annotation import Annotation
 from constellation.sequencing.assembly import Assembly
 from constellation.sequencing.basecall import DoradoModel, DoradoRunner, RunHandle
 from constellation.sequencing.genetic_tools import (
@@ -59,7 +58,7 @@ from constellation.sequencing.genetic_tools import (
     load_default_genetic_tools,
 )
 from constellation.sequencing.projects import Project
-from constellation.sequencing.reference import GenomeReference
+from constellation.sequencing.reference import Annotation, GenomeReference
 from constellation.sequencing.samples import (
     SAMPLE_ACQUISITION_EDGE,
     SAMPLE_TABLE,

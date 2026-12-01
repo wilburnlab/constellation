@@ -188,7 +188,7 @@ class Reference:
     def load_annotation(self):
         """Load the cached ``Annotation`` (FEATURE_TABLE parquet bundle)."""
         self.require(annotation=True)
-        from constellation.sequencing.annotation.io import load_annotation
+        from constellation.sequencing.reference.annotation_io import load_annotation
 
         return load_annotation(self.annotation_dir)
 
@@ -363,7 +363,7 @@ def _gene_map_from_parquet(annotation_dir: Path) -> dict[str, str]:
     """
     import pyarrow.compute as pc
 
-    from constellation.sequencing.annotation.io import load_annotation
+    from constellation.sequencing.reference.annotation_io import load_annotation
 
     annotation = load_annotation(annotation_dir)
     cds_mask = pc.equal(annotation.features.column("type"), "CDS")

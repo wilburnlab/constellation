@@ -8,7 +8,7 @@ from pathlib import Path
 import pyarrow as pa
 import pytest
 
-from constellation.sequencing.annotation.busco import (
+from constellation.sequencing.assembly.busco import (
     BuscoRunner,
     busco_summary_row,
     parse_busco_full_table,
