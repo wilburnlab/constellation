@@ -1,0 +1,432 @@
+# The transcriptome atlas, an annotation engine, and a browser built on them
+
+**Status:** program approved by the PI on 2026-12-01 (revision 2, after Codex's review of revision 1). The contracts below (C1–C9) are to be reviewed by the PI before PR1's code (phase P1 onward). Nothing is built yet.
+
+**Companions:**
+- [docs/reviews/transcriptome-browser-2026-11-29.md](../reviews/transcriptome-browser-2026-11-29.md), *the review*. It measures why the browser is slow, why history is unusable and why genes cannot be compared.
+- [transcriptome-browser.md](transcriptome-browser.md), the original design. Its PR1 and PR2 shipped; this program replaces its PR order from PR3 on.
+
+---
+
+## 1. Why
+
+The transcriptome browser's read-matrix renderer works. What surrounds it fails.
+
+- **Every view is a replay** over data stored the way the pipeline produced it: assignments in 144 read-block shards, a corpus in `read_id` order.
+  - An 11,891-read cluster takes about 24 s cold, three quarters of it I/O, and several times longer from `/mnt/e`.
+- **History is recorded and never read.**
+  - `split_history` takes 116 s and 10 GB for one cluster.
+  - It also follows the template lineage (22 carries for cluster 1857) rather than the read flow: that cluster's reads came from 291 round-1 templates.
+- **Clusters have no features** beyond sequence and ORF length.
+
+The PI's goal is an interactive star field. Its positions, brightness, connections, filters, colours, labels and groupings are all driven by per-transcript features, mostly protein-level ones. Three things have to exist first:
+- a read-optimised, self-contained product of a run (the **atlas**);
+- an **annotation** engine;
+- a **history** store.
+
+## 2. Decisions (PI, 2026-11-30 and 2026-12-01)
+
+| Topic | Decision |
+|---|---|
+| Final-state store | A **fresh alignment** of every member read to its cluster's final consensus. Not a replay. |
+| Product | The **atlas**: `transcriptome atlas --run DIR` writes `<run>/atlas/`. It is self-contained and needs neither the run's rounds nor its corpus. It holds `support/` and `history/`, and annotation is exported into it. |
+| Browser | One browser with two workspaces, **Explore · Inspect**. Explore never replays. Inspect replays (it needs the run directory) and reads `history/`. |
+| Annotation engine | A top-level peer module **`constellation.annotation`**, which imports only `core`, `thirdparty` and `catalog`. Databases live in `~/.constellation/databases/` (`constellation databases …`). The verb is `transcriptome annotate`. |
+| Renames | Clean moves, with no shims: `massspec.annotation` → `massspec.notation`. `sequencing.annotation` folds into `sequencing.reference`; `BuscoRunner` moves to `sequencing.assembly`; the `repeats` / `telomeres` / `transcripts` stubs, which nothing calls, are removed. |
+| Constellations | The user's to make, in the browser. The backend supplies features, typed edge layers, and grouping and layout on request. It imposes none. |
+| Embeddings | A reach goal: ProtT5 / ProstT5. ESM C 300M is optional at most. |
+
+## 3. Contracts
+
+Each contract is pinned by schema files and tests in the first phase of the PR that introduces it, before any code that depends on it.
+
+### C1 · Identities
+
+**A transcript window is `(read_id, window_start)`.**
+- `window_start` is `transcript_start` in the oriented read. Two windows of one read cannot share a start, so the key is exact with no hashing.
+- `read_id` alone is not unique: a read whose demux record has several windows has several corpus rows, and align names every one `@read_id`.
+- PR0 carries the key from `align/map.py::_iter_demux_read_batches`, which both the corpus and the genome-guided align read:
+  - into the corpus, as a new nullable `window_start` column (`corpus_digest` is unaffected);
+  - into align's FASTQ comment, as a tag copied by `minimap2 -y`;
+  - from there into `alignments/` and `gene_assignments/`.
+- Joins between the two are decided **read by read** (`sequencing.transcriptome.windows.join_on_windows`):
+  - a read every row of which names its window on both sides is joined on `(read_id, window_start)`, so two known, different starts never match;
+  - a read with an unnamed row on either side (legacy data, or a null) is joined on `read_id` only with exactly one row on each side, keeping the known start;
+  - every row of any other such read is left out on both sides and counted as ambiguous.
+  - Only `inner` and `left outer` joins are offered; the others are refused rather than approximated.
+  - em_261116 has no duplicate ids, so the fixtures carry a two-window concatemer whose windows fall in different genes.
+- **The corpus orders by `window_start` last** (after `read_id`, `sequence`, `sample_id`), so two windows of one read with one sequence have one order.
+  - `corpus_digest` covers `window_start` when the column exists (`rows/2`).
+  - A corpus without the column digests exactly as before (`rows/1`), so a run on one resumes as itself.
+- The align run and the EM run must name the same demux. The read vote checks this, from the manifests' `demux_dir` plus a digest of `read_demux/`, and refuses on a mismatch unless forced.
+
+**A cluster is `cluster_id` within an atlas revision.** The run identity is recorded in the manifest.
+
+**A sequence is `content_id` (xxh64, 63 bits) plus `seq_digest` (xxh3-128).** Reuse across runs checks both, so an xxh64 collision cannot attach one protein's annotation to another.
+
+**"Full" reconstruction** means the oriented transcript window as it stands in the corpus, not the raw sequencing read.
+
+### C2 · Support wire, v2
+
+The current schemas (`em/support.py`) move unchanged, in a phase that changes no behaviour. Wire v2 is then its own phase, including the frontend decoding.
+
+`reads` gains explicit, separate fields:
+
+| Field | Meaning |
+|---|---|
+| `source` | `store` / `replay` |
+| `role` | own / absorbed / folded |
+| `source_node` | the round node the read sat in |
+| `placement` | bits: PLACED, BELOW_FLOOR, UNDER_PLACED, EXTENT_REFUSED, EXTENT_UNJUDGED |
+| `floor` | the read's admission floor |
+| `aln_identity` | identity to the consensus shown |
+| `estep_identity` | identity to the round's template (today's `identity`, renamed) |
+| `mstep_sampled` | the read voted in the M-step's PWM. Historical, and distinct from `placement`: a read beyond the 20k cap is placed now and was not sampled then. |
+| `mstep_margin`, `mstep_folded` | from the M-step record |
+| runner-up fields | from the E-step |
+
+Other changes:
+- `departures` carries `base u8`, the read's own byte (`-` for a gap). The wire's allele code is derived from it: 0–3 ACGT, 4 gap, 5 N, 6 any other IUPAC base, with the byte kept.
+- `insertions` carries `bases`.
+- `SupportMeta` gains `source` and `verification` (`{kind: content_id | replay, passed, detail}`).
+- The frontend's tooltips and legend use these meanings. `sampled` keeps its historical sense under replay only.
+
+### C3 · Lossless
+
+The atlas stores every byte of every member's transcript window: clips, departures (`base u8`) and insertions (bytes, `large_binary` with int64 offsets).
+- Reconstruction is exact for any byte, IUPAC codes included.
+- The round-trip fixtures include R, Y, N, lowercase bases, and a two-window read.
+- If a reconstruction check fails, the build is refused; it is never published with a warning.
+
+### C4 · Dependencies, revisions and publication
+
+What each stage's key covers:
+
+| Stage | Inputs in its key |
+|---|---|
+| `support` | `corpus_digest`; round r's recorded `node_membership`, `mstep/reads` and `assignments` shards (`core.stages.input_identity`); sha256 of `cluster_nodes.parquet` and `clusters.parquet`; content hashes of `final_params.json` / `params.json`; the ErrorModel record; `ATLAS_SUPPORT_FORMAT`; aligner settings (`pad`, `k_anchor`); the judgement rules |
+| `tables` | sha256 of `clusters`, `cluster_nodes`, `feature_quant`, `cluster_edges`; the samples digest |
+| `evidence` | round r's `mstep/{columns,covariance,templates}` shards; the replay code version; the `support` key |
+| `history` | every round's assignments, membership, lineage and `merged*`; `seed/read_cluster` |
+| an annotator's cache identity | tool version; executable sha256; database release and sha256; model sha256s; parameters; `ADAPTER_VERSION`, so a parser fix invalidates results without a tool change |
+
+How a revision is published:
+- **Build, then swap.** A revision is built in `atlas/.building-<rev>/`, renamed to `atlas/revisions/<rev>/`, and published by atomically repointing `atlas/CURRENT`. This is the reference cache's `current` pattern, with its `current.txt` fallback.
+- **Revisions are immutable.** Adding annotation or history makes a new revision. Unchanged files are hard-linked, or copied where links fail.
+- **Readers resolve `CURRENT` once.** Browser handles and caches are keyed by revision. `transcriptome atlas --prune` removes old revisions.
+- **Resume validates.** Each block carries a stamp (input key, row counts, byte sizes), checked on resume; an invalid block is rebuilt.
+- **Failure-injection tests** cover a kill:
+  - between a block and its stamp;
+  - during the reduction;
+  - between a result write and its completion record;
+  - between building and publication.
+
+  There is also one invalidation test per listed input.
+
+### C5 · Bounded reduction
+
+Alignment blocks follow corpus order (read sequentially), while the output is sorted by cluster. The reduction is bounded as follows:
+- Each block writes its rows partitioned into P cluster-id buckets, with P chosen so that one bucket is at most about 256 MB.
+- The reduction loads one bucket at a time, sorts it by `(cluster_id, read_row)`, and appends output batches of at most 1M rows.
+- Gathers are chunk-aware: `pc.take` is never called on a multi-chunk column.
+- Offsets are int64, and variable-length data is `large_binary`. This is the 2 GiB string-offset limit the EM final stage hit on em_261116.
+- Peak RSS and temporary disk are measured for the reduction on its own.
+
+### C6 · Historical evidence is labelled as such
+
+Mapped M-step candidates and arcs keep:
+- their source round and template;
+- their original frame and template columns;
+- the template's member count, `n_members_used` and `subsample_fraction`;
+- the replay verdict;
+- the mapping method and status, **per record**.
+
+Their statistics describe the parent template's sample, siblings included. Explore's coverage and alleles describe the fresh alignments of the final members. Neither is presented as the other:
+- The UI labels arcs "M-step evidence (round r, template T, n reads)".
+- A cluster whose evidence came from the approximate fallback is flagged in the index.
+
+### C7 · Annotation states
+
+Each (entity, feature set) has exactly one state:
+
+| State | Meaning | Suppresses a rerun |
+|---|---|---|
+| `hit` | a result was found | yes |
+| `no_hit` | computed, and nothing found | yes |
+| `refused` | permanently refused, with a reason (e.g. longer than the tool's maximum) | yes |
+| `failed` | retryable, with a reason | no |
+| `not_in_scope` | excluded, e.g. by `--min-reads` | no |
+
+- **Atomic commit.** Result rows and their completion record are written into one staging directory and renamed in a single step. An interrupted run leaves no completion record and is retried.
+- **Exported.** `atlas/annotation/status.parquet` holds the state per entity and feature set. The feature table carries a categorical `<set>__state` column beside each feature set.
+- **Filters must say how a non-`hit` state counts.** The UI default excludes it and shows the count.
+
+### C8 · ORF provenance
+
+- The atlas keeps the run's ORF call as recorded: `orf_start`, `orf_end`, `orf_strand`, `codon_table`, plus `n_unique_sequences` and `representative_read_id`.
+- The manifest records the caller's parameters (`min_aa_length`).
+- Annotators read this call and never re-derive it. A new ORF call is a distinct, named annotation.
+
+### C9 · History covers the whole corpus
+
+- **One row per corpus row.** H1 has 9,428,537 rows in em_261116, including the 7,953 reads with no final cluster.
+- **Nullable final cluster.** Each round's state is a template, or unassigned with its `unassigned_reason`.
+- **Lookup by row.** A read absent from `support/` is still found by `read_row`.
+- **Conservation tests.** Per round, assigned + unassigned = corpus. The gained / lost accounting equals `round.json`.
+- **Lifelines across merges are decided first.** PR5's P0 settles what one lifeline is across a merge before H3's schema and the Muller plot's meaning are fixed.
+
+## 4. The program
+
+| PR | What | Depends on | Runs beside |
+|---|---|---|---|
+| PR0 Groundwork | renames; window identity (C1); conda-env tool discovery; reference fixes | — | PR1 P0–P2 |
+| PR1 Atlas | C2–C6 and C8; `support/`; tables; read API; Explore v1; the workspace toggle | PR0's window column (an old run builds with legacy keys) | PR0 |
+| PR2 Annotation foundations | C7; the engine; a content-keyed cache; databases; unlicensed annotators; feature table and layer contracts; sample metadata | PR0, PR1 | PR5 |
+| PR3 Annotation suite | pyhmmer + Pfam; InterProScan 6 (pinned); eggNOG-mapper v3 + eggNOG 7; licensed tools you download yourself; consensus → genome; homology and graph-relation layers | PR2 | PR4 (de novo frame), PR5 |
+| PR4 Explore v2 | feature table UI, selection sets and bus, saved views, constellation pages on a de novo frame. Pages in genome coordinates come after PR3's genome alignment. | PR2 | PR3 |
+| PR5 History + Inspect | C9; `history/`; Inspect's views | PR1 | PR2–PR4 |
+| PR6 Star field | layered CSR graph, a core layout module, graph statistics, the WebGL spike, the field | generic parts any time; integration after PR3 and PR4 | — |
+| PR7 Embeddings | ProtT5 (memory benchmarked first), kNN transfer, ProstT5 → Foldseek; TMbed lives here, since it needs ProtT5 | PR2 | PR3+ |
+
+**Conventions:**
+- One branch, one commit per phase, one PR.
+- Each tool is surveyed before its adapter is written, into `constellation/data/_raw/<tool>/<version>/`.
+- No torch below a fork.
+- The viz server never writes; atlases and annotations are built by CLI verbs.
+- Real-data checks run on em_261116 (ext4). em_261125 has to be copied, or built on OSC.
+
+## 5. PR0 Groundwork
+
+1. **Rename `massspec.annotation` → `massspec.notation`.** 17 import lines in 8 files; also the tests and docs (root `CLAUDE.md` invariant 2, `massspec/CLAUDE.md`, three plan docs).
+2. **Fold `sequencing.annotation` into `sequencing.reference`.**
+   - `annotation.py` → `sequencing/reference/annotation.py`; `io.py` → `sequencing/reference/annotation_io.py`.
+   - `busco.py` → `sequencing/assembly/busco.py`.
+   - Delete the `repeats`, `telomeres` and `transcripts` stubs.
+   - 55 import lines in about 30 files.
+3. **Window identity (C1).**
+   - `window_start` from `_iter_demux_read_batches` into:
+     - the corpus (`em/corpus.py`; `cluster/denovo/_io._READS_SCHEMA`, nullable);
+     - align (FASTQ comment tag + `minimap2 -y` → `alignment_tags` → `gene_assignments`).
+   - A helper for legacy joins.
+   - The two-window fixture.
+4. **Tool discovery.**
+   - `thirdparty/registry.py::find` looks in `Path(sys.executable).parent` before `$PATH`.
+   - The `thirdparty/__init__.py` docstring.
+   - (Not done: `thirdparty/mmseqs2.py::MMSEQS2_VERSION` is the static-binary installer's pin, tied to its hash, not a statement of what is installed.)
+5. **Reference fixes.**
+   - `ReferenceNotInstalledError.__str__`, so multi-line messages print as text.
+   - `current` and the defaults never move to a proteome-only install.
+   - `summary`, `validate` and `link` branch on the install's `[contents]`.
+   - Fetch errors print as messages, not tracebacks.
+   - `import --to-cache` gains `--protein` / `--cdna` and records `has_annotation` truthfully; its help documents the `local_import-<date>` handle form.
+   - A sha256 is kept of the stored `protein.faa` and `cdna.fna`.
+   - Two stale messages are corrected.
+   - Deferred, and recorded as such: one organism slug across sources; catalog lookup by taxid lineage.
+6. **Tests.**
+   - The existing suites pass after the moves.
+   - Each fix has a test.
+   - The `doctor` tests also run with `HOME` hidden.
+
+## 6. PR1 Atlas
+
+**Where the code lives:**
+- The reader is `sequencing/transcriptome/atlas/`. It uses numpy, pyarrow and `cluster/denovo/variants.py`, and an import-boundary test forbids it importing `.../em/`.
+- The builder is `em/atlas_build.py`.
+
+**One revision (`atlas/revisions/<rev>/`):**
+
+| Path | Contents |
+|---|---|
+| `manifest.json` | `AtlasManifest` (`core.manifests`), kind `transcriptome_atlas`, `SCHEMA_VERSION` 1 |
+| `stages/*.json` | one per stage key (C4) |
+| `tables/index.parquet` | one narrow row per cluster: `n_reads`, lengths, `protein_length`, the ORF call (C8), `n_unique_sequences`, round node, `rebuilt`, `n_absorbed`, `n_folded`, content ids and digests, `read_lo` / `read_hi`, `n_placed`, flags by reason, median `aln_identity`, evidence status |
+| `tables/sequences.parquet` | `cluster_id`, consensus, protein (zstd, small row groups) |
+| `tables/feature_quant.parquet`, `tables/cluster_edges.parquet` | copied from the run |
+| `samples/` | copied from the demux output |
+| `fasta/cluster.fa.gz`, `fasta/proteins.fa.gz` | bgzip, with `.fai` / `.gzi` |
+| `support/reads.arrow` | Arrow IPC, memory-mapped; sorted by `(cluster_id, read_row)`; C2's fields |
+| `support/read_offsets.arrow` | int64 offsets into the departures and insertions |
+| `support/departures.arrow` | `col i32`, `base u8` |
+| `support/insertions.arrow` | `before_col i32`, `kind i8` (interior / 5′ clip / 3′ clip / unplaced read), `bases large_binary` |
+| `support/read_index.arrow` | a `read_id` permutation; a lookup returns a range |
+| `support/evidence_{columns,arcs}.arrow` | with C6's provenance |
+
+### Phases
+
+| Phase | What |
+|---|---|
+| P0 | This document's contracts, reviewed by the PI. `scripts/bench-transcriptome-atlas.py` on em_261116: membership recovery, one 100k-read alignment block, bytes per read, the reduction's peak RSS and temporary disk on a full-scale synthetic partition set, and the replay time of a sample of the 45,272 evidence templates. Fixtures: folded reads; an old-style run (no `end_tolerance`, no `final_params.json`); members that fail the floor, the extent check or placement; IUPAC bases; a two-window read; a template over the cap; a split template. |
+| P1 | Refactors that change no behaviour, bit-identical and tested: the wire schemas → `atlas/wire.py` (re-exported by `em/support.py`); `rebuild.judge_placement(...) -> Verdict`; `context_eps` → `cluster/denovo/variants.py` beside `ErrorModel`; `results.read_rows_for_ids` binary search returning ranges; `rebuild._imap` → `em/pool.py::imap_fork`. |
+| P2 | Wire v2 (C2), server and frontend, with tests of both sources' meanings. |
+| P3 | Store format and reader (`atlas/schemas.py`, `atlas/store.py`): `SupportStore.open`, `cluster_slice`, `columns` (from the fresh alignments; `hp_run` and `eps` through `variants.context_eps` under the recorded ErrorModel), and `reconstruct(cid, which="aligned"\|"window")`. |
+| P4 | The builder (`em/atlas_build.py`). **Membership:** round r's `mstep/node_membership` → node-order row → `template_id_for` → `replay.cluster_node_map`; asserted equal to `cluster_membership.parquet`. **Per-read facts:** from `assignments/` and `mstep/reads`. **Alignment:** `realign.align_finalist(read, consensus, 0, len, 0, len)` then `judge_placement`, for every member. No member is dropped: each is flagged, or stored unplaced (kind 3). **Blocks:** 65,536 rows in corpus order through `imap_fork`, written into C5's buckets with a validated stamp. **Reduction:** one bucket at a time. Every read's reconstruction is checked before publication. |
+| P5 | Publication (C4) and the CLI: `transcriptome atlas --run DIR [--output-dir] [--demux-dir] [--threads] [--resume] [--progress] [--no-evidence] [--no-fasta] [--verify N] [--prune]`. |
+| P6 | M-step evidence (C6): a verified build-time `replay_template` of the evidence templates on a fork pool, with the alignment fallback carrying a status per record and per cluster. Rebuilt survivors go through a node-consensus alignment. |
+| P7 | Read API (`atlas/read.py`): `open_atlas` (resolves `CURRENT` once), `atlas_info`, `atlas_index`, `atlas_cluster`, `atlas_support`, `atlas_columns`, `atlas_reads`, `find_in_atlas`, `reads_by_id`, `export_bam`, `AtlasError`. |
+| P8 | Viz server: the atlas as a source kind (`core.manifests.manifest_kind`); one `TxRun` with `run_dir \| None`, `atlas_rev \| None` and its capabilities; `source=auto\|store\|replay`; handles keyed by revision; a sort-permutation cache; store requests bypass the replay executor. **Search budgets:** id and read-id through the index (≤ 100 ms); a protein substring scans the memory-mapped protein column (≤ 1 s, measured; if missed, a k-mer index becomes a PR4 item). |
+| P9 | Frontend: the Explore · Inspect toggle by capability (`#cluster=ID&ws=…`); Explore opens a cluster on its own, hides node / space / Compare, and draws flagged reads marked; arcs are labelled historical. |
+| P10 | Documentation and the real-data checks. |
+
+### Verification
+
+**Tests**
+- **Exact checks against the stored alignments, with an independent oracle:**
+  - each member reconstructs byte for byte;
+  - each stored `n_match` / `aln_len` / `score` equals one recomputed from the stored walk;
+  - an independent global alignment gives an edit distance no greater than the stored one;
+  - the fixture's injected mutations are recovered, modulo equivalent indel placement.
+- **Narrow comparison with replay:**
+  - the same read set and consensus;
+  - departures that agree, up to equivalent indel placement, wherever the two alignments have equal edit distance;
+  - mapped arcs equal to replay's consensus-space arcs for clusters that were not rebuilt.
+- **Membership and flags:** the store's membership equals the run's; each kind of flagged read is kept.
+- **Old-style run:** builds and records EXTENT_UNJUDGED.
+- **Determinism:** identical bytes at 1 and 3 threads.
+- **C4:** the failure-injection and invalidation tests.
+- **Import boundary:** the reader imports nothing from `.../em/`.
+- **Viz:**
+  - an atlas without its run serves Explore and refuses replay;
+  - `cluster_index` is never called;
+  - a revision swap gives new handles;
+  - wire v2 is checked in vitest.
+
+**Acceptance on em_261116:**
+
+| What | Target |
+|---|---|
+| A page of clusters (warm) | ≤ 100 ms |
+| Cluster 1857 | ≤ 1 s on first touch, ≤ 300 ms warm |
+| The 50,149-read cluster | ≤ 2 s on first touch |
+| Id or read-id search | ≤ 100 ms |
+| Protein substring search | ≤ 1 s |
+| Server start to the first cluster drawn | ≤ 5 s |
+| Server memory | ≤ 2 GB |
+
+Also reported:
+- p50 and p99 over 1,000 random clusters;
+- per-stage time and peak memory, the reduction measured on its own;
+- temporary and final disk;
+- membership over all 9,420,584 rows;
+- flagged reads by reason;
+- headless-Chrome screenshots of both workspaces.
+
+## 7. PR2 Annotation foundations
+
+**`constellation/annotation/`:**
+
+| File | Holds |
+|---|---|
+| `base.py` | **The `Annotator`:** `name`, `capabilities`, `identity()` (including `ADAPTER_VERSION`), `check() -> Refusals`, `run(batch, staging_dir)`. It is shaped like `massspec/library/prediction/{base,requests,run,registry}.py`: check everything first, count refusals by reason, keep a canonical order, record provenance per output. Unlike `predict_onto`, a refusal is a state (C7), never a dropped entity. |
+| `schemas.py` | Long-form tables (scalars, regions, hits, terms, vectors), keyed by `content_id` + `seq_digest`, plus the state table. |
+| `registry.py` | The annotator registry. |
+| `run.py` | `annotate(...) -> AnnotationReport`. |
+| `store.py` | **The shared cache** `~/.constellation/annotations/<identity-key>/`, holding C7's states. Results and their completion are committed together by renaming one staging directory, under `core.locks`. Work is the requested ids minus those in `hit` / `no_hit` / `refused`. `export(atlas)` makes a new atlas revision with `annotation/` (rows + `status.parquet`), `features/` and `layers/`. |
+| `databases.py` | **The databases cache** `~/.constellation/databases/<db>/<release>/{meta.toml, data/, derived/<tool>-<ver>-<paramdigest>/}`: prepared indexes are built through `core.stages.stamped_build`, and release pins are honoured (UniProt `previous_releases`). SwissProt becomes a database; legacy `swissprot@uniprot-…` installs are still read. |
+| `features.py` | The per-cluster feature table: values plus `<set>__state`, with descriptors for dtype, kind, source, reducer and licence. |
+| `layers.py` | Typed edge layers `(src, dst, layer, weight, directed, inferred, attrs…)` plus a descriptor. |
+
+**Two key spaces:**
+- Sequence-keyed results are shared across runs.
+- Cluster-keyed results (the read vote, expression, shared reads, history attributes) live only in the atlas.
+
+**Default scope:** clusters with at least 2 reads.
+
+**Phases:**
+
+| Phase | What |
+|---|---|
+| P0 | C7 pinned. `scripts/survey-annotation.py <tool>` runs each tool on `constellation/data/_raw/annotation/fixture_proteins.fasta` (proteins with known signal peptides, transmembrane helices, domains and disorder; em_261116 proteins; edge cases) and captures `--help`, the version and the outputs. Tools: mmseqs2, DIAMOND, metapredict v3, pyhmmer. Adapters are tested on the captured outputs, so no tool is needed in CI. |
+| P1–P2 | The contract and registry; the store, orchestrator and state machine. Failure injection between a result write and its completion record. |
+| P3 | The databases cache and `constellation databases {fetch, list, where, index, remove}`, with `doctor` rows. Search targets: SwissProt and the organism's RefSeq proteome. UniRef90 can be fetched but is not the default. |
+| P4 | **Annotators.** `orf_features` reads the recorded call (C8). `homology`: mmseqs2 over a prepared index, DIAMOND optional. `disorder`: metapredict, with torch in the parent or a spawn pool. `read_vote` lives in `sequencing/transcriptome/annotate/`: C1's window join and demux check, ambiguous windows counted, primary alignments only. |
+| P5 | **The feature table and first layers:** `equivalent` / `contained`, `same_gene`, and **`shared_reads` as inferred competition**. The edge goes to the runner-up's template, then is projected to its child clusters with `inferred=True` and the children listed, never split by abundance as if measured. Unmeasured runner-ups are told apart from absent ones. Validated on the split fixture. |
+| P6 | Sample metadata (D8 of the original plan): `--sample-metadata TSV` → a typed table on `Samples`, copied into the atlas. |
+| P7 | `transcriptome annotate --atlas DIR --annotators … [--align-dir] [--min-reads 2] [--no-restricted]`; feature columns and a column picker in the Explore list. |
+| P8 | **em_261116 at ≥ 2 reads:** timings and SwissProt hit rates; the read vote against the review's numbers; the overlap of content ids across runs; a rerun after an injected failure retries exactly the failed entities. |
+
+**Licensed tools you download yourself** (the pattern is fixed here; the tools are built in PR3):
+- A `ToolSpec` per tool, with `CONSTELLATION_<TOOL>_HOME`.
+- `scripts/install-<tool>.sh --from <archive>`:
+  - requires `CONSTELLATION_ACCEPT_<TOOL>_LICENSE=1` or an interactive yes;
+  - records the archive's sha256 and the acceptance in `license.json`;
+  - checks known hashes in `constellation/data/licensed_tools.json`;
+  - installs into a per-tool venv.
+- `doctor` shows each tool's licence and where to download it.
+- **Local runs only.** DeepTMHMM through BioLib is refused, because the sequences would leave the machine.
+- Licensed outputs are committed to `_raw/` only where the licence allows.
+
+## 8. PRs 3–7 in outline (each gets a detailed plan when it starts)
+
+**PR3 Annotation suite**
+- **Tools:**
+  - pyhmmer + Pfam-A, run locally.
+  - InterProScan 6, where Nextflow ≥ 25.10.4 and Docker, Singularity or Apptainer exist (OSC; this WSL machine has none). Workflow tag, data release and runtime are pinned together.
+  - eggNOG-mapper v3 + eggNOG 7 (about 45 GB of core data; the data is keyed by MAJOR.MINOR).
+  - SignalP 6, DeepTMHMM, DeepLoc 2.1 and IUPred3, which you download yourself.
+- **Consensus → genome:** minimap2 splice alignment through a reference `derived/` index; SQANTI-style categories; a track in the genome browser.
+- **Layers:** protein homology; graph relations re-measured with `graph.PRODUCED_RELATIONS` made a parameter; same locus.
+- **A baseline grouping** scored against loci: offered to the user, never imposed.
+- **Risks:**
+  - runtime on 1.38M distinct proteins;
+  - containers;
+  - licences on outputs;
+  - the graph's candidate join undercounts the relations it drops today.
+
+**PR4 Explore v2**
+- Server-side filter and sort with a safe, state-aware expression grammar; columns are sent to the client on demand.
+- Colour, label and group.
+- Selection sets and the `TypedBus`.
+- Saved views, as an opaque per-modality block in `SavedSession`.
+- Constellation pages on a de novo frame: stars drawn as sparse differences against the deepest star by `engine/matrix`. A genome frame follows PR3.
+- Grouping computed on request.
+- A protein k-mer index if PR1's scan budget was missed.
+
+**PR5 History + Inspect**
+- P0 decides what one lifeline is across a merge.
+- `history/` H1–H5 by vectorised scans: trajectories for every corpus read, flows, lifelines, events, population.
+- **Inspect views:**
+  - a population dashboard;
+  - the formation alluvial;
+  - a Muller plot;
+  - the genealogy;
+  - a read's trajectory, which opens a round's template by replay.
+- `split_history` and `read_history` rewritten on the store.
+- Conservation tests.
+
+**PR6 Star field**
+- `core.graph.LayeredGraph`.
+- A core layout module after `stats`: a torch objective through `core.optim`, with warm start and anchoring, pinning, component packing and a seed.
+- Assortativity and Moran's I with permutation nulls.
+- A WebGL spike: our own WebGL2 against deck.gl, at 500k points.
+- **The field:** positions, size and brightness, colour, labels and edges, all chosen by the user; the ≥ 2-read subset by default.
+- A generality check on a mass-spec spectral network.
+
+**PR7 Embeddings**
+- **Memory first.** Benchmark ProtT5-XL-U50 in fp16 on the 4 GB GTX 1650 over em_261116's real length distribution. The model card documents 8 GB, so 4 GB is unproven.
+- Define the handling of long sequences and out-of-memory errors: length buckets, a CPU fallback, and a refusal state above a maximum length.
+- **Then:**
+  - vector annotations;
+  - blocked `torch.cdist` kNN;
+  - SwissProt embedded once, as a `derived/` index, for annotation transfer;
+  - TMbed.
+- **Optional:** ProstT5 → Foldseek; ESM C 300M.
+- **Constraints:**
+  - torch only in the parent or a spawn pool;
+  - a new optional dependency group;
+  - the weight licences checked first.
+
+## 9. Status
+
+| PR | Phase | State |
+|---|---|---|
+| PR1 | P0: this document, measurements, fixtures | contracts approved by the PI (2026-12-03); measured on em_261116 (below); `tests/_atlas_fixtures.py` |
+| PR0 | 1–6 | merged as #120 (2026-12-03): five phase commits and one for Codex's five findings |
+
+### P0 measurements (em_261116, ext4, `scripts/bench-transcriptome-atlas.py`)
+
+| Mode | Result |
+|---|---|
+| `membership` | 13 s, peak 5 GB. All 9,420,584 member rows recovered from round 12's node membership; every cluster's count, and every `(cluster, read_id)` pair, equals `cluster_membership.parquet`. 9,319,217 reads of a cluster's own node, 101,367 of nodes the final merge absorbed; no fold in this run. |
+| `align` (100k reads in corpus order) | 0.30 ms a read (48 CPU-minutes for the run); 4.1 departures, 1.5 insertions (1.8 inserted bases) and 4.8 clipped bases a read; 13 unplaced; about 148 bytes a read in the store (1.4 GB for the run). |
+| `evidence` (40 of the 45,272 templates with candidates) | replay median 0.41 s, mean 0.75 s, all verified: 9.5 CPU-hours for the run one template at a time. Each call rereads the round's assignment shards, so P6 replays in a batch — the round's assignments read once, the run's own per-template code in a fork pool — which costs about what the M-step did. |
+
