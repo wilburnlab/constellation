@@ -564,7 +564,7 @@ def library_spectrum(
     """The spectrum the search's result stored for a precursor
     (``LIBRARY_SPECTRUM_SCHEMA``, in m/z order): for a peptide-centric
     search the peaks it scored, b/y-annotated where they match."""
-    from constellation.massspec.annotation.mzpaf import fragment_row_to_mzpaf
+    from constellation.massspec.notation.mzpaf import fragment_row_to_mzpaf
     from constellation.massspec.peptide.ions import ion_number
 
     root = Path(experiment_dir)

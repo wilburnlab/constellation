@@ -1,11 +1,11 @@
-"""Tests for constellation.massspec.annotation.usi — USI v1.0 parser + formatter."""
+"""Tests for constellation.massspec.notation.usi — USI v1.0 parser + formatter."""
 
 from __future__ import annotations
 
 import pytest
 
 from constellation.core.sequence.proforma import Peptidoform, parse_proforma
-from constellation.massspec.annotation import (
+from constellation.massspec.notation import (
     USI,
     USISyntaxError,
     parse_usi,

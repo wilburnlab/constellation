@@ -87,9 +87,9 @@ import constellation.core.locks
 import constellation.massspec.cli.quantify
 import constellation.massspec.cli.report
 import constellation.massspec.cli.summarize
-import constellation.massspec.annotation
-import constellation.massspec.annotation.mzpaf
-import constellation.massspec.annotation.usi
+import constellation.massspec.notation
+import constellation.massspec.notation.mzpaf
+import constellation.massspec.notation.usi
 import constellation.massspec.library
 import constellation.massspec.library.decoys
 import constellation.massspec.library.ids
