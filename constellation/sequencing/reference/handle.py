@@ -425,7 +425,24 @@ def unset_default(organism: str, *, root: Path | None = None) -> bool:
 
 
 class ReferenceNotInstalledError(KeyError):
-    """Raised when a handle cannot be resolved to an on-disk cache entry."""
+    """Raised when a handle cannot be resolved to an on-disk cache entry.
+
+    A ``KeyError`` (callers catch it as one), but printed as its message:
+    ``KeyError.__str__`` is the repr of its argument, so a multi-line
+    "did you mean" message came out quoted, with literal ``\\n``s.
+    """
+
+    def __str__(self) -> str:
+        return str(self.args[0]) if self.args else ""
+
+
+def release_has_genome(release_dir: Path) -> bool:
+    """Whether an installed release holds a genome (``[contents]`` of its
+    ``meta.toml``, or ``genome/`` on disk for an install from before it)."""
+    meta = read_meta_toml(Path(release_dir))
+    if meta is None:
+        return (Path(release_dir) / "genome").is_dir()
+    return bool(meta.get("contents", {}).get("has_genome"))
 
 
 def resolve(handle: Handle | str, *, root: Path | None = None) -> Path:
@@ -517,14 +534,15 @@ def _read_current(organism_dir: Path) -> Path | None:
 
 def _installed_release_slugs(organism_dir: Path) -> set[str]:
     """Return the set of release-slug subdirs under ``<organism>/`` —
-    excluding the ``current`` symlink, ``current.txt`` fallback, and
-    any ``.partial`` / ``.lock`` scratch artifacts."""
+    excluding the ``current`` symlink, ``current.txt`` fallback, any
+    ``.partial`` / ``.lock`` scratch artifacts, and hidden entries (an
+    import's ``.import-*`` scratch; no release slug starts with a dot)."""
     out: set[str] = set()
     for entry in organism_dir.iterdir():
         name = entry.name
         if name in (CURRENT_SYMLINK, CURRENT_TEXTFILE):
             continue
-        if name.endswith(".partial") or name.endswith(".lock"):
+        if name.endswith(".partial") or name.endswith(".lock") or name.startswith("."):
             continue
         if not entry.is_dir() or entry.is_symlink():
             continue
@@ -1034,6 +1052,7 @@ __all__ = [
     "promote_partial",
     "read_defaults",
     "read_meta_toml",
+    "release_has_genome",
     "remove_organism_all_releases",
     "remove_release",
     "resolve",

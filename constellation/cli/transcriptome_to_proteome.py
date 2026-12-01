@@ -16,8 +16,10 @@ inherits the handle from an upstream ``transcriptome align`` /
 ``transcriptome cluster`` output manifest. SwissProt defaults to
 whatever ``Reference.open("swissprot")`` resolves; pin a specific
 release with ``--swissprot-reference``. Users with one-off local
-FASTA/GFF pairs should register them first via ``constellation
-reference import <dir> --organism <slug>`` and then use the handle.
+FASTA/GFF pairs (and any protein FASTA) should register them first via
+``constellation reference import --fasta F [--gff3 G] [--protein P]
+--to-cache --handle <organism>@local_import-<YYYYMMDD>`` and then use
+the handle.
 
 Top-level CLI verb per the project rule "single-purpose verbs go at
 the top level; umbrellas get introduced only when ≥2 siblings exist."
@@ -500,7 +502,8 @@ def _resolve_reference_from_args(args: argparse.Namespace):
             "no reference supplied; pass --reference <handle> or "
             "--reference-from <align-or-cluster-dir>. To use a local "
             "FASTA/GFF pair, register it first with: constellation "
-            "reference import <dir> --organism <slug>"
+            "reference import --fasta F [--gff3 G] [--protein P] --to-cache "
+            "--handle <organism>@local_import-<YYYYMMDD>"
         )
 
     if (
