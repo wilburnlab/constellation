@@ -2,13 +2,16 @@
 
 `registry.find(tool_name)` returns a `ToolHandle` resolving (in order):
     1. $CONSTELLATION_<TOOL>_HOME env var
-    2. <repo>/third_party/<tool>/current/ symlink
-    3. $PATH lookup via `shutil.which` (for conda-installed tools)
-    4. raise ToolNotFoundError with install-script hint
+    2. ~/.constellation/<tool>/current/ (tools that declare a user cache)
+    3. <repo>/third_party/<tool>/current/ symlink
+    4. the running interpreter's bin/ (a conda env, activated or not)
+    5. $PATH lookup via `shutil.which`
+    6. raise ToolNotFoundError with install-script hint
 
 Per-tool adapter modules (thermo, encyclopedia, mmseqs2, dorado, ...)
-go here as they're wired. Each declares REQUIRED_VERSION_RANGE and
-knows how to introspect `tool --version` for compatibility checks.
+go here as they're wired. Each registers a `ToolSpec`: where a valid
+install keeps its artifact, an optional version probe, and an optional
+`min_version` that `constellation doctor` reports an older install against.
 """
 
 from constellation.thirdparty.registry import (

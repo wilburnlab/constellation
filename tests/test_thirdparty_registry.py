@@ -81,6 +81,87 @@ def test_try_find_returns_none_when_missing(monkeypatch):
     assert try_find("fake-never-installed") is None
 
 
+# ── the interpreter's own bin/ ──────────────────────────────────────────
+
+
+def _fake_interpreter_bin(tmp_path, monkeypatch, tool: str = "fakeenvtool"):
+    """A bin/ beside a fake interpreter holding an executable ``tool``, and
+    a $PATH that does not contain it (the env is not activated)."""
+    import constellation.thirdparty.registry as registry
+
+    bindir = tmp_path / "env" / "bin"
+    bindir.mkdir(parents=True)
+    exe = bindir / tool
+    exe.write_text("#!/bin/sh\necho 1.0\n")
+    exe.chmod(0o755)
+    monkeypatch.setattr(registry, "interpreter_bin", lambda: bindir)
+    monkeypatch.setenv("PATH", str(tmp_path / "nothing-here"))
+    return exe
+
+
+def test_a_tool_beside_the_interpreter_is_found_without_activation(tmp_path, monkeypatch):
+    exe = _fake_interpreter_bin(tmp_path, monkeypatch)
+    spec = ToolSpec(
+        name="fake-interpreter-tool",
+        env_var="CONSTELLATION_FAKE_INTERPRETER_TOOL_HOME",
+        artifact="bin/fakeenvtool",
+        path_bin="fakeenvtool",
+    )
+    register(spec)
+    monkeypatch.delenv(spec.env_var, raising=False)
+    handle = find("fake-interpreter-tool")
+    assert handle.source == "interpreter"
+    assert handle.path == exe
+
+
+def test_an_explicit_home_still_wins_over_the_interpreter_bin(tmp_path, monkeypatch):
+    _fake_interpreter_bin(tmp_path, monkeypatch)
+    home = tmp_path / "pinned"
+    (home / "bin").mkdir(parents=True)
+    pinned = home / "bin" / "fakeenvtool"
+    pinned.write_text("#!/bin/sh\necho 2.0\n")
+    pinned.chmod(0o755)
+    spec = ToolSpec(
+        name="fake-interpreter-pinned",
+        env_var="CONSTELLATION_FAKE_INTERPRETER_PINNED_HOME",
+        artifact="bin/fakeenvtool",
+        path_bin="fakeenvtool",
+    )
+    register(spec)
+    monkeypatch.setenv(spec.env_var, str(home))
+    assert find("fake-interpreter-pinned").path == pinned
+
+
+def test_hiding_the_interpreter_bin_leaves_path_to_decide(tmp_path, monkeypatch):
+    import constellation.thirdparty.registry as registry
+
+    _fake_interpreter_bin(tmp_path, monkeypatch)
+    monkeypatch.setattr(registry, "interpreter_bin", lambda: None)
+    spec = ToolSpec(
+        name="fake-interpreter-hidden",
+        env_var="CONSTELLATION_FAKE_INTERPRETER_HIDDEN_HOME",
+        artifact="bin/fakeenvtool",
+        path_bin="fakeenvtool",
+    )
+    register(spec)
+    monkeypatch.delenv(spec.env_var, raising=False)
+    assert try_find("fake-interpreter-hidden") is None
+
+
+def test_a_non_executable_file_beside_the_interpreter_is_not_a_tool(tmp_path, monkeypatch):
+    exe = _fake_interpreter_bin(tmp_path, monkeypatch)
+    exe.chmod(0o644)
+    spec = ToolSpec(
+        name="fake-interpreter-noexec",
+        env_var="CONSTELLATION_FAKE_INTERPRETER_NOEXEC_HOME",
+        artifact="bin/fakeenvtool",
+        path_bin="fakeenvtool",
+    )
+    register(spec)
+    monkeypatch.delenv(spec.env_var, raising=False)
+    assert try_find("fake-interpreter-noexec") is None
+
+
 # ── version helpers ─────────────────────────────────────────────────────
 
 
