@@ -5936,6 +5936,10 @@ def _cmd_reference_import(args: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
             return 1
+        except ValueError as exc:
+            # An empty or non-FASTA input: refused before anything is staged.
+            print(f"error: {exc}; nothing was installed", file=sys.stderr)
+            return 2
 
     parts: list[str] = []
     if genome is not None:
@@ -6901,14 +6905,32 @@ def _cmd_reference_summary(args: argparse.Namespace) -> int:
                 continue
             print(f"{key}: {value}")
     genome_dir = root / "genome" if (root / "genome").is_dir() else root
-    if (genome_dir / "contigs.parquet").exists():
-        genome = load_genome_reference(genome_dir)
-        print(
-            f"GenomeReference: {genome.n_contigs} contig(s), "
-            f"{genome.total_length} bp total"
-        )
+    declared = _declared_contents(root)
+    damaged = False
+    genome_declared = (
+        declared.get("has_genome", False) if declared is not None
+        else (genome_dir / "contigs.parquet").exists()
+    )
+    if genome_declared:
+        try:
+            genome = load_genome_reference(genome_dir)
+            print(
+                f"GenomeReference: {genome.n_contigs} contig(s), "
+                f"{genome.total_length} bp total"
+            )
+        except Exception as exc:  # noqa: BLE001 — reported, not raised
+            damaged = True
+            print(
+                f"GenomeReference: DAMAGED — declared but unreadable ({type(exc).__name__}); "
+                "run `constellation reference validate`"
+            )
     else:
         print("GenomeReference: (none — a proteome- or cDNA-only install)")
+    if declared is not None:
+        for name, key, where, _digest in _REFERENCE_COMPONENTS[1:]:
+            if declared.get(key) and not (root / where).exists():
+                damaged = True
+                print(f"{where}: DAMAGED — declared in [contents] but missing")
     for name, label in (("protein.faa", "proteins"), ("cdna.fna", "cDNA sequences")):
         if (root / name).is_file():
             print(f"{name}: {_count_fasta_records(root / name):,} {label}")
@@ -6924,16 +6946,50 @@ def _cmd_reference_summary(args: argparse.Namespace) -> int:
         # would yield non-empty output.
         if "exon" in type_counts and ("mRNA" in type_counts or "transcript" in type_counts):
             print("  → TranscriptReference.from_annotation is viable")
-    elif (genome_dir / "contigs.parquet").exists():
+    elif genome_declared:
         print("Annotation: (none — only genome was imported/fetched)")
-    return 0
+    return 1 if damaged else 0
+
+
+#: What an install can hold: its ``[contents]`` key, where it lives, and
+#: its digest key in ``[sha256]`` when it is a stored FASTA.
+_REFERENCE_COMPONENTS = (
+    ("genome", "has_genome", "genome", None),
+    ("annotation", "has_annotation", "annotation", None),
+    ("proteome", "has_proteome", "protein.faa", "stored_protein_faa"),
+    ("cdna", "has_cdna", "cdna.fna", "stored_cdna_fna"),
+)
+
+
+def _declared_contents(root: "Path") -> "dict[str, bool] | None":
+    """The install's own ``[contents]`` block, or ``None`` when it has none
+    (a bare bundle directory, or a ``meta.toml`` from before the block,
+    whose contents ``read_meta_toml`` would only infer from the disk)."""
+    import tomllib
+
+    meta_path = root / "meta.toml"
+    if not meta_path.is_file():
+        return None
+    try:
+        raw = tomllib.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError):
+        return None
+    contents = raw.get("contents")
+    return {k: bool(v) for k, v in contents.items()} if isinstance(contents, dict) else None
 
 
 def _cmd_reference_validate(args: argparse.Namespace) -> int:
-    """Check a reference bundle: the genome's own invariants, the annotation's
-    FK closure into it, that each stored FASTA parses, and each stored file's
-    sha256 against the one recorded when it was installed. Whatever the
-    install holds — a proteome- or cDNA-only install has no genome."""
+    """Check a reference bundle against what it says it holds.
+
+    An install's ``[contents]`` is the authority: a component declared there
+    must be present and sound — the genome loads and passes its invariants,
+    the annotation's foreign keys close into the genome, each stored FASTA
+    holds records and matches the sha256 recorded when it was installed — and
+    a component it declares absent must not be there. A declared component
+    that is missing or unreadable is a damaged install, not an absent one.
+    Without a ``[contents]`` block (a bare bundle directory, an install from
+    before the block) what is on disk is checked.
+    """
     import hashlib
     import sys
     from pathlib import Path
@@ -6944,46 +7000,68 @@ def _cmd_reference_validate(args: argparse.Namespace) -> int:
 
     root, _ = _resolve_reference_argument(args.ref_dir)
     root = Path(root)
-    failures: list[str] = []
-    genome = None
-    genome_dir = root / "genome" if (root / "genome").is_dir() else root
-    if (genome_dir / "contigs.parquet").exists():
-        genome = load_genome_reference(genome_dir)
-        print(f"  genome: {genome.n_contigs} contigs ok")
-
-    annotation_dir = root / "annotation"
-    if annotation_dir.is_dir():
-        if genome is None:
-            failures.append("annotation/ is present but there is no genome to check it against")
-        else:
-            annotation = load_annotation(annotation_dir)
-            annotation.validate_against(genome)
-            print(f"  annotation: {annotation.n_features} features, FK closure ok")
-
+    declared = _declared_contents(root)
     recorded = (read_meta_toml(root) or {}).get("sha256", {})
-    for name, key in (("protein.faa", "stored_protein_faa"), ("cdna.fna", "stored_cdna_fna")):
-        path = root / name
-        if not path.is_file():
-            continue
-        n = _count_fasta_records(path)
-        if n == 0:
-            failures.append(f"{name} holds no FASTA records")
-            continue
-        want = recorded.get(key)
-        if want is None:
-            print(f"  {name}: {n:,} records (no stored digest to check; installed before 2026-12-01)")
-            continue
-        h = hashlib.sha256()
-        with path.open("rb") as fh:
-            for block in iter(lambda: fh.read(1 << 20), b""):
-                h.update(block)
-        if h.hexdigest() != want:
-            failures.append(f"{name}: sha256 differs from the one recorded at install")
-        else:
-            print(f"  {name}: {n:,} records, sha256 ok")
+    failures: list[str] = []
 
-    if genome is None and not any((root / n).is_file() for n in ("protein.faa", "cdna.fna")):
-        failures.append(f"nothing to validate at {root}: no genome, protein.faa or cdna.fna")
+    def located(name: str, where: str) -> "Path | None":
+        if name == "genome":
+            if (root / "genome").is_dir():
+                return root / "genome"
+            return root if (root / "contigs.parquet").exists() else None
+        path = root / where
+        return path if path.exists() else None
+
+    genome = None
+    for name, key, where, digest_key in _REFERENCE_COMPONENTS:
+        path = located(name, where)
+        wanted = declared.get(key, False) if declared is not None else path is not None
+        if not wanted:
+            if path is not None:
+                failures.append(
+                    f"{name}: {path} is present but [contents] {key} = false"
+                )
+            else:
+                print(f"  {name}: not part of this install")
+            continue
+        if path is None:
+            failures.append(f"{name}: declared in [contents] but {root / where} is missing")
+            continue
+        try:
+            if name == "genome":
+                genome = load_genome_reference(path)
+                print(f"  genome: {genome.n_contigs} contigs ok")
+            elif name == "annotation":
+                annotation = load_annotation(path)
+                if genome is None:
+                    failures.append("annotation: no genome to check its foreign keys against")
+                    continue
+                annotation.validate_against(genome)
+                print(f"  annotation: {annotation.n_features} features, FK closure ok")
+            else:
+                n = _count_fasta_records(path)
+                if n == 0:
+                    failures.append(f"{name}: {path.name} holds no FASTA records")
+                    continue
+                want = recorded.get(digest_key)
+                if want is None:
+                    print(f"  {name}: {n:,} records (no stored digest to check; installed before 2026-12-01)")
+                    continue
+                h = hashlib.sha256()
+                with path.open("rb") as fh:
+                    for block in iter(lambda: fh.read(1 << 20), b""):
+                        h.update(block)
+                if h.hexdigest() != want:
+                    failures.append(f"{name}: {path.name} sha256 differs from the one recorded at install")
+                else:
+                    print(f"  {name}: {n:,} records, sha256 ok")
+        except Exception as exc:  # noqa: BLE001 — any load failure is damage, reported
+            failures.append(f"{name}: cannot be read ({type(exc).__name__}: {exc})")
+
+    if declared is None and genome is None and not any(
+        located(n, w) for n, _k, w, _d in _REFERENCE_COMPONENTS
+    ):
+        failures.append(f"nothing to validate at {root}")
     for failure in failures:
         print(f"  FAILED: {failure}", file=sys.stderr)
     if failures:

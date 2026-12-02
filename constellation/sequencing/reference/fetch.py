@@ -1399,6 +1399,30 @@ def _write_into_cache(
     _point_organism_at(release_dir, handle, has_genome=genome is not None)
 
 
+def _usable_fasta_records(path: Path) -> int:
+    """Records of the FASTA at ``path`` (gzip read through) that have a
+    sequence. Raises ``ValueError`` when the file is not FASTA (its first
+    non-blank line is not a ``>`` header). One streaming pass."""
+    opener = gzip.open if path.suffix == ".gz" else open
+    n = 0
+    in_record = has_sequence = False
+    first = True
+    with opener(path, "rt", encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            text = line.strip()
+            if not text:
+                continue
+            if first and not text.startswith(">"):
+                raise ValueError(f"{path} is not FASTA: its first line is not a '>' header")
+            first = False
+            if text.startswith(">"):
+                n += int(in_record and has_sequence)
+                in_record, has_sequence = True, False
+            else:
+                has_sequence = True
+    return n + int(in_record and has_sequence)
+
+
 def install_local_release(
     handle: Handle,
     *,
@@ -1423,6 +1447,14 @@ def install_local_release(
         raise ValueError("nothing to install: give a genome, a protein FASTA or a cDNA FASTA")
     if annotation is not None and genome is None:
         raise ValueError("an annotation needs the genome it annotates")
+    # Checked before anything is staged: a release published from an empty
+    # input becomes an install (and perhaps the organism's default) that a
+    # corrected retry then collides with.
+    if genome is not None and (genome.n_contigs == 0 or genome.total_length == 0):
+        raise ValueError("the genome FASTA holds no sequence")
+    for what, path in (("protein", protein_fasta), ("cDNA", cdna_fasta)):
+        if path is not None and _usable_fasta_records(Path(path)) == 0:
+            raise ValueError(f"the {what} FASTA {path} holds no record with a sequence")
     if not handle.is_qualified():
         raise ValueError(f"handle must be fully qualified (<organism>@<source>-<release>): {handle}")
     release_dir = ref_handle.cache_root() / handle.organism / handle.release_slug()

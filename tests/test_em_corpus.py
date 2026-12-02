@@ -454,7 +454,7 @@ def test_the_corpus_is_in_read_id_order_whatever_order_the_reader_gives(
     assert [name for name, _ in fasta] == [str(i) for i in range(len(ids))]
     assert [seq for _, seq in fasta] == seqs
     settings = json.loads((tmp_path / "corpus0" / "settings.json").read_text())
-    assert settings["row_order"] == ["read_id", "sequence", "sample_id"]
+    assert settings["row_order"] == ["read_id", "sequence", "sample_id", "window_start"]
 
 
 def test_the_order_does_not_depend_on_how_demux_sharded_the_reads(tmp_path):

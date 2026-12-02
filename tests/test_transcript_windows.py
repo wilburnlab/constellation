@@ -94,6 +94,81 @@ def test_a_column_on_one_side_only_falls_back_to_read_id():
     assert got.table.column("window_start").to_pylist() == [5]
 
 
+def test_a_null_elsewhere_never_matches_two_known_different_starts():
+    # Codex, 2026-12-01: one legacy row anywhere used to send the whole join
+    # to read_id, and (r1, 0) then matched (r1, 330) — a gene moved between
+    # windows, with no ambiguity counted.
+    left = pa.table(
+        {
+            "read_id": ["r1", "r9", "r2"],
+            "window_start": pa.array([0, None, None], pa.int32()),
+            "cluster_id": [10, 99, 30],
+        }
+    )
+    right = pa.table(
+        {
+            "read_id": ["r1", "r2"],
+            "window_start": pa.array([330, 5], pa.int32()),
+            "gene_id": [200, 300],
+        }
+    )
+    got = join_on_windows(left, right)
+    assert "r1" not in got.table.column("read_id").to_pylist()
+    # A single pair one side of which names its window is one window: it
+    # joins, keeping the start that was known.
+    r2 = got.table.filter(pc.equal(got.table.column("read_id"), "r2")).to_pylist()
+    assert r2 == [{"read_id": "r2", "window_start": 5, "cluster_id": 30, "gene_id": 300}]
+    assert (got.n_by_window, got.n_by_read_id) == (0, 1)
+
+
+def test_a_read_keyed_on_windows_is_never_decided_by_another_reads_nulls():
+    left = pa.table(
+        {
+            "read_id": ["r1", "r1", "r9"],
+            "window_start": pa.array([0, 330, None], pa.int32()),
+            "cluster_id": [10, 20, 99],
+        }
+    )
+    got = join_on_windows(left, _genes())
+    assert got.keyed_by == KEYED_BY_WINDOW  # r9 is on one side only
+    pairs = sorted(
+        zip(got.table.column("cluster_id").to_pylist(), got.table.column("gene_id").to_pylist())
+    )
+    assert pairs == [(10, 100), (20, 200)]
+
+
+def test_left_outer_keeps_unmatched_left_rows_and_drops_ambiguous_ones():
+    left = pa.table(
+        {
+            "read_id": ["r1", "left_only", "r3", "r3"],
+            "window_start": pa.array([0, 7, None, None], pa.int32()),
+            "cluster_id": [10, 11, 12, 13],
+        }
+    )
+    right = pa.table(
+        {
+            "read_id": ["r1", "right_only", "r3"],
+            "window_start": pa.array([330, 9, 0], pa.int32()),
+            "gene_id": [200, 201, 202],
+        }
+    )
+    got = join_on_windows(left, right, join_type="left outer")
+    rows = got.table.to_pylist()
+    # r1's two known, different windows do not match: kept unmatched.
+    assert {"read_id": "r1", "window_start": 0, "cluster_id": 10, "gene_id": None} in rows
+    assert {"read_id": "left_only", "window_start": 7, "cluster_id": 11, "gene_id": None} in rows
+    # r3 has two unnamed rows on the left: ambiguous, dropped and counted.
+    assert all(r["read_id"] != "r3" for r in rows)
+    assert got.n_left_ambiguous == 2 and got.n_right_ambiguous == 1
+
+
+@pytest.mark.parametrize("join_type", ["right outer", "full outer", "left anti", "right anti"])
+def test_join_types_it_cannot_honour_are_refused(join_type):
+    # Codex, 2026-12-01: these silently lost the unmatched right rows.
+    with pytest.raises(ValueError, match="join_type"):
+        join_on_windows(_members(), _genes(), join_type=join_type)
+
+
 def test_a_null_window_start_is_not_a_window_key():
     t = _members().set_column(1, "window_start", pa.array([0, None, 5], pa.int32()))
     assert not has_window_key(t)
@@ -179,6 +254,89 @@ def test_the_corpus_records_each_windows_start(tmp_path: Path):
         assert by_start == {0: read[0:300], 330: read[330:630]}
     finally:
         store.close()
+
+
+def _write_arrow(path: Path, table: pa.Table) -> Path:
+    with pa.OSFile(str(path), "wb") as sink, pa.ipc.new_file(sink, table.schema) as w:
+        w.write_table(table)
+    return path
+
+
+def test_two_windows_with_one_sequence_have_one_order(tmp_path: Path):
+    """Codex, 2026-12-01: two windows of one read with the same sequence tied
+    in (read_id, sequence, sample_id), so their rows followed the input."""
+    from constellation.sequencing.transcriptome.cluster.denovo.em.corpus import (
+        ReadStore,
+        corpus_digest,
+        write_corpus,
+    )
+
+    window = "".join(np.random.default_rng(7).choice(list("ACGT"), size=300))
+    read = window + "T" * 30 + window
+    orders, digests = [], []
+    for name, rows in (
+        ("ab", [_window_row("r1", 0, 0, 300), _window_row("r1", 1, 330, 630)]),
+        ("ba", [_window_row("r1", 1, 330, 630), _window_row("r1", 0, 0, 300)]),
+    ):
+        d = tmp_path / name / "demux"
+        (d / "reads").mkdir(parents=True)
+        (d / "read_demux").mkdir(parents=True)
+        pq.write_table(
+            pa.Table.from_pylist([_read_row("r1", read)], schema=READ_TABLE),
+            d / "reads" / "part-00000.parquet",
+        )
+        pq.write_table(
+            pa.Table.from_pylist(rows, schema=READ_DEMUX_TABLE),
+            d / "read_demux" / "part-00000.parquet",
+        )
+        corpus = write_corpus(d, tmp_path / name / "corpus")
+        store = ReadStore.open(corpus.directory / "reads.arrow")
+        try:
+            orders.append(store.window_start.to_pylist())
+        finally:
+            store.close()
+        digests.append(corpus_digest(corpus.directory / "reads.arrow"))
+    assert orders == [[0, 330], [0, 330]]
+    assert digests[0] == digests[1]
+
+
+def test_the_digest_names_each_rows_window(tmp_path: Path):
+    from constellation.sequencing.transcriptome.cluster.denovo.em.corpus import corpus_digest
+
+    def corpus(name: str, starts: list[int]) -> Path:
+        return _write_arrow(
+            tmp_path / f"{name}.arrow",
+            pa.table(
+                {
+                    "read_id": ["r1", "r1"],
+                    "sequence": pa.array(["ACGT", "ACGT"], pa.large_string()),
+                    "sample_id": pa.array([1, 1], pa.int64()),
+                    "dorado_quality": pa.array([30.0, 30.0], pa.float32()),
+                    "window_start": pa.array(starts, pa.int32()),
+                }
+            ),
+        )
+
+    assert corpus_digest(corpus("a", [0, 100])) != corpus_digest(corpus("b", [100, 0]))
+
+
+def test_a_corpus_without_window_start_digests_as_it_always_did(tmp_path: Path):
+    """A run made on a corpus from before the column resumes as itself: the
+    value below is what the code before window_start gave this corpus."""
+    from constellation.sequencing.transcriptome.cluster.denovo.em.corpus import corpus_digest
+
+    legacy = _write_arrow(
+        tmp_path / "reads.arrow",
+        pa.table(
+            {
+                "read_id": ["r1", "r2", "r3"],
+                "sequence": pa.array(["ACGT", "ACGTTT", "GG"], pa.large_string()),
+                "sample_id": pa.array([1, 1, 2], pa.int64()),
+                "dorado_quality": pa.array([30.0, 25.0, 20.0], pa.float32()),
+            }
+        ),
+    )
+    assert corpus_digest(legacy) == "66f7b4aabf3f3d7f4100f37ab4160a7e"
 
 
 def test_a_corpus_written_before_the_column_has_no_window_start(tmp_path: Path):

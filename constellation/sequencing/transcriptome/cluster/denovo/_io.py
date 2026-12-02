@@ -144,12 +144,15 @@ def load_demux_windows(
     # first-occurrence order, which the anchor-star breaks ties on — so the
     # clusters would too (ledger #59, #61). The same order as the EM corpus.
     reads = pa.concat_tables(parts)
+    # window_start last: two windows of one read with one sequence would
+    # otherwise keep the order the join produced them in.
     order = pc.sort_indices(
-        reads.select(["read_id", "sequence", "sample_id"]),
+        reads.select(["read_id", "sequence", "sample_id", "window_start"]),
         sort_keys=[
             ("read_id", "ascending"),
             ("sequence", "ascending"),
             ("sample_id", "ascending"),
+            ("window_start", "ascending"),
         ],
     )
     return reads.take(order), stats

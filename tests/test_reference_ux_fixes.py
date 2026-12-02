@@ -162,3 +162,77 @@ def test_fetch_failures_are_messages_not_tracebacks(cache, monkeypatch, capsys):
     err = capsys.readouterr().err
     assert "error: reference fetch 'not a species': no catalog row" in err
     assert "\\n" not in err
+
+
+# ── Codex's review of PR0 (2026-12-01) ────────────────────────────────
+
+
+def _genome_and_proteome(cache: Path, tmp_path: Path, handle: str) -> Path:
+    assert main(
+        ["reference", "import", "--fasta", str(_genome(tmp_path)), "--protein",
+         str(_proteins(tmp_path)), "--to-cache", "--handle", handle]
+    ) == 0
+    organism, slug = handle.split("@")
+    return cache / organism / slug
+
+
+@pytest.mark.parametrize("damage", ["protein.faa", "genome/contigs.parquet"])
+def test_validate_fails_when_a_declared_part_is_missing(cache, tmp_path, capsys, damage):
+    rel = _genome_and_proteome(cache, tmp_path, "org@local_import-20261201")
+    (rel / damage).unlink()
+    capsys.readouterr()
+    assert main(["reference", "validate", "org@local_import-20261201"]) == 1
+    err = capsys.readouterr().err
+    assert "FAILED" in err
+    assert "validation passed" not in err
+
+
+def test_validate_fails_when_an_undeclared_part_is_present(cache, tmp_path, capsys):
+    assert main(["reference", "import", "--protein", str(_proteins(tmp_path)), "--to-cache",
+                 "--handle", "org@local_import-20261201"]) == 0
+    _fasta(cache / "org" / "local_import-20261201" / "cdna.fna", {"t1": "ACGT"})
+    capsys.readouterr()
+    assert main(["reference", "validate", "org@local_import-20261201"]) == 1
+    assert "has_cdna = false" in capsys.readouterr().err
+
+
+def test_an_intentionally_absent_part_is_not_a_failure(cache, tmp_path, capsys):
+    assert main(["reference", "import", "--protein", str(_proteins(tmp_path)), "--to-cache",
+                 "--handle", "org@local_import-20261201"]) == 0
+    capsys.readouterr()
+    assert main(["reference", "validate", "org@local_import-20261201"]) == 0
+    out = capsys.readouterr().out
+    assert "genome: not part of this install" in out
+    assert "cdna: not part of this install" in out
+
+
+def test_summary_reports_a_damaged_install(cache, tmp_path, capsys):
+    rel = _genome_and_proteome(cache, tmp_path, "org@local_import-20261201")
+    (rel / "protein.faa").unlink()
+    capsys.readouterr()
+    assert main(["reference", "summary", "org@local_import-20261201"]) == 1
+    assert "protein.faa: DAMAGED" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "content", ["", ">p1\n>p2\n", "not a fasta file\n"], ids=["empty", "headers-only", "not-fasta"]
+)
+def test_an_unusable_protein_fasta_installs_nothing(cache, tmp_path, capsys, content):
+    bad = tmp_path / "bad.faa"
+    bad.write_text(content)
+    assert main(["reference", "import", "--protein", str(bad), "--to-cache",
+                 "--handle", "org@local_import-20261201"]) == 2
+    assert "nothing was installed" in capsys.readouterr().err
+    assert not (cache / "org" / "local_import-20261201").exists()
+    assert "org" not in read_defaults()
+    # The corrected retry is not refused as an existing install.
+    assert main(["reference", "import", "--protein", str(_proteins(tmp_path)), "--to-cache",
+                 "--handle", "org@local_import-20261201"]) == 0
+
+
+def test_an_empty_genome_fasta_installs_nothing(cache, tmp_path, capsys):
+    empty = tmp_path / "empty.fa"
+    empty.write_text("")
+    assert main(["reference", "import", "--fasta", str(empty), "--to-cache",
+                 "--handle", "org@local_import-20261201"]) == 2
+    assert not (cache / "org" / "local_import-20261201").exists()
