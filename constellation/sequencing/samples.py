@@ -202,7 +202,7 @@ class Samples:
 # ParquetDir persistence
 # ──────────────────────────────────────────────────────────────────────
 #
-# Mirrors ``constellation.sequencing.annotation.io``'s ParquetDir
+# Mirrors ``constellation.sequencing.reference.annotation_io``'s ParquetDir
 # Reader/Writer. Demux writes ``<demux-dir>/samples/`` so align +
 # cluster can ``load_samples`` it back without re-parsing the TSV.
 

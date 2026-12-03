@@ -39,6 +39,7 @@ def _corpus(tmp_path, seqs, quality=None):
             "sequence": pa.array(seqs, pa.large_string()),
             "sample_id": pa.array(np.zeros(len(seqs), np.int64)),
             "dorado_quality": pa.array(quality, pa.float32()),
+            "window_start": pa.array(np.zeros(len(seqs), np.int32)),
         },
         schema=_READS_SCHEMA,
     )

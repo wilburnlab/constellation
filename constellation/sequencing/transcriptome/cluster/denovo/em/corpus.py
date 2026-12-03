@@ -125,6 +125,16 @@ class ReadStore:
     def dorado_quality(self) -> np.ndarray:
         return self.table.column("dorado_quality").to_numpy(zero_copy_only=False)
 
+    @property
+    def window_start(self) -> pa.ChunkedArray | None:
+        """Each row's ``window_start`` (with ``read_id``, the window's
+        identity), or ``None`` for a corpus written before the column
+        existed — whose rows are then identified by ``read_id`` alone,
+        which is ambiguous for a read with several windows."""
+        if "window_start" not in self.table.column_names:
+            return None
+        return self.table.column("window_start")
+
     def take_column(self, name: str, rows: np.ndarray) -> np.ndarray:
         """Column ``name`` at ``rows`` (``sample_id``, ``dorado_quality``, …),
         touching only the chunks the rows fall in. The ``sample_id`` /
@@ -210,12 +220,15 @@ def chunked_take(
     return gathered.take(pa.array(inverse))
 
 
-#: The corpus's row order: these columns, ascending. ``read_id`` alone is
-#: unique for every demux written today; the other two only break ties
-#: between rows that share one (a read whose demux record has several
-#: windows), and rows equal in all three are identical, so their order
-#: cannot matter.
-CORPUS_ORDER: tuple[str, ...] = ("read_id", "sequence", "sample_id")
+#: The corpus's row order: these columns, ascending. ``read_id`` is unique
+#: for nearly every read; the rest break ties between rows that share one
+#: (a read whose demux record has several windows). ``window_start`` is last
+#: and decisive: two windows of one read with the same sequence (a
+#: concatemer of two copies of one transcript) are equal in the first three,
+#: and without it their order followed the input, so a rebuilt corpus could
+#: put the other window at a row. Last rather than second, so the order of
+#: every row the first three already decided is unchanged.
+CORPUS_ORDER: tuple[str, ...] = ("read_id", "sequence", "sample_id", "window_start")
 
 
 def corpus_digest(arrow_path: Path | str) -> str:
@@ -229,6 +242,14 @@ def corpus_digest(arrow_path: Path | str) -> str:
 
     A digest of the rows, not of how the file holds them: record-batch
     boundaries do not enter. One pass over the memory-mapped file.
+
+    A row is a transcript window, ``(read_id, window_start)``, so a corpus
+    with a ``window_start`` column digests that too (``rows/2``): two
+    corpora holding the same reads and sequences with a read's two windows
+    at swapped rows are different corpora. A corpus written before the
+    column (``rows/1``) digests exactly as it always did, so a run made on
+    one resumes as itself; it can never equal a corpus with the column,
+    whose rows name their windows where its rows did not.
     """
     import xxhash
 
@@ -241,11 +262,21 @@ def corpus_digest(arrow_path: Path | str) -> str:
         for name in ("read_id", "sequence")
     }
     n = 0
+    of_starts = xxhash.xxh3_128()
     with pa.memory_map(str(arrow_path), "r") as mm:
         reader = pa.ipc.open_file(mm)
+        windowed = "window_start" in reader.schema.names
         for b in range(reader.num_record_batches):
             batch = reader.get_batch(b)
             n += batch.num_rows
+            if windowed:
+                starts = pc.fill_null(
+                    batch.column(batch.schema.get_field_index("window_start")).cast(pa.int64()),
+                    -1,
+                )
+                of_starts.update(
+                    np.ascontiguousarray(starts.to_numpy(zero_copy_only=False), dtype="<i8")
+                )
             for name, (of_lengths, of_bytes) in streams.items():
                 column = batch.column(batch.schema.get_field_index(name))
                 for lengths, held in _string_chunks(column):
@@ -254,11 +285,15 @@ def corpus_digest(arrow_path: Path | str) -> str:
                     of_lengths.update(np.ascontiguousarray(lengths, dtype="<i8"))
                     of_bytes.update(np.ascontiguousarray(held))
     state = xxhash.xxh3_128()
-    state.update(b"constellation.em.corpus.rows/1")
+    state.update(
+        b"constellation.em.corpus.rows/2" if windowed else b"constellation.em.corpus.rows/1"
+    )
     state.update(np.array([n], dtype="<i8"))
     for of_lengths, of_bytes in streams.values():
         state.update(of_lengths.digest())
         state.update(of_bytes.digest())
+    if windowed:
+        state.update(of_starts.digest())
     return state.hexdigest()
 
 

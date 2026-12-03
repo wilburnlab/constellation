@@ -20,9 +20,9 @@ The user's intended outcome is twofold: ship a PSI-compliant in-memory model (wi
 | Standard | Status (as of 2026-04) | Disposition | Module home |
 |---|---|---|---|
 | **ProForma 2.0** | Ratified | **Shipped** | [core.sequence.proforma](constellation/core/sequence/proforma.py) |
-| **mzPAF v1.0** | Ratified Aug 2025 | **Phase 1** | `massspec.annotation.mzpaf` (new) |
+| **mzPAF v1.0** | Ratified Aug 2025 | **Phase 1** | `massspec.notation.mzpaf` (new) |
 | **mzSpecLib v1.0** | Ratified 2025 | **Phase 3** | `massspec.library.readers.mzspeclib` (new) |
-| **USI** | Ratified Jul 2021 | **Phase 1** | `massspec.annotation.usi` (new) |
+| **USI** | Ratified Jul 2021 | **Phase 1** | `massspec.notation.usi` (new) |
 | **PSI-MS CV** | Stable, versioned | **Phase 2** | `core.ontology.PSI_MS` (new module) |
 | **PEFF** | Ratified 2019 | Deferred | `core.sequence.protein.peff` (when consumer arrives) |
 | **mzML** | Stable | Deferred | Lands with mzML reader port |
@@ -52,9 +52,9 @@ The user's intended outcome is twofold: ship a PSI-compliant in-memory model (wi
 
 6. **`core.ontology` is a new leaf module**, not a generalization of `core.chem.modifications`. UNIMOD/MOD/RESID/XLMOD/GNO are chemistry ontologies (carry `delta_composition`); PSI-MS is taxonomy (no chemistry). `core.ontology` sits at the bottom of the DAG alongside `core.io`, consumed by both `core.chem.modifications` (cross-ontology mod resolution) and domain modules (mzSpecLib/mzPAF accession validation). **Naming note:** the namespace is *ontology*, not *cv* — "CV" is reserved for collective variable in future MD / structure code; PSI-MS / UNIMOD / MOD are OBO-Foundry ontologies in everything but name (cf. GO, ChEBI).
 
-7. **mzPAF parser belongs at `massspec.annotation`** (new package, sibling to `peptide/`). mzPAF references multiple peptidoforms (multi-analyte chimeric annotations) and non-peptide ion types (reporter, formula, SMILES, named) — broader than `peptide/`. Independent grammar implementation per the same rule that bans pyteomics from `core.sequence.proforma`; the `mzpaf` PyPI package earns a slot only in cross-validation tests.
+7. **mzPAF parser belongs at `massspec.notation`** (new package, sibling to `peptide/`). mzPAF references multiple peptidoforms (multi-analyte chimeric annotations) and non-peptide ion types (reporter, formula, SMILES, named) — broader than `peptide/`. Independent grammar implementation per the same rule that bans pyteomics from `core.sequence.proforma`; the `mzpaf` PyPI package earns a slot only in cross-validation tests.
 
-8. **USI lives in `massspec.annotation.usi`** as a sibling to mzpaf — both are MS-domain annotation/identifier types, both depend on `core.sequence.proforma`.
+8. **USI lives in `massspec.notation.usi`** as a sibling to mzpaf — both are MS-domain annotation/identifier types, both depend on `core.sequence.proforma`.
 
 ---
 
@@ -67,11 +67,11 @@ The user's intended outcome is twofold: ship a PSI-compliant in-memory model (wi
 - [scripts/build-unimod-json.py](scripts/build-unimod-json.py) — extract `position` (Anywhere / N-term / C-term / Protein N-term / Protein C-term) and `site` (residue) from UNIMOD XML.
 - [constellation/core/chem/modifications.py](constellation/core/chem/modifications.py) — extend `Modification` dataclass with `specificities: tuple[Specificity, ...]` where `Specificity = (position: str, site: str)`. Multi-position because mods like Acetyl carry multiple constraints. Add `Modification.has_n_term_specificity` / `.has_c_term_specificity` predicate properties.
 
-**New `massspec.annotation` package:**
-- [constellation/massspec/annotation/__init__.py](constellation/massspec/annotation/__init__.py) — public API surface.
-- [constellation/massspec/annotation/mzpaf.py](constellation/massspec/annotation/mzpaf.py) — `Annotation`, `PeakAnnotation`, `parse_mzpaf`, `format_mzpaf`, `MzPAFSyntaxError`. Plus projection helpers `fragment_row_to_mzpaf(row) -> str` and `fragment_table_to_mzpaf(table) -> pa.Array` (vectorized via Arrow compute). Loss-token round-trip uses `core.chem.modifications.UNIMOD.find_by_mass` for resolved-form (`-[Phospho]`) and `LOSS_REGISTRY` reverse lookup for formula-form (`-H2O`).
-- [constellation/massspec/annotation/_grammar.py](constellation/massspec/annotation/_grammar.py) — token-level helpers; mirror `core/sequence/proforma.py` Lark-grammar pattern.
-- [constellation/massspec/annotation/usi.py](constellation/massspec/annotation/usi.py) — frozen-slot `USI` dataclass with `parse(s)`, `format()`, `from_spectrum(...)` classmethod.
+**New `massspec.notation` package:**
+- [constellation/massspec/notation/__init__.py](constellation/massspec/notation/__init__.py) — public API surface.
+- [constellation/massspec/notation/mzpaf.py](constellation/massspec/notation/mzpaf.py) — `Annotation`, `PeakAnnotation`, `parse_mzpaf`, `format_mzpaf`, `MzPAFSyntaxError`. Plus projection helpers `fragment_row_to_mzpaf(row) -> str` and `fragment_table_to_mzpaf(table) -> pa.Array` (vectorized via Arrow compute). Loss-token round-trip uses `core.chem.modifications.UNIMOD.find_by_mass` for resolved-form (`-[Phospho]`) and `LOSS_REGISTRY` reverse lookup for formula-form (`-H2O`).
+- [constellation/massspec/notation/_grammar.py](constellation/massspec/notation/_grammar.py) — token-level helpers; mirror `core/sequence/proforma.py` Lark-grammar pattern.
+- [constellation/massspec/notation/usi.py](constellation/massspec/notation/usi.py) — frozen-slot `USI` dataclass with `parse(s)`, `format()`, `from_spectrum(...)` classmethod.
 
 **EncyclopeDIA modseq normalization (un-blocks dlib/elib reader):**
 - [constellation/thirdparty/encyclopedia.py](constellation/thirdparty/encyclopedia.py) — extend (or create) with `normalize_encyclopedia_modseq(modseq, *, vocab=UNIMOD, tolerance_da=0.001) -> str`. Implements rule from decision (4) above. Adapter-tier per the existing CLAUDE.md convention ("EncyclopeDIA-style `[+mass_delta]` translation goes through `UNIMOD.find_by_mass(...)` in a thirdparty adapter").
@@ -83,7 +83,7 @@ The user's intended outcome is twofold: ship a PSI-compliant in-memory model (wi
 - [tests/test_encyclopedia_modseq.py](tests/test_encyclopedia_modseq.py) — N-terminal placement rules: K[+42.011]VERPD at residue 0 → [UNIMOD:1]-KVERPD; K[+42.011]VERPD at residue ≥1 → KVERPD with K[UNIMOD:1] at the right position; ambiguous mass with no N-term match stays as bare mass delta.
 
 **CLAUDE.md update (Phase 1 ships the commandment too — see §"CLAUDE.md commandment" below):**
-- [CLAUDE.md](CLAUDE.md) — insert new architecture invariant #2 (PSI compliance), update metadata-key convention bullet (PSI accessions preferred, `x.<domain>.<key>` fallback), update module index with new `core.ontology` and `massspec.annotation` rows.
+- [CLAUDE.md](CLAUDE.md) — insert new architecture invariant #2 (PSI compliance), update metadata-key convention bullet (PSI accessions preferred, `x.<domain>.<key>` fallback), update module index with new `core.ontology` and `massspec.notation` rows.
 
 **Phase 1 deliverable:** EncyclopeDIA reader port can call `normalize_encyclopedia_modseq` to produce ProForma 2.0 with terminal correctness. mzPAF and USI round-trip. No Library schema changes yet.
 
@@ -144,7 +144,7 @@ DAG impact: `core.ontology` is leaf-tier alongside `core.io`. `core.chem.modific
 
 Insert into the "Architecture invariants (load-bearing — design principles from the PI)" numbered list, between current #1 (physically grounded statistical models) and current #2 (PyArrow tables in memory) — pushing the rest down by one. Phrasing:
 
-> **2. HUPO-PSI standards compliance is the default for proteomics-domain serialization, identifiers, and metadata keys.** Where a HUPO-PSI standard exists for a concept Constellation handles, the PSI form is the canonical *external* representation; relational Arrow tables remain the canonical *in-memory* shape (PSI-bridge, not PSI-first). In-scope standards: **ProForma 2.0** (modseq strings — `core.sequence.proforma`), **mzPAF v1.0** (peak annotations — `massspec.annotation.mzpaf`), **mzSpecLib v1.0** (spectral library exchange — `massspec.library.readers.mzspeclib`), **USI** (spectrum identifiers — `massspec.annotation.usi`), **PSI-MS CV** (metadata-key vocabulary — `core.ontology.PSI_MS`). PSI-MS CV accessions (`MS:NNNNNNN`) are the preferred metadata-key form anywhere a CV term exists; the `x.<domain>.<key>` namespace remains the fallback for Constellation-specific keys with no PSI equivalent. Deferred until corresponding readers/writers drive them: **mzML** (raw spectra), **mzIdentML** (identifications), **mzTab** (results), **SDRF-Proteomics** (sample metadata), **PEFF** (extended FASTA), **mzPeak** (when PSI ratifies), **mzQC** (QC tooling), **proBAM / proBed** (proteogenomic alignments and features — lands with the genome→transcriptome→proteome bridge work). Out of scope: **PSI-MI XML** (molecular interactions, different domain), **TraML** (legacy SRM, superseded by mzML), **FeatureTab** (niche). New PSI ratifications enter the in-scope set unless a written rationale rejects them.
+> **2. HUPO-PSI standards compliance is the default for proteomics-domain serialization, identifiers, and metadata keys.** Where a HUPO-PSI standard exists for a concept Constellation handles, the PSI form is the canonical *external* representation; relational Arrow tables remain the canonical *in-memory* shape (PSI-bridge, not PSI-first). In-scope standards: **ProForma 2.0** (modseq strings — `core.sequence.proforma`), **mzPAF v1.0** (peak annotations — `massspec.notation.mzpaf`), **mzSpecLib v1.0** (spectral library exchange — `massspec.library.readers.mzspeclib`), **USI** (spectrum identifiers — `massspec.notation.usi`), **PSI-MS CV** (metadata-key vocabulary — `core.ontology.PSI_MS`). PSI-MS CV accessions (`MS:NNNNNNN`) are the preferred metadata-key form anywhere a CV term exists; the `x.<domain>.<key>` namespace remains the fallback for Constellation-specific keys with no PSI equivalent. Deferred until corresponding readers/writers drive them: **mzML** (raw spectra), **mzIdentML** (identifications), **mzTab** (results), **SDRF-Proteomics** (sample metadata), **PEFF** (extended FASTA), **mzPeak** (when PSI ratifies), **mzQC** (QC tooling), **proBAM / proBed** (proteogenomic alignments and features — lands with the genome→transcriptome→proteome bridge work). Out of scope: **PSI-MI XML** (molecular interactions, different domain), **TraML** (legacy SRM, superseded by mzML), **FeatureTab** (niche). New PSI ratifications enter the in-scope set unless a written rationale rejects them.
 
 Also update the existing "Code-level invariants" bullet on metadata convention from:
 
@@ -161,10 +161,10 @@ to:
 1. [constellation/data/unimod.json](constellation/data/unimod.json) (regenerated)
 2. [scripts/build-unimod-json.py](scripts/build-unimod-json.py)
 3. [constellation/core/chem/modifications.py](constellation/core/chem/modifications.py)
-4. [constellation/massspec/annotation/__init__.py](constellation/massspec/annotation/__init__.py) (new)
-5. [constellation/massspec/annotation/_grammar.py](constellation/massspec/annotation/_grammar.py) (new)
-6. [constellation/massspec/annotation/mzpaf.py](constellation/massspec/annotation/mzpaf.py) (new)
-7. [constellation/massspec/annotation/usi.py](constellation/massspec/annotation/usi.py) (new)
+4. [constellation/massspec/notation/__init__.py](constellation/massspec/notation/__init__.py) (new)
+5. [constellation/massspec/notation/_grammar.py](constellation/massspec/notation/_grammar.py) (new)
+6. [constellation/massspec/notation/mzpaf.py](constellation/massspec/notation/mzpaf.py) (new)
+7. [constellation/massspec/notation/usi.py](constellation/massspec/notation/usi.py) (new)
 8. [constellation/thirdparty/encyclopedia.py](constellation/thirdparty/encyclopedia.py)
 9. [CLAUDE.md](CLAUDE.md) — invariant #2 + metadata-convention bullet update
 10. [tests/test_mzpaf.py](tests/test_mzpaf.py), [tests/test_usi.py](tests/test_usi.py), [tests/test_encyclopedia_modseq.py](tests/test_encyclopedia_modseq.py), [tests/test_mzpaf_pypi_parity.py](tests/test_mzpaf_pypi_parity.py)
@@ -194,7 +194,7 @@ pytest tests/test_mzpaf_pypi_parity.py -v
 
 # Ad-hoc check: parse a PRIDE USI and round-trip it
 python -c "
-from constellation.massspec.annotation import USI
+from constellation.massspec.notation import USI
 u = USI.parse('mzspec:PXD000561:Adult_Frontalcortex_bRP_Elite_85_f09:scan:17555:VLHPLEGAVVIIFK/2')
 assert u.format() == 'mzspec:PXD000561:Adult_Frontalcortex_bRP_Elite_85_f09:scan:17555:VLHPLEGAVVIIFK/2'
 print(u.interpretation.sequence)  # 'VLHPLEGAVVIIFK'

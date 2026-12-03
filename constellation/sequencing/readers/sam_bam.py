@@ -617,7 +617,9 @@ def _bam_record_to_alignment_row(
     ALIGNMENT_TAG_TABLE rows (one per tag listed in ``tags_to_keep``).
 
     Promoted-column extraction: ``nm_tag`` from NM, ``as_tag`` from AS,
-    ``read_group`` from RG. ``tags_to_keep`` is the long-tail allowlist
+    ``read_group`` from RG, ``window_start`` from ``ws`` (the transcript
+    window's start, which ``transcriptome align`` writes into each FASTQ
+    comment). ``tags_to_keep`` is the long-tail allowlist
     for entries that go into the long-format tag table — promoted tags
     don't need to be listed there but harmlessly may be.
     """
@@ -637,6 +639,11 @@ def _bam_record_to_alignment_row(
         pass
     try:
         read_group = str(rec.get_tag("RG"))
+    except KeyError:
+        pass
+    window_start: int | None = None
+    try:
+        window_start = int(rec.get_tag("ws"))
     except KeyError:
         pass
 
@@ -672,6 +679,7 @@ def _bam_record_to_alignment_row(
             "read_group": read_group,
             "is_secondary": bool(rec.is_secondary),
             "is_supplementary": bool(rec.is_supplementary),
+            "window_start": window_start,
         },
         tag_rows,
     )

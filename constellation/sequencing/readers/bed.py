@@ -21,7 +21,7 @@ from typing import Any
 import pyarrow as pa
 
 from constellation.core.io.text import open_text
-from constellation.sequencing.annotation.annotation import Annotation
+from constellation.sequencing.reference.annotation import Annotation
 from constellation.sequencing.schemas.reference import FEATURE_TABLE
 
 #: gzip-aware text opener, shared (``constellation.core.io.text``).

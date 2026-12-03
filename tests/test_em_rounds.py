@@ -419,6 +419,8 @@ def test_a_kmer_seeded_native_loop_runs_round_one_on_the_band_rule(
     )
 
     monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    # And not beside the interpreter either (the registry looks there too).
+    monkeypatch.setattr("constellation.thirdparty.registry.interpreter_bin", lambda: None)
     corpus = _panel(tmp_path)
     out = tmp_path / "em"
     params = _params(rounds=2, min_aa_length=40, seeding="kmer", estep_aligner="native")
@@ -448,6 +450,8 @@ def test_the_loop_runs_natively_with_no_minimap2_anywhere(tmp_path, monkeypatch)
     finish with the binary unreachable. The read sketch is built once, in
     the parent, and reused by the second round and by a resume."""
     monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    # And not beside the interpreter either (the registry looks there too).
+    monkeypatch.setattr("constellation.thirdparty.registry.interpreter_bin", lambda: None)
     corpus = _panel(tmp_path)
     out = tmp_path / "em"
     run_em(

@@ -393,7 +393,7 @@ Every public surface is a function. The viz import boundary admits only function
 - **`massspec/quant/peak_index.py`:** add `find_peak_index`, `index_slice(index_root, level, window_id, mz_lo, mz_hi, rt_lo, rt_hi)` (row-group pruned) and a `row_group_size` parameter.
   - **Conditional on PR A:** a streaming build (spill to per-partition writers, then sort each partition) if building the wide-window index is infeasible in memory.
 - **`massspec/peptide/ions.py`:** a public `ion_number(ion_type, position, length)` / `bond_position(...)`, moved out of `io/msp/_annotate.py`.
-- **`massspec/annotation/mzpaf.py`:** fix the latent bug in `fragment_row_to_mzpaf` and `fragment_table_to_mzpaf`, which treat the 0-based bond `position` as a 1-based ion number. Every label would come out wrong; nothing calls them in production yet.
+- **`massspec/notation/mzpaf.py`:** fix the latent bug in `fragment_row_to_mzpaf` and `fragment_table_to_mzpaf`, which treat the 0-based bond `position` as a 1-based ion number. Every label would come out wrong; nothing calls them in production yet.
 - **`massspec/spectra/annotate.py`** (new): `annotate_spectrum(mz, intensity, modseq, charge, tolerance, unit, ion_types, max_fragment_charge, neutral_losses)` returns one row per peak, with an mzPAF label, ion type and number, charge, loss and error. It wraps `peptide.match.assign_fragments`.
 - **`core/signal/decimate.py`** (new): min/max decimation per x bin, written with Arrow `group_by`. It is generic, so HPLC and electrophoresis traces can use it later. It is imported inside functions to keep torch out of CLI startup.
 - **`massspec/io/encyclopedia/_dia_import.py`:** fill `base_peak_mz/intensity` from the stored peaks, so BPC works for imported bundles.
@@ -531,7 +531,7 @@ Later, outside this plan: MS saved sessions. These need `sessions/cache.py` to k
 - **Modified, domain:**
   - `massspec/quant/peak_index.py`
   - `massspec/peptide/ions.py`
-  - `massspec/annotation/mzpaf.py`
+  - `massspec/notation/mzpaf.py`
   - `massspec/io/encyclopedia/_dia_import.py`
   - `massspec/quant/targets.py`
 - **New, server:**

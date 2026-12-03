@@ -13,13 +13,23 @@ into this shape:
                          across both workflows
 
 Annotation features (genes, exons, repeats) live in
-:class:`sequencing.annotation.Annotation`, which references this
-container's contigs by id. Spliced transcript records live in
+:class:`Annotation` (``reference/annotation.py``, with its ParquetDir
+readers and writers in ``reference/annotation_io.py``), which references
+this container's contigs by id. Spliced transcript records live in
 :class:`sequencing.transcripts.TranscriptReference`.
 """
 
 from __future__ import annotations
 
+from constellation.sequencing.reference.annotation import Annotation
+from constellation.sequencing.reference.annotation_io import (
+    ANNOTATION_READERS,
+    ANNOTATION_WRITERS,
+    AnnotationReader,
+    AnnotationWriter,
+    load_annotation,
+    save_annotation,
+)
 from constellation.sequencing.reference.installed import Reference
 from constellation.sequencing.reference.io import (
     GENOME_REFERENCE_READERS,
@@ -34,6 +44,13 @@ from constellation.sequencing.reference.io import (
 from constellation.sequencing.reference.reference import GenomeReference
 
 __all__ = [
+    "ANNOTATION_READERS",
+    "ANNOTATION_WRITERS",
+    "Annotation",
+    "AnnotationReader",
+    "AnnotationWriter",
+    "load_annotation",
+    "save_annotation",
     "GenomeReference",
     "GenomeReferenceReader",
     "GenomeReferenceWriter",

@@ -2631,7 +2631,7 @@ def _cmd_transcriptome_align(args: argparse.Namespace) -> int:
 
     from constellation.sequencing.align.map import _GENOME_MODE_ARGS, map_to_genome
     from constellation.sequencing.align.presets import resolve_minimap2_args
-    from constellation.sequencing.annotation.io import load_annotation
+    from constellation.sequencing.reference.annotation_io import load_annotation
     from constellation.sequencing.parallel import run_batched
     from constellation.core.progress import (
         NullProgress,
@@ -2659,9 +2659,9 @@ def _cmd_transcriptome_align(args: argparse.Namespace) -> int:
     # ── Mode dispatch ────────────────────────────────────────────────
     if args.reference is None and args.reference_dir is None:
         print(
-            "Mode B (de novo clustering) not yet implemented in this "
-            "release; pass --reference <handle> for reference-guided "
-            "gene counting (or --reference-dir <PATH> as an escape hatch).",
+            "error: transcriptome align needs a reference: --reference <handle> "
+            "(or --reference-dir <PATH> as an escape hatch). Clustering without "
+            "one is `transcriptome cluster --mode kmer | em-kmer | em-orf`.",
             file=sys.stderr,
         )
         return 2
@@ -2703,9 +2703,20 @@ def _cmd_transcriptome_align(args: argparse.Namespace) -> int:
     genome_dir = reference / "genome"
     annotation_dir = reference / "annotation"
     if not genome_dir.is_dir() or not annotation_dir.is_dir():
-        raise FileNotFoundError(
-            f"reference must contain genome/ + annotation/ subdirs: {reference}"
+        missing = [d.name for d in (genome_dir, annotation_dir) if not d.is_dir()]
+        print(
+            f"error: transcriptome align needs a reference with a genome and its "
+            f"annotation; {reference_handle or reference} has no "
+            f"{' or '.join(m + '/' for m in missing)}"
+            + (
+                " (a proteome- or cDNA-only install). Name a genome install by its "
+                "qualified handle; `constellation reference list` shows them."
+                if args.reference
+                else "."
+            ),
+            file=sys.stderr,
         )
+        return 1
 
     # Resolve --output-dir to an absolute path before any artifact paths
     # are constructed: manifest.json writes record `outputs.*` as `str(
@@ -2945,7 +2956,7 @@ def _cmd_transcriptome_align(args: argparse.Namespace) -> int:
         from constellation.sequencing.quant.derived_annotation import (
             build_derived_annotation,
         )
-        from constellation.sequencing.annotation.io import save_annotation
+        from constellation.sequencing.reference.annotation_io import save_annotation
 
         block_assignments_path = output_dir / "block_exon_assignments.parquet"
         derived_annotation, _ba_path, exon_psi = build_derived_annotation(
@@ -4591,7 +4602,7 @@ def _cmd_transcriptome_diagnose(args: argparse.Namespace) -> int:
     reference = None
     annotation = None
     if args.reference is not None or args.reference_dir is not None:
-        from constellation.sequencing.annotation.io import load_annotation
+        from constellation.sequencing.reference.annotation_io import load_annotation
         from constellation.sequencing.reference.io import load_genome_reference
 
         ref_path, _ref_handle, _ref_assembly = _resolve_reference_args(
@@ -4854,12 +4865,29 @@ def _build_reference_parser(subs) -> None:
 
     p_imp = ref_subs.add_parser(
         "import",
-        help="Import local FASTA (+ optional GFF3) into ParquetDir bundles",
+        help=(
+            "Import local files into ParquetDir bundles or the reference cache: "
+            "a genome FASTA (+ optional GFF3), a protein FASTA and/or a cDNA FASTA"
+        ),
     )
     p_imp.add_argument(
         "--fasta",
-        required=True,
-        help="genome FASTA path (gzip-aware via .gz suffix)",
+        default=None,
+        help=(
+            "genome FASTA path (gzip-aware via .gz suffix); optional when "
+            "--protein or --cdna is given (a proteome- or transcriptome-only "
+            "reference, e.g. a de novo one)"
+        ),
+    )
+    p_imp.add_argument(
+        "--protein",
+        default=None,
+        help="protein FASTA, stored as protein.faa (with --to-cache)",
+    )
+    p_imp.add_argument(
+        "--cdna",
+        default=None,
+        help="cDNA / transcript FASTA, stored as cdna.fna (with --to-cache)",
     )
     p_imp.add_argument(
         "--gff3",
@@ -4879,7 +4907,7 @@ def _build_reference_parser(subs) -> None:
         action="store_true",
         help=(
             "write into the per-user reference cache; requires --handle "
-            "<organism_slug>@local-<YYYYMMDD>"
+            "<organism_slug>@local_import-<YYYYMMDD>"
         ),
     )
     p_imp.add_argument(
@@ -4887,7 +4915,7 @@ def _build_reference_parser(subs) -> None:
         default=None,
         help=(
             "handle for cache writes; required when --to-cache. Example: "
-            "'pichia_pastoris@local-20260516'"
+            "'pichia_pastoris@local_import-20260516'"
         ),
     )
     p_imp.set_defaults(func=_cmd_reference_import)
@@ -5016,8 +5044,8 @@ def _build_reference_parser(subs) -> None:
     p_link = ref_subs.add_parser(
         "link",
         help=(
-            "Create <analysis>/genome and <analysis>/annotation symlinks "
-            "pointing into the reference cache"
+            "Create <analysis>/{genome,annotation,protein.faa,cdna.fna} symlinks "
+            "pointing into the reference cache, for whichever the install holds"
         ),
     )
     p_link.add_argument("handle", help="handle to link (e.g. 'homo_sapiens')")
@@ -5581,7 +5609,7 @@ def _cmd_genome_scaffold(args: argparse.Namespace) -> int:
     import sys
     from pathlib import Path
 
-    from constellation.sequencing.annotation.busco import BuscoRunner
+    from constellation.sequencing.assembly.busco import BuscoRunner
     from constellation.sequencing.assembly.diagnostics import generate_assembly_report
     from constellation.sequencing.assembly.io import load_assembly, save_assembly
     from constellation.sequencing.assembly.ragtag import RagTagRunner
@@ -5636,7 +5664,7 @@ def _cmd_genome_polish(args: argparse.Namespace) -> int:
     import sys
     from pathlib import Path
 
-    from constellation.sequencing.annotation.busco import BuscoRunner
+    from constellation.sequencing.assembly.busco import BuscoRunner
     from constellation.sequencing.assembly.diagnostics import generate_assembly_report
     from constellation.sequencing.assembly.io import load_assembly, save_assembly
     from constellation.sequencing.assembly.manifest import read_manifest_dir
@@ -5801,19 +5829,23 @@ def _resolve_reference_args(
 
 
 def _cmd_reference_import(args: argparse.Namespace) -> int:
-    """Local FASTA (+ optional GFF3) → ParquetDir bundles."""
+    """Local files → ParquetDir bundles and/or a reference-cache install.
+
+    A genome FASTA (+ optional GFF3), a protein FASTA and a cDNA FASTA, in
+    any combination with at least one. ``--to-cache`` installs them the way
+    ``reference fetch`` installs downloads (``install_local_release``):
+    staged and renamed into place under the fetch lock, ``[contents]``
+    saying what is there, and the organism's ``current`` / default moved
+    by the same rule.
+    """
     import sys
     from pathlib import Path
 
-    from constellation.sequencing.annotation.io import save_annotation
     from constellation.sequencing.readers.fastx import read_fasta_genome
     from constellation.sequencing.readers.gff import read_gff3
-    from constellation.sequencing.reference.handle import (
-        cache_root,
-        parse_handle,
-        update_current_pointer,
-        write_meta_toml,
-    )
+    from constellation.sequencing.reference.annotation_io import save_annotation
+    from constellation.sequencing.reference.fetch import install_local_release
+    from constellation.sequencing.reference.handle import parse_handle
     from constellation.sequencing.reference.io import save_genome_reference
 
     if not args.to_cache and not args.output_dir:
@@ -5822,89 +5854,107 @@ def _cmd_reference_import(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 2
-    if args.to_cache and not args.handle:
+    if not (args.fasta or args.protein or args.cdna):
         print(
-            "error: --to-cache requires --handle "
-            "<organism_slug>@local-<YYYYMMDD>",
+            "error: give at least one of --fasta (a genome), --protein or --cdna",
             file=sys.stderr,
         )
         return 2
+    if args.gff3 and not args.fasta:
+        print("error: --gff3 annotates a genome; it needs --fasta", file=sys.stderr)
+        return 2
+    for flag, value in (("--fasta", args.fasta), ("--gff3", args.gff3),
+                        ("--protein", args.protein), ("--cdna", args.cdna)):
+        if value and not Path(value).is_file():
+            print(f"error: {flag} {value}: no such file", file=sys.stderr)
+            return 2
+    if (args.protein or args.cdna) and not args.to_cache:
+        print(
+            "error: --protein / --cdna are stored only in the reference cache; "
+            "add --to-cache",
+            file=sys.stderr,
+        )
+        return 2
+    handle = None
+    if args.to_cache:
+        if not args.handle:
+            print(
+                "error: --to-cache requires --handle "
+                "<organism_slug>@local_import-<YYYYMMDD>",
+                file=sys.stderr,
+            )
+            return 2
+        try:
+            handle = parse_handle(args.handle)
+        except ValueError as exc:
+            print(f"error: --handle {args.handle!r}: {exc}", file=sys.stderr)
+            return 2
+        if not handle.is_qualified():
+            print(
+                f"error: --handle must be fully qualified "
+                f"(<organism>@local_import-<YYYYMMDD>); got {args.handle!r}",
+                file=sys.stderr,
+            )
+            return 2
 
-    genome = read_fasta_genome(args.fasta)
-
+    genome = read_fasta_genome(args.fasta) if args.fasta else None
+    annotation = None
     if args.gff3:
         contig_name_to_id = {
-            row["name"]: row["contig_id"]
-            for row in genome.contigs.to_pylist()
+            row["name"]: row["contig_id"] for row in genome.contigs.to_pylist()
         }
         annotation = read_gff3(args.gff3, contig_name_to_id=contig_name_to_id)
         annotation.validate_against(genome)
-    else:
-        annotation = None
 
-    if args.output_dir:
+    if args.output_dir and genome is not None:
         out = Path(args.output_dir)
         out.mkdir(parents=True, exist_ok=True)
         save_genome_reference(genome, out / "genome")
         if annotation is not None:
             save_annotation(annotation, out / "annotation")
 
-    if args.to_cache:
-        handle = parse_handle(args.handle)
-        if not handle.is_qualified():
-            print(
-                f"error: --handle must be fully qualified "
-                f"(<organism>@local-<YYYYMMDD>); got {args.handle!r}",
-                file=sys.stderr,
+    if handle is not None:
+        urls = {
+            kind: {"url": f"file://{Path(value).resolve()}"}
+            for kind, value in (("fasta", args.fasta), ("gff3", args.gff3),
+                                ("protein", args.protein), ("cdna", args.cdna))
+            if value
+        }
+        try:
+            install_local_release(
+                handle,
+                genome=genome,
+                annotation=annotation,
+                protein_fasta=Path(args.protein) if args.protein else None,
+                cdna_fasta=Path(args.cdna) if args.cdna else None,
+                urls=urls,
             )
-            return 2
-        if handle.source != "local_import":
-            # Permit "local-<date>" as syntactic sugar for the user; the
-            # handle-parser still validates it.
-            pass
-        release_dir = cache_root() / handle.organism / handle.release_slug()
-        if release_dir.exists():
+        except FileExistsError as exc:
             print(
-                f"error: cache entry already exists: {release_dir}. "
-                f"Pass a different --handle date or delete the existing entry.",
+                f"error: {exc}. Pass a different --handle date or remove the "
+                "existing entry (`constellation reference remove`).",
                 file=sys.stderr,
             )
             return 1
-        release_dir.mkdir(parents=True)
-        save_genome_reference(genome, release_dir / "genome")
-        if annotation is not None:
-            save_annotation(annotation, release_dir / "annotation")
-        write_meta_toml(
-            release_dir,
-            handle=handle,
-            assembly_accession=None,
-            assembly_name=None,
-            annotation_release=None,
-            constellation_version=__import__("constellation").__version__,
-            urls={
-                "fasta": {"url": f"file://{Path(args.fasta).resolve()}"},
-                **(
-                    {"gff3": {"url": f"file://{Path(args.gff3).resolve()}"}}
-                    if args.gff3
-                    else {}
-                ),
-            },
-            sha256={},
-            source_checksum_verified=False,
-        )
-        update_current_pointer(release_dir.parent, handle.release_slug())
+        except ValueError as exc:
+            # An empty or non-FASTA input: refused before anything is staged.
+            print(f"error: {exc}; nothing was installed", file=sys.stderr)
+            return 2
 
-    n_features = annotation.n_features if annotation else 0
+    parts: list[str] = []
+    if genome is not None:
+        n_features = annotation.n_features if annotation else 0
+        parts.append(f"{genome.n_contigs} contigs ({genome.total_length} bp) + {n_features} features")
+    if args.protein:
+        parts.append(f"{_count_fasta_records(Path(args.protein)):,} proteins")
+    if args.cdna:
+        parts.append(f"{_count_fasta_records(Path(args.cdna)):,} cDNA sequences")
     destinations: list[str] = []
-    if args.output_dir:
+    if args.output_dir and genome is not None:
         destinations.append(str(Path(args.output_dir)))
-    if args.to_cache:
-        destinations.append(f"cache:{args.handle}")
-    print(
-        f"imported {genome.n_contigs} contigs ({genome.total_length} bp) + "
-        f"{n_features} features → {', '.join(destinations)}",
-        flush=True,
-    )
+    if handle is not None:
+        destinations.append(f"cache:{handle}")
+    print(f"imported {', '.join(parts)} → {', '.join(destinations)}", flush=True)
     return 0
 
 
@@ -5921,16 +5971,26 @@ def _cmd_reference_fetch(args: argparse.Namespace) -> int:
         )
         return 2
 
-    result = fetch_reference(
-        args.spec,
-        output_dir=args.output_dir,
-        release=args.release,
-        source=args.source,
-        timeout=args.timeout,
-        use_cache=not args.no_cache,
-        verify_source_checksums=not args.no_verify_checksums,
-        force=args.force,
-    )
+    import urllib.error
+
+    try:
+        result = fetch_reference(
+            args.spec,
+            output_dir=args.output_dir,
+            release=args.release,
+            source=args.source,
+            timeout=args.timeout,
+            use_cache=not args.no_cache,
+            verify_source_checksums=not args.no_verify_checksums,
+            force=args.force,
+        )
+    except (ValueError, LookupError, FileNotFoundError, urllib.error.URLError, TimeoutError) as exc:
+        # An unknown species, a catalog not yet downloaded, a spec no source
+        # recognises, an unreachable server: a message, not a traceback.
+        # (KeyError.__str__ is its argument's repr, hence args[0].)
+        text = exc.args[0] if isinstance(exc, KeyError) and exc.args else exc
+        print(f"error: reference fetch {args.spec!r}: {text}", file=sys.stderr)
+        return 1
     destinations: list[str] = []
     if result.cache_path is not None:
         prefix = "cache (cached)" if result.skipped_cache else "cache"
@@ -6446,10 +6506,17 @@ def _cmd_reference_link(args: argparse.Namespace) -> int:
 
     target_root = Path(args.into).expanduser().resolve()
     target_root.mkdir(parents=True, exist_ok=True)
-    sources = [release_dir / "genome", release_dir / "annotation"]
+    # Whatever the install holds: a proteome- or cDNA-only install has no
+    # genome/ or annotation/.
+    sources = [
+        release_dir / name
+        for name in ("genome", "annotation", "protein.faa", "cdna.fna")
+        if (release_dir / name).exists()
+    ]
+    if not sources:
+        print(f"error: {args.handle} at {release_dir} holds nothing to link", file=sys.stderr)
+        return 1
     for src in sources:
-        if not src.is_dir():
-            continue
         dst = target_root / src.name
         if dst.exists() or dst.is_symlink():
             if not args.force:
@@ -6812,7 +6879,7 @@ def _cmd_reference_summary(args: argparse.Namespace) -> int:
     from collections import Counter
     from pathlib import Path
 
-    from constellation.sequencing.annotation.io import load_annotation
+    from constellation.sequencing.reference.annotation_io import load_annotation
     from constellation.sequencing.reference.handle import read_meta_toml
     from constellation.sequencing.reference.io import load_genome_reference
 
@@ -6838,11 +6905,35 @@ def _cmd_reference_summary(args: argparse.Namespace) -> int:
                 continue
             print(f"{key}: {value}")
     genome_dir = root / "genome" if (root / "genome").is_dir() else root
-    genome = load_genome_reference(genome_dir)
-    print(
-        f"GenomeReference: {genome.n_contigs} contig(s), "
-        f"{genome.total_length} bp total"
+    declared = _declared_contents(root)
+    damaged = False
+    genome_declared = (
+        declared.get("has_genome", False) if declared is not None
+        else (genome_dir / "contigs.parquet").exists()
     )
+    if genome_declared:
+        try:
+            genome = load_genome_reference(genome_dir)
+            print(
+                f"GenomeReference: {genome.n_contigs} contig(s), "
+                f"{genome.total_length} bp total"
+            )
+        except Exception as exc:  # noqa: BLE001 — reported, not raised
+            damaged = True
+            print(
+                f"GenomeReference: DAMAGED — declared but unreadable ({type(exc).__name__}); "
+                "run `constellation reference validate`"
+            )
+    else:
+        print("GenomeReference: (none — a proteome- or cDNA-only install)")
+    if declared is not None:
+        for name, key, where, _digest in _REFERENCE_COMPONENTS[1:]:
+            if declared.get(key) and not (root / where).exists():
+                damaged = True
+                print(f"{where}: DAMAGED — declared in [contents] but missing")
+    for name, label in (("protein.faa", "proteins"), ("cdna.fna", "cDNA sequences")):
+        if (root / name).is_file():
+            print(f"{name}: {_count_fasta_records(root / name):,} {label}")
 
     annotation_dir = root / "annotation"
     if annotation_dir.is_dir():
@@ -6855,29 +6946,126 @@ def _cmd_reference_summary(args: argparse.Namespace) -> int:
         # would yield non-empty output.
         if "exon" in type_counts and ("mRNA" in type_counts or "transcript" in type_counts):
             print("  → TranscriptReference.from_annotation is viable")
-    else:
+    elif genome_declared:
         print("Annotation: (none — only genome was imported/fetched)")
-    return 0
+    return 1 if damaged else 0
+
+
+#: What an install can hold: its ``[contents]`` key, where it lives, and
+#: its digest key in ``[sha256]`` when it is a stored FASTA.
+_REFERENCE_COMPONENTS = (
+    ("genome", "has_genome", "genome", None),
+    ("annotation", "has_annotation", "annotation", None),
+    ("proteome", "has_proteome", "protein.faa", "stored_protein_faa"),
+    ("cdna", "has_cdna", "cdna.fna", "stored_cdna_fna"),
+)
+
+
+def _declared_contents(root: "Path") -> "dict[str, bool] | None":
+    """The install's own ``[contents]`` block, or ``None`` when it has none
+    (a bare bundle directory, or a ``meta.toml`` from before the block,
+    whose contents ``read_meta_toml`` would only infer from the disk)."""
+    import tomllib
+
+    meta_path = root / "meta.toml"
+    if not meta_path.is_file():
+        return None
+    try:
+        raw = tomllib.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError):
+        return None
+    contents = raw.get("contents")
+    return {k: bool(v) for k, v in contents.items()} if isinstance(contents, dict) else None
 
 
 def _cmd_reference_validate(args: argparse.Namespace) -> int:
-    """Load + run validate() + validate_against on a reference bundle."""
+    """Check a reference bundle against what it says it holds.
+
+    An install's ``[contents]`` is the authority: a component declared there
+    must be present and sound — the genome loads and passes its invariants,
+    the annotation's foreign keys close into the genome, each stored FASTA
+    holds records and matches the sha256 recorded when it was installed — and
+    a component it declares absent must not be there. A declared component
+    that is missing or unreadable is a damaged install, not an absent one.
+    Without a ``[contents]`` block (a bare bundle directory, an install from
+    before the block) what is on disk is checked.
+    """
+    import hashlib
+    import sys
     from pathlib import Path
 
-    from constellation.sequencing.annotation.io import load_annotation
+    from constellation.sequencing.reference.annotation_io import load_annotation
+    from constellation.sequencing.reference.handle import read_meta_toml
     from constellation.sequencing.reference.io import load_genome_reference
 
     root, _ = _resolve_reference_argument(args.ref_dir)
     root = Path(root)
-    genome_dir = root / "genome" if (root / "genome").is_dir() else root
-    genome = load_genome_reference(genome_dir)
-    print(f"  genome: {genome.n_contigs} contigs ok")
+    declared = _declared_contents(root)
+    recorded = (read_meta_toml(root) or {}).get("sha256", {})
+    failures: list[str] = []
 
-    annotation_dir = root / "annotation"
-    if annotation_dir.is_dir():
-        annotation = load_annotation(annotation_dir)
-        annotation.validate_against(genome)
-        print(f"  annotation: {annotation.n_features} features, FK closure ok")
+    def located(name: str, where: str) -> "Path | None":
+        if name == "genome":
+            if (root / "genome").is_dir():
+                return root / "genome"
+            return root if (root / "contigs.parquet").exists() else None
+        path = root / where
+        return path if path.exists() else None
+
+    genome = None
+    for name, key, where, digest_key in _REFERENCE_COMPONENTS:
+        path = located(name, where)
+        wanted = declared.get(key, False) if declared is not None else path is not None
+        if not wanted:
+            if path is not None:
+                failures.append(
+                    f"{name}: {path} is present but [contents] {key} = false"
+                )
+            else:
+                print(f"  {name}: not part of this install")
+            continue
+        if path is None:
+            failures.append(f"{name}: declared in [contents] but {root / where} is missing")
+            continue
+        try:
+            if name == "genome":
+                genome = load_genome_reference(path)
+                print(f"  genome: {genome.n_contigs} contigs ok")
+            elif name == "annotation":
+                annotation = load_annotation(path)
+                if genome is None:
+                    failures.append("annotation: no genome to check its foreign keys against")
+                    continue
+                annotation.validate_against(genome)
+                print(f"  annotation: {annotation.n_features} features, FK closure ok")
+            else:
+                n = _count_fasta_records(path)
+                if n == 0:
+                    failures.append(f"{name}: {path.name} holds no FASTA records")
+                    continue
+                want = recorded.get(digest_key)
+                if want is None:
+                    print(f"  {name}: {n:,} records (no stored digest to check; installed before 2026-12-01)")
+                    continue
+                h = hashlib.sha256()
+                with path.open("rb") as fh:
+                    for block in iter(lambda: fh.read(1 << 20), b""):
+                        h.update(block)
+                if h.hexdigest() != want:
+                    failures.append(f"{name}: {path.name} sha256 differs from the one recorded at install")
+                else:
+                    print(f"  {name}: {n:,} records, sha256 ok")
+        except Exception as exc:  # noqa: BLE001 — any load failure is damage, reported
+            failures.append(f"{name}: cannot be read ({type(exc).__name__}: {exc})")
+
+    if declared is None and genome is None and not any(
+        located(n, w) for n, _k, w, _d in _REFERENCE_COMPONENTS
+    ):
+        failures.append(f"nothing to validate at {root}")
+    for failure in failures:
+        print(f"  FAILED: {failure}", file=sys.stderr)
+    if failures:
+        return 1
     print("validation passed", flush=True)
     return 0
 

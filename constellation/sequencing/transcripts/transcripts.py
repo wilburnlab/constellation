@@ -31,7 +31,7 @@ import pyarrow.compute as pc
 
 from constellation.core.io.schemas import cast_to_schema
 from constellation.core.sequence.nucleic import reverse_complement
-from constellation.sequencing.annotation.annotation import Annotation
+from constellation.sequencing.reference.annotation import Annotation
 from constellation.sequencing.reference.reference import GenomeReference
 from constellation.sequencing.schemas.reference import TRANSCRIPT_TABLE
 

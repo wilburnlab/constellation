@@ -58,7 +58,7 @@ from typing import Mapping
 
 import pyarrow as pa
 
-from constellation.massspec.annotation._grammar import (
+from constellation.massspec.notation._grammar import (
     RE_ADDUCT,
     RE_ANALYTE_PREFIX,
     RE_CHARGE,

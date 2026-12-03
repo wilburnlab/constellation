@@ -35,12 +35,12 @@ from typing import Literal
 
 from constellation.core.sequence.proforma import Peptidoform
 from constellation.core.chem.modifications import UNIMOD, ModVocab
-from constellation.massspec.annotation import parse_mzpaf
-from constellation.massspec.annotation.mzpaf import (
+from constellation.massspec.notation import parse_mzpaf
+from constellation.massspec.notation.mzpaf import (
     MzPAFError,
     NeutralLoss,
 )
-from constellation.massspec.annotation._grammar import IonClass
+from constellation.massspec.notation._grammar import IonClass
 from constellation.massspec.peptide.ions import IonType, bond_position, fragment_ladder
 from constellation.massspec.peptide.neutral_losses import LOSS_REGISTRY
 

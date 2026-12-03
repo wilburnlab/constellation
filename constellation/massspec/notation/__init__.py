@@ -1,4 +1,5 @@
-"""Annotation and identifier types for mass-spectrometry data.
+"""Notations for mass-spectrometry data: how a peak's annotation and a
+spectrum's identity are written as strings.
 
 This package holds peak-level annotations (mzPAF) and spectrum-level
 identifiers (USI) — both are HUPO-PSI standards that reference
@@ -32,7 +33,7 @@ Public API:
 
 from __future__ import annotations
 
-from constellation.massspec.annotation.mzpaf import (
+from constellation.massspec.notation.mzpaf import (
     Annotation,
     MzPAFError,
     MzPAFSyntaxError,
@@ -42,7 +43,7 @@ from constellation.massspec.annotation.mzpaf import (
     fragment_table_to_mzpaf,
     parse_mzpaf,
 )
-from constellation.massspec.annotation.usi import (
+from constellation.massspec.notation.usi import (
     USI,
     USIError,
     USISyntaxError,

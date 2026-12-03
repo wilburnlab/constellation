@@ -271,7 +271,7 @@ def _annotation_with_genes(
 ):
     """Build an Annotation with the supplied gene specs (all on contig_id=0,
     strand '+')."""
-    from constellation.sequencing.annotation.annotation import Annotation
+    from constellation.sequencing.reference.annotation import Annotation
     from constellation.sequencing.schemas.reference import FEATURE_TABLE
     rows = []
     for fid, cid, start, end in gene_specs:

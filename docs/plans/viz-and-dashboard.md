@@ -481,7 +481,7 @@ A curated overlay (`introspect/curated.json`) marks specific args with richer me
 - [constellation/sequencing/quant/derived_annotation.py](constellation/sequencing/quant/derived_annotation.py) — emits derived FEATURE_TABLE consumed by `gene_annotation` fallback path
 - [constellation/sequencing/transcriptome/cluster_genome.py](constellation/sequencing/transcriptome/cluster_genome.py) — emits TRANSCRIPT_CLUSTER_TABLE / CLUSTER_MEMBERSHIP_TABLE consumed by `cluster_pileup` kernel
 - [constellation/sequencing/reference/io.py](constellation/sequencing/reference/io.py) — `load_genome_reference` for the `reference_sequence` kernel
-- [constellation/sequencing/annotation/io.py](constellation/sequencing/annotation/io.py) — `load_annotation` for the `gene_annotation` kernel
+- [constellation/sequencing/reference/annotation_io.py](constellation/sequencing/reference/annotation_io.py) — `load_annotation` for the `gene_annotation` kernel
 - [constellation/core/io/](constellation/core/io/) — Arrow schema registry; reuse for schema discovery and validation
 - [constellation/thirdparty/registry.py](constellation/thirdparty/registry.py) — registration pattern to mirror in `viz/tracks/__init__.py`
 

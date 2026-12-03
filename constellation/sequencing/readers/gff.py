@@ -30,7 +30,7 @@ import pyarrow as pa
 
 from constellation.core.io.readers import RawReader, ReadResult, register_reader
 from constellation.core.io.text import open_text
-from constellation.sequencing.annotation.annotation import Annotation
+from constellation.sequencing.reference.annotation import Annotation
 from constellation.sequencing.reference.reference import GenomeReference
 
 _PHASE = "Phase 2 (readers/gff RawReader subclass)"

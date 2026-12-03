@@ -34,7 +34,7 @@ from typing import Literal
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from constellation.sequencing.annotation.annotation import Annotation
+from constellation.sequencing.reference.annotation import Annotation
 from constellation.sequencing.reference.reference import GenomeReference
 from constellation.sequencing.samples import Samples
 

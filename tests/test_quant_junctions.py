@@ -16,7 +16,7 @@ from __future__ import annotations
 import pyarrow as pa
 import pytest
 
-from constellation.sequencing.annotation.annotation import Annotation
+from constellation.sequencing.reference.annotation import Annotation
 from constellation.sequencing.quant.junctions import aggregate_junctions
 from constellation.sequencing.reference.reference import GenomeReference
 from constellation.sequencing.schemas.alignment import (

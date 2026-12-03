@@ -1,11 +1,11 @@
-"""Tests for constellation.massspec.annotation.mzpaf — mzPAF v1.0 parser/formatter."""
+"""Tests for constellation.massspec.notation.mzpaf — mzPAF v1.0 parser/formatter."""
 
 from __future__ import annotations
 
 import pyarrow as pa
 import pytest
 
-from constellation.massspec.annotation import (
+from constellation.massspec.notation import (
     MzPAFSyntaxError,
     PeakAnnotation,
     format_mzpaf,
@@ -13,7 +13,7 @@ from constellation.massspec.annotation import (
     fragment_table_to_mzpaf,
     parse_mzpaf,
 )
-from constellation.massspec.annotation._grammar import IonClass, MassErrorUnit
+from constellation.massspec.notation._grammar import IonClass, MassErrorUnit
 
 
 # ──────────────────────────────────────────────────────────────────────

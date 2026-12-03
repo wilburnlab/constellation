@@ -8,7 +8,7 @@ a ``GenomeReference`` so downstream alignment / quant code is uniform
 across external-ref and de-novo-ref workflows. Annotation features
 (genes, repeats, telomeres) are produced separately by downstream
 BUSCO / RepeatMasker / telomere passes and live in their own
-:class:`sequencing.annotation.Annotation` container that pairs with the
+:class:`sequencing.reference.Annotation` container that pairs with the
 GenomeReference.
 
 Tables:
