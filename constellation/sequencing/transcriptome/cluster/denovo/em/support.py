@@ -34,6 +34,7 @@ from constellation.sequencing.transcriptome.cluster.denovo.em.replay import (
     ClusterReplay,
     ReplayError,
     TemplateReplay,
+    index_round,
 )
 # The wire lives with the atlas, outside the EM; re-exported here, where it was.
 from constellation.sequencing.transcriptome.atlas.wire import (  # noqa: F401
@@ -265,6 +266,29 @@ def _with_folded(src, replay):
             "its frame"
         ]
     return src
+
+
+def _historical_record(src, read_rows: np.ndarray, source_node: np.ndarray):
+    """``(mstep_sampled, mstep_folded, mstep_margin)`` from the round's record
+    for reads whose own round node is ``source_node`` (-1 unknown)."""
+    from constellation.sequencing.transcriptome.cluster.denovo.em.refine import (
+        template_id_for,
+    )
+    from constellation.sequencing.transcriptome.cluster.denovo.em.round_io import (
+        mstep_read_record,
+    )
+
+    r = int(src.record_round)
+    rd = Path(src.run_dir) / "rounds" / f"r{r:02d}"
+    index = index_round(rd)
+    base = int(template_id_for(r + 1, 0))
+    node = np.asarray(source_node, dtype=np.int64)
+    row = node - base
+    ok = (node >= base) & (row < index.node_parent.size)
+    at = np.clip(row, 0, max(index.node_parent.size - 1, 0))
+    parent = np.where(ok, index.node_parent[at], -1)
+    sampled, folded, margin = mstep_read_record(rd, read_rows, parent)
+    return pa.array(sampled == 1, mask=sampled < 0), folded, margin
 
 
 def support_tables(replay, *, node: int | None = None, space: str = "consensus"):
@@ -519,6 +543,20 @@ def support_tables(replay, *, node: int | None = None, space: str = "consensus")
     # The M-step's own reads say whether they were sampled; a read the merge
     # or the fold added was never in this node's M-step.
     own = role == ROLE_OWN
+    mstep_sampled = pa.array(sampled, mask=~own)
+    mstep_folded = (
+        pa.array(folded, pa.bool_()) if folded is not None else pa.nulls(n, pa.bool_())
+    )
+    mstep_margin = (
+        pa.array(margin, pa.float32()) if margin is not None else pa.nulls(n, pa.float32())
+    )
+    if src.internals is None and src.run_dir is not None:
+        # A rebuilt survivor: which reads aligned is the REBUILD's sample (its
+        # own member cap), not the M-step's. The historical record is the
+        # round's, under the template each read's own node came from.
+        mstep_sampled, mstep_folded, mstep_margin = _historical_record(
+            src, src.read_row[reads_sel], source_node
+        )
     reads = pa.table(
         {
             "idx": pa.array(np.arange(n, dtype=np.int32)),
@@ -548,13 +586,9 @@ def support_tables(replay, *, node: int | None = None, space: str = "consensus")
             "runner_up_template_id": _disp("runner_up_template_id", pa.int64()),
             "runner_up_identity": _disp("runner_up_identity", pa.float32()),
             "runner_up_logl_gap": _disp("runner_up_logl_gap", pa.float32()),
-            "mstep_sampled": pa.array(sampled, mask=~own),
-            "mstep_folded": pa.array(folded, pa.bool_())
-            if folded is not None
-            else pa.nulls(n, pa.bool_()),
-            "mstep_margin": pa.array(margin, pa.float32())
-            if margin is not None
-            else pa.nulls(n, pa.float32()),
+            "mstep_sampled": mstep_sampled,
+            "mstep_folded": mstep_folded,
+            "mstep_margin": mstep_margin,
         },
         schema=READS_SCHEMA,
     )

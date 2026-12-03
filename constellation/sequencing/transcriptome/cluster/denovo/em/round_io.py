@@ -30,6 +30,7 @@ from pathlib import Path
 
 import numpy as np
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.dataset as pa_ds
 import pyarrow.parquet as pq
 
@@ -269,6 +270,58 @@ def read_round_membership(rd: Path) -> pa.Table:
             f"records {want}"
         )
     return table
+
+
+def mstep_read_record(
+    rd: Path, read_rows: np.ndarray, parent_template_ids: np.ndarray
+) -> tuple[np.ndarray, pa.Array, pa.Array]:
+    """What a round's M-step recorded of each read, given the template it
+    refined the read under: ``(sampled, folded, margin)``.
+
+    ``sampled`` is int8, 1 when the read voted in that template's PWM, 0 when
+    it did not and -1 when the record does not say. Per read where the
+    template had a multi-pattern signature (``mstep/reads``); else by the
+    whole template (``mstep/templates``: every member voted, or none did);
+    unknown for a capped template the per-read record does not cover. This is
+    the historical record, never a later sample (a final rebuild's own cap).
+    """
+    rows = np.asarray(read_rows, dtype=np.int64)
+    parent = np.asarray(parent_template_ids, dtype=np.int64)
+    n = rows.size
+    sampled = np.full(n, -1, dtype=np.int8)
+    folded = pa.nulls(n, pa.bool_())
+    margin = pa.nulls(n, pa.float32())
+    rec = read_round_templates(rd)
+    if rec is not None and rec.num_rows and n:
+        rt = rec.column("template_id").to_numpy().astype(np.int64)
+        order = np.argsort(rt)
+        rt = rt[order]
+        used = rec.column("n_members_used").to_numpy().astype(np.int64)[order]
+        assigned = rec.column("n_assigned").to_numpy().astype(np.int64)[order]
+        k = np.minimum(np.searchsorted(rt, parent), rt.size - 1)
+        known = rt[k] == parent
+        sampled[known & (used[k] >= assigned[k])] = 1
+        sampled[known & (used[k] == 0)] = 0
+    reads = read_round_reads(rd)
+    if reads is not None and reads.num_rows and n:
+        reads = reads.sort_by("read_row")
+        rr = reads.column("read_row").to_numpy().astype(np.int64)
+        k = np.minimum(np.searchsorted(rr, rows), rr.size - 1)
+        hit = rr[k] == rows
+        sampled[hit] = (
+            reads.column("sampled")
+            .to_numpy(zero_copy_only=False)[k[hit]]
+            .astype(np.int8)
+        )
+
+        def gather(column: str, typ) -> pa.Array:
+            values = reads.column(column).take(pa.array(np.where(hit, k, 0))).cast(typ)
+            got = pc.if_else(pa.array(hit), values, pa.nulls(n, typ))
+            return got.combine_chunks() if isinstance(got, pa.ChunkedArray) else got
+
+        folded = gather("folded", pa.bool_())
+        margin = gather("margin", pa.float32())
+    return sampled, folded, margin
 
 
 #: The final stage's parameters, written in the last round's directory when

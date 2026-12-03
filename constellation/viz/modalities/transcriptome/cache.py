@@ -248,14 +248,20 @@ def atlas_revision(atlas_dir: Path) -> Path | None:
     return resolve_current(atlas_dir)
 
 
-def atlas_handle(atlas_dir: Path):
-    """The open handle of the revision ``atlas_dir`` serves now (opened once
-    per revision and kept; its index and store load on first use)."""
+def atlas_handle(atlas_dir: Path, revision: str | None = None):
+    """The open handle of the revision ``atlas_dir`` serves now — or of
+    ``revision``, which pins every request of one view to the revision its
+    summary came from (a revision published between two of them must not mix
+    into the view). Opened once per revision and kept; its index and store
+    load on first use."""
     from constellation.sequencing.transcriptome.atlas.read import AtlasError, open_atlas
 
-    rev = atlas_revision(atlas_dir)
-    if rev is None:
-        raise AtlasError(f"{atlas_dir}: no published revision")
+    if revision is None:
+        rev = atlas_revision(atlas_dir)
+        if rev is None:
+            raise AtlasError(f"{atlas_dir}: no published revision")
+    else:
+        rev = revision_dir_named(atlas_dir, revision)
     key = str(rev.resolve())
     with _ATLAS_LOCK:
         got = _ATLASES.get(key)
@@ -269,6 +275,30 @@ def atlas_handle(atlas_dir: Path):
         while len(_ATLASES) > _MAX_ATLASES:
             _ATLASES.popitem(last=False)
     return handle
+
+
+def revision_dir_named(atlas_dir: Path, revision: str) -> Path:
+    """The directory of revision ``revision`` of an atlas source (an atlas
+    directory, or one pinned revision), or ``AtlasError`` when it is not
+    there (pruned since, or never one of this atlas's)."""
+    import re
+
+    from constellation.sequencing.transcriptome.atlas.read import AtlasError
+
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", revision or ""):
+        raise AtlasError(f"not a revision name: {revision!r}")
+    atlas_dir = Path(atlas_dir)
+    pinned = atlas_revision(atlas_dir) if (atlas_dir / "stages").is_dir() else None
+    if pinned is not None:
+        candidate = pinned if pinned.name == revision else None
+    else:
+        candidate = atlas_dir / "revisions" / revision
+    if candidate is None or not (candidate / "manifest.json").exists():
+        raise AtlasError(
+            f"revision {revision} is not in {atlas_dir} (pruned since the view was "
+            f"opened?): reopen the cluster"
+        )
+    return candidate
 
 
 def sort_order(handle, table: pa.Table, sort: str, descending: bool):
@@ -310,6 +340,7 @@ __all__ = [
     "atlas_handle",
     "atlas_revision",
     "clear_all",
+    "revision_dir_named",
     "cluster_index_for",
     "run_revision",
     "sort_order",

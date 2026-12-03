@@ -264,7 +264,7 @@ The evidence is a stage of its own (C4 keys it apart from the support), so it ha
 | P2 | Wire v2 (C2), server and frontend, with tests of both sources' meanings. |
 | P3 | Store format and reader (`atlas/schemas.py`, `atlas/store.py`): `SupportStore.open`, `cluster_slice`, `columns` (from the fresh alignments; `hp_run` and `eps` through `variants.context_eps` under the recorded ErrorModel), and `reconstruct(cid, which="aligned"\|"window")`. |
 | P4 | The builder (`em/atlas_build.py`). **Membership:** round r's `mstep/node_membership` → node-order row → `template_id_for` → `replay.cluster_node_map`; asserted equal to `cluster_membership.parquet`. **Per-read facts:** from `assignments/` and `mstep/reads`. **Alignment:** `realign.align_finalist(read, consensus, 0, len, 0, len)` then `judge_placement`, for every member. No member is dropped: each is flagged, or stored unplaced (kind 3). **Blocks:** 65,536 rows in corpus order through `imap_fork`, written into C5's buckets with a validated stamp. **Reduction:** one bucket at a time. Every read's reconstruction is checked before publication. |
-| P5 | Publication (C4) and the CLI: `transcriptome atlas --run DIR [--output-dir] [--demux-dir] [--threads] [--resume] [--progress] [--no-evidence] [--no-fasta] [--verify N] [--prune]`. |
+| P5 | Publication (C4) and the CLI: `transcriptome atlas --run DIR [--output-dir] [--demux-dir] [--threads] [--resume] [--progress] [--no-evidence] [--no-fasta] [--verify all\|N] [--prune]`. |
 | P6 | M-step evidence (C6): a verified build-time `replay_template` of the evidence templates on a fork pool, with the alignment fallback carrying a status per record and per cluster. Rebuilt survivors go through a node-consensus alignment. |
 | P7 | Read API (`atlas/read.py`): `open_atlas` (resolves `CURRENT` once), `atlas_info`, `atlas_index`, `atlas_cluster`, `atlas_support`, `atlas_columns`, `atlas_reads`, `find_in_atlas`, `reads_by_id`, `export_bam`, `AtlasError`. |
 | P8 | Viz server: the atlas as a source kind (`core.manifests.manifest_kind`); one `TxRun` with `run_dir \| None`, `atlas_rev \| None` and its capabilities; `source=auto\|store\|replay`; handles keyed by revision; a sort-permutation cache; store requests bypass the replay executor. **Search budgets:** id and read-id through the index (≤ 100 ms); a protein substring scans the memory-mapped protein column (≤ 1 s, measured; if missed, a k-mer index becomes a PR4 item). |
@@ -433,7 +433,8 @@ Also reported:
 | PR1 | P7: the read API | `07f789b` |
 | PR1 | P8: the viz server | `3b98b9d` |
 | PR1 | P9: Explore · Inspect | `f056c24` |
-| PR1 | P10: documentation, real data | this commit (measurements below) |
+| PR1 | P10: documentation, real data | `f765934` (measurements below) |
+| PR1 | Codex's review of the branch (2026-12-03): seven findings, all fixed with a test that fails before | a view's tables pinned to its summary's revision; the floor judged at full precision (9 of em_261116's 1,287 below-floor flags were reads at exactly 0.97; `BUILD_VERSION` 2 rebuilds an older store); a rebuilt replay's `mstep_sampled` from the round's record, unknown where it does not say; BAM CIGARs in one pass per cluster; a run without compact evidence builds an empty evidence stage; a resume keeps every finished stage and the aligned blocks until publication; `--verify all\|N` honoured on an up-to-date atlas (and a store handle keyed by every file of the store) |
 | PR0 | 1–6 | merged as #120 (2026-12-03): five phase commits and one for Codex's five findings |
 
 ### P4–P10 measurements (em_261116, ext4, 6 workers of this 12-core workstation, 2026-12-03)

@@ -1637,3 +1637,248 @@ def test_export_bam_holds_every_member_aligned_to_its_consensus(atlas, tmp_path)
                     t += length
             assert q == rec.query_alignment_end and t == rec.reference_end
     assert n == a.store.n_reads
+
+
+# ── Codex's review of PR1 (2026-12-03) ────────────────────────────────
+
+
+def test_the_floor_is_judged_at_full_precision(run, tmp_path):
+    """A floor of 0.97 narrowed to float32 is 0.9700000286: a read matching
+    exactly 97 of 100 bases was refused. The floor reaches the judgement as
+    the run's own value; only the stored copy is narrowed."""
+    from constellation.sequencing.transcriptome.atlas import wire
+    from constellation.sequencing.transcriptome.cluster.denovo.em.atlas_build import (
+        align_members,
+        build_support,
+    )
+
+    _demux, run_dir = run
+    build_support(run_dir, tmp_path / "support", work_dir=tmp_path / "work", keep_work=True, verify=0)
+    facts = pa.ipc.open_file(pa.memory_map(str(tmp_path / "work" / "facts.arrow"))).read_all()
+    assert facts.schema.field("floor").type == pa.float64()
+    assert set(facts.column("floor").to_pylist()) == {0.97}
+
+    rng = np.random.default_rng(5)
+    cons = "".join(rng.choice(list("ACGT"), 100))
+    read = list(cons)
+    for at in (30, 50, 70):
+        read[at] = "A" if read[at] != "A" else "C"
+    read = "".join(read).encode()
+    a = align_members([read], [cons.encode()], np.array([0.97]), end_tolerance=30)
+    assert a.n_match[0] == 97 and a.aln_len[0] == 100
+    assert a.placement[0] & wire.BELOW_FLOOR == 0
+    narrowed = align_members(
+        [read], [cons.encode()], np.array([0.97], np.float32).astype(np.float64), end_tolerance=30
+    )
+    assert narrowed.placement[0] & wire.BELOW_FLOOR  # what the float32 floor did
+
+
+def test_a_rebuilt_clusters_replay_reports_the_m_steps_own_sampling(run):
+    """A rebuilt survivor's aligned reads are the rebuild's sample (its own
+    cap); whether a read voted in the M-step is the round's record, or
+    unknown where the record does not say."""
+    from constellation.sequencing.transcriptome.cluster.denovo.em import results as R
+    from constellation.sequencing.transcriptome.cluster.denovo.em.replay import index_round
+    from constellation.sequencing.transcriptome.cluster.denovo.em.round_io import (
+        read_round_reads,
+        read_round_templates,
+    )
+
+    _demux, run_dir = run
+    rd = run_dir / "rounds" / "r01"
+    rec = {r["template_id"]: r for r in read_round_templates(rd).to_pylist()}
+    per_read = {r["read_row"]: r["sampled"] for r in read_round_reads(rd).to_pylist()}
+    index = index_round(rd)
+    base = 2 << 40
+    rebuilt = [c for c in pq.read_table(run_dir / "cluster_nodes.parquet").to_pylist() if c["rebuilt"]]
+    assert rebuilt
+    seen_unknown = False
+    for c in rebuilt:
+        st = R.support_tables(R.replay_cluster(run_dir, c["cluster_id"]), space="consensus")
+        for r in st.reads.to_pylist():
+            parent = int(index.node_parent[int(r["source_node"]) - base])
+            t = rec[parent]
+            if r["read_row"] in per_read:
+                want = per_read[r["read_row"]]
+            elif t["n_members_used"] >= t["n_assigned"]:
+                want = True
+            elif t["n_members_used"] == 0:
+                want = False
+            else:
+                want = None
+            assert r["mstep_sampled"] == want, (c["cluster_id"], r["read_row"])
+            seen_unknown |= want is None
+    assert seen_unknown  # a capped template without a per-read record: not guessed
+
+
+def _big_cluster(n_reads: int, seed: int = 3):
+    from constellation.sequencing.transcriptome.atlas import wire
+
+    rng = np.random.default_rng(seed)
+    cons = "".join(rng.choice(list("ACGT"), 1500))
+    members = []
+    for k in range(n_reads):
+        deps, ins, body = [], [], bytearray()
+        subs = set(rng.choice(1500, 20, replace=False).tolist())
+        for c in range(1500):
+            if c in (400, 900) and k % 2:
+                ins.append((c, wire.INSERT_INTERIOR, b"TT"))
+                body += b"TT"
+            b = ord(cons[c])
+            if c in subs:
+                b = ord("-") if c % 7 == 0 else ord("A" if cons[c] != "A" else "C")
+                deps.append((c, b))
+            if b != ord("-"):
+                body.append(b)
+        members.append(
+            dict(cid=1, row=k, rid=f"r{k}", window=bytes(body), lo=0, hi=1500,
+                 placement=wire.PLACED, deps=deps, ins=ins, alleles={})
+        )
+    return cons, members
+
+
+def _cigar_by_columns(sl, i):
+    """The per-column walk the export used before (a reference)."""
+    lo, hi = sl.reads.column("span_lo")[i].as_py(), sl.reads.column("span_hi")[i].as_py()
+    d0, d1 = int(sl.dep_start[i]), int(sl.dep_start[i + 1])
+    deps = dict(zip(sl.departures.column("col").to_pylist()[d0:d1], sl.departures.column("base").to_pylist()[d0:d1]))
+    i0, i1 = int(sl.ins_start[i]), int(sl.ins_start[i + 1])
+    interior, clip5, clip3 = {}, 0, 0
+    for b, k, x in zip(
+        sl.insertions.column("before_col").to_pylist()[i0:i1],
+        sl.insertions.column("kind").to_pylist()[i0:i1],
+        sl.insertions.column("bases").to_pylist()[i0:i1],
+    ):
+        if k == 0:
+            interior[b] = interior.get(b, 0) + len(x)
+        elif k == 1:
+            clip5 = len(x)
+        elif k == 2:
+            clip3 = len(x)
+    ops = []
+
+    def push(op, n):
+        if n > 0:
+            if ops and ops[-1][0] == op:
+                ops[-1] = (op, ops[-1][1] + n)
+            else:
+                ops.append((op, n))
+
+    push(4, clip5)
+    for col in range(lo, hi):
+        push(1, interior.get(col, 0))
+        b = deps.get(col)
+        push(7 if b is None else 2 if b == ord("-") else 8, 1)
+    push(1, interior.get(hi, 0))
+    push(4, clip3)
+    return ops
+
+
+def test_bam_cigars_are_the_column_walks_and_linear_in_the_reads(hand_store, tmp_path):
+    import time
+
+    from constellation.sequencing.transcriptome.atlas.read import cluster_cigars
+    from constellation.sequencing.transcriptome.atlas.store import SupportStore
+
+    consensus, members, _stamp, store = hand_store
+    for cid in consensus:
+        sl = store.cluster_slice(cid)
+        got = cluster_cigars(sl)
+        for i in range(sl.reads.num_rows):
+            if sl.reads.column("span_lo")[i].as_py() is None:
+                assert got[i] is None
+            else:
+                assert got[i] == _cigar_by_columns(sl, i)
+    _cons, big = _big_cluster(2_000)
+    _write_store(tmp_path / "big", big, 1_000)
+    sl = SupportStore.open(tmp_path / "big").cluster_slice(1)
+    t = time.perf_counter()
+    got = cluster_cigars(sl)
+    assert time.perf_counter() - t < 2.0  # quadratic before: ~25 s
+    assert got[1] == _cigar_by_columns(sl, 1)
+
+
+def test_a_run_without_compact_evidence_builds_an_empty_evidence_stage(run, tmp_path):
+    import shutil
+
+    from constellation.sequencing.transcriptome.cluster.denovo.em.atlas import build_atlas
+
+    _demux, run_dir = run
+    legacy = tmp_path / "legacy"
+    shutil.copytree(run_dir, legacy)
+    for key in ("columns", "covariance", "reads", "sample_sites", "templates", "disagreements"):
+        shutil.rmtree(legacy / "rounds" / "r01" / "mstep" / key, ignore_errors=True)
+    b = build_atlas(legacy, tmp_path / "atlas", block_rows=64)
+    assert b.built and b.report["evidence"]["clusters"] == 0
+    status = pq.read_table(b.revision_dir / "tables" / "index.parquet", columns=["evidence_status"])
+    assert set(status.column(0).to_pylist()) == {"none"}
+    store = pa.ipc.open_file(pa.memory_map(str(b.revision_dir / "support" / "reads.arrow"))).read_all()
+    assert store.column("mstep_sampled").null_count == store.num_rows  # nothing recorded
+
+
+def test_a_resume_keeps_every_stage_an_interrupted_build_finished(run, tmp_path, monkeypatch):
+    from constellation.sequencing.transcriptome.cluster.denovo.em import atlas_build as AB
+    from constellation.sequencing.transcriptome.cluster.denovo.em import atlas_evidence as AE
+    from constellation.sequencing.transcriptome.cluster.denovo.em.atlas import build_atlas
+
+    _demux, run_dir = run
+    atlas_dir = tmp_path / "atlas"
+    real = AE.build_evidence
+
+    def fails(*_a, **_k):
+        raise RuntimeError("killed in the evidence stage")
+
+    monkeypatch.setattr(AE, "build_evidence", fails)
+    with pytest.raises(RuntimeError, match="evidence stage"):
+        build_atlas(run_dir, atlas_dir, block_rows=16)
+    monkeypatch.setattr(AE, "build_evidence", real)
+
+    def realigned(*_a, **_k):
+        raise AssertionError("the support was built again")
+
+    monkeypatch.setattr(AB, "align_block", realigned)
+    monkeypatch.setattr(AB, "reduce_blocks", realigned)
+    done = build_atlas(run_dir, atlas_dir, block_rows=16, resume=True)
+    assert done.built and done.manifest.reused["support"].startswith("unfinished build")
+    from constellation.sequencing.transcriptome.atlas import revisions as R
+
+    assert not R.unfinished_builds(atlas_dir) and not (atlas_dir / R.WORK).exists()
+
+
+def test_verification_asked_for_runs_whether_or_not_anything_is_built(run, tmp_path):
+    import shutil
+
+    from constellation.cli.__main__ import _build_parser
+    from constellation.sequencing.transcriptome.atlas.schemas import DEPARTURES_FILE
+    from constellation.sequencing.transcriptome.cluster.denovo.em.atlas import build_atlas
+    from constellation.sequencing.transcriptome.cluster.denovo.em.atlas_build import AtlasBuildError
+
+    _demux, run_dir = run
+    atlas_dir = tmp_path / "atlas"
+    first = build_atlas(run_dir, atlas_dir, block_rows=16, verify=0)
+    assert first.manifest.verified["verified_reads"] == 0
+    again = build_atlas(run_dir, atlas_dir, block_rows=16, verify="all")
+    assert not again.built
+    assert again.report["verify"]["verified_reads"] == first.manifest.n_reads
+    some = build_atlas(run_dir, atlas_dir, block_rows=16, verify=2)
+    assert some.report["verify"]["verified_clusters"] == 2
+    assert build_atlas(run_dir, atlas_dir, block_rows=16).report == {}  # the default: nothing asked
+
+    # A store that does not rebuild its reads is found on request.
+    support = again.revision_dir / "support"
+    deps = pa.ipc.open_file(pa.memory_map(str(support / DEPARTURES_FILE))).read_all()
+    base = deps.column("base").to_pylist()
+    base[0] = ord("T") if base[0] != ord("T") else ord("C")
+    tmp = support / "departures.new"
+    bad = deps.set_column(1, "base", pa.array(base, pa.uint8()))
+    with pa.OSFile(str(tmp), "wb") as sink, pa.ipc.new_file(sink, bad.schema) as w:
+        w.write_table(bad)
+    shutil.move(tmp, support / DEPARTURES_FILE)
+    with pytest.raises(AtlasBuildError, match="does not rebuild"):
+        build_atlas(run_dir, atlas_dir, block_rows=16, verify="all")
+
+    parse = _build_parser().parse_args
+    assert parse(["transcriptome", "atlas", "--run", "x", "--verify", "all"]).verify == "all"
+    assert parse(["transcriptome", "atlas", "--run", "x", "--verify", "5"]).verify == 5
+    with pytest.raises(SystemExit):
+        parse(["transcriptome", "atlas", "--run", "x", "--verify", "-1"])

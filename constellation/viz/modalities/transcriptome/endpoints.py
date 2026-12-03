@@ -16,6 +16,10 @@ a split shows; the default for a template) or a haplotype id. ``space`` is
 ``insertions``, ``columns``, ``arcs`` and ``differences`` (the frame columns
 where the template's nodes differ).
 
+``revision`` (a cluster's support from the store) pins a table to the
+revision its summary named: a view is one revision's, even when another is
+published between its requests.
+
 ``source`` (a cluster's support) is ``store`` (the atlas's fresh alignments
 of every member: Explore), ``replay`` (the M-step re-run: Inspect) or
 ``auto`` — the store where the run has an atlas and the view is the
@@ -131,14 +135,15 @@ def _replayable(run: TxRun) -> None:
         )
 
 
-def _atlas(run: TxRun):
-    """The run's atlas handle (the revision published now), or a 404."""
+def _atlas(run: TxRun, revision: str | None = None):
+    """The run's atlas handle (the revision published now, or ``revision``),
+    or a 404."""
     from constellation.sequencing.transcriptome.atlas.read import AtlasError
 
     if not run.has_store:
         raise HTTPException(404, f"run {run.label} has no atlas; {ATLAS_HINT}")
     try:
-        return atlas_handle(run.atlas)
+        return atlas_handle(run.atlas, revision)
     except AtlasError as exc:
         raise HTTPException(404, str(exc)) from None
 
@@ -417,8 +422,11 @@ def _store_support(handle, cluster_id: int) -> dict[str, Any]:
     return {"meta": _plain(meta), "tables": tables}
 
 
-async def _cluster_support(run: TxRun, cluster_id: int, node: str, space: str, source: str):
-    """A cluster's support from the store or by replay (``source``)."""
+async def _cluster_support(
+    run: TxRun, cluster_id: int, node: str, space: str, source: str, revision: str | None = None
+):
+    """A cluster's support from the store or by replay (``source``); from
+    the store, of ``revision`` when given (the summary's)."""
     from constellation.sequencing.transcriptome.atlas.read import AtlasError
 
     store_view = node == "cluster" and space == "consensus"
@@ -431,7 +439,7 @@ async def _cluster_support(run: TxRun, cluster_id: int, node: str, space: str, s
                 "(node=cluster, space=consensus); other nodes and the frame are "
                 "replays (source=replay)",
             )
-        handle = _atlas(run)
+        handle = _atlas(run, revision)
         try:
             return await STORE_SUPPORT.aget(
                 (str(handle.path), int(cluster_id)), lambda: _store_support(handle, cluster_id)
@@ -451,10 +459,11 @@ async def cluster_support(
     node: str = "cluster",
     space: Space = "consensus",
     source: Source = "auto",
+    revision: str | None = None,
 ):
     run = _run(request, session_id, key)
     _finished(run)
-    return (await _cluster_support(run, cluster_id, node, space, source))["meta"]
+    return (await _cluster_support(run, cluster_id, node, space, source, revision))["meta"]
 
 
 @router.get("/runs/{key}/clusters/{cluster_id}/support/{table}")
@@ -467,12 +476,13 @@ async def cluster_support_table(
     node: str = "cluster",
     space: Space = "consensus",
     source: Source = "auto",
+    revision: str | None = None,
 ):
     if table not in SUPPORT_TABLES:
         raise HTTPException(404, f"no support table {table!r}; one of {SUPPORT_TABLES}")
     run = _run(request, session_id, key)
     _finished(run)
-    got = await _cluster_support(run, cluster_id, node, space, source)
+    got = await _cluster_support(run, cluster_id, node, space, source, revision)
     return _arrow(got["tables"][table])
 
 

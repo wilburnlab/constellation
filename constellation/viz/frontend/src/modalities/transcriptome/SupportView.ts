@@ -367,7 +367,10 @@ export class SupportView {
     await this.load();
   }
 
-  url(table?: string): string {
+  /** ``revision``: the store revision the summary came from, which pins the
+   *  tables to it (one view is one revision's, even if another is published
+   *  between the requests). */
+  url(table?: string, revision?: string): string {
     const t = this.target!;
     const path =
       t.kind === 'cluster'
@@ -377,6 +380,7 @@ export class SupportView {
     // A cluster's view says which workspace it is for; a template is always
     // a replay.
     if (t.kind === 'cluster') q.set('source', this.workspace === 'explore' ? 'store' : 'replay');
+    if (revision) q.set('revision', revision);
     return `${this.opts.base}${path}${table ? `/${table}` : ''}?${q.toString()}`;
   }
 
@@ -406,9 +410,10 @@ export class SupportView {
       }
       const meta = (await response.json()) as SupportMeta;
       if (gen !== this.generation) return;
+      const revision = meta.source === 'store' ? meta.revision : undefined;
       const tables = await Promise.all(
         SUPPORT_TABLES.map(async (name) => {
-          const response = await fetch(this.url(name));
+          const response = await fetch(this.url(name, revision));
           if (!response.ok) throw new Error(`${name}: ${response.status}`);
           return [name, tableFromIPC(await response.arrayBuffer())] as const;
         }),

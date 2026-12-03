@@ -2318,13 +2318,15 @@ def _build_transcriptome_parser(subs) -> None:
     )
     p_atlas.add_argument(
         "--verify",
-        type=int,
+        type=_atlas_verify_arg,
         default=None,
-        metavar="N",
+        metavar="all|N",
         help=(
-            "rebuild the reads of N random clusters from the finished store "
-            "and compare them with the corpus (default: every read; 0: none "
-            "beyond the check of each read made while aligning it)"
+            "rebuild reads from the finished store and compare them with the "
+            "corpus: every read (all) or those of N random clusters, whether "
+            "or not anything is built (an up-to-date atlas is checked too). "
+            "Default: every read when the store is built, nothing otherwise; "
+            "0: none beyond the check of each read made while aligning it"
         ),
     )
     p_atlas.add_argument(
@@ -4634,6 +4636,19 @@ def _cmd_transcriptome_cluster_denovo(args: argparse.Namespace) -> int:
     return 0
 
 
+def _atlas_verify_arg(text: str):
+    """``--verify``: ``all`` or a count of clusters, 0 or more."""
+    if text == "all":
+        return "all"
+    try:
+        n = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError("--verify takes 'all' or a number of clusters") from None
+    if n < 0:
+        raise argparse.ArgumentTypeError("--verify must be 0 or more")
+    return n
+
+
 def _cmd_transcriptome_atlas(args: argparse.Namespace) -> int:
     """Build (or bring up to date) a finished EM run's atlas."""
     import sys
@@ -4657,9 +4672,6 @@ def _cmd_transcriptome_atlas(args: argparse.Namespace) -> int:
         return 2
     if args.threads < 1:
         print("error: --threads must be at least 1", file=sys.stderr)
-        return 2
-    if args.verify is not None and args.verify < 0:
-        print("error: --verify must be 0 or more", file=sys.stderr)
         return 2
     out = Path(args.output_dir).expanduser() if args.output_dir else None
     say = (lambda m: print(m, file=sys.stderr, flush=True)) if args.progress else None
@@ -4693,8 +4705,14 @@ def _cmd_transcriptome_atlas(args: argparse.Namespace) -> int:
             f"{p.get('below_floor', 0):,}, under-placed {p.get('under_placed', 0):,}, extent "
             f"refused {p.get('extent_refused', 0):,}), unplaced {p.get('unplaced', 0):,}"
         )
-    if m.reused:
+    if m.reused and b.built:
         print(f"  reused: {', '.join(f'{k} (from {v})' for k, v in sorted(m.reused.items()))}")
+    checked = b.report.get("verify")
+    if checked:
+        print(
+            f"  verified: {checked['verified_reads']:,} reads of "
+            f"{checked['verified_clusters']:,} clusters rebuilt from the store"
+        )
     if args.prune:
         removed = prune(b.atlas_dir)
         print(f"  pruned {len(removed)} older revision(s)")

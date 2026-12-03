@@ -76,7 +76,7 @@ BYTES_PER_READ = 200
 BATCH_ROWS = 1 << 20
 #: The builder's own version: bump when the walk, the facts or the block
 #: files change, so a block from before is never taken for one from after.
-BUILD_VERSION = 1
+BUILD_VERSION = 2  # 2: the floor judged at full precision (a float32 floor refused reads at exactly it)
 
 _GAP = ord("-")
 _FACTS = "facts.arrow"
@@ -353,8 +353,7 @@ def member_facts(
         chunked_take,
     )
     from constellation.sequencing.transcriptome.cluster.denovo.em.round_io import (
-        read_round_reads,
-        read_round_templates,
+        mstep_read_record,
     )
     from constellation.sequencing.transcriptome.cluster.denovo.em.scheduler import (
         floor_per_read,
@@ -410,36 +409,8 @@ def member_facts(
             f"node's parent"
         )
 
-    # The M-step's record: per read where its template had a multi-pattern
-    # signature (mstep/reads); else whole templates (every member voted, or
-    # none did), and unknown when a capped template sampled some.
-    sampled = np.zeros(n, dtype=np.int8) - 1  # -1 unknown, 0 no, 1 yes
-    folded = pa.nulls(n, pa.bool_())
-    margin = pa.nulls(n, pa.float32())
-    rec = read_round_templates(rd)
-    if rec is not None and rec.num_rows:
-        rt = rec.column("template_id").to_numpy().astype(np.int64)
-        order = np.argsort(rt)
-        rt = rt[order]
-        used = rec.column("n_members_used").to_numpy().astype(np.int64)[order]
-        assigned = rec.column("n_assigned").to_numpy().astype(np.int64)[order]
-        k = np.minimum(np.searchsorted(rt, parent), rt.size - 1)
-        known = rt[k] == parent
-        sampled[known & (used[k] >= assigned[k])] = 1
-        sampled[known & (used[k] == 0)] = 0
-    reads = read_round_reads(rd)
-    if reads is not None and reads.num_rows:
-        reads = reads.sort_by("read_row")
-        rr = reads.column("read_row").to_numpy().astype(np.int64)
-        k = np.minimum(np.searchsorted(rr, rows), rr.size - 1)
-        hit = rr[k] == rows
-        sampled[hit] = (
-            reads.column("sampled")
-            .to_numpy(zero_copy_only=False)[k[hit]]
-            .astype(np.int8)
-        )
-        folded = _gather(reads, rows, k, hit, "folded", pa.bool_())
-        margin = _gather(reads, rows, k, hit, "margin", pa.float32())
+    # The M-step's record of each read, under the template it refined it in.
+    sampled, folded, margin = mstep_read_record(rd, rows, parent)
 
     return pa.table(
         {
@@ -451,7 +422,10 @@ def member_facts(
             "window_start": window_start,
             "sample_id": sample_id,
             "dorado_quality": quality,
-            "floor": pa.array(floor.astype(np.float32)),
+            # Full precision: the admission rule compares identity to it, and
+            # 0.97 as a float32 is 0.9700000286 (a read of exactly 97/100
+            # would be refused). Only the stored display value is narrowed.
+            "floor": pa.array(floor.astype(np.float64)),
             "estep_template_id": pa.array(estep_tid, mask=~found),
             "estep_identity": _gather(a, rows, at, found, "identity", pa.float32()),
             "logl_delta": _gather(a, rows, at, found, "logl_delta", pa.float32()),
@@ -803,9 +777,20 @@ _MAX_HANDLES = 8
 
 
 def _identity(kind: str, path: Path) -> tuple:
-    probe = Path(path) / "stamp.json" if kind == "store" else Path(path)
-    st = probe.stat()
-    return (kind, str(path), st.st_mtime_ns, st.st_size, st.st_ino)
+    """A file's identity; a store's is every file of it (a verification must
+    read the bytes on disk, never a map of a file replaced since)."""
+    from constellation.sequencing.transcriptome.atlas.schemas import STAMP_FILE, STORE_FILES
+
+    probes = (
+        [Path(path) / name for name in (*STORE_FILES, STAMP_FILE)]
+        if kind == "store"
+        else [Path(path)]
+    )
+    stats = []
+    for probe in probes:
+        st = probe.stat()
+        stats.append((st.st_mtime_ns, st.st_size, st.st_ino))
+    return (kind, str(path), tuple(stats))
 
 
 def _handle(kind: str, path: Path):
@@ -1102,6 +1087,61 @@ def verify_store(
     }
 
 
+def consensus_from_sequences(sequences: Path, path: Path) -> int:
+    """A revision's ``tables/sequences.parquet`` as the consensus file the
+    verification maps (the run's own copy is gone once a revision is
+    published)."""
+    pf = pq.ParquetFile(Path(sequences))
+    tmp = Path(path).with_suffix(".tmp")
+    n = 0
+    with (
+        pa.OSFile(str(tmp), "wb") as sink,
+        pa.ipc.new_file(sink, _CONSENSUS_SCHEMA) as w,
+    ):
+        for batch in pf.iter_batches(
+            batch_size=BLOCK_ROWS, columns=["cluster_id", "consensus"]
+        ):
+            w.write_table(
+                pa.table(
+                    {
+                        "cluster_id": batch.column(0).cast(pa.int64()),
+                        "consensus": batch.column(1).cast(pa.large_string()),
+                    },
+                    schema=_CONSENSUS_SCHEMA,
+                )
+            )
+            n += batch.num_rows
+    tmp.replace(path)
+    return n
+
+
+def verify_revision(
+    revision_dir: Path,
+    run_dir: Path,
+    *,
+    work: Path,
+    sample: int | None = None,
+    threads: int = 1,
+) -> dict:
+    """Rebuild the reads of a published (or about to be published)
+    revision's store from it and compare them with the run's corpus: every
+    read (``sample=None``) or those of ``sample`` random clusters."""
+    work = Path(work)
+    work.mkdir(parents=True, exist_ok=True)
+    cons = work / "verify-consensus.arrow"
+    consensus_from_sequences(Path(revision_dir) / "tables" / "sequences.parquet", cons)
+    try:
+        return verify_store(
+            Path(revision_dir) / "support",
+            cons,
+            Path(run_dir) / "corpus" / "reads.arrow",
+            sample=sample,
+            threads=threads,
+        )
+    finally:
+        cons.unlink(missing_ok=True)
+
+
 # ── the build ─────────────────────────────────────────────────────────
 
 
@@ -1339,6 +1379,8 @@ __all__ = [
     "recover_membership",
     "run_rules",
     "support_inputs",
+    "consensus_from_sequences",
+    "verify_revision",
     "verify_store",
     "walk",
 ]

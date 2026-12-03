@@ -300,9 +300,16 @@ def _targets(run_dir: Path, round_index: int):
     cn = cn.filter(
         pc.is_in(cn.column("parent_template_id"), pa.array(tids, pa.int64()))
     )
+    if cn.num_rows == 0:
+        # No evidence to map (a run from before compact evidence, or one whose
+        # templates split on nothing): an empty stage, whatever else the
+        # round recorded.
+        return cn, None, np.empty(0, np.int64)
     rec = read_round_templates(rd)
     if rec is None:
-        raise AtlasBuildError(f"{rd.name}: no M-step template record")
+        raise AtlasBuildError(
+            f"{rd.name}: compact evidence without an M-step template record"
+        )
     rec = rec.filter(
         pc.is_in(
             rec.column("template_id"),

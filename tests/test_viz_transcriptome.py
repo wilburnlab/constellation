@@ -582,3 +582,31 @@ def test_a_store_detail_names_samples_from_the_demux_directory_given(client, wit
     cid = _arrow(client.get(f"{base}/clusters?limit=1")).column("cluster_id")[0].as_py()
     samples = client.get(f"{base}/clusters/{cid}").json()["samples"]
     assert samples and all(s["sample"] == "abc"[s["sample_id"]] for s in samples)
+
+
+def test_a_views_tables_are_of_the_revision_its_summary_named(client, with_atlas, tmp_path) -> None:
+    """A revision published between a view's requests must not mix into it:
+    the tables are pinned to the summary's revision, and a revision pruned
+    since is a 404, never another revision's tables."""
+    from constellation.sequencing.transcriptome.atlas import revisions as R
+    from constellation.sequencing.transcriptome.cluster.denovo.em.atlas import build_atlas
+
+    copy = tmp_path / "em"
+    shutil.copytree(with_atlas, copy, symlinks=True)
+    sid = _open(client, copy)
+    base = _base(sid, copy)
+    cid = _arrow(client.get(f"{base}/clusters?limit=1")).column("cluster_id")[0].as_py()
+    first = client.get(f"{base}/clusters/{cid}/support").json()["revision"]
+    fq = pq.read_table(copy / "feature_quant.parquet")
+    pq.write_table(fq, copy / "feature_quant.parquet", compression="gzip")
+    second = build_atlas(copy).revision
+    assert second != first
+    pinned = client.get(f"{base}/clusters/{cid}/support/reads?revision={first}")
+    assert pinned.status_code == 200
+    assert client.get(f"{base}/clusters/{cid}/support?revision={first}").json()["revision"] == first
+    assert client.get(f"{base}/clusters/{cid}/support").json()["revision"] == second
+    assert R.prune(copy / "atlas") == [first]
+    gone = client.get(f"{base}/clusters/{cid}/support/arcs?revision={first}")
+    assert gone.status_code == 404 and first in gone.text
+    bad = client.get(f"{base}/clusters/{cid}/support/arcs?revision=../../etc")
+    assert bad.status_code == 404 and "not a revision name" in bad.text

@@ -415,6 +415,11 @@ describe('Explore and Inspect', () => {
     const support = server.urls.filter((u) => u.includes('/clusters/42/support'));
     expect(support).toHaveLength(7);
     for (const u of support) expect(u).toContain('source=store');
+    // The six tables are of the revision the summary named.
+    const tables = support.filter((u) => /\/support\/\w+\?/.test(u));
+    expect(tables).toHaveLength(6);
+    for (const u of tables) expect(u).toContain('revision=20261203T000000Z-abcdef12');
+    expect(support.filter((u) => !/\/support\/\w+\?/.test(u))[0]).not.toContain('revision=');
     // One node, one space, nothing to compare; no template to open here.
     const selects = host.querySelectorAll('.tx-support select');
     expect((selects[0] as HTMLSelectElement).hidden).toBe(true);

@@ -58,6 +58,7 @@ from constellation.sequencing.transcriptome.cluster.denovo.em.atlas_build import
     last_round,
     run_rules,
     support_inputs,
+    verify_revision,
 )
 
 #: Bump when what a stage writes changes, so a revision from before is
@@ -493,7 +494,7 @@ def build_atlas(
     resume: bool = False,
     fasta: bool = True,
     evidence: bool = True,
-    verify: int | None = None,
+    verify: int | str | None = None,
     block_rows: int = BLOCK_ROWS,
     bucket_bytes: int = BUCKET_BYTES,
     progress: Callable[[str], None] | None = None,
@@ -503,15 +504,25 @@ def build_atlas(
 
     Every stage is keyed (C4); a stage whose key the current revision holds
     is linked from it. When every stage is, nothing is built. ``resume``
-    keeps an interrupted build's intermediate files (each block is checked
-    by its stamp before it is reused); without it they are cleared.
-    ``verify``: the clusters whose reads are rebuilt from the finished store
-    and compared with the corpus (None: all; 0: none beyond the per-read
-    check made while aligning). ``evidence``: replay the last round's
-    evidence templates and put their evidence on the clusters (C6).
+    keeps an interrupted build's work: its stamped blocks, and every stage
+    it finished under the same key (linked from it); without it both are
+    cleared. The work is kept until the revision is published.
+
+    ``verify``: reads rebuilt from the finished store and compared with the
+    corpus. ``None`` (the default) checks every read when the support is
+    built here, and nothing more when it is not; ``"all"`` or a number of
+    random clusters is a request, honoured whether or not anything is built
+    (an up-to-date atlas, or a store linked from an earlier revision, is
+    checked from its own tables); ``0`` checks none beyond the per-read check
+    made while aligning. ``evidence``: replay the last round's evidence
+    templates and put their evidence on the clusters (C6).
     """
     from constellation.core.locks import file_lock
 
+    if not (
+        verify is None or verify == "all" or (isinstance(verify, int) and verify >= 0)
+    ):
+        raise ValueError(f"verify must be None, 'all' or a count >= 0, not {verify!r}")
     say = progress or (lambda _msg: None)
     run_dir = Path(run_dir).resolve()
     atlas_dir = Path(atlas_dir) if atlas_dir is not None else run_dir / "atlas"
@@ -576,24 +587,51 @@ def _build_locked(
             rec = _stage_record(current, name)
             if rec is not None:
                 held[name] = rec.get("key")
+    # A request to verify (anything but the default and 0) is honoured
+    # whether or not the support is built here.
+    asked = verify is not None and verify != 0
+    sample = None if verify in (None, "all") else int(verify)
+    work = atlas_dir / R.WORK
     if current is not None and held == keys:
         from constellation.core.manifests import read_manifest
 
         say(f"up to date: revision {current.name}")
+        report: dict = {}
+        if asked:
+            say("verification: rebuilding reads from the current revision")
+            report["verify"] = verify_revision(
+                current, run_dir, work=work / "verify", sample=sample, threads=threads
+            )
+            shutil.rmtree(work / "verify", ignore_errors=True)
         return AtlasBuild(
             atlas_dir=atlas_dir,
             revision=current.name,
             revision_dir=current,
             built=False,
             manifest=read_manifest(current, AtlasManifest),
+            report=report,
         )
 
+    # An interrupted build's finished stages are kept for a resume (their
+    # stage record is written only once a stage is whole); otherwise cleared.
+    donors: list[Path] = []
     for stale in R.unfinished_builds(atlas_dir):
-        shutil.rmtree(stale, ignore_errors=True)
-    work = atlas_dir / R.WORK
+        if resume:
+            donors.append(stale)
+        else:
+            shutil.rmtree(stale, ignore_errors=True)
     if not resume and work.exists():
         shutil.rmtree(work)
-    rev = R.new_revision(stage_key(**keys))
+    # Unique among builds and revisions: a resumed build can start within the
+    # second the one it resumes did.
+    base_rev = rev = R.new_revision(stage_key(**keys))
+    n = 1
+    while (
+        R.building_dir(atlas_dir, rev).exists()
+        or R.revision_dir(atlas_dir, rev).exists()
+    ):
+        n += 1
+        rev = f"{base_rev}-{n}"
     building = R.building_dir(atlas_dir, rev)
     building.mkdir(parents=True)
     (building / "stages").mkdir()
@@ -602,15 +640,31 @@ def _build_locked(
     seconds: dict[str, float] = {}
     report: dict = {}
 
+    def finished_in(directory: Path, name: str) -> dict | None:
+        rec = _stage_record(directory, name)
+        if rec is None or rec.get("key") != keys[name]:
+            return None
+        if not all((directory / rel).exists() for rel in STAGE_PATHS[name]):
+            return None
+        return rec
+
     def stage(name: str, make: Callable[[], dict]) -> dict:
         t = time.perf_counter()
+        source = None
         if current is not None and held.get(name) == keys[name]:
+            source, label = current, current.name
+        else:
+            for donor in donors:
+                if finished_in(donor, name) is not None:
+                    source, label = donor, f"unfinished build {donor.name}"
+                    break
+        if source is not None:
             for rel in STAGE_PATHS[name]:
-                R.link_tree(current / rel, building / rel)
-            reused[name] = current.name
-            rec = _stage_record(current, name) or {}
-            out = {**rec.get("result", {}), "reused_from": current.name}
-            say(f"{name}: reused from revision {current.name}")
+                R.link_tree(source / rel, building / rel)
+            reused[name] = label
+            rec = _stage_record(source, name) or {}
+            out = {**rec.get("result", {}), "reused_from": label}
+            say(f"{name}: reused from {label}")
         else:
             say(f"{name}: building")
             out = make()
@@ -636,8 +690,11 @@ def _build_locked(
             threads=threads,
             block_rows=block_rows,
             bucket_bytes=bucket_bytes,
-            verify=verify,
-            keep_work=False,
+            # Built here: every read unless a sample (or none) was asked for.
+            verify=sample if verify not in (None, "all") else None,
+            # Kept until the revision is published: a later stage's failure
+            # must not cost the alignment (resume).
+            keep_work=True,
             progress=say,
         )
         return b.report
@@ -684,6 +741,17 @@ def _build_locked(
     support_rec = json.loads((building / "stages" / "support.json").read_text())[
         "result"
     ]
+    verified = {
+        k: support_rec.get(k)
+        for k in ("verified_reads", "verified_clusters", "sampled")
+    }
+    if asked and "support" in reused:
+        # The store was linked, not built: the check asked for is made on it.
+        say("verification: rebuilding reads from the linked store")
+        report["verify"] = verify_revision(
+            building, run_dir, work=work / "verify", sample=sample, threads=threads
+        )
+        verified = {**report["verify"], "of": "linked store"}
     run_manifest = run_dir / "manifest.json"
     run_record = json.loads(run_manifest.read_text()) if run_manifest.exists() else {}
     manifest = AtlasManifest(
@@ -717,16 +785,15 @@ def _build_locked(
         wire_version=WIRE_VERSION,
         placement=support_rec.get("placement", {}),
         by_role={str(k): v for k, v in (support_rec.get("by_role") or {}).items()},
-        verified={
-            k: support_rec.get(k)
-            for k in ("verified_reads", "verified_clusters", "sampled")
-        },
+        verified=verified,
     )
     from constellation.core.manifests import write_manifest
 
     write_manifest(building, manifest)
     target = R.publish(atlas_dir, building, rev)
     shutil.rmtree(work, ignore_errors=True)
+    for donor in donors:
+        shutil.rmtree(donor, ignore_errors=True)
     say(f"published revision {rev}")
     report["seconds"] = {**seconds, "total": round(time.perf_counter() - t_all, 2)}
     return AtlasBuild(

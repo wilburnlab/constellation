@@ -491,7 +491,9 @@ def atlas_support(atlas: Atlas, cluster_id: int) -> tuple[SupportTables, dict]:
     return tables, meta
 
 
-def atlas_support_tables(atlas: Atlas, cluster_id: int) -> tuple[dict[str, pa.Table], dict]:
+def atlas_support_tables(
+    atlas: Atlas, cluster_id: int
+) -> tuple[dict[str, pa.Table], dict]:
     """:func:`atlas_support` as the wire's six named tables (``differences``,
     the columns where a template's nodes differ, is a replay's and empty
     here) and its summary, with the reference and row counts."""
@@ -594,72 +596,87 @@ def export_bam(atlas: Atlas, cluster_ids, path: Path | str) -> Path:
             c = cons[cid]
             windows = atlas.store.reconstruct(cid, c)
             sl = atlas.store.cluster_slice(cid)
-            r = sl.reads
+            cigars = cluster_cigars(sl)
+            names = sl.reads.column("read_id").to_pylist()
+            starts = sl.reads.column("window_start").to_pylist()
+            placement = sl.reads.column("placement").to_pylist()
+            span_lo = sl.reads.column("span_lo").to_pylist()
             for i, window in enumerate(windows):
                 a = pysam.AlignedSegment(out.header)
-                a.query_name = f"{r.column('read_id')[i].as_py()}:{r.column('window_start')[i].as_py()}"
+                a.query_name = f"{names[i]}:{starts[i]}"
                 a.query_sequence = window.decode("ascii", "replace")
-                a.set_tag("XP", int(r.column("placement")[i].as_py()))
-                lo = r.column("span_lo")[i].as_py()
-                if lo is None:
+                a.set_tag("XP", int(placement[i]))
+                if cigars[i] is None:
                     a.is_unmapped = True
                     out.write(a)
                     continue
                 a.reference_id = k
-                a.reference_start = int(lo)
-                a.cigartuples = _cigar_of(sl, i, c)
+                a.reference_start = int(span_lo[i])
+                a.cigartuples = cigars[i]
                 out.write(a)
     return path
 
 
-def _cigar_of(sl, i: int, consensus: str) -> list[tuple[int, int]]:
-    """One stored read's alignment as SAM CIGAR tuples (S, =, X, D, I)."""
+def cluster_cigars(sl) -> list[list[tuple[int, int]] | None]:
+    """Every stored read of a cluster slice as SAM CIGAR tuples (S, =, X, D,
+    I), None for an unplaced read. The slice's columns are read once, and
+    each read costs its events (departures and insertions), not its span."""
     S, EQ, X, D, I = 4, 7, 8, 2, 1  # noqa: E741
-    lo = sl.reads.column("span_lo")[i].as_py()
-    hi = sl.reads.column("span_hi")[i].as_py()
-    d0, d1 = int(sl.dep_start[i]), int(sl.dep_start[i + 1])
-    deps = dict(
-        zip(
-            sl.departures.column("col").to_pylist()[d0:d1],
-            sl.departures.column("base").to_pylist()[d0:d1],
-        )
-    )
-    i0, i1 = int(sl.ins_start[i]), int(sl.ins_start[i + 1])
-    before = sl.insertions.column("before_col").to_pylist()[i0:i1]
-    kinds = sl.insertions.column("kind").to_pylist()[i0:i1]
-    bases = sl.insertions.column("bases").to_pylist()[i0:i1]
-    interior: dict[int, int] = {}
-    clip5 = clip3 = 0
-    for b, k, x in zip(before, kinds, bases):
-        if k == 0:
-            interior[b] = interior.get(b, 0) + len(x)
-        elif k == 1:
-            clip5 = len(x)
-        elif k == 2:
-            clip3 = len(x)
-    ops: list[tuple[int, int]] = []
+    gap = ord("-")
+    span_lo = sl.reads.column("span_lo").to_pylist()
+    span_hi = sl.reads.column("span_hi").to_pylist()
+    dep_col = sl.departures.column("col").to_pylist()
+    dep_base = sl.departures.column("base").to_pylist()
+    ins_before = sl.insertions.column("before_col").to_pylist()
+    ins_kind = sl.insertions.column("kind").to_pylist()
+    ins_len = pc.binary_length(sl.insertions.column("bases")).to_pylist()
+    dep_start = sl.dep_start.tolist()
+    ins_start = sl.ins_start.tolist()
+    out: list[list[tuple[int, int]] | None] = []
+    for i, lo in enumerate(span_lo):
+        if lo is None:
+            out.append(None)
+            continue
+        hi = span_hi[i]
+        events: list[tuple[int, int, int]] = []
+        clip5 = clip3 = 0
+        for k in range(ins_start[i], ins_start[i + 1]):
+            kind = ins_kind[k]
+            if kind == 0:
+                events.append((ins_before[k], 0, ins_len[k]))
+            elif kind == 1:
+                clip5 = ins_len[k]
+            elif kind == 2:
+                clip3 = ins_len[k]
+        for k in range(dep_start[i], dep_start[i + 1]):
+            events.append((dep_col[k], 1, dep_base[k]))
+        # An insertion sits before its column: ahead of a departure there.
+        events.sort(key=lambda e: (e[0], e[1]))
+        ops: list[tuple[int, int]] = []
 
-    def push(op: int, n: int) -> None:
-        if n <= 0:
-            return
-        if ops and ops[-1][0] == op:
-            ops[-1] = (op, ops[-1][1] + n)
-        else:
-            ops.append((op, n))
+        def push(op: int, n: int) -> None:
+            if n <= 0:
+                return
+            if ops and ops[-1][0] == op:
+                ops[-1] = (op, ops[-1][1] + n)
+            else:
+                ops.append((op, n))
 
-    push(S, clip5)
-    for col in range(lo, hi):
-        push(I, interior.get(col, 0))
-        b = deps.get(col)
-        if b is None:
-            push(EQ, 1)
-        elif b == ord("-"):
-            push(D, 1)
-        else:
-            push(X, 1)
-    push(I, interior.get(hi, 0))
-    push(S, clip3)
-    return ops
+        push(S, clip5)
+        at = lo
+        for col, is_dep, value in events:
+            if col > at:
+                push(EQ, col - at)
+                at = col
+            if is_dep:
+                push(D if value == gap else X, 1)
+                at = col + 1
+            else:
+                push(I, value)
+        push(EQ, hi - at)
+        push(S, clip3)
+        out.append(ops)
+    return out
 
 
 __all__ = [
@@ -674,6 +691,7 @@ __all__ = [
     "atlas_sequences",
     "atlas_support",
     "atlas_support_tables",
+    "cluster_cigars",
     "export_bam",
     "find_in_atlas",
     "open_atlas",
