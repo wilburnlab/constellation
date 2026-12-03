@@ -248,6 +248,10 @@ import constellation.sequencing.quant
 import constellation.sequencing.quant.genome_count
 import constellation.sequencing.quant.protein_counts
 import constellation.sequencing.transcriptome
+import constellation.sequencing.transcriptome.atlas
+import constellation.sequencing.transcriptome.atlas.schemas
+import constellation.sequencing.transcriptome.atlas.store
+import constellation.sequencing.transcriptome.atlas.wire
 import constellation.sequencing.transcriptome.align
 import constellation.sequencing.transcriptome.align.diagnostics
 import constellation.sequencing.transcriptome.cluster
