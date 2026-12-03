@@ -52,6 +52,8 @@ class StoreError(ValueError):
 
 
 _GAP = ord("-")
+#: The wire's allele code of every byte, for whole arrays at once.
+_ALLELE_LUT = np.array([allele_of_byte(b) for b in range(256)], dtype=np.int64)
 #: Failure bits: a placed read carrying any of them is judged and refused.
 _FAILED = BELOW_FLOOR | UNDER_PLACED | EXTENT_REFUSED
 
@@ -447,20 +449,14 @@ class SupportStore:
         np.add.at(cover, lo[sel], 1)
         np.add.at(cover, hi[sel], -1)
         cover = np.cumsum(cover)[:n_cols]
-        ref = np.array([allele_of_byte(b) for b in consensus.encode()], dtype=np.int64)
+        ref = _ALLELE_LUT[np.frombuffer(consensus.encode(), dtype=np.uint8)]
         counts = np.zeros((n_cols, 5), dtype=np.int64)
         acgt = ref < 4
         counts[np.flatnonzero(acgt), ref[acgt]] = cover[acgt]
         read_of_dep = np.repeat(np.arange(s.reads.num_rows), np.diff(s.dep_start))
         keep = sel[read_of_dep]
         cols = s.departures.column("col").to_numpy()[keep].astype(np.int64)
-        alleles = np.array(
-            [
-                allele_of_byte(b)
-                for b in s.departures.column("base").to_numpy()[keep].tolist()
-            ],
-            dtype=np.int64,
-        )
+        alleles = _ALLELE_LUT[s.departures.column("base").to_numpy()[keep]]
         from_ref = ref[cols] < 4
         np.add.at(counts, (cols[from_ref], ref[cols][from_ref]), -1)
         to_allele = alleles <= 4

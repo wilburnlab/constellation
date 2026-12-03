@@ -639,7 +639,7 @@ def test_the_store_imports_nothing_of_the_em(tmp_path):
 
     probe = (
         "import sys\n"
-        "from constellation.sequencing.transcriptome.atlas import manifest, revisions, schemas, store\n"
+        "from constellation.sequencing.transcriptome.atlas import manifest, read, revisions, schemas, store\n"
         "s = store.SupportStore.open(sys.argv[1])\n"
         "s.columns(3, sys.argv[2])\n"
         "print(sorted(m for m in sys.modules if '.denovo.em' in m))\n"
@@ -1424,3 +1424,216 @@ def test_a_rebuilt_survivors_evidence_is_composed_through_an_alignment():
     assert got_arcs.column("u_col").to_pylist() == [1] and got_arcs.column(
         "v_col"
     ).to_pylist() == [5]
+
+
+# ── P7: the read API ──────────────────────────────────────────────────
+
+
+def test_an_atlas_opens_from_its_directory_a_revision_or_its_run(atlas, tmp_path):
+    import shutil
+
+    from constellation.sequencing.transcriptome.atlas.read import AtlasError, open_atlas
+
+    run_dir, base, b = atlas
+    for where in (base / "atlas", b.revision_dir):
+        a = open_atlas(where)
+        assert a.revision == b.revision and a.path == b.revision_dir
+    run2 = tmp_path / "run"
+    run2.mkdir()
+    shutil.copytree(base / "atlas", run2 / "atlas", symlinks=True)
+    assert open_atlas(run2).revision == b.revision
+    with pytest.raises(AtlasError, match="not an atlas"):
+        open_atlas(tmp_path / "nothing")
+
+
+def test_atlas_info_and_a_clusters_detail(atlas):
+    from constellation.sequencing.transcriptome.atlas.read import (
+        AtlasError,
+        atlas_cluster,
+        atlas_info,
+        open_atlas,
+    )
+
+    run_dir, base, b = atlas
+    a = open_atlas(base / "atlas")
+    info = atlas_info(a)
+    assert info["capabilities"] == {
+        k: True for k in ("support", "evidence", "tables", "fasta", "samples")
+    }
+    assert info["samples"] == {"0": "s0", "1": "s1", "2": "s2"} and info["wire"] == 2
+    clusters = pq.read_table(run_dir / "clusters.parquet").to_pylist()
+    fq = pq.read_table(run_dir / "feature_quant.parquet")
+    for c in clusters:
+        d = atlas_cluster(a, c["cluster_id"])
+        assert d["consensus"] == c["consensus_sequence"] and d["consensus_checked"]
+        assert (
+            d["protein"] == c["predicted_protein"] and d["orf_start"] == c["orf_start"]
+        )
+        want = fq.filter(pc.equal(fq.column("feature_id"), c["cluster_id"]))
+        assert sorted(x["count"] for x in d["samples"]) == sorted(
+            want.column("count").to_pylist()
+        )
+        assert all(x["sample"] == f"s{x['sample_id']}" for x in d["samples"])
+        if d["evidence_status"] == "replay":
+            assert d["evidence"]["mapping"] == "replay"
+        else:
+            assert d["evidence"] is None
+    with pytest.raises(AtlasError, match="no cluster"):
+        atlas_cluster(a, 10**9)
+
+
+def test_the_wire_from_the_store_rebuilds_every_member(atlas):
+    from constellation.sequencing.transcriptome.atlas import wire
+    from constellation.sequencing.transcriptome.atlas.read import (
+        atlas_support,
+        open_atlas,
+    )
+    from constellation.sequencing.transcriptome.atlas.store import rebuild_window
+    from constellation.sequencing.transcriptome.cluster.denovo.em.corpus import (
+        ReadStore,
+    )
+
+    run_dir, base, _b = atlas
+    a = open_atlas(base / "atlas")
+    rs = ReadStore.open(run_dir / "corpus" / "reads.arrow")
+    try:
+        for cid in a.index.column("cluster_id").to_pylist():
+            t, meta = atlas_support(a, cid)
+            assert (
+                meta["source"] == "store"
+                and meta["wire"] == 2
+                and meta["verification"]["passed"]
+            )
+            assert t.reads.schema.equals(wire.READS_SCHEMA)
+            assert t.departures.schema.equals(wire.DEPARTURES_SCHEMA)
+            assert t.insertions.schema.equals(wire.INSERTIONS_SCHEMA)
+            assert t.columns.schema.equals(wire.COLUMNS_SCHEMA)
+            assert t.arcs.schema.equals(wire.ARCS_SCHEMA)
+            assert t.n_columns == len(t.consensus) == t.columns.num_rows
+            want = rs.take_sequences(t.reads.column("read_row").to_numpy())
+            dep = t.departures.to_pylist()
+            ins = t.insertions.to_pylist()
+            for r in t.reads.to_pylist():
+                d = [x for x in dep if x["read_idx"] == r["idx"]]
+                i = [x for x in ins if x["read_idx"] == r["idx"]]
+                got = rebuild_window(
+                    t.consensus.encode(),
+                    r["span_lo"],
+                    r["span_hi"],
+                    [x["col"] for x in d],
+                    [x["base"] for x in d],
+                    [x["before_col"] for x in i],
+                    [x["kind"] for x in i],
+                    [x["bases"] for x in i],
+                )
+                assert got == want[r["idx"]].encode()
+                assert r["n_departures"] == len(d)
+                if r["placement"] & wire.PLACED:
+                    assert r["clip_5p"] == sum(
+                        len(x["bases"]) for x in i if x["kind"] == 1
+                    )
+                    assert r["clip_3p"] == sum(
+                        len(x["bases"]) for x in i if x["kind"] == 2
+                    )
+            # The arcs and candidate columns are the cluster's mapped evidence.
+            if meta["evidence"] is not None:
+                assert (
+                    t.arcs.num_rows
+                    and t.columns.filter(t.columns.column("candidate")).num_rows
+                )
+                assert meta["evidence"]["source_template_id"] == meta["template_id"]
+            else:
+                assert t.arcs.num_rows == 0
+    finally:
+        rs.close()
+
+
+def test_find_in_atlas_by_id_content_id_read_id_and_protein(atlas):
+    from constellation.sequencing.transcriptome.atlas.read import (
+        find_in_atlas,
+        open_atlas,
+        reads_by_id,
+    )
+
+    run_dir, base, _b = atlas
+    a = open_atlas(base / "atlas")
+    idx = a.index
+    cid = idx.column("cluster_id")[1].as_py()
+    assert find_in_atlas(a, str(cid)).column("cluster_id").to_pylist() == [cid]
+    assert find_in_atlas(a, f"cluster_{cid}").column("cluster_id").to_pylist() == [cid]
+    content = idx.column("consensus_content_id")[1].as_py()
+    assert cid in find_in_atlas(a, str(content)).column("cluster_id").to_pylist()
+    rows = reads_by_id(a, ["concat_AB"])
+    assert rows.num_rows == 2
+    got = sorted(find_in_atlas(a, "concat_AB").column("cluster_id").to_pylist())
+    assert got == sorted(set(rows.column("cluster_id").to_pylist()))
+    prot = pq.read_table(
+        run_dir / "clusters.parquet", columns=["cluster_id", "predicted_protein"]
+    ).to_pylist()
+    p = next(
+        x for x in prot if x["predicted_protein"] and len(x["predicted_protein"]) > 12
+    )
+    sub = p["predicted_protein"][3:11]
+    assert p["cluster_id"] in find_in_atlas(a, sub).column("cluster_id").to_pylist()
+    assert find_in_atlas(a, "no_such_read").num_rows == 0
+
+
+def test_export_bam_holds_every_member_aligned_to_its_consensus(atlas, tmp_path):
+    import pysam
+
+    from constellation.sequencing.transcriptome.atlas.read import export_bam, open_atlas
+    from constellation.sequencing.transcriptome.cluster.denovo.em.corpus import (
+        ReadStore,
+    )
+
+    run_dir, base, _b = atlas
+    a = open_atlas(base / "atlas")
+    ids = a.index.column("cluster_id").to_pylist()
+    path = export_bam(a, ids, tmp_path / "members.bam")
+    seqs = {
+        f"cluster_{c}": s
+        for c, s in zip(
+            *pq.read_table(
+                run_dir / "clusters.parquet",
+                columns=["cluster_id", "consensus_sequence"],
+            )
+            .to_pydict()
+            .values()
+        )
+    }
+    rs = ReadStore.open(run_dir / "corpus" / "reads.arrow")
+    try:
+        corpus = dict(
+            zip(
+                [
+                    f"{i}:{w}"
+                    for i, w in zip(rs.read_id.to_pylist(), rs.window_start.to_pylist())
+                ],
+                rs.sequence.to_pylist(),
+            )
+        )
+    finally:
+        rs.close()
+    n = 0
+    with pysam.AlignmentFile(str(path), "rb") as bam:
+        for rec in bam:
+            n += 1
+            assert rec.query_sequence == corpus[rec.query_name]
+            if rec.is_unmapped:
+                continue
+            ref = seqs[rec.reference_name]
+            # =/X say what the bytes say, and the walk ends at the read's.
+            q = rec.query_alignment_start
+            t = rec.reference_start
+            for op, length in rec.cigartuples:
+                if op in (7, 8):
+                    for k in range(length):
+                        assert (rec.query_sequence[q + k] == ref[t + k]) == (op == 7)
+                    q += length
+                    t += length
+                elif op == 1:
+                    q += length
+                elif op == 2:
+                    t += length
+            assert q == rec.query_alignment_end and t == rec.reference_end
+    assert n == a.store.n_reads

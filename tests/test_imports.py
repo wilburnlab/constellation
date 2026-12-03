@@ -250,6 +250,7 @@ import constellation.sequencing.quant.protein_counts
 import constellation.sequencing.transcriptome
 import constellation.sequencing.transcriptome.atlas
 import constellation.sequencing.transcriptome.atlas.manifest
+import constellation.sequencing.transcriptome.atlas.read
 import constellation.sequencing.transcriptome.atlas.revisions
 import constellation.sequencing.transcriptome.atlas.schemas
 import constellation.sequencing.transcriptome.atlas.store
