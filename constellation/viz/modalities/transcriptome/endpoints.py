@@ -300,6 +300,12 @@ async def cluster_detail(request: Request, session_id: str, key: str, cluster_id
         except AtlasError as exc:
             raise HTTPException(404, str(exc)) from None
         out.pop("consensus", None)  # a detail is small; the support view carries it
+        # Names the session found (a --demux-dir given at open) where the
+        # atlas holds none.
+        names = run.info.get("samples") or {}
+        for c in out.get("samples") or []:
+            if c.get("sample") is None and c.get("sample_id") is not None:
+                c["sample"] = names.get(str(c["sample_id"]))
         out["source"] = "store"
         out["revision"] = handle.revision
         return _plain(out)

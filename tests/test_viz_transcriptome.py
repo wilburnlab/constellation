@@ -568,3 +568,17 @@ def test_a_newly_published_revision_is_served_on_the_next_request(client, with_a
     assert again.built and again.revision != first
     second = client.get(f"{base}/clusters/{cid}/support").json()["revision"]
     assert second == again.revision == R.current_revision(copy / "atlas")
+
+
+def test_a_store_detail_names_samples_from_the_demux_directory_given(client, with_atlas, tmp_path) -> None:
+    demux = tmp_path / "demux"
+    (demux / "samples").mkdir(parents=True)
+    pq.write_table(
+        pa.table({"sample_id": [0, 1, 2], "sample_name": ["a", "b", "c"]}),
+        demux / "samples" / "samples.parquet",
+    )
+    sid = _open(client, with_atlas, demux_dir=str(demux))
+    base = _base(sid, with_atlas)
+    cid = _arrow(client.get(f"{base}/clusters?limit=1")).column("cluster_id")[0].as_py()
+    samples = client.get(f"{base}/clusters/{cid}").json()["samples"]
+    assert samples and all(s["sample"] == "abc"[s["sample_id"]] for s in samples)

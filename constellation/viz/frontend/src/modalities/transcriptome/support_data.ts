@@ -10,7 +10,7 @@
 
 import type { Table } from 'apache-arrow';
 import { ALLELE_N, MatrixData, MatrixIndex, alleleAt, indexMatrix } from '../../engine/matrix/model';
-import { type SupportMeta, templateLabel } from './types';
+import { type SupportMeta, templateLabel, templateRound } from './types';
 
 /** `reads.placement` bits (atlas/wire.py): how a read sits on the
  *  consensus shown. */
@@ -103,13 +103,15 @@ export function isFlagged(reads: ReadInfo, r: number): boolean {
 export function evidenceLabel(meta: SupportMeta): string | null {
   const e = meta.evidence;
   if (!e) return null;
-  const tmpl = templateLabel(Number(e.source_template_id));
+  // A template id names its own round (round 1's seeds are numbered by row).
+  const id = Number(e.source_template_id);
+  const tmpl = templateRound(id) === e.source_round ? templateLabel(id) : `round ${e.source_round}, template ${id}`;
   const sample =
     e.n_members_used < e.n_assigned
       ? `${e.n_members_used.toLocaleString('en-US')} of its ${e.n_assigned.toLocaleString('en-US')} reads`
       : `${e.n_assigned.toLocaleString('en-US')} reads`;
   const how = e.mapping === 'replay' ? '' : e.mapping === 'replay+aligned' ? ', mapped through an alignment' : ', mapped by aligning the template (its replay did not verify)';
-  return `M-step evidence (round ${e.source_round}, ${tmpl}, ${sample}${how})`;
+  return `M-step evidence (${tmpl}, ${sample}${how})`;
 }
 
 /** The node a read was merged or folded in from, or null for its own. */

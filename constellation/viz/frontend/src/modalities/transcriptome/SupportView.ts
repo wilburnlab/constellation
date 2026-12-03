@@ -62,7 +62,6 @@ import {
   templateLabel,
 } from './types';
 
-export const SIDE_W = 100;
 export const TRACKS_H = 176;
 const FALLBACK = { w: 800, h: 360 };
 
@@ -92,6 +91,8 @@ const SIDE_COLS = [
   { key: 'excess', label: '×err', title: 'departures over those expected at 1.2% error' },
 ] as const;
 const SIDE_COL_W = 16;
+/** The per-read columns' width: every column of SIDE_COLS, and the row labels' margin. */
+export const SIDE_W = 8 + SIDE_COLS.length * (SIDE_COL_W + 2);
 /** Rows at least this tall when a view opens, so each read is a row. */
 const OPEN_PX_PER_ROW = 2;
 /** Rows this tall are read letter by letter. */

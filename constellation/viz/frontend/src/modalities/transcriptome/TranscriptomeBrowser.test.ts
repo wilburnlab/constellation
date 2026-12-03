@@ -422,7 +422,7 @@ describe('Explore and Inspect', () => {
     expect((host.querySelector('.tx-top .tx-field:not(.tx-workspace)') as HTMLElement).hidden).toBe(true);
     // The arcs are said to be the M-step's, of its template's sample.
     const summary = host.querySelector('.tx-summary')!.textContent!;
-    expect(summary).toContain('M-step evidence (round 1, ');
+    expect(summary).toContain('M-step evidence (round 1, template 7, ');
     expect(summary).toContain('12 of its 36 reads');
     expect(summary).toContain('not these reads');
     expect(host.querySelector('.tx-foot')!.textContent).toContain('the consensus checked against its digest');

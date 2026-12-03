@@ -244,8 +244,8 @@ describe('placement under the store (wire v2)', () => {
       },
     });
     const label = evidenceLabel(meta)!;
-    expect(label).toContain('round 12');
-    expect(label).toContain('#1234');
+    expect(label).toContain('round 12 · template #1234');
+    expect(label.match(/round 12/g)).toHaveLength(1);
     expect(label).toContain('20,000 of its 30,000 reads');
     expect(label).toContain('did not verify');
     expect(evidenceLabel(supportMeta())).toBeNull();

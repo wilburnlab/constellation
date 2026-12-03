@@ -230,8 +230,8 @@ Each (entity, feature set) has exactly one state:
 ## 6. PR1 Atlas
 
 **Where the code lives:**
-- The reader is `sequencing/transcriptome/atlas/`. It uses numpy, pyarrow and `cluster/denovo/variants.py`, and an import-boundary test forbids it importing `.../em/`.
-- The builder is `em/atlas_build.py`.
+- The reader is `sequencing/transcriptome/atlas/` (`wire`, `schemas`, `store`, `manifest`, `revisions`, `read`). It uses numpy, pyarrow and `cluster/denovo/{variants,_cigar}.py`, and an import-boundary test forbids it importing `.../em/`.
+- The builders are `em/atlas_build.py` (support), `em/atlas_evidence.py` (evidence) and `em/atlas.py` (tables, FASTA, samples, stage keys, publication: `build_atlas`).
 
 **One revision (`atlas/revisions/<rev>/`):**
 
@@ -249,7 +249,11 @@ Each (entity, feature set) has exactly one state:
 | `support/departures.arrow` | `col i32`, `base u8` |
 | `support/insertions.arrow` | `before_col i32`, `kind i8` (interior / 5′ clip / 3′ clip / unplaced read), `bases large_binary` |
 | `support/read_index.arrow` | a `read_id` permutation; a lookup returns a range |
-| `support/evidence_{columns,arcs}.arrow` | with C6's provenance |
+| `support/clusters.arrow`, `support/stamp.json` | each cluster's range of reads; the format, counts and sizes, written last |
+| `evidence/{columns,arcs}.arrow` | the mapped candidate columns and arcs, sorted by cluster, each with its mapping status |
+| `evidence/clusters.arrow` | per cluster, C6's provenance (source round and template, `n_assigned`, `n_members_used`, the replay's verdict, the mapping) and its rows' ranges |
+
+The evidence is a stage of its own (C4 keys it apart from the support), so it has a directory of its own rather than files in `support/`; the stages run support → evidence → tables (the index carries each cluster's evidence status) → FASTA → samples.
 
 ### Phases
 
@@ -419,8 +423,47 @@ Also reported:
 
 | PR | Phase | State |
 |---|---|---|
-| PR1 | P0: this document, measurements, fixtures | contracts approved by the PI (2026-12-03); measured on em_261116 (below); `tests/_atlas_fixtures.py` |
+| PR1 | P0: this document, measurements, fixtures | contracts approved by the PI (2026-12-03); measured on em_261116 (below); `tests/_atlas_fixtures.py` (`c3512a4`) |
+| PR1 | P1: refactors that change no behaviour | `5befd3d` |
+| PR1 | P2: wire v2, server and frontend | `1c50002` |
+| PR1 | P3: the store's format and reader | `2980ac9` |
+| PR1 | P4: the builder | `4219c94` |
+| PR1 | P5: revisions, tables, the verb | `af93c3a` |
+| PR1 | P6: the M-step's evidence | `13d6874` |
+| PR1 | P7: the read API | `07f789b` |
+| PR1 | P8: the viz server | `3b98b9d` |
+| PR1 | P9: Explore · Inspect | `f056c24` |
+| PR1 | P10: documentation, real data | this commit (measurements below) |
 | PR0 | 1–6 | merged as #120 (2026-12-03): five phase commits and one for Codex's five findings |
+
+### P4–P10 measurements (em_261116, ext4, 6 workers of this 12-core workstation, 2026-12-03)
+
+**The build** (`transcriptome atlas`, every stage; the support blocks of an earlier full build reused under the same key):
+
+| Stage | Result |
+|---|---|
+| support, built whole | 18.5 min: membership, facts and the consensus copy 72 s (parent peak 4.5 GB), alignment 951 s (0.7 ms a read a worker: `pairwise_align` 0.41 ms, the walk, the judgement and the per-read rebuild check about 0.2 ms), the reduction 32 s in 8 buckets, the verification of a 2,000-cluster sample 10 s. Each worker held about 1.6 GB of its own. |
+| support, verification of every read | 159 s: all 9,420,584 members rebuilt from the finished store, byte for byte. |
+| members | 9,420,584 in 1,672,894 clusters (9,319,217 own, 101,367 absorbed, no fold); 9,415,057 admitted, 1,287 below their floor, 3,375 placed over less than half, 1,245 with no alignment (kept whole). The run predates the extent rule: every placed read is `EXTENT_UNJUDGED`. |
+| evidence | 14 min: 44,790 templates replayed (the parents of 47,786 clusters; assignments sorted in 27 s); 44,527 verified, 263 did not (all on `columns: p_value differs` — the run was made on OSC, and some recomputed p-values differ beyond `replay.FLOAT_RTOL`; nodes, membership and records matched), none raised. Mappings: 46,622 `replay`, 739 `replay+aligned`, 425 `aligned`. Each worker about 2 GB of its own. 157,424 columns, 147,191 arcs. |
+| tables | 42 s. |
+| FASTA | 474 s through pysam's single-threaded BGZF writer; 93 s once streamed through `bgzip -@ threads` (fixed in P10). |
+| disk | support 2.2 GB (`reads.arrow` 1.5 GB: about 160 bytes a read of fixed columns), tables 1.2 GB, FASTA 1.0 GB, evidence 34 MB; the work directory about 3 GB while building. |
+
+**The browser** (in-process through its HTTP API, a fresh server for each run of the measurements):
+
+| What | Target | Measured |
+|---|---|---|
+| A page of clusters (warm) | ≤ 100 ms | 35 ms (the first, with the index loaded and sorted: 0.37 s) |
+| Cluster 1857 (11,891 reads) | ≤ 1 s first, ≤ 300 ms warm | 0.18 s first, 0.024 s warm (by replay: about 24 s) |
+| The 50,149-read cluster (1172) | ≤ 2 s first | 0.38 s |
+| Id / read-id search | ≤ 100 ms | 23 ms / 13 ms |
+| Protein substring | ≤ 1 s | 0.73–0.80 s (a scan of the protein column; no k-mer index needed) |
+| Server start to the first cluster | ≤ 5 s | ready in 2.7 s, then 0.37 s for the list and about 0.2 s for the cluster |
+| Server memory | ≤ 2 GB | 2.1 GB resident after 1,000 views, of which 0.93 GB memory-mapped atlas pages the kernel can drop; 1.19 GB anonymous |
+| 1,000 random clusters, first touch | reported | p50 67–73 ms, p99 100–201 ms (one 3.7 s outlier in one of two runs, not repeated) |
+
+**Found on the way, for later:** a frame column a node does not carry (an insertion of a sibling) has no consensus column, so an arc between two of them is not drawn (cluster 1046: 236 of its template's 243 arcs); they could be drawn at their insertion points. A replay that differs from the run only beyond `FLOAT_RTOL` in an evidence float still has an exact frame-to-consensus mapping, which the evidence could use instead of the alignment fallback. Under replay, a rebuilt cluster's sample column is empty (before this PR too).
 
 ### P0 measurements (em_261116, ext4, `scripts/bench-transcriptome-atlas.py`)
 
