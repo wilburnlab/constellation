@@ -23,6 +23,13 @@ certified ``verified``) from what was computed on the one before.
 A request that is cancelled stops waiting; it does not cancel the work,
 which another request may be waiting on too. Work nobody waits on any more
 is cancelled if it has not started, and its key is free again either way.
+
+An atlas (docs/plans/transcriptome-atlas.md, PR1) needs none of that: its
+handles are keyed by the revision ``CURRENT`` names when a request arrives
+(so a newly published revision gets a new handle, and a handle never sees
+its revision change under it), a list's sort order is computed once per
+revision and kept, and a support view from the store runs on an executor of
+its own — never queued behind a replay.
 """
 
 from __future__ import annotations
@@ -154,6 +161,19 @@ REPLAYS = SingleFlight(max_entries=3, executor=_REPLAY_EXECUTOR)
 SUPPORT = SingleFlight(max_entries=16, executor=_REPLAY_EXECUTOR)
 INDEXES = SingleFlight(max_entries=4, executor=_INDEX_EXECUTOR)
 
+#: Support views from an atlas's store: memory-mapped slices, a fraction of
+#: a second each, so several at once and never behind a replay.
+_STORE_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="tx-store")
+STORE_SUPPORT = SingleFlight(max_entries=32, executor=_STORE_EXECUTOR)
+
+#: Open atlas revisions, by revision directory; and list orders, by
+#: (revision directory, sort, descending).
+_ATLASES: "OrderedDict[str, Any]" = OrderedDict()
+_SORTS: "OrderedDict[tuple, Any]" = OrderedDict()
+_ATLAS_LOCK = threading.Lock()
+_MAX_ATLASES = 4
+_MAX_SORTS = 16
+
 
 #: Files a pipeline rewrites whenever it changes what a replay or the
 #: cluster index reads: the final stage's outputs, and each round's records.
@@ -216,17 +236,81 @@ async def cluster_index_for(run_dir: Path) -> pa.Table:
     return await INDEXES.aget(revision, load)
 
 
+def atlas_revision(atlas_dir: Path) -> Path | None:
+    """The revision directory an atlas source serves now: a pinned revision
+    itself, else whatever ``CURRENT`` names (None when nothing is
+    published)."""
+    from constellation.sequencing.transcriptome.atlas.revisions import resolve_current
+
+    atlas_dir = Path(atlas_dir)
+    if (atlas_dir / "stages").is_dir() and (atlas_dir / "manifest.json").exists():
+        return atlas_dir
+    return resolve_current(atlas_dir)
+
+
+def atlas_handle(atlas_dir: Path):
+    """The open handle of the revision ``atlas_dir`` serves now (opened once
+    per revision and kept; its index and store load on first use)."""
+    from constellation.sequencing.transcriptome.atlas.read import AtlasError, open_atlas
+
+    rev = atlas_revision(atlas_dir)
+    if rev is None:
+        raise AtlasError(f"{atlas_dir}: no published revision")
+    key = str(rev.resolve())
+    with _ATLAS_LOCK:
+        got = _ATLASES.get(key)
+        if got is not None:
+            _ATLASES.move_to_end(key)
+            return got
+    handle = open_atlas(rev)
+    with _ATLAS_LOCK:
+        _ATLASES[key] = handle
+        _ATLASES.move_to_end(key)
+        while len(_ATLASES) > _MAX_ATLASES:
+            _ATLASES.popitem(last=False)
+    return handle
+
+
+def sort_order(handle, table: pa.Table, sort: str, descending: bool):
+    """The row order of ``table`` (the handle's list) by ``sort`` then
+    ``cluster_id``, computed once per revision and kept."""
+    import pyarrow.compute as pc
+
+    key = (str(handle.path), sort, bool(descending))
+    with _ATLAS_LOCK:
+        got = _SORTS.get(key)
+        if got is not None:
+            _SORTS.move_to_end(key)
+            return got
+    order = pc.sort_indices(
+        table,
+        sort_keys=[(sort, "descending" if descending else "ascending"), ("cluster_id", "ascending")],
+    ).to_numpy()
+    with _ATLAS_LOCK:
+        _SORTS[key] = order
+        while len(_SORTS) > _MAX_SORTS:
+            _SORTS.popitem(last=False)
+    return order
+
+
 def clear_all() -> None:
-    for cache in (REPLAYS, SUPPORT, INDEXES):
+    for cache in (REPLAYS, SUPPORT, INDEXES, STORE_SUPPORT):
         cache.clear()
+    with _ATLAS_LOCK:
+        _ATLASES.clear()
+        _SORTS.clear()
 
 
 __all__ = [
     "INDEXES",
     "REPLAYS",
+    "STORE_SUPPORT",
     "SUPPORT",
     "SingleFlight",
+    "atlas_handle",
+    "atlas_revision",
     "clear_all",
     "cluster_index_for",
     "run_revision",
+    "sort_order",
 ]

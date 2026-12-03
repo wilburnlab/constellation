@@ -104,10 +104,14 @@ class Atlas:
 def open_atlas(path: Path | str) -> Atlas:
     """Open an atlas: its directory (``CURRENT`` resolved once), one of its
     revisions, or the run it belongs to (``<run>/atlas``)."""
-    from constellation.core.manifests import manifest_kind
+    from constellation.core.manifests import ManifestError, manifest_kind
 
     p = Path(path).expanduser()
-    if p.is_dir() and manifest_kind(p) == ATLAS_KIND:
+    try:
+        kind = manifest_kind(p) if p.is_dir() else None
+    except ManifestError:  # a manifest of another shape: not an atlas's
+        kind = None
+    if kind == ATLAS_KIND:
         parent = p.parent
         return Atlas(p, parent.parent if parent.name == R.REVISIONS else None)
     for candidate in (p, p / "atlas"):
@@ -487,6 +491,32 @@ def atlas_support(atlas: Atlas, cluster_id: int) -> tuple[SupportTables, dict]:
     return tables, meta
 
 
+def atlas_support_tables(atlas: Atlas, cluster_id: int) -> tuple[dict[str, pa.Table], dict]:
+    """:func:`atlas_support` as the wire's six named tables (``differences``,
+    the columns where a template's nodes differ, is a replay's and empty
+    here) and its summary, with the reference and row counts."""
+    from constellation.sequencing.transcriptome.atlas.wire import DIFFERENCES_SCHEMA
+
+    st, meta = atlas_support(atlas, cluster_id)
+    tables = {
+        "reads": st.reads,
+        "departures": st.departures,
+        "insertions": st.insertions,
+        "columns": st.columns,
+        "arcs": st.arcs,
+        "differences": DIFFERENCES_SCHEMA.empty_table(),
+    }
+    meta = {
+        **meta,
+        "reference": st.reference,
+        "space": st.space,
+        "consensus": st.consensus,
+        "n_columns": int(st.n_columns),
+        "rows": {name: int(t.num_rows) for name, t in tables.items()},
+    }
+    return tables, meta
+
+
 def find_in_atlas(atlas: Atlas, query: str, *, limit: int = 200) -> pa.Table:
     """Index rows matching ``query``: a cluster id or a content id, a protein
     substring (>= 4 upper-case residues), or a read id (the clusters of each
@@ -643,6 +673,7 @@ __all__ = [
     "atlas_samples",
     "atlas_sequences",
     "atlas_support",
+    "atlas_support_tables",
     "export_bam",
     "find_in_atlas",
     "open_atlas",

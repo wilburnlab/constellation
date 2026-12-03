@@ -1,10 +1,12 @@
 """Transcriptome browser modality.
 
-The de novo EM clusterer's runs (``transcriptome cluster --mode em-*``):
-its clusters, and the support behind any one of them — the read matrix of
-its node against its consensus, with the M-step's column statistics and
-covariance arcs, re-created by verified replay. The plan is
-``docs/plans/transcriptome-browser.md`` (this is its PR2, the support view).
+The de novo EM clusterer's runs (``transcriptome cluster --mode em-*``) and
+their atlases (``transcriptome atlas``): the clusters, and the support behind
+any one of them — the read matrix of its members against its consensus, from
+the atlas's stored fresh alignments (Explore), or of its node re-created by
+verified replay (Inspect), with the M-step's column statistics and covariance
+arcs. The plans are ``docs/plans/transcriptome-browser.md`` (PR2, the
+support view) and ``docs/plans/transcriptome-atlas.md`` (PR1, the atlas).
 
 Importing this package registers the ``transcriptome`` modality. It has no
 track kernels: the support view is one view of six tables served by its own
@@ -32,6 +34,13 @@ from constellation.viz.modalities.transcriptome.session import (
 #: Every name this modality imports from a domain module, as
 #: ``(module, name)``; see ``tests/test_viz_import_boundary.py``.
 DOMAIN_IMPORTS = (
+    ("constellation.sequencing.transcriptome.atlas.read", "AtlasError"),
+    ("constellation.sequencing.transcriptome.atlas.read", "atlas_cluster"),
+    ("constellation.sequencing.transcriptome.atlas.read", "atlas_info"),
+    ("constellation.sequencing.transcriptome.atlas.read", "atlas_support_tables"),
+    ("constellation.sequencing.transcriptome.atlas.read", "find_in_atlas"),
+    ("constellation.sequencing.transcriptome.atlas.read", "open_atlas"),
+    ("constellation.sequencing.transcriptome.atlas.revisions", "resolve_current"),
     ("constellation.sequencing.transcriptome.cluster.denovo.em.results", "ReplayError"),
     ("constellation.sequencing.transcriptome.cluster.denovo.em.results", "cluster_index"),
     ("constellation.sequencing.transcriptome.cluster.denovo.em.results", "find_clusters"),
