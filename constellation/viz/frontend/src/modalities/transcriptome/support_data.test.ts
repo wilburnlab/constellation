@@ -206,3 +206,48 @@ describe('arcs', () => {
     expect(arcGeometry(two, (c) => c * 10 - 500, 200, 80, 12)).toEqual([]);
   });
 });
+
+describe('placement under the store (wire v2)', () => {
+  it('names the rules a read failed, and what is flagged', async () => {
+    const { BELOW_FLOOR, EXTENT_REFUSED, PLACED, UNDER_PLACED, flagNote, isFlagged, notPlacedNote } = await import('./support_data');
+    const reads = {
+      placement: Uint8Array.from([PLACED, PLACED | BELOW_FLOOR, PLACED | UNDER_PLACED | EXTENT_REFUSED, 0]),
+      floor: Float64Array.from([0.97, 0.97, 0.97, NaN]),
+      alnIdentity: Float64Array.from([0.99, 0.93, 0.98, NaN]),
+      role: Int8Array.from([0, 0, 1, 1]),
+      mstepSampled: [true, true, true, null],
+    } as unknown as import('./support_data').ReadInfo;
+    expect(flagNote(reads, 0)).toBeNull();
+    expect(flagNote(reads, 1)).toBe('refused by the final stage: below its identity floor (0.930 < 0.970)');
+    expect(flagNote(reads, 2)).toContain('less than half');
+    expect(flagNote(reads, 2)).toContain('end tolerance');
+    expect([0, 1, 2, 3].map((r) => isFlagged(reads, r))).toEqual([false, true, true, true]);
+    // The store aligns joined reads too: only the aligner can leave one out.
+    expect(notPlacedNote(reads, 3, 'store')).toContain('no alignment to this consensus');
+    expect(notPlacedNote(reads, 3, 'replay')).toContain('merged in by the final merge');
+  });
+
+  it('says what the arcs are, and how they were mapped', async () => {
+    const { evidenceLabel } = await import('./support_data');
+    const meta = supportMeta({
+      kind: 'store',
+      evidence: {
+        source_round: 12,
+        source_template_id: 12 * 2 ** 40 + 1234,
+        haplotype_id: 1,
+        n_assigned: 30000,
+        n_members_used: 20000,
+        subsample_fraction: 2 / 3,
+        replay_verified: false,
+        mapping: 'aligned',
+        detail: 'columns: p_value differs',
+      },
+    });
+    const label = evidenceLabel(meta)!;
+    expect(label).toContain('round 12');
+    expect(label).toContain('#1234');
+    expect(label).toContain('20,000 of its 30,000 reads');
+    expect(label).toContain('did not verify');
+    expect(evidenceLabel(supportMeta())).toBeNull();
+  });
+});

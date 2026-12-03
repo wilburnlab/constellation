@@ -41,6 +41,9 @@ import {
   defaultOrder,
   departureExcess,
   differingColumns,
+  evidenceLabel,
+  flagNote,
+  isFlagged,
   joinedFrom,
   notPlacedNote,
   orderByPair,
@@ -54,6 +57,7 @@ import {
   Space,
   SupportMeta,
   SupportTarget,
+  type Workspace,
   routeName,
   templateLabel,
 } from './types';
@@ -76,6 +80,11 @@ const ROW = {
 const SAMPLE_COLOURS = ['#a277ff', '#61ffca', '#ffca85', '#f694ff', '#82e2ff', '#ff6767', '#c3e88d', '#f7c67f'];
 const ROUTE_COLOURS: Record<number, string> = { 1: '#ffca85', 2: '#82e2ff', 3: '#f694ff' };
 const SIDE_COLS = [
+  {
+    key: 'flag',
+    label: '!',
+    title: 'red: refused by a rule of the final stage (identity floor, placement, extent); amber: no alignment at all (hover a read for which)',
+  },
   { key: 'sample', label: 'smp', title: 'sample' },
   { key: 'identity', label: 'id', title: 'identity to the consensus shown (matches over aligned length)' },
   { key: 'quality', label: 'Q', title: 'Dorado mean quality' },
@@ -94,6 +103,8 @@ export interface SupportViewOptions {
   base: string;
   /** Sample id → name. */
   samples: Record<string, string>;
+  /** Explore reads the atlas's store; Inspect (the default) replays. */
+  workspace?: Workspace;
 }
 
 function mix(a: string, b: string, t: number): string {
@@ -161,6 +172,7 @@ export class SupportView {
   private node: NodeChoice = 'cluster';
   private space: Space = 'consensus';
   private compare = false;
+  private workspace: Workspace;
   private data: SupportData | null = null;
   /** What `data` is of: the target, node and space it was loaded for.
    *  `target` / `node` / `space` say what is being loaded, which differs
@@ -185,6 +197,7 @@ export class SupportView {
 
   constructor(opts: SupportViewOptions) {
     this.opts = opts;
+    this.workspace = opts.workspace ?? 'inspect';
     this.root = document.createElement('div');
     this.root.className = 'tx-support';
 
@@ -323,6 +336,28 @@ export class SupportView {
 
   // ── what is shown ─────────────────────────────────────────────────
 
+  /** Explore or Inspect: what the next load asks for (and the reload of
+   *  what is shown, when something is). */
+  async setWorkspace(ws: Workspace, reload = true): Promise<void> {
+    if (ws === this.workspace) return;
+    this.workspace = ws;
+    if (ws === 'explore') {
+      this.node = 'cluster';
+      this.space = 'consensus';
+      this.compare = false;
+    }
+    // A template is a replay in either workspace: only a cluster reloads.
+    if (reload && this.target?.kind === 'cluster') await this.load();
+  }
+
+  get currentWorkspace(): Workspace {
+    return this.workspace;
+  }
+
+  get targetKind(): SupportTarget['kind'] | null {
+    return this.target?.kind ?? null;
+  }
+
   async show(target: SupportTarget, node?: NodeChoice, space?: Space): Promise<void> {
     this.target = target;
     this.node = node ?? (target.kind === 'cluster' ? 'cluster' : 'pooled');
@@ -338,6 +373,9 @@ export class SupportView {
         ? `/clusters/${t.clusterId}/support`
         : `/rounds/${t.round}/templates/${t.templateId}/support`;
     const q = new URLSearchParams({ node: String(this.node), space: this.space });
+    // A cluster's view says which workspace it is for; a template is always
+    // a replay.
+    if (t.kind === 'cluster') q.set('source', this.workspace === 'explore' ? 'store' : 'replay');
     return `${this.opts.base}${path}${table ? `/${table}` : ''}?${q.toString()}`;
   }
 
@@ -396,11 +434,13 @@ export class SupportView {
 
   private startProgress(): void {
     const started = Date.now();
+    const fromStore = this.workspace === 'explore' && this.target?.kind === 'cluster';
     const say = () => {
       const s = Math.round((Date.now() - started) / 1000);
-      this.loading.textContent =
-        `Replaying the M-step behind ${this.describeTarget()}… ${s} s` +
-        (s >= 5 ? ' — a node of 20,000 reads takes about a minute' : '');
+      this.loading.textContent = fromStore
+        ? `Reading the reads of ${this.describeTarget()} from the atlas… ${s} s`
+        : `Replaying the M-step behind ${this.describeTarget()}… ${s} s` +
+          (s >= 5 ? ' — a node of 20,000 reads takes about a minute' : '');
     };
     this.loading.hidden = false;
     say();
@@ -548,6 +588,12 @@ export class SupportView {
     }
     this.nodeSel.value = String(this.node);
     this.spaceSel.value = this.space;
+    // Explore is the cluster's own members against its consensus: one node,
+    // one space, nothing to compare (Inspect replays the template for those).
+    const store = meta.kind === 'store';
+    this.nodeSel.hidden = store;
+    this.spaceSel.hidden = store;
+    this.compareBtn.hidden = store;
     this.compareBtn.disabled = meta.kind === 'rebuilt' || (meta.nodes?.length ?? 0) < 2;
     this.compareBtn.classList.toggle('active', this.compare);
     this.compareBtn.textContent = this.compare ? 'All columns' : 'Compare nodes';
@@ -575,6 +621,24 @@ export class SupportView {
     let candidates = 0;
     for (let i = 0; i < data.columns.n; i += 1) candidates += data.columns.candidate[i];
     let what: string;
+    if (m.kind === 'store') {
+      let flagged = 0;
+      for (let r = 0; r < reads; r += 1) if (isFlagged(data.reads, r)) flagged += 1;
+      const joined = m.n_absorbed_reads + (m.n_folded_reads ?? 0);
+      what =
+        `Cluster ${m.cluster_id}: its ${n(reads)} reads${joined ? ` (${n(joined)} joined by the final merge or fold)` : ''}, ` +
+        `each aligned afresh to its consensus (${n(m.n_columns)} nt), one per row` +
+        (flagged ? `; ${n(flagged)} flagged (red: a rule of the final stage refuses it; amber: no alignment)` : '');
+      const label = evidenceLabel(m);
+      const arcs = data.arcs.n;
+      return (
+        `${what}. Grey: the read agrees with the consensus; colour: it differs. ` +
+        (label
+          ? `Candidate columns and ${n(arcs)} arc${arcs === 1 ? '' : 's'} are ${label} — of the template's reads in that round, ` +
+            'not these reads: Inspect replays it.'
+          : 'No M-step evidence for this cluster (its template split on nothing).')
+      );
+    }
     if (m.kind === 'rebuilt') {
       what =
         `Cluster ${m.cluster_id} was made by the final merge: its ${n(reads)} reads ` +
@@ -904,6 +968,9 @@ export class SupportView {
     const seq = (v: number, lo: number, hi: number, to = '#61ffca') =>
       Number.isFinite(v) ? mix('#252231', to, (v - lo) / (hi - lo)) : null;
     switch (key) {
+      case 'flag':
+        if (!(reads.placement[r] & PLACED)) return this.data!.meta.kind === 'store' ? '#ffb86c' : null;
+        return isFlagged(reads, r) ? '#ff6767' : null;
       case 'sample': {
         const s = reads.sampleId[r];
         return s === null ? null : SAMPLE_COLOURS[Math.abs(s) % SAMPLE_COLOURS.length];
@@ -971,18 +1038,27 @@ export class SupportView {
     }
     const m = data.meta;
     const lod = matrixLod(this.viewport());
-    const parts = [
-      m.kind === 'template' ? templateLabel(m.template_id ?? 0) : `${m.kind} cluster ${m.cluster_id} (round ${m.round})`,
-      `reference ${m.reference === 'pooled' ? 'pooled consensus' : `node ${m.reference}`}`,
-      `${data.reads.n.toLocaleString('en-US')} reads (${m.n_sampled.toLocaleString('en-US')} voted in the PWM${m.n_absorbed_reads ? `, ${m.n_absorbed_reads} merged in` : ''})`,
+    const parts =
+      m.kind === 'store'
+        ? [
+            `cluster ${m.cluster_id} from the atlas (revision ${m.revision ?? '?'}, round ${m.round})`,
+            `${data.reads.n.toLocaleString('en-US')} reads aligned afresh`,
+          ]
+        : [
+            m.kind === 'template' ? templateLabel(m.template_id ?? 0) : `${m.kind} cluster ${m.cluster_id} (round ${m.round})`,
+            `reference ${m.reference === 'pooled' ? 'pooled consensus' : `node ${m.reference}`}`,
+            `${data.reads.n.toLocaleString('en-US')} reads (${m.n_sampled.toLocaleString('en-US')} voted in the PWM${m.n_absorbed_reads ? `, ${m.n_absorbed_reads} merged in` : ''})`,
+          ];
+    parts.push(
       `${this.nCols().toLocaleString('en-US')} columns${this.compare ? ' where the nodes differ' : ''}`,
       `detail ${lod.x} × ${lod.y}`,
-    ];
+    );
     if (this.orderNote) parts.push(this.orderNote);
     this.foot.innerHTML = '';
     const verdict = document.createElement('span');
     verdict.className = m.verified ? 'tx-ok' : 'tx-bad';
-    verdict.textContent = m.verified ? '✓ verified against the run' : `✗ not the run: ${m.mismatch.join('; ')}`;
+    const checked = m.verification?.kind === 'content_id' ? 'the consensus checked against its digest' : 'verified against the run';
+    verdict.textContent = m.verified ? `✓ ${checked}` : `✗ not the run: ${m.mismatch.join('; ')}`;
     const text = document.createElement('span');
     text.textContent = ` · ${parts.join(' · ')}`;
     this.foot.append(verdict, text);
@@ -1055,6 +1131,7 @@ export class SupportView {
       `identity to this consensus ${fmt(reads.alnIdentity[r])} · to its E-step template ${fmt(reads.estepIdentity[r])} · Q ${fmt(reads.quality[r], 1)}`,
       `M-step margin ${fmt(reads.mstepMargin[r], 2)} · Δlogl ${fmt(reads.loglDelta[r], 2)}`,
       reads.placement[r] & PLACED ? `column ${c + 1}: ${allele}` : notPlacedNote(reads, r, data.meta.source),
+      ...(flagNote(reads, r) ? [flagNote(reads, r)!] : []),
       `departures ${fmt(this.excess[r], 2)}× expected`,
     ]);
   }
@@ -1082,6 +1159,7 @@ export class SupportView {
       `both minor in ${Number.isFinite(a.n11[i]) ? a.n11[i].toFixed(0) : '—'} of ${Number.isFinite(a.total[i]) ? a.total[i].toFixed(0) : '—'} co-observed reads`,
       `φ ${fmt(a.phi[i])} · log odds ${fmt(a.logOdds[i])}`,
       `p ${a.pValue[i].toExponential(1)}`,
+      ...(evidenceLabel(data.meta) ? [`${evidenceLabel(data.meta)}: not these reads`] : []),
       'click: sort reads by their state at the pair',
     ]);
   }

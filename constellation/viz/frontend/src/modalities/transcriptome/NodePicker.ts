@@ -174,6 +174,15 @@ export class NodePicker {
     this.list.appendChild(frag);
   }
 
+  /** Select the first row listed (Explore opens the largest cluster by
+   *  itself: from the store it takes a moment, not a replay's minute). */
+  chooseFirst(): boolean {
+    const row = this.rows[0];
+    if (!row) return false;
+    this.choose(row);
+    return true;
+  }
+
   private choose(row: ClusterRow): void {
     this.selected = row.cluster_id;
     for (const tr of Array.from(this.list.querySelectorAll('tr.selected'))) tr.classList.remove('selected');

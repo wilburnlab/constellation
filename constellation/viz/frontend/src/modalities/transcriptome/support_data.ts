@@ -10,7 +10,7 @@
 
 import type { Table } from 'apache-arrow';
 import { ALLELE_N, MatrixData, MatrixIndex, alleleAt, indexMatrix } from '../../engine/matrix/model';
-import type { SupportMeta } from './types';
+import { type SupportMeta, templateLabel } from './types';
 
 /** `reads.placement` bits (atlas/wire.py): how a read sits on the
  *  consensus shown. */
@@ -63,12 +63,53 @@ export interface ReadInfo {
 
 /** Why a listed read has no alignment to the consensus shown. */
 export function notPlacedNote(reads: ReadInfo, r: number, source?: string): string {
+  // The store aligns every member, own or joined: only the aligner can fail.
+  if (source === 'store') return 'no alignment to this consensus: the read is kept whole';
   if (reads.role[r] === ROLE_ABSORBED) return 'merged in by the final merge: not aligned to this frame';
   if (reads.role[r] === ROLE_FOLDED) return 'folded in after the final rebuild: not aligned to this frame';
-  if (source === 'store') return 'no alignment to this consensus';
   return reads.mstepSampled[r] === false
     ? 'not in the PWM sample (beyond the member cap)'
     : 'not aligned to this frame';
+}
+
+/** The rules of the final stage a read failed, as a phrase, or null when it
+ *  passed them all (or was never judged: replay judges nothing per read). */
+export function flagNote(reads: ReadInfo, r: number): string | null {
+  const p = reads.placement[r];
+  if (!(p & PLACED)) return null;
+  const why: string[] = [];
+  if (p & BELOW_FLOOR) {
+    const f = reads.floor[r];
+    const id = reads.alnIdentity[r];
+    why.push(
+      Number.isFinite(f) && Number.isFinite(id)
+        ? `below its identity floor (${id.toFixed(3)} < ${f.toFixed(3)})`
+        : 'below its identity floor',
+    );
+  }
+  if (p & UNDER_PLACED) why.push('placed over less than half of the shorter of read and consensus');
+  if (p & EXTENT_REFUSED) why.push('an end beyond the end tolerance');
+  return why.length ? `refused by the final stage: ${why.join('; ')}` : null;
+}
+
+/** A read the final stage would not admit, or one with no alignment. */
+export function isFlagged(reads: ReadInfo, r: number): boolean {
+  const p = reads.placement[r];
+  return !(p & PLACED) || (p & (BELOW_FLOOR | UNDER_PLACED | EXTENT_REFUSED)) !== 0;
+}
+
+/** What the arcs and candidate columns are, when they came from the M-step
+ *  (C6): the parent template's sample in its round, not these reads. */
+export function evidenceLabel(meta: SupportMeta): string | null {
+  const e = meta.evidence;
+  if (!e) return null;
+  const tmpl = templateLabel(Number(e.source_template_id));
+  const sample =
+    e.n_members_used < e.n_assigned
+      ? `${e.n_members_used.toLocaleString('en-US')} of its ${e.n_assigned.toLocaleString('en-US')} reads`
+      : `${e.n_assigned.toLocaleString('en-US')} reads`;
+  const how = e.mapping === 'replay' ? '' : e.mapping === 'replay+aligned' ? ', mapped through an alignment' : ', mapped by aligning the template (its replay did not verify)';
+  return `M-step evidence (round ${e.source_round}, ${tmpl}, ${sample}${how})`;
 }
 
 /** The node a read was merged or folded in from, or null for its own. */
