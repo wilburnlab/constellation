@@ -26,9 +26,7 @@ the fork is one survivor's consensus and its read rows.
 
 from __future__ import annotations
 
-import multiprocessing as mp
-from collections import deque
-from concurrent.futures import ProcessPoolExecutor
+from dataclasses import dataclass
 
 import numpy as np
 import pyarrow as pa
@@ -44,6 +42,7 @@ from constellation.sequencing.transcriptome.cluster.denovo.em.mstep_pool import 
     MStepParams,
     _reads,
 )
+from constellation.sequencing.transcriptome.cluster.denovo.em.pool import imap_fork
 from constellation.sequencing.transcriptome.cluster.denovo.em.realign import (
     align_finalist,
 )
@@ -82,6 +81,65 @@ _IN_FLIGHT = 4
 _MIN_PLACED_FRACTION = MIN_PLACED_FRACTION
 
 
+@dataclass(frozen=True, slots=True)
+class Verdict:
+    """What the final rebuild's admission rules say of one alignment of a
+    read to a consensus: each rule judged on its own, so a caller that keeps
+    a refused read (the atlas) can say which rules refused it."""
+
+    #: ``n_match / aln_len`` under the read's floor.
+    below_floor: bool
+    #: Placed over less than half of the shorter of read and consensus.
+    under_placed: bool
+    #: An end beyond the tolerance; ``None`` when no tolerance was given (a
+    #: run from before the extent rule), so extent was not judged.
+    extent_refused: bool | None
+
+    @property
+    def admitted(self) -> bool:
+        return not (self.below_floor or self.under_placed or self.extent_refused)
+
+
+def judge_placement(
+    hit,
+    read_len: int,
+    cons_len: int,
+    *,
+    identity_floor: float,
+    end_tolerance: int | None,
+) -> Verdict:
+    """:class:`Verdict` of ``hit`` (a :class:`~.realign.Finalist` with
+    ``aln_len > 0``) of a read of ``read_len`` on a consensus of
+    ``cons_len``: the identity floor, the placement guard
+    (``scheduler.placed_enough``) and the E-step's extent rule
+    (``scheduler.extent_ok``)."""
+    return Verdict(
+        below_floor=hit.n_match / hit.aln_len < identity_floor,
+        under_placed=not placed_enough(
+            hit.q_start,
+            hit.q_end,
+            hit.t_start,
+            hit.t_end,
+            read_len,
+            cons_len,
+            fraction=_MIN_PLACED_FRACTION,
+        ),
+        extent_refused=(
+            None
+            if end_tolerance is None
+            else not extent_ok(
+                hit.q_start,
+                hit.q_end,
+                read_len,
+                hit.t_start,
+                hit.t_end,
+                cons_len,
+                tolerance=end_tolerance,
+            )
+        ),
+    )
+
+
 def align_to_survivor(
     read: str,
     consensus: str,
@@ -108,29 +166,18 @@ def align_to_survivor(
     )
     if hit is None or hit.aln_len <= 0:
         return None
-    if hit.n_match / hit.aln_len < identity_floor:
-        return None
-    if not placed_enough(
-        hit.q_start,
-        hit.q_end,
-        hit.t_start,
-        hit.t_end,
+    verdict = judge_placement(
+        hit,
         len(read),
         len(consensus),
-        fraction=_MIN_PLACED_FRACTION,
-    ):
+        identity_floor=identity_floor,
+        end_tolerance=end_tolerance,
+    )
+    if verdict.below_floor or verdict.under_placed:
         return None
     # The E-step's extent rule: a read of another extent was never one of
     # the survivor's reads (`scheduler.extent_ok`).
-    if not extent_ok(
-        hit.q_start,
-        hit.q_end,
-        len(read),
-        hit.t_start,
-        hit.t_end,
-        len(consensus),
-        tolerance=end_tolerance,
-    ):
+    if verdict.extent_refused:
         if why is not None:
             why.append("extent")
         return None
@@ -336,29 +383,9 @@ def _rebuild_one_or_error(row, consensus, read_rows, **kwargs):
 
 
 def _imap(fn, calls: list, threads: int):
-    """``fn(*args, **kw)`` for each ``(args, kw)`` of ``calls``, in order: in
-    this process for one worker, else in a fork pool holding at most
-    ``workers * _IN_FLIGHT`` calls in flight. ``fn`` is module-level, so it
-    pickles by name; numpy, edlib and the consensus kernel only below the
-    fork."""
-    workers = max(1, min(int(threads), len(calls)))
-    if workers == 1:
-        for args, kw in calls:
-            yield fn(*args, **kw)
-        return
-    ctx = mp.get_context("fork")
-    with ProcessPoolExecutor(max_workers=workers, mp_context=ctx) as pool:
-        flying: deque = deque()
-        try:
-            for args, kw in calls:
-                flying.append(pool.submit(fn, *args, **kw))
-                if len(flying) >= workers * _IN_FLIGHT:
-                    yield flying.popleft().result()
-            while flying:
-                yield flying.popleft().result()
-        finally:
-            for future in flying:
-                future.cancel()
+    """The fork-pool map the rebuild runs its survivors through
+    (:func:`~.pool.imap_fork`, shared with the atlas builder)."""
+    return imap_fork(fn, calls, threads, in_flight=_IN_FLIGHT)
 
 
 def rebuild_survivors(

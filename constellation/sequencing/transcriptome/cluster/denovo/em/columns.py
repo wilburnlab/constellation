@@ -49,6 +49,7 @@ from constellation.sequencing.transcriptome.cluster.denovo.consensus import (
 from constellation.sequencing.transcriptome.cluster.denovo.variants import (
     ErrorModel,
     benjamini_hochberg,
+    context_eps,
     homopolymer_runs,
     survival,
 )
@@ -361,12 +362,7 @@ def column_stats(
     # pre-planned column space exists to remove, one layer up.
     is_gap = (major == _GAP) | (minor == _GAP)
     is_hp = is_gap & (hp_run >= 2)
-
-    eps = np.full(f, model.eps_sub, dtype=np.float64)
-    eps[is_gap & ~is_hp] = model.eps_indel
-    for i in np.flatnonzero(is_hp):
-        eps[i] = model.epsilon_homopolymer(int(hp_run[i]))
-    np.maximum(eps, float(eps_floor), out=eps)
+    eps = context_eps(major, minor, hp_run, model, eps_floor)
 
     lo, hi = member_spans(cres)
     w = np.array([float(m.weight) for m in cres.members], dtype=np.float64)

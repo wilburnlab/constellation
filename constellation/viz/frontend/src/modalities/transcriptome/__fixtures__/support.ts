@@ -1,12 +1,12 @@
 // Test-only: a template of two nodes as the support routes send it, with
-// the server's column names and types (em/support.py's schemas).
+// the server's column names and types (atlas/wire.py's schemas, wire v2).
 //
 // Twelve columns, reference ACGTACGTACGT. Node 0: reads 0, 1 and 2 (read 2
 // with one error, a T at column 5) and read 5, not in the PWM sample. Node
 // 1: reads 3 and 4, which carry the haplotype — G at column 3 and C at
 // column 8, the two candidate columns, joined by one arc.
 
-import { Bool, Float32, Float64, Int32, Int64, Int8, Table, Utf8, vectorFromArray } from 'apache-arrow';
+import { Binary, Bool, Float32, Float64, Int32, Int64, Int8, Table, Uint8, Utf8, vectorFromArray } from 'apache-arrow';
 import type { SupportMeta } from '../types';
 
 export const N_COLS = 12;
@@ -19,6 +19,9 @@ export function supportMeta(overrides: Partial<SupportMeta> = {}): SupportMeta {
     mismatch: [],
     warnings: [],
     template_id: 7,
+    wire: 2,
+    source: 'replay',
+    verification: { kind: 'replay', passed: true, detail: [] },
     params_source: 'round',
     status: 'ok',
     n_reads: 6,
@@ -42,33 +45,43 @@ export function supportTables(): Record<string, Table> {
     idx: vectorFromArray([0, 1, 2, 3, 4, 5], new Int32()),
     read_row: vectorFromArray([10, 11, 12, 13, 14, 15], new Int32()),
     read_id: vectorFromArray(['r0', 'r1', 'r2', 'r3', 'r4', 'r5'], new Utf8()),
+    window_start: vectorFromArray([10, 10, 10, 10, 10, 10], new Int32()),
     sample_id: vectorFromArray([0n, 1n, 0n, 1n, 2n, null], new Int64()),
     node: vectorFromArray([0, 0, 0, 1, 1, 0], new Int32()),
-    absorbed_from: vectorFromArray([null, null, null, null, null, null], new Int64()),
-    sampled: vectorFromArray([true, true, true, true, true, false], new Bool()),
-    folded: vectorFromArray([false, false, false, false, false, null], new Bool()),
-    margin: vectorFromArray([9.5, 9.5, 8.1, 9.5, 9.5, null], new Float32()),
+    role: vectorFromArray([0, 0, 0, 0, 0, 0], new Int8()),
+    source_node: vectorFromArray([null, null, null, null, null, null], new Int64()),
+    // Under replay a read is placed when it voted; read 5 is beyond the cap.
+    placement: vectorFromArray([1, 1, 1, 1, 1, 0], new Uint8()),
+    floor: vectorFromArray([null, null, null, null, null, null], new Float32()),
     span_lo: vectorFromArray([0, 0, 2, 0, 1, null], new Int32()),
     span_hi: vectorFromArray([12, 12, 10, 12, 12, null], new Int32()),
     n_departures: vectorFromArray([0, 0, 1, 2, 2, 0], new Int32()),
     clip_5p: vectorFromArray([0, 0, 0, 0, 0, null], new Int32()),
     clip_3p: vectorFromArray([0, 0, 0, 0, 0, null], new Int32()),
     dorado_quality: vectorFromArray([30, 28, 22, 31, 29, 18], new Float32()),
-    identity: vectorFromArray([0.99, 0.995, 0.98, 0.99, 0.99, 0.97], new Float32()),
+    aln_identity: vectorFromArray([1, 12 / 14, 7 / 8, 10 / 12, 9 / 11, null], new Float32()),
+    estep_identity: vectorFromArray([0.99, 0.995, 0.98, 0.99, 0.99, 0.97], new Float32()),
     logl_delta: vectorFromArray([0, 0, 0, 0, 0, null], new Float32()),
     runner_up_template_id: vectorFromArray([null, null, 9n, null, null, null], new Int64()),
+    runner_up_identity: vectorFromArray([null, null, 0.97, null, null, null], new Float32()),
     runner_up_logl_gap: vectorFromArray([null, null, 3.5, null, null, null], new Float32()),
+    mstep_sampled: vectorFromArray([true, true, true, true, true, false], new Bool()),
+    mstep_folded: vectorFromArray([false, false, false, false, false, null], new Bool()),
+    mstep_margin: vectorFromArray([9.5, 9.5, 8.1, 9.5, 9.5, null], new Float32()),
   });
   const departures = new Table({
     read_idx: vectorFromArray([2, 3, 3, 4, 4], new Int32()),
     col: vectorFromArray([5, 3, 8, 3, 8], new Int32()),
     allele: vectorFromArray([3, 2, 1, 2, 1], new Int8()),
+    base: vectorFromArray([84, 71, 67, 71, 67], new Uint8()), // T G C G C
   });
   const insertions = new Table({
     read_idx: vectorFromArray([1], new Int32()),
     before_col: vectorFromArray([6], new Int32()),
     length: vectorFromArray([2], new Int32()),
     placed: vectorFromArray([true], new Bool()),
+    kind: vectorFromArray([0], new Int8()),
+    bases: vectorFromArray([null], new Binary()),
   });
   const cols = Array.from({ length: N_COLS }, (_, i) => i);
   const candidate = cols.map((c) => c === 3 || c === 8);

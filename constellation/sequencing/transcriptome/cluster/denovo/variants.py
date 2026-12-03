@@ -79,6 +79,38 @@ def homopolymer_runs(codes: np.ndarray) -> np.ndarray:
 _homopolymer_runs = homopolymer_runs
 
 
+def context_eps(
+    major: np.ndarray,
+    minor: np.ndarray,
+    hp_run: np.ndarray,
+    model: ErrorModel,
+    eps_floor: float = 0.0,
+) -> np.ndarray:
+    """Each column's error rate ε under ``model``, from its context.
+
+    A column whose major or minor allele is a gap (code 4) is a length
+    change: a homopolymer indel at its run length when the run is two or
+    longer, else a plain indel; any other column is a substitution. Keyed off
+    either allele, because on a minority-insertion column the MAJOR allele is
+    the gap. ``eps_floor`` is the M-step's annealing floor.
+
+    The M-step's own rule (``em.columns.column_stats`` calls it), here
+    beside ``ErrorModel`` so a reader of stored alignments can compute the ε
+    the run would have used without importing the EM.
+    """
+    major = np.asarray(major)
+    minor = np.asarray(minor)
+    hp_run = np.asarray(hp_run)
+    is_gap = (major == 4) | (minor == 4)
+    is_hp = is_gap & (hp_run >= 2)
+    eps = np.full(major.shape[0], model.eps_sub, dtype=np.float64)
+    eps[is_gap & ~is_hp] = model.eps_indel
+    for i in np.flatnonzero(is_hp):
+        eps[i] = model.epsilon_homopolymer(int(hp_run[i]))
+    np.maximum(eps, float(eps_floor), out=eps)
+    return eps
+
+
 def _run_length_encode(seq: str) -> tuple[np.ndarray, np.ndarray]:
     """``(letters, lengths)`` of ``seq``'s homopolymer runs, as uint8 / int64."""
     arr = np.frombuffer(seq.encode("ascii"), dtype=np.uint8)

@@ -301,9 +301,63 @@ def assignments(run_dir: Path, round_index: int, columns: list[str] | None = Non
     return pa_ds.dataset(files).to_table(columns=columns)
 
 
+def _corpus_in_read_id_order(run_dir: Path) -> bool:
+    """Whether the corpus records that its rows are in ``read_id`` order
+    (``corpus/settings.json`` ``row_order``, written since 2026-10-01)."""
+    try:
+        settings = json.loads((Path(run_dir) / "corpus" / "settings.json").read_text())
+    except (OSError, ValueError):
+        return False
+    order = settings.get("row_order") if isinstance(settings, dict) else None
+    return bool(order) and order[0] == "read_id"
+
+
+class _SortedIds:
+    """The corpus's ``read_id`` column as a sequence ``bisect`` can search,
+    touching only the values a search compares (log2 of the corpus each)."""
+
+    def __init__(self, column: pa.ChunkedArray) -> None:
+        self._chunks = column.chunks
+        lengths = [len(c) for c in self._chunks]
+        self._starts = np.concatenate([[0], np.cumsum(lengths)]).astype(np.int64)
+
+    def __len__(self) -> int:
+        return int(self._starts[-1])
+
+    def __getitem__(self, i: int) -> str:
+        c = int(np.searchsorted(self._starts, i, side="right")) - 1
+        return self._chunks[c][i - int(self._starts[c])].as_py()
+
+
 def read_rows_for_ids(run_dir: Path, read_ids: list[str]) -> pa.Table:
-    """``(read_id, read_row)`` for the ids found in the corpus."""
+    """``(read_id, read_row)`` for the ids found in the corpus, in corpus
+    order. An id names every window of its read, so it can have several
+    rows (``sequencing.transcriptome.windows``).
+
+    A corpus in ``read_id`` order (``corpus/settings.json``) is searched by
+    bisection, a few dozen values an id; any other is scanned whole.
+    """
+    import bisect
+
     path = Path(run_dir) / "corpus" / "reads.arrow"
+    if not _corpus_in_read_id_order(run_dir):
+        return _scan_rows_for_ids(path, read_ids)
+    rows: list[int] = []
+    with pa.memory_map(str(path), "r") as mm:
+        ids = _SortedIds(pa.ipc.open_file(mm).read_all().column("read_id"))
+        for rid in sorted(set(read_ids)):
+            lo = bisect.bisect_left(ids, rid)
+            hi = bisect.bisect_right(ids, rid, lo=lo)
+            rows.extend(range(lo, hi))
+        out_ids = [ids[r] for r in rows]
+    return pa.table(
+        {"read_id": pa.array(out_ids, pa.string()), "read_row": pa.array(rows, pa.int64())}
+    )
+
+
+def _scan_rows_for_ids(path: Path, read_ids: list[str]) -> pa.Table:
+    """:func:`read_rows_for_ids` by a scan of every batch, for a corpus
+    that does not record its order."""
     want = pa.array(list(read_ids), pa.string())
     out_ids, out_rows = [], []
     with pa.memory_map(str(path), "r") as mm:

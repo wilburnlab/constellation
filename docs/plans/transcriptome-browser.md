@@ -2,6 +2,8 @@
 
 **Status:** design approved for its work order, 2026-11-14 (§12). PR1, the EM evidence contract, is built on `feat/em-evidence` (§13); PRs 2–6 are scoped, and each gets a detailed plan when it starts.
 
+**Since 2026-12-01 the rest of this work is planned in [transcriptome-atlas.md](transcriptome-atlas.md)** (the atlas, an annotation engine, Explore · Inspect, history and the star field). What it changes here is in §13c.
+
 **Companion:** [docs/reviews/em-clusterer-2026-11-14.md](../reviews/em-clusterer-2026-11-14.md), referred to here as *the review*. It covers what the EM clusterer computes, what it writes, and the findings (F1–F12) this design depends on, with their status.
 
 **Sources for the platform.**
@@ -605,6 +607,15 @@ Template 13194139534009 of round 12 (four nodes, 33 significant edges) shows in 
 And the validation limits it listed: `min_reads` / `offset` bounded at int64, a template number a JavaScript number cannot hold is refused, a manifest that is not a JSON object is not an EM run, and `find_clusters` matches nothing for an id beyond int64 or a non-ASCII digit.
 
 **Next (PI, 2026-11-20):** PR3 is the EM extent fix — a read joins a template only when their ends agree within one end tolerance (30 nt), a node's ends are its reads' median ends, reads with no template of their extent seed new ones, truncation is answered afterwards by `contained` edges — together with the EM performance work already identified, after this PR merges. The graph and layout engine and the PRs after it move back one.
+
+## 13c. After the atlas (PR1 of transcriptome-atlas.md, 2026-12-03)
+
+The review of this browser (`docs/reviews/transcriptome-browser-2026-11-29.md`) found that every view was a replay over data stored the way the pipeline produced it, so a cold cluster of 11,891 reads took about 24 s. The atlas program answers it, and changes this plan in four places:
+
+- **Two workspaces.** The support view of §5.3 reads a cluster's members from the atlas's store in **Explore** (every member aligned afresh to the cluster's consensus, none dropped, refused reads flagged by rule) and replays in **Inspect** (a template, another node, the frame, Compare), as before. D1 stands for Inspect; Explore never replays.
+- **The wire is v2** (C2 of the atlas plan): explicit placement bits, roles, both identities, and the read's own bytes; both producers fill it, and the summary names its source and how it was checked (`replay`, or `content_id` for the store).
+- **Evidence is labelled as historical** (C6): Explore draws the M-step's candidate columns and arcs on the cluster's consensus, mapped at build time from a verified replay, and says that they describe the parent template's sample in its round, not the reads shown.
+- **What remains** of §5 and §9 — the star map, the history view, layers, sample metadata — is re-planned as the atlas program's PR2–PR7: annotation before the star field, history as its own store.
 
 ## 14. WebGL: the trade-offs (decided at PR4's first step)
 

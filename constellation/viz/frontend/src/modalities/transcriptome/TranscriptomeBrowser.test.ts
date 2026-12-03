@@ -355,3 +355,148 @@ describe('TranscriptomeBrowser', () => {
     browser = null;
   });
 });
+
+// ── Explore and Inspect (docs/plans/transcriptome-atlas.md, PR1) ─────
+
+const EVIDENCE = {
+  source_round: 1,
+  source_template_id: 7,
+  haplotype_id: 0,
+  n_assigned: 36,
+  n_members_used: 12,
+  subsample_fraction: 1 / 3,
+  replay_verified: true,
+  mapping: 'replay' as const,
+  detail: null,
+};
+
+/** The session's one run is `run`; a store request is answered as the
+ *  atlas's (kind `store`, with its evidence's provenance). */
+function serve(run: RunInfo): void {
+  const inner = globalThis.fetch;
+  const replayMeta = server.meta;
+  server.meta = (url) =>
+    url.searchParams.get('source') === 'store'
+      ? supportMeta({
+          kind: 'store',
+          source: 'store',
+          cluster_id: 42,
+          haplotype_id: 0,
+          reference: 'cluster',
+          verification: { kind: 'content_id', passed: true, detail: [] },
+          nodes: [{ haplotype_id: 0, n_reads: 6 }],
+          revision: '20261203T000000Z-abcdef12',
+          evidence: EVIDENCE,
+        })
+      : replayMeta(url);
+  vi.stubGlobal('fetch', async (input: string) => {
+    if (new URL(input, 'http://x').pathname === `/api/transcriptome/sessions/${SID}/runs`) {
+      server.urls.push(input);
+      return new Response(JSON.stringify([run]), { status: 200 });
+    }
+    return inner(input);
+  });
+}
+
+const BOTH: RunInfo = { ...RUN, capabilities: { store: true, replay: true } };
+
+function wsButton(name: 'Explore' | 'Inspect'): HTMLButtonElement {
+  return Array.from(host.querySelectorAll('.tx-workspace .tx-btn')).find((b) => b.textContent === name) as HTMLButtonElement;
+}
+
+describe('Explore and Inspect', () => {
+  it('a run with an atlas opens in Explore, its first cluster read from the store', async () => {
+    serve(BOTH);
+    browser = new TranscriptomeBrowser({ host, sessionId: SID });
+    await browser.mount();
+    await flush();
+    expect(browser.currentWorkspace).toBe('explore');
+    expect(wsButton('Explore').classList.contains('active')).toBe(true);
+    const support = server.urls.filter((u) => u.includes('/clusters/42/support'));
+    expect(support).toHaveLength(7);
+    for (const u of support) expect(u).toContain('source=store');
+    // The six tables are of the revision the summary named.
+    const tables = support.filter((u) => /\/support\/\w+\?/.test(u));
+    expect(tables).toHaveLength(6);
+    for (const u of tables) expect(u).toContain('revision=20261203T000000Z-abcdef12');
+    expect(support.filter((u) => !/\/support\/\w+\?/.test(u))[0]).not.toContain('revision=');
+    // One node, one space, nothing to compare; no template to open here.
+    const selects = host.querySelectorAll('.tx-support select');
+    expect((selects[0] as HTMLSelectElement).hidden).toBe(true);
+    expect((selects[1] as HTMLSelectElement).hidden).toBe(true);
+    expect((host.querySelector('.tx-top .tx-field:not(.tx-workspace)') as HTMLElement).hidden).toBe(true);
+    // The arcs are said to be the M-step's, of its template's sample.
+    const summary = host.querySelector('.tx-summary')!.textContent!;
+    expect(summary).toContain('M-step evidence (round 1, template 7, ');
+    expect(summary).toContain('12 of its 36 reads');
+    expect(summary).toContain('not these reads');
+    expect(host.querySelector('.tx-foot')!.textContent).toContain('the consensus checked against its digest');
+    expect(location.hash).toBe('#cluster=42&ws=explore');
+  });
+
+  it('Inspect re-reads the cluster by replay, and back', async () => {
+    serve(BOTH);
+    browser = new TranscriptomeBrowser({ host, sessionId: SID });
+    await browser.mount();
+    await flush();
+    server.urls.length = 0;
+    wsButton('Inspect').click();
+    await flush();
+    const replayed = server.urls.filter((u) => u.includes('/clusters/42/support'));
+    expect(replayed).toHaveLength(7);
+    for (const u of replayed) expect(u).toContain('source=replay');
+    expect((host.querySelectorAll('.tx-support select')[0] as HTMLSelectElement).hidden).toBe(false);
+    expect(location.hash).toBe('#cluster=42&ws=inspect');
+    server.urls.length = 0;
+    wsButton('Explore').click();
+    await flush();
+    expect(server.urls.filter((u) => u.includes('source=store'))).toHaveLength(7);
+  });
+
+  it('opening a template from Explore replays the template, not the cluster first', async () => {
+    serve(BOTH);
+    browser = new TranscriptomeBrowser({ host, sessionId: SID });
+    await browser.mount();
+    await flush();
+    server.urls.length = 0;
+    (Array.from(host.querySelectorAll('.tx-detail .tx-btn')).find((b) => b.textContent?.startsWith('Open its template')) as HTMLButtonElement).click();
+    await flush();
+    expect(browser.currentWorkspace).toBe('inspect');
+    expect(server.urls.filter((u) => u.includes('/clusters/42/support'))).toHaveLength(0);
+    expect(server.urls.filter((u) => u.includes('/rounds/1/templates/7/support'))).toHaveLength(7);
+  });
+
+  it('a workspace the run cannot serve is offered disabled, with why', async () => {
+    serve({ ...RUN, capabilities: { store: true, replay: false } });
+    browser = new TranscriptomeBrowser({ host, sessionId: SID });
+    await browser.mount();
+    await flush();
+    expect(wsButton('Inspect').disabled).toBe(true);
+    expect(wsButton('Inspect').title).toContain('needs the run');
+    expect(Array.from(host.querySelectorAll('.tx-detail .tx-btn')).some((b) => b.textContent?.startsWith('Open its template'))).toBe(false);
+    browser.dispose();
+    browser = null;
+    host.innerHTML = '';
+    serve(RUN); // a server from before the atlas: replay only
+    browser = new TranscriptomeBrowser({ host, sessionId: SID });
+    await browser.mount();
+    await flush();
+    expect(browser.currentWorkspace).toBe('inspect');
+    expect(wsButton('Explore').disabled).toBe(true);
+    expect(wsButton('Explore').title).toContain('transcriptome atlas');
+  });
+
+  it('the URL names the workspace, and is followed where the run serves it', async () => {
+    expect(parseInitial('#cluster=42&ws=explore')).toEqual({ cluster: 42, workspace: 'explore' });
+    expect(parseInitial('#ws=inspect')).toEqual({ workspace: 'inspect' });
+    expect(parseInitial('#cluster=42&ws=other')).toEqual({ cluster: 42 });
+    serve(BOTH);
+    browser = new TranscriptomeBrowser({ host, sessionId: SID, initial: { cluster: 42, workspace: 'inspect' } });
+    await browser.mount();
+    await flush();
+    expect(browser.currentWorkspace).toBe('inspect');
+    const support = server.urls.filter((u) => u.includes('/clusters/42/support'));
+    expect(support.length).toBeGreaterThan(0);
+    for (const u of support) expect(u).toContain('source=replay');
+  });
+});

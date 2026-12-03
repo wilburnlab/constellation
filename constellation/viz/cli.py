@@ -14,7 +14,8 @@ Subcommands:
   converted acquisitions and what searches found in them: chromatograms
   and spectra by MS level.
 - ``constellation viz transcriptome --run DIR [...]`` (or
-  ``--saved-session <slug>``) — transcriptome browser over de novo EM runs:
+  ``--saved-session <slug>``) — transcriptome browser over de novo EM runs
+  and their atlases:
   their clusters, and the read support behind any one of them.
 - ``constellation viz install-frontend --from <tarball>`` — extract a
   prebuilt frontend bundle into the package's ``static/<entry>/`` dir.
@@ -159,8 +160,9 @@ def build_parser(subs: argparse._SubParsersAction) -> None:
         type=Path,
         metavar="DIR",
         help=(
-            "an EM run: the directory `transcriptome cluster --mode em-orf / em-kmer` "
-            "writes. Repeatable."
+            "an EM run (the directory `transcriptome cluster --mode em-orf / em-kmer` "
+            "writes; its atlas, when it has one, serves the cluster views) or an "
+            "atlas (`transcriptome atlas`; on its own, Explore only). Repeatable."
         ),
     )
     p_tx.add_argument(

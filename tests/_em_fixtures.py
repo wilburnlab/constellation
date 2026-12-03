@@ -53,34 +53,43 @@ def write_demux(tmp_path: Path, rows, *, n_samples: int = 1) -> Path:
     ``rows`` are ``(read_id, window, dorado_quality)``; reads are spread over
     ``n_samples`` sample ids round-robin so per-sample quant is non-trivial.
     A row may carry a fourth element, its own ``sample_id``, which wins.
+
+    ``window`` may be a list of windows: one read (a concatemer) holding
+    each, joined by a 30-nt linker, with one demux record per window — the
+    case where ``read_id`` does not name a window.
     """
-    lead, trail = "GGGGGGGGGG", "CCCCCCCCCC"
+    lead, trail, linker = "GGGGGGGGGG", "CCCCCCCCCC", "T" * 30
+    sequences, demux_rows = [], []
+    for i, r in enumerate(rows):
+        windows = r[1] if isinstance(r[1], list) else [r[1]]
+        sample = r[3] if len(r) > 3 else i % n_samples
+        start = len(lead)
+        for k, w in enumerate(windows):
+            demux_rows.append((r[0], k, sample, start, start + len(w)))
+            start += len(w) + len(linker)
+        sequences.append(lead + linker.join(windows) + trail)
     reads = pa.table(
         {
             "read_id": [r[0] for r in rows],
-            "sequence": [lead + r[1] + trail for r in rows],
-            "quality": ["I" * (len(r[1]) + 20) for r in rows],
+            "sequence": sequences,
+            "quality": ["I" * len(s) for s in sequences],
             "dorado_quality": pa.array([r[2] for r in rows], pa.float32()),
         }
     )
+    n = len(demux_rows)
     demux = pa.table(
         {
-            "read_id": [r[0] for r in rows],
-            "transcript_segment_index": [0] * len(rows),
-            "sample_id": pa.array(
-                [r[3] if len(r) > 3 else i % n_samples for i, r in enumerate(rows)],
-                pa.int64(),
-            ),
-            "orientation": ["+"] * len(rows),
-            "transcript_start": pa.array([len(lead)] * len(rows), pa.int32()),
-            "transcript_end": pa.array(
-                [len(lead) + len(r[1]) for r in rows], pa.int32()
-            ),
-            "score": pa.array([1.0] * len(rows), pa.float32()),
-            "is_chimera": [False] * len(rows),
-            "status": ["Complete"] * len(rows),
-            "is_fragment": [False] * len(rows),
-            "artifact": ["none"] * len(rows),
+            "read_id": [d[0] for d in demux_rows],
+            "transcript_segment_index": [d[1] for d in demux_rows],
+            "sample_id": pa.array([d[2] for d in demux_rows], pa.int64()),
+            "orientation": ["+"] * n,
+            "transcript_start": pa.array([d[3] for d in demux_rows], pa.int32()),
+            "transcript_end": pa.array([d[4] for d in demux_rows], pa.int32()),
+            "score": pa.array([1.0] * n, pa.float32()),
+            "is_chimera": [False] * n,
+            "status": ["Complete"] * n,
+            "is_fragment": [False] * n,
+            "artifact": ["none"] * n,
         }
     )
     d = Path(tmp_path) / "demux"
@@ -91,7 +100,9 @@ def write_demux(tmp_path: Path, rows, *, n_samples: int = 1) -> Path:
     return d
 
 
-def three_gene_panel(tmp_path: Path, *, seed: int = 20261114) -> Path:
+def three_gene_panel(
+    tmp_path: Path, *, seed: int = 20261114, concatemer: bool = False
+) -> Path:
     """Three genes; gene C carries two haplotypes that differ only in its
     3' UTR, at three substitutions at least 60 nt apart (24:12 reads).
 
@@ -129,6 +140,17 @@ def three_gene_panel(tmp_path: Path, *, seed: int = 20261114) -> Path:
         (f"gC_minor_r{i:02d}", mutate(rng, c_alt, 0.01), float(rng.uniform(18, 32)))
         for i in range(12)
     ]
+    if concatemer:
+        # One read holding a full gene A and a full gene B: two windows under
+        # one read_id, each its own gene's member. Drawn after every other row
+        # so the panel's reads are the same with or without it.
+        rows.append(
+            (
+                "concat_AB",
+                [mutate(rng, genes[0], 0.01), mutate(rng, genes[1], 0.01)],
+                30.0,
+            )
+        )
     return write_demux(tmp_path, rows, n_samples=3)
 
 

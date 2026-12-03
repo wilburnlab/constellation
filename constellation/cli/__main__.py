@@ -2266,6 +2266,76 @@ def _build_transcriptome_parser(subs) -> None:
     )
     p_diag.set_defaults(func=_cmd_transcriptome_diagnose)
 
+    # ── Atlas (a finished EM run, read-optimised) ───────────────────
+    p_atlas = tx_subs.add_parser(
+        "atlas",
+        help=(
+            "Make a finished de novo EM run (transcriptome cluster --mode "
+            "em-*) into an atlas: every member read aligned afresh to its "
+            "cluster's consensus and kept whole, with the run's tables and "
+            "FASTA, as an immutable revision under <run>/atlas/ that the "
+            "browser reads without the run's rounds or corpus. Re-running "
+            "builds only what changed."
+        ),
+    )
+    p_atlas.add_argument(
+        "--run", required=True, help="the EM run directory (holds clusters.parquet and rounds/)"
+    )
+    p_atlas.add_argument(
+        "--output-dir",
+        default=None,
+        help="the atlas directory (default: <run>/atlas)",
+    )
+    p_atlas.add_argument(
+        "--demux-dir",
+        default=None,
+        help=(
+            "the run's demultiplexing directory, for its samples (default: "
+            "the one the run's manifest names, when it is there)"
+        ),
+    )
+    p_atlas.add_argument("--threads", type=int, default=1, help="alignment workers")
+    p_atlas.add_argument(
+        "--resume",
+        action="store_true",
+        help=(
+            "keep an interrupted build's aligned blocks, each checked by its "
+            "stamp before it is reused (without it they are cleared)"
+        ),
+    )
+    p_atlas.add_argument("--progress", action="store_true", help="say each step on stderr")
+    p_atlas.add_argument(
+        "--no-fasta", action="store_true", help="leave out fasta/ (bgzip FASTA with .fai/.gzi)"
+    )
+    p_atlas.add_argument(
+        "--no-evidence",
+        action="store_true",
+        help=(
+            "leave out evidence/: the last round's M-step evidence (candidate "
+            "columns and covariance arcs), replayed and put on each cluster's "
+            "consensus"
+        ),
+    )
+    p_atlas.add_argument(
+        "--verify",
+        type=_atlas_verify_arg,
+        default=None,
+        metavar="all|N",
+        help=(
+            "rebuild reads from the finished store and compare them with the "
+            "corpus: every read (all) or those of N random clusters, whether "
+            "or not anything is built (an up-to-date atlas is checked too). "
+            "Default: every read when the store is built, nothing otherwise; "
+            "0: none beyond the check of each read made while aligning it"
+        ),
+    )
+    p_atlas.add_argument(
+        "--prune",
+        action="store_true",
+        help="afterwards, remove every revision but the current one",
+    )
+    p_atlas.set_defaults(func=_cmd_transcriptome_atlas)
+
 
 def _resolve_input_paths(reads_args: list[str]) -> list[Path]:
     """Expand --reads arguments into a deterministic list of files.
@@ -4563,6 +4633,89 @@ def _cmd_transcriptome_cluster_denovo(args: argparse.Namespace) -> int:
             f"de-novo cluster done: {n_clusters} clusters → {output_dir}",
             flush=True,
         )
+    return 0
+
+
+def _atlas_verify_arg(text: str):
+    """``--verify``: ``all`` or a count of clusters, 0 or more."""
+    if text == "all":
+        return "all"
+    try:
+        n = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError("--verify takes 'all' or a number of clusters") from None
+    if n < 0:
+        raise argparse.ArgumentTypeError("--verify must be 0 or more")
+    return n
+
+
+def _cmd_transcriptome_atlas(args: argparse.Namespace) -> int:
+    """Build (or bring up to date) a finished EM run's atlas."""
+    import sys
+    from pathlib import Path
+
+    from constellation.core.locks import LockHeld
+    from constellation.sequencing.transcriptome.atlas.revisions import prune
+    from constellation.sequencing.transcriptome.cluster.denovo.em.atlas import (
+        build_atlas,
+    )
+    from constellation.sequencing.transcriptome.cluster.denovo.em.atlas_build import (
+        AtlasBuildError,
+    )
+
+    run = Path(args.run).expanduser()
+    if not (run / "clusters.parquet").exists() or not (run / "rounds").is_dir():
+        print(
+            f"error: {run} is not a finished EM run (no clusters.parquet and rounds/)",
+            file=sys.stderr,
+        )
+        return 2
+    if args.threads < 1:
+        print("error: --threads must be at least 1", file=sys.stderr)
+        return 2
+    out = Path(args.output_dir).expanduser() if args.output_dir else None
+    say = (lambda m: print(m, file=sys.stderr, flush=True)) if args.progress else None
+    try:
+        b = build_atlas(
+            run,
+            out,
+            demux_dir=Path(args.demux_dir).expanduser() if args.demux_dir else None,
+            threads=args.threads,
+            resume=args.resume,
+            fasta=not args.no_fasta,
+            evidence=not args.no_evidence,
+            verify=args.verify,
+            progress=say,
+        )
+    except LockHeld:
+        where = out or run / "atlas"
+        print(f"error: another build of {where} is running (it holds {where}/.lock)", file=sys.stderr)
+        return 1
+    except AtlasBuildError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    m = b.manifest
+    state = "built" if b.built else "up to date"
+    print(f"atlas {state}: {b.revision_dir}")
+    print(f"  {m.n_clusters:,} clusters, {m.n_reads:,} member reads (round {m.round})")
+    if m.placement:
+        p = m.placement
+        print(
+            f"  placed {p.get('placed', 0):,} (admitted {p.get('admitted', 0):,}; below floor "
+            f"{p.get('below_floor', 0):,}, under-placed {p.get('under_placed', 0):,}, extent "
+            f"refused {p.get('extent_refused', 0):,}), unplaced {p.get('unplaced', 0):,}"
+        )
+    if m.reused and b.built:
+        print(f"  reused: {', '.join(f'{k} (from {v})' for k, v in sorted(m.reused.items()))}")
+    checked = b.report.get("verify")
+    if checked:
+        print(
+            f"  verified: {checked['verified_reads']:,} reads of "
+            f"{checked['verified_clusters']:,} clusters rebuilt from the store"
+        )
+    if args.prune:
+        removed = prune(b.atlas_dir)
+        print(f"  pruned {len(removed)} older revision(s)")
     return 0
 
 

@@ -999,7 +999,7 @@ def test_departures_rebuild_every_sampled_read_exactly(runs, split_template_id):
         member_of_idx[pos] = k
     got = np.full(want.shape, -1, dtype=np.int64)
     for r in reads:
-        if not r["sampled"]:
+        if not r["placement"] & 1:  # wire.PLACED: aligned to the reference
             continue
         k = member_of_idx[r["idx"]]
         got[k, r["span_lo"] : r["span_hi"]] = ref[r["span_lo"] : r["span_hi"]]
@@ -1049,10 +1049,12 @@ def test_reads_beyond_the_member_cap_are_listed_unsampled(tmp_path):
     rep = R.replay_template(out, 1, big["template_id"])
     assert rep.verified
     st = R.support_tables(rep)
-    sampled = st.reads.column("sampled").to_pylist()
+    sampled = st.reads.column("mstep_sampled").to_pylist()
     assert sum(sampled) == 10 and len(sampled) == big["n_assigned"]
-    unsampled = st.reads.filter(pa.compute.invert(st.reads.column("sampled")))
+    unsampled = st.reads.filter(pa.compute.invert(st.reads.column("mstep_sampled")))
     assert unsampled.column("span_lo").null_count == unsampled.num_rows
+    # Under replay, placed means voted: an unsampled read has no alignment.
+    assert set(unsampled.column("placement").to_pylist()) == {0}
 
 
 def test_the_read_api_answers_the_bench_s_first_questions(runs):
@@ -1297,11 +1299,12 @@ def test_a_survivor_whose_rebuild_failed_keeps_every_member(
         assert rep.kind == "merged" and rep.verified, rep.mismatch
         st = R.support_tables(rep)
         assert sorted(st.reads.column("read_id").to_pylist()) == sorted(want.to_pylist())
-        absorbed = st.reads.filter(pa.compute.is_valid(st.reads.column("absorbed_from")))
+        absorbed = st.reads.filter(pa.compute.equal(st.reads.column("role"), 1))
         assert absorbed.num_rows == rep.absorbed_read_row.size > 0
-        assert set(absorbed.column("absorbed_from").to_pylist()) == set(
+        assert set(absorbed.column("source_node").to_pylist()) == set(
             row["absorbed_node_template_ids"]
         )
+        assert absorbed.column("mstep_sampled").null_count == absorbed.num_rows
         # Never aligned to this node's frame: listed, with no span.
         assert absorbed.column("span_lo").null_count == absorbed.num_rows
 
@@ -1478,9 +1481,8 @@ def test_a_cluster_lists_the_reads_the_closing_fold_gave_it(runs, tmp_path):
     got = st.reads.column("read_id").to_pylist()
     assert len(got) == len(set(got))
     assert set(got) == reads_of(rebuilt["cluster_id"]) | reads_of(plain["cluster_id"])
-    folded = st.reads.filter(
-        pa.compute.equal(st.reads.column("absorbed_from"), plain["node_template_id"])
-    )
+    folded = st.reads.filter(pa.compute.equal(st.reads.column("role"), 2))
+    assert set(folded.column("source_node").to_pylist()) == {plain["node_template_id"]}
     assert set(folded.column("read_id").to_pylist()) == reads_of(plain["cluster_id"])
     assert any("folded into it" in w for w in st.warnings)
     assert R.replay_summary(rep)["n_folded_reads"] == len(reads_of(plain["cluster_id"]))
