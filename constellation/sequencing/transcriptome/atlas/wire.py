@@ -127,7 +127,14 @@ INSERTIONS_SCHEMA = pa.schema(
 )
 
 #: The alleles of departures, by the read's byte.
-ALLELE_OF_BYTE = {ord("A"): 0, ord("C"): 1, ord("G"): 2, ord("T"): 3, ord("-"): 4, ord("N"): 5}
+ALLELE_OF_BYTE = {
+    ord("A"): 0,
+    ord("C"): 1,
+    ord("G"): 2,
+    ord("T"): 3,
+    ord("-"): 4,
+    ord("N"): 5,
+}
 ALLELE_OTHER = 6
 
 

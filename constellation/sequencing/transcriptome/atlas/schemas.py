@@ -136,7 +136,66 @@ ATLAS_READ_INDEX = pa.schema(
     metadata={b"schema_name": b"AtlasReadIndex"},
 )
 
+#: ``tables/index.parquet``: one narrow row per cluster, sorted by id — what a
+#: list, a filter or a sort reads, never a sequence.
+ATLAS_INDEX_TABLE = pa.schema(
+    [
+        pa.field("cluster_id", pa.int64(), nullable=False),
+        pa.field("n_reads", pa.int32(), nullable=False),
+        pa.field("length", pa.int32(), nullable=False),
+        pa.field("protein_length", pa.int32(), nullable=False),
+        # The run's ORF call, as recorded (C8).
+        pa.field("orf_start", pa.int32(), nullable=True),
+        pa.field("orf_end", pa.int32(), nullable=True),
+        pa.field("orf_strand", pa.string(), nullable=True),
+        pa.field("codon_table", pa.int32(), nullable=True),
+        pa.field("n_unique_sequences", pa.int32(), nullable=True),
+        pa.field("representative_read_id", pa.string(), nullable=True),
+        # The round node the cluster is, and how it was finished.
+        pa.field("round", pa.int32(), nullable=True),
+        pa.field("parent_template_id", pa.int64(), nullable=True),
+        pa.field("haplotype_id", pa.int32(), nullable=True),
+        pa.field("node_template_id", pa.int64(), nullable=True),
+        pa.field("rebuilt", pa.bool_(), nullable=True),
+        pa.field("n_absorbed", pa.int32(), nullable=True),
+        pa.field("n_folded", pa.int32(), nullable=True),
+        # What the sequences are (C1): xxh64 content ids and xxh3-128 digests.
+        pa.field("consensus_content_id", pa.int64(), nullable=True),
+        pa.field("protein_content_id", pa.int64(), nullable=True),
+        pa.field("consensus_digest", pa.binary(16), nullable=False),
+        pa.field("protein_digest", pa.binary(16), nullable=True),
+        # Its reads in support/reads.arrow, and what the fresh alignment found.
+        pa.field("read_lo", pa.int64(), nullable=False),
+        pa.field("read_hi", pa.int64(), nullable=False),
+        pa.field("n_placed", pa.int32(), nullable=False),
+        pa.field("n_admitted", pa.int32(), nullable=False),
+        pa.field("n_below_floor", pa.int32(), nullable=False),
+        pa.field("n_under_placed", pa.int32(), nullable=False),
+        pa.field("n_extent_refused", pa.int32(), nullable=False),
+        pa.field("n_unplaced", pa.int32(), nullable=False),
+        pa.field("n_absorbed_reads", pa.int32(), nullable=False),
+        pa.field("n_folded_reads", pa.int32(), nullable=False),
+        pa.field("median_aln_identity", pa.float32(), nullable=True),
+        # The M-step evidence mapped onto the cluster (C6); null until built.
+        pa.field("evidence_status", pa.string(), nullable=True),
+    ],
+    metadata={b"schema_name": b"AtlasIndexTable"},
+)
+
+#: ``tables/sequences.parquet``: each cluster's consensus and protein, sorted
+#: by id in small row groups, so one cluster is one small read.
+ATLAS_SEQUENCE_TABLE = pa.schema(
+    [
+        pa.field("cluster_id", pa.int64(), nullable=False),
+        pa.field("consensus", pa.string(), nullable=False),
+        pa.field("protein", pa.string(), nullable=True),
+    ],
+    metadata={b"schema_name": b"AtlasSequenceTable"},
+)
+
 for _name, _schema in (
+    ("AtlasIndexTable", ATLAS_INDEX_TABLE),
+    ("AtlasSequenceTable", ATLAS_SEQUENCE_TABLE),
     ("AtlasReadTable", ATLAS_READ_TABLE),
     ("AtlasReadOffsets", ATLAS_READ_OFFSETS),
     ("AtlasDepartureTable", ATLAS_DEPARTURE_TABLE),
@@ -149,6 +208,8 @@ for _name, _schema in (
 __all__ = [
     "ATLAS_CLUSTER_RANGE_TABLE",
     "ATLAS_DEPARTURE_TABLE",
+    "ATLAS_INDEX_TABLE",
+    "ATLAS_SEQUENCE_TABLE",
     "ATLAS_INSERTION_TABLE",
     "ATLAS_READ_INDEX",
     "ATLAS_READ_OFFSETS",

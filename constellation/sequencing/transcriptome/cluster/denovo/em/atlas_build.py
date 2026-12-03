@@ -250,6 +250,8 @@ class RunRules:
     eps_floor: float
     error_model: dict
     error_model_source: str
+    #: The ORF caller's floor the final stage ran under (C8).
+    min_aa_length: int | None = None
 
 
 def run_rules(run_dir: Path, round_index: int) -> RunRules:
@@ -286,6 +288,7 @@ def run_rules(run_dir: Path, round_index: int) -> RunRules:
         eps_floor=float(getattr(mparams, "eps_floor", 0.0)),
         error_model=dict(model),
         error_model_source=model_source,
+        min_aa_length=getattr(mparams, "min_aa_length", None),
     )
 
 

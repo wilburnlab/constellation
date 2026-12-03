@@ -639,7 +639,7 @@ def test_the_store_imports_nothing_of_the_em(tmp_path):
 
     probe = (
         "import sys\n"
-        "from constellation.sequencing.transcriptome.atlas import store, schemas\n"
+        "from constellation.sequencing.transcriptome.atlas import manifest, revisions, schemas, store\n"
         "s = store.SupportStore.open(sys.argv[1])\n"
         "s.columns(3, sys.argv[2])\n"
         "print(sorted(m for m in sys.modules if '.denovo.em' in m))\n"
@@ -948,3 +948,288 @@ def test_a_store_that_does_not_rebuild_its_reads_is_refused(built, tmp_path):
         verify_store(
             bad, base / "work" / "consensus.arrow", run_dir / "corpus" / "reads.arrow"
         )
+
+
+# ── P5: revisions, tables, publication, the verb ──────────────────────
+
+
+def test_current_is_repointed_in_one_rename_with_a_textfile_where_links_fail(
+    tmp_path, monkeypatch
+):
+    import errno
+    import os
+
+    from constellation.sequencing.transcriptome.atlas import revisions as R
+
+    atlas = tmp_path / "atlas"
+    for rev in ("r1", "r2"):
+        b = R.building_dir(atlas, rev)
+        b.mkdir(parents=True)
+        (b / "x").write_text(rev)
+        R.publish(atlas, b, rev)
+    assert R.current_revision(atlas) == "r2" and (atlas / R.CURRENT).is_symlink()
+    assert R.list_revisions(atlas) == ["r1", "r2"]
+
+    def refuse(*_a, **_k):
+        raise OSError(errno.EPERM, "no symlinks here")
+
+    monkeypatch.setattr(os, "symlink", refuse)
+    assert R.point_current(atlas, "r1") == "textfile"
+    assert not (atlas / R.CURRENT).exists() and R.current_revision(atlas) == "r1"
+    monkeypatch.undo()
+    assert R.point_current(atlas, "r2") == "symlink"
+    assert not (atlas / R.CURRENT_TXT).exists()
+    # A revision is never replaced, and pruning keeps only the current one.
+    b = R.building_dir(atlas, "r2")
+    b.mkdir()
+    with pytest.raises(FileExistsError):
+        R.publish(atlas, b, "r2")
+    assert R.prune(atlas) == ["r1"] and R.list_revisions(atlas) == ["r2"]
+
+
+def test_link_tree_shares_files_with_the_revision_it_reuses(tmp_path):
+    from constellation.sequencing.transcriptome.atlas.revisions import link_tree
+
+    src = tmp_path / "a" / "support"
+    (src / "sub").mkdir(parents=True)
+    (src / "reads.arrow").write_bytes(b"x" * 10)
+    (src / "sub" / "y").write_text("y")
+    assert link_tree(src, tmp_path / "b" / "support") == 2
+    assert (tmp_path / "b" / "support" / "reads.arrow").stat().st_ino == (
+        src / "reads.arrow"
+    ).stat().st_ino
+
+
+def _samples_demux(tmp_path):
+    d = tmp_path / "demux_with_samples"
+    (d / "samples").mkdir(parents=True)
+    pq.write_table(
+        pa.table({"sample_id": [0, 1, 2], "sample_name": ["s0", "s1", "s2"]}),
+        d / "samples" / "samples.parquet",
+    )
+    return d
+
+
+@pytest.fixture(scope="module")
+def atlas(run, tmp_path_factory):
+    """The fixture run's atlas, with samples, in its own directory."""
+    from constellation.sequencing.transcriptome.cluster.denovo.em.atlas import (
+        build_atlas,
+    )
+
+    _demux, run_dir = run
+    base = tmp_path_factory.mktemp("atlas")
+    b = build_atlas(
+        run_dir, base / "atlas", demux_dir=_samples_demux(base), block_rows=16
+    )
+    return run_dir, base, b
+
+
+def test_an_atlas_is_published_whole_with_a_record_of_each_stage(atlas):
+    import json
+
+    from constellation.core.manifests import manifest_kind, read_manifest
+    from constellation.sequencing.transcriptome.atlas import revisions as R
+    from constellation.sequencing.transcriptome.atlas.manifest import AtlasManifest
+
+    run_dir, base, b = atlas
+    assert b.built and R.resolve_current(base / "atlas") == b.revision_dir
+    assert manifest_kind(b.revision_dir) == "transcriptome_atlas"
+    m = read_manifest(b.revision_dir, AtlasManifest)
+    assert m.contents == ["support", "tables", "fasta", "samples"]
+    assert set(m.stages) == set(m.contents) and not m.reused
+    assert m.rules["end_tolerance"] == 30 and m.orf["min_aa_length"] is not None
+    assert m.verified["verified_reads"] == m.n_reads and m.placement["placed"] > 0
+    for name in m.contents:
+        rec = json.loads((b.revision_dir / "stages" / f"{name}.json").read_text())
+        assert rec["key"] == m.stages[name] and rec["inputs"]
+    assert (b.revision_dir / "samples" / "samples.parquet").exists()
+    # Nothing of the build is left behind.
+    assert not R.unfinished_builds(base / "atlas")
+    assert not (base / "atlas" / R.WORK).exists()
+
+
+def test_the_index_and_sequences_are_the_runs_clusters_with_what_the_store_found(atlas):
+    import xxhash
+
+    run_dir, _base, b = atlas
+    tables = b.revision_dir / "tables"
+    index = pq.read_table(tables / "index.parquet")
+    clusters = pq.read_table(run_dir / "clusters.parquet").sort_by("cluster_id")
+    assert index.column("cluster_id").equals(clusters.column("cluster_id"))
+    for c in (
+        "orf_start",
+        "orf_end",
+        "orf_strand",
+        "codon_table",
+        "n_unique_sequences",
+        "representative_read_id",
+    ):
+        assert index.column(c).to_pylist() == clusters.column(c).to_pylist(), c
+    n = index.column("n_reads").to_numpy()
+    assert np.array_equal(
+        index.column("read_hi").to_numpy() - index.column("read_lo").to_numpy(), n
+    )
+    assert np.array_equal(
+        index.column("n_placed").to_numpy() + index.column("n_unplaced").to_numpy(), n
+    )
+    cons = clusters.column("consensus_sequence").to_pylist()
+    assert index.column("length").to_pylist() == [len(c) for c in cons]
+    assert index.column("consensus_digest").to_pylist() == [
+        xxhash.xxh3_128_digest(c.encode()) for c in cons
+    ]
+    assert sum(index.column("n_absorbed_reads").to_pylist()) > 0
+    seqs = pq.read_table(tables / "sequences.parquet")
+    assert seqs.column("consensus").to_pylist() == cons
+    assert pq.ParquetFile(tables / "sequences.parquet").metadata.num_rows == len(cons)
+    assert (tables / "feature_quant.parquet").exists() and (
+        tables / "cluster_edges.parquet"
+    ).exists()
+
+
+def test_one_record_of_the_fasta_is_fetched_by_its_index(atlas):
+    import pysam
+
+    run_dir, _base, b = atlas
+    clusters = pq.read_table(
+        run_dir / "clusters.parquet", columns=["cluster_id", "consensus_sequence"]
+    )
+    fa = pysam.FastaFile(str(b.revision_dir / "fasta" / "cluster.fa.gz"))
+    for cid, seq in zip(clusters.column(0).to_pylist(), clusters.column(1).to_pylist()):
+        assert fa.fetch(f"cluster_{cid}") == seq
+    assert (b.revision_dir / "fasta" / "cluster.fa.gz.gzi").exists()
+
+
+def test_a_rebuild_makes_only_what_changed_and_shares_the_rest(atlas, tmp_path):
+    import shutil
+
+    from constellation.sequencing.transcriptome.atlas import revisions as R
+    from constellation.sequencing.transcriptome.cluster.denovo.em.atlas import (
+        build_atlas,
+    )
+
+    run_dir, base, b = atlas
+    atlas_dir = tmp_path / "atlas"
+    shutil.copytree(base / "atlas", atlas_dir, symlinks=True)
+    demux = _samples_demux(tmp_path)
+    same = build_atlas(run_dir, atlas_dir, demux_dir=demux, block_rows=16)
+    assert not same.built and same.revision == b.revision
+
+    # A changed quantity table: new tables and FASTA, the same support.
+    run2 = tmp_path / "run"
+    shutil.copytree(run_dir, run2)
+    fq = pq.read_table(run2 / "feature_quant.parquet")
+    pq.write_table(fq.slice(0, max(fq.num_rows - 1, 0)), run2 / "feature_quant.parquet")
+    # (the run moved, but what the support depends on did not)
+    again = build_atlas(run2, atlas_dir, demux_dir=demux, block_rows=16)
+    assert again.built and again.revision != b.revision
+    # FASTA follows the tables' key, so it is rebuilt with them.
+    assert set(again.manifest.reused) == {"support", "samples"}
+    old = R.revision_dir(atlas_dir, b.revision) / "support" / "reads.arrow"
+    new = again.revision_dir / "support" / "reads.arrow"
+    assert old.stat().st_ino == new.stat().st_ino
+    assert R.current_revision(atlas_dir) == again.revision
+    assert R.list_revisions(atlas_dir) == sorted([b.revision, again.revision])
+
+
+def test_a_build_stopped_before_publication_leaves_the_current_revision(
+    atlas, tmp_path, monkeypatch
+):
+    import shutil
+
+    from constellation.sequencing.transcriptome.atlas import revisions as R
+    from constellation.sequencing.transcriptome.cluster.denovo.em import atlas as A
+
+    run_dir, base, b = atlas
+    atlas_dir = tmp_path / "atlas"
+    shutil.copytree(base / "atlas", atlas_dir, symlinks=True)
+
+    def killed(*_a, **_k):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(R, "publish", killed)
+    with pytest.raises(KeyboardInterrupt):
+        A.build_atlas(run_dir, atlas_dir, block_rows=16)  # no samples: a new revision
+    assert R.current_revision(atlas_dir) == b.revision
+    assert R.unfinished_builds(atlas_dir)
+    monkeypatch.undo()
+    done = A.build_atlas(run_dir, atlas_dir, block_rows=16)
+    assert done.built and R.current_revision(atlas_dir) == done.revision
+    assert not R.unfinished_builds(atlas_dir)
+
+
+def test_two_builds_of_one_atlas_do_not_run_at_once(atlas, tmp_path):
+    from constellation.core.locks import LockHeld, file_lock
+    from constellation.sequencing.transcriptome.atlas import revisions as R
+    from constellation.sequencing.transcriptome.cluster.denovo.em.atlas import (
+        build_atlas,
+    )
+
+    run_dir, _base, _b = atlas
+    atlas_dir = tmp_path / "atlas"
+    atlas_dir.mkdir()
+    with file_lock(atlas_dir / R.LOCK):
+        with pytest.raises(LockHeld):
+            build_atlas(run_dir, atlas_dir, block_rows=16)
+
+
+def test_the_support_key_moves_with_each_input_it_names(run, tmp_path):
+    import json
+    import os
+    import shutil
+
+    from constellation.core.stages import stage_key
+    from constellation.sequencing.transcriptome.cluster.denovo.em.atlas_build import (
+        run_rules,
+        support_inputs,
+    )
+
+    _demux, run_dir = run
+    r2 = tmp_path / "run"
+    shutil.copytree(run_dir, r2)
+
+    def key() -> str:
+        return stage_key(**support_inputs(r2, 1, run_rules(r2, 1)))
+
+    before = key()
+    assert key() == before
+    shard = sorted((r2 / "rounds" / "r01" / "assignments").glob("*.parquet"))[0]
+    os.utime(shard, ns=(shard.stat().st_atime_ns, shard.stat().st_mtime_ns + 10**9))
+    k1 = key()
+    assert k1 != before
+    nodes = pq.read_table(r2 / "cluster_nodes.parquet")
+    pq.write_table(nodes, r2 / "cluster_nodes.parquet", compression="gzip")
+    k2 = key()
+    assert k2 != k1
+    final = r2 / "rounds" / "r01" / "final_params.json"
+    record = json.loads(final.read_text())
+    record["params"]["end_tolerance"] = 31
+    final.write_text(json.dumps(record))
+    assert key() != k2
+
+
+def test_the_atlas_verb_builds_and_reports(run, tmp_path, capsys):
+    from constellation.cli.__main__ import _build_parser
+
+    _demux, run_dir = run
+    out = tmp_path / "atlas"
+    args = _build_parser().parse_args(
+        [
+            "transcriptome",
+            "atlas",
+            "--run",
+            str(run_dir),
+            "--output-dir",
+            str(out),
+            "--verify",
+            "2",
+            "--prune",
+        ]
+    )
+    assert args.func(args) == 0
+    said = capsys.readouterr().out
+    assert "atlas built" in said and "member reads" in said
+    assert args.func(args) == 0
+    assert "up to date" in capsys.readouterr().out
+    bad = _build_parser().parse_args(["transcriptome", "atlas", "--run", str(tmp_path)])
+    assert bad.func(bad) == 2

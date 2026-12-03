@@ -249,6 +249,8 @@ import constellation.sequencing.quant.genome_count
 import constellation.sequencing.quant.protein_counts
 import constellation.sequencing.transcriptome
 import constellation.sequencing.transcriptome.atlas
+import constellation.sequencing.transcriptome.atlas.manifest
+import constellation.sequencing.transcriptome.atlas.revisions
 import constellation.sequencing.transcriptome.atlas.schemas
 import constellation.sequencing.transcriptome.atlas.store
 import constellation.sequencing.transcriptome.atlas.wire
@@ -272,6 +274,8 @@ import constellation.sequencing.transcriptome.cluster.denovo.minimizers
 import constellation.sequencing.transcriptome.cluster.denovo.orf
 import constellation.sequencing.transcriptome.cluster.denovo.em
 import constellation.sequencing.transcriptome.cluster.denovo.em.assign
+import constellation.sequencing.transcriptome.cluster.denovo.em.atlas
+import constellation.sequencing.transcriptome.cluster.denovo.em.atlas_build
 import constellation.sequencing.transcriptome.cluster.denovo.em.outputs
 import constellation.sequencing.transcriptome.cluster.denovo.em.corpus
 import constellation.sequencing.transcriptome.cluster.denovo.em.diagnostics
