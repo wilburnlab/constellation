@@ -1122,9 +1122,11 @@ def support_inputs(run_dir: Path, round_index: int, rules: RunRules) -> dict:
         if (rd / "params.json").exists()
         else {}
     )
-    corpus = params.get("corpus_digest") or input_identity(
-        [run_dir / "corpus" / "reads.arrow"]
-    )
+    # Identities relative to the run, so a moved run is the same run.
+    corpus = params.get("corpus_digest") or [
+        x.replace(str(run_dir), "<run>")
+        for x in input_identity([run_dir / "corpus" / "reads.arrow"])
+    ]
     shard_dirs = [
         rd / "assignments",
         rd / "mstep" / "node_membership",

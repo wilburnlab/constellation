@@ -72,6 +72,7 @@ INDEX_ROW_GROUP = 65_536
 #: Each stage's directories in a revision.
 STAGE_PATHS = {
     "support": ("support",),
+    "evidence": ("evidence",),
     "tables": ("tables",),
     "fasta": ("fasta",),
     "samples": ("samples",),
@@ -156,7 +157,9 @@ def _support_stats(store: SupportStore, ids: np.ndarray) -> dict[str, np.ndarray
     return out
 
 
-def build_tables(run_dir: Path, store_dir: Path, out: Path) -> dict:
+def build_tables(
+    run_dir: Path, store_dir: Path, out: Path, evidence_dir: Path | None = None
+) -> dict:
     """``tables/``: the index (one narrow row per cluster, with what the
     store found of its reads), the sequences, and the run's quantities and
     cluster edges as they are."""
@@ -291,6 +294,24 @@ def build_tables(run_dir: Path, store_dir: Path, out: Path) -> dict:
             cols[f.name] = base.column(f.name).cast(f.type)
         else:
             cols[f.name] = pa.nulls(base.num_rows, f.type)
+    if evidence_dir is not None:
+        # How each cluster's M-step evidence was put on its consensus (C6);
+        # "none" where its template left none.
+        from constellation.sequencing.transcriptome.atlas.schemas import (
+            EVIDENCE_CLUSTERS_FILE,
+        )
+
+        ev = pa.ipc.open_file(
+            pa.memory_map(str(Path(evidence_dir) / EVIDENCE_CLUSTERS_FILE))
+        ).read_all()
+        e_ids = ev.column("cluster_id").to_numpy().astype(np.int64)
+        e_map = ev.column("mapping").to_pylist()
+        at = np.searchsorted(e_ids, ids)
+        status = [
+            e_map[k] if k < e_ids.size and e_ids[k] == i else "none"
+            for k, i in zip(at.tolist(), ids.tolist())
+        ]
+        cols["evidence_status"] = pa.array(status, pa.string())
     median = cols["median_aln_identity"]
     cols["median_aln_identity"] = pc.if_else(
         pc.is_nan(median), pa.scalar(None, pa.float32()), median
@@ -310,10 +331,13 @@ def build_tables(run_dir: Path, store_dir: Path, out: Path) -> dict:
     return {"n_clusters": index.num_rows, "copied": copied}
 
 
-def tables_inputs(run_dir: Path, support_key: str) -> dict:
+def tables_inputs(
+    run_dir: Path, support_key: str, evidence_key: str | None = None
+) -> dict:
     run_dir = Path(run_dir)
     return {
         "support": support_key,
+        "evidence": evidence_key,
         "files": {
             name: file_sha256(run_dir / name) if (run_dir / name).exists() else None
             for name in (
@@ -420,6 +444,7 @@ def build_atlas(
     threads: int = 1,
     resume: bool = False,
     fasta: bool = True,
+    evidence: bool = True,
     verify: int | None = None,
     block_rows: int = BLOCK_ROWS,
     bucket_bytes: int = BUCKET_BYTES,
@@ -434,7 +459,8 @@ def build_atlas(
     by its stamp before it is reused); without it they are cleared.
     ``verify``: the clusters whose reads are rebuilt from the finished store
     and compared with the corpus (None: all; 0: none beyond the per-read
-    check made while aligning).
+    check made while aligning). ``evidence``: replay the last round's
+    evidence templates and put their evidence on the clusters (C6).
     """
     from constellation.core.locks import file_lock
 
@@ -450,6 +476,7 @@ def build_atlas(
             threads=threads,
             resume=resume,
             fasta=fasta,
+            evidence=evidence,
             verify=verify,
             block_rows=block_rows,
             bucket_bytes=bucket_bytes,
@@ -465,6 +492,7 @@ def _build_locked(
     threads,
     resume,
     fasta,
+    evidence,
     verify,
     block_rows,
     bucket_bytes,
@@ -477,7 +505,14 @@ def _build_locked(
 
     inputs = {"support": support_inputs(run_dir, r, rules)}
     keys = {"support": stage_key(**inputs["support"])}
-    inputs["tables"] = tables_inputs(run_dir, keys["support"])
+    if evidence:
+        from constellation.sequencing.transcriptome.cluster.denovo.em.atlas_evidence import (
+            evidence_inputs,
+        )
+
+        inputs["evidence"] = {"support": keys["support"], **evidence_inputs(run_dir, r)}
+        keys["evidence"] = stage_key(**inputs["evidence"])
+    inputs["tables"] = tables_inputs(run_dir, keys["support"], keys.get("evidence"))
     keys["tables"] = stage_key(**inputs["tables"])
     if fasta:
         inputs["fasta"] = {"tables": keys["tables"], "version": FASTA_VERSION}
@@ -560,8 +595,30 @@ def _build_locked(
         return b.report
 
     report["support"] = stage("support", make_support)
+    if evidence:
+        from constellation.sequencing.transcriptome.cluster.denovo.em.atlas_evidence import (
+            build_evidence,
+        )
+
+        report["evidence"] = stage(
+            "evidence",
+            lambda: build_evidence(
+                run_dir,
+                building,
+                work=work / "evidence",
+                key=keys["evidence"],
+                threads=threads,
+                progress=say,
+            ),
+        )
     report["tables"] = stage(
-        "tables", lambda: build_tables(run_dir, building / "support", building)
+        "tables",
+        lambda: build_tables(
+            run_dir,
+            building / "support",
+            building,
+            evidence_dir=building / "evidence" if evidence else None,
+        ),
     )
     if fasta:
         report["fasta"] = stage(

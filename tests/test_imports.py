@@ -276,6 +276,7 @@ import constellation.sequencing.transcriptome.cluster.denovo.em
 import constellation.sequencing.transcriptome.cluster.denovo.em.assign
 import constellation.sequencing.transcriptome.cluster.denovo.em.atlas
 import constellation.sequencing.transcriptome.cluster.denovo.em.atlas_build
+import constellation.sequencing.transcriptome.cluster.denovo.em.atlas_evidence
 import constellation.sequencing.transcriptome.cluster.denovo.em.outputs
 import constellation.sequencing.transcriptome.cluster.denovo.em.corpus
 import constellation.sequencing.transcriptome.cluster.denovo.em.diagnostics

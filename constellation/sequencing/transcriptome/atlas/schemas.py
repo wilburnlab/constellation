@@ -193,7 +193,105 @@ ATLAS_SEQUENCE_TABLE = pa.schema(
     metadata={b"schema_name": b"AtlasSequenceTable"},
 )
 
+#: ``evidence/``: the M-step's evidence for each final cluster (C6). It
+#: describes the PARENT template's sample in its last round — siblings
+#: included, capped at ``n_members_used`` — not the cluster's own reads, and
+#: every row says where it came from and how its columns were mapped.
+EVIDENCE_COLUMNS_FILE = "columns.arrow"
+EVIDENCE_ARCS_FILE = "arcs.arrow"
+EVIDENCE_CLUSTERS_FILE = "clusters.arrow"
+
+#: How a record's frame columns were put on the cluster's consensus:
+#: ``replay`` — the verified replay's own mapping (exact); ``replay+aligned``
+#: — that, composed through an alignment of the node's consensus to the
+#: cluster's (a rebuilt survivor); ``aligned`` — the template's sequence
+#: aligned to the cluster's consensus (the replay failed or did not verify).
+MAPPINGS = ("replay", "replay+aligned", "aligned")
+#: Per column: ``mapped``; ``insertion`` (a column of the frame the
+#: consensus does not carry); ``outside`` (beyond the node, or deleted in the
+#: alignment).
+MAP_STATUSES = ("mapped", "insertion", "outside")
+
+ATLAS_EVIDENCE_COLUMN_TABLE = pa.schema(
+    [
+        pa.field("cluster_id", pa.int64(), nullable=False),
+        # The cluster consensus's column; null unless status is mapped.
+        pa.field("col", pa.int32(), nullable=True),
+        pa.field("status", pa.string(), nullable=False),
+        pa.field("frame_col", pa.int32(), nullable=False),
+        pa.field("template_col", pa.int32(), nullable=False),
+        pa.field("candidate", pa.int32(), nullable=False),
+        pa.field("route", pa.int8(), nullable=False),
+        pa.field("run_len", pa.int32(), nullable=False),
+        pa.field("major", pa.int8(), nullable=False),
+        pa.field("minor", pa.int8(), nullable=False),
+        pa.field("depth", pa.float64(), nullable=False),
+        pa.field("base_cov", pa.float64(), nullable=False),
+        pa.field("minor_frac", pa.float64(), nullable=False),
+        pa.field("uncov_frac", pa.float64(), nullable=False),
+        pa.field("hp_run", pa.int32(), nullable=False),
+        pa.field("eps", pa.float64(), nullable=False),
+        pa.field("effect", pa.float64(), nullable=False),
+        pa.field("p_value", pa.float64(), nullable=False),
+        pa.field("kept", pa.bool_(), nullable=False),
+        pa.field("signature", pa.int32(), nullable=False),
+        pa.field("signature_kind", pa.string(), nullable=True),
+        pa.field("resolving", pa.bool_(), nullable=True),
+    ],
+    metadata={b"schema_name": b"AtlasEvidenceColumnTable"},
+)
+
+ATLAS_EVIDENCE_ARC_TABLE = pa.schema(
+    [
+        pa.field("cluster_id", pa.int64(), nullable=False),
+        pa.field("u_col", pa.int32(), nullable=True),
+        pa.field("v_col", pa.int32(), nullable=True),
+        pa.field("u_status", pa.string(), nullable=False),
+        pa.field("v_status", pa.string(), nullable=False),
+        pa.field("u_frame_col", pa.int32(), nullable=False),
+        pa.field("v_frame_col", pa.int32(), nullable=False),
+        pa.field("self_edge", pa.bool_(), nullable=False),
+        pa.field("n11", pa.int64(), nullable=False),
+        pa.field("n", pa.int64(), nullable=False),
+        pa.field("phi", pa.float64(), nullable=True),
+        pa.field("log_odds", pa.float64(), nullable=True),
+        pa.field("p_value", pa.float64(), nullable=True),
+        # The effect floor refused the pair (an edge the M-step did not use).
+        pa.field("below_linkage", pa.bool_(), nullable=True),
+    ],
+    metadata={b"schema_name": b"AtlasEvidenceArcTable"},
+)
+
+ATLAS_EVIDENCE_CLUSTER_TABLE = pa.schema(
+    [
+        pa.field("cluster_id", pa.int64(), nullable=False),
+        # Where the evidence came from: the round and the template refined.
+        pa.field("source_round", pa.int32(), nullable=False),
+        pa.field("source_template_id", pa.int64(), nullable=False),
+        pa.field("haplotype_id", pa.int32(), nullable=False),
+        # The sample it describes: every read the template had, the members
+        # its PWM was built from, and their share.
+        pa.field("n_assigned", pa.int64(), nullable=False),
+        pa.field("n_members_used", pa.int32(), nullable=False),
+        pa.field("subsample_fraction", pa.float32(), nullable=False),
+        # True: the replay matched the round's record; False: it did not
+        # (``detail`` says how) and the mapping is ``aligned``.
+        pa.field("replay_verified", pa.bool_(), nullable=False),
+        pa.field("mapping", pa.string(), nullable=False),
+        pa.field("detail", pa.string(), nullable=True),
+        # Its rows in columns.arrow and arcs.arrow.
+        pa.field("col_lo", pa.int64(), nullable=False),
+        pa.field("col_hi", pa.int64(), nullable=False),
+        pa.field("arc_lo", pa.int64(), nullable=False),
+        pa.field("arc_hi", pa.int64(), nullable=False),
+    ],
+    metadata={b"schema_name": b"AtlasEvidenceClusterTable"},
+)
+
 for _name, _schema in (
+    ("AtlasEvidenceColumnTable", ATLAS_EVIDENCE_COLUMN_TABLE),
+    ("AtlasEvidenceArcTable", ATLAS_EVIDENCE_ARC_TABLE),
+    ("AtlasEvidenceClusterTable", ATLAS_EVIDENCE_CLUSTER_TABLE),
     ("AtlasIndexTable", ATLAS_INDEX_TABLE),
     ("AtlasSequenceTable", ATLAS_SEQUENCE_TABLE),
     ("AtlasReadTable", ATLAS_READ_TABLE),
@@ -207,6 +305,14 @@ for _name, _schema in (
 
 __all__ = [
     "ATLAS_CLUSTER_RANGE_TABLE",
+    "ATLAS_EVIDENCE_ARC_TABLE",
+    "ATLAS_EVIDENCE_CLUSTER_TABLE",
+    "ATLAS_EVIDENCE_COLUMN_TABLE",
+    "EVIDENCE_ARCS_FILE",
+    "EVIDENCE_CLUSTERS_FILE",
+    "EVIDENCE_COLUMNS_FILE",
+    "MAPPINGS",
+    "MAP_STATUSES",
     "ATLAS_DEPARTURE_TABLE",
     "ATLAS_INDEX_TABLE",
     "ATLAS_SEQUENCE_TABLE",

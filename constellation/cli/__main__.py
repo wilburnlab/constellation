@@ -2308,6 +2308,15 @@ def _build_transcriptome_parser(subs) -> None:
         "--no-fasta", action="store_true", help="leave out fasta/ (bgzip FASTA with .fai/.gzi)"
     )
     p_atlas.add_argument(
+        "--no-evidence",
+        action="store_true",
+        help=(
+            "leave out evidence/: the last round's M-step evidence (candidate "
+            "columns and covariance arcs), replayed and put on each cluster's "
+            "consensus"
+        ),
+    )
+    p_atlas.add_argument(
         "--verify",
         type=int,
         default=None,
@@ -4662,6 +4671,7 @@ def _cmd_transcriptome_atlas(args: argparse.Namespace) -> int:
             threads=args.threads,
             resume=args.resume,
             fasta=not args.no_fasta,
+            evidence=not args.no_evidence,
             verify=args.verify,
             progress=say,
         )

@@ -163,6 +163,11 @@ class RoundIndex:
     node_hap: np.ndarray
     node_unit: np.ndarray
     node_local: np.ndarray
+    #: The last few unit tables read (a unit's templates are often checked
+    #: together: a batch replay goes unit by unit), and a lock for them —
+    #: the browser shares one index between threads.
+    _tables: OrderedDict = field(default_factory=OrderedDict, compare=False, repr=False)
+    _lock: threading.Lock = field(default_factory=threading.Lock, compare=False, repr=False)
 
     def node_rows_of(self, template_id: int) -> np.ndarray:
         """Node-order rows of ``template_id``'s nodes (contiguous)."""
@@ -174,7 +179,22 @@ class RoundIndex:
         paths = self.shards.get(key)
         if paths is None:
             return None
-        return pq.read_table(paths[int(unit)])
+        path = paths[int(unit)]
+        st = Path(path).stat()
+        # The file's identity is in the key: a shard rewritten in place is
+        # read afresh, never served from before.
+        cache_key = (key, int(unit), st.st_mtime_ns, st.st_size, st.st_ino)
+        with self._lock:
+            got = self._tables.get(cache_key)
+            if got is not None:
+                self._tables.move_to_end(cache_key)
+                return got
+        table = pq.read_table(path)
+        with self._lock:
+            self._tables[cache_key] = table
+            while len(self._tables) > _UNIT_TABLE_CACHE:
+                self._tables.popitem(last=False)
+        return table
 
     def nodes_at(self, rows) -> pa.Table:
         """The stored node rows at node-order positions ``rows``, in order."""
@@ -201,6 +221,10 @@ class RoundIndex:
         table = pa.concat_tables([t for _, t in pieces])
         return table.take(pa.array(order))
 
+
+#: Unit tables a :class:`RoundIndex` keeps (a unit's eight M-step tables,
+#: twice over).
+_UNIT_TABLE_CACHE = 16
 
 _INDEX_CACHE: "OrderedDict[tuple, RoundIndex]" = OrderedDict()
 _INDEX_LOCK = threading.Lock()
@@ -540,19 +564,26 @@ def _rows_differ(
 
 
 def _verify_template(index: RoundIndex, rep: TemplateReplay) -> list[str]:
-    """What differs between the replay and what the round stored: every node
-    row, every read's node, the template's record and its compact evidence —
-    each read from the one unit's shards that hold this template."""
+    """What differs between the replay and what the round stored."""
+    return verify_result(index, rep.template_id, rep.result, rep.warnings)
+
+
+def verify_result(index: RoundIndex, template_id: int, result, warnings: list) -> list[str]:
+    """What differs between ``result`` (``refine_one_template``'s, of
+    ``template_id``) and what the round stored: every node row, every read's
+    node, the template's record and its compact evidence — each read from
+    the one unit's shards that hold this template. A note on floating-point
+    drift is appended to ``warnings``."""
     from constellation.sequencing.transcriptome.cluster.denovo.em.mstep_pool import (
         _rows_to_nodes,
     )
 
     out: list[str] = []
     drift = [0.0]
-    tid = rep.template_id
+    tid = int(template_id)
     rows = index.node_rows_of(tid)
     stored = index.nodes_at(rows)
-    mine = _rows_to_nodes(rep.result.node_rows)
+    mine = _rows_to_nodes(result.node_rows)
     why = _rows_differ(
         stored.select(mine.column_names), mine, ["haplotype_id"], drift
     )
@@ -569,7 +600,7 @@ def _verify_template(index: RoundIndex, rep: TemplateReplay) -> list[str]:
         zip(mem.column("read_row").to_pylist(), mem.column("haplotype_id").to_pylist())
     )
     mine_hap = dict(
-        zip(rep.result.read_row.tolist(), rep.result.haplotype_of_read.tolist())
+        zip(result.read_row.tolist(), result.haplotype_of_read.tolist())
     )
     if stored_hap != mine_hap:
         moved = sum(stored_hap.get(k) != v for k, v in mine_hap.items())
@@ -579,7 +610,7 @@ def _verify_template(index: RoundIndex, rep: TemplateReplay) -> list[str]:
         rec = tmpl.filter(pc.equal(tmpl.column("template_id"), tid)).to_pylist()
         if rec:
             rec = rec[0]
-            got = rep.result.record
+            got = result.record
             for name in ("status", "n_assigned", "n_members_used", "n_nodes_emitted"):
                 if rec[name] != getattr(got, name):
                     out.append(f"record {name} differs")
@@ -601,7 +632,7 @@ def _verify_template(index: RoundIndex, rep: TemplateReplay) -> list[str]:
         "reads": ["read_row"],
         "sample_sites": ["site", "sample_id"],
     }
-    evidence = rep.result.evidence or {}
+    evidence = result.evidence or {}
     for key, sort in sorts.items():
         table = index.unit_table(key, unit)
         if table is None or key not in evidence:
@@ -611,7 +642,7 @@ def _verify_template(index: RoundIndex, rep: TemplateReplay) -> list[str]:
         if why:
             out.append(f"{key}: {why}")
     if drift[0] > 0:
-        rep.warnings.append(
+        warnings.append(
             f"floating-point values agree to {drift[0]:.1e} relative, not bit "
             "for bit (another machine or library build)"
         )

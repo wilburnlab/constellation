@@ -1036,7 +1036,7 @@ def test_an_atlas_is_published_whole_with_a_record_of_each_stage(atlas):
     assert b.built and R.resolve_current(base / "atlas") == b.revision_dir
     assert manifest_kind(b.revision_dir) == "transcriptome_atlas"
     m = read_manifest(b.revision_dir, AtlasManifest)
-    assert m.contents == ["support", "tables", "fasta", "samples"]
+    assert m.contents == ["support", "evidence", "tables", "fasta", "samples"]
     assert set(m.stages) == set(m.contents) and not m.reused
     assert m.rules["end_tolerance"] == 30 and m.orf["min_aa_length"] is not None
     assert m.verified["verified_reads"] == m.n_reads and m.placement["placed"] > 0
@@ -1124,7 +1124,7 @@ def test_a_rebuild_makes_only_what_changed_and_shares_the_rest(atlas, tmp_path):
     again = build_atlas(run2, atlas_dir, demux_dir=demux, block_rows=16)
     assert again.built and again.revision != b.revision
     # FASTA follows the tables' key, so it is rebuilt with them.
-    assert set(again.manifest.reused) == {"support", "samples"}
+    assert set(again.manifest.reused) == {"support", "evidence", "samples"}
     old = R.revision_dir(atlas_dir, b.revision) / "support" / "reads.arrow"
     new = again.revision_dir / "support" / "reads.arrow"
     assert old.stat().st_ino == new.stat().st_ino
@@ -1233,3 +1233,194 @@ def test_the_atlas_verb_builds_and_reports(run, tmp_path, capsys):
     assert "up to date" in capsys.readouterr().out
     bad = _build_parser().parse_args(["transcriptome", "atlas", "--run", str(tmp_path)])
     assert bad.func(bad) == 2
+
+
+# ── P6: the M-step's evidence, put on each cluster ────────────────────
+
+
+def _evidence_tables(revision_dir):
+    ev = revision_dir / "evidence"
+    return tuple(
+        pa.ipc.open_file(pa.memory_map(str(ev / f"{n}.arrow"))).read_all()
+        for n in ("columns", "arcs", "clusters")
+    )
+
+
+def test_each_clusters_evidence_is_its_templates_said_where_it_came_from(atlas):
+    run_dir, _base, b = atlas
+    cols, arcs, cl = _evidence_tables(b.revision_dir)
+    assert cl.num_rows >= 2 and cols.num_rows and arcs.num_rows
+    assert set(cl.column("mapping").to_pylist()) == {"replay"}
+    assert all(cl.column("replay_verified").to_pylist())
+    from constellation.sequencing.transcriptome.cluster.denovo.em.round_io import (
+        read_round_templates,
+    )
+
+    rec = read_round_templates(run_dir / "rounds" / "r01")
+    by_tid = {r["template_id"]: r for r in rec.to_pylist()}
+    for row in cl.to_pylist():
+        t = by_tid[row["source_template_id"]]
+        assert (
+            row["n_assigned"] == t["n_assigned"]
+            and row["n_members_used"] == t["n_members_used"]
+        )
+        assert (
+            row["n_members_used"] < row["n_assigned"]
+        )  # the capped template: a sample
+        # Its rows are its own, and every row of the template's evidence is there.
+        here = cols.slice(row["col_lo"], row["col_hi"] - row["col_lo"])
+        assert set(here.column("cluster_id").to_pylist()) == {row["cluster_id"]}
+    idx = pq.read_table(
+        b.revision_dir / "tables" / "index.parquet",
+        columns=["cluster_id", "evidence_status"],
+    )
+    status = dict(zip(idx.column(0).to_pylist(), idx.column(1).to_pylist()))
+    for cid in cl.column("cluster_id").to_pylist():
+        assert status.pop(cid) == "replay"
+    assert set(status.values()) == {"none"}
+
+
+def test_mapped_arcs_are_the_replays_own_on_the_clusters_consensus(atlas):
+    from constellation.sequencing.transcriptome.cluster.denovo.em import results as R
+
+    run_dir, _base, b = atlas
+    _cols, arcs, cl = _evidence_tables(b.revision_dir)
+    for row in cl.to_pylist():
+        st = R.support_tables(
+            R.replay_cluster(run_dir, row["cluster_id"]), space="consensus"
+        )
+        want = sorted(
+            (min(u, v), max(u, v))
+            for u, v in zip(
+                st.arcs.column("u_col").to_pylist(), st.arcs.column("v_col").to_pylist()
+            )
+            if u is not None and v is not None and u >= 0 and v >= 0
+        )
+        mine = arcs.slice(row["arc_lo"], row["arc_hi"] - row["arc_lo"])
+        got = sorted(
+            (min(u, v), max(u, v))
+            for u, v, s in zip(
+                mine.column("u_col").to_pylist(),
+                mine.column("v_col").to_pylist(),
+                mine.column("self_edge").to_pylist(),
+            )
+            if u is not None and v is not None and not s
+        )
+        assert got == [w for w in want if w[0] != w[1]], row["cluster_id"]
+
+
+def test_an_unverified_replay_falls_back_to_the_templates_alignment(
+    atlas, tmp_path, monkeypatch
+):
+    from constellation.sequencing.transcriptome.cluster.denovo.em import replay as RP
+    from constellation.sequencing.transcriptome.cluster.denovo.em.atlas import (
+        build_atlas,
+    )
+
+    run_dir, _base, b = atlas
+    exact, _arcs, _cl = _evidence_tables(b.revision_dir)
+    monkeypatch.setattr(
+        RP, "verify_result", lambda *a, **k: ["nodes: differs (injected)"]
+    )
+    fb = build_atlas(run_dir, tmp_path / "atlas", block_rows=16, fasta=False)
+    cols, _arcs2, cl = _evidence_tables(fb.revision_dir)
+    assert set(cl.column("mapping").to_pylist()) == {"aligned"}
+    assert not any(cl.column("replay_verified").to_pylist())
+    assert all("injected" in d for d in cl.column("detail").to_pylist())
+    idx = pq.read_table(
+        fb.revision_dir / "tables" / "index.parquet", columns=["evidence_status"]
+    )
+    assert "aligned" in idx.column(0).to_pylist()
+    # Where the template carries the column, the alignment puts it where the
+    # replay does.
+    key = ["cluster_id", "frame_col"]
+    a = (
+        exact.select([*key, "col", "template_col"])
+        .sort_by([(k, "ascending") for k in key])
+        .to_pylist()
+    )
+    f = cols.select([*key, "col"]).sort_by([(k, "ascending") for k in key]).to_pylist()
+    pairs = [(x["col"], y["col"]) for x, y in zip(a, f) if x["template_col"] >= 0]
+    assert pairs and all(x == y for x, y in pairs)
+
+
+def test_a_rebuilt_survivors_evidence_is_composed_through_an_alignment():
+    from types import SimpleNamespace
+
+    from constellation.sequencing.transcriptome.cluster.denovo.em.atlas_evidence import (
+        map_evidence,
+    )
+
+    # A node of frame columns 0..9 with a gap at frame column 4 and its last
+    # frame column beyond its span, [1, 9); the rebuilt cluster carries one
+    # more base after its second column.
+    node_consensus = "TACGTACGTT"
+    cres = SimpleNamespace(
+        cons_of_frame=np.array([0, 1, 2, 3, -1, 4, 5, 6, 7, 9]),
+        consensus=node_consensus,
+    )
+    lo, hi = 1, 9
+    rebuilt = node_consensus[1:3] + "G" + node_consensus[3:9]
+    cols = pa.table(
+        {
+            "frame_col": pa.array([2, 4, 6, 9], pa.int32()),
+            "template_col": pa.array([2, -1, 5, 8], pa.int32()),
+            **{
+                n: pa.array([0] * 4, pa.int32())
+                for n in ("candidate", "run_len", "hp_run", "signature")
+            },
+            **{n: pa.array([0] * 4, pa.int8()) for n in ("route", "major", "minor")},
+            **{
+                n: pa.array([0.0] * 4)
+                for n in (
+                    "depth",
+                    "base_cov",
+                    "minor_frac",
+                    "uncov_frac",
+                    "eps",
+                    "effect",
+                    "p_value",
+                )
+            },
+            "kept": pa.array([True] * 4),
+        }
+    )
+    arcs = pa.table(
+        {
+            "u_frame_col": pa.array([2], pa.int32()),
+            "v_frame_col": pa.array([6], pa.int32()),
+            "self_edge": [False],
+            "n11": [3],
+            "n": [9],
+            "phi": [0.9],
+            "log_odds": [2.0],
+            "p_value": [0.01],
+        }
+    )
+    same, same_arcs, how = map_evidence(
+        cols,
+        arcs,
+        cluster_consensus=node_consensus[lo:hi],
+        child=(cres, lo, hi),
+        template_sequence=None,
+    )
+    assert how == "replay"
+    assert same.column("col").to_pylist() == [1, None, 4, None]
+    assert same.column("status").to_pylist() == [
+        "mapped",
+        "insertion",
+        "mapped",
+        "outside",
+    ]
+    got, got_arcs, how = map_evidence(
+        cols,
+        arcs,
+        cluster_consensus=rebuilt,
+        child=(cres, lo, hi),
+        template_sequence=None,
+    )
+    assert how == "replay+aligned"
+    assert got.column("col").to_pylist() == [1, None, 5, None]
+    assert got_arcs.column("u_col").to_pylist() == [1] and got_arcs.column(
+        "v_col"
+    ).to_pylist() == [5]
