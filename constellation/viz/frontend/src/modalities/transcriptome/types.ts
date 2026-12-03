@@ -60,8 +60,23 @@ export type SupportTarget =
 export type NodeChoice = 'cluster' | 'pooled' | number;
 export type Space = 'consensus' | 'frame';
 
+/** What checked a support view's tables (wire v2). */
+export interface Verification {
+  /** `replay`: the M-step re-run and checked against the round;
+   *  `content_id`: the stored consensus's content id checked at build. */
+  kind: 'replay' | 'content_id';
+  passed: boolean;
+  detail: string[];
+}
+
 export interface SupportMeta {
-  kind: 'node' | 'merged' | 'rebuilt' | 'template';
+  kind: 'node' | 'merged' | 'rebuilt' | 'template' | 'store';
+  /** The wire's version (2 since the atlas). */
+  wire?: number;
+  /** Who made the tables: the EM's replay, or the atlas's stored fresh
+   *  alignments. */
+  source?: 'replay' | 'store';
+  verification?: Verification;
   round: number;
   verified: boolean;
   mismatch: string[];

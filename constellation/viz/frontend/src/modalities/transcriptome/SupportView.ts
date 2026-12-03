@@ -35,11 +35,16 @@ import { canvasSink, svgSink } from '../../engine/matrix/sinks';
 import { clear, svgEl } from '../../engine/svg_layer';
 import { ARC_NEGATIVE, ARC_POSITIVE, arcGeometry, drawArcs } from './arcs';
 import {
+  PLACED,
+  ROLE_FOLDED,
   SupportData,
   defaultOrder,
   departureExcess,
   differingColumns,
+  joinedFrom,
+  notPlacedNote,
   orderByPair,
+  otherByte,
   restrictColumns,
   supportFromTables,
 } from './support_data';
@@ -72,9 +77,9 @@ const SAMPLE_COLOURS = ['#a277ff', '#61ffca', '#ffca85', '#f694ff', '#82e2ff', '
 const ROUTE_COLOURS: Record<number, string> = { 1: '#ffca85', 2: '#82e2ff', 3: '#f694ff' };
 const SIDE_COLS = [
   { key: 'sample', label: 'smp', title: 'sample' },
-  { key: 'identity', label: 'id', title: 'identity to the template (E-step)' },
+  { key: 'identity', label: 'id', title: 'identity to the consensus shown (matches over aligned length)' },
   { key: 'quality', label: 'Q', title: 'Dorado mean quality' },
-  { key: 'margin', label: 'mrg', title: "the M-step's pattern-assignment margin (nats)" },
+  { key: 'margin', label: 'mrg', title: "the M-step's pattern-assignment margin (nats; its record, historical)" },
   { key: 'excess', label: '×err', title: 'departures over those expected at 1.2% error' },
 ] as const;
 const SIDE_COL_W = 16;
@@ -904,11 +909,11 @@ export class SupportView {
         return s === null ? null : SAMPLE_COLOURS[Math.abs(s) % SAMPLE_COLOURS.length];
       }
       case 'identity':
-        return seq(reads.identity[r], 0.9, 1);
+        return seq(reads.alnIdentity[r], 0.9, 1);
       case 'quality':
         return seq(reads.quality[r], 10, 40);
       case 'margin':
-        return seq(reads.margin[r], 0, 20, '#a277ff');
+        return seq(reads.mstepMargin[r], 0, 20, '#a277ff');
       case 'excess': {
         const v = this.excess[r];
         if (!Number.isFinite(v)) return null;
@@ -1038,13 +1043,18 @@ export class SupportView {
     const s = reads.sampleId[r];
     const name = s === null ? '—' : (this.opts.samples[String(s)] ?? `sample ${s}`);
     const fmt = (v: number, d = 3) => (Number.isFinite(v) ? v.toFixed(d) : '—');
-    const allele = c >= 0 ? 'ACGT-N'[this.alleleAt(r, c)] ?? 'uncovered' : '';
+    const code = c >= 0 ? this.alleleAt(r, c) : -1;
+    const byte = c >= 0 ? otherByte(data, r, c) : null;
+    const allele = c >= 0 ? (byte ?? 'ACGT-N'[code] ?? 'uncovered') : '';
+    const from = joinedFrom(reads, r);
+    const joined = from === null ? '' : reads.role[r] === ROLE_FOLDED ? ` (folded in from ${from})` : ` (merged in from ${from})`;
+    const window = reads.windowStart[r] === null ? '' : ` · window at ${reads.windowStart[r]}`;
     this.placeTooltip([
-      reads.readId[r] ?? `read row ${reads.readRow[r]}`,
-      `node ${reads.node[r]}${reads.absorbedFrom[r] ? ` (merged in from ${reads.absorbedFrom[r]})` : ''} · ${name}`,
-      `identity ${fmt(reads.identity[r])} · Q ${fmt(reads.quality[r], 1)}`,
-      `margin ${fmt(reads.margin[r], 2)} · Δlogl ${fmt(reads.loglDelta[r], 2)}`,
-      reads.sampled[r] ? `column ${c + 1}: ${allele}` : 'not in the PWM sample',
+      `${reads.readId[r] ?? `read row ${reads.readRow[r]}`}${window}`,
+      `node ${reads.node[r]}${joined} · ${name}`,
+      `identity to this consensus ${fmt(reads.alnIdentity[r])} · to its E-step template ${fmt(reads.estepIdentity[r])} · Q ${fmt(reads.quality[r], 1)}`,
+      `M-step margin ${fmt(reads.mstepMargin[r], 2)} · Δlogl ${fmt(reads.loglDelta[r], 2)}`,
+      reads.placement[r] & PLACED ? `column ${c + 1}: ${allele}` : notPlacedNote(reads, r, data.meta.source),
       `departures ${fmt(this.excess[r], 2)}× expected`,
     ]);
   }

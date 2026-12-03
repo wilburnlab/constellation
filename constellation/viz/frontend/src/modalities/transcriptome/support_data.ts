@@ -12,25 +12,68 @@ import type { Table } from 'apache-arrow';
 import { ALLELE_N, MatrixData, MatrixIndex, alleleAt, indexMatrix } from '../../engine/matrix/model';
 import type { SupportMeta } from './types';
 
+/** `reads.placement` bits (atlas/wire.py): how a read sits on the
+ *  consensus shown. */
+export const PLACED = 1;
+export const BELOW_FLOOR = 2;
+export const UNDER_PLACED = 4;
+export const EXTENT_REFUSED = 8;
+export const EXTENT_UNJUDGED = 16;
+
+/** `reads.role`: how a read came to be a member of the cluster. */
+export const ROLE_OWN = 0;
+export const ROLE_ABSORBED = 1;
+export const ROLE_FOLDED = 2;
+
+/** A departure allele that is none of ACGT-N (an IUPAC code, lower case):
+ *  drawn as an N, its byte kept in `depBase`. */
+export const ALLELE_OTHER = 6;
+
 export interface ReadInfo {
   n: number;
   readRow: Int32Array;
   readId: (string | null)[];
+  /** With the read id, the transcript window; null for an old corpus. */
+  windowStart: (number | null)[];
   sampleId: (number | null)[];
   node: Int32Array;
-  /** The node of the final merge's group the read came from, as a string
-   *  (an int64 id), or null. */
-  absorbedFrom: (string | null)[];
-  sampled: Uint8Array;
-  folded: (boolean | null)[];
-  margin: Float64Array;
-  identity: Float64Array;
+  /** ROLE_OWN / ROLE_ABSORBED / ROLE_FOLDED. */
+  role: Int8Array;
+  /** The round node the read sat in, as a string (an int64 id), or null. */
+  sourceNode: (string | null)[];
+  /** PLACED and the failure bits, against the consensus shown. */
+  placement: Uint8Array;
+  floor: Float64Array;
+  /** Identity to the consensus shown (matches over aligned length). */
+  alnIdentity: Float64Array;
+  /** The E-step's identity, to the round's template. */
+  estepIdentity: Float64Array;
   quality: Float64Array;
   loglDelta: Float64Array;
   runnerUp: (string | null)[];
+  runnerUpIdentity: Float64Array;
   runnerUpGap: Float64Array;
+  /** The M-step's record (historical): voted in its PWM, folded, margin. */
+  mstepSampled: (boolean | null)[];
+  mstepFolded: (boolean | null)[];
+  mstepMargin: Float64Array;
   clip5: Float64Array;
   clip3: Float64Array;
+}
+
+/** Why a listed read has no alignment to the consensus shown. */
+export function notPlacedNote(reads: ReadInfo, r: number, source?: string): string {
+  if (reads.role[r] === ROLE_ABSORBED) return 'merged in by the final merge: not aligned to this frame';
+  if (reads.role[r] === ROLE_FOLDED) return 'folded in after the final rebuild: not aligned to this frame';
+  if (source === 'store') return 'no alignment to this consensus';
+  return reads.mstepSampled[r] === false
+    ? 'not in the PWM sample (beyond the member cap)'
+    : 'not aligned to this frame';
+}
+
+/** The node a read was merged or folded in from, or null for its own. */
+export function joinedFrom(reads: ReadInfo, r: number): string | null {
+  return reads.role[r] === ROLE_OWN ? null : reads.sourceNode[r];
 }
 
 export interface ColumnInfo {
@@ -81,6 +124,8 @@ export interface SupportData {
   colOfFrame: Int32Array;
   /** Row of `columns` describing each column (this space), -1 for none. */
   columnRow: Int32Array;
+  /** Departures that are none of ACGT-N: (row, col) key → the read's byte. */
+  otherBytes: Map<number, number>;
 }
 
 // ── decoding ──────────────────────────────────────────────────────────
@@ -142,17 +187,23 @@ export function supportFromTables(meta: SupportMeta, tables: Record<string, Tabl
     n: r.numRows,
     readRow: ints(r, 'read_row'),
     readId: strings(r, 'read_id'),
+    windowStart: maybeNumbers(r, 'window_start'),
     sampleId: maybeNumbers(r, 'sample_id'),
     node: ints(r, 'node', 0),
-    absorbedFrom: strings(r, 'absorbed_from'),
-    sampled: bools(r, 'sampled'),
-    folded: nullableBools(r, 'folded'),
-    margin: nums(r, 'margin'),
-    identity: nums(r, 'identity'),
+    role: int8s(r, 'role', ROLE_OWN),
+    sourceNode: strings(r, 'source_node'),
+    placement: Uint8Array.from(nums(r, 'placement', 0)),
+    floor: nums(r, 'floor'),
+    alnIdentity: nums(r, 'aln_identity'),
+    estepIdentity: nums(r, 'estep_identity'),
     quality: nums(r, 'dorado_quality'),
     loglDelta: nums(r, 'logl_delta'),
     runnerUp: strings(r, 'runner_up_template_id'),
+    runnerUpIdentity: nums(r, 'runner_up_identity'),
     runnerUpGap: nums(r, 'runner_up_logl_gap'),
+    mstepSampled: nullableBools(r, 'mstep_sampled'),
+    mstepFolded: nullableBools(r, 'mstep_folded'),
+    mstepMargin: nums(r, 'mstep_margin'),
     clip5: nums(r, 'clip_5p'),
     clip3: nums(r, 'clip_3p'),
   };
@@ -212,17 +263,36 @@ export function supportFromTables(meta: SupportMeta, tables: Record<string, Tabl
 
   const dep = tables.departures;
   const ins = tables.insertions;
+  const depRow = ints(dep, 'read_idx');
+  const depCol = ints(dep, 'col');
+  const rawAllele = int8s(dep, 'allele');
+  const depBases = nums(dep, 'base', 0);
+  // Another byte (IUPAC, lower case) is drawn as an N; its byte is kept.
+  const otherBytes = new Map<number, number>();
+  for (let i = 0; i < dep.numRows; i += 1) {
+    if (rawAllele[i] === ALLELE_OTHER) otherBytes.set(depRow[i] * (nCols + 1) + depCol[i], depBases[i]);
+  }
+  const depAllele = rawAllele.map((a) => (a === ALLELE_OTHER ? ALLELE_N : a));
+  // The matrix draws interior insertions; clips and an unplaced read's
+  // bases are the read's, not insertions into the consensus.
+  const insKind = int8s(ins, 'kind', 0);
+  const allInsRow = ints(ins, 'read_idx');
+  const allInsBefore = ints(ins, 'before_col');
+  const allInsLength = ints(ins, 'length', 0);
+  const interior: number[] = [];
+  for (let i = 0; i < ins.numRows; i += 1) if (insKind[i] === 0) interior.push(i);
+  const pick = (a: Int32Array) => Int32Array.from(interior, (i) => a[i]);
   const matrix: MatrixData = {
     nRows: reads.n,
     nCols,
     spanLo: ints(r, 'span_lo'),
     spanHi: ints(r, 'span_hi'),
-    depRow: ints(dep, 'read_idx'),
-    depCol: ints(dep, 'col'),
-    depAllele: int8s(dep, 'allele'),
-    insRow: ints(ins, 'read_idx'),
-    insBefore: ints(ins, 'before_col'),
-    insLength: ints(ins, 'length', 0),
+    depRow,
+    depCol,
+    depAllele,
+    insRow: pick(allInsRow),
+    insBefore: pick(allInsBefore),
+    insLength: pick(allInsLength),
     refAllele,
   };
   return {
@@ -235,7 +305,15 @@ export function supportFromTables(meta: SupportMeta, tables: Record<string, Tabl
     index: indexMatrix(matrix),
     colOfFrame,
     columnRow,
+    otherBytes,
   };
+}
+
+/** The read's own byte at a departure drawn as N for being none of ACGT-N
+ *  (an IUPAC code, lower case), or null. */
+export function otherByte(data: SupportData, row: number, col: number): string | null {
+  const b = data.otherBytes.get(row * (data.matrix.nCols + 1) + col);
+  return b === undefined ? null : String.fromCharCode(b);
 }
 
 // ── row order ─────────────────────────────────────────────────────────
@@ -257,8 +335,8 @@ function compareDefault(data: SupportData, pattern: number[][], a: number, b: nu
   const pb = pattern[b];
   for (let k = 0; k < pa.length; k += 1) if (pa[k] !== pb[k]) return pa[k] - pb[k];
   if (matrix.spanLo[a] !== matrix.spanLo[b]) return matrix.spanLo[a] - matrix.spanLo[b];
-  const ia = Number.isFinite(reads.identity[a]) ? reads.identity[a] : -1;
-  const ib = Number.isFinite(reads.identity[b]) ? reads.identity[b] : -1;
+  const ia = Number.isFinite(reads.alnIdentity[a]) ? reads.alnIdentity[a] : -1;
+  const ib = Number.isFinite(reads.alnIdentity[b]) ? reads.alnIdentity[b] : -1;
   if (ia !== ib) return ib - ia;
   return a - b;
 }

@@ -1,11 +1,18 @@
-import { Int32, Table, vectorFromArray } from 'apache-arrow';
+import { Binary, Int32, Int8, Table, Uint8, vectorFromArray } from 'apache-arrow';
 import { describe, expect, it } from 'vitest';
 import { ALLELE_N, alleleAt, indexMatrix } from '../../engine/matrix/model';
 import { supportMeta, supportTables } from './__fixtures__/support';
 import { arcEffect, arcGeometry, arcOpacity, arcPath, arcWidth, ARC_NEGATIVE, ARC_POSITIVE, MIN_ARC_HEIGHT } from './arcs';
 import {
+  ALLELE_OTHER,
+  PLACED,
+  ROLE_ABSORBED,
+  ROLE_FOLDED,
   defaultOrder,
   departureExcess,
+  joinedFrom,
+  notPlacedNote,
+  otherByte,
   differingColumns,
   orderByPair,
   patternColumns,
@@ -26,8 +33,56 @@ describe('decoding the support tables', () => {
     expect(alleleAt(d.index, 5, 3)).toBe(-1); // unsampled: no span
     expect(d.reads.sampleId).toEqual([0, 1, 0, 1, 2, null]);
     expect(d.reads.runnerUp[2]).toBe('9');
-    expect(Number.isNaN(d.reads.margin[5])).toBe(true);
+    expect(Number.isNaN(d.reads.mstepMargin[5])).toBe(true);
     expect(Array.from(d.columnRow)).toEqual(Array.from({ length: 12 }, (_, i) => i));
+  });
+
+  it('reads wire v2: placement, role, both identities, the window', () => {
+    const d = data();
+    expect(Array.from(d.reads.placement).map((p) => p & PLACED)).toEqual([1, 1, 1, 1, 1, 0]);
+    expect(d.reads.mstepSampled).toEqual([true, true, true, true, true, false]);
+    expect(d.reads.alnIdentity[0]).toBe(1);
+    expect(d.reads.estepIdentity[1]).toBeCloseTo(0.995, 6);
+    expect(d.reads.windowStart).toEqual([10, 10, 10, 10, 10, 10]);
+    expect(joinedFrom(d.reads, 0)).toBeNull();
+    // Beyond the cap under replay: not in the PWM sample.
+    expect(notPlacedNote(d.reads, 5, 'replay')).toContain('beyond the member cap');
+  });
+
+  it('names how a read joined, and keeps a byte drawn as N', () => {
+    const t = supportTables();
+    const roles = [0, 0, 0, 0, ROLE_ABSORBED, ROLE_FOLDED];
+    const reads = t.reads.assign(
+      new Table({
+        role: vectorFromArray(roles, new Int8()),
+        source_node: vectorFromArray([null, null, null, null, 77n, 88n]),
+      }),
+    );
+    // Read 1 has an R at column 10: allele 6, drawn as N, its byte kept.
+    const departures = new Table({
+      read_idx: vectorFromArray([2, 3, 3, 4, 4, 1], new Int32()),
+      col: vectorFromArray([5, 3, 8, 3, 8, 10], new Int32()),
+      allele: vectorFromArray([3, 2, 1, 2, 1, ALLELE_OTHER], new Int8()),
+      base: vectorFromArray([84, 71, 67, 71, 67, 82], new Uint8()),
+    });
+    // A 5' clip is the read's, not an insertion into the consensus.
+    const insertions = new Table({
+      read_idx: vectorFromArray([1, 0], new Int32()),
+      before_col: vectorFromArray([6, 0], new Int32()),
+      length: vectorFromArray([2, 4], new Int32()),
+      placed: vectorFromArray([true, false]),
+      kind: vectorFromArray([0, 1], new Int8()),
+      bases: vectorFromArray([null, new Uint8Array([65, 67, 71, 84])], new Binary()),
+    });
+    const d = supportFromTables(supportMeta(), { ...t, reads, departures, insertions });
+    expect(joinedFrom(d.reads, 4)).toBe('77');
+    expect(joinedFrom(d.reads, 5)).toBe('88');
+    expect(notPlacedNote(d.reads, 4, 'replay')).toContain('merged in');
+    expect(notPlacedNote(d.reads, 5, 'replay')).toContain('folded in');
+    expect(alleleAt(d.index, 1, 10)).toBe(ALLELE_N);
+    expect(otherByte(d, 1, 10)).toBe('R');
+    expect(otherByte(d, 2, 5)).toBeNull();
+    expect(Array.from(d.matrix.insRow)).toEqual([1]);
   });
 });
 
@@ -35,13 +90,16 @@ describe('row order', () => {
   it('groups by node, then pattern at the signature columns, then start; unsampled last', () => {
     const d = data();
     expect(patternColumns(d)).toEqual([3, 8]);
-    // Reads 0 and 1 tie on pattern and start; the better identity (read 1,
-    // 0.995) goes first.
-    expect(Array.from(defaultOrder(d))).toEqual([1, 0, 2, 5, 3, 4]);
+    // Reads 0 and 1 tie on pattern and start; the better identity to the
+    // consensus shown (read 0, 1.0; read 1 carries a 2-base insertion) goes
+    // first.
+    expect(Array.from(defaultOrder(d))).toEqual([0, 1, 2, 5, 3, 4]);
   });
 
   it('an arc sorts the reads by their joint state at its two columns', () => {
-    expect(Array.from(orderByPair(data(), 3, 8))).toEqual([3, 4, 1, 0, 2, 5]);
+    // Ties within a joint state break as the default order does (identity
+    // to the consensus shown: read 0 before read 1).
+    expect(Array.from(orderByPair(data(), 3, 8))).toEqual([3, 4, 0, 1, 2, 5]);
   });
 });
 

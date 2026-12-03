@@ -224,7 +224,7 @@ def test_a_rebuilt_cluster_names_what_its_reads_came_from(client, run_dir) -> No
     meta = client.get(base).json()
     assert meta["kind"] == "rebuilt" and meta["verified"] and meta["n_absorbed_reads"] > 0
     reads = _arrow(client.get(f"{base}/reads"))
-    absorbed = reads.filter(pc.is_valid(reads.column("absorbed_from")))
+    absorbed = reads.filter(pc.equal(reads.column("role"), 1))  # merged in
     assert absorbed.num_rows == meta["n_absorbed_reads"]
 
 

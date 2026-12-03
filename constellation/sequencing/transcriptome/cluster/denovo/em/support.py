@@ -41,11 +41,41 @@ from constellation.sequencing.transcriptome.atlas.wire import (  # noqa: F401
     COLUMNS_SCHEMA,
     DEPARTURES_SCHEMA,
     DIFFERENCES_SCHEMA,
+    INSERT_INTERIOR,
     INSERTIONS_SCHEMA,
+    PLACED,
     READS_SCHEMA,
+    ROLE_ABSORBED,
+    ROLE_FOLDED,
+    ROLE_OWN,
     SPACES,
+    WIRE_VERSION,
     SupportTables,
 )
+
+#: The read byte of each projection allele code (0-3 ACGT, 4 gap, 5 N).
+_ALLELE_BYTES = np.frombuffer(b"ACGT-N", dtype=np.uint8)
+
+
+def _window_starts(run_dir, rows: np.ndarray) -> pa.Array:
+    """Each read's ``window_start`` from the corpus (null for a corpus
+    written before the column): with ``read_id``, the transcript window."""
+    from constellation.sequencing.transcriptome.cluster.denovo.em.corpus import (
+        ReadStore,
+        chunked_take,
+    )
+
+    rows = np.asarray(rows, dtype=np.int64)
+    if run_dir is None:
+        return pa.nulls(rows.size, pa.int32())
+    store = ReadStore.open(Path(run_dir) / "corpus" / "reads.arrow")
+    try:
+        column = store.window_start
+        if column is None:
+            return pa.nulls(rows.size, pa.int32())
+        return chunked_take(column, rows, store.chunk_starts).cast(pa.int32())
+    finally:
+        store.close()
 
 @dataclass
 class _Source:
@@ -65,9 +95,13 @@ class _Source:
     #: The template's own reads are read_row[:n_own]; any after are the
     #: final merge's absorbed reads, which the M-step's evidence never saw.
     n_own: int = -1
-    #: Per read: the absorbed node it came from, -1 for none.
-    absorbed_from: np.ndarray | None = None
+    #: Per read: ROLE_OWN / ROLE_ABSORBED / ROLE_FOLDED.
+    role: np.ndarray | None = None
+    #: Per read: the round node it sat in, -1 where unknown.
+    source_node: np.ndarray | None = None
     mismatch: list = field(default_factory=list)
+    #: The run, for the corpus's window_start.
+    run_dir: object = None
 
 
 def _template_source(replay: TemplateReplay) -> _Source:
@@ -106,8 +140,10 @@ def _template_source(replay: TemplateReplay) -> _Source:
         verified=replay.verified,
         warnings=warnings,
         n_own=int(read_row.size),
-        absorbed_from=np.full(read_row.size, -1, dtype=np.int64),
+        role=np.full(read_row.size, ROLE_OWN, dtype=np.int8),
+        source_node=np.full(read_row.size, -1, dtype=np.int64),
         mismatch=list(replay.mismatch),
+        run_dir=replay.run_dir,
     )
 
 
@@ -119,6 +155,9 @@ def _source(replay) -> _Source:
         # (its consensus against the cluster's) is the replay's, and a
         # mismatch there must not come back verified from the template.
         src = _template_source(replay.template)
+        # The cluster's own reads sat in its node.
+        own = src.read_row.size
+        src.source_node[:own] = int(replay.node_template_id)
         src.verified = bool(replay.verified)
         src.mismatch = list(replay.mismatch)
         src.warnings = list(dict.fromkeys(list(replay.warnings) + src.warnings))
@@ -130,6 +169,7 @@ def _source(replay) -> _Source:
                 replay.absorbed_read_ids,
                 replay.absorbed_quality,
                 int(replay.haplotype_id),
+                role=ROLE_ABSORBED,
             )
         return _with_folded(src, replay)
     if isinstance(replay, ClusterReplay) and replay.kind == "rebuilt":
@@ -168,28 +208,29 @@ def _source(replay) -> _Source:
             verified=replay.verified,
             warnings=list(replay.warnings),
             n_own=int(pool.size),
-            absorbed_from=np.where(
-                from_node != int(replay.node_template_id), from_node, -1
-            ),
+            role=np.where(
+                from_node != int(replay.node_template_id), ROLE_ABSORBED, ROLE_OWN
+            ).astype(np.int8),
+            source_node=from_node.astype(np.int64),
             mismatch=list(replay.mismatch),
+            run_dir=replay.run_dir,
         )
         return _with_folded(src, replay)
     raise TypeError(f"not a replay: {type(replay).__name__}")
 
 
-def _list_unaligned(src, rows, node_ids, read_ids, quality, hid: int) -> None:
+def _list_unaligned(src, rows, node_ids, read_ids, quality, hid: int, *, role: int) -> None:
     """Append reads that are members of the cluster but were never aligned
     to its frame: no alignment, no display row, their node in
-    ``absorbed_from``."""
+    ``source_node`` and how they joined in ``role``."""
     if rows is None or not np.asarray(rows).size:
         return
     rows = np.asarray(rows, dtype=np.int64)
     n = int(rows.size)
     src.read_row = np.concatenate([src.read_row, rows])
     src.node_of_read = np.concatenate([src.node_of_read, np.full(n, hid, np.int64)])
-    src.absorbed_from = np.concatenate(
-        [src.absorbed_from, np.asarray(node_ids, np.int64)]
-    )
+    src.role = np.concatenate([src.role, np.full(n, role, np.int8)])
+    src.source_node = np.concatenate([src.source_node, np.asarray(node_ids, np.int64)])
     src.read_ids = pa.concat_arrays(
         [
             pa.array(src.read_ids).cast(pa.string()),
@@ -215,6 +256,7 @@ def _with_folded(src, replay):
             replay.folded_read_ids,
             replay.folded_quality,
             int(replay.haplotype_id),
+            role=ROLE_FOLDED,
         )
         src.warnings = list(src.warnings) + [
             f"{int(np.asarray(replay.folded_read_row).size)} reads of clusters "
@@ -452,26 +494,43 @@ def support_tables(replay, *, node: int | None = None, space: str = "consensus")
         return src.display.column(name).take(pa.array(reads_sel)).cast(kind)
 
     has_span = s_lo >= 0
-    absorbed = (
-        src.absorbed_from[reads_sel]
-        if src.absorbed_from is not None
-        else np.full(reads_sel.size, -1, dtype=np.int64)
+    n = reads_sel.size
+    role = (
+        src.role[reads_sel] if src.role is not None else np.full(n, ROLE_OWN, np.int8)
     )
+    source_node = (
+        src.source_node[reads_sel]
+        if src.source_node is not None
+        else np.full(n, -1, dtype=np.int64)
+    )
+    # Identity to the consensus shown, defined as the aligner's n_match /
+    # aln_len: every column of the span is aligned (a departure is a
+    # mismatch, a gap or an N), and every inserted base inside it adds one.
+    ins_len = np.zeros(n, dtype=np.int64)
+    for r, _b, length, _p in ins_rows:
+        ins_len[r] += length
+    span = np.where(has_span, s_hi - s_lo, 0)
+    aln_len = span + ins_len
+    with np.errstate(invalid="ignore", divide="ignore"):
+        aln_identity = np.where(aln_len > 0, (span - n_dep) / aln_len, np.nan)
+    # Under replay a read is PLACED when it voted (it has a projection); the
+    # M-step judged no read against a floor or an extent.
+    placement = np.where(sampled, PLACED, 0).astype(np.uint8)
+    # The M-step's own reads say whether they were sampled; a read the merge
+    # or the fold added was never in this node's M-step.
+    own = role == ROLE_OWN
     reads = pa.table(
         {
-            "idx": pa.array(np.arange(reads_sel.size, dtype=np.int32)),
+            "idx": pa.array(np.arange(n, dtype=np.int32)),
             "read_row": pa.array(src.read_row[reads_sel].astype(np.int32)),
             "read_id": src.read_ids.take(pa.array(reads_sel)).cast(pa.string()),
+            "window_start": _window_starts(src.run_dir, src.read_row[reads_sel]),
             "sample_id": _disp("sample_id", pa.int64()),
             "node": pa.array(src.node_of_read[reads_sel].astype(np.int32)),
-            "absorbed_from": pa.array(absorbed, mask=absorbed < 0),
-            "sampled": pa.array(sampled),
-            "folded": pa.array(folded, pa.bool_())
-            if folded is not None
-            else pa.nulls(reads_sel.size, pa.bool_()),
-            "margin": pa.array(margin, pa.float32())
-            if margin is not None
-            else pa.nulls(reads_sel.size, pa.float32()),
+            "role": pa.array(role.astype(np.int8)),
+            "source_node": pa.array(source_node, mask=source_node < 0),
+            "placement": pa.array(placement),
+            "floor": pa.nulls(n, pa.float32()),
             "span_lo": pa.array(s_lo.astype(np.int32), mask=~has_span),
             "span_hi": pa.array(s_hi.astype(np.int32), mask=~has_span),
             "n_departures": pa.array(n_dep),
@@ -481,10 +540,21 @@ def support_tables(replay, *, node: int | None = None, space: str = "consensus")
                 src.quality[reads_sel].astype(np.float32),
                 mask=~np.isfinite(src.quality[reads_sel]),
             ),
-            "identity": _disp("identity", pa.float32()),
+            "aln_identity": pa.array(
+                aln_identity.astype(np.float32), mask=~np.isfinite(aln_identity)
+            ),
+            "estep_identity": _disp("identity", pa.float32()),
             "logl_delta": _disp("logl_delta", pa.float32()),
             "runner_up_template_id": _disp("runner_up_template_id", pa.int64()),
+            "runner_up_identity": _disp("runner_up_identity", pa.float32()),
             "runner_up_logl_gap": _disp("runner_up_logl_gap", pa.float32()),
+            "mstep_sampled": pa.array(sampled, mask=~own),
+            "mstep_folded": pa.array(folded, pa.bool_())
+            if folded is not None
+            else pa.nulls(n, pa.bool_()),
+            "mstep_margin": pa.array(margin, pa.float32())
+            if margin is not None
+            else pa.nulls(n, pa.float32()),
         },
         schema=READS_SCHEMA,
     )
@@ -493,6 +563,8 @@ def support_tables(replay, *, node: int | None = None, space: str = "consensus")
             "read_idx": pa.array(dep_read.astype(np.int32)),
             "col": pa.array(dep_col.astype(np.int32)),
             "allele": pa.array(da.astype(np.int8)),
+            # The projection holds codes, so the byte is the code's letter.
+            "base": pa.array(_ALLELE_BYTES[np.clip(da, 0, 5)]),
         },
         schema=DEPARTURES_SCHEMA,
     )
@@ -503,6 +575,8 @@ def support_tables(replay, *, node: int | None = None, space: str = "consensus")
             "before_col": pa.array([r[1] for r in ins], pa.int32()),
             "length": pa.array([r[2] for r in ins], pa.int32()),
             "placed": pa.array([r[3] for r in ins], pa.bool_()),
+            "kind": pa.array(np.full(len(ins), INSERT_INTERIOR, np.int8)),
+            "bases": pa.nulls(len(ins), pa.large_binary()),
         },
         schema=INSERTIONS_SCHEMA,
     )
@@ -570,6 +644,9 @@ def replay_summary(replay) -> dict:
     tmpl = _template_of(replay)
     out: dict = {
         "kind": "template" if isinstance(replay, TemplateReplay) else replay.kind,
+        # The wire's version and producer (docs/plans/transcriptome-atlas.md, C2).
+        "wire": WIRE_VERSION,
+        "source": "replay",
         "round": int(replay.round),
         "verified": bool(replay.verified),
         "mismatch": list(replay.mismatch),

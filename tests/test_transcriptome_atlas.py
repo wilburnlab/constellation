@@ -198,7 +198,10 @@ def test_the_wire_lives_outside_the_em_and_support_re_exports_it():
     from constellation.sequencing.transcriptome.atlas import wire
     from constellation.sequencing.transcriptome.cluster.denovo.em import support
 
-    for name in wire.__all__:
+    for name in (
+        "ARCS_SCHEMA", "COLUMNS_SCHEMA", "DEPARTURES_SCHEMA", "DIFFERENCES_SCHEMA",
+        "INSERTIONS_SCHEMA", "READS_SCHEMA", "SPACES", "SupportTables",
+    ):
         assert getattr(support, name) is getattr(wire, name)
     probe = (
         "import sys; import constellation.sequencing.transcriptome.atlas.wire; "
@@ -206,3 +209,63 @@ def test_the_wire_lives_outside_the_em_and_support_re_exports_it():
     )
     out = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, check=True)
     assert out.stdout.strip() == "False"
+
+
+# ── P2: the wire's second version, from replay ────────────────────────
+
+
+def test_replay_fills_wire_v2_with_its_own_meanings(run):
+    import numpy as np
+
+    from constellation.sequencing.transcriptome.atlas import wire
+    from constellation.sequencing.transcriptome.cluster.denovo.em import results as R
+    from constellation.sequencing.transcriptome.cluster.denovo.em.corpus import ReadStore
+    from constellation.sequencing.transcriptome.cluster.denovo.em.round_io import (
+        read_round_templates,
+    )
+
+    _demux, run_dir = run
+    record = read_round_templates(run_dir / "rounds" / "r01")
+    big = record.filter(pc.greater(record.column("n_assigned"), 12)).to_pylist()[0]
+    rep = R.replay_template(run_dir, 1, big["template_id"])
+    assert rep.verified, rep.mismatch
+    st = R.support_tables(rep, space="consensus")
+    reads = st.reads
+    assert reads.schema.equals(wire.READS_SCHEMA)
+
+    # Over the cap: every read is a member, the sampled ones placed (they
+    # voted), the rest listed without an alignment; mstep_sampled says which.
+    sampled = reads.column("mstep_sampled").to_pylist()
+    assert sum(sampled) == 12 and len(sampled) == big["n_assigned"]
+    placed = [p & wire.PLACED for p in reads.column("placement").to_pylist()]
+    assert [bool(p) for p in placed] == sampled
+    assert set(reads.column("role").to_pylist()) == {wire.ROLE_OWN}
+
+    # aln_identity is matches over aligned length on the consensus shown.
+    ins = st.insertions.group_by("read_idx").aggregate([("length", "sum")])
+    ins_len = dict(zip(ins.column("read_idx").to_pylist(), ins.column("length_sum").to_pylist()))
+    for r in reads.filter(reads.column("mstep_sampled")).to_pylist():
+        span = r["span_hi"] - r["span_lo"]
+        want = (span - r["n_departures"]) / (span + ins_len.get(r["idx"], 0))
+        assert r["aln_identity"] == pytest.approx(want, rel=1e-6)
+    # estep_identity is the assignment's, to the template.
+    by_row = dict(zip(rep.rows.column("read_row").to_pylist(), rep.rows.column("identity").to_pylist()))
+    for r in reads.to_pylist():
+        assert r["estep_identity"] == pytest.approx(by_row[r["read_row"]], rel=1e-6)
+
+    # window_start is the corpus's.
+    store = ReadStore.open(run_dir / "corpus" / "reads.arrow")
+    try:
+        rows = np.asarray(reads.column("read_row").to_numpy(), dtype=np.int64)
+        want_ws = store.window_start.to_numpy()[rows]
+    finally:
+        store.close()
+    assert reads.column("window_start").to_pylist() == want_ws.tolist()
+
+    # A departure's byte is its allele's letter under replay.
+    letters = "ACGT-N"
+    for d in st.departures.to_pylist():
+        assert chr(d["base"]) == letters[d["allele"]]
+    assert set(st.insertions.column("kind").to_pylist()) <= {wire.INSERT_INTERIOR}
+    summary = R.replay_summary(rep)
+    assert summary["wire"] == wire.WIRE_VERSION and summary["source"] == "replay"

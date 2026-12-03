@@ -258,6 +258,13 @@ def _make_support(rep, node: str | int, space: str) -> dict[str, Any]:
         "mismatch": list(st.mismatch),
         "warnings": list(st.warnings),
         "rows": {name: int(t.num_rows) for name, t in tables.items()},
+        # Wire v2 (docs/plans/transcriptome-atlas.md, C2): what checked the
+        # tables (`replay_summary` names the wire's version and source).
+        "verification": {
+            "kind": "replay",
+            "passed": bool(st.verified),
+            "detail": list(st.mismatch)[:3],
+        },
     }
     return {"meta": _plain(meta), "tables": tables}
 
