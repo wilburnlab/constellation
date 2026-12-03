@@ -9,6 +9,7 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
+import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
@@ -652,3 +653,298 @@ def test_the_store_imports_nothing_of_the_em(tmp_path):
         check=True,
     )
     assert out.stdout.strip() == "[]"
+
+
+# ── P4: the builder ───────────────────────────────────────────────────
+
+
+def _first_failure(bits: int) -> str:
+    """The status `_status` gives, from placement bits (its rule order)."""
+    from constellation.sequencing.transcriptome.atlas import wire
+
+    if not bits & wire.PLACED:
+        return UNPLACED
+    if bits & wire.BELOW_FLOOR:
+        return BELOW_FLOOR
+    if bits & wire.UNDER_PLACED:
+        return UNDER_PLACED
+    if bits & wire.EXTENT_REFUSED:
+        return EXTENT_REFUSED
+    return PLACED
+
+
+def _aligned_synthetic(tmp_path):
+    from constellation.sequencing.transcriptome.cluster.denovo.em.atlas_build import (
+        align_members,
+    )
+
+    s = synthetic_support(tmp_path)
+    m = s.members.sort_by("read_row")
+    rows = m.column("read_row").to_pylist()
+    cluster = m.column("cluster_id").to_pylist()
+    reads = [s.windows[r].encode() for r in rows]
+    conses = [s.consensus[c].encode() for c in cluster]
+    floors = m.column("floor").to_numpy()
+    a = align_members(reads, conses, floors, end_tolerance=s.end_tolerance)
+    return s, rows, reads, conses, a
+
+
+def test_every_member_is_kept_with_the_rules_that_refused_it(tmp_path):
+    s, rows, reads, _conses, a = _aligned_synthetic(tmp_path)
+    got = {r: _first_failure(int(b)) for r, b in zip(rows, a.placement)}
+    assert {r: got[r] for r in s.expect} == s.expect
+    assert len(a.read_length) == len(rows)  # nothing dropped
+    # An unplaced read is its own bytes, whole.
+    unplaced = [i for i, b in enumerate(a.placement) if not b & 1]
+    assert unplaced and all(a.span_lo[i] is None for i in unplaced)
+
+
+def test_stored_counts_are_the_walks_and_no_better_than_an_optimal_alignment(tmp_path):
+    import edlib
+
+    _s, _rows, reads, conses, a = _aligned_synthetic(tmp_path)
+    dep_at = np.concatenate([[0], np.cumsum(a.n_dep)])
+    ins_at = np.concatenate([[0], np.cumsum(a.n_ins)])
+    for i, (read, cons) in enumerate(zip(reads, conses)):
+        if a.span_lo[i] is None:
+            continue
+        span = a.span_hi[i] - a.span_lo[i]
+        n_dep = int(dep_at[i + 1] - dep_at[i])
+        kinds = a.ins_kind[ins_at[i] : ins_at[i + 1]]
+        bases = a.ins_bases[ins_at[i] : ins_at[i + 1]]
+        inserted = sum(len(b) for k, b in zip(kinds, bases) if k == 0)
+        assert a.n_match[i] == span - n_dep
+        assert a.aln_len[i] == span + inserted
+        # An independent global alignment of the same two stretches never
+        # needs more edits than the stored one.
+        q = read[a.q_start[i] : a.q_end[i]].decode()
+        t = cons[a.span_lo[i] : a.span_hi[i]].decode()
+        optimal = edlib.align(q, t, mode="NW")["editDistance"]
+        assert optimal <= n_dep + inserted
+
+
+@pytest.fixture(scope="module")
+def built(run, tmp_path_factory):
+    """The fixture run's support store: blocks of 16, buckets of ~10 reads."""
+    from constellation.sequencing.transcriptome.cluster.denovo.em.atlas_build import (
+        build_support,
+    )
+
+    _demux, run_dir = run
+    base = tmp_path_factory.mktemp("built")
+    b = build_support(
+        run_dir,
+        base / "support",
+        work_dir=base / "work",
+        block_rows=16,
+        bucket_bytes=2_000,
+        keep_work=True,
+    )
+    return run_dir, base, b
+
+
+def _store_tables(directory):
+    from constellation.sequencing.transcriptome.atlas.store import SupportStore
+
+    s = SupportStore.open(directory)
+    return s.reads, s.departures, s.insertions
+
+
+def test_the_store_holds_every_member_once_with_what_the_run_recorded(built):
+    from constellation.sequencing.transcriptome.atlas import wire
+    from constellation.sequencing.transcriptome.atlas.store import SupportStore
+    from constellation.sequencing.transcriptome.cluster.denovo.em.corpus import (
+        ReadStore,
+    )
+
+    run_dir, _base, b = built
+    assert b.report["blocks"] > 1 and b.report["buckets"] > 1
+    assert b.report["verified_reads"] == b.report["members"]
+    store = SupportStore.open(b.store_dir)
+    reads = store.reads
+    keys = [("cluster_id", "ascending"), ("read_id", "ascending")]
+    mine = reads.select(["cluster_id", "read_id"]).sort_by(keys)
+    theirs = pq.read_table(
+        run_dir / "cluster_membership.parquet", columns=["cluster_id", "read_id"]
+    )
+    assert mine.equals(theirs.sort_by(keys))
+    cl = pq.read_table(
+        run_dir / "clusters.parquet", columns=["cluster_id", "n_reads"]
+    ).sort_by("cluster_id")
+    lo, hi = store.cluster_read_ranges
+    assert store.cluster_ids.tolist() == cl.column("cluster_id").to_pylist()
+    assert (hi - lo).tolist() == cl.column("n_reads").to_pylist()
+
+    # Absorbed reads are kept, and say so; the rebuilt survivor's own too.
+    roles = reads.column("role").to_pylist()
+    assert roles.count(wire.ROLE_ABSORBED) > 0
+
+    # The corpus's window and the E-step's account, row by row.
+    rs = ReadStore.open(run_dir / "corpus" / "reads.arrow")
+    try:
+        rows = reads.column("read_row").to_numpy()
+        assert (
+            reads.column("window_start").to_pylist()
+            == rs.window_start.to_numpy()[rows].tolist()
+        )
+    finally:
+        rs.close()
+    from constellation.sequencing.transcriptome.cluster.denovo.em.results import (
+        assignments,
+    )
+
+    a = assignments(run_dir, 1, columns=["read_row", "identity", "template_id"])
+    ident = dict(
+        zip(a.column("read_row").to_pylist(), a.column("identity").to_pylist())
+    )
+    for r, e in zip(
+        reads.column("read_row").to_pylist(), reads.column("estep_identity").to_pylist()
+    ):
+        assert e == pytest.approx(ident[r], rel=1e-6)
+    assert len(store.rows_of_read("concat_AB")) == 2
+
+    # Sampled where the record says so: every member of an uncapped template
+    # voted; a capped template's read is known only where the M-step wrote it.
+    from constellation.sequencing.transcriptome.cluster.denovo.em.round_io import (
+        read_round_templates,
+    )
+
+    rec = read_round_templates(run_dir / "rounds" / "r01")
+    full = {
+        t
+        for t, used, n in zip(
+            rec.column("template_id").to_pylist(),
+            rec.column("n_members_used").to_pylist(),
+            rec.column("n_assigned").to_pylist(),
+        )
+        if used >= n
+    }
+    for t, sampled in zip(
+        reads.column("estep_template_id").to_pylist(),
+        reads.column("mstep_sampled").to_pylist(),
+    ):
+        if t in full:
+            assert sampled is True
+
+
+def test_replay_and_the_store_name_the_same_reads(built):
+    from constellation.sequencing.transcriptome.atlas.store import SupportStore
+    from constellation.sequencing.transcriptome.cluster.denovo.em import results as R
+
+    run_dir, _base, b = built
+    store = SupportStore.open(b.store_dir)
+    for cid in store.cluster_ids.tolist():
+        rep = R.replay_cluster(run_dir, cid)
+        st = R.support_tables(rep, space="consensus")
+        want = sorted(st.reads.column("read_row").to_pylist())
+        got = sorted(store.cluster_slice(cid).reads.column("read_row").to_pylist())
+        assert got == want, cid
+
+
+def test_the_store_is_the_same_bytes_at_one_and_three_workers(built, tmp_path):
+    from constellation.sequencing.transcriptome.cluster.denovo.em.atlas_build import (
+        build_support,
+    )
+
+    run_dir, _base, b = built
+    again = build_support(
+        run_dir, tmp_path / "support", block_rows=16, bucket_bytes=2_000, threads=3
+    )
+    for name in sorted(p.name for p in b.store_dir.glob("*.arrow")):
+        assert (b.store_dir / name).read_bytes() == (
+            again.store_dir / name
+        ).read_bytes(), name
+
+
+def test_a_store_in_one_bucket_holds_the_same_rows(built, tmp_path):
+    from constellation.sequencing.transcriptome.cluster.denovo.em.atlas_build import (
+        build_support,
+    )
+
+    run_dir, _base, b = built
+    one = build_support(
+        run_dir, tmp_path / "support", block_rows=16, bucket_bytes=1 << 30
+    )
+    assert one.report["buckets"] == 1
+    for x, y in zip(_store_tables(b.store_dir), _store_tables(one.store_dir)):
+        assert x.equals(y)
+
+
+def test_an_unfinished_block_is_rebuilt_and_the_rest_reused(built, tmp_path):
+    import shutil
+
+    from constellation.sequencing.transcriptome.cluster.denovo.em.atlas_build import (
+        build_support,
+    )
+
+    run_dir, base, b = built
+    work = tmp_path / "work"
+    shutil.copytree(base / "work", work)
+    blocks = sorted((work / "blocks").iterdir())
+    (blocks[0] / "stamp.json").unlink()  # killed between its files and its stamp
+    victim = next(blocks[1].glob("*-reads.arrow"))
+    victim.write_bytes(victim.read_bytes()[:-8])  # a file cut short
+    again = build_support(
+        run_dir, tmp_path / "support", work_dir=work, block_rows=16, bucket_bytes=2_000
+    )
+    assert again.report["blocks_reused"] == again.report["blocks"] - 2
+    for x, y in zip(_store_tables(b.store_dir), _store_tables(again.store_dir)):
+        assert x.equals(y)
+
+
+def test_a_run_from_before_the_extent_rule_builds_with_extent_unjudged(run, tmp_path):
+    import json
+    import shutil
+
+    from constellation.sequencing.transcriptome.atlas import wire
+    from constellation.sequencing.transcriptome.cluster.denovo.em.atlas_build import (
+        build_support,
+    )
+
+    _demux, run_dir = run
+    old = tmp_path / "old_run"
+    shutil.copytree(run_dir, old)
+    rd = old / "rounds" / "r01"
+    (rd / "final_params.json").unlink(missing_ok=True)
+    for path in (rd / "params.json", old / "manifest.json"):
+        if not path.exists():
+            continue
+        record = json.loads(path.read_text())
+        for holder in (record.get("params"), record.get("parameters")):
+            if isinstance(holder, dict):
+                holder.pop("end_tolerance", None)
+        path.write_text(json.dumps(record))
+    b = build_support(old, tmp_path / "support", block_rows=64)
+    assert b.report["end_tolerance"] is None and b.report["rules_source"] == "round"
+    placement = _store_tables(b.store_dir)[0].column("placement").to_pylist()
+    placed = [p for p in placement if p & wire.PLACED]
+    assert placed and all(p & wire.EXTENT_UNJUDGED for p in placed)
+    assert not any(p & wire.EXTENT_REFUSED for p in placement)
+
+
+def test_a_store_that_does_not_rebuild_its_reads_is_refused(built, tmp_path):
+    import shutil
+
+    from constellation.sequencing.transcriptome.atlas.schemas import DEPARTURES_FILE
+    from constellation.sequencing.transcriptome.cluster.denovo.em.atlas_build import (
+        AtlasBuildError,
+        verify_store,
+    )
+
+    run_dir, base, b = built
+    bad = tmp_path / "support"
+    shutil.copytree(b.store_dir, bad)
+    deps = pa.ipc.open_file(pa.memory_map(str(bad / DEPARTURES_FILE))).read_all()
+    assert deps.num_rows
+    base_col = deps.column("base").to_pylist()
+    base_col[0] = ord("T") if base_col[0] != ord("T") else ord("C")
+    deps = deps.set_column(1, "base", pa.array(base_col, pa.uint8()))
+    with (
+        pa.OSFile(str(bad / DEPARTURES_FILE), "wb") as sink,
+        pa.ipc.new_file(sink, deps.schema) as w,
+    ):
+        w.write_table(deps)
+    with pytest.raises(AtlasBuildError, match="does not rebuild"):
+        verify_store(
+            bad, base / "work" / "consensus.arrow", run_dir / "corpus" / "reads.arrow"
+        )

@@ -218,6 +218,64 @@ def _write_one(path: Path, table: pa.Table) -> None:
         w.write_table(table.combine_chunks(), max_chunksize=max(table.num_rows, 1))
 
 
+def rebuild_window(
+    consensus: bytes,
+    span_lo: int | None,
+    span_hi: int | None,
+    dep_col: list[int],
+    dep_base: list[int],
+    ins_before: list[int],
+    ins_kind: list[int],
+    ins_bases: list[bytes],
+    *,
+    clips: bool = True,
+) -> bytes:
+    """One read's bytes from its stored rows and the consensus (C3).
+
+    Walks the read's events, not its columns: the consensus is copied a
+    stretch at a time between them, so the cost is the read's departures
+    and insertions. Departures are in column order; interior insertions in
+    the order stored, each before its column (``before_col == span_hi``
+    after the last). An unplaced read (``span_lo`` None) is its kind-3
+    bytes. ``clips=False`` gives the aligned stretch alone.
+    """
+    if span_lo is None:
+        if not clips:
+            return b""
+        whole = [b for b, k in zip(ins_bases, ins_kind) if k == INSERT_UNPLACED]
+        return whole[0] if whole else b""
+    clip5 = clip3 = b""
+    events: list[tuple[int, int, int, bytes | int]] = []
+    for n, (c, k, b) in enumerate(zip(ins_before, ins_kind, ins_bases)):
+        if k == INSERT_INTERIOR:
+            # Before column c: sorts ahead of a departure at c, stored order kept.
+            events.append((c, 0, n, b))
+        elif k == INSERT_CLIP_5P:
+            clip5 = b
+        elif k == INSERT_CLIP_3P:
+            clip3 = b
+    for c, b in zip(dep_col, dep_base):
+        events.append((c, 1, 0, b))
+    events.sort(key=lambda e: (e[0], e[1], e[2]))
+    buf = bytearray(clip5 if clips else b"")
+    at = span_lo
+    for c, is_dep, _n, b in events:
+        if c > at:
+            buf += consensus[at:c]
+            at = c
+        if is_dep:
+            if b != _GAP:
+                buf.append(b)
+            at = c + 1
+        else:
+            buf += b
+    if span_hi > at:
+        buf += consensus[at:span_hi]
+    if clips:
+        buf += clip3
+    return bytes(buf)
+
+
 # ── reading ───────────────────────────────────────────────────────────
 
 
@@ -293,6 +351,11 @@ class SupportStore:
     def n_reads(self) -> int:
         return self.reads.num_rows
 
+    @property
+    def cluster_read_ranges(self) -> tuple[np.ndarray, np.ndarray]:
+        """``(read_lo, read_hi)`` of every cluster, in ``cluster_ids`` order."""
+        return self._lo, self._hi
+
     def cluster_range(self, cluster_id: int) -> tuple[int, int]:
         """``(read_lo, read_hi)`` of a cluster; ``KeyError`` if it has none."""
         i = int(np.searchsorted(self.cluster_ids, int(cluster_id)))
@@ -346,41 +409,21 @@ class SupportStore:
         ins_bases = s.insertions.column("bases").to_pylist()
         out: list[bytes] = []
         for r in range(s.reads.num_rows):
-            i0, i1 = int(s.ins_start[r]), int(s.ins_start[r + 1])
-            kinds = ins_kind[i0:i1]
-            if span_lo[r] is None:
-                whole = [
-                    ins_bases[k]
-                    for k in range(i0, i1)
-                    if ins_kind[k] == INSERT_UNPLACED
-                ]
-                out.append((whole[0] if whole else b"") if which == "window" else b"")
-                continue
-            interior: dict[int, list[bytes]] = {}
-            clip5 = clip3 = b""
-            for k in range(i0, i1):
-                if kinds[k - i0] == INSERT_INTERIOR:
-                    interior.setdefault(int(ins_before[k]), []).append(ins_bases[k])
-                elif kinds[k - i0] == INSERT_CLIP_5P:
-                    clip5 = ins_bases[k]
-                elif kinds[k - i0] == INSERT_CLIP_3P:
-                    clip3 = ins_bases[k]
             d0, d1 = int(s.dep_start[r]), int(s.dep_start[r + 1])
-            deps = dict(zip(dep_col[d0:d1].tolist(), dep_base[d0:d1].tolist()))
-            buf = bytearray(clip5 if which == "window" else b"")
-            for c in range(span_lo[r], span_hi[r]):
-                for bases in interior.get(c, ()):
-                    buf += bases
-                b = deps.get(c)
-                if b is None:
-                    buf.append(cons[c])
-                elif b != _GAP:
-                    buf.append(b)
-            for bases in interior.get(span_hi[r], ()):
-                buf += bases
-            if which == "window":
-                buf += clip3
-            out.append(bytes(buf))
+            i0, i1 = int(s.ins_start[r]), int(s.ins_start[r + 1])
+            out.append(
+                rebuild_window(
+                    cons,
+                    span_lo[r],
+                    span_hi[r],
+                    dep_col[d0:d1].tolist(),
+                    dep_base[d0:d1].tolist(),
+                    ins_before[i0:i1].tolist(),
+                    ins_kind[i0:i1].tolist(),
+                    ins_bases[i0:i1],
+                    clips=which == "window",
+                )
+            )
         return out
 
     def column_counts(
@@ -509,4 +552,10 @@ class _Permuted:
         return self._chunks[c][row - int(self._starts[c])].as_py()
 
 
-__all__ = ["ClusterSlice", "StoreError", "SupportStore", "SupportStoreWriter"]
+__all__ = [
+    "ClusterSlice",
+    "StoreError",
+    "SupportStore",
+    "SupportStoreWriter",
+    "rebuild_window",
+]

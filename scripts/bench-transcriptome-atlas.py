@@ -48,66 +48,12 @@ def _last_round(run: Path) -> int:
 
 
 def recover_membership(run: Path) -> pa.Table:
-    """``(read_row, cluster_id, role, source_node)`` for every member read.
-
-    The last round's node membership carries ``read_row``; each node's row
-    in node order (``(parent_template_id, haplotype_id)`` ascending) gives
-    its id, ``template_id_for(r + 1, row)``, which ``cluster_nodes`` names
-    as a cluster's own node (role 0), one the final merge absorbed (1) or
-    one the closing fold folded in (2).
-    """
-    from constellation.sequencing.transcriptome.cluster.denovo.em.replay import (
-        cluster_node_map,
-        index_round,
-    )
-    from constellation.sequencing.transcriptome.cluster.denovo.em.round_io import (
-        read_round_membership,
+    """The builder's own recovery (``em.atlas_build``, PR1 P4)."""
+    from constellation.sequencing.transcriptome.cluster.denovo.em.atlas_build import (
+        recover_membership as recover,
     )
 
-    r = _last_round(run)
-    rd = run / "rounds" / f"r{r:02d}"
-    index = index_round(rd)
-    if index.node_hap.max() >= 1 << 16:
-        raise ValueError("a haplotype id over 2**16; widen the packed key")
-    node_keys = (index.node_parent << 16) | index.node_hap
-    mem = read_round_membership(rd)
-    m_parent = mem.column("parent_template_id").to_numpy().astype(np.int64)
-    m_hap = mem.column("haplotype_id").to_numpy().astype(np.int64)
-    m_keys = (m_parent << 16) | m_hap
-    node_row = np.searchsorted(node_keys, m_keys)
-    if not np.array_equal(node_keys[np.minimum(node_row, node_keys.size - 1)], m_keys):
-        raise ValueError("a membership row names a node the round did not emit")
-    node_tid = ((r + 1) << 40) | node_row
-
-    cn = cluster_node_map(run)
-    tids, cids, roles = [], [], []
-    tids.append(cn.column("node_template_id").to_numpy().astype(np.int64))
-    cids.append(cn.column("cluster_id").to_numpy().astype(np.int64))
-    roles.append(np.zeros(cn.num_rows, np.int8))
-    for role, column in ((1, "absorbed_node_template_ids"), (2, "folded_node_template_ids")):
-        if column not in cn.column_names:
-            continue
-        lists = cn.column(column).combine_chunks()
-        lengths = pc.fill_null(pc.list_value_length(lists), 0).to_numpy()
-        flat = pc.list_flatten(lists).to_numpy(zero_copy_only=False).astype(np.int64)
-        tids.append(flat)
-        cids.append(np.repeat(cn.column("cluster_id").to_numpy().astype(np.int64), lengths))
-        roles.append(np.full(flat.size, role, np.int8))
-    tid = np.concatenate(tids)
-    order = np.argsort(tid, kind="stable")
-    tid, cid, role = tid[order], np.concatenate(cids)[order], np.concatenate(roles)[order]
-    if np.any(np.diff(tid) == 0):
-        raise ValueError("a node belongs to two clusters")
-    at = np.searchsorted(tid, node_tid)
-    found = (at < tid.size) & (tid[np.minimum(at, tid.size - 1)] == node_tid)
-    return pa.table(
-        {
-            "read_row": mem.column("read_row").cast(pa.int64()),
-            "cluster_id": pa.array(np.where(found, cid[np.minimum(at, tid.size - 1)], -1)),
-            "role": pa.array(np.where(found, role[np.minimum(at, tid.size - 1)], -1).astype(np.int8)),
-            "source_node": pa.array(node_tid),
-        }
-    )
+    return recover(run)
 
 
 def mode_membership(run: Path) -> dict:
