@@ -73,7 +73,9 @@ class TxRun:
     #: plus ``samples`` (sample id -> name) and ``capabilities``.
     info: dict[str, Any]
     #: The atlas: its directory (``CURRENT`` resolved on each request, so a
-    #: newly published revision is served) or one pinned revision.
+    #: newly published revision is served) or one pinned revision. For a
+    #: run, ``<run>/atlas`` whether or not anything is published there yet:
+    #: an atlas made after the session opened is served too (V6).
     atlas: Path | None = None
 
     @property
@@ -82,6 +84,8 @@ class TxRun:
 
     @property
     def has_store(self) -> bool:
+        """Where an atlas may be; whether one serves now is the endpoints'
+        question (published, and of the run as it is: ``store_state``)."""
         return self.atlas is not None
 
     def describe(self) -> dict[str, Any]:
@@ -229,11 +233,16 @@ def _load_source(entry: dict[str, Any]) -> TxSource:
         )
     if kind == ATLAS and not _is_atlas(path):
         raise ValueError(f"{path} is not an atlas (make one with `transcriptome atlas`)")
+    label = entry.get("label") or path.name
+    if kind == ATLAS and is_em_run(path):
+        # A run directory opened as its atlas: the atlas is <run>/atlas (V6;
+        # served from the run directory it would 404 every request).
+        path = path / "atlas"
     demux = entry.get("demux_dir")
     return TxSource(
         path=path.resolve(),
         kind=kind,
-        label=entry.get("label") or path.name,
+        label=label,
         demux_dir=Path(demux).expanduser().resolve() if demux else None,
     )
 
@@ -253,6 +262,44 @@ def _sample_names(demux_dir: Path | None) -> dict[int, str]:
     }
 
 
+def store_state(run: "TxRun", revision: str | None = None):
+    """``(handle, None)`` when the run's atlas can serve now — a revision is
+    published (or ``revision``, pinned) and, beside the run, describes the
+    run as it is (V1) — else ``(None, why)``; ``why`` is None where the run
+    simply has no atlas. ``AtlasError`` for a pinned revision not there."""
+    from constellation.sequencing.transcriptome.atlas.read import AtlasError
+    from constellation.viz.modalities.transcriptome.cache import (
+        atlas_handle,
+        atlas_mismatch,
+    )
+
+    if run.atlas is None:
+        return None, None
+    try:
+        handle = atlas_handle(run.atlas, revision)
+    except AtlasError:
+        if revision is not None:
+            raise
+        return None, None
+    if run.path is not None:
+        why = atlas_mismatch(handle, run.path)
+        if why is not None:
+            return None, why
+    return handle, None
+
+
+def live_capabilities(run: "TxRun") -> tuple[dict[str, bool], str | None]:
+    """What the run can serve now, and why its atlas cannot where it has one
+    that does not describe it (a run finalized again since)."""
+    from constellation.sequencing.transcriptome.atlas.read import AtlasError
+
+    try:
+        handle, why = store_state(run)
+    except AtlasError as exc:
+        handle, why = None, str(exc)
+    return {"store": handle is not None, "replay": run.can_replay}, why
+
+
 def _describe(src: TxSource) -> tuple[TxRun, list[str]]:
     from constellation.sequencing.transcriptome.atlas.read import atlas_info, open_atlas
     from constellation.core.revisions import resolve_current
@@ -260,13 +307,15 @@ def _describe(src: TxSource) -> tuple[TxRun, list[str]]:
     warnings: list[str] = []
     run_dir: Path | None = None
     atlas_dir: Path | None = None
+    published: Path | None = None
     if src.kind == EM_RUN:
         run_dir = src.path
-        if resolve_current(src.path / "atlas") is not None:
-            atlas_dir = src.path / "atlas"
+        atlas_dir = src.path / "atlas"
+        published = resolve_current(atlas_dir) if atlas_dir.is_dir() else None
     else:
         atlas_dir = src.path
-    a_info = atlas_info(open_atlas(atlas_dir)) if atlas_dir is not None else None
+        published = atlas_dir
+    a_info = atlas_info(open_atlas(published)) if published is not None else None
     if run_dir is None and a_info is not None:
         recorded = Path(a_info["run_dir"]) if a_info.get("run_dir") else None
         if recorded is not None and recorded.is_dir() and is_em_run(recorded):
@@ -314,21 +363,25 @@ def _describe(src: TxSource) -> tuple[TxRun, list[str]]:
     info["samples"] = {str(k): v for k, v in sorted(names.items())}
     info.pop("parameters", None)
     info["demux_dir"] = str(demux) if demux else None
-    info["capabilities"] = {"store": atlas_dir is not None, "replay": run_dir is not None}
     if a_info is not None:
         info["atlas"] = {
             k: a_info[k]
             for k in ("revision", "path", "round", "contents", "placement", "verified", "wire")
         }
-    if run_dir is not None and atlas_dir is None and info.get("finished"):
+    run = TxRun(key=src.source_id, label=src.label, path=run_dir, info=info, atlas=atlas_dir)
+    caps, why = live_capabilities(run)
+    info["capabilities"] = caps
+    info["atlas_problem"] = why
+    if why is not None:
+        # V1: a list or detail from this atlas would show another
+        # transcript under a cluster id Inspect replays from the run.
+        warnings.append(f"{src.label}: the atlas is not served — {why}")
+    elif run_dir is not None and a_info is None and info.get("finished"):
         warnings.append(
             f"{src.label}: no atlas — every view is a replay (make one with "
             f"`constellation transcriptome atlas --run {run_dir}`)"
         )
-    return (
-        TxRun(key=src.source_id, label=src.label, path=run_dir, info=info, atlas=atlas_dir),
-        warnings,
-    )
+    return run, warnings
 
 
 def inspect_source(path: Path) -> dict[str, Any]:
@@ -364,5 +417,7 @@ __all__ = [
     "TxSource",
     "inspect_source",
     "is_em_run",
+    "live_capabilities",
     "session_from_saved",
+    "store_state",
 ]

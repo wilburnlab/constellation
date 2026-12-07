@@ -24,7 +24,7 @@ class AtlasManifest(Manifest):
     #: The EM run the atlas was made from, and what identifies it.
     run_dir: str = ""
     run_created_at: str | None = None
-    #: What tells this run from another wherever it is (``em.atlas.run_identity``:
+    #: What tells this run from another wherever it is (``identity.run_identity``:
     #: its corpus digest and the sha256 of the records written when it began).
     #: Empty in a revision from before it was recorded, which is told by
     #: ``run_dir``.

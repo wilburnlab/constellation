@@ -348,7 +348,9 @@ def _copy_run(run_dir: Path, dest: Path, *, another: bool) -> Path:
 
 
 def test_d3_the_run_identity_is_its_corpus_and_its_beginning(run, tmp_path):
-    from constellation.sequencing.transcriptome.cluster.denovo.em.atlas import (
+    # The reader's (atlas.identity): the browser checks an atlas against its
+    # run without importing the EM.
+    from constellation.sequencing.transcriptome.atlas.identity import (
         different_run,
         run_identity,
     )

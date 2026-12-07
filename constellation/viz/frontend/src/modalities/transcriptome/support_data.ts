@@ -72,6 +72,17 @@ export function notPlacedNote(reads: ReadInfo, r: number, source?: string): stri
     : 'not aligned to this frame';
 }
 
+/** `a` and `b` at the fewest decimals, from 4 to 7 (float32's), that
+ *  tell them apart. */
+export function apart(a: number, b: number): [string, string] {
+  for (let d = 4; d < 7; d += 1) {
+    const x = a.toFixed(d);
+    const y = b.toFixed(d);
+    if (x !== y) return [x, y];
+  }
+  return [a.toFixed(7), b.toFixed(7)];
+}
+
 /** The rules of the final stage a read failed, as a phrase, or null when it
  *  passed them all (or was never judged: replay judges nothing per read). */
 export function flagNote(reads: ReadInfo, r: number): string | null {
@@ -81,11 +92,10 @@ export function flagNote(reads: ReadInfo, r: number): string | null {
   if (p & BELOW_FLOOR) {
     const f = reads.floor[r];
     const id = reads.alnIdentity[r];
-    why.push(
-      Number.isFinite(f) && Number.isFinite(id)
-        ? `below its identity floor (${id.toFixed(3)} < ${f.toFixed(3)})`
-        : 'below its identity floor',
-    );
+    // At least four places, and as many more as tell the two apart: they
+    // are float32, and a read refused at 0.96996 read "0.970 < 0.970".
+    const [a, b] = Number.isFinite(f) && Number.isFinite(id) ? apart(id, f) : ['', ''];
+    why.push(a ? `below its identity floor (${a} < ${b})` : 'below its identity floor');
   }
   if (p & UNDER_PLACED) why.push('placed over less than half of the shorter of read and consensus');
   if (p & EXTENT_REFUSED) why.push('an end beyond the end tolerance');
@@ -96,6 +106,33 @@ export function flagNote(reads: ReadInfo, r: number): string | null {
 export function isFlagged(reads: ReadInfo, r: number): boolean {
   const p = reads.placement[r];
   return !(p & PLACED) || (p & (BELOW_FLOOR | UNDER_PLACED | EXTENT_REFUSED)) !== 0;
+}
+
+/** A placed read whose extent nobody judged: the run had no end tolerance
+ *  (one from before the extent rule), so "admitted" says nothing of its
+ *  ends. */
+export function extentUnjudged(reads: ReadInfo, r: number): boolean {
+  const p = reads.placement[r];
+  return (p & PLACED) !== 0 && (p & EXTENT_UNJUDGED) !== 0;
+}
+
+export const EXTENT_UNJUDGED_NOTE = 'extent not judged: the run had no end tolerance';
+
+/** How many reads each flag marks: refused by a rule, not aligned at all,
+ *  and placed with an extent nobody judged (of `placed` placed reads). */
+export function countFlags(reads: ReadInfo): { refused: number; unplaced: number; unjudged: number; placed: number } {
+  const out = { refused: 0, unplaced: 0, unjudged: 0, placed: 0 };
+  for (let r = 0; r < reads.n; r += 1) {
+    const p = reads.placement[r];
+    if (!(p & PLACED)) {
+      out.unplaced += 1;
+      continue;
+    }
+    out.placed += 1;
+    if (p & (BELOW_FLOOR | UNDER_PLACED | EXTENT_REFUSED)) out.refused += 1;
+    if (p & EXTENT_UNJUDGED) out.unjudged += 1;
+  }
+  return out;
 }
 
 /** What the arcs and candidate columns are, when they came from the M-step
@@ -112,6 +149,27 @@ export function evidenceLabel(meta: SupportMeta): string | null {
       : `${e.n_assigned.toLocaleString('en-US')} reads`;
   const how = e.mapping === 'replay' ? '' : e.mapping === 'replay+aligned' ? ', mapped through an alignment' : ', mapped by aligning the template (its replay did not verify)';
   return `M-step evidence (${tmpl}, ${sample}${how})`;
+}
+
+/** What made a view's tables, for its export and legend (C6): the atlas's
+ *  store (Explore, one revision) or a replay of the M-step (Inspect), and
+ *  where the arcs and candidate columns came from. */
+export function provenanceLabel(meta: SupportMeta): string {
+  const made =
+    meta.source === 'store'
+      ? `Explore: the atlas${meta.revision ? ` (revision ${meta.revision})` : ''}, every member aligned afresh`
+      : `Inspect: the M-step replayed${meta.verified === false ? ' (not verified)' : ''}`;
+  const evidence = evidenceLabel(meta);
+  return evidence ? `${made} · arcs and candidate columns: ${evidence}, not these reads` : made;
+}
+
+/** What the per-read identity is of, for the legend: the same column means
+ *  the fresh alignment from the store and the departures in the frame shown
+ *  under replay. */
+export function identityNote(meta: SupportMeta): string {
+  return meta.source === 'store'
+    ? "identity to the cluster's consensus (its fresh alignment)"
+    : 'identity to the consensus shown (its departures in this frame)';
 }
 
 /** The node a read was merged or folded in from, or null for its own. */

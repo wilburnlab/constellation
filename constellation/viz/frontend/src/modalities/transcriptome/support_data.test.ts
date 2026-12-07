@@ -1,14 +1,26 @@
 import { Binary, Int32, Int8, Table, Uint8, vectorFromArray } from 'apache-arrow';
 import { describe, expect, it } from 'vitest';
 import { ALLELE_N, alleleAt, indexMatrix } from '../../engine/matrix/model';
+import { storeMeta, storeTables } from './__fixtures__/store';
 import { supportMeta, supportTables } from './__fixtures__/support';
 import { arcEffect, arcGeometry, arcOpacity, arcPath, arcWidth, ARC_NEGATIVE, ARC_POSITIVE, MIN_ARC_HEIGHT } from './arcs';
 import {
   ALLELE_OTHER,
+  BELOW_FLOOR,
+  EXTENT_REFUSED,
+  EXTENT_UNJUDGED,
   PLACED,
   ROLE_ABSORBED,
   ROLE_FOLDED,
+  UNDER_PLACED,
+  apart,
+  countFlags,
   defaultOrder,
+  extentUnjudged,
+  flagNote,
+  identityNote,
+  isFlagged,
+  provenanceLabel,
   departureExcess,
   joinedFrom,
   notPlacedNote,
@@ -218,7 +230,7 @@ describe('placement under the store (wire v2)', () => {
       mstepSampled: [true, true, true, null],
     } as unknown as import('./support_data').ReadInfo;
     expect(flagNote(reads, 0)).toBeNull();
-    expect(flagNote(reads, 1)).toBe('refused by the final stage: below its identity floor (0.930 < 0.970)');
+    expect(flagNote(reads, 1)).toBe('refused by the final stage: below its identity floor (0.9300 < 0.9700)');
     expect(flagNote(reads, 2)).toContain('less than half');
     expect(flagNote(reads, 2)).toContain('end tolerance');
     expect([0, 1, 2, 3].map((r) => isFlagged(reads, r))).toEqual([false, true, true, true]);
@@ -249,5 +261,90 @@ describe('placement under the store (wire v2)', () => {
     expect(label).toContain('20,000 of its 30,000 reads');
     expect(label).toContain('did not verify');
     expect(evidenceLabel(supportMeta())).toBeNull();
+  });
+});
+
+describe('the store-shaped wire (atlas_support_tables, as the server sends it)', () => {
+  const store = () => supportFromTables(storeMeta(), storeTables());
+
+  it('decodes every placement bit, role, clip and large_binary insertion', () => {
+    const d = store();
+    const reads = d.reads;
+    expect(d.meta.kind).toBe('store');
+    expect(reads.n).toBe(9);
+    expect(Array.from(reads.placement)).toEqual([
+      PLACED,
+      PLACED | EXTENT_UNJUDGED,
+      PLACED | UNDER_PLACED,
+      PLACED | EXTENT_REFUSED,
+      PLACED | EXTENT_UNJUDGED,
+      PLACED | BELOW_FLOOR,
+      PLACED | EXTENT_UNJUDGED,
+      PLACED,
+      0,
+    ]);
+    expect(Array.from(reads.role)).toEqual([0, 0, ROLE_ABSORBED, 0, ROLE_FOLDED, 0, 0, 0, ROLE_ABSORBED]);
+    // An int64 node id survives as a string; a joined read names it.
+    expect(joinedFrom(reads, 2)).toBe(String(2 ** 40 + 22));
+    expect(joinedFrom(reads, 4)).toBe(String(2 ** 40 + 24));
+    expect(joinedFrom(reads, 0)).toBeNull();
+    expect(reads.windowStart[6]).toBeNull();
+    expect(reads.windowStart[0]).toBe(100);
+    // Clips are the read's: counted on the read, never drawn as insertions.
+    const ins = storeTables().insertions;
+    const kinds = Array.from({ length: ins.numRows }, (_, i) => Number(ins.getChild('kind')!.get(i)));
+    expect(new Set(kinds)).toEqual(new Set([0, 1, 2, 3]));
+    expect(ins.getChild('bases')!.get(0)).toBeInstanceOf(Uint8Array);
+    expect(d.matrix.insRow.length).toBe(kinds.filter((k) => k === 0).length);
+    expect(Array.from(d.matrix.insRow)).not.toContain(8);
+    expect(reads.clip5.some((v) => v > 0) && reads.clip3.some((v) => v > 0)).toBe(true);
+    // The unplaced read has no span; its whole window is one insertion row.
+    expect(d.matrix.spanLo[8]).toBe(-1);
+    expect(notPlacedNote(reads, 8, 'store')).toContain('no alignment to this consensus');
+  });
+
+  it('keeps an IUPAC or lower-case departure\'s own byte, drawn as an N', () => {
+    const d = store();
+    const dep = storeTables().departures;
+    let seen = 0;
+    for (let i = 0; i < dep.numRows; i += 1) {
+      if (Number(dep.getChild('allele')!.get(i)) !== ALLELE_OTHER) continue;
+      const row = Number(dep.getChild('read_idx')!.get(i));
+      const col = Number(dep.getChild('col')!.get(i));
+      expect(otherByte(d, row, col)).toBe(String.fromCharCode(Number(dep.getChild('base')!.get(i))));
+      expect(alleleAt(d.index, row, col)).toBe(ALLELE_N);
+      seen += 1;
+    }
+    expect(seen).toBeGreaterThan(0);
+  });
+
+  it('flags, counts and explains each read (V4)', () => {
+    const reads = store().reads;
+    expect(countFlags(reads)).toEqual({ refused: 3, unplaced: 1, unjudged: 3, placed: 8 });
+    expect([0, 1, 2, 3, 4, 5, 6, 7, 8].map((r) => extentUnjudged(reads, r))).toEqual([
+      false, true, false, false, true, false, true, false, false,
+    ]);
+    // Refused at 0.96996 against a float32 0.97: told apart, not "0.970 < 0.970".
+    expect(flagNote(reads, 5)).toBe('refused by the final stage: below its identity floor (0.96996 < 0.97000)');
+    expect(flagNote(reads, 1)).toBeNull();
+    expect(isFlagged(reads, 1)).toBe(false);
+    expect([2, 3, 5, 8].every((r) => isFlagged(reads, r))).toBe(true);
+  });
+
+  it('names what made the tables and what the identity is of (C6)', () => {
+    const meta = storeMeta();
+    expect(provenanceLabel(meta)).toBe(
+      'Explore: the atlas (revision 20261207T000000Z-fixture), every member aligned afresh',
+    );
+    expect(identityNote(meta)).toContain("the cluster's consensus");
+    expect(provenanceLabel(supportMeta())).toBe('Inspect: the M-step replayed');
+    expect(provenanceLabel(supportMeta({ verified: false }))).toContain('not verified');
+    expect(identityNote(supportMeta())).toContain('the consensus shown');
+  });
+
+  it('prints two numbers at the fewest places that tell them apart', () => {
+    expect(apart(0.93, 0.97)).toEqual(['0.9300', '0.9700']);
+    expect(apart(0.96996, Math.fround(0.97))).toEqual(['0.96996', '0.97000']);
+    expect(apart(0.5, 0.5)).toEqual(['0.5000000', '0.5000000']);
   });
 });

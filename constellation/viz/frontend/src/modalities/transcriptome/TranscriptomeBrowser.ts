@@ -8,7 +8,7 @@
 // from a store, in a moment — and Inspect replays the run's M-step (a
 // template, another node, the frame, a comparison of nodes). Which a run
 // offers follows what it can serve; the choice is kept in the URL
-// (`#cluster=ID&ws=explore`).
+// (`#run=KEY&cluster=ID&ws=explore`).
 
 import { fetchJson } from '../../engine/arrow_client';
 import { NodePicker, type ClusterRow } from './NodePicker';
@@ -28,30 +28,35 @@ export interface TranscriptomeBrowserOptions {
   host: HTMLElement;
   sessionId: string;
   /** What to open first (the standalone page reads it from its URL:
-   *  `#cluster=ID` or `#template=ROUND:ID`). Nothing opens on its own: the
-   *  run's largest cluster can take a minute to replay. */
+   *  `#run=KEY&cluster=ID` or `#template=ROUND:ID`), once: a run chosen
+   *  later opens as itself. Nothing opens on its own in Inspect: the run's
+   *  largest cluster can take a minute to replay. */
   initial?: {
+    /** The run's key (its source id); the session's first run when absent
+     *  or not in the session. */
+    run?: string;
     cluster?: number;
     template?: { round: number; templateId: number };
     workspace?: Workspace;
   };
 }
 
-/** `#cluster=ID` / `#template=ROUND:ID`, and `ws=explore|inspect` → what to
- *  open first, and in which workspace. */
+/** `run=KEY`, `#cluster=ID` / `#template=ROUND:ID`, and
+ *  `ws=explore|inspect` → what to open first, in which run and workspace. */
 export function parseInitial(hash: string): TranscriptomeBrowserOptions['initial'] {
   const params = new URLSearchParams(hash.replace(/^#/, ''));
   const ws = params.get('ws');
   const workspace: Workspace | undefined = ws === 'explore' || ws === 'inspect' ? ws : undefined;
+  const run = params.get('run') || undefined;
   const cluster = params.get('cluster');
-  if (cluster !== null && /^\d+$/.test(cluster)) return { cluster: Number(cluster), workspace };
+  if (cluster !== null && /^\d+$/.test(cluster)) return { run, cluster: Number(cluster), workspace };
   const template = params.get('template')?.match(/^(\d+):#?(\d+)$/);
   if (template) {
     const round = Number(template[1]);
     const templateId = Number.isSafeInteger(round) ? parseTemplate(round, template[2]) : null;
-    if (templateId !== null) return { template: { round, templateId }, workspace };
+    if (templateId !== null) return { run, template: { round, templateId }, workspace };
   }
-  return workspace ? { workspace } : undefined;
+  return workspace || run ? { run, workspace } : undefined;
 }
 
 /** What a run can serve (a server from before the atlas: replay only). */
@@ -105,9 +110,12 @@ export class TranscriptomeBrowser {
   private picker: NodePicker | null = null;
   private support: SupportView | null = null;
   private detailGen = 0;
+  /** `opts.initial` until the first run is shown: it is of that run only. */
+  private pending: TranscriptomeBrowserOptions['initial'];
 
   constructor(opts: TranscriptomeBrowserOptions) {
     this.opts = opts;
+    this.pending = opts.initial;
     this.root = el('div', 'tx-browser');
     const bar = el('div', 'tx-toolbar tx-top');
     bar.appendChild(el('span', 'tx-brand', 'Transcriptome'));
@@ -184,15 +192,15 @@ export class TranscriptomeBrowser {
       this.runSel.appendChild(o);
     }
     this.runSel.hidden = this.runs.length < 2;
-    if (this.runs.length) await this.selectRun(this.runs[0]);
+    const named = this.runs.find((r) => r.key === this.pending?.run);
+    if (this.runs.length) await this.selectRun(named ?? this.runs[0]);
     else this.message.textContent = 'This session has no EM run.';
   }
 
   /** The workspace a run opens in: the one asked for where the run serves
    *  it, else Explore where it has an atlas, else Inspect. */
-  private workspaceFor(run: RunInfo): Workspace {
+  private workspaceFor(run: RunInfo, asked?: Workspace): Workspace {
     const caps = capabilitiesOf(run);
-    const asked = this.opts.initial?.workspace;
     if (asked === 'explore' && caps.store) return 'explore';
     if (asked === 'inspect' && caps.replay) return 'inspect';
     return caps.store ? 'explore' : 'inspect';
@@ -226,16 +234,18 @@ export class TranscriptomeBrowser {
     await this.support?.setWorkspace(ws, reload);
     // Explore shows clusters: back from a template to the one selected.
     if (reload && ws === 'explore' && this.support?.targetKind === 'template' && this.shownCluster !== null) {
-      await this.support.show({ kind: 'cluster', clusterId: this.shownCluster });
+      await this.support.show({ kind: 'cluster', clusterId: this.shownCluster }, undefined, undefined, this.picker?.listRevision);
     }
   }
 
-  /** `#cluster=ID&ws=…` for what is shown (a template is not kept). */
+  /** `#run=KEY&cluster=ID&ws=…` for what is shown (a template is not kept). */
   private shownCluster: number | null = null;
 
   private writeHash(): void {
     if (typeof history === 'undefined' || typeof location === 'undefined') return;
     const params = new URLSearchParams();
+    // The run: a cluster id is one run's (a reload must not open it in another).
+    if (this.run) params.set('run', this.run.key);
     if (this.shownCluster !== null) params.set('cluster', String(this.shownCluster));
     params.set('ws', this.workspace);
     history.replaceState(null, '', `${location.pathname}${location.search}#${params.toString()}`);
@@ -244,9 +254,18 @@ export class TranscriptomeBrowser {
   private async selectRun(run: RunInfo): Promise<void> {
     // A cluster detail still on its way is of the run being left.
     this.detailGen += 1;
+    // What the URL asked for is of the first run shown, and of no other: a
+    // cluster id names another transcript in another run.
+    const initial = this.pending;
+    this.pending = undefined;
+    const left = this.run;
     this.run = run;
-    this.workspace = this.workspaceFor(run);
+    this.shownCluster = null;
+    // The workspace asked for; on a switch, the one being left where the new
+    // run serves it.
+    this.workspace = this.workspaceFor(run, initial?.workspace ?? (left ? this.workspace : undefined));
     this.showWorkspace();
+    this.writeHash();
     this.runSel.value = run.key;
     this.picker?.dispose();
     this.support?.dispose();
@@ -268,18 +287,18 @@ export class TranscriptomeBrowser {
     if (!run.finished) {
       this.message.textContent += ' · no final clusters: open a template by round and id';
       this.picker = null;
-      if (this.opts.initial?.template) {
-        void this.support.show({ kind: 'template', ...this.opts.initial.template }, 'pooled');
+      if (initial?.template) {
+        void this.support.show({ kind: 'template', ...initial.template }, 'pooled');
       }
       return;
     }
     this.picker = new NodePicker({
       host: this.left,
       base: this.base,
-      onSelect: (row) => void this.selectCluster(row),
+      onSelect: (row, revision) => void this.selectCluster(row, revision),
+      atlas: capabilitiesOf(run).store,
     });
     this.left.appendChild(this.detail);
-    const initial = this.opts.initial;
     let opened = false;
     if (initial?.template && capabilitiesOf(run).replay) {
       this.workspace = 'inspect';
@@ -297,16 +316,19 @@ export class TranscriptomeBrowser {
     if (!opened && this.workspace === 'explore' && this.run === run) this.picker.chooseFirst();
   }
 
-  private async selectCluster(row: ClusterRow): Promise<void> {
+  /** ``revision``: the atlas revision of the list the row was picked from;
+   *  the detail and Explore's support are read from it too. */
+  private async selectCluster(row: ClusterRow, revision: string | null = null): Promise<void> {
     const gen = ++this.detailGen;
     const run = this.run;
     const current = () => gen === this.detailGen && run === this.run;
     this.shownCluster = row.cluster_id;
     this.writeHash();
-    void this.support?.show({ kind: 'cluster', clusterId: row.cluster_id });
+    void this.support?.show({ kind: 'cluster', clusterId: row.cluster_id }, undefined, undefined, revision);
     this.detail.textContent = 'loading…';
+    const pin = revision ? `?revision=${encodeURIComponent(revision)}` : '';
     try {
-      const d = await fetchJson<ClusterDetail>(`${this.base}/clusters/${row.cluster_id}`);
+      const d = await fetchJson<ClusterDetail>(`${this.base}/clusters/${row.cluster_id}${pin}`);
       if (!current()) return;
       this.renderDetail(d);
     } catch (err) {

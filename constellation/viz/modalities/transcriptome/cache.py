@@ -29,7 +29,11 @@ handles are keyed by the revision ``CURRENT`` names when a request arrives
 (so a newly published revision gets a new handle, and a handle never sees
 its revision change under it), a list's sort order is computed once per
 revision and kept, and a support view from the store runs on an executor of
-its own — never queued behind a replay.
+its own — never queued behind a replay. Opening an atlas's current revision
+drops the handles of the revisions it superseded (each holds its index, a
+few hundred MB at scale); a view pinned to one opens it again. Whether a
+revision still describes its run (``atlas_mismatch``) is decided once per
+revision and run revision.
 """
 
 from __future__ import annotations
@@ -166,13 +170,17 @@ INDEXES = SingleFlight(max_entries=4, executor=_INDEX_EXECUTOR)
 _STORE_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="tx-store")
 STORE_SUPPORT = SingleFlight(max_entries=32, executor=_STORE_EXECUTOR)
 
-#: Open atlas revisions, by revision directory; and list orders, by
-#: (revision directory, sort, descending).
-_ATLASES: "OrderedDict[str, Any]" = OrderedDict()
+#: Open atlas revisions, by revision directory: (the atlas source they were
+#: opened for, the handle); list orders, by (revision directory, sort,
+#: descending); and whether a revision describes its run, by (revision
+#: directory, the run's revision).
+_ATLASES: "OrderedDict[str, tuple[str, Any]]" = OrderedDict()
 _SORTS: "OrderedDict[tuple, Any]" = OrderedDict()
+_VERDICTS: "OrderedDict[tuple, str | None]" = OrderedDict()
 _ATLAS_LOCK = threading.Lock()
 _MAX_ATLASES = 4
 _MAX_SORTS = 16
+_MAX_VERDICTS = 64
 
 
 #: Files a pipeline rewrites whenever it changes what a replay or the
@@ -263,18 +271,55 @@ def atlas_handle(atlas_dir: Path, revision: str | None = None):
     else:
         rev = revision_dir_named(atlas_dir, revision)
     key = str(rev.resolve())
+    source = str(Path(atlas_dir).resolve())
     with _ATLAS_LOCK:
         got = _ATLASES.get(key)
         if got is not None:
             _ATLASES.move_to_end(key)
-            return got
+            if revision is None:
+                _evict_superseded(source, key)
+            return got[1]
     handle = open_atlas(rev)
     with _ATLAS_LOCK:
-        _ATLASES[key] = handle
+        _ATLASES[key] = (source, handle)
         _ATLASES.move_to_end(key)
+        if revision is None:
+            _evict_superseded(source, key)
         while len(_ATLASES) > _MAX_ATLASES:
             _ATLASES.popitem(last=False)
     return handle
+
+
+def _evict_superseded(source: str, current: str) -> None:
+    """Under the lock: drop the handles (and list orders) of ``source``'s
+    revisions other than ``current``, the one it serves now (V6)."""
+    stale = [k for k, (src, _h) in _ATLASES.items() if src == source and k != current]
+    for k in stale:
+        del _ATLASES[k]
+    if stale:
+        gone = set(stale)
+        for k in [k for k in _SORTS if k[0] in gone]:
+            del _SORTS[k]
+
+
+def atlas_mismatch(handle, run_dir: Path) -> str | None:
+    """Why ``handle``'s revision does not describe ``run_dir`` as it is now,
+    or None (``atlas.read.atlas_run_mismatch``; review of 2026-12-07, V1).
+    Decided once per revision and run revision, so a request costs the
+    ``stat`` calls of :func:`run_revision`."""
+    from constellation.sequencing.transcriptome.atlas.read import atlas_run_mismatch
+
+    key = (str(Path(handle.path).resolve()), run_revision(run_dir))
+    with _ATLAS_LOCK:
+        if key in _VERDICTS:
+            _VERDICTS.move_to_end(key)
+            return _VERDICTS[key]
+    reason = atlas_run_mismatch(handle, run_dir)
+    with _ATLAS_LOCK:
+        _VERDICTS[key] = reason
+        while len(_VERDICTS) > _MAX_VERDICTS:
+            _VERDICTS.popitem(last=False)
+    return reason
 
 
 def revision_dir_named(atlas_dir: Path, revision: str) -> Path:
@@ -290,7 +335,9 @@ def revision_dir_named(atlas_dir: Path, revision: str) -> Path:
     atlas_dir = Path(atlas_dir)
     pinned = atlas_revision(atlas_dir) if (atlas_dir / "stages").is_dir() else None
     if pinned is not None:
-        candidate = pinned if pinned.name == revision else None
+        # Named by its manifest, as the client was told it (V3): a revision
+        # copied out under another directory name is still that revision.
+        candidate = pinned if _manifest_revision(pinned) == revision else None
     else:
         candidate = atlas_dir / "revisions" / revision
     if candidate is None or not (candidate / "manifest.json").exists():
@@ -299,6 +346,19 @@ def revision_dir_named(atlas_dir: Path, revision: str) -> Path:
             f"opened?): reopen the cluster"
         )
     return candidate
+
+
+def _manifest_revision(revision_dir: Path) -> str:
+    """The revision a revision directory's manifest names (its directory's
+    name where the manifest names none, as the reader has it)."""
+    import json
+
+    try:
+        got = json.loads((Path(revision_dir) / "manifest.json").read_text())
+    except (OSError, ValueError):
+        got = None
+    name = got.get("revision") if isinstance(got, dict) else None
+    return str(name) if name else Path(revision_dir).name
 
 
 def sort_order(handle, table: pa.Table, sort: str, descending: bool):
@@ -329,6 +389,7 @@ def clear_all() -> None:
     with _ATLAS_LOCK:
         _ATLASES.clear()
         _SORTS.clear()
+        _VERDICTS.clear()
 
 
 __all__ = [
@@ -338,6 +399,7 @@ __all__ = [
     "SUPPORT",
     "SingleFlight",
     "atlas_handle",
+    "atlas_mismatch",
     "atlas_revision",
     "clear_all",
     "revision_dir_named",

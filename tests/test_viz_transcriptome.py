@@ -610,3 +610,264 @@ def test_a_views_tables_are_of_the_revision_its_summary_named(client, with_atlas
     assert gone.status_code == 404 and first in gone.text
     bad = client.get(f"{base}/clusters/{cid}/support/arcs?revision=../../etc")
     assert bad.status_code == 404 and "not a revision name" in bad.text
+
+
+# ── review of the atlas (2026-12-07, V1-V6) ───────────────────────────
+
+
+def _runs(client: TestClient, sid: str) -> list[dict]:
+    return client.get(f"/api/transcriptome/sessions/{sid}/runs").json()
+
+
+def _refinalized(run: Path) -> None:
+    """What every finalization does to the run's record: a new manifest,
+    with a new ``created_at``."""
+    import json
+
+    path = run / "manifest.json"
+    record = json.loads(path.read_text())
+    record["created_at"] = "2099-01-01T00:00:00+00:00"
+    path.write_text(json.dumps(record))
+
+
+def test_v1_an_atlas_its_run_has_outgrown_is_not_served(client, with_atlas, tmp_path) -> None:
+    """A run finalized again after its atlas was made: the atlas's cluster N
+    may be another transcript than the run's, which Inspect replays. So the
+    list, detail and support come from the run, with a warning; asked for
+    by name, the store is a 409 that says why."""
+    copy = tmp_path / "em"
+    shutil.copytree(with_atlas, copy, symlinks=True)
+    _refinalized(copy)
+    response = client.post(
+        "/api/sessions/open",
+        json={"modality": "transcriptome", "sources": [{"path": str(copy)}]},
+    )
+    assert response.status_code == 201, response.text
+    assert any("the atlas is not served" in w for w in response.json()["warnings"])
+    sid = response.json()["session_id"]
+    run = _runs(client, sid)[0]
+    assert run["capabilities"] == {"store": False, "replay": True}
+    assert "finalized again" in run["atlas_problem"]
+    base = _base(sid, copy)
+    page = client.get(f"{base}/clusters?limit=1")
+    assert page.status_code == 200 and "X-Atlas-Revision" not in page.headers
+    assert "median_aln_identity" not in _arrow(page).column_names  # the run's index
+    cid = _arrow(page).column("cluster_id")[0].as_py()
+    assert client.get(f"{base}/clusters/{cid}").json().get("source") != "store"
+    assert client.get(f"{base}/clusters/{cid}/support").json()["source"] == "replay"
+    refused = client.get(f"{base}/clusters/{cid}/support?source=store")
+    assert refused.status_code == 409 and "finalized again" in refused.text
+    assert "transcriptome atlas --run" in refused.text
+
+
+def test_v1_a_session_open_before_the_run_changed_sees_it_on_the_next_request(
+    client, with_atlas, tmp_path
+) -> None:
+    copy = tmp_path / "em"
+    shutil.copytree(with_atlas, copy, symlinks=True)
+    sid = _open(client, copy)
+    base = _base(sid, copy)
+    assert "X-Atlas-Revision" in client.get(f"{base}/clusters?limit=1").headers
+    _refinalized(copy)
+    page = client.get(f"{base}/clusters?limit=1")
+    assert page.status_code == 200 and "X-Atlas-Revision" not in page.headers
+    assert _runs(client, sid)[0]["capabilities"]["store"] is False
+
+
+def test_v1_a_revision_without_the_run_s_time_is_checked_by_its_inputs(with_atlas, tmp_path) -> None:
+    """A revision from before ``run_created_at`` was recorded: the run's
+    final clusters are compared with the ones its tables were made from."""
+    import json
+
+    from constellation.sequencing.transcriptome.atlas.read import (
+        atlas_run_mismatch,
+        open_atlas,
+    )
+
+    copy = tmp_path / "em"
+    shutil.copytree(with_atlas, copy, symlinks=True)
+    atlas = open_atlas(copy / "atlas")
+    path = atlas.path / "manifest.json"
+    record = json.loads(path.read_text())
+    record.pop("run_created_at")
+    path.write_text(json.dumps(record))
+    atlas = open_atlas(copy / "atlas")
+    assert atlas.manifest.run_created_at is None
+    assert atlas_run_mismatch(atlas, copy) is None
+    _refinalized(copy)  # not what an old revision can see
+    assert atlas_run_mismatch(atlas, copy) is None
+    nodes = _cluster_nodes(copy)
+    pq.write_table(nodes, copy / "cluster_nodes.parquet", compression="gzip")
+    assert "final clusters changed" in atlas_run_mismatch(atlas, copy)
+
+
+def test_v1_an_atlas_of_another_run_is_not_served_beside_this_one(
+    client, with_atlas, tmp_path
+) -> None:
+    from constellation.sequencing.transcriptome.atlas.read import open_atlas
+
+    other = tmp_path / "em"
+    shutil.copytree(with_atlas, other, symlinks=True)
+    p = other / "seed" / "params.json"
+    p.write_text(p.read_text() + "\n")  # another run's beginning
+    sid = _open(client, other)
+    run = _runs(client, sid)[0]
+    assert run["capabilities"]["store"] is False and "another run" in run["atlas_problem"]
+    assert open_atlas(other / "atlas").revision  # the atlas itself opens
+
+
+def test_v3_a_revision_copied_under_another_name_serves_its_tables(
+    client, with_atlas, tmp_path
+) -> None:
+    from constellation.core import revisions as R
+
+    rev = R.current_revision(with_atlas / "atlas")
+    mine = tmp_path / "my_atlas"
+    shutil.copytree(with_atlas / "atlas" / "revisions" / rev, mine, symlinks=True)
+    sid = _open(client, mine)
+    base = _atlas_base(sid, mine)
+    cid = _arrow(client.get(f"{base}/clusters?limit=1")).column("cluster_id")[0].as_py()
+    meta = client.get(f"{base}/clusters/{cid}/support").json()
+    assert meta["revision"] == rev
+    for table in ("reads", "departures", "insertions", "columns", "arcs"):
+        got = client.get(f"{base}/clusters/{cid}/support/{table}?revision={rev}")
+        assert got.status_code == 200, (table, got.text)
+    named = client.get(f"{base}/clusters/{cid}/support/reads?revision=my_atlas")
+    assert named.status_code == 404
+
+
+def test_v5_list_pages_and_the_detail_carry_and_take_the_revision(
+    client, with_atlas, tmp_path
+) -> None:
+    from constellation.core import revisions as R
+    from constellation.sequencing.transcriptome.cluster.denovo.em.atlas import build_atlas
+
+    copy = tmp_path / "em"
+    shutil.copytree(with_atlas, copy, symlinks=True)
+    sid = _open(client, copy)
+    base = _base(sid, copy)
+    first_page = client.get(f"{base}/clusters?limit=2")
+    first = first_page.headers["X-Atlas-Revision"]
+    cid = _arrow(first_page).column("cluster_id")[0].as_py()
+    assert client.get(f"{base}/clusters/{cid}").json()["revision"] == first
+    fq = pq.read_table(copy / "feature_quant.parquet")
+    pq.write_table(fq, copy / "feature_quant.parquet", compression="gzip")
+    second = build_atlas(copy).revision
+    assert second != first
+    # The next page of the list asked for its revision; a new list the new one.
+    pinned = client.get(f"{base}/clusters?limit=2&offset=2&revision={first}")
+    assert pinned.status_code == 200 and pinned.headers["X-Atlas-Revision"] == first
+    assert client.get(f"{base}/clusters?limit=2").headers["X-Atlas-Revision"] == second
+    assert client.get(f"{base}/clusters/{cid}?revision={first}").json()["revision"] == first
+    assert client.get(f"{base}/clusters/{cid}").json()["revision"] == second
+    assert R.prune(copy / "atlas").removed == [first]
+    gone = client.get(f"{base}/clusters?limit=2&offset=2&revision={first}")
+    assert gone.status_code == 404 and first in gone.text
+    assert client.get(f"{base}/clusters/{cid}?revision={first}").status_code == 404
+
+
+def test_v6_store_errors_are_404_or_409_not_500(client, with_atlas, tmp_path) -> None:
+    from constellation.core import revisions as R
+
+    copy = tmp_path / "em"
+    shutil.copytree(with_atlas, copy, symlinks=True)
+    sid = _open(client, copy)
+    base = _base(sid, copy)
+    missing = client.get(f"{base}/clusters/987654321/support?source=store")
+    assert missing.status_code == 404, missing.text
+    assert client.get(f"{base}/clusters/987654321").status_code == 404
+    cid = _arrow(client.get(f"{base}/clusters?limit=1")).column("cluster_id")[0].as_py()
+    # A store that is not what its stamp says (a file grew under it).
+    rev = R.resolve_current(copy / "atlas")
+    arrow = sorted((rev / "support").glob("*.arrow"))[0]
+    with open(arrow, "ab") as fh:
+        fh.write(b"\0")
+    cache.clear_all()
+    broken = client.get(f"{base}/clusters/{cid}/support?source=store")
+    assert broken.status_code == 409 and "stamp" in broken.text
+
+
+def test_v6_store_errors_are_mapped_by_kind() -> None:
+    from constellation.sequencing.transcriptome.atlas.read import AtlasError
+    from constellation.sequencing.transcriptome.atlas.store import StoreError
+    from constellation.viz.modalities.transcriptome.endpoints import _store_errors
+
+    assert _store_errors(AtlasError("no cluster 3")).status_code == 404
+    assert _store_errors(KeyError(3)).status_code == 404
+    assert _store_errors(StoreError("not its stamp")).status_code == 409
+    gone = _store_errors(FileNotFoundError(2, "gone", "/x/support/reads.arrow"))
+    assert gone.status_code == 409 and "reads.arrow" in gone.detail
+    assert _store_errors(ValueError("other")) is None
+
+
+def test_v6_an_atlas_published_after_the_session_opened_is_served(
+    client, run_dir, tmp_path
+) -> None:
+    from constellation.sequencing.transcriptome.cluster.denovo.em.atlas import build_atlas
+
+    copy = tmp_path / "em"
+    shutil.copytree(run_dir, copy)
+    sid = _open(client, copy)
+    assert _runs(client, sid)[0]["capabilities"] == {"store": False, "replay": True}
+    base = _base(sid, copy)
+    assert "X-Atlas-Revision" not in client.get(f"{base}/clusters?limit=1").headers
+    rev = build_atlas(copy).revision
+    assert _runs(client, sid)[0]["capabilities"] == {"store": True, "replay": True}
+    page = client.get(f"{base}/clusters?limit=1")
+    assert page.headers["X-Atlas-Revision"] == rev
+    cid = _arrow(page).column("cluster_id")[0].as_py()
+    assert client.get(f"{base}/clusters/{cid}/support").json()["source"] == "store"
+
+
+def test_v6_a_run_directory_opened_as_an_atlas_serves_its_atlas(client, with_atlas) -> None:
+    response = client.post(
+        "/api/sessions/open",
+        json={
+            "modality": "transcriptome",
+            "sources": [{"path": str(with_atlas), "kind": "atlas", "label": "mine"}],
+        },
+    )
+    assert response.status_code == 201, response.text
+    sid = response.json()["session_id"]
+    run = _runs(client, sid)[0]
+    assert run["label"] == "mine"
+    assert run["capabilities"] == {"store": True, "replay": True}
+    base = _atlas_base(sid, with_atlas / "atlas")
+    page = client.get(f"{base}/clusters?limit=1")
+    assert page.status_code == 200 and page.headers["X-Atlas-Revision"]
+
+
+def test_v6_superseded_handles_are_dropped_and_reopened_when_pinned(
+    client, with_atlas, tmp_path
+) -> None:
+    from constellation.sequencing.transcriptome.cluster.denovo.em.atlas import build_atlas
+
+    copy = tmp_path / "em"
+    shutil.copytree(with_atlas, copy, symlinks=True)
+    sid = _open(client, copy)
+    base = _base(sid, copy)
+    first = client.get(f"{base}/clusters?limit=1&sort=length").headers["X-Atlas-Revision"]
+    held = lambda rev: [k for k in cache._ATLASES if k.endswith(f"/{rev}")]  # noqa: E731
+    assert held(first)
+    assert any(k[0].endswith(f"/{first}") for k in cache._SORTS)
+    fq = pq.read_table(copy / "feature_quant.parquet")
+    pq.write_table(fq, copy / "feature_quant.parquet", compression="gzip")
+    second = build_atlas(copy).revision
+    assert client.get(f"{base}/clusters?limit=1").headers["X-Atlas-Revision"] == second
+    assert held(second) and not held(first)
+    assert not any(k[0].endswith(f"/{first}") for k in cache._SORTS)
+    # A view still on the first revision opens it again.
+    pinned = client.get(f"{base}/clusters?limit=1&revision={first}")
+    assert pinned.status_code == 200 and pinned.headers["X-Atlas-Revision"] == first
+
+
+def test_v6_a_replay_asked_for_by_name_is_a_replay_whatever_the_pin(client, with_atlas) -> None:
+    sid = _open(client, with_atlas)
+    base = _base(sid, with_atlas)
+    page = client.get(f"{base}/clusters?limit=1")
+    rev = page.headers["X-Atlas-Revision"]
+    cid = _arrow(page).column("cluster_id")[0].as_py()
+    got = client.get(f"{base}/clusters/{cid}/support?source=replay&revision={rev}")
+    assert got.status_code == 200 and got.json()["source"] == "replay"
+    reads = client.get(f"{base}/clusters/{cid}/support/reads?source=replay&revision={rev}")
+    assert reads.status_code == 200

@@ -16,9 +16,17 @@ a split shows; the default for a template) or a haplotype id. ``space`` is
 ``insertions``, ``columns``, ``arcs`` and ``differences`` (the frame columns
 where the template's nodes differ).
 
-``revision`` (a cluster's support from the store) pins a table to the
-revision its summary named: a view is one revision's, even when another is
-published between its requests.
+``revision`` pins a request to the revision a view started from: a list's
+pages (the first page's ``X-Atlas-Revision``), a cluster's detail, and a
+support view's tables (its summary's ``revision``), so a view is one
+revision's even when another is published between its requests.
+
+An atlas beside its run is served only while it describes the run as it is
+(``session.store_state``): a run finalized again since its atlas was made
+lists, describes and searches its clusters from the run, as a run without
+an atlas does, and a request for the store is a 409 that says why. Store
+errors are 404 (a cluster or revision it does not hold) or 409 (a store
+that is not what its stamp says, or files gone under a revision).
 
 ``source`` (a cluster's support) is ``store`` (the atlas's fresh alignments
 of every member: Explore), ``replay`` (the M-step re-run: Inspect) or
@@ -51,12 +59,16 @@ from constellation.viz.modalities.transcriptome.cache import (
     REPLAYS,
     STORE_SUPPORT,
     SUPPORT,
-    atlas_handle,
     cluster_index_for,
     run_revision,
     sort_order,
 )
-from constellation.viz.modalities.transcriptome.session import TranscriptomeSession, TxRun
+from constellation.viz.modalities.transcriptome.session import (
+    TranscriptomeSession,
+    TxRun,
+    live_capabilities,
+    store_state,
+)
 from constellation.viz.server.arrow_stream import batches_to_response
 
 router = APIRouter(prefix="/api/transcriptome/sessions/{session_id}", tags=["transcriptome"])
@@ -135,17 +147,52 @@ def _replayable(run: TxRun) -> None:
         )
 
 
-def _atlas(run: TxRun, revision: str | None = None):
-    """The run's atlas handle (the revision published now, or ``revision``),
-    or a 404."""
+def _store(run: TxRun, revision: str | None = None):
+    """The run's atlas handle where it serves now (the revision published, or
+    ``revision``), else None: no atlas, or one that no longer describes the
+    run, whose list and detail then come from the run. A pinned revision not
+    there is a 404."""
     from constellation.sequencing.transcriptome.atlas.read import AtlasError
 
-    if not run.has_store:
-        raise HTTPException(404, f"run {run.label} has no atlas; {ATLAS_HINT}")
     try:
-        return atlas_handle(run.atlas, revision)
+        return store_state(run, revision)[0]
     except AtlasError as exc:
         raise HTTPException(404, str(exc)) from None
+
+
+def _atlas(run: TxRun, revision: str | None = None):
+    """The run's atlas handle, or the HTTP error saying why there is none: a
+    404 with no atlas (or a pinned revision not there), a 409 with one that
+    does not describe the run as it is (V1)."""
+    from constellation.sequencing.transcriptome.atlas.read import AtlasError
+
+    try:
+        handle, why = store_state(run, revision)
+    except AtlasError as exc:
+        raise HTTPException(404, str(exc)) from None
+    if handle is not None:
+        return handle
+    if why is not None:
+        raise HTTPException(409, why)
+    raise HTTPException(404, f"run {run.label} has no atlas; {ATLAS_HINT}")
+
+
+def _store_errors(exc: Exception) -> HTTPException | None:
+    """A store error as the HTTP error it is (V6), or None for another."""
+    from constellation.sequencing.transcriptome.atlas.read import AtlasError
+    from constellation.sequencing.transcriptome.atlas.store import StoreError
+
+    if isinstance(exc, AtlasError):
+        return HTTPException(404, str(exc))
+    if isinstance(exc, KeyError):
+        return HTTPException(404, f"not in this atlas: {exc}")
+    if isinstance(exc, StoreError):
+        return HTTPException(409, str(exc))
+    if isinstance(exc, FileNotFoundError):
+        return HTTPException(
+            409, f"the atlas's files changed under the view (pruned?): {exc.filename}"
+        )
+    return None
 
 
 def _atlas_list(handle) -> pa.Table:
@@ -178,6 +225,7 @@ def _atlas_page(handle, q, sort, descending, min_reads, offset, limit) -> tuple[
         order = order[n_reads[order] >= min_reads]
     return table.take(pa.array(order[offset : offset + limit])), int(order.size)
 
+
 def _plain(value: Any) -> Any:
     if isinstance(value, float) and not math.isfinite(value):
         return None
@@ -196,7 +244,15 @@ def _arrow(table: pa.Table, headers: dict[str, str] | None = None):
 
 @router.get("/runs")
 def list_runs(request: Request, session_id: str) -> list[dict[str, Any]]:
-    return [_plain(r.describe()) for r in _session(request, session_id).runs]
+    """Each run, with what it can serve now (an atlas published since the
+    session opened, or one the run has outgrown: V1, V6)."""
+    out = []
+    for r in _session(request, session_id).runs:
+        described = r.describe()
+        caps, why = live_capabilities(r)
+        described["capabilities"], described["atlas_problem"] = caps, why
+        out.append(_plain(described))
+    return out
 
 
 def _page(
@@ -240,17 +296,32 @@ async def list_clusters(
     min_reads: int = Query(1, ge=0, le=_INT64_MAX),
     offset: int = Query(0, ge=0, le=_INT64_MAX),
     limit: int = Query(200, ge=1, le=5000),
+    revision: str | None = None,
 ):
     run = _run(request, session_id, key)
     _finished(run)
-    if run.has_store:
+    handle = await asyncio.to_thread(_store, run, revision)
+    if handle is not None:
         if sort not in CLUSTER_SORTS + ATLAS_SORTS:
             raise HTTPException(422, f"sort must be one of {CLUSTER_SORTS + ATLAS_SORTS}")
-        handle = _atlas(run)
-        page, total = await asyncio.to_thread(
-            _atlas_page, handle, q, sort, descending, min_reads, offset, limit
+        try:
+            page, total = await asyncio.to_thread(
+                _atlas_page, handle, q, sort, descending, min_reads, offset, limit
+            )
+        except Exception as exc:  # noqa: BLE001 - mapped or re-raised
+            mapped = _store_errors(exc)
+            if mapped is None:
+                raise
+            raise mapped from None
+        # The revision the pages of this list are of (V5).
+        return _arrow(
+            page,
+            headers={"X-Total-Rows": str(total), "X-Atlas-Revision": handle.revision},
         )
-        return _arrow(page, headers={"X-Total-Rows": str(total)})
+    if revision is not None:
+        _atlas(run, revision)  # a pinned revision the run cannot serve: why
+    if not run.can_replay:
+        _atlas(run)
     if sort not in CLUSTER_SORTS:
         raise HTTPException(422, f"sort must be one of {CLUSTER_SORTS}")
     index = await cluster_index_for(run.path)
@@ -293,17 +364,28 @@ def _detail(index: pa.Table, run: TxRun, cluster_id: int) -> dict[str, Any]:
 
 
 @router.get("/runs/{key}/clusters/{cluster_id}")
-async def cluster_detail(request: Request, session_id: str, key: str, cluster_id: int):
+async def cluster_detail(
+    request: Request,
+    session_id: str,
+    key: str,
+    cluster_id: int,
+    revision: str | None = None,
+):
     run = _run(request, session_id, key)
     _finished(run)
-    if run.has_store:
-        from constellation.sequencing.transcriptome.atlas.read import AtlasError, atlas_cluster
+    handle = await asyncio.to_thread(_store, run, revision)
+    if handle is None and (revision is not None or not run.can_replay):
+        _atlas(run, revision)  # why not (raises)
+    if handle is not None:
+        from constellation.sequencing.transcriptome.atlas.read import atlas_cluster
 
-        handle = _atlas(run)
         try:
             out = await asyncio.to_thread(atlas_cluster, handle, cluster_id)
-        except AtlasError as exc:
-            raise HTTPException(404, str(exc)) from None
+        except Exception as exc:  # noqa: BLE001 - mapped or re-raised
+            mapped = _store_errors(exc)
+            if mapped is None:
+                raise
+            raise mapped from None
         out.pop("consensus", None)  # a detail is small; the support view carries it
         # Names the session found (a --demux-dir given at open) where the
         # atlas holds none.
@@ -426,26 +508,34 @@ async def _cluster_support(
     run: TxRun, cluster_id: int, node: str, space: str, source: str, revision: str | None = None
 ):
     """A cluster's support from the store or by replay (``source``); from
-    the store, of ``revision`` when given (the summary's)."""
-    from constellation.sequencing.transcriptome.atlas.read import AtlasError
-
+    the store, of ``revision`` when given (the summary's). ``auto`` takes the
+    store only while it describes the run (V1); asked for by name, a store
+    that does not is a 409 saying why."""
     store_view = node == "cluster" and space == "consensus"
-    use_store = source == "store" or (source == "auto" and run.has_store and store_view)
-    if use_store:
-        if not store_view:
-            raise HTTPException(
-                422,
-                "the store holds every member against the cluster's own consensus "
-                "(node=cluster, space=consensus); other nodes and the frame are "
-                "replays (source=replay)",
-            )
-        handle = _atlas(run, revision)
+    if source == "store" and not store_view:
+        raise HTTPException(
+            422,
+            "the store holds every member against the cluster's own consensus "
+            "(node=cluster, space=consensus); other nodes and the frame are "
+            "replays (source=replay)",
+        )
+    handle = None
+    if source == "store" or (source == "auto" and store_view and revision is not None):
+        handle = await asyncio.to_thread(_atlas, run, revision)
+    elif source == "auto" and store_view:
+        handle = await asyncio.to_thread(_store, run)
+        if handle is None and not run.can_replay:
+            _atlas(run)  # why not (raises)
+    if handle is not None:
         try:
             return await STORE_SUPPORT.aget(
                 (str(handle.path), int(cluster_id)), lambda: _store_support(handle, cluster_id)
             )
-        except AtlasError as exc:
-            raise HTTPException(404, str(exc)) from None
+        except Exception as exc:  # noqa: BLE001 - mapped or re-raised
+            mapped = _store_errors(exc)
+            if mapped is None:
+                raise
+            raise mapped from None
     _replayable(run)
     return await _support(run, ("cluster", cluster_id), node, space)
 

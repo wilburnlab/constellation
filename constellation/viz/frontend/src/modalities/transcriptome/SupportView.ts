@@ -19,6 +19,7 @@
 // tables; a newer request makes an older one's reply be dropped.
 
 import { tableFromIPC } from 'apache-arrow';
+import { failureDetail } from '../../engine/arrow_client';
 import { createCanvasLayer, type CanvasLayer } from '../../engine/canvas_layer';
 import { buildGridSvg, downloadSvg, layerSvg, type ExportCell } from '../../engine/export';
 import { zoomAbout, type IntervalLimits } from '../../engine/interval';
@@ -35,19 +36,24 @@ import { canvasSink, svgSink } from '../../engine/matrix/sinks';
 import { clear, svgEl } from '../../engine/svg_layer';
 import { ARC_NEGATIVE, ARC_POSITIVE, arcGeometry, drawArcs } from './arcs';
 import {
+  EXTENT_UNJUDGED_NOTE,
   PLACED,
   ROLE_FOLDED,
   SupportData,
+  countFlags,
   defaultOrder,
   departureExcess,
   differingColumns,
   evidenceLabel,
+  extentUnjudged,
   flagNote,
+  identityNote,
   isFlagged,
   joinedFrom,
   notPlacedNote,
   orderByPair,
   otherByte,
+  provenanceLabel,
   restrictColumns,
   supportFromTables,
 } from './support_data';
@@ -78,11 +84,16 @@ const ROW = {
 
 const SAMPLE_COLOURS = ['#a277ff', '#61ffca', '#ffca85', '#f694ff', '#82e2ff', '#ff6767', '#c3e88d', '#f7c67f'];
 const ROUTE_COLOURS: Record<number, string> = { 1: '#ffca85', 2: '#82e2ff', 3: '#f694ff' };
+/** The flag column: refused by a rule; not aligned at all (the store's);
+ *  placed, its extent never judged (a run with no end tolerance). */
+export const FLAG_COLOURS = { refused: '#ff6767', unplaced: '#ffb86c', unjudged: '#5b7f91' } as const;
 const SIDE_COLS = [
   {
     key: 'flag',
     label: '!',
-    title: 'red: refused by a rule of the final stage (identity floor, placement, extent); amber: no alignment at all (hover a read for which)',
+    title:
+      'red: refused by a rule of the final stage (identity floor, placement, extent); amber: no alignment at all; ' +
+      'slate: placed, its extent not judged (the run had no end tolerance). Hover a read for which',
   },
   { key: 'sample', label: 'smp', title: 'sample' },
   { key: 'identity', label: 'id', title: 'identity to the consensus shown (matches over aligned length)' },
@@ -165,11 +176,15 @@ export class SupportView {
   private readonly loading: HTMLDivElement;
   private readonly foot: HTMLDivElement;
   private readonly summary: HTMLDivElement;
+  private readonly legendSide: HTMLSpanElement;
   private readonly layer: CanvasLayer;
   private readonly detachPanZoom: () => void;
   private readonly resizeObs: ResizeObserver | null = null;
 
   private target: SupportTarget | null = null;
+  /** The atlas revision a cluster's view is pinned to in Explore (the
+   *  list's, so its detail and support are of one revision), or null. */
+  private pin: string | null = null;
   private node: NodeChoice = 'cluster';
   private space: Space = 'consensus';
   private compare = false;
@@ -275,6 +290,8 @@ export class SupportView {
 
     this.foot = document.createElement('div');
     this.foot.className = 'tx-foot';
+    this.legendSide = document.createElement('span');
+    this.legendSide.className = 'tx-legend-side';
     this.root.append(bar, this.summary, viewbar, this.body, this.legend(), this.foot);
     opts.host.appendChild(this.root);
 
@@ -359,8 +376,11 @@ export class SupportView {
     return this.target?.kind ?? null;
   }
 
-  async show(target: SupportTarget, node?: NodeChoice, space?: Space): Promise<void> {
+  /** ``revision``: the atlas revision the list showing the cluster is of,
+   *  which pins Explore's summary (and so its tables) to it. */
+  async show(target: SupportTarget, node?: NodeChoice, space?: Space, revision?: string | null): Promise<void> {
     this.target = target;
+    this.pin = target.kind === 'cluster' ? (revision ?? null) : null;
     this.node = node ?? (target.kind === 'cluster' ? 'cluster' : 'pooled');
     this.space = space ?? 'consensus';
     this.compare = false;
@@ -398,29 +418,24 @@ export class SupportView {
     this.saveBtn.disabled = true;
     this.startProgress();
     try {
-      const response = await fetch(this.url());
-      if (!response.ok) {
-        let detail = response.statusText;
-        try {
-          detail = String((await response.json()).detail ?? detail);
-        } catch {
-          /* not JSON */
-        }
-        throw new Error(detail);
-      }
+      // Explore's summary is of the list's revision; a replay has none.
+      const pin = this.workspace === 'explore' && this.pin ? this.pin : undefined;
+      const response = await fetch(this.url(undefined, pin));
+      if (!response.ok) throw new Error(await failureDetail(response));
       const meta = (await response.json()) as SupportMeta;
       if (gen !== this.generation) return;
       const revision = meta.source === 'store' ? meta.revision : undefined;
       const tables = await Promise.all(
         SUPPORT_TABLES.map(async (name) => {
           const response = await fetch(this.url(name, revision));
-          if (!response.ok) throw new Error(`${name}: ${response.status}`);
+          if (!response.ok) throw new Error(`${name}: ${response.status} ${await failureDetail(response)}`);
           return [name, tableFromIPC(await response.arrayBuffer())] as const;
         }),
       );
       if (gen !== this.generation) return;
       this.data = supportFromTables(meta, Object.fromEntries(tables));
       this.loaded = want;
+      this.legendSide.textContent = this.sideLegend(meta);
       this.ready = true;
       this.saveBtn.disabled = false;
       this.excess = departureExcess(this.data);
@@ -628,13 +643,22 @@ export class SupportView {
     for (let i = 0; i < data.columns.n; i += 1) candidates += data.columns.candidate[i];
     let what: string;
     if (m.kind === 'store') {
-      let flagged = 0;
-      for (let r = 0; r < reads; r += 1) if (isFlagged(data.reads, r)) flagged += 1;
+      const f = countFlags(data.reads);
+      const flagged = f.refused + f.unplaced;
       const joined = m.n_absorbed_reads + (m.n_folded_reads ?? 0);
+      // A run from before the extent rule: every placed read's ends were
+      // never judged, which "admitted" alone would hide.
+      const unjudged =
+        f.unjudged === 0
+          ? ''
+          : f.unjudged === f.placed
+            ? '; the run had no end tolerance, so no read’s extent was judged (slate)'
+            : `; ${n(f.unjudged)} with an extent not judged (slate: the run had no end tolerance)`;
       what =
         `Cluster ${m.cluster_id}: its ${n(reads)} reads${joined ? ` (${n(joined)} joined by the final merge or fold)` : ''}, ` +
         `each aligned afresh to its consensus (${n(m.n_columns)} nt), one per row` +
-        (flagged ? `; ${n(flagged)} flagged (red: a rule of the final stage refuses it; amber: no alignment)` : '');
+        (flagged ? `; ${n(flagged)} flagged (red: a rule of the final stage refuses it; amber: no alignment)` : '') +
+        unjudged;
       const label = evidenceLabel(m);
       const arcs = data.arcs.n;
       return (
@@ -699,11 +723,15 @@ export class SupportView {
       swatch(ARC_POSITIVE, 'arc: differ together', 'φ > 0: reads that differ at one column differ at the other'),
       swatch(ARC_NEGATIVE, 'arc: exclusive', 'φ < 0: reads differ at one column or the other, not both'),
     );
-    const side = document.createElement('span');
-    side.className = 'tx-legend-side';
-    side.textContent =
-      'per read: sample · identity to the template · Dorado quality · how surely the M-step placed it · departures over what 1.2% error expects (brighter = higher)';
-    box.appendChild(side);
+    const flags = document.createElement('span');
+    flags.className = 'tx-legend-flags';
+    flags.append(
+      swatch(FLAG_COLOURS.refused, 'refused', 'a rule of the final stage refuses the read (identity floor, placement, extent)'),
+      swatch(FLAG_COLOURS.unplaced, 'unaligned', 'the store found no alignment of the read to the consensus: kept whole'),
+      swatch(FLAG_COLOURS.unjudged, 'extent not judged', `placed, ${EXTENT_UNJUDGED_NOTE}`),
+    );
+    this.legendSide.textContent = this.sideLegend(null);
+    box.append(flags, this.legendSide);
     const samples = Object.entries(this.opts.samples);
     if (samples.length) {
       const sl = document.createElement('span');
@@ -712,6 +740,15 @@ export class SupportView {
       box.appendChild(sl);
     }
     return box;
+  }
+
+  /** The per-read columns, named for what the identity is of here. */
+  private sideLegend(meta: SupportMeta | null): string {
+    const identity = meta ? identityNote(meta) : 'identity to the consensus shown';
+    return (
+      `per read: flag · sample · ${identity} · Dorado quality · how surely the M-step placed it · ` +
+      'departures over what 1.2% error expects (brighter = higher)'
+    );
   }
 
   // ── drawing ───────────────────────────────────────────────────────
@@ -975,8 +1012,9 @@ export class SupportView {
       Number.isFinite(v) ? mix('#252231', to, (v - lo) / (hi - lo)) : null;
     switch (key) {
       case 'flag':
-        if (!(reads.placement[r] & PLACED)) return this.data!.meta.kind === 'store' ? '#ffb86c' : null;
-        return isFlagged(reads, r) ? '#ff6767' : null;
+        if (!(reads.placement[r] & PLACED)) return this.data!.meta.kind === 'store' ? FLAG_COLOURS.unplaced : null;
+        if (isFlagged(reads, r)) return FLAG_COLOURS.refused;
+        return extentUnjudged(reads, r) ? FLAG_COLOURS.unjudged : null;
       case 'sample': {
         const s = reads.sampleId[r];
         return s === null ? null : SAMPLE_COLOURS[Math.abs(s) % SAMPLE_COLOURS.length];
@@ -1134,10 +1172,11 @@ export class SupportView {
     this.placeTooltip([
       `${reads.readId[r] ?? `read row ${reads.readRow[r]}`}${window}`,
       `node ${reads.node[r]}${joined} · ${name}`,
-      `identity to this consensus ${fmt(reads.alnIdentity[r])} · to its E-step template ${fmt(reads.estepIdentity[r])} · Q ${fmt(reads.quality[r], 1)}`,
+      `identity to this consensus ${fmt(reads.alnIdentity[r], 4)} · to its E-step template ${fmt(reads.estepIdentity[r], 4)} · Q ${fmt(reads.quality[r], 1)}`,
       `M-step margin ${fmt(reads.mstepMargin[r], 2)} · Δlogl ${fmt(reads.loglDelta[r], 2)}`,
       reads.placement[r] & PLACED ? `column ${c + 1}: ${allele}` : notPlacedNote(reads, r, data.meta.source),
       ...(flagNote(reads, r) ? [flagNote(reads, r)!] : []),
+      ...(extentUnjudged(reads, r) ? [EXTENT_UNJUDGED_NOTE] : []),
       `departures ${fmt(this.excess[r], 2)}× expected`,
     ]);
   }
@@ -1195,14 +1234,17 @@ export class SupportView {
       },
     });
     for (const child of Array.from(this.layer.overlay.childNodes)) matrix.svg.appendChild(child.cloneNode(true));
+    // What made the tables, and whose the arcs are (C6), on the file
+    // itself: an Explore and an Inspect export of one cluster differ.
+    const made = provenanceLabel(this.data.meta);
     const cells: ExportCell[] = [
       { svg: this.corner, x: 0, y: 0, width: SIDE_W, height: TRACKS_H },
-      { svg: this.tracks, x: SIDE_W, y: 0, width: vp.widthPx, height: TRACKS_H },
+      { svg: this.tracks, x: SIDE_W, y: 0, width: vp.widthPx, height: TRACKS_H, title: made },
       { svg: this.side, x: 0, y: TRACKS_H, width: SIDE_W, height: vp.heightPx },
       { svg: matrix.svg, x: SIDE_W, y: TRACKS_H, width: vp.widthPx, height: vp.heightPx },
     ];
     return buildGridSvg(cells, {
-      title: `Support of ${describeLoaded(this.loaded)}`,
+      title: `Support of ${describeLoaded(this.loaded)} — ${made}`,
       widthPx: SIDE_W + vp.widthPx,
       heightPx: TRACKS_H + vp.heightPx,
     }).svg;
