@@ -11,6 +11,11 @@ P4 (§3's P1-P3, the tests named ``plan_p*``): what PR2 needs of the atlas —
 stage records with paths and dependencies, stages another program added
 carried or dropped by name, every last-round node, the E-step's record.
 ``core.revisions`` itself is tested in ``test_core_revisions.py``.
+P5 (S1-S6, the tests named ``s*``): the reader, on a revision made from
+the hand-built store of ``test_transcriptome_atlas``. The static import
+check also passes on the code before: §2 found the boundary held only by a
+runtime probe. §2's tests that could not fail are rewritten in
+``test_transcriptome_atlas.py``.
 """
 
 from __future__ import annotations
@@ -1561,3 +1566,422 @@ def test_plan_p3_the_manifest_records_how_the_e_step_chose(run, tmp_path):
     del raw["estep"]
     path.write_text(json.dumps(raw))
     assert read_manifest(b.revision_dir, AtlasManifest).estep == {}
+
+
+# ── P5: the reader (S1-S6) ───────────────────────────────────────────
+
+
+def _hand_atlas(root: Path, *, consensus=None, members=None, index_only=()):
+    """A revision published under ``root`` from the hand-built store of
+    ``test_transcriptome_atlas``: its manifest, an index of ids and consensus
+    digests, the sequences and the support store. ``index_only`` clusters
+    are in the index and the sequences but not in the store."""
+    import xxhash
+    from test_transcriptome_atlas import _hand_built_members, _write_store
+
+    from constellation.core.manifests import write_manifest
+    from constellation.sequencing.transcriptome.atlas.manifest import AtlasManifest
+
+    if members is None:
+        consensus, members = _hand_built_members()
+    seqs = dict(consensus)
+    for cid in index_only:
+        seqs[cid] = "ACGT" * 10
+    ids = sorted(seqs)
+    rev = R.fresh_revision(root, "hand")
+    b = R.building_dir(root, rev)
+    b.mkdir(parents=True)
+    _write_store(b / "support", members, len(members) // 2)
+    (b / "tables").mkdir()
+    key = pa.array(ids, pa.int64())
+    pq.write_table(
+        pa.table(
+            {
+                "cluster_id": key,
+                "consensus_digest": pa.array(
+                    [xxhash.xxh3_128_digest(seqs[c].encode()) for c in ids],
+                    pa.binary(16),
+                ),
+            }
+        ),
+        b / "tables" / "index.parquet",
+    )
+    pq.write_table(
+        pa.table(
+            {
+                "cluster_id": key,
+                "consensus": [seqs[c] for c in ids],
+                "protein": pa.nulls(len(ids), pa.string()),
+            }
+        ),
+        b / "tables" / "sequences.parquet",
+    )
+    write_manifest(
+        b,
+        AtlasManifest(
+            revision=rev,
+            n_clusters=len(ids),
+            n_reads=len(members),
+            contents=["support", "tables"],
+        ),
+    )
+    R.publish(root, b, rev)
+    return consensus, members, R.revision_dir(root, rev)
+
+
+def test_s1_a_handle_opened_through_current_keeps_its_revision(tmp_path):
+    from constellation.sequencing.transcriptome.atlas.read import Atlas, open_atlas
+
+    root = tmp_path / "atlas"
+    _c, _m, first = _hand_atlas(root)
+    handles = [
+        open_atlas(root / R.CURRENT),
+        Atlas(root / R.CURRENT, root),
+        open_atlas(root),
+    ]
+    # Another revision is published before any part of the first is read.
+    _hand_atlas(root, index_only=(99,))
+    assert R.resolve_current(root) != first
+    for a in handles:
+        assert a.path == first.resolve()
+        assert a.index.column("cluster_id").to_pylist() == [3, 7, 12]
+        assert a.store.directory.resolve() == (first / "support").resolve()
+    assert open_atlas(root / R.CURRENT).index.num_rows == 4
+
+
+def test_s2_the_index_ids_are_set_before_the_index(tmp_path):
+    from constellation.sequencing.transcriptome.atlas import read
+
+    _c, _m, rev = _hand_atlas(tmp_path / "atlas")
+    order = []
+
+    class Recording(read.Atlas):
+        def __setattr__(self, name, value):
+            if name in ("_ids", "_index") and value is not None:
+                order.append(name)
+            super().__setattr__(name, value)
+
+    a = Recording(rev, None)
+    a.index
+    a.row(7)
+    # A thread that finds the index set finds its ids set too.
+    assert order == ["_ids", "_index"]
+
+
+class _NoTake:
+    """A table whose ``take`` fails: on the memory-mapped, many-chunk
+    ``reads.arrow`` it concatenates every chunk of every column first."""
+
+    def __init__(self, table: pa.Table) -> None:
+        self._table = table
+
+    def take(self, *_a, **_k):
+        raise AssertionError("take on the memory-mapped reads table")
+
+    def __getattr__(self, name):
+        return getattr(self._table, name)
+
+
+def test_s3_reads_by_id_takes_a_bare_id_and_slices_rather_than_takes(tmp_path):
+    import types
+
+    from constellation.sequencing.transcriptome.atlas.read import (
+        open_atlas,
+        reads_by_id,
+    )
+
+    _c, members, rev = _hand_atlas(tmp_path / "atlas")
+    store = open_atlas(rev).store
+    assert store.reads.column("read_id").num_chunks > 1
+    stub = types.SimpleNamespace(
+        store=types.SimpleNamespace(
+            reads=_NoTake(store.reads), rows_of_read=store.rows_of_read
+        )
+    )
+    twins = [m for m in members if m["rid"] == "two_windows"]
+    one = reads_by_id(stub, "two_windows")  # a bare id, not its letters
+    assert one.column("read_row").to_pylist() == [m["row"] for m in twins]
+    assert one.column("cluster_id").to_pylist() == [7, 12]
+    asked = [members[5], None, members[0]]
+    got = reads_by_id(
+        stub, [asked[0]["rid"], "two_windows", "no_such_read", asked[2]["rid"]]
+    )
+    assert got.column("read_row").to_pylist() == [
+        asked[0]["row"],
+        *(m["row"] for m in twins),
+        asked[2]["row"],
+    ]
+    assert got.schema == store.reads.schema
+    assert reads_by_id(stub, ["no_such_read"]).num_rows == 0
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        "departures_replaced",
+        "offsets_cut",
+        "clusters_cut",
+        "reads_reencoded",
+        "reads_grown",
+        "index_gone",
+    ],
+)
+def test_s4_a_store_is_checked_against_its_stamp_at_open(tmp_path, damage):
+    from test_transcriptome_atlas import _hand_built_members, _write_store
+
+    from constellation.sequencing.transcriptome.atlas.schemas import (
+        CLUSTERS_FILE,
+        DEPARTURES_FILE,
+        READ_INDEX_FILE,
+        READ_OFFSETS_FILE,
+        READS_FILE,
+    )
+    from constellation.sequencing.transcriptome.atlas.store import (
+        StoreError,
+        SupportStore,
+    )
+
+    _consensus, members = _hand_built_members()
+    _write_store(tmp_path / "good", members, 20)
+    copy = tmp_path / "copy"
+    shutil.copytree(tmp_path / "good", copy)
+    SupportStore.open(copy)  # an untouched copy opens
+
+    def rewrite(name, change):
+        path = copy / name
+        with pa.OSFile(str(path), "rb") as f:
+            t = change(pa.ipc.open_file(f).read_all())
+        path.unlink()
+        with pa.OSFile(str(path), "wb") as sink, pa.ipc.new_file(sink, t.schema) as w:
+            w.write_table(t)
+
+    if damage == "departures_replaced":  # a valid file of another store
+        rewrite(DEPARTURES_FILE, lambda t: t.slice(0, 3))
+    elif damage == "offsets_cut":
+        rewrite(READ_OFFSETS_FILE, lambda t: t.slice(0, t.num_rows - 2))
+    elif damage == "clusters_cut":
+        rewrite(CLUSTERS_FILE, lambda t: t.slice(0, t.num_rows - 1))
+    elif damage == "reads_reencoded":  # the same rows in one batch: only its size
+        rewrite(READS_FILE, lambda t: t.combine_chunks())
+    elif damage == "reads_grown":  # no longer an Arrow file (its footer moved)
+        with open(copy / READS_FILE, "ab") as fh:
+            fh.write(b"\0")
+    else:  # a file the stamp names, gone (the browser's 500, V6)
+        (copy / READ_INDEX_FILE).unlink()
+    with pytest.raises(StoreError, match="not the store its stamp describes"):
+        SupportStore.open(copy)
+
+
+def test_s5_cluster_of_row_is_bounded(tmp_path):
+    from constellation.sequencing.transcriptome.atlas.read import open_atlas
+
+    _c, members, rev = _hand_atlas(tmp_path / "atlas")
+    store = open_atlas(rev).store
+    for row in (-1, store.n_reads, store.n_reads + 5):
+        with pytest.raises(KeyError):
+            store.cluster_of_row(row)
+    assert store.cluster_of_row(0) == 3
+    assert store.cluster_of_row(store.n_reads - 1) == 12
+
+
+def test_s6_export_bam_keeps_no_case_and_writes_what_a_bam_can_say(tmp_path):
+    import pysam
+    from test_transcriptome_atlas import _hand_built_members
+
+    from constellation.sequencing.transcriptome.atlas import wire
+    from constellation.sequencing.transcriptome.atlas.read import export_bam, open_atlas
+
+    consensus, members = _hand_built_members()
+    # A placed read whose alignment is one insertion: it consumes no
+    # consensus, which no mapped record can say.
+    members.append(
+        dict(
+            cid=12,
+            row=members[-1]["row"] + 1,
+            rid="insertion_only",
+            window=b"ACGTA",
+            lo=5,
+            hi=5,
+            placement=wire.PLACED,
+            deps=[],
+            ins=[(5, wire.INSERT_INTERIOR, b"ACGTA")],
+            alleles={},
+        )
+    )
+    # The fixture holds a lower-case read base where its consensus has it.
+    assert any(
+        chr(b).islower() and chr(b).upper() == consensus[m["cid"]][c]
+        for m in members
+        for c, b in m["deps"]
+    )
+    _c, _m, rev = _hand_atlas(tmp_path / "atlas", consensus=consensus, members=members)
+    path = export_bam(open_atlas(rev), [3, 7, 12], tmp_path / "hand.bam")
+    windows: dict = {}
+    for m in members:
+        windows.setdefault(m["rid"], []).append(m["window"].upper().decode())
+    n = 0
+    with pysam.AlignmentFile(str(path), "rb") as bam:
+        for rec in bam:
+            n += 1
+            # No window start in this store: a read is named by its id.
+            assert rec.query_sequence in windows[rec.query_name]
+            if rec.query_name == "insertion_only":
+                assert rec.is_unmapped
+            if rec.is_unmapped:
+                continue
+            assert rec.mapping_quality == 255  # not available
+            ref = consensus[int(rec.reference_name.split("_")[1])].upper()
+            q, t = rec.query_alignment_start, rec.reference_start
+            for op, length in rec.cigartuples:
+                if op in (7, 8):
+                    for k in range(length):
+                        same = rec.query_sequence[q + k] == ref[t + k]
+                        assert same == (op == 7)
+                    q += length
+                    t += length
+                elif op == 1:
+                    q += length
+                elif op == 2:
+                    t += length
+            assert q == rec.query_alignment_end and t == rec.reference_end
+    assert n == len(members)
+
+
+def test_s6_a_consensus_the_index_does_not_name_is_refused(tmp_path):
+    from constellation.sequencing.transcriptome.atlas.read import (
+        AtlasError,
+        atlas_columns,
+        atlas_support,
+        export_bam,
+        open_atlas,
+    )
+
+    _c, _m, rev = _hand_atlas(tmp_path / "atlas")
+    copy = tmp_path / "copy"
+    shutil.copytree(rev, copy)
+    path = copy / "tables" / "sequences.parquet"
+    t = pq.read_table(path)
+    seqs = t.column("consensus").to_pylist()
+    seqs[0] = seqs[0][:-1] + ("A" if seqs[0][-1] != "A" else "C")  # cluster 3
+    t = t.set_column(t.schema.get_field_index("consensus"), "consensus", pa.array(seqs))
+    path.unlink()
+    pq.write_table(t, path)
+    a = open_atlas(copy)
+    with pytest.raises(AtlasError, match="digest"):
+        export_bam(a, [3, 7], tmp_path / "x.bam")
+    with pytest.raises(AtlasError, match="digest"):
+        atlas_columns(a, 3)
+    atlas_columns(a, 7)
+    export_bam(a, [7], tmp_path / "seven.bam")
+    # The support view shows the cluster, marked unverified.
+    _tables, meta = atlas_support(a, 3)
+    assert meta["verified"] is False and meta["mismatch"]
+
+
+def test_s6_a_cluster_the_store_does_not_hold_is_an_atlas_error(tmp_path):
+    from constellation.sequencing.transcriptome.atlas.read import (
+        AtlasError,
+        atlas_columns,
+        atlas_reads,
+        atlas_support,
+        export_bam,
+        open_atlas,
+    )
+
+    _c, _m, rev = _hand_atlas(tmp_path / "atlas", index_only=(99,))
+    a = open_atlas(rev)
+    with pytest.raises(AtlasError, match="holds no cluster 99"):
+        export_bam(a, [3, 99], tmp_path / "x.bam")
+    for read in (atlas_reads, atlas_columns, atlas_support):
+        with pytest.raises(AtlasError, match="holds no cluster 99"):
+            read(a, 99)
+    with pytest.raises(AtlasError, match="has no cluster 4"):
+        atlas_reads(a, 4)
+
+
+def test_s6_the_support_view_counts_the_evidence_it_does_not_draw(
+    tmp_path, monkeypatch
+):
+    from constellation.sequencing.transcriptome.atlas import read
+
+    _c, _m, rev = _hand_atlas(tmp_path / "atlas")
+    a = read.open_atlas(rev)
+    i32 = pa.int32()
+    cols = pa.table(
+        {
+            "status": ["mapped", "mapped", "insertion", "outside", "outside"],
+            "col": pa.array([2, 9, None, None, None], i32),
+            "frame_col": pa.array([2, 9, 10, 0, 90], i32),
+            "template_col": pa.array([2, 9, -1, 0, 90], i32),
+            "route": pa.array([0, 1, 0, 0, 0], pa.int8()),
+            "signature": pa.array([1, 1, -1, -1, -1], i32),
+        }
+    )
+    arcs = pa.table(
+        {
+            "u_col": pa.array([2, 2, 2, None], i32),
+            "v_col": pa.array([9, 9, None, 9], i32),
+            "self_edge": [False] * 4,
+            "n11": pa.array([5, 5, 5, 5], i32),
+            "n": pa.array([20, 20, 20, 20], i32),
+            "phi": [0.9, 0.1, 0.9, 0.9],
+            "log_odds": [2.0] * 4,
+            "p_value": [1e-6] * 4,
+            "below_linkage": [False, True, False, None],
+        }
+    )
+    provenance = {"cluster_id": 3, "template_id": 1}
+    monkeypatch.setattr(read, "_evidence_of", lambda *_a: (cols, arcs, provenance))
+    tables, meta = read.atlas_support(a, 3)
+    assert meta["evidence_drawn"] == {
+        "columns": 5,
+        "columns_drawn": 2,
+        "columns_insertion": 1,
+        "columns_outside": 2,
+        "arcs": 4,
+        "arcs_drawn": 1,
+        "arcs_unmapped": 2,
+        "arcs_below_linkage": 1,
+    }
+    assert tables.arcs.num_rows == 1
+    assert tables.columns.column("candidate").to_pylist().count(True) == 2
+    monkeypatch.setattr(read, "_evidence_of", lambda *_a: (None, None, None))
+    assert read.atlas_support(a, 3)[1]["evidence_drawn"] is None
+
+
+def test_s6_nothing_in_the_atlas_reader_imports_the_em_even_in_a_function():
+    """A static check beside the runtime probe, which sees only what the
+    calls it makes import (§2)."""
+    import ast
+
+    import constellation.sequencing.transcriptome.atlas as pkg
+
+    package = pkg.__name__
+    banned = "constellation.sequencing.transcriptome.cluster.denovo.em"
+    found = []
+    for path in sorted(Path(pkg.__file__).parent.glob("*.py")):
+        for node in ast.walk(ast.parse(path.read_text())):
+            names: list[str] = []
+            if isinstance(node, ast.Import):
+                names = [a.name for a in node.names]
+            elif isinstance(node, ast.ImportFrom):
+                if node.level:
+                    base = package.rsplit(".", node.level - 1)[0]
+                    mod = f"{base}.{node.module}" if node.module else base
+                else:
+                    mod = node.module or ""
+                names = [mod, *(f"{mod}.{a.name}" for a in node.names)]
+            elif (
+                isinstance(node, ast.Call)
+                and getattr(node.func, "attr", getattr(node.func, "id", ""))
+                == "import_module"
+                and node.args
+                and isinstance(node.args[0], ast.Constant)
+            ):
+                names = [str(node.args[0].value)]
+            found += [
+                (path.name, n)
+                for n in names
+                if n == banned or n.startswith(banned + ".")
+            ]
+    assert found == []

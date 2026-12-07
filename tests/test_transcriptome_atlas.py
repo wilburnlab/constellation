@@ -535,36 +535,69 @@ def test_column_counts_equal_a_count_of_each_reads_alleles(hand_store, over):
         assert np.array_equal(got["counts"], counts)
 
 
-def test_columns_use_the_m_steps_context_rule(hand_store):
+def _member_counts(consensus: str, members, cid: int):
+    """Per consensus column, the A C G T gap votes of the cluster's placed,
+    passing members, counted from the alleles the fixture built each read
+    with (not from the store)."""
     import numpy as np
 
-    from constellation.sequencing.transcriptome.cluster.denovo._cigar import base_codes
+    from constellation.sequencing.transcriptome.atlas import wire
+
+    failed = wire.BELOW_FLOOR | wire.UNDER_PLACED | wire.EXTENT_REFUSED
+    counts = np.zeros((len(consensus), 5))
+    for m in members:
+        if m["cid"] != cid or m["lo"] is None or m["placement"] & failed:
+            continue
+        for col, allele in m["alleles"].items():
+            if allele <= 4:
+                counts[col, allele] += 1
+    return counts
+
+
+def test_columns_use_the_m_steps_context_rule(hand_store):
+    """The store's columns against the M-step's own ``column_stats`` run on
+    counts made from the members as built: the same votes, major, minor,
+    homopolymer runs and ε (cluster 7's consensus holds an N, which the
+    M-step reads as the base most voted there)."""
+    import types
+
+    import numpy as np
+
+    from constellation.sequencing.transcriptome.cluster.denovo.em.columns import (
+        column_stats,
+    )
     from constellation.sequencing.transcriptome.cluster.denovo.variants import (
         ErrorModel,
-        context_eps,
-        homopolymer_runs,
     )
 
-    consensus, _members, _stamp, store = hand_store
-    model = ErrorModel()
-    t = store.columns(12, consensus[12], model=model, eps_floor=0.003)
-    assert t.column("hp_run").to_pylist()[:7] == [7] * 7
-    counts = np.stack(
-        [t.column(c).to_numpy() for c in ("n_a", "n_c", "n_g", "n_t", "n_gap")], axis=1
-    )
-    depth = counts.sum(axis=1)
-    assert np.array_equal(t.column("depth").to_numpy(), depth)
-    assert np.array_equal(t.column("major").to_numpy(), np.argmax(counts, axis=1))
-    frac = np.where(depth > 0, (depth - counts.max(axis=1)) / np.maximum(depth, 1), 0.0)
-    assert np.allclose(t.column("minor_frac").to_numpy(), frac)
-    want = context_eps(
-        t.column("major").to_numpy(),
-        t.column("minor").to_numpy(),
-        homopolymer_runs(base_codes(consensus[12])),
-        model,
-        0.003,
-    )
-    assert np.array_equal(t.column("eps").to_numpy(), want)
+    consensus, members, _stamp, store = hand_store
+    model = ErrorModel(eps_indel=0.05)
+    hp, indel = False, False
+    for cid, cons in consensus.items():
+        counts = _member_counts(cons, members, cid)
+        t = store.columns(cid, cons, model=model, eps_floor=0.003)
+        got = np.stack(
+            [t.column(c).to_numpy() for c in ("n_a", "n_c", "n_g", "n_t", "n_gap")],
+            axis=1,
+        )
+        assert np.array_equal(got, counts), cid
+        want = column_stats(
+            types.SimpleNamespace(pwm=counts, frame=cons, members=[], plan=None),
+            model=model,
+            n_assigned=float(counts.sum(axis=1).max()),
+            eps_floor=0.003,
+        )
+        assert np.array_equal(t.column("depth").to_numpy(), want.depth), cid
+        assert np.array_equal(t.column("major").to_numpy(), want.major), cid
+        assert np.array_equal(t.column("minor").to_numpy(), want.minor), cid
+        assert np.array_equal(t.column("hp_run").to_numpy(), want.hp_run), cid
+        assert np.array_equal(t.column("eps").to_numpy(), want.eps), cid
+        hp |= bool(want.is_hp.any())
+        indel |= bool((want.is_gap & ~want.is_hp).any())
+        if cid == 12:
+            assert t.column("hp_run").to_pylist()[:7] == [7] * 7
+    # The fixture exercises the rule: homopolymer and plain length changes.
+    assert hp and indel
 
 
 def test_a_read_id_finds_each_of_its_windows(hand_store):
@@ -922,6 +955,27 @@ def test_a_run_from_before_the_extent_rule_builds_with_extent_unjudged(run, tmp_
     assert not any(p & wire.EXTENT_REFUSED for p in placement)
 
 
+def _flip_a_departure(path: Path) -> None:
+    """Change one stored departure base in place: same size, same counts, so
+    the stamp cannot see it (it refuses a re-encoded file at open) and only
+    rebuilding the reads can. Written to a new file and moved over the old,
+    never through a link a published revision shares."""
+    import shutil
+
+    mm = pa.memory_map(str(path), "r")
+    start = mm.read_buffer(1).address
+    mm.seek(0)
+    chunk = pa.ipc.open_file(mm).read_all().column("base").chunk(0)
+    assert len(chunk)
+    at = chunk.buffers()[1].address - start + chunk.offset
+    data = bytearray(path.read_bytes())
+    data[at] = ord("T") if data[at] != ord("T") else ord("C")
+    del chunk, mm
+    tmp = path.with_suffix(".new")
+    tmp.write_bytes(bytes(data))
+    shutil.move(tmp, path)
+
+
 def test_a_store_that_does_not_rebuild_its_reads_is_refused(built, tmp_path):
     import shutil
 
@@ -934,16 +988,7 @@ def test_a_store_that_does_not_rebuild_its_reads_is_refused(built, tmp_path):
     run_dir, base, b = built
     bad = tmp_path / "support"
     shutil.copytree(b.store_dir, bad)
-    deps = pa.ipc.open_file(pa.memory_map(str(bad / DEPARTURES_FILE))).read_all()
-    assert deps.num_rows
-    base_col = deps.column("base").to_pylist()
-    base_col[0] = ord("T") if base_col[0] != ord("T") else ord("C")
-    deps = deps.set_column(1, "base", pa.array(base_col, pa.uint8()))
-    with (
-        pa.OSFile(str(bad / DEPARTURES_FILE), "wb") as sink,
-        pa.ipc.new_file(sink, deps.schema) as w,
-    ):
-        w.write_table(deps)
+    _flip_a_departure(bad / DEPARTURES_FILE)
     with pytest.raises(AtlasBuildError, match="does not rebuild"):
         verify_store(
             bad, base / "work" / "consensus.arrow", run_dir / "corpus" / "reads.arrow"
@@ -1618,7 +1663,7 @@ def test_export_bam_holds_every_member_aligned_to_its_consensus(atlas, tmp_path)
         corpus = dict(
             zip(
                 [
-                    f"{i}:{w}"
+                    i if w is None else f"{i}:{w}"
                     for i, w in zip(rs.read_id.to_pylist(), rs.window_start.to_pylist())
                 ],
                 rs.sequence.to_pylist(),
@@ -1630,10 +1675,11 @@ def test_export_bam_holds_every_member_aligned_to_its_consensus(atlas, tmp_path)
     with pysam.AlignmentFile(str(path), "rb") as bam:
         for rec in bam:
             n += 1
-            assert rec.query_sequence == corpus[rec.query_name]
+            assert rec.query_sequence == corpus[rec.query_name].upper()
             if rec.is_unmapped:
                 continue
-            ref = seqs[rec.reference_name]
+            assert rec.mapping_quality == 255  # not available
+            ref = seqs[rec.reference_name].upper()
             # =/X say what the bytes say, and the walk ends at the read's.
             q = rec.query_alignment_start
             t = rec.reference_start
@@ -1749,24 +1795,25 @@ def _big_cluster(n_reads: int, seed: int = 3):
     return cons, members
 
 
-def _cigar_by_columns(sl, i):
-    """The per-column walk the export used before (a reference)."""
-    lo, hi = sl.reads.column("span_lo")[i].as_py(), sl.reads.column("span_hi")[i].as_py()
-    d0, d1 = int(sl.dep_start[i]), int(sl.dep_start[i + 1])
-    deps = dict(zip(sl.departures.column("col").to_pylist()[d0:d1], sl.departures.column("base").to_pylist()[d0:d1]))
-    i0, i1 = int(sl.ins_start[i]), int(sl.ins_start[i + 1])
+def _member_cigar(m, consensus=None):
+    """A member's CIGAR walked column by column from how the fixture built
+    it, not from the store: its clips, each column's insertions and base,
+    ``=`` where the read's byte is the consensus's — in any case, given a
+    consensus (a BAM keeps none); without one every departure but a gap is
+    ``X``."""
+    from constellation.sequencing.transcriptome.atlas import wire
+
+    if m["lo"] is None:
+        return None
+    deps = dict(m["deps"])
     interior, clip5, clip3 = {}, 0, 0
-    for b, k, x in zip(
-        sl.insertions.column("before_col").to_pylist()[i0:i1],
-        sl.insertions.column("kind").to_pylist()[i0:i1],
-        sl.insertions.column("bases").to_pylist()[i0:i1],
-    ):
-        if k == 0:
-            interior[b] = interior.get(b, 0) + len(x)
-        elif k == 1:
-            clip5 = len(x)
-        elif k == 2:
-            clip3 = len(x)
+    for col, kind, bases in m["ins"]:
+        if kind == wire.INSERT_INTERIOR:
+            interior[col] = interior.get(col, 0) + len(bases)
+        elif kind == wire.INSERT_CLIP_5P:
+            clip5 = len(bases)
+        elif kind == wire.INSERT_CLIP_3P:
+            clip3 = len(bases)
     ops = []
 
     def push(op, n):
@@ -1777,37 +1824,62 @@ def _cigar_by_columns(sl, i):
                 ops.append((op, n))
 
     push(4, clip5)
-    for col in range(lo, hi):
+    for col in range(m["lo"], m["hi"]):
         push(1, interior.get(col, 0))
         b = deps.get(col)
-        push(7 if b is None else 2 if b == ord("-") else 8, 1)
-    push(1, interior.get(hi, 0))
+        if b == ord("-"):
+            push(2, 1)
+        elif b is None or (
+            consensus is not None and chr(b).upper() == consensus[col].upper()
+        ):
+            push(7, 1)
+        else:
+            push(8, 1)
+    push(1, interior.get(m["hi"], 0))
     push(4, clip3)
     return ops
 
 
 def test_bam_cigars_are_the_column_walks_and_linear_in_the_reads(hand_store, tmp_path):
+    """Each stored read's CIGAR against the walk of the member as it was
+    built, with and without its consensus (a lower-case base matching its
+    consensus base is ``=`` only with), and every query byte consumed."""
     import time
 
     from constellation.sequencing.transcriptome.atlas.read import cluster_cigars
     from constellation.sequencing.transcriptome.atlas.store import SupportStore
 
     consensus, members, _stamp, store = hand_store
-    for cid in consensus:
+    # The fixture holds a lower-case read base where its consensus has it.
+    assert any(
+        chr(b).islower() and chr(b).upper() == consensus[m["cid"]][c]
+        for m in members
+        for c, b in m["deps"]
+    )
+    for cid, cons in consensus.items():
+        want = [m for m in members if m["cid"] == cid]
         sl = store.cluster_slice(cid)
-        got = cluster_cigars(sl)
-        for i in range(sl.reads.num_rows):
-            if sl.reads.column("span_lo")[i].as_py() is None:
-                assert got[i] is None
-            else:
-                assert got[i] == _cigar_by_columns(sl, i)
-    _cons, big = _big_cluster(2_000)
+        bare, with_cons = cluster_cigars(sl), cluster_cigars(sl, cons)
+        assert bare == [_member_cigar(m) for m in want]
+        assert with_cons == [_member_cigar(m, cons) for m in want]
+        for m, ops in zip(want, with_cons):
+            if ops is not None:
+                assert sum(n for op, n in ops if op in (1, 4, 7, 8)) == len(m["window"])
+    assert any(
+        a != b
+        for cid, cons in consensus.items()
+        for a, b in zip(
+            cluster_cigars(store.cluster_slice(cid)),
+            cluster_cigars(store.cluster_slice(cid), cons),
+        )
+    )
+    cons, big = _big_cluster(2_000)
     _write_store(tmp_path / "big", big, 1_000)
     sl = SupportStore.open(tmp_path / "big").cluster_slice(1)
     t = time.perf_counter()
-    got = cluster_cigars(sl)
+    got = cluster_cigars(sl, cons)
     assert time.perf_counter() - t < 2.0  # quadratic before: ~25 s
-    assert got[1] == _cigar_by_columns(sl, 1)
+    assert got[1] == _member_cigar(big[1], cons)
 
 
 def test_a_run_without_compact_evidence_builds_an_empty_evidence_stage(run, tmp_path):
@@ -1878,14 +1950,7 @@ def test_verification_asked_for_runs_whether_or_not_anything_is_built(run, tmp_p
 
     # A store that does not rebuild its reads is found on request.
     support = again.revision_dir / "support"
-    deps = pa.ipc.open_file(pa.memory_map(str(support / DEPARTURES_FILE))).read_all()
-    base = deps.column("base").to_pylist()
-    base[0] = ord("T") if base[0] != ord("T") else ord("C")
-    tmp = support / "departures.new"
-    bad = deps.set_column(1, "base", pa.array(base, pa.uint8()))
-    with pa.OSFile(str(tmp), "wb") as sink, pa.ipc.new_file(sink, bad.schema) as w:
-        w.write_table(bad)
-    shutil.move(tmp, support / DEPARTURES_FILE)
+    _flip_a_departure(support / DEPARTURES_FILE)
     with pytest.raises(AtlasBuildError, match="does not rebuild"):
         build_atlas(run_dir, atlas_dir, block_rows=16, verify="all")
 

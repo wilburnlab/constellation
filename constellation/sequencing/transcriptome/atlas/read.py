@@ -58,7 +58,10 @@ class Atlas:
         from constellation.core.manifests import ManifestError, read_manifest
         from constellation.sequencing.transcriptome.atlas.manifest import AtlasManifest
 
-        self.path = Path(revision_dir)
+        # Resolved once (C4; review of 2026-12-07, S1): a revision given
+        # through ``CURRENT`` is the revision it named when opened, and every
+        # part read later is that revision's, whatever CURRENT names by then.
+        self.path = Path(revision_dir).resolve()
         self.atlas_dir = atlas_dir
         try:
             self.manifest = read_manifest(self.path, AtlasManifest)
@@ -80,8 +83,11 @@ class Atlas:
     @property
     def index(self) -> pa.Table:
         if self._index is None:
-            self._index = pq.read_table(self.path / "tables" / "index.parquet")
-            self._ids = self._index.column("cluster_id").to_numpy()
+            # Ids before the index (S2): a thread that finds the index set
+            # also finds its ids. Two first touches each read it once.
+            index = pq.read_table(self.path / "tables" / "index.parquet")
+            self._ids = index.column("cluster_id").to_numpy()
+            self._index = index
         return self._index
 
     @property
@@ -95,10 +101,23 @@ class Atlas:
     def row(self, cluster_id: int) -> int:
         """The index row of ``cluster_id``; ``AtlasError`` if it has none."""
         self.index
-        i = int(np.searchsorted(self._ids, int(cluster_id)))
-        if i >= self._ids.size or int(self._ids[i]) != int(cluster_id):
+        ids = self._ids
+        i = int(np.searchsorted(ids, int(cluster_id)))
+        if i >= ids.size or int(ids[i]) != int(cluster_id):
             raise AtlasError(f"atlas {self.revision} has no cluster {cluster_id}")
         return i
+
+    def cluster_slice(self, cluster_id: int):
+        """The store's rows of ``cluster_id``; ``AtlasError`` if the index or
+        the store has none (S6)."""
+        self.row(cluster_id)
+        try:
+            return self.store.cluster_slice(int(cluster_id))
+        except KeyError:
+            raise AtlasError(
+                f"atlas {self.revision}: the support store holds no cluster "
+                f"{cluster_id}"
+            ) from None
 
 
 def open_atlas(path: Path | str) -> Atlas:
@@ -112,6 +131,9 @@ def open_atlas(path: Path | str) -> Atlas:
     except ManifestError:  # a manifest of another shape: not an atlas's
         kind = None
     if kind == ATLAS_KIND:
+        # A revision given through a link (``atlas/CURRENT``) is the one it
+        # names now, held from here on (S1).
+        p = p.resolve()
         parent = p.parent
         return Atlas(p, parent.parent if parent.name == R.REVISIONS else None)
     for candidate in (p, p / "atlas"):
@@ -184,7 +206,9 @@ def atlas_sequences(atlas: Atlas, cluster_ids) -> pa.Table:
 
 def _consensus(atlas: Atlas, cluster_id: int) -> tuple[str, str | None, bool]:
     """A cluster's consensus and protein, and whether the consensus is the
-    one the index's digest names (the store's ``content_id`` check)."""
+    one the index's digest names (the store's ``content_id`` check). What
+    rebuilds reads from it (:func:`atlas_columns`, :func:`export_bam`) takes
+    :func:`_checked_consensus`."""
     import xxhash
 
     seqs = atlas_sequences(atlas, [cluster_id])
@@ -230,10 +254,21 @@ def atlas_cluster(atlas: Atlas, cluster_id: int) -> dict:
     return out
 
 
+def _checked_consensus(atlas: Atlas, cluster_id: int) -> str:
+    """A cluster's consensus, refused (``AtlasError``) unless it is the one
+    the index's digest names: the store's reads are departures from it."""
+    cons, _prot, ok = _consensus(atlas, cluster_id)
+    if not ok:
+        raise AtlasError(
+            f"atlas {atlas.revision}: cluster {cluster_id}'s consensus is not the "
+            f"one the index's digest names"
+        )
+    return cons
+
+
 def atlas_reads(atlas: Atlas, cluster_id: int) -> pa.Table:
     """The store's rows of a cluster's members (``ATLAS_READ_TABLE``)."""
-    atlas.row(cluster_id)
-    return atlas.store.cluster_slice(int(cluster_id)).reads
+    return atlas.cluster_slice(cluster_id).reads
 
 
 def _model(atlas: Atlas):
@@ -253,7 +288,8 @@ def _model(atlas: Atlas):
 def atlas_columns(atlas: Atlas, cluster_id: int, *, over: str = "pass") -> pa.Table:
     """Per consensus column, from the fresh alignments of the cluster's
     members (``SupportStore.columns``), under the run's ErrorModel."""
-    cons, _prot, _ok = _consensus(atlas, cluster_id)
+    cons = _checked_consensus(atlas, cluster_id)
+    atlas.cluster_slice(cluster_id)
     model, eps_floor = _model(atlas)
     return atlas.store.columns(
         int(cluster_id), cons, over=over, model=model, eps_floor=eps_floor
@@ -299,7 +335,7 @@ def atlas_support(atlas: Atlas, cluster_id: int) -> tuple[SupportTables, dict]:
     i = atlas.row(cid)
     row = atlas.index.slice(i, 1).to_pylist()[0]
     cons, _prot, checked = _consensus(atlas, cid)
-    s = atlas.store.cluster_slice(cid)
+    s = atlas.cluster_slice(cid)
     r = s.reads
     n = r.num_rows
     n_dep = np.diff(s.dep_start).astype(np.int32)
@@ -384,6 +420,41 @@ def atlas_support(atlas: Atlas, cluster_id: int) -> tuple[SupportTables, dict]:
     route = pa.nulls(n_cols, pa.int8())
     signature = pa.nulls(n_cols, pa.int32())
     arcs = ARCS_SCHEMA.empty_table()
+    # What of the evidence is drawn, and why the rest is not (S6, C6): a
+    # column the consensus has no column for (an insertion, or outside it)
+    # and an arc touching one, or below the linkage threshold, are counted.
+    drawn = {
+        "columns": 0,
+        "columns_drawn": 0,
+        "columns_insertion": 0,
+        "columns_outside": 0,
+        "arcs": 0,
+        "arcs_drawn": 0,
+        "arcs_unmapped": 0,
+        "arcs_below_linkage": 0,
+    }
+    if ev_cols is not None:
+        status = ev_cols.column("status").to_pylist()
+        drawn["columns"] = len(status)
+        drawn["columns_drawn"] = status.count("mapped")
+        drawn["columns_insertion"] = status.count("insertion")
+        drawn["columns_outside"] = status.count("outside")
+    if ev_arcs is not None:
+        unmapped = pc.invert(
+            pc.and_(
+                pc.is_valid(ev_arcs.column("u_col")),
+                pc.is_valid(ev_arcs.column("v_col")),
+            )
+        )
+        below = pc.and_(
+            pc.invert(unmapped), pc.fill_null(ev_arcs.column("below_linkage"), False)
+        )
+        drawn["arcs"] = ev_arcs.num_rows
+        drawn["arcs_unmapped"] = int(pc.sum(unmapped).as_py() or 0)
+        drawn["arcs_below_linkage"] = int(pc.sum(below).as_py() or 0)
+        drawn["arcs_drawn"] = (
+            drawn["arcs"] - drawn["arcs_unmapped"] - drawn["arcs_below_linkage"]
+        )
     if ev_cols is not None and ev_cols.num_rows:
         mapped = ev_cols.filter(pc.equal(ev_cols.column("status"), "mapped"))
         at = mapped.column("col").to_numpy().astype(np.int64)
@@ -485,8 +556,10 @@ def atlas_support(atlas: Atlas, cluster_id: int) -> tuple[SupportTables, dict]:
         },
         "columns_source": "store",
         "rules": dict(atlas.manifest.rules),
-        # C6: what the arcs and candidate columns describe.
+        # C6: what the arcs and candidate columns describe, and how much of
+        # the evidence is drawn.
         "evidence": provenance,
+        "evidence_drawn": drawn if provenance is not None else None,
     }
     return tables, meta
 
@@ -564,27 +637,40 @@ def find_in_atlas(atlas: Atlas, query: str, *, limit: int = 200) -> pa.Table:
 
 def reads_by_id(atlas: Atlas, read_ids) -> pa.Table:
     """The store's rows of every window of each of ``read_ids`` (with its
-    cluster), in the order asked."""
+    cluster), in the order asked; a single id may be given as a string.
+
+    One-row slices, concatenated: ``take`` on the memory-mapped, many-chunk
+    ``reads.arrow`` would concatenate the whole column first (C5; review of
+    2026-12-07, S3)."""
+    if isinstance(read_ids, (str, bytes)):
+        read_ids = [read_ids]
     store = atlas.store
     rows = [r for rid in read_ids for r in store.rows_of_read(str(rid)).tolist()]
     if not rows:
         return store.reads.slice(0, 0)
-    return store.reads.take(pa.array(np.asarray(rows, np.int64)))
+    return pa.concat_tables([store.reads.slice(r, 1) for r in rows]).combine_chunks()
 
 
 def export_bam(atlas: Atlas, cluster_ids, path: Path | str) -> Path:
     """The members of ``cluster_ids`` as a BAM against their consensus
     sequences (``cluster_<id>``): each read's whole window, soft-clipped at
-    its ends, ``=``/``X``/``D``/``I`` from the stored rows; an unplaced read
-    unmapped. Flagged reads keep their alignment and carry ``XP:i``, the
-    placement bits."""
+    its ends, ``=``/``X``/``D``/``I`` from the stored rows; MAPQ 255 (not
+    available: the atlas judged placement, not a mapping quality). An
+    unplaced read is unmapped, and so is a placed read whose alignment
+    consumes no consensus (insertions only), which no mapped record can
+    express. Flagged reads keep their alignment and carry ``XP:i``, the
+    placement bits. A read is named ``<read_id>:<window_start>``, or its id
+    alone where the corpus kept no window start.
+
+    The export keeps no case: BAM stores a sequence upper case, so a
+    lower-case read base is ``=`` where it matches its consensus base (the
+    store keeps the read's own byte; :meth:`SupportStore.reconstruct` gives
+    it back). Each consensus is checked against the index's digest first."""
     import pysam
 
     ids = sorted({int(c) for c in cluster_ids})
-    seqs = atlas_sequences(atlas, ids)
-    cons = dict(
-        zip(seqs.column("cluster_id").to_pylist(), seqs.column("consensus").to_pylist())
-    )
+    cons = {cid: _checked_consensus(atlas, cid) for cid in ids}
+    slices = {cid: atlas.cluster_slice(cid) for cid in ids}
     header = {
         "HD": {"VN": "1.6", "SO": "unsorted"},
         "SQ": [{"SN": f"cluster_{c}", "LN": len(cons[c])} for c in ids],
@@ -595,34 +681,55 @@ def export_bam(atlas: Atlas, cluster_ids, path: Path | str) -> Path:
         for k, cid in enumerate(ids):
             c = cons[cid]
             windows = atlas.store.reconstruct(cid, c)
-            sl = atlas.store.cluster_slice(cid)
-            cigars = cluster_cigars(sl)
+            sl = slices[cid]
+            cigars = cluster_cigars(sl, c)
             names = sl.reads.column("read_id").to_pylist()
             starts = sl.reads.column("window_start").to_pylist()
             placement = sl.reads.column("placement").to_pylist()
             span_lo = sl.reads.column("span_lo").to_pylist()
             for i, window in enumerate(windows):
                 a = pysam.AlignedSegment(out.header)
-                a.query_name = f"{names[i]}:{starts[i]}"
+                a.query_name = (
+                    str(names[i]) if starts[i] is None else f"{names[i]}:{starts[i]}"
+                )
                 a.query_sequence = window.decode("ascii", "replace")
                 a.set_tag("XP", int(placement[i]))
-                if cigars[i] is None:
+                ops = cigars[i]
+                if ops is None or not any(op in _REF_OPS for op, _n in ops):
                     a.is_unmapped = True
                     out.write(a)
                     continue
                 a.reference_id = k
                 a.reference_start = int(span_lo[i])
-                a.cigartuples = cigars[i]
+                a.mapping_quality = 255
+                a.cigartuples = ops
                 out.write(a)
     return path
 
 
-def cluster_cigars(sl) -> list[list[tuple[int, int]] | None]:
+#: CIGAR operations that consume the reference (M, D, N, =, X).
+_REF_OPS = frozenset({0, 2, 3, 7, 8})
+
+
+def cluster_cigars(
+    sl, consensus: str | bytes | None = None
+) -> list[list[tuple[int, int]] | None]:
     """Every stored read of a cluster slice as SAM CIGAR tuples (S, =, X, D,
     I), None for an unplaced read. The slice's columns are read once, and
-    each read costs its events (departures and insertions), not its span."""
+    each read costs its events (departures and insertions), not its span.
+
+    With ``consensus``, a departure that differs from its consensus base in
+    case alone is ``=`` (what a BAM, which keeps no case, holds); without,
+    every departure that is not a gap is ``X``."""
     S, EQ, X, D, I = 4, 7, 8, 2, 1  # noqa: E741
     gap = ord("-")
+    upper = (
+        None
+        if consensus is None
+        else (
+            consensus.encode() if isinstance(consensus, str) else bytes(consensus)
+        ).upper()
+    )
     span_lo = sl.reads.column("span_lo").to_pylist()
     span_hi = sl.reads.column("span_hi").to_pylist()
     dep_col = sl.departures.column("col").to_pylist()
@@ -669,7 +776,12 @@ def cluster_cigars(sl) -> list[list[tuple[int, int]] | None]:
                 push(EQ, col - at)
                 at = col
             if is_dep:
-                push(D if value == gap else X, 1)
+                if value == gap:
+                    push(D, 1)
+                elif upper is not None and bytes([value]).upper()[0] == upper[col]:
+                    push(EQ, 1)
+                else:
+                    push(X, 1)
                 at = col + 1
             else:
                 push(I, value)
