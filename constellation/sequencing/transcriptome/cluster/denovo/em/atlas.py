@@ -464,6 +464,78 @@ def samples_inputs(samples: Path | None) -> dict:
     return {"files": files, "version": SAMPLES_VERSION}
 
 
+# ── which run ─────────────────────────────────────────────────────────
+
+#: The records written once, when a run began, that neither a resume nor a
+#: re-finalization rewrites.
+_RUN_ORIGIN = {
+    "seed": ("seed", "params.json"),
+    "round1": ("rounds", "r01", "params.json"),
+}
+
+
+def run_identity(run_dir: Path) -> dict:
+    """What tells one EM run from another wherever it is: its corpus digest
+    and the sha256 of each record written when it began (the seed's stamp,
+    round 1's parameters). A value the run lacks is None."""
+    run_dir = Path(run_dir)
+    out: dict = {}
+    for key, parts in _RUN_ORIGIN.items():
+        path = run_dir.joinpath(*parts)
+        out[key] = file_sha256(path) if path.is_file() else None
+    corpus = None
+    for path, field_name in (
+        (run_dir.joinpath(*_RUN_ORIGIN["round1"]), "corpus_digest"),
+        (run_dir / "corpus" / "digest.json", "corpus_digest"),
+    ):
+        try:
+            corpus = json.loads(path.read_text()).get(field_name)
+        except (OSError, ValueError, AttributeError):
+            continue
+        if corpus:
+            break
+    out["corpus"] = corpus or None
+    return out
+
+
+def different_run(
+    identity_a: dict, run_dir_a: str | Path, identity_b: dict, run_dir_b: str | Path
+) -> str | None:
+    """Why two atlas revisions (or a revision and a run) are of different
+    runs, or None when they are of the same one. Told by identity where both
+    record a run's origin; otherwise (a revision from before identities were
+    recorded) by the run's path, so a moved run is then another run: the
+    safe direction for a check that only refuses and spares."""
+    identity_a, identity_b = identity_a or {}, identity_b or {}
+    shared = [
+        k for k in ("corpus", *_RUN_ORIGIN) if identity_a.get(k) and identity_b.get(k)
+    ]
+    differ = [k for k in shared if identity_a[k] != identity_b[k]]
+    if differ:
+        return f"its {', '.join(differ)} differ"
+    if any(k in _RUN_ORIGIN for k in shared):
+        return None
+    if Path(run_dir_a) != Path(run_dir_b):
+        return f"it was made from {run_dir_a}, not {run_dir_b}"
+    return None
+
+
+def _other_run(keep_dir: Path, other_dir: Path) -> str | None:
+    """``prune``'s test: a revision of another run than the current one's is
+    spared."""
+    from constellation.core.manifests import ManifestError, read_manifest
+
+    try:
+        keep = read_manifest(keep_dir, AtlasManifest)
+        other = read_manifest(other_dir, AtlasManifest)
+    except ManifestError as exc:
+        return f"manifest unreadable: {exc}"
+    reason = different_run(
+        other.run_identity, other.run_dir, keep.run_identity, keep.run_dir
+    )
+    return None if reason is None else f"another run's: {reason}"
+
+
 # ── the atlas ─────────────────────────────────────────────────────────
 
 
@@ -495,6 +567,8 @@ def build_atlas(
     fasta: bool = True,
     evidence: bool = True,
     verify: int | str | None = None,
+    force: bool = False,
+    prune: bool = False,
     block_rows: int = BLOCK_ROWS,
     bucket_bytes: int = BUCKET_BYTES,
     progress: Callable[[str], None] | None = None,
@@ -516,6 +590,13 @@ def build_atlas(
     checked from its own tables); ``0`` checks none beyond the per-read check
     made while aligning. ``evidence``: replay the last round's evidence
     templates and put their evidence on the clusters (C6).
+
+    ``atlas_dir`` must be new, empty or an atlas, and an atlas made from
+    another run is refused unless ``force`` (its revisions are then kept,
+    and never pruned with this run's). ``prune``: afterwards, under the same
+    lock, remove this run's revisions that the current one supersedes
+    (:func:`~constellation.sequencing.transcriptome.atlas.revisions.prune`;
+    what was removed and spared is in ``report["pruned"]``).
     """
     from constellation.core.locks import file_lock
 
@@ -526,21 +607,39 @@ def build_atlas(
     say = progress or (lambda _msg: None)
     run_dir = Path(run_dir).resolve()
     atlas_dir = Path(atlas_dir) if atlas_dir is not None else run_dir / "atlas"
+    try:
+        R.check_atlas_dir(atlas_dir)
+    except R.RevisionError as exc:
+        raise AtlasBuildError(str(exc)) from None
     atlas_dir.mkdir(parents=True, exist_ok=True)
     with file_lock(atlas_dir / R.LOCK, wait=False):
-        return _build_locked(
-            run_dir,
-            atlas_dir,
-            demux_dir=demux_dir,
-            threads=threads,
-            resume=resume,
-            fasta=fasta,
-            evidence=evidence,
-            verify=verify,
-            block_rows=block_rows,
-            bucket_bytes=bucket_bytes,
-            say=say,
-        )
+        try:
+            build = _build_locked(
+                run_dir,
+                atlas_dir,
+                demux_dir=demux_dir,
+                threads=threads,
+                resume=resume,
+                fasta=fasta,
+                evidence=evidence,
+                verify=verify,
+                force=force,
+                block_rows=block_rows,
+                bucket_bytes=bucket_bytes,
+                say=say,
+            )
+            if prune:
+                pruned = R.prune(atlas_dir, removable=_other_run, holding_lock=True)
+                build.report["pruned"] = {
+                    "kept": pruned.kept,
+                    "removed": pruned.removed,
+                    "spared": pruned.spared,
+                }
+                for rev in pruned.removed:
+                    say(f"pruned revision {rev}")
+        except R.RevisionError as exc:
+            raise AtlasBuildError(str(exc)) from None
+        return build
 
 
 def _build_locked(
@@ -553,11 +652,16 @@ def _build_locked(
     fasta,
     evidence,
     verify,
+    force,
     block_rows,
     bucket_bytes,
     say,
 ):
     t_all = time.perf_counter()
+    # Before any work: a CURRENT this build could not repoint (a copied
+    # atlas's) fails now, not after the alignment.
+    R.check_pointers(atlas_dir)
+    identity = run_identity(run_dir)
     r = last_round(run_dir)
     rules = run_rules(run_dir, r)
     samples = find_samples(run_dir, demux_dir)
@@ -581,6 +685,23 @@ def _build_locked(
         keys["samples"] = stage_key(**inputs["samples"])
 
     current = R.resolve_current(atlas_dir)
+    other = None
+    if current is not None:
+        from constellation.core.manifests import ManifestError, read_manifest
+
+        try:
+            was = read_manifest(current, AtlasManifest)
+        except ManifestError as exc:
+            raise AtlasBuildError(
+                f"{atlas_dir}: the current revision's manifest is unreadable ({exc})"
+            ) from None
+        other = different_run(was.run_identity, was.run_dir, identity, run_dir)
+        if other is not None and not force:
+            raise AtlasBuildError(
+                f"{atlas_dir} is the atlas of another run ({other}). Give this run's "
+                f"atlas its own --output-dir, or --force to build it here (the other "
+                f"run's revisions are kept)."
+            )
     held = {}
     if current is not None:
         for name in STAGE_PATHS:
@@ -592,7 +713,10 @@ def _build_locked(
     asked = verify is not None and verify != 0
     sample = None if verify in (None, "all") else int(verify)
     work = atlas_dir / R.WORK
-    if current is not None and held == keys:
+    # Up to date only for this run's own revision: another run's (built over
+    # with force) can lend its stages, whose keys say they hold the same, but
+    # never its manifest.
+    if current is not None and held == keys and other is None:
         from constellation.core.manifests import read_manifest
 
         say(f"up to date: revision {current.name}")
@@ -758,6 +882,7 @@ def _build_locked(
         revision=rev,
         run_dir=str(run_dir),
         run_created_at=run_record.get("created_at") or run_record.get("finished_at"),
+        run_identity=identity,
         demux_dir=str(samples.parent) if samples is not None else None,
         round=r,
         n_clusters=int(store.cluster_ids.size),
@@ -814,5 +939,7 @@ __all__ = [
     "build_atlas",
     "build_fasta",
     "build_tables",
+    "different_run",
     "find_samples",
+    "run_identity",
 ]

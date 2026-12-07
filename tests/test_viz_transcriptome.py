@@ -605,7 +605,7 @@ def test_a_views_tables_are_of_the_revision_its_summary_named(client, with_atlas
     assert pinned.status_code == 200
     assert client.get(f"{base}/clusters/{cid}/support?revision={first}").json()["revision"] == first
     assert client.get(f"{base}/clusters/{cid}/support").json()["revision"] == second
-    assert R.prune(copy / "atlas") == [first]
+    assert R.prune(copy / "atlas").removed == [first]
     gone = client.get(f"{base}/clusters/{cid}/support/arcs?revision={first}")
     assert gone.status_code == 404 and first in gone.text
     bad = client.get(f"{base}/clusters/{cid}/support/arcs?revision=../../etc")

@@ -966,6 +966,7 @@ def test_current_is_repointed_in_one_rename_with_a_textfile_where_links_fail(
         b = R.building_dir(atlas, rev)
         b.mkdir(parents=True)
         (b / "x").write_text(rev)
+        (b / "manifest.json").write_text('{"kind": "test"}')
         R.publish(atlas, b, rev)
     assert R.current_revision(atlas) == "r2" and (atlas / R.CURRENT).is_symlink()
     assert R.list_revisions(atlas) == ["r1", "r2"]
@@ -984,7 +985,7 @@ def test_current_is_repointed_in_one_rename_with_a_textfile_where_links_fail(
     b.mkdir()
     with pytest.raises(FileExistsError):
         R.publish(atlas, b, "r2")
-    assert R.prune(atlas) == ["r1"] and R.list_revisions(atlas) == ["r2"]
+    assert R.prune(atlas).removed == ["r1"] and R.list_revisions(atlas) == ["r2"]
 
 
 def test_link_tree_shares_files_with_the_revision_it_reuses(tmp_path):

@@ -51,6 +51,66 @@ class StoreError(ValueError):
     """A support store is missing, unfinished or of another format."""
 
 
+#: Every file a support store holds; :func:`clear_store_dir` removes these
+#: and refuses anything else.
+STORE_FILES = (
+    READS_FILE,
+    DEPARTURES_FILE,
+    INSERTIONS_FILE,
+    READ_OFFSETS_FILE,
+    CLUSTERS_FILE,
+    READ_INDEX_FILE,
+    STAMP_FILE,
+)
+
+
+def _fresh(path: Path) -> Path:
+    """``path`` with nothing at it: a file there is unlinked rather than
+    truncated, so a hard link into a published revision is never written
+    through (review of 2026-12-07, D4)."""
+    if path.is_symlink() or path.exists():
+        path.unlink()
+    return path
+
+
+def check_store_dir(directory: Path) -> None:
+    """Raise :class:`StoreError` unless ``directory`` is absent, empty or
+    holds only a store's files: the directories a store may be written to
+    (review of 2026-12-07, D2)."""
+    directory = Path(directory)
+    if directory.is_symlink() or (directory.exists() and not directory.is_dir()):
+        raise StoreError(f"{directory} is not a directory")
+    if not directory.exists():
+        return
+    allowed = set(STORE_FILES) | {f"{name}.tmp" for name in STORE_FILES}
+    foreign = sorted(
+        p.name
+        for p in directory.iterdir()
+        if p.name not in allowed or p.is_dir() or p.is_symlink()
+    )
+    if foreign:
+        shown = ", ".join(foreign[:5]) + (
+            f" and {len(foreign) - 5} more" if len(foreign) > 5 else ""
+        )
+        raise StoreError(
+            f"{directory} holds {shown}, which a support store does not: give a "
+            f"new or empty directory, or a support store's own"
+        )
+
+
+def clear_store_dir(directory: Path) -> None:
+    """Make ``directory`` ready for a store: create it, or remove the store
+    files in it. Anything else in it is refused (:func:`check_store_dir`)
+    and nothing is removed: a caller's directory is never emptied."""
+    directory = Path(directory)
+    check_store_dir(directory)
+    if not directory.exists():
+        directory.mkdir(parents=True)
+        return
+    for p in list(directory.iterdir()):
+        p.unlink()
+
+
 _GAP = ord("-")
 #: The wire's allele code of every byte, for whole arrays at once.
 _ALLELE_LUT = np.array([allele_of_byte(b) for b in range(256)], dtype=np.int64)
@@ -80,7 +140,7 @@ class SupportStoreWriter:
         if stamp.exists():
             stamp.unlink()
         self._sinks = [
-            pa.OSFile(str(self.directory / name), "wb")
+            pa.OSFile(str(_fresh(self.directory / name)), "wb")
             for name in (READS_FILE, DEPARTURES_FILE, INSERTIONS_FILE)
         ]
         self._reads, self._deps, self._ins = (
@@ -216,7 +276,10 @@ class SupportStoreWriter:
 
 def _write_one(path: Path, table: pa.Table) -> None:
     """One file, one record batch (so a reader views a column without a copy)."""
-    with pa.OSFile(str(path), "wb") as sink, pa.ipc.new_file(sink, table.schema) as w:
+    with (
+        pa.OSFile(str(_fresh(path)), "wb") as sink,
+        pa.ipc.new_file(sink, table.schema) as w,
+    ):
         w.write_table(table.combine_chunks(), max_chunksize=max(table.num_rows, 1))
 
 
@@ -549,9 +612,12 @@ class _Permuted:
 
 
 __all__ = [
+    "STORE_FILES",
     "ClusterSlice",
     "StoreError",
     "SupportStore",
     "SupportStoreWriter",
+    "check_store_dir",
+    "clear_store_dir",
     "rebuild_window",
 ]

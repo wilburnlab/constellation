@@ -24,6 +24,11 @@ class AtlasManifest(Manifest):
     #: The EM run the atlas was made from, and what identifies it.
     run_dir: str = ""
     run_created_at: str | None = None
+    #: What tells this run from another wherever it is (``em.atlas.run_identity``:
+    #: its corpus digest and the sha256 of the records written when it began).
+    #: Empty in a revision from before it was recorded, which is told by
+    #: ``run_dir``.
+    run_identity: dict = field(default_factory=dict)
     demux_dir: str | None = None
     #: The run's last round (the one its final clusters were made from).
     round: int = 0

@@ -46,8 +46,11 @@ from constellation.sequencing.transcriptome.atlas.schemas import (
     SUPPORT_FORMAT,
 )
 from constellation.sequencing.transcriptome.atlas.store import (
+    StoreError,
     SupportStore,
     SupportStoreWriter,
+    check_store_dir,
+    clear_store_dir,
     rebuild_window,
 )
 from constellation.sequencing.transcriptome.atlas.wire import (
@@ -83,6 +86,15 @@ _FACTS = "facts.arrow"
 _CONSENSUS = "consensus.arrow"
 _BLOCKS = "blocks"
 _STAMP = "stamp.json"
+_PREP = "prep.json"
+#: Marks a directory as a support build's work, the only kind
+#: :func:`build_support` removes.
+_WORK_MARK = ".atlas-support-work"
+#: What a support build's work directory holds (one from before the mark
+#: is recognised by these alone).
+_WORK_ENTRIES = frozenset(
+    {_WORK_MARK, _FACTS, f"{_FACTS}.tmp", _CONSENSUS, f"{_CONSENSUS}.tmp", _BLOCKS, _PREP}
+)
 
 
 class AtlasBuildError(RuntimeError):
@@ -962,9 +974,13 @@ def reduce_blocks(
 ) -> dict:
     """The blocks' rows into the store: one bucket at a time, sorted by
     ``(cluster_id, read_row)``, handed to the writer ``BATCH_ROWS`` at a
-    time; the departures and insertions of each read follow it by range."""
-    if out_dir.exists():
-        shutil.rmtree(out_dir)
+    time; the departures and insertions of each read follow it by range.
+    ``out_dir`` must be new, empty or a support store (D2: a directory of
+    anything else is refused, never emptied)."""
+    try:
+        clear_store_dir(out_dir)
+    except StoreError as exc:
+        raise AtlasBuildError(str(exc)) from None
     writer = SupportStoreWriter(out_dir)
     for p in range(n_buckets):
         parts = []
@@ -1218,6 +1234,26 @@ class SupportBuild:
     report: dict
 
 
+def _claim_work(work: Path) -> None:
+    """Make ``work`` a support build's own: create and mark it, or accept it
+    if it is marked or holds only what a build writes. Any other directory
+    is refused (D2), since the build removes its work when it is done."""
+    if work.is_symlink() or (work.exists() and not work.is_dir()):
+        raise AtlasBuildError(f"{work} is not a directory")
+    if work.exists():
+        foreign = sorted(p.name for p in work.iterdir() if p.name not in _WORK_ENTRIES)
+        if foreign and not (work / _WORK_MARK).is_file():
+            shown = ", ".join(foreign[:5]) + (
+                f" and {len(foreign) - 5} more" if len(foreign) > 5 else ""
+            )
+            raise AtlasBuildError(
+                f"{work} holds {shown}, which a support build does not write: "
+                f"give a new or empty work directory"
+            )
+    work.mkdir(parents=True, exist_ok=True)
+    (work / _WORK_MARK).touch()
+
+
 def build_support(
     run_dir: Path,
     out_dir: Path,
@@ -1244,7 +1280,13 @@ def build_support(
         if work_dir is not None
         else out_dir.parent / f".{out_dir.name}.work"
     )
-    work.mkdir(parents=True, exist_ok=True)
+    # Both directories are checked before any work (D2): neither is emptied
+    # unless it holds only what this build writes.
+    try:
+        check_store_dir(out_dir)
+    except StoreError as exc:
+        raise AtlasBuildError(str(exc)) from None
+    _claim_work(work)
     seconds: dict[str, float] = {}
     t = time.perf_counter()
 
@@ -1256,7 +1298,7 @@ def build_support(
 
     # Facts and consensus: reused when the work directory's stamp is this key.
     t = time.perf_counter()
-    prep_stamp = work / "prep.json"
+    prep_stamp = work / _PREP
     prepared = (
         prep_stamp.exists()
         and json.loads(prep_stamp.read_text()).get("key") == key

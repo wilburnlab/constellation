@@ -2332,7 +2332,19 @@ def _build_transcriptome_parser(subs) -> None:
     p_atlas.add_argument(
         "--prune",
         action="store_true",
-        help="afterwards, remove every revision but the current one",
+        help=(
+            "afterwards, remove this run's revisions that the current one "
+            "supersedes (another run's are kept; refused unless CURRENT names "
+            "a revision soundly)"
+        ),
+    )
+    p_atlas.add_argument(
+        "--force",
+        action="store_true",
+        help=(
+            "build here even though the atlas directory's current revision was "
+            "made from another run (that run's revisions are kept)"
+        ),
     )
     p_atlas.set_defaults(func=_cmd_transcriptome_atlas)
 
@@ -4655,7 +4667,6 @@ def _cmd_transcriptome_atlas(args: argparse.Namespace) -> int:
     from pathlib import Path
 
     from constellation.core.locks import LockHeld
-    from constellation.sequencing.transcriptome.atlas.revisions import prune
     from constellation.sequencing.transcriptome.cluster.denovo.em.atlas import (
         build_atlas,
     )
@@ -4685,6 +4696,8 @@ def _cmd_transcriptome_atlas(args: argparse.Namespace) -> int:
             fasta=not args.no_fasta,
             evidence=not args.no_evidence,
             verify=args.verify,
+            force=args.force,
+            prune=args.prune,
             progress=say,
         )
     except LockHeld:
@@ -4713,9 +4726,12 @@ def _cmd_transcriptome_atlas(args: argparse.Namespace) -> int:
             f"  verified: {checked['verified_reads']:,} reads of "
             f"{checked['verified_clusters']:,} clusters rebuilt from the store"
         )
-    if args.prune:
-        removed = prune(b.atlas_dir)
-        print(f"  pruned {len(removed)} older revision(s)")
+    pruned = b.report.get("pruned")
+    if pruned is not None:
+        removed = pruned["removed"]
+        print(f"  pruned {len(removed)} older revision(s){': ' if removed else ''}{', '.join(removed)}")
+        for rev, why in sorted(pruned["spared"].items()):
+            print(f"  kept {rev}: {why}")
     return 0
 
 
