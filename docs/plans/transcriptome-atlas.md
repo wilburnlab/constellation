@@ -1,6 +1,6 @@
 # The transcriptome atlas, an annotation engine, and a browser built on them
 
-**Status:** program approved by the PI on 2026-12-01 (revision 2, after Codex's review of revision 1). The contracts below (C1–C9) are to be reviewed by the PI before PR1's code (phase P1 onward). Nothing is built yet.
+**Status:** program approved by the PI on 2026-12-01 (revision 2, after Codex's review of revision 1); contracts C1–C9 approved 2026-12-03. PR0 (#120) and PR1 (#121) merged on 2026-12-03. A review of PR1 and of this plan on 2026-12-07 ([docs/reviews/transcriptome-atlas-2026-12-07.md](../reviews/transcriptome-atlas-2026-12-07.md)) found PR1's stored data right and defects around it, four of them able to delete data; their fixes are **PR1.1** (§6), and **PR2 is revised** (§7). The PI approved both revisions on 2026-12-07, with PR1.1 as a PR of its own.
 
 **Companions:**
 - [docs/reviews/transcriptome-browser-2026-11-29.md](../reviews/transcriptome-browser-2026-11-29.md), *the review*. It measures why the browser is slow, why history is unusable and why genes cannot be compared.
@@ -181,7 +181,8 @@ Each (entity, feature set) has exactly one state:
 |---|---|---|---|
 | PR0 Groundwork | renames; window identity (C1); conda-env tool discovery; reference fixes | — | PR1 P0–P2 |
 | PR1 Atlas | C2–C6 and C8; `support/`; tables; read API; Explore v1; the workspace toggle | PR0's window column (an old run builds with legacy keys) | PR0 |
-| PR2 Annotation foundations | C7; the engine; a content-keyed cache; databases; unlicensed annotators; feature table and layer contracts; sample metadata | PR0, PR1 | PR5 |
+| PR1.1 Atlas fixes | the 2026-12-07 review's fixes; `core.revisions` and revisions that carry other builders' stages; the atlas's node table and E-step record | PR1 | — |
+| PR2 Annotation foundations | C7; the engine; a content-keyed cache; databases; unlicensed annotators; feature table and layer contracts | PR0, PR1.1 | PR5 |
 | PR3 Annotation suite | pyhmmer + Pfam; InterProScan 6 (pinned); eggNOG-mapper v3 + eggNOG 7; licensed tools you download yourself; consensus → genome; homology and graph-relation layers | PR2 | PR4 (de novo frame), PR5 |
 | PR4 Explore v2 | feature table UI, selection sets and bus, saved views, constellation pages on a de novo frame. Pages in genome coordinates come after PR3's genome alignment. | PR2 | PR3 |
 | PR5 History + Inspect | C9; `history/`; Inspect's views | PR1 | PR2–PR4 |
@@ -314,39 +315,96 @@ Also reported:
 - flagged reads by reason;
 - headless-Chrome screenshots of both workspaces.
 
-## 7. PR2 Annotation foundations
+### PR1.1: the review's fixes, and what PR2 needs of the atlas (approved 2026-12-07)
 
-**`constellation/annotation/`:**
+The review of 2026-12-07 ([docs/reviews/transcriptome-atlas-2026-12-07.md](../reviews/transcriptome-atlas-2026-12-07.md); the letters and numbers below are its findings) found PR1's stored data right and four ways around it to delete data. They are fixed before PR2 builds on the atlas, in a PR of their own, because:
+- the data-safety fixes should not wait for an annotation engine;
+- PR2's three prerequisites in the atlas (the review's P1–P3) change the same publication code.
 
-| File | Holds |
+Branch `fix/atlas-review`; one commit per phase; each defect gets a test that fails on `main`.
+
+| Phase | What |
 |---|---|
-| `base.py` | **The `Annotator`:** `name`, `capabilities`, `identity()` (including `ADAPTER_VERSION`), `check() -> Refusals`, `run(batch, staging_dir)`. It is shaped like `massspec/library/prediction/{base,requests,run,registry}.py`: check everything first, count refusals by reason, keep a canonical order, record provenance per output. Unlike `predict_onto`, a refusal is a state (C7), never a dropped entity. |
-| `schemas.py` | Long-form tables (scalars, regions, hits, terms, vectors), keyed by `content_id` + `seq_digest`, plus the state table. |
-| `registry.py` | The annotator registry. |
-| `run.py` | `annotate(...) -> AnnotationReport`. |
-| `store.py` | **The shared cache** `~/.constellation/annotations/<identity-key>/`, holding C7's states. Results and their completion are committed together by renaming one staging directory, under `core.locks`. Work is the requested ids minus those in `hit` / `no_hit` / `refused`. `export(atlas)` makes a new atlas revision with `annotation/` (rows + `status.parquet`), `features/` and `layers/`. |
-| `databases.py` | **The databases cache** `~/.constellation/databases/<db>/<release>/{meta.toml, data/, derived/<tool>-<ver>-<paramdigest>/}`: prepared indexes are built through `core.stages.stamped_build`, and release pins are honoured (UniProt `previous_releases`). SwissProt becomes a database; legacy `swissprot@uniprot-…` installs are still read. |
-| `features.py` | The per-cluster feature table: values plus `<set>__state`, with descriptors for dtype, kind, source, reducer and licence. |
-| `layers.py` | Typed edge layers `(src, dst, layer, weight, directed, inferred, attrs…)` plus a descriptor. |
+| P0 | em_261116's atlas inputs back on ext4, copied (never moved) from `/mnt/e`: the corpus, the last round, the run's top-level files; demux `samples/`; align `gene_assignments/` and manifest; the mouse reference. The atlas rebuilt from them on `main` and timed against §9 as the baseline. |
+| P1 | **Nothing removed that the atlas did not make** (D1–D4). `prune` refuses unless `CURRENT` resolves (either pointer, agreeing when both exist), removes only revisions whose manifest is this run's atlas, runs inside the build's lock and lists what it removes. `build_support` builds into a directory it creates and marks and removes only that; an `out_dir` that is neither empty nor a store is refused. `link_tree` copies only on `EXDEV` / `EPERM` / `EMLINK` / `ENOTSUP` and never opens an existing path. The store writer writes to a temporary file and renames it, never truncating. A `CURRENT` that is not a symlink, as a copied atlas has, is refused before `publish` renames anything. Revision names are validated. A build refuses an atlas whose `CURRENT` belongs to another run (corpus digest, `clusters.parquet` sha256) unless `--force`. A test per scenario. |
+| P2 | **A build that survives a kill** (R1–R6, W2–W4, the flags). One atomic JSON writer in `core.stages` for every record and stamp, and an unreadable record read as absent. A revision left between the rename and the repoint is adopted. Reuse from `CURRENT` checks the stage's paths. Samples: carried from `CURRENT` when not found; a relative demux path resolved against the run; an explicit `--demux-dir` without `samples/` an error. `evidence_templates` reads the recorded shards. The corpus file's `input_identity` in the support key. Block stamps checked for rows and range. The round from `cluster_nodes.round`. `--no-evidence` / `--no-fasta` carry the current stage instead of dropping it, and FASTA is keyed on the sequences. The CLI maps every expected error to a message and exit 1; the bgzip sink raises `AtlasBuildError` with bgzip's stderr and closes both processes. `.work/` and stale `.building-*` are removed after publication, and by `--prune` (listed). `--verify N` takes a seed. Tests: the C4 failure-injection set (a kill in the reduction, between an evidence unit and its stamp, between `sort_assignments` and its stamp, between the rename and the repoint), and the invalidation table, one parametrized case per listed input of every stage. |
+| P3 | **Evidence on the right columns** (W1, W5, C6). The fallback uses the E-step's anchored aligner (`realign.align_finalist`), shorter into longer. A replay that matched nodes and membership and differs only in floats uses its own exact mapping (`replay`, with a `float_drift` detail). The round's stored values are kept, with the drift note. Provenance per record: template columns on arcs; `boundary_mass`, `boundary_expected` and `budget_kept` on columns. The evidence version is bumped, so only evidence and tables are rebuilt. Tests: a node covering the middle of its template, and one extended at 5′, against the true mapping. |
+| P4 | **What PR2 needs of the atlas** (review P1–P3). `sequencing/transcriptome/atlas/revisions.py` moves to `core.revisions`, a clean move as in PR0. A stage record names its own paths and the stage keys it depends on. `derive(atlas_dir, stages)` makes a new revision from `CURRENT` plus new stages under the atlas lock: it carries every stage whose dependencies hold and drops the others by name, and `build_atlas` carries stages it does not own by the same rule. `tables/nodes.parquet` holds every last-round node (`node_template_id`, `parent_template_id`, `haplotype_id`, `n_reads`, `cluster_id`, `role`). The manifest gains an `estep` block (`aligner`, `runner_up_measured`). The tables version and the manifest's `SCHEMA_VERSION` are bumped. Tests: a foreign stage carried through an evidence rebuild and dropped by name when tables change; an absorbed node's parent template found on the fixture. |
+| P5 | **The reader and the browser** (S1–S6, V1–V6). The reader:<ul><li>`open_atlas` resolves its path;</li><li>`Atlas.index` assigns `_ids` before `_index`;</li><li>`reads_by_id` concatenates one-row slices and takes a bare string as one id;</li><li>a store is checked at open against its stamp's counts and offsets;</li><li>`cluster_of_row` is bounded;</li><li>`export_bam` compares case-insensitively and says it keeps no case, uses MAPQ 255, leaves an insertion-only read unmapped, names a windowless read by its id, and checks the consensus digest everywhere;</li><li>`atlas_support` counts the evidence columns it does not draw.</li></ul>A test for each, with the tests that cannot fail rewritten (§2 of the review). In the browser: The atlas is checked against its run when the session is described, and per request through `run_revision`; on a mismatch `store` is dropped with a warning. A run switch resets the cluster, the hash carries `run=`, and `initial` is consumed once. A pinned revision is matched by its manifest. `EXTENT_UNJUDGED` is drawn, counted and in the legend; the identity legend names its source; `flagNote` shows 4 decimals. List pages and the detail carry and accept the revision pin. Also: store errors as 404 / 409, with the client showing `detail`; `CURRENT` re-checked for a run that had none at open; superseded handles evicted; the C6 label on the export. A test for each, and vitest on a store-shaped wire (clips, unplaced reads, every placement bit, absorbed and folded roles, `large_binary` insertions) and on run switching. |
+| P6 | **The rest of the verification list, and the real data.** A fixture with a fold. An independent oracle on a built store: `n_match`, `aln_len` and `score` from the walk, an edit distance no greater than the stored one, injected mutations recovered. Departures against replay at equal edit distance. A two-round fixture for the id space. em_261116 rebuilt and re-measured: evidence mapping by method, columns the fix moved, timings. `--prune` and a kill-and-resume tried on it. Docs: this plan's §9, `sequencing/CLAUDE.md`, `viz/CLAUDE.md`. |
 
-**Two key spaces:**
-- Sequence-keyed results are shared across runs.
-- Cluster-keyed results (the read vote, expression, shared reads, history attributes) live only in the atlas.
+**Deferred, and recorded as such:**
+- R7: whole-run int32 string columns and the parent's whole-run membership, a limit near 55M members that 9.4M does not reach.
+- The protein-substring scan's per-request read, which is within its budget.
 
-**Default scope:** clusters with at least 2 reads.
+## 7. PR2 Annotation foundations (revised and approved 2026-12-07)
+
+Revised after the review's §3:
+- the engine is keyed by sequence and knows nothing of an atlas;
+- the atlas side lives in `sequencing`;
+- the scope is cut to what a gene view needs first.
+
+It depends on PR1.1. In this section "review" means [docs/reviews/transcriptome-atlas-2026-12-07.md](../reviews/transcriptome-atlas-2026-12-07.md).
+
+**Where the code lives:**
+
+| Where | Holds |
+|---|---|
+| `constellation/annotation/` | A top-level peer that imports `core`, `thirdparty` and `catalog` and nothing else; an import-boundary test holds it, and it enters the root DAG. **`base.py`** is the `Annotator`: `name`, `capabilities`, `identity()` (with `ADAPTER_VERSION`), `check() -> Refusals`, `run(batch, staging_dir)`, shaped like `massspec.library.prediction`. Unlike `predict_onto`, a refusal is a state (C7), never a dropped entity. **`schemas.py`** holds long-form results (scalars, regions, hits) keyed by `(content_id, seq_digest)`, plus the state table. **`keys.py`** holds the canonical protein and its key: `core.ids.content_id` of the protein as the EM writes it, tested equal to the atlas index's ids, and recomputed where the index's are null (review P8). Also `registry.py`, `store.py` (the shared cache), `run.py` (`annotate(...) -> AnnotationReport`) and `databases.py`. |
+| `sequencing/transcriptome/annotate/` | The cluster-keyed annotators (`orf_features`, `read_vote`), the layers, the feature table, and `export`. `export` projects the cache onto one atlas (adding `not_in_scope`) and writes the result as new stages through `core.revisions.derive`. |
+
+**C7, revised (review P5, P6).**
+- **States.** The shared cache holds four states per (sequence, feature set): `hit`, `no_hit` and `refused` suppress a rerun; `failed` does not. `not_in_scope` belongs to the export, per cluster. The default scope is clusters with at least 2 reads.
+- **Commit.** A batch's rows and statuses are written into one staging directory and renamed into `<identity>/batches/<batch>/` under `core.locks`. The commit drops ids that are already terminal.
+- **Reading and compaction.** Readers take the union of batches, terminal states over `failed`. `compact` merges batches under the lock.
+- **Identity.**
+  - The database part is the release and the sha256 recorded when the database was fetched, never recomputed per run.
+  - The executable's sha256 is cached by path, size and mtime.
+
+**The databases cache.**
+- **Layout.** `~/.constellation/databases/<db>/<release>/{meta.toml, data/, derived/<tool>-<ver>-<paramdigest>/}`. A derived index is built into a temporary directory, stamped, and renamed through `core.stages.stamped_build`, which is added here (review P4).
+- **SwissProt** is PR2's one database: `constellation databases {fetch, list, where, index, remove}`, with `doctor` rows. A legacy `swissprot@uniprot-…` reference install is still read.
+- **The organism's proteome is not a database** (review P9). It is the reference install's `protein.faa` (whose sha256 has been kept since PR0), named by `--reference` or taken from the align directory's manifest.
+
+**Annotators in PR2:**
+- `orf_features` (cluster-keyed): from the recorded call (C8), with no tool and vectorised over the atlas:
+  - completeness (start, stop);
+  - UTR lengths;
+  - uORFs;
+  - the Kozak context.
+- `homology` (sequence-keyed): mmseqs2 through `thirdparty.mmseqs2_run`. It runs `createdb` / `createindex` once per database, then `search` + `convertalis`. It searches SwissProt and, given a reference, the organism's proteome. It reports the best hit, identity, query and target coverage, e-value, bit score and a completeness call.
+- `disorder` (sequence-keyed): metapredict v3, run in the parent or a spawn pool, reporting regions and a fraction. It proves on an in-process, torch-using tool that the contract is not shaped by one tool. It is the first to go if time is short.
+- `read_vote` (cluster-keyed): the atlas's reads joined to the align's `gene_assignments` through `join_on_windows`, primary alignments only. Per cluster it gives the leading gene, its share, the runner-up gene and the counts.
+  - Its validity is the join's own accounting: reads found, windows agreeing, ambiguous and unmatched. These are reported, and the annotator refuses below a stated fraction.
+  - The demux paths are compared, and a mismatch only warns (review P7).
+
+**Layers.** Each layer is `(src, dst, layer, weight, directed, inferred, attrs…)` with a descriptor.
+- `equivalent` / `contained`: from `tables/cluster_edges.parquet`.
+- `same_gene`: from the read vote.
+- `shared_reads`, inferred competition:
+  - Each read's runner-up template is projected through `tables/nodes.parquet` onto the clusters its nodes ended in.
+  - The edge is `inferred=True`, with those clusters listed, and is never divided by abundance.
+  - A read from a round that did not measure runner-ups (the manifest's `estep.runner_up_measured`) counts as unknown, not as no rival.
+  - Validated on the split fixture.
+
+**The feature table** has one row per atlas cluster, in the index's order, so the list joins it by position. Each feature set's values sit beside its `<set>__state`, with descriptors for dtype, kind, source, reducer and licence.
 
 **Phases:**
 
 | Phase | What |
 |---|---|
-| P0 | C7 pinned. `scripts/survey-annotation.py <tool>` runs each tool on `constellation/data/_raw/annotation/fixture_proteins.fasta` (proteins with known signal peptides, transmembrane helices, domains and disorder; em_261116 proteins; edge cases) and captures `--help`, the version and the outputs. Tools: mmseqs2, DIAMOND, metapredict v3, pyhmmer. Adapters are tested on the captured outputs, so no tool is needed in CI. |
-| P1–P2 | The contract and registry; the store, orchestrator and state machine. Failure injection between a result write and its completion record. |
-| P3 | The databases cache and `constellation databases {fetch, list, where, index, remove}`, with `doctor` rows. Search targets: SwissProt and the organism's RefSeq proteome. UniRef90 can be fetched but is not the default. |
-| P4 | **Annotators.** `orf_features` reads the recorded call (C8). `homology`: mmseqs2 over a prepared index, DIAMOND optional. `disorder`: metapredict, with torch in the parent or a spawn pool. `read_vote` lives in `sequencing/transcriptome/annotate/`: C1's window join and demux check, ambiguous windows counted, primary alignments only. |
-| P5 | **The feature table and first layers:** `equivalent` / `contained`, `same_gene`, and **`shared_reads` as inferred competition**. The edge goes to the runner-up's template, then is projected to its child clusters with `inferred=True` and the children listed, never split by abundance as if measured. Unmeasured runner-ups are told apart from absent ones. Validated on the split fixture. |
-| P6 | Sample metadata (D8 of the original plan): `--sample-metadata TSV` → a typed table on `Samples`, copied into the atlas. |
-| P7 | `transcriptome annotate --atlas DIR --annotators … [--align-dir] [--min-reads 2] [--no-restricted]`; feature columns and a column picker in the Explore list. |
-| P8 | **em_261116 at ≥ 2 reads:** timings and SwissProt hit rates; the read vote against the review's numbers; the overlap of content ids across runs; a rerun after an injected failure retries exactly the failed entities. |
+| P0 | C7 as revised above and the key (review P8), pinned by schema files and tests. `scripts/survey-annotation.py` runs mmseqs2 and metapredict on `constellation/data/_raw/annotation/fixture_proteins.fasta`: proteins with known signal peptides, transmembrane helices, domains and disorder, em_261116 proteins, and edge cases (`X`, `U`, a terminal `*`, length 1, the longest). It captures `--help`, the version and the outputs, so the adapters are tested without the tools in CI. |
+| P1 | `constellation/annotation/`'s base, schemas, registry and keys; the DAG entry in the root `CLAUDE.md`; the import-boundary test. |
+| P2 | The store and `run.py`: the state machine, batches, the commit filter and compaction. Failure injection between a result write and its commit, and a rerun that retries exactly the failed entities. |
+| P3 | `databases.py` and `constellation databases …`; SwissProt; `stamped_build`; the `doctor` rows. |
+| P4 | `homology`, `disorder`, `orf_features`, `read_vote`. |
+| P5 | The layers, the feature table, and `export` through `core.revisions.derive`. The verb: `transcriptome annotate --atlas DIR --annotators … [--align-dir DIR] [--reference HANDLE] [--min-reads 2] [--threads N]`. |
+| P6 | **em_261116 at ≥ 2 reads**, plus docs. Reported: <ul><li>timings and peak memory per annotator;</li><li>SwissProt and mouse-proteome hit rates;</li><li>the read vote, with the join's accounting, against the 2026-11-29 review: 230,091 clusters of ≥ 2 reads labelled, median purity 1.000, 0.74% below 0.9, 19,781 genes;</li><li>`shared_reads` and `same_gene` components against loci;</li><li>em_261120's proteins annotated through the cache, and the overlap reused;</li><li>a rerun after an injected failure.</li></ul> |
+
+**Moved out of PR2:**
+- Sample metadata (D8 of the original plan) and the Explore column picker go to PR4, which builds the server-side filter and sort they need.
+- DIAMOND goes to PR3, if mmseqs2's sensitivity is measured short.
+- The licensed-tool pattern below stays as written and is built in PR3.
 
 **Licensed tools you download yourself** (the pattern is fixed here; the tools are built in PR3):
 - A `ToolSpec` per tool, with `CONSTELLATION_<TOOL>_HOME`.
@@ -377,6 +435,7 @@ Also reported:
   - the graph's candidate join undercounts the relations it drops today.
 
 **PR4 Explore v2**
+- From PR2 (2026-12-07): sample metadata (D8: `--sample-metadata TSV` → a typed table on `Samples`, copied into the atlas) and the feature-column picker in the Explore list.
 - Server-side filter and sort with a safe, state-aware expression grammar; columns are sent to the client on demand.
 - Colour, label and group.
 - Selection sets and the `TypedBus`.
@@ -435,6 +494,9 @@ Also reported:
 | PR1 | P9: Explore · Inspect | `f056c24` |
 | PR1 | P10: documentation, real data | `f765934` (measurements below) |
 | PR1 | Codex's review of the branch (2026-12-03): seven findings, all fixed with a test that fails before | a view's tables pinned to its summary's revision; the floor judged at full precision (9 of em_261116's 1,287 below-floor flags were reads at exactly 0.97; `BUILD_VERSION` 2 rebuilds an older store); a rebuilt replay's `mstep_sampled` from the round's record, unknown where it does not say; BAM CIGARs in one pass per cluster; a run without compact evidence builds an empty evidence stage; a resume keeps every finished stage and the aligned blocks until publication; `--verify all\|N` honoured on an up-to-date atlas (and a store handle keyed by every file of the store) |
+| PR1 | merged as #121 (2026-12-03) | the review of 2026-12-07 ([docs/reviews/transcriptome-atlas-2026-12-07.md](../reviews/transcriptome-atlas-2026-12-07.md)): stored data right; defects in deletion (4), wrong data (5), robustness (7), the browser (6); the plan's PR2 missing three things in the atlas and an import rule it broke |
+| PR1.1 | P0–P6 | approved 2026-12-07 (§6); in progress on `fix/atlas-review` |
+| PR2 | P0–P6 | revised and approved 2026-12-07 (§7); after PR1.1 |
 | PR0 | 1–6 | merged as #120 (2026-12-03): five phase commits and one for Codex's five findings |
 
 ### P4–P10 measurements (em_261116, ext4, 6 workers of this 12-core workstation, 2026-12-03)
