@@ -639,7 +639,7 @@ def test_the_store_imports_nothing_of_the_em(tmp_path):
 
     probe = (
         "import sys\n"
-        "from constellation.sequencing.transcriptome.atlas import manifest, read, revisions, schemas, store\n"
+        "from constellation.sequencing.transcriptome.atlas import derive, manifest, read, schemas, store\n"
         "s = store.SupportStore.open(sys.argv[1])\n"
         "s.columns(3, sys.argv[2])\n"
         "print(sorted(m for m in sys.modules if '.denovo.em' in m))\n"
@@ -959,7 +959,7 @@ def test_current_is_repointed_in_one_rename_with_a_textfile_where_links_fail(
     import errno
     import os
 
-    from constellation.sequencing.transcriptome.atlas import revisions as R
+    from constellation.core import revisions as R
 
     atlas = tmp_path / "atlas"
     for rev in ("r1", "r2"):
@@ -989,7 +989,7 @@ def test_current_is_repointed_in_one_rename_with_a_textfile_where_links_fail(
 
 
 def test_link_tree_shares_files_with_the_revision_it_reuses(tmp_path):
-    from constellation.sequencing.transcriptome.atlas.revisions import link_tree
+    from constellation.core.revisions import link_tree
 
     src = tmp_path / "a" / "support"
     (src / "sub").mkdir(parents=True)
@@ -1030,7 +1030,7 @@ def test_an_atlas_is_published_whole_with_a_record_of_each_stage(atlas):
     import json
 
     from constellation.core.manifests import manifest_kind, read_manifest
-    from constellation.sequencing.transcriptome.atlas import revisions as R
+    from constellation.core import revisions as R
     from constellation.sequencing.transcriptome.atlas.manifest import AtlasManifest
 
     run_dir, base, b = atlas
@@ -1104,7 +1104,7 @@ def test_one_record_of_the_fasta_is_fetched_by_its_index(atlas):
 def test_a_rebuild_makes_only_what_changed_and_shares_the_rest(atlas, tmp_path):
     import shutil
 
-    from constellation.sequencing.transcriptome.atlas import revisions as R
+    from constellation.core import revisions as R
     from constellation.sequencing.transcriptome.cluster.denovo.em.atlas import (
         build_atlas,
     )
@@ -1138,7 +1138,7 @@ def test_a_build_stopped_before_publication_leaves_the_current_revision(
 ):
     import shutil
 
-    from constellation.sequencing.transcriptome.atlas import revisions as R
+    from constellation.core import revisions as R
     from constellation.sequencing.transcriptome.cluster.denovo.em import atlas as A
 
     run_dir, base, b = atlas
@@ -1167,7 +1167,7 @@ def test_a_build_stopped_before_publication_leaves_the_current_revision(
 
 def test_two_builds_of_one_atlas_do_not_run_at_once(atlas, tmp_path):
     from constellation.core.locks import LockHeld, file_lock
-    from constellation.sequencing.transcriptome.atlas import revisions as R
+    from constellation.core import revisions as R
     from constellation.sequencing.transcriptome.cluster.denovo.em.atlas import (
         build_atlas,
     )
@@ -1852,7 +1852,7 @@ def test_a_resume_keeps_every_stage_an_interrupted_build_finished(run, tmp_path,
     monkeypatch.setattr(AB, "reduce_blocks", realigned)
     done = build_atlas(run_dir, atlas_dir, block_rows=16, resume=True)
     assert done.built and done.manifest.reused["support"].startswith("unfinished build")
-    from constellation.sequencing.transcriptome.atlas import revisions as R
+    from constellation.core import revisions as R
 
     assert not R.unfinished_builds(atlas_dir) and not (atlas_dir / R.WORK).exists()
 

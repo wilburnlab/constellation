@@ -46,6 +46,14 @@ class AtlasManifest(Manifest):
     rules: dict = field(default_factory=dict)
     error_model: dict = field(default_factory=dict)
     orf: dict = field(default_factory=dict)
+    #: How the last round's E-step chose (``em.atlas.estep_record``): its
+    #: ``round``, ``aligner``, ``round1_rule``, and ``runner_up_measured`` —
+    #: False where the round never measured who came second, so a read
+    #: without a runner-up is unknown there, not uncontested. Empty in a
+    #: revision from before it was recorded (read as unknown). A field added
+    #: with a default, so ``SCHEMA_VERSION`` stays 1 (``core.manifests``):
+    #: a bump would make every revision before it unreadable.
+    estep: dict = field(default_factory=dict)
     support_format: int = 0
     wire_version: int = 0
     #: Read counts by placement and role, from the store.

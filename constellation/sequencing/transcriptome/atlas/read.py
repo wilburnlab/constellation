@@ -22,7 +22,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
-from constellation.sequencing.transcriptome.atlas import revisions as R
+from constellation.core import revisions as R
 from constellation.sequencing.transcriptome.atlas.schemas import (
     EVIDENCE_ARCS_FILE,
     EVIDENCE_CLUSTERS_FILE,

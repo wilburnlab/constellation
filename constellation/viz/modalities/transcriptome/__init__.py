@@ -40,7 +40,6 @@ DOMAIN_IMPORTS = (
     ("constellation.sequencing.transcriptome.atlas.read", "atlas_support_tables"),
     ("constellation.sequencing.transcriptome.atlas.read", "find_in_atlas"),
     ("constellation.sequencing.transcriptome.atlas.read", "open_atlas"),
-    ("constellation.sequencing.transcriptome.atlas.revisions", "resolve_current"),
     ("constellation.sequencing.transcriptome.cluster.denovo.em.results", "ReplayError"),
     ("constellation.sequencing.transcriptome.cluster.denovo.em.results", "cluster_index"),
     ("constellation.sequencing.transcriptome.cluster.denovo.em.results", "find_clusters"),

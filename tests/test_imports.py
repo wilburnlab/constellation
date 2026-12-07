@@ -25,6 +25,7 @@ import constellation.core.io.text
 import constellation.core.ids
 import constellation.core.progress
 import constellation.core.manifests
+import constellation.core.revisions
 import constellation.core.stages
 import constellation.core.nn
 import constellation.core.optim
@@ -251,7 +252,6 @@ import constellation.sequencing.transcriptome
 import constellation.sequencing.transcriptome.atlas
 import constellation.sequencing.transcriptome.atlas.manifest
 import constellation.sequencing.transcriptome.atlas.read
-import constellation.sequencing.transcriptome.atlas.revisions
 import constellation.sequencing.transcriptome.atlas.schemas
 import constellation.sequencing.transcriptome.atlas.store
 import constellation.sequencing.transcriptome.atlas.wire

@@ -255,7 +255,7 @@ def _sample_names(demux_dir: Path | None) -> dict[int, str]:
 
 def _describe(src: TxSource) -> tuple[TxRun, list[str]]:
     from constellation.sequencing.transcriptome.atlas.read import atlas_info, open_atlas
-    from constellation.sequencing.transcriptome.atlas.revisions import resolve_current
+    from constellation.core.revisions import resolve_current
 
     warnings: list[str] = []
     run_dir: Path | None = None

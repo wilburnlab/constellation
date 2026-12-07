@@ -240,7 +240,7 @@ def atlas_revision(atlas_dir: Path) -> Path | None:
     """The revision directory an atlas source serves now: a pinned revision
     itself, else whatever ``CURRENT`` names (None when nothing is
     published)."""
-    from constellation.sequencing.transcriptome.atlas.revisions import resolve_current
+    from constellation.core.revisions import resolve_current
 
     atlas_dir = Path(atlas_dir)
     if (atlas_dir / "stages").is_dir() and (atlas_dir / "manifest.json").exists():

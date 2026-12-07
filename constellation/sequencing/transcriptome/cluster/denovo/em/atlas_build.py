@@ -145,31 +145,13 @@ def last_round(run_dir: Path) -> int:
     return int(rounds[-1])
 
 
-def recover_membership(run_dir: Path, round_index: int | None = None) -> pa.Table:
-    """``(read_row, cluster_id, role, source_node, parent_template_id)`` for
-    every member read, sorted by ``read_row``.
-
-    The last round's node membership carries ``read_row``; a node's row in
-    node order (``(parent_template_id, haplotype_id)`` ascending) gives its
-    id, ``template_id_for(r + 1, row)``, which ``cluster_nodes`` names as a
-    cluster's own node (``ROLE_OWN``), one the final merge absorbed
-    (``ROLE_ABSORBED``) or one the closing fold folded in (``ROLE_FOLDED``).
-    """
-    from constellation.sequencing.transcriptome.cluster.denovo.em.refine import (
-        template_id_for,
-    )
-    from constellation.sequencing.transcriptome.cluster.denovo.em.replay import (
-        cluster_node_map,
-        index_round,
-    )
+def _membership_nodes(rd: Path, index) -> tuple[pa.Table, np.ndarray]:
+    """Round ``rd``'s membership, and each row's node, as its row in node
+    order (``(parent_template_id, haplotype_id)`` ascending)."""
     from constellation.sequencing.transcriptome.cluster.denovo.em.round_io import (
         read_round_membership,
     )
 
-    run_dir = Path(run_dir)
-    r = last_round(run_dir) if round_index is None else int(round_index)
-    rd = run_dir / "rounds" / f"r{r:02d}"
-    index = index_round(rd)
     if index.node_hap.size and int(index.node_hap.max()) >= 1 << 16:
         raise AtlasBuildError("a haplotype id over 2**16; widen the packed node key")
     node_keys = (index.node_parent << 16) | index.node_hap
@@ -178,13 +160,26 @@ def recover_membership(run_dir: Path, round_index: int | None = None) -> pa.Tabl
     m_hap = mem.column("haplotype_id").to_numpy().astype(np.int64)
     m_keys = (m_parent << 16) | m_hap
     node_row = np.searchsorted(node_keys, m_keys)
-    if node_keys.size == 0 or not np.array_equal(
-        node_keys[np.minimum(node_row, node_keys.size - 1)], m_keys
+    if m_keys.size and (
+        node_keys.size == 0
+        or not np.array_equal(
+            node_keys[np.minimum(node_row, node_keys.size - 1)], m_keys
+        )
     ):
         raise AtlasBuildError(
-            f"{rd.name}: a membership row names a node the round did not emit"
+            f"{Path(rd).name}: a membership row names a node the round did not emit"
         )
-    node_tid = template_id_for(r + 1, node_row).astype(np.int64)
+    return mem, node_row
+
+
+def node_clusters(run_dir: Path) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Every round node a final cluster names, by node template id
+    (ascending): the cluster, and how the node is the cluster's — its own
+    (``ROLE_OWN``), absorbed by the final merge (``ROLE_ABSORBED``) or folded
+    in by the closing fold (``ROLE_FOLDED``), as ``cluster_nodes`` says."""
+    from constellation.sequencing.transcriptome.cluster.denovo.em.replay import (
+        cluster_node_map,
+    )
 
     cn = cluster_node_map(run_dir)
     cid_all = cn.column("cluster_id").to_numpy().astype(np.int64)
@@ -212,10 +207,87 @@ def recover_membership(run_dir: Path, round_index: int | None = None) -> pa.Tabl
     )
     if np.any(np.diff(tid) == 0):
         raise AtlasBuildError("a round node belongs to two clusters")
-    at = np.minimum(np.searchsorted(tid, node_tid), max(tid.size - 1, 0))
-    found = tid.size > 0 and (tid[at] == node_tid)
+    return tid, cid, role
+
+
+def _lookup(sorted_ids: np.ndarray, ids: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Where each of ``ids`` sits in ``sorted_ids``, and whether it is there."""
+    at = np.minimum(np.searchsorted(sorted_ids, ids), max(sorted_ids.size - 1, 0))
+    found = sorted_ids[at] == ids if sorted_ids.size else np.zeros(ids.size, dtype=bool)
+    return at, found
+
+
+def round_nodes(run_dir: Path, round_index: int | None = None) -> pa.Table:
+    """``ATLAS_NODE_TABLE``: every node of the run's last round, in node
+    order (its ``node_template_id``, ``template_id_for(r + 1, row)``,
+    ascending), with its parent template, its haplotype, the reads its
+    membership holds, and the final cluster it ended in and how (own,
+    absorbed, folded; null for a node no final cluster names). A read's
+    runner-up template is a round-r template: its clusters are the rows of
+    its ``parent_template_id`` here (review of 2026-12-07, P3)."""
+    from constellation.sequencing.transcriptome.atlas.schemas import ATLAS_NODE_TABLE
+    from constellation.sequencing.transcriptome.cluster.denovo.em.refine import (
+        template_id_for,
+    )
+    from constellation.sequencing.transcriptome.cluster.denovo.em.replay import (
+        index_round,
+    )
+
+    run_dir = Path(run_dir)
+    r = last_round(run_dir) if round_index is None else int(round_index)
+    rd = run_dir / "rounds" / f"r{r:02d}"
+    index = index_round(rd)
+    n = int(index.node_parent.size)
+    _mem, node_row = _membership_nodes(rd, index)
+    node_tid = template_id_for(r + 1, np.arange(n, dtype=np.int64)).astype(np.int64)
+    tid, cid, role = node_clusters(run_dir)
+    at, found = _lookup(tid, node_tid)
+    return pa.table(
+        {
+            "node_template_id": pa.array(node_tid),
+            "parent_template_id": pa.array(index.node_parent.astype(np.int64)),
+            "haplotype_id": pa.array(index.node_hap.astype(np.int32)),
+            "n_reads": pa.array(np.bincount(node_row, minlength=n).astype(np.int32)),
+            "cluster_id": pa.array(
+                cid[at] if tid.size else np.zeros(n, np.int64), mask=~found
+            ),
+            "role": pa.array(
+                role[at] if tid.size else np.zeros(n, np.int8), mask=~found
+            ),
+        },
+        schema=ATLAS_NODE_TABLE,
+    )
+
+
+def recover_membership(run_dir: Path, round_index: int | None = None) -> pa.Table:
+    """``(read_row, cluster_id, role, source_node, parent_template_id)`` for
+    every member read, sorted by ``read_row``.
+
+    The last round's node membership carries ``read_row``; a node's row in
+    node order (``(parent_template_id, haplotype_id)`` ascending) gives its
+    id, ``template_id_for(r + 1, row)``, which ``cluster_nodes`` names as a
+    cluster's own node (``ROLE_OWN``), one the final merge absorbed
+    (``ROLE_ABSORBED``) or one the closing fold folded in (``ROLE_FOLDED``).
+    """
+    from constellation.sequencing.transcriptome.cluster.denovo.em.refine import (
+        template_id_for,
+    )
+    from constellation.sequencing.transcriptome.cluster.denovo.em.replay import (
+        index_round,
+    )
+
+    run_dir = Path(run_dir)
+    r = last_round(run_dir) if round_index is None else int(round_index)
+    rd = run_dir / "rounds" / f"r{r:02d}"
+    index = index_round(rd)
+    mem, node_row = _membership_nodes(rd, index)
+    m_parent = mem.column("parent_template_id").to_numpy().astype(np.int64)
+    node_tid = template_id_for(r + 1, node_row).astype(np.int64)
+
+    tid, cid, role = node_clusters(run_dir)
+    at, found = _lookup(tid, node_tid)
     if not np.all(found):
-        n = int((~np.asarray(found)).sum()) if tid.size else node_tid.size
+        n = int((~np.asarray(found)).sum())
         raise AtlasBuildError(
             f"{n} member rows sit in round nodes no final cluster names "
             f"(cluster_nodes.parquet)"

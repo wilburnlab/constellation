@@ -6,6 +6,11 @@ P1 (D1-D4): nothing removed that the atlas did not make.
 P2 (W2-W4, R1-R6): what a build reads, keeps and reuses. The failure-
 injection tests (a kill in the alignment, the reduction or the evidence
 gather) also pass on the code before: they hold what resuming must keep.
+P3 (W1, W5, C6): evidence on the right columns.
+P4 (§3's P1-P3, the tests named ``plan_p*``): what PR2 needs of the atlas —
+stage records with paths and dependencies, stages another program added
+carried or dropped by name, every last-round node, the E-step's record.
+``core.revisions`` itself is tested in ``test_core_revisions.py``.
 """
 
 from __future__ import annotations
@@ -27,7 +32,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 
 from _atlas_fixtures import atlas_run  # noqa: E402
 
-from constellation.sequencing.transcriptome.atlas import revisions as R  # noqa: E402
+from constellation.core import revisions as R  # noqa: E402
 
 
 def _publish(
@@ -1332,3 +1337,227 @@ def test_p3_the_evidence_carries_its_provenance(run, tmp_path):
         assert cols.column(name).null_count == 0, name
     if arcs.num_rows:
         assert arcs.column("u_template_col").null_count < arcs.num_rows
+
+
+# ── P4: what PR2 needs of the atlas (§3, P1-P3) ──────────────────────
+
+
+def _foreign(tmp_path: Path, name: str, key: str, depends: dict):
+    from constellation.core.revisions import NewStage
+
+    source = tmp_path / f"staging-{name}-{key}"
+    (source / name).mkdir(parents=True)
+    (source / name / "rows.json").write_text(json.dumps({"stage": name}))
+    return NewStage(key=key, source=source, paths=(name,), depends=depends)
+
+
+def test_plan_p2_stage_records_name_their_paths_and_dependencies(run, tmp_path):
+    from constellation.sequencing.transcriptome.cluster.denovo.em.atlas import (
+        STAGE_PATHS,
+    )
+
+    _demux, run_dir = run
+    b = _build(run_dir, tmp_path / "atlas", demux_dir=_samples(tmp_path))
+    keys = b.manifest.stages
+    assert set(keys) == {"support", "evidence", "tables", "fasta", "samples"}
+    want = {
+        "support": {},
+        "evidence": {"support": keys["support"]},
+        "tables": {"support": keys["support"], "evidence": keys["evidence"]},
+        "fasta": {},
+        "samples": {},
+    }
+    for name, depends in want.items():
+        record = R.stage_record(b.revision_dir, name)
+        assert record["paths"] == list(STAGE_PATHS[name]), name
+        assert record["depends"] == depends, name
+        assert record["key"] == keys[name]
+
+
+def test_plan_p2_a_foreign_stage_is_carried_through_an_evidence_rebuild_and_dropped_by_name_when_tables_change(
+    run, tmp_path, monkeypatch
+):
+    from constellation.sequencing.transcriptome.atlas.derive import derive_atlas
+    from constellation.sequencing.transcriptome.cluster.denovo.em import (
+        atlas_evidence,
+    )
+
+    _demux, run_dir = run
+    atlas = tmp_path / "atlas"
+    first = _build(run_dir, atlas)
+    keys = first.manifest.stages
+    d = derive_atlas(
+        atlas,
+        {
+            # Sequence-keyed results: they read the store's clusters only.
+            "annotation": _foreign(
+                tmp_path, "annotation", "a1", {"support": keys["support"]}
+            ),
+            # Layers read the tables (nodes, edges).
+            "layers": _foreign(tmp_path, "layers", "l1", {"tables": keys["tables"]}),
+        },
+    )
+    assert R.current_revision(atlas) == d.revision
+    derived = R.revision_dir(atlas, d.revision)
+    from constellation.core.manifests import read_manifest
+    from constellation.sequencing.transcriptome.atlas.manifest import AtlasManifest
+
+    m = read_manifest(derived, AtlasManifest)
+    assert m.revision == d.revision
+    assert m.contents[-2:] == ["annotation", "layers"]
+    assert m.stages == {**keys, "annotation": "a1", "layers": "l1"}
+    assert m.reused["support"] == first.revision and m.n_reads == first.manifest.n_reads
+
+    # Nothing changed: the derived revision is up to date, foreign stages and all.
+    same = _build(run_dir, atlas)
+    assert not same.built and same.revision == d.revision
+
+    # A new evidence version: evidence and tables are rebuilt, the support kept.
+    monkeypatch.setattr(atlas_evidence, "EVIDENCE_VERSION", 99)
+    second = _build(run_dir, atlas)
+    assert second.built and second.manifest.reused["support"] == d.revision
+    assert "annotation" in second.manifest.contents
+    assert "layers" not in second.manifest.contents
+    assert "annotation" not in second.manifest.notes
+    note = second.manifest.notes["layers"]
+    assert note.startswith("dropped:") and "tables, which changed" in note
+    assert second.report["notes"]["layers"] == note
+    rev = second.revision_dir
+    assert not (rev / "layers").exists()
+    a, b = derived / "annotation" / "rows.json", rev / "annotation" / "rows.json"
+    assert a.stat().st_ino == b.stat().st_ino
+    record = R.stage_record(rev, "annotation")
+    assert record["reused_from"] == d.revision
+    assert record["depends"] == {"support": keys["support"]}
+    assert second.manifest.stages["annotation"] == "a1"
+    assert second.manifest.reused["annotation"] == d.revision
+    # The revision it was carried from is untouched.
+    assert (derived / "layers" / "rows.json").is_file()
+
+
+def test_plan_p2_a_revision_without_a_carried_stage_is_not_adopted(run, tmp_path):
+    from constellation.sequencing.transcriptome.atlas.derive import derive_atlas
+
+    _demux, run_dir = run
+    atlas = tmp_path / "atlas"
+    first = _build(run_dir, atlas)
+    d = derive_atlas(
+        atlas,
+        {
+            "annotation": _foreign(
+                tmp_path,
+                "annotation",
+                "a1",
+                {"support": first.manifest.stages["support"]},
+            )
+        },
+    )
+    run2 = _changed_tables(run_dir, tmp_path / "run2")
+    second = _build(run2, atlas)
+    assert second.built and "annotation" in second.manifest.contents
+    # Back to the first tables. The derived revision, which held them with
+    # the annotation, is gone; the first holds them without it.
+    shutil.rmtree(R.revision_dir(atlas, d.revision))
+    third = _build(run_dir, atlas)
+    assert third.revision != first.revision
+    assert third.built and "annotation" in third.manifest.contents
+    assert third.manifest.reused["annotation"] == second.revision
+    assert third.manifest.reused["tables"] == first.revision
+
+
+def test_plan_p3_nodes_hold_every_last_round_node_and_where_it_ended(run, tmp_path):
+    from constellation.sequencing.transcriptome.atlas.schemas import ATLAS_NODE_TABLE
+    from constellation.sequencing.transcriptome.atlas.store import SupportStore
+    from constellation.sequencing.transcriptome.atlas.wire import (
+        ROLE_ABSORBED,
+        ROLE_OWN,
+    )
+    from constellation.sequencing.transcriptome.cluster.denovo.em.refine import (
+        template_id_for,
+    )
+    from constellation.sequencing.transcriptome.cluster.denovo.em.replay import (
+        cluster_node_map,
+        index_round,
+    )
+
+    _demux, run_dir = run
+    b = _build(run_dir, tmp_path / "atlas", evidence=False, fasta=False)
+    assert b.report["tables"]["n_nodes"] > 0
+    nodes = pq.read_table(b.revision_dir / "tables" / "nodes.parquet")
+    assert nodes.schema.equals(ATLAS_NODE_TABLE, check_metadata=False)
+    r = b.manifest.round
+    index = index_round(run_dir / "rounds" / f"r{r:02d}")
+    n = index.node_parent.size
+    tid = nodes.column("node_template_id").to_numpy()
+    assert np.array_equal(tid, template_id_for(r + 1, np.arange(n)))
+    assert np.array_equal(
+        nodes.column("parent_template_id").to_numpy(), index.node_parent
+    )
+    assert np.array_equal(nodes.column("haplotype_id").to_numpy(), index.node_hap)
+    assert int(pc.sum(nodes.column("n_reads")).as_py()) == b.manifest.n_reads
+
+    # Every node a final cluster names is in it, under that cluster and role.
+    cn = cluster_node_map(run_dir)
+    row = {int(t): i for i, t in enumerate(tid.tolist())}
+    cluster = nodes.column("cluster_id").to_pylist()
+    role = nodes.column("role").to_pylist()
+    absorbed = []
+    for c, own, ab in zip(
+        cn.column("cluster_id").to_pylist(),
+        cn.column("node_template_id").to_pylist(),
+        cn.column("absorbed_node_template_ids").to_pylist(),
+    ):
+        assert (cluster[row[own]], role[row[own]]) == (c, ROLE_OWN)
+        for a in ab or []:
+            assert (cluster[row[a]], role[row[a]]) == (c, ROLE_ABSORBED)
+            absorbed.append((a, c))
+    # The fixture's final merge absorbed a node: its parent template — a
+    # runner-up a read may name — projects onto the cluster that absorbed it.
+    assert absorbed
+    parent = nodes.column("parent_template_id").to_pylist()
+    for a, c in absorbed:
+        p = parent[row[a]]
+        assert p == int(index.node_parent[row[a]])
+        ended = {cluster[i] for i in range(n) if parent[i] == p}
+        assert c in ended
+
+    # And every read of the store sits in a node that says the same.
+    reads = SupportStore.open(b.revision_dir / "support").reads
+    for src, c, ro in zip(
+        reads.column("source_node").to_pylist(),
+        reads.column("cluster_id").to_pylist(),
+        reads.column("role").to_pylist(),
+    ):
+        assert (cluster[row[src]], role[row[src]]) == (c, ro)
+
+
+def test_plan_p3_the_manifest_records_how_the_e_step_chose(run, tmp_path):
+    from constellation.core.manifests import read_manifest
+    from constellation.sequencing.transcriptome.atlas.manifest import AtlasManifest
+    from constellation.sequencing.transcriptome.cluster.denovo.em.round_io import (
+        round_runner_up_measured,
+    )
+
+    _demux, run_dir = run
+    b = _build(run_dir, tmp_path / "atlas", evidence=False, fasta=False)
+    r = b.manifest.round
+    stamp = json.loads((run_dir / "rounds" / "estep.json").read_text())
+    want = {
+        "round": r,
+        "aligner": "native",
+        "round1_rule": stamp["round1_rule"],
+        "runner_up_measured": round_runner_up_measured(
+            run_dir / "rounds" / f"r{r:02d}"
+        ),
+    }
+    assert b.manifest.estep == want
+    assert read_manifest(b.revision_dir, AtlasManifest).estep == want
+    # The fixture's one round is ORF-seeded under the two-pass lazy walk,
+    # which never measures who came second: unknown, not uncontested.
+    assert r == 1 and want["runner_up_measured"] is False
+    # A revision from before the record reads as empty (unknown).
+    path = b.revision_dir / "manifest.json"
+    raw = json.loads(path.read_text())
+    del raw["estep"]
+    path.write_text(json.dumps(raw))
+    assert read_manifest(b.revision_dir, AtlasManifest).estep == {}

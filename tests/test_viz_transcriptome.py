@@ -524,7 +524,7 @@ def test_a_source_the_run_cannot_serve_says_what_would(client, run_dir, with_atl
 
 
 def test_an_atlas_without_its_run_serves_explore_alone(client, with_atlas, tmp_path) -> None:
-    from constellation.sequencing.transcriptome.atlas import revisions as R
+    from constellation.core import revisions as R
 
     alone = tmp_path / "atlas"
     shutil.copytree(with_atlas / "atlas", alone, symlinks=True)
@@ -553,7 +553,7 @@ def test_an_atlas_without_its_run_serves_explore_alone(client, with_atlas, tmp_p
 
 
 def test_a_newly_published_revision_is_served_on_the_next_request(client, with_atlas, tmp_path) -> None:
-    from constellation.sequencing.transcriptome.atlas import revisions as R
+    from constellation.core import revisions as R
     from constellation.sequencing.transcriptome.cluster.denovo.em.atlas import build_atlas
 
     copy = tmp_path / "em"
@@ -588,7 +588,7 @@ def test_a_views_tables_are_of_the_revision_its_summary_named(client, with_atlas
     """A revision published between a view's requests must not mix into it:
     the tables are pinned to the summary's revision, and a revision pruned
     since is a 404, never another revision's tables."""
-    from constellation.sequencing.transcriptome.atlas import revisions as R
+    from constellation.core import revisions as R
     from constellation.sequencing.transcriptome.cluster.denovo.em.atlas import build_atlas
 
     copy = tmp_path / "em"

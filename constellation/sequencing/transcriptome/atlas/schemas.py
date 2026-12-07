@@ -193,6 +193,29 @@ ATLAS_SEQUENCE_TABLE = pa.schema(
     metadata={b"schema_name": b"AtlasSequenceTable"},
 )
 
+#: ``tables/nodes.parquet``: every node of the run's last round (r), sorted
+#: by ``node_template_id`` (its id as a round r + 1 template, so node order).
+#: A round-r template's nodes are its rows by ``parent_template_id``, and each
+#: says the final cluster it ended in: so a read's runner-up template (a
+#: round-r template) projects onto clusters through here, even where the
+#: runner-up's node was absorbed into another template's survivor.
+ATLAS_NODE_TABLE = pa.schema(
+    [
+        pa.field("node_template_id", pa.int64(), nullable=False),
+        pa.field("parent_template_id", pa.int64(), nullable=False),
+        pa.field("haplotype_id", pa.int32(), nullable=False),
+        # Rows of the round's node membership: every read assigned to the
+        # node, sampled or not.
+        pa.field("n_reads", pa.int32(), nullable=False),
+        # The final cluster it ended in; null where no final cluster names it.
+        pa.field("cluster_id", pa.int64(), nullable=True),
+        # wire.ROLE_*: the cluster's own node, absorbed by the final merge,
+        # folded by the closing fold; null with cluster_id.
+        pa.field("role", pa.int8(), nullable=True),
+    ],
+    metadata={b"schema_name": b"AtlasNodeTable"},
+)
+
 #: ``evidence/``: the M-step's evidence for each final cluster (C6). It
 #: describes the PARENT template's sample in its last round — siblings
 #: included, capped at ``n_members_used`` — not the cluster's own reads, and
@@ -310,6 +333,7 @@ for _name, _schema in (
     ("AtlasEvidenceClusterTable", ATLAS_EVIDENCE_CLUSTER_TABLE),
     ("AtlasIndexTable", ATLAS_INDEX_TABLE),
     ("AtlasSequenceTable", ATLAS_SEQUENCE_TABLE),
+    ("AtlasNodeTable", ATLAS_NODE_TABLE),
     ("AtlasReadTable", ATLAS_READ_TABLE),
     ("AtlasReadOffsets", ATLAS_READ_OFFSETS),
     ("AtlasDepartureTable", ATLAS_DEPARTURE_TABLE),
@@ -331,6 +355,7 @@ __all__ = [
     "MAP_STATUSES",
     "ATLAS_DEPARTURE_TABLE",
     "ATLAS_INDEX_TABLE",
+    "ATLAS_NODE_TABLE",
     "ATLAS_SEQUENCE_TABLE",
     "ATLAS_INSERTION_TABLE",
     "ATLAS_READ_INDEX",
