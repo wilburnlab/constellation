@@ -1358,16 +1358,18 @@ def test_a_rebuilt_survivors_evidence_is_composed_through_an_alignment():
         map_evidence,
     )
 
-    # A node of frame columns 0..9 with a gap at frame column 4 and its last
-    # frame column beyond its span, [1, 9); the rebuilt cluster carries one
-    # more base after its second column.
-    node_consensus = "TACGTACGTT"
+    # A node of frame columns 0..9 (after 12 bases the frame does not
+    # reach) with a gap at frame column 4 and its last frame column beyond
+    # its span, [0, 21); the rebuilt cluster carries one more base inside
+    # (a base two columns from an end is clipped by the aligner's score
+    # trim, which leaves it outside rather than misplaced).
+    node_consensus = "GATTACAGGCTC" + "TACGTACGTT"
     cres = SimpleNamespace(
-        cons_of_frame=np.array([0, 1, 2, 3, -1, 4, 5, 6, 7, 9]),
+        cons_of_frame=np.array([12, 13, 14, 15, -1, 16, 17, 18, 19, 21]),
         consensus=node_consensus,
     )
-    lo, hi = 1, 9
-    rebuilt = node_consensus[1:3] + "G" + node_consensus[3:9]
+    lo, hi = 0, 21
+    rebuilt = node_consensus[:15] + "G" + node_consensus[15:21]
     cols = pa.table(
         {
             "frame_col": pa.array([2, 4, 6, 9], pa.int32()),
@@ -1412,7 +1414,7 @@ def test_a_rebuilt_survivors_evidence_is_composed_through_an_alignment():
         template_sequence=None,
     )
     assert how == "replay"
-    assert same.column("col").to_pylist() == [1, None, 4, None]
+    assert same.column("col").to_pylist() == [14, None, 17, None]
     assert same.column("status").to_pylist() == [
         "mapped",
         "insertion",
@@ -1427,10 +1429,13 @@ def test_a_rebuilt_survivors_evidence_is_composed_through_an_alignment():
         template_sequence=None,
     )
     assert how == "replay+aligned"
-    assert got.column("col").to_pylist() == [1, None, 5, None]
-    assert got_arcs.column("u_col").to_pylist() == [1] and got_arcs.column(
+    assert got.column("col").to_pylist() == [14, None, 18, None]
+    assert got_arcs.column("u_col").to_pylist() == [14] and got_arcs.column(
         "v_col"
-    ).to_pylist() == [5]
+    ).to_pylist() == [18]
+    # The template's columns ride on the arcs.
+    assert got_arcs.column("u_template_col").to_pylist() == [2]
+    assert got_arcs.column("v_template_col").to_pylist() == [5]
 
 
 # ── P7: the read API ──────────────────────────────────────────────────

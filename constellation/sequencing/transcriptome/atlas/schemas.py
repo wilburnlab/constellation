@@ -237,6 +237,13 @@ ATLAS_EVIDENCE_COLUMN_TABLE = pa.schema(
         pa.field("signature", pa.int32(), nullable=False),
         pa.field("signature_kind", pa.string(), nullable=True),
         pa.field("resolving", pa.bool_(), nullable=True),
+        # Provenance from the round's record (null in a round from before
+        # it): the weight of read spans starting or ending at the column,
+        # what the error model expected there, and whether the column was
+        # inside the co-occurrence budget.
+        pa.field("boundary_mass", pa.float64(), nullable=True),
+        pa.field("boundary_expected", pa.float64(), nullable=True),
+        pa.field("budget_kept", pa.bool_(), nullable=True),
     ],
     metadata={b"schema_name": b"AtlasEvidenceColumnTable"},
 )
@@ -250,6 +257,10 @@ ATLAS_EVIDENCE_ARC_TABLE = pa.schema(
         pa.field("v_status", pa.string(), nullable=False),
         pa.field("u_frame_col", pa.int32(), nullable=False),
         pa.field("v_frame_col", pa.int32(), nullable=False),
+        # The template's columns at the two ends (null where the columns
+        # table holds no such candidate).
+        pa.field("u_template_col", pa.int32(), nullable=True),
+        pa.field("v_template_col", pa.int32(), nullable=True),
         pa.field("self_edge", pa.bool_(), nullable=False),
         pa.field("n11", pa.int64(), nullable=False),
         pa.field("n", pa.int64(), nullable=False),
@@ -274,8 +285,13 @@ ATLAS_EVIDENCE_CLUSTER_TABLE = pa.schema(
         pa.field("n_assigned", pa.int64(), nullable=False),
         pa.field("n_members_used", pa.int32(), nullable=False),
         pa.field("subsample_fraction", pa.float32(), nullable=False),
-        # True: the replay matched the round's record; False: it did not
-        # (``detail`` says how) and the mapping is ``aligned``.
+        # True: the replay made this cluster's node as the round did (nodes,
+        # membership, record and evidence; floats within FLOAT_RTOL, or
+        # beyond it and nothing else, when ``detail`` starts
+        # ``float_drift``), and the mapping is the node's own: ``replay``,
+        # or ``replay+aligned`` onto a consensus rebuilt from it. False: it
+        # did not (``detail`` says how) and the template is aligned to the
+        # consensus (``aligned``). The values are always the round's.
         pa.field("replay_verified", pa.bool_(), nullable=False),
         pa.field("mapping", pa.string(), nullable=False),
         pa.field("detail", pa.string(), nullable=True),

@@ -50,7 +50,9 @@ from constellation.sequencing.transcriptome.cluster.denovo.em.atlas_build import
 )
 
 #: Bump when what the evidence stage writes, or how it maps, changes.
-EVIDENCE_VERSION = 1
+#: 2: columns mapped by the anchored aligner (W1), the round's own values
+#: kept (W5), a float-drift replay's own mapping, provenance per record.
+EVIDENCE_VERSION = 2
 #: Bytes of an assignment row's worker columns (a CIGAR is most of it), for
 #: sizing the sort's buckets.
 ASSIGNMENT_ROW_BYTES = 400
@@ -77,22 +79,42 @@ _EMPTY_COVARIANCE = pa.schema(
 
 
 def col_map(query: str, ref: str) -> np.ndarray:
-    """Per column of ``ref``, the column of ``query`` it aligns to (global,
-    edlib), or -1 where ``query`` lacks it."""
-    from constellation.sequencing.align.pairwise import pairwise_align
+    """Per column of ``ref``, the column of ``query`` it aligns to, or -1
+    where ``query`` lacks it.
+
+    The E-step's anchored aligner (``realign.align_finalist``), the shorter
+    sequence placed infix into the longer, anchor-trimmed and its ends
+    re-extended and score-trimmed: a consensus covering part of its template
+    lands on its own span. A global unit-cost alignment spread matches into
+    the overhangs and put the columns near a node's ends in the wrong place
+    (review of 2026-12-07, W1)."""
     from constellation.sequencing.transcriptome.cluster.denovo._cigar import parse_cigar
+    from constellation.sequencing.transcriptome.cluster.denovo.em.realign import (
+        align_finalist,
+    )
 
     out = np.full(len(ref), -1, dtype=np.int64)
     if not query or not ref:
         return out
-    res = pairwise_align(query, ref, mode="global", return_cigar=True)
-    q = t = 0
-    for n, op in parse_cigar(res.cigar):
+    swap = len(query) > len(ref)
+    short, long_ = (ref, query) if swap else (query, ref)
+    hit = align_finalist(
+        short, long_, q_start=0, q_end=len(short), t_start=0, t_end=len(long_)
+    )
+    if hit is None:
+        return out
+    q, t = hit.q_start, hit.t_start
+    for n, op in parse_cigar(hit.cigar):
         if op in "=XM":
-            out[t : t + n] = np.arange(q, q + n)
+            s_cols = np.arange(q, q + n)
+            l_cols = np.arange(t, t + n)
+            if swap:  # short is ref, long is query
+                out[s_cols] = l_cols
+            else:
+                out[l_cols] = s_cols
             q += n
             t += n
-        elif op == "D":  # the ref's columns, absent from the query
+        elif op == "D":  # the long sequence's columns, absent from the short
             t += n
         elif op == "I":
             q += n
@@ -132,6 +154,11 @@ def map_evidence(
     tc = columns.column("template_col").to_numpy(zero_copy_only=False).astype(np.int64)
     u = arcs.column("u_frame_col").to_numpy(zero_copy_only=False).astype(np.int64)
     v = arcs.column("v_frame_col").to_numpy(zero_copy_only=False).astype(np.int64)
+    # An arc's ends are candidate columns: their template columns are the
+    # columns table's.
+    t_of = dict(zip(fc.tolist(), tc.tolist()))
+    u_t = np.array([t_of.get(int(x), -1) for x in u], np.int64)
+    v_t = np.array([t_of.get(int(x), -1) for x in v], np.int64)
     if child is not None:
         cres, lo, hi = child
         node = str(cres.consensus)[lo:hi]
@@ -160,15 +187,8 @@ def map_evidence(
             return np.where(ok, m[np.clip(t, 0, max(m.size - 1, 0))], -1), t < 0
 
         col, ins = by_template(tc)
-        # An arc's ends are candidate columns: their template columns are the
-        # columns table's.
-        t_of = dict(zip(fc.tolist(), tc.tolist()))
-        u_col, u_ins = by_template(
-            np.array([t_of.get(int(x), -1) for x in u], np.int64)
-        )
-        v_col, v_ins = by_template(
-            np.array([t_of.get(int(x), -1) for x in v], np.int64)
-        )
+        u_col, u_ins = by_template(u_t)
+        v_col, v_ins = by_template(v_t)
 
     def opt(c: np.ndarray) -> pa.Array:
         return pa.array(c.astype(np.int32), mask=c < 0)
@@ -203,6 +223,8 @@ def map_evidence(
             "v_status": pa.array(_statuses(v_col, v_ins), pa.string()),
             "u_frame_col": arcs.column("u_frame_col").cast(pa.int32()),
             "v_frame_col": arcs.column("v_frame_col").cast(pa.int32()),
+            "u_template_col": opt(u_t),
+            "v_template_col": opt(v_t),
             "self_edge": arcs.column("self_edge").cast(pa.bool_()),
             "n11": arcs.column("n11").cast(pa.int64()),
             "n": arcs.column("n").cast(pa.int64()),
@@ -530,10 +552,15 @@ def replay_unit(
     table = _sorted_table(assignments)
 
     col_parts, arc_parts, cl_rows = [], [], []
-    counts = {"verified": 0, "unverified": 0, "raised": 0}
+    counts = {"verified": 0, "float_drift": 0, "unverified": 0, "raised": 0}
+    unit_cols = index.unit_table("columns", unit)
+    unit_cov = index.unit_table("covariance", unit)
     for t in templates:
         tid, row = int(t["template_id"]), int(t["template_row"])
-        result, verified, detail = None, False, None
+        # Matched: the replay made the round's nodes, membership, record and
+        # evidence (floats within FLOAT_RTOL, or beyond it and nothing else),
+        # so its own frame-to-consensus mapping is the round's.
+        result, matched, detail = None, False, None
         try:
             rows = table.slice(
                 int(t["lo"]), int(t["hi"]) - int(t["lo"])
@@ -548,37 +575,46 @@ def replay_unit(
                 evidence="full",
                 on_error="raise",
             )
-            mismatch = verify_result(index, tid, result, [])
-            verified = not mismatch
-            detail = "; ".join(mismatch[:3]) if mismatch else None
-            counts["verified" if verified else "unverified"] += 1
+            notes: list[str] = []
+            mismatch = verify_result(index, tid, result, notes)
+            if not mismatch:
+                matched = True
+                detail = notes[0] if notes else None
+                counts["verified"] += 1
+            elif not verify_result(index, tid, result, [], float_rtol=math.inf):
+                matched = True
+                detail = "float_drift: " + "; ".join(mismatch[:3])
+                counts["float_drift"] += 1
+            else:
+                detail = "; ".join(mismatch[:3])
+                counts["unverified"] += 1
         except Exception as exc:  # a failed replay falls back; the record says why
             detail = f"{type(exc).__name__}: {exc}"[:500]
             counts["raised"] += 1
         children = {}
-        if verified and result is not None and result.internals is not None:
+        if matched and result is not None and result.internals is not None:
             children = {
                 int(h): (cres, int(lo), int(hi))
                 for h, cres, lo, hi in result.internals.children
             }
-            ev_cols = result.evidence["columns"]
-            ev_arcs = result.evidence["covariance"]
-        else:
-            unit_cols = index.unit_table("columns", unit)
-            unit_cov = index.unit_table("covariance", unit)
-            ev_cols = unit_cols.filter(pc.equal(unit_cols.column("template_id"), tid))
-            ev_arcs = (
-                unit_cov.filter(pc.equal(unit_cov.column("template_id"), tid))
-                if unit_cov is not None
-                else _EMPTY_COVARIANCE
-            )
+        # The values are the round's, never the replay's recomputed ones (W5).
+        ev_cols = unit_cols.filter(pc.equal(unit_cols.column("template_id"), tid))
+        ev_arcs = (
+            unit_cov.filter(pc.equal(unit_cov.column("template_id"), tid))
+            if unit_cov is not None
+            else _EMPTY_COVARIANCE
+        )
         template_seq = None
         for c in t["clusters"]:
             child = children.get(int(c["haplotype_id"]))
             c_detail = detail
             if child is None:
-                if children:
-                    c_detail = f"no node {c['haplotype_id']} in the replay"
+                if matched:
+                    c_detail = (
+                        f"no node {c['haplotype_id']} in the replay"
+                        if children
+                        else "the replay kept no node mapping (the kernel fell back)"
+                    )
                 if template_seq is None:
                     template_seq = store.sequence(row)
             cols, arcs, mapping = map_evidence(
@@ -608,7 +644,7 @@ def replay_unit(
                     "n_assigned": int(t["n_assigned"]),
                     "n_members_used": int(t["n_members_used"]),
                     "subsample_fraction": float(t["subsample_fraction"]),
-                    "replay_verified": bool(verified),
+                    "replay_verified": child is not None,
                     "mapping": mapping,
                     "detail": c_detail,
                     "n_columns": cols.num_rows,
@@ -711,7 +747,7 @@ def build_evidence(
         ((str(run_dir), r, u, str(sorted_path), ts, str(unit_dir), key), {})
         for u, ts in sorted(per_unit.items())
     ]
-    counts = {"verified": 0, "unverified": 0, "raised": 0}
+    counts = {"verified": 0, "float_drift": 0, "unverified": 0, "raised": 0}
     for n, got in enumerate(imap_fork(replay_unit, calls, threads)):
         for k_, v in got["counts"].items():
             counts[k_] += int(v)

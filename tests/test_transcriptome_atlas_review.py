@@ -19,6 +19,7 @@ from pathlib import Path
 
 import numpy as np
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
 import pytest
 
@@ -1116,3 +1117,218 @@ def test_r6_the_round_is_the_one_the_final_clusters_came_from(run, tmp_path):
     later.mkdir()
     (later / "_SUCCESS").touch()  # a later round, finished without a final stage
     assert last_round(run2) == r
+
+
+# ── P3: evidence on the right columns ────────────────────────────────
+
+
+def _seq(rng, n: int) -> str:
+    return "".join(rng.choice(list("ACGT"), n))
+
+
+def _substitute(rng, s: str, n: int, lo: int, hi: int) -> str:
+    out = list(s)
+    for i in rng.choice(np.arange(lo, hi), n, replace=False):
+        out[i] = {"A": "C", "C": "G", "G": "T", "T": "A"}[out[i]]
+    return "".join(out)
+
+
+def _evidence_tables(template_cols, arc_pairs):
+    n = len(template_cols)
+    cols = pa.table(
+        {
+            "frame_col": pa.array(list(range(n)), pa.int32()),
+            "template_col": pa.array(template_cols, pa.int32()),
+            "kept": pa.array([True] * n),
+        }
+    )
+    arcs = pa.table(
+        {
+            "u_frame_col": pa.array([u for u, _ in arc_pairs], pa.int32()),
+            "v_frame_col": pa.array([v for _, v in arc_pairs], pa.int32()),
+            "self_edge": [False] * len(arc_pairs),
+            "n11": [3] * len(arc_pairs),
+            "n": [9] * len(arc_pairs),
+            "phi": [0.9] * len(arc_pairs),
+            "log_odds": [2.0] * len(arc_pairs),
+            "p_value": [0.01] * len(arc_pairs),
+        }
+    )
+    return cols, arcs
+
+
+@pytest.mark.parametrize("seed", range(4))
+def test_w1_a_consensus_inside_its_template_lands_on_its_own_span(seed):
+    from constellation.sequencing.transcriptome.cluster.denovo.em.atlas_evidence import (
+        col_map,
+        map_evidence,
+    )
+
+    rng = np.random.default_rng(seed)
+    a, b, c = _seq(rng, 800), _seq(rng, 1200), _seq(rng, 900)
+    template = a + b + c
+    consensus = _substitute(rng, b, 6, 50, 1150)  # the node: the middle, re-called
+    want = np.full(len(template), -1)
+    want[800:2000] = np.arange(1200)
+    assert np.array_equal(col_map(consensus, template), want)
+    # Through the evidence: the template aligned to the cluster's consensus.
+    cols, arcs = _evidence_tables(
+        [590, 799, 800, 1000, 1999, 2000, 2500], [(0, 3), (2, 4)]
+    )
+    got, got_arcs, how = map_evidence(
+        cols, arcs, cluster_consensus=consensus, child=None, template_sequence=template
+    )
+    assert how == "aligned"
+    assert got.column("col").to_pylist() == [None, None, 0, 200, 1199, None, None]
+    assert got.column("status").to_pylist() == [
+        "outside",
+        "outside",
+        "mapped",
+        "mapped",
+        "mapped",
+        "outside",
+        "outside",
+    ]
+    assert got_arcs.column("u_col").to_pylist() == [None, 0]
+    assert got_arcs.column("v_col").to_pylist() == [200, 1199]
+
+
+@pytest.mark.parametrize("seed", range(4))
+def test_w1_a_consensus_extended_at_5p_composes_onto_its_own_columns(seed):
+    from types import SimpleNamespace
+
+    from constellation.sequencing.transcriptome.cluster.denovo.em.atlas_evidence import (
+        map_evidence,
+    )
+
+    rng = np.random.default_rng(100 + seed)
+    node = _seq(rng, 1200)
+    # Rebuilt: 40 bases further 5', 40 shorter 3', two substitutions inside.
+    rebuilt = _substitute(rng, _seq(rng, 40) + node[:1160], 2, 100, 1100)
+    cres = SimpleNamespace(cons_of_frame=np.arange(1200), consensus=node)
+    frames = [0, 1, 5, 600, 1150, 1159, 1160, 1199]
+    cols, arcs = _evidence_tables(frames, [(0, 3), (1, 6)])
+    cols = cols.set_column(0, "frame_col", pa.array(frames, pa.int32()))
+    arcs = arcs.set_column(0, "u_frame_col", pa.array([0, 1], pa.int32()))
+    arcs = arcs.set_column(1, "v_frame_col", pa.array([600, 1160], pa.int32()))
+    got, got_arcs, how = map_evidence(
+        cols,
+        arcs,
+        cluster_consensus=rebuilt,
+        child=(cres, 0, 1200),
+        template_sequence=None,
+    )
+    assert how == "replay+aligned"
+    want = [40 + f if f < 1160 else None for f in frames]
+    assert got.column("col").to_pylist() == want
+    assert got_arcs.column("u_col").to_pylist() == [40, 41]
+    assert got_arcs.column("v_col").to_pylist() == [640, None]
+
+
+def _perturbed_replays(monkeypatch, factor: float) -> None:
+    """Replays whose recomputed p-values differ from the round's by
+    ``factor`` (another machine's libm), and nothing else."""
+    from constellation.sequencing.transcriptome.cluster.denovo.em import (
+        mstep_pool as MP,
+    )
+
+    real = MP.refine_one_template
+
+    def drifting(*a, **k):
+        result = real(*a, **k)
+        ev = result.evidence or {}
+        if "columns" in ev and ev["columns"].num_rows:
+            t = ev["columns"]
+            i = t.schema.get_field_index("p_value")
+            p = pc.multiply(t.column(i), pa.scalar(factor))
+            ev["columns"] = t.set_column(i, t.schema.field(i), p)
+        return result
+
+    monkeypatch.setattr(MP, "refine_one_template", drifting)
+
+
+def _stored_p_values(run_dir: Path, round_index: int) -> dict:
+    rd = run_dir / "rounds" / f"r{round_index:02d}" / "mstep" / "columns"
+    t = pa.concat_tables(pq.read_table(f) for f in sorted(rd.glob("part-*.parquet")))
+    return {
+        (int(a), int(b)): float(c)
+        for a, b, c in zip(
+            t.column("template_id").to_pylist(),
+            t.column("frame_col").to_pylist(),
+            t.column("p_value").to_pylist(),
+        )
+    }
+
+
+@pytest.mark.parametrize(
+    "factor, verdict", [(1 + 1e-12, "drift"), (1 + 1e-6, "float_drift")]
+)
+def test_w5_the_round_s_values_are_kept_and_a_float_drift_keeps_its_mapping(
+    run, tmp_path, monkeypatch, factor, verdict
+):
+    _demux, run_dir = run
+    _perturbed_replays(monkeypatch, factor)
+    b = _build(run_dir, tmp_path / "atlas", fasta=False)
+    ev = b.revision_dir / "evidence"
+    cl = pa.ipc.open_file(pa.memory_map(str(ev / "clusters.arrow"))).read_all()
+    cols = pa.ipc.open_file(pa.memory_map(str(ev / "columns.arrow"))).read_all()
+    assert cl.num_rows and cols.num_rows
+    stored = _stored_p_values(run_dir, b.manifest.round)
+    template_of = dict(
+        zip(
+            cl.column("cluster_id").to_pylist(),
+            cl.column("source_template_id").to_pylist(),
+        )
+    )
+    for cid, frame, p in zip(
+        cols.column("cluster_id").to_pylist(),
+        cols.column("frame_col").to_pylist(),
+        cols.column("p_value").to_pylist(),
+    ):
+        assert p == stored[(template_of[cid], frame)]  # bit for bit: the round's
+    rows = cl.to_pylist()
+    assert all(r["replay_verified"] for r in rows)
+    assert all(r["mapping"] in ("replay", "replay+aligned") for r in rows)
+    if verdict == "drift":
+        assert all("agree to" in (r["detail"] or "") for r in rows)
+    else:
+        assert all((r["detail"] or "").startswith("float_drift: ") for r in rows)
+        assert b.report["evidence"]["replays"]["float_drift"] > 0
+
+
+def test_w5_replay_verified_means_the_mapping_is_the_nodes_own(
+    run, tmp_path, monkeypatch
+):
+    from constellation.sequencing.transcriptome.cluster.denovo.em import (
+        mstep_pool as MP,
+    )
+
+    _demux, run_dir = run
+    real = MP.refine_one_template
+
+    def no_internals(*a, **k):
+        result = real(*a, **k)
+        result.internals = None
+        return result
+
+    monkeypatch.setattr(MP, "refine_one_template", no_internals)
+    b = _build(run_dir, tmp_path / "atlas", fasta=False)
+    cl = pa.ipc.open_file(
+        pa.memory_map(str(b.revision_dir / "evidence" / "clusters.arrow"))
+    ).read_all()
+    rows = cl.to_pylist()
+    assert rows
+    assert all(not r["replay_verified"] and r["mapping"] == "aligned" for r in rows)
+    assert all("kept no node mapping" in r["detail"] for r in rows)
+
+
+def test_p3_the_evidence_carries_its_provenance(run, tmp_path):
+    _demux, run_dir = run
+    b = _build(run_dir, tmp_path / "atlas", fasta=False)
+    ev = b.revision_dir / "evidence"
+    cols = pa.ipc.open_file(pa.memory_map(str(ev / "columns.arrow"))).read_all()
+    arcs = pa.ipc.open_file(pa.memory_map(str(ev / "arcs.arrow"))).read_all()
+    for name in ("boundary_mass", "boundary_expected", "budget_kept"):
+        assert cols.column(name).null_count == 0, name
+    if arcs.num_rows:
+        assert arcs.column("u_template_col").null_count < arcs.num_rows
