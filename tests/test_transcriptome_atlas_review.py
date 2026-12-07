@@ -3,6 +3,9 @@
 finding, named by its number. Each fails on the code before its fix.
 
 P1 (D1-D4): nothing removed that the atlas did not make.
+P2 (W2-W4, R1-R6): what a build reads, keeps and reuses. The failure-
+injection tests (a kill in the alignment, the reduction or the evidence
+gather) also pass on the code before: they hold what resuming must keep.
 """
 
 from __future__ import annotations
@@ -14,6 +17,7 @@ import shutil
 import sys
 from pathlib import Path
 
+import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
@@ -409,6 +413,7 @@ def test_d1_prune_in_a_build_removes_this_runs_superseded_revisions(run, tmp_pat
         "kept": second.revision,
         "removed": [first.revision],
         "spared": {},
+        "leftovers": [],
     }
     assert R.list_revisions(atlas) == [second.revision]
 
@@ -445,3 +450,669 @@ def test_d3_the_verb_refuses_another_runs_atlas_and_names_what_it_prunes(
     )
     out = capsys.readouterr().out
     assert "pruned 0 older revision(s)" in out and f"kept {first}: another run's" in out
+
+
+# ── P2: what a build reads, keeps and reuses ─────────────────────────
+
+
+def _build(run_dir, atlas, **kw):
+    from constellation.sequencing.transcriptome.cluster.denovo.em.atlas import (
+        build_atlas,
+    )
+
+    return build_atlas(run_dir, atlas, block_rows=16, **kw)
+
+
+def _samples(tmp_path: Path, name: str = "demux", n: int = 1) -> Path:
+    d = tmp_path / name
+    (d / "samples").mkdir(parents=True)
+    pq.write_table(
+        pa.table(
+            {"sample_id": list(range(n)), "sample_name": [f"s{i}" for i in range(n)]}
+        ),
+        d / "samples" / "samples.parquet",
+    )
+    return d
+
+
+def _touch_parquet(path: Path) -> None:
+    """Rewrite a parquet file with other bytes and the same rows."""
+    t = pq.read_table(path)
+    meta = {**(t.schema.metadata or {}), b"x.test": b"changed"}
+    pq.write_table(t.replace_schema_metadata(meta), path)
+
+
+def _changed_tables(run_dir: Path, dest: Path) -> Path:
+    """A copy of the run whose quantities changed (new tables, nothing else)."""
+    run2 = _copy_run(run_dir, dest, another=False)
+    _touch_parquet(run2 / "feature_quant.parquet")
+    return run2
+
+
+def _cut(path: Path) -> None:
+    """What a kill leaves of a record written in place: its first half."""
+    text = path.read_text()
+    path.write_text(text[: max(1, len(text) // 2)])
+
+
+def _same_tables(a: Path, b: Path, names) -> None:
+    for name in names:
+        x = pa.ipc.open_file(pa.memory_map(str(a / name))).read_all()
+        y = pa.ipc.open_file(pa.memory_map(str(b / name))).read_all()
+        assert x.equals(y), name
+
+
+# W2: samples
+
+
+def test_w2_samples_not_found_are_carried_not_dropped(run, tmp_path):
+    _demux, run_dir = run
+    atlas = tmp_path / "atlas"
+    first = _build(run_dir, atlas, demux_dir=_samples(tmp_path))
+    assert "samples" in first.manifest.contents
+    # The demultiplexing has moved: the run's manifest names nothing there.
+    again = _build(run_dir, atlas, prune=True, verify="all")
+    assert not again.built and again.revision == first.revision
+    assert "samples" in again.report["notes"]
+    assert R.list_revisions(atlas) == [first.revision]
+    # A rebuild for another reason carries them into the new revision.
+    run2 = _changed_tables(run_dir, tmp_path / "run2")
+    third = _build(run2, atlas)
+    assert third.built and "samples" in third.manifest.contents
+    assert third.manifest.reused["samples"] == first.revision
+    assert third.manifest.demux_dir == first.manifest.demux_dir
+    assert "samples" in third.manifest.notes
+    assert (third.revision_dir / "samples" / "samples.parquet").is_file()
+
+
+def test_w2_an_explicit_demux_dir_without_samples_is_an_error(run, tmp_path):
+    from constellation.sequencing.transcriptome.cluster.denovo.em.atlas import (
+        find_samples,
+    )
+    from constellation.sequencing.transcriptome.cluster.denovo.em.atlas_build import (
+        AtlasBuildError,
+    )
+
+    _demux, run_dir = run
+    empty = tmp_path / "not_demux"
+    empty.mkdir()
+    with pytest.raises(AtlasBuildError, match="holds no samples"):
+        find_samples(run_dir, empty)
+
+
+def test_w2_a_relative_demux_dir_is_the_runs(run, tmp_path, monkeypatch):
+    from constellation.sequencing.transcriptome.cluster.denovo.em.atlas import (
+        find_samples,
+    )
+
+    _demux, run_dir = run
+    run2 = _copy_run(run_dir, tmp_path / "run2", another=False)
+    mine = _samples(run2, "demux")
+    record = json.loads((run2 / "manifest.json").read_text())
+    record["demux_dir"] = "demux"
+    (run2 / "manifest.json").write_text(json.dumps(record))
+    elsewhere = tmp_path / "elsewhere"
+    _samples(elsewhere, "demux", n=3)
+    monkeypatch.chdir(elsewhere)
+    assert find_samples(run2, None) == mine / "samples"
+
+
+def test_w2_the_em_run_records_an_absolute_demux_dir(tmp_path, monkeypatch):
+    from constellation.sequencing.transcriptome.cluster.denovo.em.outputs import (
+        write_em_manifest,
+    )
+
+    (tmp_path / "demux").mkdir()
+    (tmp_path / "run").mkdir()
+    monkeypatch.chdir(tmp_path)
+    write_em_manifest(
+        tmp_path / "run", Path("demux"), parameters={}, stages={}, outputs={}
+    )
+    recorded = json.loads((tmp_path / "run" / "manifest.json").read_text())
+    assert recorded["demux_dir"] == str(tmp_path / "demux")
+
+
+# W3, W4: what the keys and the evidence read
+
+
+def test_w3_evidence_templates_ignore_an_earlier_attempts_shards(run, tmp_path):
+    from constellation.sequencing.transcriptome.cluster.denovo.em.atlas_build import (
+        last_round,
+    )
+    from constellation.sequencing.transcriptome.cluster.denovo.em.atlas_evidence import (
+        evidence_templates,
+    )
+
+    _demux, run_dir = run
+    run2 = _copy_run(run_dir, tmp_path / "run2", another=False)
+    rd = run2 / "rounds" / f"r{last_round(run2):02d}"
+    before = evidence_templates(rd)
+    shards = sorted((rd / "mstep" / "columns").glob("part-*.parquet"))
+    stale = next(t for t in map(pq.read_table, shards) if t.num_rows)
+    stale = stale.set_column(
+        stale.schema.get_field_index("template_id"),
+        "template_id",
+        pa.array(
+            [987_654_321] * stale.num_rows, stale.schema.field("template_id").type
+        ),
+    )
+    n = len(shards)
+    pq.write_table(stale, rd / "mstep" / "columns" / f"part-{n + 3:05d}.parquet")
+    assert np.array_equal(evidence_templates(rd), before)
+
+
+def test_w4_the_support_key_names_the_corpus_file(run, tmp_path):
+    from constellation.core.stages import stage_key
+    from constellation.sequencing.transcriptome.cluster.denovo.em.atlas_build import (
+        last_round,
+        run_rules,
+        support_inputs,
+    )
+
+    _demux, run_dir = run
+    run2 = _copy_run(run_dir, tmp_path / "run2", another=False)
+    r = last_round(run2)
+    rules = run_rules(run2, r)
+    before = stage_key(**support_inputs(run2, r, rules))
+    # Same ids, sequences and windows (the digest); another sample.
+    path = run2 / "corpus" / "reads.arrow"
+    t = pa.ipc.open_file(pa.memory_map(str(path))).read_all()
+    i = t.schema.get_field_index("sample_id")
+    s = t.column(i).to_pylist()
+    s[0] = (s[0] or 0) + 1
+    t = t.set_column(i, t.schema.field(i), pa.array(s, t.schema.field(i).type))
+    tmp = path.with_suffix(".new")
+    with pa.OSFile(str(tmp), "wb") as sink, pa.ipc.new_file(sink, t.schema) as w:
+        w.write_table(t)
+    tmp.replace(path)
+    assert stage_key(**support_inputs(run2, r, rules)) != before
+
+
+# Which stages an input moves
+
+
+@pytest.mark.parametrize(
+    "change, moved",
+    [
+        ("feature_quant.parquet", {"tables"}),
+        ("cluster_edges.parquet", {"tables"}),
+        ("clusters.parquet", {"support", "evidence", "tables", "fasta"}),
+        ("samples", {"samples"}),
+        ("nothing", set()),
+    ],
+)
+def test_keys_move_with_their_inputs_and_only_theirs(run, tmp_path, change, moved):
+    from constellation.sequencing.transcriptome.cluster.denovo.em.atlas import (
+        plan_stages,
+    )
+    from constellation.sequencing.transcriptome.cluster.denovo.em.atlas_build import (
+        last_round,
+        run_rules,
+    )
+
+    _demux, run_dir = run
+    run2 = _copy_run(run_dir, tmp_path / "run2", another=False)
+    samples = _samples(tmp_path) / "samples"
+    r = last_round(run2)
+    rules = run_rules(run2, r)
+
+    def keys():
+        return plan_stages(
+            run2, r, rules, samples=samples, evidence=True, fasta=True
+        ).keys
+
+    before = keys()
+    assert set(before) == {"support", "evidence", "tables", "fasta", "samples"}
+    if change == "samples":
+        _touch_parquet(samples / "samples.parquet")
+    elif change != "nothing":
+        if not (run2 / change).exists():
+            pytest.skip(f"the fixture run has no {change}")
+        _touch_parquet(run2 / change)
+    after = keys()
+    assert {k for k in before if before[k] != after[k]} == moved
+
+
+# Flags carry, never drop
+
+
+def test_flags_carry_the_current_stage_and_never_drop_it(run, tmp_path):
+    _demux, run_dir = run
+    atlas = tmp_path / "atlas"
+    first = _build(run_dir, atlas)
+    assert {"evidence", "fasta"} <= set(first.manifest.contents)
+    same = _build(run_dir, atlas, evidence=False, fasta=False, prune=True)
+    assert not same.built and same.revision == first.revision
+    assert set(same.report["notes"]) == {"evidence", "fasta"}
+    assert R.list_revisions(atlas) == [first.revision]
+    # New tables: the stages not built are carried from the current one.
+    run2 = _changed_tables(run_dir, tmp_path / "run2")
+    second = _build(run2, atlas, evidence=False, fasta=False)
+    assert second.built
+    assert {"evidence", "fasta"} <= set(second.manifest.contents)
+    assert second.manifest.reused["evidence"] == first.revision
+    assert second.manifest.reused["fasta"] == first.revision
+    assert "carried" in second.manifest.notes["fasta"]
+
+
+def test_fasta_is_keyed_on_the_sequences_not_the_tables(run, tmp_path):
+    _demux, run_dir = run
+    atlas = tmp_path / "atlas"
+    first = _build(run_dir, atlas, evidence=False)
+    run2 = _changed_tables(run_dir, tmp_path / "run2")
+    second = _build(run2, atlas, evidence=False)
+    assert second.built and second.manifest.reused.get("fasta") == first.revision
+    a = first.revision_dir / "fasta" / "cluster.fa.gz"
+    b = second.revision_dir / "fasta" / "cluster.fa.gz"
+    assert a.stat().st_ino == b.stat().st_ino
+
+
+# R1: a record cut short is no record
+
+
+def test_r1_a_stage_record_cut_short_is_rebuilt_not_a_traceback(run, tmp_path):
+    _demux, run_dir = run
+    atlas = tmp_path / "atlas"
+    first = _build(run_dir, atlas, evidence=False, fasta=False)
+    _cut(first.revision_dir / "stages" / "tables.json")
+    before = first.revision
+    for resume in (True, False):
+        again = _build(run_dir, atlas, evidence=False, fasta=False, resume=resume)
+        assert again.built and again.revision != before
+        assert "tables" not in again.manifest.reused
+        assert again.manifest.reused["support"] == before
+        _cut(again.revision_dir / "stages" / "tables.json")
+        before = again.revision
+
+
+def test_r1_a_prep_record_cut_short_prepares_again(run, tmp_path):
+    from constellation.sequencing.transcriptome.cluster.denovo.em.atlas_build import (
+        build_support,
+    )
+
+    _demux, run_dir = run
+    work = tmp_path / "work"
+    first = build_support(
+        run_dir, tmp_path / "out", work_dir=work, block_rows=16, keep_work=True
+    )
+    _cut(work / "prep.json")
+    again = build_support(
+        run_dir, tmp_path / "out2", work_dir=work, block_rows=16, keep_work=True
+    )
+    assert again.key == first.key
+    assert again.stamp["n_reads"] == first.stamp["n_reads"]
+
+
+def test_r1_the_sorted_assignments_are_reused_only_under_a_whole_stamp(run, tmp_path):
+    from constellation.sequencing.transcriptome.cluster.denovo.em.atlas_build import (
+        last_round,
+    )
+    from constellation.sequencing.transcriptome.cluster.denovo.em.atlas_evidence import (
+        _targets,
+        sort_assignments,
+    )
+
+    _demux, run_dir = run
+    r = last_round(run_dir)
+    rd = run_dir / "rounds" / f"r{r:02d}"
+    _targets_, rec, _units = _targets(run_dir, r)
+    rows = rec.column("template_row").to_numpy().astype(np.int64)
+    n = rec.column("n_assigned").to_numpy()
+    work = tmp_path / "sort"
+    out, got_rows, lo, hi = sort_assignments(rd, rows, n, work, "k")
+    want = pa.ipc.open_file(pa.memory_map(str(out))).read_all()
+    for damage in ("cut", "none"):  # a stamp cut short; a kill before it
+        if damage == "cut":
+            _cut(work / "stamp.json")
+        else:
+            (work / "stamp.json").unlink()
+        out2, rows2, lo2, hi2 = sort_assignments(rd, rows, n, work, "k")
+        assert np.array_equal(lo2, lo) and np.array_equal(hi2, hi)
+        assert pa.ipc.open_file(pa.memory_map(str(out2))).read_all().equals(want)
+        assert json.loads((work / "stamp.json").read_text())["key"] == "k"
+
+
+def test_r1_an_evidence_unit_is_reused_only_whole(run, tmp_path, monkeypatch):
+    from constellation.sequencing.transcriptome.cluster.denovo.em import (
+        atlas_evidence as E,
+    )
+
+    _demux, run_dir = run
+    want = _build(run_dir, tmp_path / "clean", fasta=False)
+    atlas = tmp_path / "atlas"
+
+    def killed(*_a, **_k):
+        raise KeyboardInterrupt
+
+    # Killed in the gather, after every unit was stamped.
+    monkeypatch.setattr(E, "_write", killed)
+    with pytest.raises(KeyboardInterrupt):
+        _build(run_dir, atlas, fasta=False)
+    monkeypatch.undo()
+    units = sorted((atlas / R.WORK / "evidence" / "units").glob("u*"))
+    assert units and all((u / "stamp.json").is_file() for u in units)
+    (units[0] / "columns.arrow").unlink()  # a stamp without its unit's files
+    _cut(units[-1] / "stamp.json")  # a stamp cut short
+    got = _build(run_dir, atlas, fasta=False, resume=True)
+    _same_tables(
+        want.revision_dir / "evidence",
+        got.revision_dir / "evidence",
+        ["columns.arrow", "arcs.arrow", "clusters.arrow"],
+    )
+
+
+@pytest.mark.parametrize("at", ["align", "reduce"])
+def test_r1_a_build_killed_in_the_support_resumes_to_the_same_store(
+    run, tmp_path, monkeypatch, at
+):
+    from constellation.sequencing.transcriptome.atlas.schemas import (
+        DEPARTURES_FILE,
+        READS_FILE,
+    )
+    from constellation.sequencing.transcriptome.cluster.denovo.em import (
+        atlas_build as B,
+    )
+
+    _demux, run_dir = run
+    want = _build(run_dir, tmp_path / "clean", evidence=False, fasta=False)
+    atlas = tmp_path / "atlas"
+    calls = {"n": 0}
+    if at == "align":
+        real = B.align_block
+
+        def flaky(*a, **k):
+            calls["n"] += 1
+            if calls["n"] == 3:
+                raise KeyboardInterrupt
+            return real(*a, **k)
+
+        monkeypatch.setattr(B, "align_block", flaky)
+    else:  # the rows written, the store's stamp not
+
+        def flaky(self, *a, **k):
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(B.SupportStoreWriter, "close", flaky)
+    with pytest.raises(KeyboardInterrupt):
+        _build(run_dir, atlas, evidence=False, fasta=False)
+    monkeypatch.undo()
+    got = _build(run_dir, atlas, evidence=False, fasta=False, resume=True)
+    if at == "align":
+        assert got.report["support"]["blocks_reused"] == 2
+    _same_tables(
+        want.revision_dir / "support",
+        got.revision_dir / "support",
+        [READS_FILE, DEPARTURES_FILE],
+    )
+    assert not (atlas / R.WORK).exists() and not R.unfinished_builds(atlas)
+
+
+# R2: a revision published but never pointed at
+
+
+@pytest.mark.parametrize("orphan_sorts", ["after", "before"])
+def test_r2_a_revision_published_but_not_pointed_at_is_adopted(
+    run, tmp_path, monkeypatch, orphan_sorts
+):
+    _demux, run_dir = run
+    atlas = tmp_path / "atlas"
+    first = _build(run_dir, atlas, evidence=False, fasta=False)
+    run2 = _changed_tables(run_dir, tmp_path / "run2")
+
+    def killed(*_a, **_k):
+        raise KeyboardInterrupt
+
+    # Made in the same second as the current revision, a name sorts by its
+    # digest: either way round.
+    stamp = first.revision.split("-")[0]
+    head = "00000000" if orphan_sorts == "before" else "ffffffff"
+    monkeypatch.setattr(R, "new_revision", lambda *_a, **_k: f"{stamp}-{head}")
+    monkeypatch.setattr(R, "point_current", killed)
+    with pytest.raises(KeyboardInterrupt):
+        _build(run2, atlas, evidence=False, fasta=False)
+    monkeypatch.undo()
+    orphan = [r for r in R.list_revisions(atlas) if r != first.revision]
+    assert len(orphan) == 1 and R.current_revision(atlas) == first.revision
+    got = _build(run2, atlas, evidence=False, fasta=False)
+    assert not got.built and got.report["adopted"] == orphan[0]
+    assert R.current_revision(atlas) == orphan[0]
+    assert R.list_revisions(atlas) == sorted([first.revision, orphan[0]])
+
+
+# R3: a stage removed by hand
+
+
+def test_r3_a_stage_removed_by_hand_is_built_again(run, tmp_path):
+    _demux, run_dir = run
+    atlas = tmp_path / "atlas"
+    first = _build(run_dir, atlas, evidence=False)
+    shutil.rmtree(first.revision_dir / "fasta")
+    again = _build(run_dir, atlas, evidence=False)
+    assert again.built and again.revision != first.revision
+    assert "fasta" not in again.manifest.reused
+    assert (again.revision_dir / "fasta" / "cluster.fa.gz").is_file()
+
+
+# R4: errors are messages
+
+
+@pytest.mark.parametrize(
+    "error",
+    ["ReplayError", "StaleShardsError", "StoreError", "ManifestError", "OSError"],
+)
+def test_r4_the_verb_reports_errors_as_messages(
+    run, tmp_path, monkeypatch, capsys, error
+):
+    from constellation.cli.__main__ import main
+    from constellation.core.manifests import ManifestError
+    from constellation.sequencing.transcriptome.atlas.store import StoreError
+    from constellation.sequencing.transcriptome.cluster.denovo.em import atlas as A
+    from constellation.sequencing.transcriptome.cluster.denovo.em.replay import (
+        ReplayError,
+    )
+    from constellation.sequencing.transcriptome.cluster.denovo.em.round_io import (
+        StaleShardsError,
+    )
+
+    exc = {
+        "ReplayError": ReplayError,
+        "StaleShardsError": StaleShardsError,
+        "StoreError": StoreError,
+        "ManifestError": ManifestError,
+        "OSError": PermissionError,
+    }[error]("what went wrong")
+
+    def fails(*_a, **_k):
+        raise exc
+
+    _demux, run_dir = run
+    monkeypatch.setattr(A, "build_atlas", fails)
+    code = main(
+        [
+            "transcriptome",
+            "atlas",
+            "--run",
+            str(run_dir),
+            "--output-dir",
+            str(tmp_path / "a"),
+        ]
+    )
+    assert code == 1
+    assert "error: what went wrong" in capsys.readouterr().err
+
+
+def test_r4_a_read_only_output_dir_is_a_message(run, tmp_path, capsys):
+    from constellation.cli.__main__ import main
+
+    if os.geteuid() == 0:
+        pytest.skip("root writes anywhere")
+    _demux, run_dir = run
+    parent = tmp_path / "ro"
+    parent.mkdir()
+    parent.chmod(0o555)
+    try:
+        code = main(
+            [
+                "transcriptome",
+                "atlas",
+                "--run",
+                str(run_dir),
+                "--output-dir",
+                str(parent / "atlas"),
+            ]
+        )
+    finally:
+        parent.chmod(0o755)
+    assert code == 1 and "error:" in capsys.readouterr().err
+
+
+def test_r4_a_prune_that_fails_keeps_the_build_and_says_so(
+    run, tmp_path, monkeypatch, capsys
+):
+    from constellation.cli.__main__ import main
+
+    _demux, run_dir = run
+    atlas = tmp_path / "atlas"
+
+    def fails(*_a, **_k):
+        raise R.RevisionError("cannot prune")
+
+    monkeypatch.setattr(R, "prune", fails)
+    b = _build(run_dir, atlas, evidence=False, fasta=False, prune=True)
+    assert b.built and b.report["prune_error"] == "cannot prune"
+    assert R.current_revision(atlas) == b.revision
+    capsys.readouterr()
+    base = ["transcriptome", "atlas", "--no-evidence", "--no-fasta", "--verify", "0"]
+    code = main([*base, "--run", str(run_dir), "--output-dir", str(atlas), "--prune"])
+    captured = capsys.readouterr()
+    assert code == 1 and "atlas up to date" in captured.out
+    assert "pruning failed: cannot prune" in captured.err
+
+
+def test_r4_a_bgzip_that_dies_is_a_build_error_with_what_it_said(tmp_path, monkeypatch):
+    from constellation.sequencing.transcriptome.cluster.denovo.em import atlas as A
+    from constellation.sequencing.transcriptome.cluster.denovo.em.atlas_build import (
+        AtlasBuildError,
+    )
+    from constellation.thirdparty import compress
+
+    fake = tmp_path / "bgzip"
+    fake.write_text("#!/bin/sh\necho 'No space left on device' >&2\nexit 3\n")
+    fake.chmod(0o755)
+    monkeypatch.setattr(compress, "resolve_bgzip", lambda *a, **k: fake)
+    sink = A._BgzipSink(tmp_path / "x.fa.gz", 1)
+    with pytest.raises(AtlasBuildError, match="No space left on device"):
+        for _ in range(64):
+            sink.write(b">x\n" + b"A" * (1 << 16) + b"\n")
+        sink.close()
+
+
+# R5: work is cleaned up
+
+
+def test_r5_an_up_to_date_build_clears_what_a_failed_one_left(run, tmp_path):
+    _demux, run_dir = run
+    atlas = tmp_path / "atlas"
+    first = _build(run_dir, atlas, evidence=False, fasta=False)
+    stale = R.building_dir(atlas, R.new_revision("x"))
+    stale.mkdir()
+    (stale / "half").write_text("x")
+    (atlas / R.WORK / "support").mkdir(parents=True)
+    (atlas / R.WORK / "support" / "facts.arrow").write_text("x")
+    kept = _build(run_dir, atlas, evidence=False, fasta=False, resume=True)
+    assert "cleared" not in kept.report and stale.exists()
+    again = _build(run_dir, atlas, evidence=False, fasta=False)
+    assert not again.built and again.revision == first.revision
+    assert sorted(again.report["cleared"]) == sorted([stale.name, R.WORK])
+    assert not stale.exists() and not (atlas / R.WORK).exists()
+
+
+def test_r5_a_one_worker_build_keeps_no_removed_file_mapped(run, tmp_path):
+    from constellation.sequencing.transcriptome.cluster.denovo.em import (
+        atlas_build as B,
+    )
+    from constellation.sequencing.transcriptome.cluster.denovo.em import (
+        atlas_evidence as E,
+    )
+
+    _demux, run_dir = run
+    atlas = tmp_path / "atlas"
+    _build(run_dir, atlas, fasta=False)
+    assert B._HANDLES == {} and E._SORTED == {}
+    maps = Path("/proc/self/maps")
+    if maps.exists():
+        held = [
+            line
+            for line in maps.read_text().splitlines()
+            if str(tmp_path) in line and "(deleted)" in line
+        ]
+        assert held == []
+
+
+# R6
+
+
+def test_r6_a_block_stamp_is_checked_for_its_range_and_rows(run, tmp_path):
+    from constellation.sequencing.transcriptome.cluster.denovo.em import (
+        atlas_build as B,
+    )
+
+    _demux, run_dir = run
+    work = tmp_path / "work"
+    B.build_support(
+        run_dir, tmp_path / "out", work_dir=work, block_rows=16, keep_work=True
+    )
+    d = B._block_dir(work, 0)
+    stamp = json.loads((d / "stamp.json").read_text())
+    key, lo, hi = stamp["key"], stamp["lo"], stamp["hi"]
+    assert B._block_valid(d, key, lo, hi) is not None
+    assert B._block_valid(d, key, lo, hi + 1) is None
+    p, (n_r, n_d, n_i) = next(iter(stamp["buckets"].items()))
+    bad = {**stamp, "buckets": {**stamp["buckets"], p: [n_r, n_d + 1, n_i]}}
+    (d / "stamp.json").write_text(json.dumps(bad))
+    assert B._block_valid(d, key, lo, hi) is None
+
+
+def test_r6_verify_draws_its_clusters_by_the_seed_asked_for(run, tmp_path, monkeypatch):
+    from constellation.sequencing.transcriptome.cluster.denovo.em import (
+        atlas_build as B,
+    )
+
+    _demux, run_dir = run
+    first = _build(run_dir, tmp_path / "atlas", evidence=False, fasta=False)
+    seen = []
+    real = B.verify_clusters
+
+    def spy(store_dir, consensus, corpus, cluster_ids):
+        seen.append(tuple(cluster_ids))
+        return real(store_dir, consensus, corpus, cluster_ids)
+
+    monkeypatch.setattr(B, "verify_clusters", spy)
+    drawn = set()
+    for seed in range(6):
+        seen.clear()
+        b = _build(
+            run_dir,
+            tmp_path / "atlas",
+            evidence=False,
+            fasta=False,
+            verify=2,
+            verify_seed=seed,
+        )
+        assert b.revision == first.revision
+        drawn.add(tuple(sorted(c for g in seen for c in g)))
+    assert len(drawn) > 1
+
+
+def test_r6_the_round_is_the_one_the_final_clusters_came_from(run, tmp_path):
+    from constellation.sequencing.transcriptome.cluster.denovo.em.atlas_build import (
+        last_round,
+    )
+
+    _demux, run_dir = run
+    run2 = _copy_run(run_dir, tmp_path / "run2", another=False)
+    r = last_round(run2)
+    later = run2 / "rounds" / f"r{r + 1:02d}"
+    later.mkdir()
+    (later / "_SUCCESS").touch()  # a later round, finished without a final stage
+    assert last_round(run2) == r

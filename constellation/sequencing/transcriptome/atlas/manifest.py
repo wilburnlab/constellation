@@ -38,6 +38,9 @@ class AtlasManifest(Manifest):
     contents: list = field(default_factory=list)
     stages: dict = field(default_factory=dict)
     reused: dict = field(default_factory=dict)
+    #: Why a stage was carried from the revision before rather than built
+    #: (``--no-evidence``, samples not found), or left out.
+    notes: dict = field(default_factory=dict)
     #: The final stage's rules each read was judged under, and where they
     #: were read (``final`` / ``round`` / ``manifest``).
     rules: dict = field(default_factory=dict)

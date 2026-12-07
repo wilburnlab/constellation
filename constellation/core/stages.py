@@ -30,8 +30,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from collections.abc import Iterable
 from pathlib import Path
+from typing import Any
 
 SUCCESS_MARKER = "_SUCCESS"
 
@@ -73,6 +75,38 @@ def file_sha256(path: Path | str) -> str:
         for block in iter(lambda: fh.read(1 << 20), b""):
             h.update(block)
     return h.hexdigest()
+
+
+def write_json(path: Path | str, obj: Any, **dumps: Any) -> Path:
+    """Write ``obj`` as JSON at ``path`` in one rename: a temporary file
+    beside it, flushed to disk, then ``os.replace``. A reader sees the old
+    record or the new one, never part of either, which is what a stamp or a
+    completion record needs (one cut short by a kill had blocked every later
+    ``--resume`` of the transcriptome atlas). ``dumps`` go to ``json.dump``
+    (``default=str``, ``indent``, ``sort_keys``)."""
+    path = Path(path)
+    tmp = path.with_name(f"{path.name}.tmp-{os.getpid()}")
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(obj, fh, **dumps)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+    return path
+
+
+def read_json(path: Path | str) -> Any | None:
+    """The JSON record at ``path``, or None when there is none or it cannot
+    be read (cut short, or not JSON): a record that cannot be read is no
+    record, and what it would have vouched for is made again."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return None
 
 
 def recorded_key(stage_dir: Path | str) -> str | None:
@@ -117,6 +151,8 @@ __all__ = [
     "invalidate",
     "is_done",
     "mark_done",
+    "read_json",
     "recorded_key",
     "stage_key",
+    "write_json",
 ]

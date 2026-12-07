@@ -1124,8 +1124,8 @@ def test_a_rebuild_makes_only_what_changed_and_shares_the_rest(atlas, tmp_path):
     # (the run moved, but what the support depends on did not)
     again = build_atlas(run2, atlas_dir, demux_dir=demux, block_rows=16)
     assert again.built and again.revision != b.revision
-    # FASTA follows the tables' key, so it is rebuilt with them.
-    assert set(again.manifest.reused) == {"support", "evidence", "samples"}
+    # FASTA is keyed on the clusters' sequences, which did not change.
+    assert set(again.manifest.reused) == {"support", "evidence", "samples", "fasta"}
     old = R.revision_dir(atlas_dir, b.revision) / "support" / "reads.arrow"
     new = again.revision_dir / "support" / "reads.arrow"
     assert old.stat().st_ino == new.stat().st_ino
@@ -1145,16 +1145,22 @@ def test_a_build_stopped_before_publication_leaves_the_current_revision(
     atlas_dir = tmp_path / "atlas"
     shutil.copytree(base / "atlas", atlas_dir, symlinks=True)
 
+    # A changed quantity table: a new revision (new tables).
+    run2 = tmp_path / "run"
+    shutil.copytree(run_dir, run2)
+    fq = pq.read_table(run2 / "feature_quant.parquet")
+    pq.write_table(fq.slice(0, max(fq.num_rows - 1, 0)), run2 / "feature_quant.parquet")
+
     def killed(*_a, **_k):
         raise KeyboardInterrupt
 
     monkeypatch.setattr(R, "publish", killed)
     with pytest.raises(KeyboardInterrupt):
-        A.build_atlas(run_dir, atlas_dir, block_rows=16)  # no samples: a new revision
+        A.build_atlas(run2, atlas_dir, block_rows=16)
     assert R.current_revision(atlas_dir) == b.revision
     assert R.unfinished_builds(atlas_dir)
     monkeypatch.undo()
-    done = A.build_atlas(run_dir, atlas_dir, block_rows=16)
+    done = A.build_atlas(run2, atlas_dir, block_rows=16)
     assert done.built and R.current_revision(atlas_dir) == done.revision
     assert not R.unfinished_builds(atlas_dir)
 

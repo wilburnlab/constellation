@@ -40,7 +40,13 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
-from constellation.core.stages import file_sha256, input_identity, stage_key
+from constellation.core.stages import (
+    file_sha256,
+    input_identity,
+    read_json,
+    stage_key,
+    write_json,
+)
 from constellation.sequencing.transcriptome.atlas.schemas import (
     ATLAS_READ_TABLE,
     SUPPORT_FORMAT,
@@ -110,13 +116,32 @@ def last_round(run_dir: Path) -> int:
         finished_rounds,
     )
 
-    rounds = finished_rounds(Path(run_dir))
+    run_dir = Path(run_dir)
+    rounds = finished_rounds(run_dir)
     if not rounds:
         raise AtlasBuildError(f"{run_dir}: no finished round")
-    if not (Path(run_dir) / "clusters.parquet").exists():
+    if not (run_dir / "clusters.parquet").exists():
         raise AtlasBuildError(
             f"{run_dir}: no clusters.parquet — the run did not finish"
         )
+    # The round the final clusters were made from, as cluster_nodes records
+    # it: a later round that finished without a final stage is not it
+    # (review of 2026-12-07, R6).
+    path = run_dir / "cluster_nodes.parquet"
+    if path.exists() and "round" in pq.read_schema(path).names:
+        recorded = pc.unique(pq.read_table(path, columns=["round"]).column(0))
+        recorded = [int(x) for x in recorded.to_pylist() if x is not None]
+        if len(recorded) > 1:
+            raise AtlasBuildError(
+                f"{path} names rounds {sorted(recorded)}; a run's final clusters "
+                f"come from one"
+            )
+        if recorded:
+            if recorded[0] not in {int(x) for x in rounds}:
+                raise AtlasBuildError(
+                    f"{path} names round {recorded[0]}, which did not finish"
+                )
+            return recorded[0]
     return int(rounds[-1])
 
 
@@ -839,18 +864,37 @@ def _block_dir(work: Path, b: int) -> Path:
     return work / _BLOCKS / f"b{b:05d}"
 
 
-def _block_valid(directory: Path, key: str) -> dict | None:
-    """The block's stamp when it is whole and of this build, else None."""
+def _ipc_rows(path: Path) -> int:
+    reader = pa.ipc.open_file(pa.memory_map(str(path), "r"))
+    return sum(reader.get_batch(i).num_rows for i in range(reader.num_record_batches))
+
+
+def _block_valid(directory: Path, key: str, lo: int, hi: int) -> dict | None:
+    """The block's stamp when it is whole and of this build, else None: the
+    key, its range, each file's bytes and each bucket's row counts (C4)."""
+    stamp = read_json(directory / _STAMP)
+    if not isinstance(stamp, dict) or stamp.get("key") != key:
+        return None
+    if stamp.get("lo") != int(lo) or stamp.get("hi") != int(hi):
+        return None
+    sizes = stamp.get("bytes") or {}
+    buckets = stamp.get("buckets") or {}
     try:
-        stamp = json.loads((directory / _STAMP).read_text())
-    except (OSError, ValueError):
+        for name, size in sizes.items():
+            path = directory / name
+            if not path.is_file() or path.stat().st_size != int(size):
+                return None
+        n_reads = 0
+        for p, (n_r, n_d, n_i) in buckets.items():
+            for suffix, n in (("reads", n_r), ("deps", n_d), ("ins", n_i)):
+                name = f"p{int(p):04d}-{suffix}.arrow"
+                if name not in sizes or _ipc_rows(directory / name) != int(n):
+                    return None
+            n_reads += int(n_r)
+    except (OSError, ValueError, TypeError, pa.ArrowInvalid):
         return None
-    if stamp.get("key") != key:
+    if n_reads != int(hi) - int(lo):
         return None
-    for name, size in stamp.get("bytes", {}).items():
-        p = directory / name
-        if not p.is_file() or p.stat().st_size != int(size):
-            return None
     return stamp
 
 
@@ -869,7 +913,7 @@ def align_block(
     stamp last. Module-level, for the fork pool."""
     work_p = Path(work)
     directory = _block_dir(work_p, b)
-    stamp = _block_valid(directory, key)
+    stamp = _block_valid(directory, key, lo, hi)
     if stamp is not None:
         return {**stamp, "reused": True}
     if directory.exists():
@@ -911,9 +955,7 @@ def align_block(
         "bytes": sizes,
         "counts": _placement_counts(placement),
     }
-    tmp = directory / (_STAMP + ".tmp")
-    tmp.write_text(json.dumps(stamp, sort_keys=True))
-    tmp.replace(directory / _STAMP)
+    write_json(directory / _STAMP, stamp, sort_keys=True)
     return {**stamp, "reused": False}
 
 
@@ -1137,11 +1179,13 @@ def verify_revision(
     *,
     work: Path,
     sample: int | None = None,
+    seed: int = 0,
     threads: int = 1,
 ) -> dict:
     """Rebuild the reads of a published (or about to be published)
     revision's store from it and compare them with the run's corpus: every
-    read (``sample=None``) or those of ``sample`` random clusters."""
+    read (``sample=None``) or those of ``sample`` clusters drawn by
+    ``seed``."""
     work = Path(work)
     work.mkdir(parents=True, exist_ok=True)
     cons = work / "verify-consensus.arrow"
@@ -1152,6 +1196,7 @@ def verify_revision(
             cons,
             Path(run_dir) / "corpus" / "reads.arrow",
             sample=sample,
+            seed=seed,
             threads=threads,
         )
     finally:
@@ -1173,16 +1218,16 @@ def support_inputs(run_dir: Path, round_index: int, rules: RunRules) -> dict:
 
     run_dir = Path(run_dir)
     rd = run_dir / "rounds" / f"r{int(round_index):02d}"
-    params = (
-        json.loads((rd / "params.json").read_text())
-        if (rd / "params.json").exists()
-        else {}
-    )
-    # Identities relative to the run, so a moved run is the same run.
-    corpus = params.get("corpus_digest") or [
+    params = read_json(rd / "params.json") or {}
+    # Identities relative to the run, so a moved run is the same run. The
+    # digest covers read ids, sequences and windows; the builder also reads
+    # each read's sample and quality, so the file itself is in the key too
+    # (review of 2026-12-07, W4).
+    corpus_file = [
         x.replace(str(run_dir), "<run>")
         for x in input_identity([run_dir / "corpus" / "reads.arrow"])
     ]
+    corpus = params.get("corpus_digest") or corpus_file
     shard_dirs = [
         rd / "assignments",
         rd / "mstep" / "node_membership",
@@ -1208,6 +1253,7 @@ def support_inputs(run_dir: Path, round_index: int, rules: RunRules) -> dict:
     return {
         "round": int(round_index),
         "corpus": corpus,
+        "corpus_file": corpus_file,
         "shards": [s.replace(str(run_dir), "<run>") for s in shards],
         "files": files,
         "records": records,
@@ -1263,6 +1309,7 @@ def build_support(
     block_rows: int = BLOCK_ROWS,
     bucket_bytes: int = BUCKET_BYTES,
     verify: int | None = None,
+    verify_seed: int = 0,
     keep_work: bool = False,
     progress: Callable[[str], None] | None = None,
 ) -> SupportBuild:
@@ -1299,9 +1346,10 @@ def build_support(
     # Facts and consensus: reused when the work directory's stamp is this key.
     t = time.perf_counter()
     prep_stamp = work / _PREP
+    prep = read_json(prep_stamp)
     prepared = (
-        prep_stamp.exists()
-        and json.loads(prep_stamp.read_text()).get("key") == key
+        isinstance(prep, dict)
+        and prep.get("key") == key
         and (work / _FACTS).exists()
         and (work / _CONSENSUS).exists()
     )
@@ -1324,7 +1372,7 @@ def build_support(
             w.write_table(facts, max_chunksize=int(block_rows))
         tmp.replace(work / _FACTS)
         write_consensus(run_dir, work / _CONSENSUS)
-        prep_stamp.write_text(json.dumps({"key": key}))
+        write_json(prep_stamp, {"key": key})
         facts = _read_ipc(work / _FACTS)
     seconds["prepare"] = time.perf_counter() - t
     n = facts.num_rows
@@ -1383,9 +1431,17 @@ def build_support(
     if verify != 0:
         say("verification: rebuilding reads from the store")
         checked = verify_store(
-            out_dir, work / _CONSENSUS, Path(corpus), sample=verify, threads=threads
+            out_dir,
+            work / _CONSENSUS,
+            Path(corpus),
+            sample=verify,
+            seed=verify_seed,
+            threads=threads,
         )
     seconds["verify"] = time.perf_counter() - t
+    # The handles a one-worker build opened in this process map the work
+    # files; closed here, so removing the work frees its disk (R5).
+    _HANDLES.clear()
     if not keep_work:
         shutil.rmtree(work, ignore_errors=True)
     report = {

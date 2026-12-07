@@ -35,7 +35,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
-from constellation.core.stages import input_identity
+from constellation.core.stages import input_identity, read_json, write_json
 from constellation.sequencing.transcriptome.atlas.schemas import (
     ATLAS_EVIDENCE_ARC_TABLE,
     ATLAS_EVIDENCE_CLUSTER_TABLE,
@@ -219,8 +219,16 @@ def map_evidence(
 
 
 def evidence_templates(round_dir: Path) -> np.ndarray:
-    """Ids of the templates that left compact column evidence."""
-    shards = sorted((Path(round_dir) / "mstep" / "columns").glob("*.parquet"))
+    """Ids of the templates that left compact column evidence, read from the
+    shards the round recorded (``round_io.round_mstep_shards``), never a glob
+    that would take an earlier attempt's (review of 2026-12-07, W3)."""
+    from constellation.sequencing.transcriptome.cluster.denovo.em.round_io import (
+        round_mstep_shards,
+    )
+
+    if not (Path(round_dir) / "mstep" / "columns").is_dir():
+        return np.empty(0, np.int64)
+    shards = round_mstep_shards(Path(round_dir), "columns")
     if not shards:
         return np.empty(0, np.int64)
     ids = [
@@ -252,11 +260,8 @@ def evidence_inputs(run_dir: Path, round_index: int) -> dict:
     shards = input_identity(
         p for d in dirs if d.exists() for p in sorted(d.glob("*.parquet"))
     )
-    params = (
-        json.loads((rd / "params.json").read_text())
-        if (rd / "params.json").exists()
-        else {}
-    )
+    params = read_json(rd / "params.json")
+    params = params if isinstance(params, dict) else {}
     return {
         "round": int(round_index),
         "corpus": params.get("corpus_digest")
@@ -368,8 +373,8 @@ def sort_assignments(
     work.mkdir(parents=True, exist_ok=True)
     out = work / "assignments.arrow"
     stamp_path = work / _STAMP
-    if stamp_path.exists() and out.exists():
-        stamp = json.loads(stamp_path.read_text())
+    stamp = read_json(stamp_path) if out.exists() else None
+    if isinstance(stamp, dict):
         if stamp.get("key") == key and stamp.get("bytes") == out.stat().st_size:
             got = (
                 np.asarray(stamp["rows"], np.int64),
@@ -449,16 +454,15 @@ def sort_assignments(
         raise AtlasBuildError("no assignment rows for the evidence templates")
     tmp.replace(out)
     shutil.rmtree(buckets, ignore_errors=True)
-    stamp_path.write_text(
-        json.dumps(
-            {
-                "key": key,
-                "bytes": out.stat().st_size,
-                "rows": rows.tolist(),
-                "lo": lo.tolist(),
-                "hi": hi.tolist(),
-            }
-        )
+    write_json(
+        stamp_path,
+        {
+            "key": key,
+            "bytes": out.stat().st_size,
+            "rows": rows.tolist(),
+            "lo": lo.tolist(),
+            "hi": hi.tolist(),
+        },
     )
     return out, rows, lo, hi
 
@@ -503,12 +507,16 @@ def replay_unit(
     )
 
     out = Path(out_dir) / f"u{int(unit):05d}"
-    try:
-        stamp = json.loads((out / _STAMP).read_text())
-        if stamp.get("key") == key:
-            return {**stamp, "reused": True}
-    except (OSError, ValueError):
-        pass
+    stamp = read_json(out / _STAMP)
+    if (
+        isinstance(stamp, dict)
+        and stamp.get("key") == key
+        and all(
+            (out / n).is_file()
+            for n in ("columns.arrow", "arcs.arrow", "clusters.json")
+        )
+    ):
+        return {**stamp, "reused": True}
     if out.exists():
         shutil.rmtree(out)
     out.mkdir(parents=True)
@@ -623,11 +631,9 @@ def replay_unit(
         ):
             w.write_table(tab)
         sizes[name] = tab.num_rows
-    (out / "clusters.json").write_text(json.dumps(cl_rows))
+    write_json(out / "clusters.json", cl_rows)
     stamp = {"key": key, "counts": counts, "rows": sizes}
-    tmp = out / (_STAMP + ".tmp")
-    tmp.write_text(json.dumps(stamp))
-    tmp.replace(out / _STAMP)
+    write_json(out / _STAMP, stamp)
     return {**stamp, "reused": False}
 
 
@@ -723,6 +729,7 @@ def build_evidence(
         )
         arcs.append(pa.ipc.open_file(pa.memory_map(str(d / "arcs.arrow"))).read_all())
         cl.extend(json.loads((d / "clusters.json").read_text()))
+    _SORTED.clear()  # the sorted assignments' map; the work is removed later
     col_t = pa.concat_tables(cols).sort_by(
         [("cluster_id", "ascending"), ("frame_col", "ascending")]
     )
