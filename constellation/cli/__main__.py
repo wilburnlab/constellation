@@ -499,6 +499,7 @@ def _cmd_doctor(_args: argparse.Namespace) -> int:
     # Taxonomy + catalog rows — surface bundled vs fetched + per-source counts.
     rows.append(_doctor_taxonomy_row())
     rows.append(_doctor_catalogs_row())
+    rows.extend(_doctor_annotation_rows())
     rows.append(_doctor_koina_row())
     rows.extend(_doctor_percolator_rows())
     rows.extend(_doctor_jchronologer_rows())
@@ -770,6 +771,41 @@ def _doctor_catalogs_row() -> tuple[str, str, str, str]:
     )
 
 
+def _doctor_annotation_rows() -> list[tuple[str, str, str, str]]:
+    """The annotation engine's databases and its in-process tools."""
+    rows: list[tuple[str, str, str, str]] = []
+    try:
+        from constellation.annotation.databases import DATABASES, databases_root, installed
+    except Exception as exc:  # pragma: no cover
+        return [("databases", "warn", "—", f"import error: {exc}")]
+    for name in sorted(DATABASES):
+        try:
+            found = installed(name)
+        except Exception as exc:  # a broken install, reported, not raised
+            rows.append((name, "warn", "—", f"{exc}"))
+            continue
+        if not found:
+            rows.append(
+                (name, "ok", "—", f"(not fetched: constellation databases fetch {name}; {databases_root()})")
+            )
+            continue
+        db = found[-1]
+        where = f"{db.data_path}" + (" (legacy reference install)" if db.legacy else "")
+        rows.append((name, "ok", db.release, where))
+    # metapredict runs in-process (the disorder annotator): report the
+    # installed package without importing it (it loads torch).
+    from importlib import metadata
+
+    try:
+        version = metadata.version("metapredict")
+    except metadata.PackageNotFoundError:
+        rows.append(("metapredict", "not found", "—", "(pip install 'metapredict>=3')"))
+    else:
+        status = "ok" if int(version.split(".")[0]) >= 3 else "too old"
+        rows.append(("metapredict", status, version, "python package (in-process)"))
+    return rows
+
+
 def _cache_integrity_warnings(root) -> list[str]:
     """Walk the cache and collect human-readable warning lines."""
     from constellation.sequencing.reference.handle import (
@@ -840,6 +876,10 @@ def _build_parser() -> argparse.ArgumentParser:
     # Taxonomy + catalog management.
     _build_taxonomy_parser(subs)
     _build_catalog_parser(subs)
+
+    # The databases the annotation engine searches (SwissProt).
+    from constellation.cli.databases import build_parser as _build_databases_parser
+    _build_databases_parser(subs)
 
     # Mass-spectrometry workflows (EncyclopeDIA jar wrappers + the novel
     # peptide classifier + DIA collision filter). Lazy import so the
