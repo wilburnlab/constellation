@@ -8,6 +8,9 @@ immediate signal if someone breaks the import DAG.
 # ruff: noqa: F401
 
 import constellation
+import constellation.annotation
+import constellation.annotation.keys
+import constellation.annotation.schemas
 import constellation.core
 import constellation.core.chem
 import constellation.core.chem.elements

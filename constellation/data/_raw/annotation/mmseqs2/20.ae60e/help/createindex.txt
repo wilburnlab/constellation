@@ -1,0 +1,72 @@
+usage: mmseqs createindex <i:sequenceDB> <tmpDir> [options]
+ By Martin Steinegger <martin.steinegger@snu.ac.kr>
+options: prefilter:
+ --seed-sub-mat TWIN          Substitution matrix file for k-mer generation [aa:VTML80.out,nucl:nucleotide.out]
+ -k INT                       k-mer length (0: automatically set to optimum) [0]
+ --alph-size TWIN             Alphabet size (range 2-21) [aa:21,nucl:5]
+ --comp-bias-corr INT         Correct for locally biased amino acid composition (range 0-1) [1]
+ --comp-bias-corr-scale FLOAT Correct for locally biased amino acid composition (range 0-1) [1.000]
+ --max-seqs INT               Maximum results per query sequence allowed to pass the prefilter (affects sensitivity) [300]
+ --mask INT                   Mask sequences in prefilter stage with tantan: 0: w/o low complexity masking, 1: with low complexity masking [1]
+ --mask-prob FLOAT            Mask sequences is probablity is above threshold [0.900]
+ --mask-lower-case INT        Lowercase letters will be excluded from k-mer search 0: include region, 1: exclude region [0]
+ --mask-n-repeat INT          Repeat letters that occur > threshold in a rwo [0]
+ --spaced-kmer-mode INT       0: use consecutive positions in k-mers; 1: use spaced k-mers [1]
+ --spaced-kmer-pattern STR    User-specified spaced k-mer pattern []
+ -s FLOAT                     Sensitivity: 1.0 faster; 4.0 fast; 7.5 sensitive [7.500]
+ --k-score TWIN               k-mer threshold for generating similar k-mer lists [seq:0,prof:0]
+ --split INT                  Split input into N equally distributed chunks. 0: set the best split automatically [0]
+ --split-memory-limit BYTE    Set max memory per split. E.g. 800B, 5K, 10M, 1G. Default (0) to all available system memory [0]
+misc:
+ --check-compatible INT       0: Always recreate index, 1: Check if recreating index is needed, 2: Fail if index is incompatible [0]
+ --search-type INT            Search type 0: auto 1: amino acid, 2: translated, 3: nucleotide, 4: translated nucleotide alignment [0]
+ --min-length INT             Minimum codon number in open reading frames [30]
+ --max-length INT             Maximum codon number in open reading frames [32734]
+ --max-gaps INT               Maximum number of codons with gaps or unknown residues before an open reading frame is rejected [2147483647]
+ --contig-start-mode INT      Contig start can be 0: incomplete, 1: complete, 2: both [2]
+ --contig-end-mode INT        Contig end can be 0: incomplete, 1: complete, 2: both [2]
+ --orf-start-mode INT         Orf fragment can be 0: from start to stop, 1: from any to stop, 2: from last encountered start to stop (no start in the middle) [1]
+ --forward-frames STR         Comma-separated list of frames on the forward strand to be extracted [1,2,3]
+ --reverse-frames STR         Comma-separated list of frames on the reverse strand to be extracted [1,2,3]
+ --translation-table INT      1) CANONICAL, 2) VERT_MITOCHONDRIAL, 3) YEAST_MITOCHONDRIAL, 4) MOLD_MITOCHONDRIAL, 5) INVERT_MITOCHONDRIAL, 6) CILIATE
+                              9) FLATWORM_MITOCHONDRIAL, 10) EUPLOTID, 11) PROKARYOTE, 12) ALT_YEAST, 13) ASCIDIAN_MITOCHONDRIAL, 14) ALT_FLATWORM_MITOCHONDRIAL
+                              15) BLEPHARISMA, 16) CHLOROPHYCEAN_MITOCHONDRIAL, 21) TREMATODE_MITOCHONDRIAL, 22) SCENEDESMUS_MITOCHONDRIAL
+                              23) THRAUSTOCHYTRIUM_MITOCHONDRIAL, 24) PTEROBRANCHIA_MITOCHONDRIAL, 25) GRACILIBACTERIA, 26) PACHYSOLEN, 27) KARYORELICT, 28) CONDYLOSTOMA
+                               29) MESODINIUM, 30) PERTRICH, 31) BLASTOCRITHIDIA [1]
+ --translate INT              Translate ORF to amino acid [0]
+ --use-all-table-starts BOOL  Use all alternatives for a start codon in the genetic table, if false - only ATG (AUG) [0]
+ --id-offset INT              Numeric ids in index file are offset by this value [0]
+ --sequence-overlap INT       Overlap between sequences [0]
+ --sequence-split-mode INT    Sequence split mode 0: copy data, 1: soft link data and write new index, [1]
+ --headers-split-mode INT     Header split mode: 0: split position, 1: original header [0]
+ --translation-mode INT       Translation AA seq from nucleotide by 0: ORFs, 1: full reading frames [0]
+common:
+ --max-seq-len INT            Maximum sequence length [65535]
+ -v INT                       Verbosity level: 0: quiet, 1: +errors, 2: +warnings, 3: +info [3]
+ --threads INT                Number of CPU-cores used (all by default) [N]
+ --compressed INT             Write compressed output [0]
+ --remove-tmp-files BOOL      Delete temporary files [0]
+expert:
+ --index-subset INT           Create specialized index with subset of entries
+                              0: normal index
+                              1: index without headers
+                              2: index without prefiltering data
+                              4: index without aln (for cluster db)
+                              8: no sequence lookup (good for GPU only searches)
+                              Flags can be combined bit wise [0]
+ --create-lookup INT          Create database lookup file (can be very large) [0]
+ --strand INT                 Strand selection only works for DNA/DNA search 0: reverse, 1: forward, 2: both [1]
+
+examples:
+ # Create protein sequence index
+ mmseqs createindex sequenceDB tmp
+
+ # Create TBLASTX/N index from nucleotide sequences
+ mmseqs createindex sequenceDB tmp --search-type 2
+
+ # Create BLASTN index from nucleotide sequences
+ mmseqs createindex sequenceDB tmp --search-type 3
+
+references:
+ - Steinegger M, Soding J: MMseqs2 enables sensitive protein sequence searching for the analysis of massive data sets. Nature Biotechnology, 35(11), 1026-1028 (2017)
+ - Mirdita M, Steinegger M, Soding J: MMseqs2 desktop and local web server app for fast, interactive sequence searches. Bioinformatics, 35(16), 2856-2858 (2019)
