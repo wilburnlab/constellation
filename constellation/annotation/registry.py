@@ -19,8 +19,11 @@ from constellation.annotation.base import Annotator
 
 __all__ = ["ANNOTATORS", "annotator", "available", "register"]
 
-#: name → (module, class). Filled as each annotator lands (PR2 P4).
-ANNOTATORS: dict[str, tuple[str, str]] = {}
+#: name → (module, class): the engine's own, sequence-keyed annotators.
+ANNOTATORS: dict[str, tuple[str, str]] = {
+    "homology": ("constellation.annotation.homology", "Homology"),
+    "disorder": ("constellation.annotation.disorder", "Disorder"),
+}
 
 _REGISTERED: dict[str, type] = {}
 

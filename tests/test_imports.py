@@ -10,6 +10,9 @@ immediate signal if someone breaks the import DAG.
 import constellation
 import constellation.annotation
 import constellation.annotation.base
+import constellation.annotation.databases
+import constellation.annotation.disorder
+import constellation.annotation.homology
 import constellation.annotation.keys
 import constellation.annotation.registry
 import constellation.annotation.run

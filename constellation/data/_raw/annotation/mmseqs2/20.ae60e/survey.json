@@ -4,7 +4,14 @@
  "executable_sha256": "c1703f2c8f160395d88e7637fd0e31c4fd6f6cf939c53cff16e939e744ef3234",
  "source": "interpreter",
  "fixture_sha256": "6894b3b50a5919b3d0a5c80fa792cd2f2a65186eea04f67994399b59864b3fb6",
- "format_output": "query,target,fident,pident,alnlen,mismatch,gapopen,qstart,qend,qlen,tstart,tend,tlen,evalue,bits,qcov,tcov",
+ "format_output": "query,target,fident,alnlen,qstart,qend,qlen,tstart,tend,tlen,evalue,bits,qcov,tcov,theader",
+ "search_args": [
+  "-s",
+  "7.5",
+  "-e",
+  "0.001",
+  "-a"
+ ],
  "commands": [
   {
    "args": [
@@ -43,6 +50,10 @@
     "$TMP/srch",
     "--threads",
     "1",
+    "-s",
+    "7.5",
+    "-e",
+    "0.001",
     "-a"
    ],
    "exit": 0
@@ -55,7 +66,7 @@
     "$TMP/aln",
     "$TMP/aln.tsv",
     "--format-output",
-    "query,target,fident,pident,alnlen,mismatch,gapopen,qstart,qend,qlen,tstart,tend,tlen,evalue,bits,qcov,tcov",
+    "query,target,fident,alnlen,qstart,qend,qlen,tstart,tend,tlen,evalue,bits,qcov,tcov,theader",
     "--threads",
     "1"
    ],
@@ -63,119 +74,119 @@
   }
  ],
  "proteins": {
-  "p00": {
+  "q0": {
    "header": "uniprot:P01326 INS2_MOUSE signal peptide (insulin-2)",
    "length": 110,
    "stored": "same",
    "self_hit": true,
    "n_hits": 2
   },
-  "p01": {
+  "q1": {
    "header": "uniprot:P07724 ALBU_MOUSE signal peptide and propeptide (albumin)",
    "length": 608,
    "stored": "same",
    "self_hit": true,
    "n_hits": 1
   },
-  "p02": {
+  "q2": {
    "header": "uniprot:P15409 OPSD_MOUSE seven transmembrane helices (rhodopsin)",
    "length": 348,
    "stored": "same",
    "self_hit": true,
    "n_hits": 1
   },
-  "p03": {
+  "q3": {
    "header": "uniprot:P0DP26 CALM1_MOUSE EF-hand domains (calmodulin-1)",
    "length": 149,
    "stored": "same",
    "self_hit": true,
    "n_hits": 2
   },
-  "p04": {
+  "q4": {
    "header": "uniprot:Q61411 RASH_MOUSE small GTPase domain (HRas)",
    "length": 189,
    "stored": "same",
    "self_hit": true,
    "n_hits": 2
   },
-  "p05": {
+  "q5": {
    "header": "uniprot:P07978 PRM2_MOUSE disordered, arginine-rich (protamine-2)",
    "length": 107,
    "stored": "same",
    "self_hit": true,
    "n_hits": 2
   },
-  "p06": {
+  "q6": {
    "header": "uniprot:P02340 P53_MOUSE disordered termini around a DNA-binding domain (p53)",
    "length": 390,
    "stored": "same",
    "self_hit": true,
    "n_hits": 1
   },
-  "p07": {
+  "q7": {
    "header": "uniprot:O55042 SYUA_MOUSE intrinsically disordered (alpha-synuclein)",
    "length": 140,
    "stored": "same",
    "self_hit": true,
    "n_hits": 1
   },
-  "p08": {
+  "q8": {
    "header": "uniprot:P11352 GPX1_MOUSE selenocysteine U (glutathione peroxidase 1)",
    "length": 201,
    "stored": "same",
    "self_hit": true,
    "n_hits": 1
   },
-  "p09": {
+  "q9": {
    "header": "em_261116:1172 most reads of a cluster with a protein, 50149 reads, 107 aa",
    "length": 107,
    "stored": "same",
    "self_hit": true,
    "n_hits": 2
   },
-  "p10": {
+  "q10": {
    "header": "em_261116:200 second most reads of a cluster with a protein, 46685 reads, 305 aa",
    "length": 305,
    "stored": "same",
    "self_hit": true,
    "n_hits": 1
   },
-  "p11": {
+  "q11": {
    "header": "em_261116:1529817 longest protein, 4 reads, 2671 aa",
    "length": 2671,
    "stored": "same",
    "self_hit": true,
    "n_hits": 1
   },
-  "p12": {
+  "q12": {
    "header": "em_261116:535 shortest protein, 1 reads, 30 aa",
    "length": 30,
    "stored": "same",
    "self_hit": true,
    "n_hits": 1
   },
-  "p13": {
+  "q13": {
    "header": "edge:x calmodulin-1 with X at position 20",
    "length": 149,
    "stored": "same",
    "self_hit": true,
    "n_hits": 2
   },
-  "p14": {
+  "q14": {
    "header": "edge:terminal_stop insulin-2 ending in *",
    "length": 111,
    "stored": "same",
    "self_hit": true,
    "n_hits": 2
   },
-  "p15": {
+  "q15": {
    "header": "edge:lowercase HRas in lower case",
    "length": 189,
    "stored": "same",
    "self_hit": true,
    "n_hits": 2
   },
-  "p16": {
+  "q16": {
    "header": "edge:length1 a single M",
    "length": 1,
    "stored": "same",

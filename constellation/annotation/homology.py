@@ -1,0 +1,371 @@
+"""``homology``: proteins searched against protein databases by mmseqs2.
+
+One feature set per target, ``homology.<target>`` (``hits``):
+``homology.swissprot`` against an installed SwissProt
+(``annotation.databases``), and ``homology.proteome`` against an organism's
+proteome (a reference install's ``protein.faa``, given by path; review P9).
+A protein with a hit has up to ``max_hits`` rows, ranked from 0 by mmseqs's
+own order (e-value, then bit score); one with none is ``no_hit``.
+
+Each target is made into an mmseqs database and index once
+(``createdb`` + ``createindex``, through ``core.stages.stamped_build``,
+under the databases cache) and every batch runs ``createdb`` on its
+proteins, then ``search`` and ``convertalis`` per target. Coordinates are
+0-based and half-open on both sequences; ``identity`` is mmseqs's
+``fident`` (identical aligned pairs over the alignment's length),
+coverages are fractions of each sequence, and ``description`` is the
+target's FASTA header.
+
+mmseqs takes every canonical residue (``X``, ``U``, ``B``, ...: the survey,
+``data/_raw/annotation/mmseqs2/``), so nothing is refused; a protein too
+short to seed a k-mer (a single residue) is ``no_hit``, not an error.
+
+The identity holds mmseqs's version and SHA-256, each target's identity
+(a database's release and fetched SHA-256; a proteome's name and
+SHA-256), and every parameter that changes a hit. Threads and the memory
+split do not.
+"""
+
+from __future__ import annotations
+
+import os
+import shutil
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import pyarrow as pa
+
+from constellation.annotation.base import (
+    Batch,
+    BatchResult,
+    Capabilities,
+    FeatureSet,
+    Refusals,
+    statuses,
+)
+from constellation.annotation.databases import (
+    Database,
+    cached_sha256,
+    databases_root,
+    open_database,
+)
+from constellation.annotation.schemas import ANNOTATION_HIT_TABLE, HIT, NO_HIT
+from constellation.core.stages import stage_key, stamped_build
+
+__all__ = [
+    "CONVERTALIS_FORMAT",
+    "Homology",
+    "Target",
+    "parse_convertalis",
+    "proteome_target",
+]
+
+#: The columns asked of ``convertalis``, in order (``theader`` last: a
+#: header may hold anything but a tab).
+CONVERTALIS_FORMAT = (
+    "query",
+    "target",
+    "fident",
+    "alnlen",
+    "qstart",
+    "qend",
+    "qlen",
+    "tstart",
+    "tend",
+    "tlen",
+    "evalue",
+    "bits",
+    "qcov",
+    "tcov",
+    "theader",
+)
+
+
+@dataclass(frozen=True)
+class Target:
+    """A protein FASTA searched as feature set ``homology.<name>``, labelled
+    ``database`` in hit rows (``<db>@<release>``)."""
+
+    name: str
+    database: str
+    fasta: Path
+    identity: dict[str, Any]
+    #: Where its mmseqs index lives (``derived/`` of a database install).
+    derived_root: Path
+    db: Database | None = field(default=None, compare=False)
+
+
+def database_target(db: Database, *, name: str | None = None) -> Target:
+    return Target(
+        name=name or db.name,
+        database=f"{db.name}@{db.release}",
+        fasta=db.data_path,
+        identity=db.identity(),
+        derived_root=db.derived_dir("x", "x", {}).parent,
+        db=db,
+    )
+
+
+def proteome_target(fasta: Path | str, label: str, *, name: str = "proteome") -> Target:
+    """An organism's proteome (``protein.faa`` of a reference install),
+    ``label`` naming it in hit rows (its handle, e.g.
+    ``mus_musculus@refseq-GCF_000001635.27``)."""
+    fasta = Path(fasta)
+    sha = cached_sha256(fasta)
+    return Target(
+        name=name,
+        database=label,
+        fasta=fasta,
+        identity={"proteome": label, "sha256": sha},
+        derived_root=databases_root() / "_proteomes" / sha[:32] / "derived",
+    )
+
+
+def _memory_limit() -> str:
+    """Two thirds of physical memory, for ``--split-memory-limit``."""
+    try:
+        pages = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
+    except (ValueError, OSError):  # pragma: no cover
+        return "8G"
+    return f"{max(1, pages * 2 // 3 // (1 << 30))}G"
+
+
+def parse_convertalis(
+    text: str, queries: Sequence[int], *, max_hits: int
+) -> list[dict[str, Any]]:
+    """Rows of ``convertalis`` output (``CONVERTALIS_FORMAT``, queries named
+    ``q<index>``) as hit rows keyed by query index, ranked per query in the
+    order mmseqs wrote them, at most ``max_hits`` each."""
+    rows: list[dict[str, Any]] = []
+    rank: dict[int, int] = {}
+    n = len(CONVERTALIS_FORMAT)
+    for line in text.splitlines():
+        if not line:
+            continue
+        parts = line.split("\t", n - 1)
+        if len(parts) != n:
+            raise ValueError(
+                f"convertalis row of {len(parts)} columns, not {n}: {line[:200]!r}"
+            )
+        rec = dict(zip(CONVERTALIS_FORMAT, parts))
+        q = int(rec["query"].removeprefix("q"))
+        if q not in rank:
+            rank[q] = 0
+        if rank[q] >= max_hits:
+            continue
+        rows.append(
+            {
+                "query": queries[q],
+                "target": rec["target"],
+                "rank": rank[q],
+                "identity": float(rec["fident"]),
+                "aln_length": int(rec["alnlen"]),
+                "q_start": int(rec["qstart"]) - 1,
+                "q_end": int(rec["qend"]),
+                "q_len": int(rec["qlen"]),
+                "t_start": int(rec["tstart"]) - 1,
+                "t_end": int(rec["tend"]),
+                "t_len": int(rec["tlen"]),
+                "q_cov": float(rec["qcov"]),
+                "t_cov": float(rec["tcov"]),
+                "evalue": float(rec["evalue"]),
+                "bits": float(rec["bits"]),
+                "description": rec["theader"],
+            }
+        )
+        rank[q] += 1
+    return rows
+
+
+class Homology:
+    """Proteins searched against ``targets`` by mmseqs2."""
+
+    name = "homology"
+    ADAPTER_VERSION = 1
+
+    def __init__(
+        self,
+        *,
+        targets: Sequence[Target] | None = None,
+        sensitivity: float = 7.5,
+        evalue: float = 1e-3,
+        max_hits: int = 5,
+        threads: int = 4,
+        split_memory_limit: str | None = None,
+        index: bool = True,
+    ) -> None:
+        if targets is None:
+            targets = [database_target(open_database("swissprot"))]
+        names = [t.name for t in targets]
+        if not targets or len(set(names)) != len(names):
+            raise ValueError(f"homology needs targets, each named once: {names}")
+        self.targets = tuple(targets)
+        self.sensitivity = sensitivity
+        self.evalue = evalue
+        self.max_hits = max_hits
+        self.threads = threads
+        self.split_memory_limit = split_memory_limit or _memory_limit()
+        #: Precompute each target's k-mer index (``createindex``): about 10 s
+        #: once, worth it for a database searched batch after batch; the
+        #: hits are the same either way (the index is built at the search's
+        #: own sensitivity).
+        self.precompute_index = index
+        self.capabilities = Capabilities(
+            feature_sets=tuple(
+                FeatureSet(
+                    f"homology.{t.name}",
+                    "hits",
+                    (t.database,),
+                    f"mmseqs2 hits in {t.database}",
+                )
+                for t in self.targets
+            ),
+            batch_size=20_000,
+        )
+        self._mmseqs: dict[str, Any] | None = None
+
+    def _tool(self) -> dict[str, Any]:
+        if self._mmseqs is None:
+            from constellation.thirdparty.mmseqs2_run import mmseqs_identity
+
+            self._mmseqs = mmseqs_identity()
+        return self._mmseqs
+
+    def _search_args(self) -> list[str]:
+        return ["-s", str(self.sensitivity), "-e", format(self.evalue, "g"), "-a"]
+
+    def identity(self) -> dict[str, Any]:
+        tool = self._tool()
+        return {
+            "name": self.name,
+            "adapter_version": self.ADAPTER_VERSION,
+            "mmseqs2": {"version": tool["version"], "sha256": tool["sha256"]},
+            "targets": [
+                {"name": t.name, "database": t.database, **t.identity}
+                for t in self.targets
+            ],
+            "search": self._search_args(),
+            "max_hits": self.max_hits,
+            "format": list(CONVERTALIS_FORMAT),
+        }
+
+    def check(self, batch: Batch) -> Refusals:
+        return Refusals.none(len(batch))
+
+    def index(self, target: Target, *, log: Path | None = None) -> Path:
+        """``target``'s mmseqs database and index, built once."""
+        from constellation.thirdparty.mmseqs2_run import run_mmseqs
+
+        tool = self._tool()
+        params = {
+            "createdb": ["--dbtype", "1"],
+            "createindex": ["-s", str(self.sensitivity)]
+            if self.precompute_index
+            else None,
+        }
+        version = str(tool["version"])
+        key = stage_key(target=target.identity, tool=tool["sha256"], params=params)
+        final = target.derived_root / f"mmseqs2-{version}-{stage_key(**params)[:12]}"
+
+        def build(tmp: Path) -> None:
+            logs = tmp / "logs"
+            run_mmseqs(
+                ["createdb", target.fasta, tmp / "db", *params["createdb"]],
+                log_dir=logs,
+                name="createdb",
+            )
+            if params["createindex"] is not None:
+                run_mmseqs(
+                    [
+                        "createindex",
+                        tmp / "db",
+                        tmp / "tmp",
+                        *params["createindex"],
+                        "--threads",
+                        self.threads,
+                    ],
+                    log_dir=logs,
+                    name="createindex",
+                )
+                shutil.rmtree(tmp / "tmp")  # createindex's scratch, inside this build
+
+        if target.db is not None:
+            return target.db.build_derived("mmseqs2", version, params, build) / "db"
+        return stamped_build(final, key, build) / "db"
+
+    def run(self, batch: Batch, work_dir: Path) -> BatchResult:
+        from constellation.thirdparty.mmseqs2_run import run_mmseqs
+
+        work_dir = Path(work_dir)
+        logs = work_dir / "logs"
+        fasta = work_dir / "query.fasta"
+        with fasta.open("w") as fh:
+            for i, seq in enumerate(batch.sequences):
+                fh.write(f">q{i}\n{seq}\n")
+        qdb = work_dir / "qdb"
+        run_mmseqs(
+            ["createdb", fasta, qdb, "--dbtype", "1"], log_dir=logs, name="createdb"
+        )
+        threads = ["--threads", str(self.threads)]
+        status_parts, hit_parts = [], []
+        queries = list(range(len(batch)))
+        for t in self.targets:
+            tdb = self.index(t)
+            aln = work_dir / f"aln_{t.name}"
+            run_mmseqs(
+                [
+                    "search",
+                    qdb,
+                    tdb,
+                    aln,
+                    work_dir / f"tmp_{t.name}",
+                    *self._search_args(),
+                    *threads,
+                    "--split-memory-limit",
+                    self.split_memory_limit,
+                ],
+                log_dir=logs,
+                name=f"search_{t.name}",
+            )
+            out = work_dir / f"{t.name}.tsv"
+            run_mmseqs(
+                [
+                    "convertalis",
+                    qdb,
+                    tdb,
+                    aln,
+                    out,
+                    "--format-output",
+                    ",".join(CONVERTALIS_FORMAT),
+                    *threads,
+                ],
+                log_dir=logs,
+                name=f"convertalis_{t.name}",
+            )
+            rows = parse_convertalis(out.read_text(), queries, max_hits=self.max_hits)
+            hit_q = sorted({r["query"] for r in rows})
+            states = [NO_HIT] * len(batch)
+            for q in hit_q:
+                states[q] = HIT
+            fs = f"homology.{t.name}"
+            status_parts.append(statuses(batch, fs, states))
+            if rows:
+                idx = pa.array([r["query"] for r in rows], pa.int64())
+                keys = batch.proteins.take(idx)
+                cols = {
+                    "content_id": keys.column("content_id"),
+                    "seq_digest": keys.column("seq_digest"),
+                    "feature_set": [fs] * len(rows),
+                    "database": [t.database] * len(rows),
+                }
+                for name in ANNOTATION_HIT_TABLE.names[4:]:
+                    cols[name] = [r[name] for r in rows]
+                hit_parts.append(
+                    pa.table(cols)
+                    .select(ANNOTATION_HIT_TABLE.names)
+                    .cast(ANNOTATION_HIT_TABLE)
+                )
+        results = {"hits": pa.concat_tables(hit_parts)} if hit_parts else {}
+        return BatchResult(pa.concat_tables(status_parts), results)

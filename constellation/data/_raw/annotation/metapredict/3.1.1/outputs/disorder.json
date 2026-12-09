@@ -1,5 +1,5 @@
 {
- "p00": {
+ "q0": {
   "header": "uniprot:P01326 INS2_MOUSE signal peptide (insulin-2)",
   "length": 110,
   "n_scores": 110,
@@ -125,7 +125,7 @@
    ]
   ]
  },
- "p01": {
+ "q1": {
   "header": "uniprot:P07724 ALBU_MOUSE signal peptide and propeptide (albumin)",
   "length": 608,
   "n_scores": 608,
@@ -754,7 +754,7 @@
    ]
   ]
  },
- "p02": {
+ "q2": {
   "header": "uniprot:P15409 OPSD_MOUSE seven transmembrane helices (rhodopsin)",
   "length": 348,
   "n_scores": 348,
@@ -1127,7 +1127,7 @@
    ]
   ]
  },
- "p03": {
+ "q3": {
   "header": "uniprot:P0DP26 CALM1_MOUSE EF-hand domains (calmodulin-1)",
   "length": 149,
   "n_scores": 149,
@@ -1292,7 +1292,7 @@
    ]
   ]
  },
- "p04": {
+ "q4": {
   "header": "uniprot:Q61411 RASH_MOUSE small GTPase domain (HRas)",
   "length": 189,
   "n_scores": 189,
@@ -1497,7 +1497,7 @@
    ]
   ]
  },
- "p05": {
+ "q5": {
   "header": "uniprot:P07978 PRM2_MOUSE disordered, arginine-rich (protamine-2)",
   "length": 107,
   "n_scores": 107,
@@ -1620,7 +1620,7 @@
   ],
   "folded_domains": []
  },
- "p06": {
+ "q6": {
   "header": "uniprot:P02340 P53_MOUSE disordered termini around a DNA-binding domain (p53)",
   "length": 390,
   "n_scores": 390,
@@ -2035,7 +2035,7 @@
    ]
   ]
  },
- "p07": {
+ "q7": {
   "header": "uniprot:O55042 SYUA_MOUSE intrinsically disordered (alpha-synuclein)",
   "length": 140,
   "n_scores": 140,
@@ -2191,7 +2191,7 @@
   ],
   "folded_domains": []
  },
- "p08": {
+ "q8": {
   "header": "uniprot:P11352 GPX1_MOUSE selenocysteine U (glutathione peroxidase 1)",
   "length": 201,
   "error": {
@@ -2199,7 +2199,7 @@
    "message": "Invalid amino acid detected: U"
   }
  },
- "p09": {
+ "q9": {
   "header": "em_261116:1172 most reads of a cluster with a protein, 50149 reads, 107 aa",
   "length": 107,
   "n_scores": 107,
@@ -2322,7 +2322,7 @@
   ],
   "folded_domains": []
  },
- "p10": {
+ "q10": {
   "header": "em_261116:200 second most reads of a cluster with a protein, 46685 reads, 305 aa",
   "length": 305,
   "n_scores": 305,
@@ -2643,7 +2643,7 @@
    ]
   ]
  },
- "p11": {
+ "q11": {
   "header": "em_261116:1529817 longest protein, 4 reads, 2671 aa",
   "length": 2671,
   "n_scores": 2671,
@@ -5347,7 +5347,7 @@
    ]
   ]
  },
- "p12": {
+ "q12": {
   "header": "em_261116:535 shortest protein, 1 reads, 30 aa",
   "length": 30,
   "n_scores": 30,
@@ -5393,7 +5393,7 @@
   ],
   "folded_domains": []
  },
- "p13": {
+ "q13": {
   "header": "edge:x calmodulin-1 with X at position 20",
   "length": 149,
   "error": {
@@ -5401,7 +5401,7 @@
    "message": "Invalid amino acid detected: X"
   }
  },
- "p14": {
+ "q14": {
   "header": "edge:terminal_stop insulin-2 ending in *",
   "length": 111,
   "error": {
@@ -5409,7 +5409,7 @@
    "message": "Invalid amino acid detected: *"
   }
  },
- "p15": {
+ "q15": {
   "header": "edge:lowercase HRas in lower case",
   "length": 189,
   "n_scores": 189,
@@ -5614,7 +5614,7 @@
    ]
   ]
  },
- "p16": {
+ "q16": {
   "header": "edge:length1 a single M",
   "length": 1,
   "n_scores": 1,

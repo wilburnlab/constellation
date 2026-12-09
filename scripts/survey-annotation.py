@@ -42,11 +42,12 @@ FIXTURE = RAW / "fixture_proteins.fasta"
 
 #: The modules PR2's homology adapter calls, and the one-call form beside them.
 MMSEQS_MODULES = ("createdb", "createindex", "search", "convertalis", "easy-search")
-#: convertalis columns the hit table is made from (``annotation.schemas``).
-MMSEQS_FORMAT = (
-    "query,target,fident,pident,alnlen,mismatch,gapopen,"
-    "qstart,qend,qlen,tstart,tend,tlen,evalue,bits,qcov,tcov"
-)
+#: convertalis columns and search settings: the homology adapter's own
+#: (``annotation.homology``), so its parser is tested on this output.
+from constellation.annotation.homology import CONVERTALIS_FORMAT  # noqa: E402
+
+MMSEQS_FORMAT = ",".join(CONVERTALIS_FORMAT)
+SEARCH_ARGS = ("-s", "7.5", "-e", "0.001", "-a")
 
 
 def read_fasta(path: Path) -> list[tuple[str, str]]:
@@ -106,7 +107,7 @@ def survey_mmseqs(records: list[tuple[str, str]]) -> dict:
         # Named by position: the headers hold spaces, and mmseqs keys on the
         # first word.
         fasta.write_text(
-            "".join(f">p{i:02d}\n{s}\n" for i, (_, s) in enumerate(records))
+            "".join(f">q{i}\n{s}\n" for i, (_, s) in enumerate(records))
         )
 
         def mm(*args: str) -> subprocess.CompletedProcess:
@@ -137,7 +138,7 @@ def survey_mmseqs(records: list[tuple[str, str]]) -> dict:
             str(tmp / "srch"),
             "--threads",
             "1",
-            "-a",
+            *SEARCH_ARGS,
         )
         mm(
             "convertalis",
@@ -150,19 +151,16 @@ def survey_mmseqs(records: list[tuple[str, str]]) -> dict:
             "--threads",
             "1",
         )
-        rows = sorted(
-            line.split("\t") for line in (tmp / "aln.tsv").read_text().splitlines()
-        )
+        # mmseqs's own order (the adapter ranks by it), no header.
+        rows = [line.split("\t") for line in (tmp / "aln.tsv").read_text().splitlines()]
         (out / "outputs" / "self_search.tsv").write_text(
-            MMSEQS_FORMAT.replace(",", "\t")
-            + "\n"
-            + "".join("\t".join(r) + "\n" for r in rows)
+            "".join("\t".join(r) + "\n" for r in rows)
         )
 
     stored_by_name = dict(stored)
     edge = {}
     for i, (header, seq) in enumerate(records):
-        name = f"p{i:02d}"
+        name = f"q{i}"
         got = stored_by_name.get(name)
         hits = [r for r in rows if r[0] == name]
         edge[name] = {
@@ -179,6 +177,7 @@ def survey_mmseqs(records: list[tuple[str, str]]) -> dict:
         "source": str(handle.source),
         "fixture_sha256": sha256(FIXTURE),
         "format_output": MMSEQS_FORMAT,
+        "search_args": list(SEARCH_ARGS),
         "commands": commands,
         "proteins": edge,
         "platform": platform.platform(),
@@ -198,7 +197,7 @@ def survey_metapredict(records: list[tuple[str, str]]) -> dict:
 
     results = {}
     for i, (header, seq) in enumerate(records):
-        name = f"p{i:02d}"
+        name = f"q{i}"
         entry: dict = {"header": header, "length": len(seq)}
         try:
             scores = [float(x) for x in meta.predict_disorder(seq)]
