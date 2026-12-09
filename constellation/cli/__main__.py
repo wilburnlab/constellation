@@ -2395,6 +2395,70 @@ def _build_transcriptome_parser(subs) -> None:
     )
     p_atlas.set_defaults(func=_cmd_transcriptome_atlas)
 
+    # ── Annotate an atlas ───────────────────────────────────────────
+    p_ann = tx_subs.add_parser(
+        "annotate",
+        help=(
+            "Annotate an atlas's clusters (those with at least --min-reads "
+            "reads): their proteins by homology and disorder into the shared "
+            "annotation cache, the clusters by their ORF call and the gene "
+            "their reads were aligned to; then the layers (equivalent, "
+            "contained, same_gene, shared_reads) and one feature table, "
+            "published as a new revision of the atlas."
+        ),
+    )
+    p_ann.add_argument(
+        "--atlas", required=True, help="the atlas directory (or the run it belongs to)"
+    )
+    p_ann.add_argument(
+        "--annotators",
+        default="orf_features,homology,disorder,read_vote",
+        help=(
+            "comma-separated, of orf_features, homology, disorder, read_vote "
+            "(default: all four; read_vote needs --align-dir)"
+        ),
+    )
+    p_ann.add_argument(
+        "--align-dir",
+        default=None,
+        help="a genome-guided `transcriptome align` of the same reads, for read_vote",
+    )
+    p_ann.add_argument(
+        "--reference",
+        default=None,
+        help=(
+            "a reference handle: its proteome is searched by homology and its "
+            "genes name the read vote (default: the align's reference, if installed)"
+        ),
+    )
+    p_ann.add_argument(
+        "--reference-dir",
+        default=None,
+        help="a reference install's directory, instead of --reference",
+    )
+    p_ann.add_argument(
+        "--databases",
+        default="swissprot",
+        help="comma-separated databases homology searches (default swissprot; '' for none)",
+    )
+    p_ann.add_argument(
+        "--min-reads", type=int, default=2, help="the clusters in scope (default 2)"
+    )
+    p_ann.add_argument("--threads", type=int, default=4)
+    p_ann.add_argument(
+        "--cache-dir",
+        default=None,
+        help="the annotation cache (default $CONSTELLATION_ANNOTATION_CACHE or ~/.constellation/annotation)",
+    )
+    p_ann.add_argument(
+        "--min-found-fraction",
+        type=float,
+        default=None,
+        help="read_vote is refused below this fraction of members found in the align (default 0.5)",
+    )
+    p_ann.add_argument("--progress", action="store_true", help="say each step on stderr")
+    p_ann.set_defaults(func=_cmd_transcriptome_annotate)
+
 
 def _resolve_input_paths(reads_args: list[str]) -> list[Path]:
     """Expand --reads arguments into a deterministic list of files.
@@ -4706,6 +4770,84 @@ def _atlas_verify_arg(text: str):
     if n < 0:
         raise argparse.ArgumentTypeError("--verify must be 0 or more")
     return n
+
+
+def _cmd_transcriptome_annotate(args: argparse.Namespace) -> int:
+    """Annotate an atlas and publish the result as a new revision."""
+    import sys
+    from pathlib import Path
+
+    from constellation.annotation.databases import DatabaseError
+    from constellation.core.locks import LockHeld
+    from constellation.core.revisions import RevisionError
+    from constellation.sequencing.transcriptome.annotate.read_vote import ReadVoteRefused
+    from constellation.sequencing.transcriptome.annotate.workflow import (
+        AnnotateError,
+        align_reference_handle,
+        annotate_atlas,
+        reference_from_dir,
+        reference_from_handle,
+    )
+    from constellation.sequencing.transcriptome.atlas.read import AtlasError
+    from constellation.thirdparty.registry import ToolNotFoundError
+
+    def err(msg: str, code: int = 1) -> int:
+        print(f"error: {msg}", file=sys.stderr)
+        return code
+
+    names = [a.strip() for a in args.annotators.split(",") if a.strip()]
+    databases = [d.strip() for d in args.databases.split(",") if d.strip()]
+    if args.reference and args.reference_dir:
+        return err("give --reference or --reference-dir, not both", 2)
+    if args.threads < 1:
+        return err("--threads must be at least 1", 2)
+    align = Path(args.align_dir).expanduser() if args.align_dir else None
+    say = (lambda m: print(m, file=sys.stderr, flush=True)) if args.progress else None
+    try:
+        reference = None
+        if args.reference_dir:
+            reference = reference_from_dir(args.reference_dir)
+        elif args.reference:
+            reference = reference_from_handle(args.reference)
+        elif align is not None and (handle := align_reference_handle(align)):
+            try:
+                reference = reference_from_handle(handle)
+            except AnnotateError as exc:
+                print(
+                    f"note: the align's reference {handle} is not installed here "
+                    f"({exc}); no proteome search and no gene names. Give "
+                    f"--reference-dir to name one.",
+                    file=sys.stderr,
+                )
+        result = annotate_atlas(
+            Path(args.atlas).expanduser(),
+            annotators=names,
+            align_dir=align,
+            reference=reference,
+            databases=databases,
+            min_reads=args.min_reads,
+            threads=args.threads,
+            cache_root=Path(args.cache_dir).expanduser() if args.cache_dir else None,
+            min_found_fraction=args.min_found_fraction,
+            progress=say,
+        )
+    except LockHeld:
+        return err(f"another build of {args.atlas} is running (it holds the atlas's lock)")
+    except ReadVoteRefused as exc:
+        return err(f"read_vote refused: {exc}")
+    except (
+        AnnotateError,
+        AtlasError,
+        DatabaseError,
+        RevisionError,
+        ToolNotFoundError,
+        FileNotFoundError,
+    ) as exc:
+        return err(str(exc))
+    print(f"annotated: revision {result.revision} at {result.directory}")
+    for name, states in result.record["feature_table"]["sets"].items():
+        print(f"  {name}: " + ", ".join(f"{k} {v:,}" for k, v in sorted(states.items())))
+    return 0
 
 
 def _cmd_transcriptome_atlas(args: argparse.Namespace) -> int:

@@ -389,6 +389,16 @@ def test_gene_names_come_from_gene_features():
 # ── on a built atlas ───────────────────────────────────────────────────
 
 
+def _samples(base: Path) -> Path:
+    samples = base / "demux_with_samples"
+    (samples / "samples").mkdir(parents=True)
+    pq.write_table(
+        pa.table({"sample_id": [0, 1, 2], "sample_name": ["s0", "s1", "s2"]}),
+        samples / "samples" / "samples.parquet",
+    )
+    return samples
+
+
 @pytest.fixture(scope="module")
 def atlas(tmp_path_factory):
     pytest.importorskip("edlib")
@@ -401,13 +411,7 @@ def atlas(tmp_path_factory):
 
     base = tmp_path_factory.mktemp("annotate_atlas")
     _demux, run = atlas_run(base)
-    samples = base / "demux_with_samples"
-    (samples / "samples").mkdir(parents=True)
-    pq.write_table(
-        pa.table({"sample_id": [0, 1, 2], "sample_name": ["s0", "s1", "s2"]}),
-        samples / "samples" / "samples.parquet",
-    )
-    build_atlas(run, demux_dir=samples, block_rows=16)
+    build_atlas(run, demux_dir=_samples(base), block_rows=16)
     return open_atlas(run / "atlas")
 
 
@@ -520,3 +524,533 @@ def test_read_vote_on_an_atlas(atlas, tmp_path):
         read_vote(atlas, align, cluster_ids=[ids[0], 10**15])
     with pytest.raises(FileNotFoundError, match="gene_assignments"):
         read_vote(atlas, tmp_path / "not_an_align")
+
+
+# ── layers ─────────────────────────────────────────────────────────────
+
+
+def test_relation_layers_are_the_atlas_cluster_edges(atlas):
+    from constellation.sequencing.transcriptome.annotate.layers import (
+        LAYER_COLUMNS,
+        relation_layers,
+    )
+
+    edges = pq.read_table(atlas.path / "tables" / "cluster_edges.parquet").to_pylist()
+    layers = {layer.descriptor.name: layer for layer in relation_layers(atlas)}
+    for name, directed in (("equivalent", False), ("contained", True)):
+        t = layers[name].table
+        assert t.column_names[:6] == LAYER_COLUMNS.names
+        want = sorted(
+            (e["src_cluster_id"], e["dst_cluster_id"], e["identity"], e["n_edits"])
+            for e in edges
+            if e["relation"] == name
+        )
+        got = sorted(
+            (r["src_cluster_id"], r["dst_cluster_id"], r["weight"], r["n_edits"])
+            for r in t.to_pylist()
+        )
+        assert got == want
+        assert all(
+            r["directed"] is directed and r["inferred"] is False for r in t.to_pylist()
+        )
+
+
+def _vote_of(rows):
+    """A read-vote ClusterFeatures from ``(cluster, gene, share)``; gene None: no_hit."""
+    from constellation.sequencing.transcriptome.annotate.read_vote import (
+        DESCRIPTORS as VOTE,
+    )
+
+    n = len(rows)
+    values = {d.name: pa.nulls(n, pa.type_for_alias(d.dtype)) for d in VOTE}
+    values["leading_gene_id"] = pa.array([g for _, g, _ in rows], pa.int64())
+    values["leading_gene"] = pa.array(
+        [None if g is None else f"g{g}" for _, g, _ in rows]
+    )
+    values["leading_share"] = pa.array([s for _, _, s in rows], pa.float32())
+    state = pa.array([NO_HIT if g is None else HIT for _, g, _ in rows])
+    t = finish_table(
+        pa.array([c for c, _, _ in rows], pa.int64()),
+        values,
+        state,
+        pa.nulls(n, pa.string()),
+        VOTE,
+    )
+    return ClusterFeatures("read_vote", t, VOTE, {"name": "read_vote"})
+
+
+def test_same_gene_is_a_star_on_each_genes_deepest_cluster():
+    from constellation.sequencing.transcriptome.annotate.layers import same_gene_layer
+
+    vote = _vote_of(
+        [
+            (1, 7, 1.0),
+            (2, 7, 0.9),
+            (3, 7, 0.8),
+            (4, 8, 1.0),
+            (5, None, None),
+            (6, 9, 1.0),
+            (9, 9, 0.5),
+        ]
+    )
+    depth = pa.table(
+        {"cluster_id": [1, 2, 3, 4, 5, 6, 9], "n_reads": [5, 40, 40, 3, 9, 2, 2]}
+    )
+    layer = same_gene_layer(vote, depth)
+    got = [
+        (r["src_cluster_id"], r["dst_cluster_id"], r["gene_id"], r["weight"])
+        for r in layer.table.to_pylist()
+    ]
+    # Gene 7: 2 and 3 tie at 40 reads, the lower id leads. Gene 9: a tie at 2, 6 leads.
+    # Gene 8 has one cluster and no edge; 5 has no gene.
+    assert sorted(got) == sorted(
+        [(1, 2, 7, 1.0), (3, 2, 7, pytest.approx(0.8)), (9, 6, 9, 0.5)]
+    )
+    assert layer.report == {"edges": 3, "genes": 3, "genes_with_several_clusters": 2}
+
+
+def _shared_oracle(atlas):
+    """``{(src, dst): (reads, templates, split)}`` and counts, by plain loops."""
+    nodes = pq.read_table(atlas.path / "tables" / "nodes.parquet").to_pylist()
+    clusters_of: dict[int, set] = {}
+    for n in nodes:
+        if n["cluster_id"] is not None:
+            clusters_of.setdefault(n["parent_template_id"], set()).add(n["cluster_id"])
+    edges: dict = {}
+    counts = {"no_rival": 0, "unresolved": 0, "own_cluster": 0}
+    for r in atlas.store.reads.select(
+        ["cluster_id", "runner_up_template_id"]
+    ).to_pylist():
+        t = r["runner_up_template_id"]
+        if t is None:
+            counts["no_rival"] += 1
+            continue
+        if t not in clusters_of:
+            counts["unresolved"] += 1
+            continue
+        dsts = clusters_of[t] - {r["cluster_id"]}
+        if not dsts:
+            counts["own_cluster"] += 1
+        for d in dsts:
+            reads, tmpls, split = edges.get((r["cluster_id"], d), (0, set(), False))
+            edges[(r["cluster_id"], d)] = (
+                reads + 1,
+                tmpls | {t},
+                split or len(clusters_of[t]) > 1,
+            )
+    return {k: (v[0], len(v[1]), v[2]) for k, v in edges.items()}, counts
+
+
+@pytest.fixture(scope="module")
+def atlas2(tmp_path_factory):
+    """The panel over two rounds: round 2 measures every read's runner-up
+    (round 1's lazy walk does not)."""
+    pytest.importorskip("edlib")
+    from _atlas_fixtures import atlas_run
+
+    from constellation.sequencing.transcriptome.atlas.read import open_atlas
+    from constellation.sequencing.transcriptome.cluster.denovo.em.atlas import (
+        build_atlas,
+    )
+
+    base = tmp_path_factory.mktemp("annotate_atlas2")
+    _demux, run = atlas_run(base, rounds=2)
+    build_atlas(run, demux_dir=_samples(base), block_rows=16)
+    return open_atlas(run / "atlas")
+
+
+def test_the_one_round_fixture_measured_no_runner_up(atlas):
+    from constellation.sequencing.transcriptome.annotate.layers import (
+        shared_reads_layer,
+    )
+
+    assert atlas.manifest.estep.get("runner_up_measured") is False
+    layer = shared_reads_layer(atlas)
+    assert layer.table.num_rows == 0
+    assert layer.report["unknown"] == atlas.store.reads.num_rows
+
+
+def test_shared_reads_project_runner_ups_through_the_nodes(atlas2):
+    from constellation.sequencing.transcriptome.annotate.layers import (
+        shared_reads_layer,
+    )
+
+    atlas = atlas2
+    assert atlas.manifest.estep.get("runner_up_measured") is True
+    layer = shared_reads_layer(atlas)
+    want, counts = _shared_oracle(atlas)
+    got = {
+        (r["src_cluster_id"], r["dst_cluster_id"]): (
+            int(r["weight"]),
+            r["n_templates"],
+            r["split"],
+        )
+        for r in layer.table.to_pylist()
+    }
+    assert got == want and got, "the fixture's reads have rivals in other clusters"
+    for k, v in counts.items():
+        assert layer.report[k] == v
+    assert all(r["directed"] and r["inferred"] for r in layer.table.to_pylist())
+
+
+def test_runner_ups_a_round_did_not_measure_are_unknown(atlas2, monkeypatch):
+    import dataclasses
+
+    from constellation.sequencing.transcriptome.annotate.layers import (
+        shared_reads_layer,
+    )
+
+    atlas = atlas2
+
+    unmeasured = dataclasses.replace(
+        atlas.manifest, estep={**atlas.manifest.estep, "runner_up_measured": False}
+    )
+    monkeypatch.setattr(atlas, "manifest", unmeasured)
+    layer = shared_reads_layer(atlas)
+    assert layer.table.num_rows == 0
+    assert (
+        layer.report["unknown"] == atlas.store.reads.num_rows
+        and layer.report["no_rival"] == 0
+    )
+
+
+# ── the feature table ──────────────────────────────────────────────────
+
+
+class Motif:
+    """A sequence-keyed annotator in all three shapes: the count of K
+    (scalars), each run of KK (regions), and a 'hit' to target T<n> where n
+    is the protein's length mod 3, with made-up coverages (hits)."""
+
+    name = "motif"
+    ADAPTER_VERSION = 1
+
+    def __init__(self):
+        from constellation.annotation.base import Capabilities, FeatureSet
+
+        self.capabilities = Capabilities(
+            feature_sets=(
+                FeatureSet("motif.k", "scalars", ("n_k",)),
+                FeatureSet("motif.kk", "regions", ("kk",)),
+                FeatureSet("motif.db", "hits", ("toy@1",)),
+            ),
+            batch_size=50,
+        )
+
+    def identity(self):
+        return {"name": self.name, "adapter_version": self.ADAPTER_VERSION}
+
+    def check(self, batch):
+        from constellation.annotation.base import Refusals
+
+        return Refusals.none(len(batch))
+
+    def run(self, batch, work_dir):
+        import re
+
+        from constellation.annotation.base import BatchResult, statuses
+
+        seqs = batch.sequences
+        rows = batch.proteins
+        cid = rows.column("content_id").to_pylist()
+        dig = rows.column("seq_digest").to_pylist()
+        scal, reg, hit = [], [], []
+        for i, s in enumerate(seqs):
+            key = {"content_id": cid[i], "seq_digest": dig[i]}
+            scal.append(
+                {
+                    **key,
+                    "feature_set": "motif.k",
+                    "feature": "n_k",
+                    "value": float(s.count("K")),
+                    "text": None,
+                }
+            )
+            for m in re.finditer("K{2,}", s):
+                reg.append(
+                    {
+                        **key,
+                        "feature_set": "motif.kk",
+                        "feature": "kk",
+                        "start": m.start(),
+                        "end": m.end(),
+                        "score": None,
+                        "label": None,
+                    }
+                )
+            hit.append(
+                {
+                    **key,
+                    "feature_set": "motif.db",
+                    "database": "toy@1",
+                    "target": f"T{len(s) % 3}",
+                    "rank": 0,
+                    "identity": 0.9,
+                    "aln_length": len(s),
+                    "q_start": 0,
+                    "q_end": len(s),
+                    "q_len": len(s),
+                    "t_start": 0,
+                    "t_end": len(s),
+                    "t_len": len(s),
+                    "q_cov": 1.0,
+                    "t_cov": 0.5 if len(s) % 2 else 1.0,
+                    "evalue": 1e-9,
+                    "bits": 99.0,
+                    "description": "toy",
+                }
+            )
+        from constellation.annotation.schemas import RESULT_SCHEMAS
+
+        has_kk = [("KK" in s) for s in seqs]
+        status = pa.concat_tables(
+            [
+                statuses(batch, "motif.k", [HIT] * len(seqs)),
+                statuses(batch, "motif.kk", [HIT if h else NO_HIT for h in has_kk]),
+                statuses(batch, "motif.db", [HIT] * len(seqs)),
+            ]
+        )
+        results = {
+            "scalars": pa.Table.from_pylist(scal, schema=RESULT_SCHEMAS["scalars"]),
+            "regions": pa.Table.from_pylist(reg, schema=RESULT_SCHEMAS["regions"]),
+            "hits": pa.Table.from_pylist(hit, schema=RESULT_SCHEMAS["hits"]),
+        }
+        return BatchResult(status, results)
+
+
+def test_the_feature_table_projects_the_cache_onto_every_cluster(atlas, tmp_path):
+    import re
+
+    from constellation.annotation.run import annotate
+    from constellation.annotation.store import Store
+    from constellation.sequencing.transcriptome.annotate.features import (
+        CacheSet,
+        build_feature_table,
+    )
+    from constellation.sequencing.transcriptome.atlas.read import atlas_sequences
+
+    index = atlas.index
+    ids = index.column("cluster_id").to_pylist()
+    n_reads = dict(zip(ids, index.column("n_reads").to_pylist()))
+    min_reads = sorted(n_reads.values())[len(ids) // 2]  # about half in scope
+    proteins = {
+        r["cluster_id"]: r["protein"] for r in atlas_sequences(atlas, ids).to_pylist()
+    }
+    in_scope = [c for c in ids if n_reads[c] >= min_reads]
+    with_protein = [c for c in in_scope if proteins[c]]
+    assert with_protein and len(in_scope) < len(ids)
+    motif = Motif()
+    # Leave one protein out of the cache: it must read as failed.
+    left_out = with_protein[-1]
+    cached = [proteins[c] for c in with_protein if proteins[c] != proteins[left_out]]
+    annotate(cached, [motif], cache_root=tmp_path / "cache")
+    store = Store(tmp_path / "cache", motif.identity())
+    orf = orf_features(atlas, in_scope)
+    ft = build_feature_table(
+        atlas,
+        min_reads=min_reads,
+        cluster_sets=[orf],
+        cache_sets=[
+            CacheSet(store, fs.name, fs.shape, "toy")
+            for fs in motif.capabilities.feature_sets
+        ],
+    )
+    t = ft.table
+    assert t.column("cluster_id").to_pylist() == ids
+    for name in ("orf", "motif.k", "motif.kk", "motif.db"):
+        assert (
+            f"{name}__state" in t.column_names and f"{name}__reason" in t.column_names
+        )
+    rows = t.to_pylist()
+    for r in rows:
+        c = r["cluster_id"]
+        p = proteins[c]
+        if n_reads[c] < min_reads:
+            assert (
+                r["motif.k__state"] == "not_in_scope"
+                and r["motif.k__reason"] == "below_min_reads"
+            )
+            assert r["orf__state"] == "not_in_scope" and r["orf__cds_length"] is None
+            continue
+        if not p:
+            assert r["motif.k__reason"] == "no_protein"
+            continue
+        if p == proteins[left_out]:
+            assert (
+                r["motif.db__state"] == "failed"
+                and r["motif.db__reason"] == "not in the cache"
+            )
+            continue
+        assert r["motif.k__state"] == HIT and r["motif.k__n_k"] == p.count("K")
+        runs = [m.end() - m.start() for m in re.finditer("K{2,}", p)]
+        if runs:
+            assert r["motif.kk__state"] == HIT
+            assert (
+                r["motif.kk__kk_n"],
+                r["motif.kk__kk_residues"],
+                r["motif.kk__kk_longest"],
+            ) == (len(runs), sum(runs), max(runs))
+        else:
+            assert r["motif.kk__state"] == NO_HIT and r["motif.kk__kk_n"] is None
+        assert r["motif.db__target"] == f"T{len(p) % 3}" and r["motif.db__n_hits"] == 1
+        assert r["motif.db__completeness"] == (
+            "fragment" if len(p) % 2 else "full_length"
+        )
+    cols = {d["column"]: d for d in ft.descriptors}
+    assert cols["motif.db__completeness"]["levels"] == [
+        "full_length",
+        "fragment",
+        "extended",
+        "partial",
+    ]
+    assert cols["orf__cds_length"]["feature_set"] == "orf"
+    assert ft.report["sets"]["motif.k"]["not_in_scope"] == sum(
+        1 for c in ids if n_reads[c] < min_reads or not proteins[c]
+    )
+
+
+def test_a_cluster_set_that_misses_clusters_in_scope_is_refused(atlas):
+    from constellation.sequencing.transcriptome.annotate.features import (
+        build_feature_table,
+    )
+
+    ids = atlas.index.column("cluster_id").to_pylist()
+    with pytest.raises(ValueError, match="not computed"):
+        build_feature_table(
+            atlas, min_reads=1, cluster_sets=[orf_features(atlas, ids[:1])]
+        )
+
+
+# ── the export and the verb ────────────────────────────────────────────
+
+
+def _fake_align(atlas, root: Path) -> Path:
+    reads = atlas.store.reads.select(["cluster_id", "read_id"]).to_pylist()
+    ids = sorted({r["cluster_id"] for r in reads})
+    seen, rows = set(), []
+    for r in reads:
+        if r["read_id"] in seen:
+            continue
+        seen.add(r["read_id"])
+        rows.append(
+            {
+                "alignment_id": len(rows),
+                "read_id": r["read_id"],
+                "gene_id": 100 + ids.index(r["cluster_id"]) // 2,
+                "overlap_fraction": 1.0,
+            }
+        )
+    align = root / "align"
+    (align / "gene_assignments").mkdir(parents=True)
+    pq.write_table(
+        pa.Table.from_pylist(rows), align / "gene_assignments" / "part-00000.parquet"
+    )
+    (align / "manifest.json").write_text(
+        json.dumps({"kind": "align", "demux_dir": None})
+    )
+    return align
+
+
+def test_annotate_publishes_a_revision_with_the_annotation_stage(atlas, tmp_path):
+    import shutil
+
+    from constellation.core import revisions as R
+    from constellation.sequencing.transcriptome.annotate.export import (
+        read_feature_descriptors,
+        read_features,
+        read_layer,
+        read_layer_descriptors,
+        read_record,
+    )
+    from constellation.sequencing.transcriptome.annotate.workflow import annotate_atlas
+    from constellation.sequencing.transcriptome.atlas.read import open_atlas
+
+    # A copy of the fixture atlas, so other tests keep theirs.
+    src = Path(atlas.atlas_dir)
+    copy = tmp_path / "atlas"
+    shutil.copytree(src, copy, symlinks=True)
+    before = open_atlas(copy)
+    align = _fake_align(before, tmp_path)
+    result = annotate_atlas(
+        copy,
+        annotators=["orf_features", "read_vote"],
+        align_dir=align,
+        min_reads=1,
+        cache_root=tmp_path / "cache",
+    )
+    after = open_atlas(copy)
+    assert after.revision == result.revision != before.revision
+    assert "annotation" in after.manifest.contents
+    # Every stage the revision had is carried, under the same key.
+    for name, key in before.manifest.stages.items():
+        assert after.manifest.stages[name] == key
+    record = R.stage_record(after.path, "annotation")
+    assert record["depends"] == {
+        s: before.manifest.stages[s] for s in ("tables", "support")
+    }
+    ft = read_features(after)
+    assert ft.num_rows == after.index.num_rows
+    assert {"orf__state", "read_vote__state", "read_vote__leading_gene_id"} <= set(
+        ft.column_names
+    )
+    assert set(read_layer_descriptors(after)) == {
+        "equivalent",
+        "contained",
+        "same_gene",
+        "shared_reads",
+    }
+    same = read_layer(after, "same_gene")
+    assert same.num_rows > 0  # two clusters per fake gene
+    assert read_record(after)["annotators"] == ["orf_features", "read_vote"]
+    assert any(
+        d["column"] == "orf__kozak"
+        for d in read_feature_descriptors(after)["descriptors"]
+    )
+    # Annotating again replaces the stage; nothing else moves.
+    again = annotate_atlas(
+        copy, annotators=["orf_features"], min_reads=1, cache_root=tmp_path / "cache"
+    )
+    latest = open_atlas(copy)
+    assert latest.revision == again.revision
+    assert "read_vote__state" not in read_features(latest).column_names
+    for name in before.manifest.stages:
+        assert latest.manifest.stages[name] == before.manifest.stages[name]
+
+
+def test_the_verb_annotates_and_maps_errors_to_messages(atlas, tmp_path, capsys):
+    import shutil
+
+    from constellation.cli.__main__ import main
+
+    copy = tmp_path / "atlas"
+    shutil.copytree(Path(atlas.atlas_dir), copy, symlinks=True)
+    code = main(
+        [
+            "transcriptome", "annotate", "--atlas", str(copy), "--annotators", "orf_features",
+            "--min-reads", "1", "--cache-dir", str(tmp_path / "cache"),
+        ]
+    )  # fmt: skip
+    out = capsys.readouterr()
+    assert code == 0, out.err
+    assert "annotated: revision" in out.out and "orf:" in out.out
+    assert (
+        main(
+            [
+                "transcriptome",
+                "annotate",
+                "--atlas",
+                str(copy),
+                "--annotators",
+                "read_vote",
+            ]
+        )
+        == 1
+    )
+    assert "needs --align-dir" in capsys.readouterr().err
+    assert (
+        main(
+            ["transcriptome", "annotate", "--atlas", str(copy), "--annotators", "nope"]
+        )
+        == 1
+    )
+    assert "unknown annotator" in capsys.readouterr().err
