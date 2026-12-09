@@ -40,6 +40,18 @@ def run_identity(run_dir: Path) -> dict:
     return out
 
 
+def run_generation(run_dir: Path) -> str | None:
+    """Which finalization of the run this is: its manifest's ``created_at``
+    (``finished_at`` for a manifest without one), which every finalization
+    rewrites; None without a manifest. A revision records it
+    (``run_created_at``) and is of the run as it is only while the two agree:
+    the builder's rule for a revision that is up to date and the reader's for
+    one it may serve beside the run are this one comparison."""
+    record = read_json(Path(run_dir) / "manifest.json")
+    record = record if isinstance(record, dict) else {}
+    return record.get("created_at") or record.get("finished_at")
+
+
 def different_run(
     identity_a: dict, run_dir_a: str | Path, identity_b: dict, run_dir_b: str | Path
 ) -> str | None:
@@ -62,4 +74,4 @@ def different_run(
     return None
 
 
-__all__ = ["RUN_ORIGIN", "different_run", "run_identity"]
+__all__ = ["RUN_ORIGIN", "different_run", "run_generation", "run_identity"]

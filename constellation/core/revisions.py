@@ -27,7 +27,12 @@ a stage one program wrote survives another program's rebuild of what it
 does not depend on, and goes when what it does depend on changes.
 
 Nothing here removes what a revisioned directory did not make: a build
-refuses a root that holds anything a root does not (:func:`check_root`),
+refuses a root that holds anything a root does not (:func:`check_root`);
+a build directory or a work directory is this module's only when it holds
+its owner's mark (:data:`OWNER`, written by :func:`start_build` and
+:func:`claim_work`), and nothing unmarked is removed or built into, whatever
+it is called (:func:`unfinished_builds`, :func:`remove_work`,
+:func:`unclaimed`);
 and a ``CURRENT`` that is not a link (:func:`check_pointers`, as a copy
 that did not keep links leaves it) before anything is renamed;
 :func:`prune` keeps everything unless the current revision is named
@@ -59,6 +64,10 @@ LOCK = ".lock"
 #: A revision's stage records.
 STAGES = "stages"
 MANIFEST = "manifest.json"
+#: The mark a build directory and a work directory hold while they are this
+#: module's: the directory's own name, so a mark copied elsewhere names
+#: another. Removed from a build when it is published.
+OWNER = ".revisions-owner.json"
 
 #: What a revision may be called: no separators, no leading dot (so
 #: neither ``.`` nor ``..``, nor a build in progress).
@@ -230,6 +239,82 @@ def published_revision(root: Path) -> str:
     return named[0][1]
 
 
+def _owned(directory: Path) -> bool:
+    """``directory`` is a real directory holding the owner's mark for its own
+    name."""
+    directory = Path(directory)
+    if directory.is_symlink() or not directory.is_dir():
+        return False
+    mark = directory / OWNER
+    if mark.is_symlink() or not mark.is_file():
+        return False
+    record = read_json(mark)
+    return isinstance(record, dict) and record.get("name") == directory.name
+
+
+def _mark(directory: Path) -> None:
+    write_json(Path(directory) / OWNER, {"name": Path(directory).name})
+
+
+def start_build(root: Path, rev: str) -> Path:
+    """Make ``.building-<rev>/`` (which must not exist) and mark it this
+    module's: the only kind of build :func:`unfinished_builds` returns."""
+    building = building_dir(root, rev)
+    building.mkdir(parents=True)
+    _mark(building)
+    return building
+
+
+def claim_work(root: Path) -> Path:
+    """The root's ``.work/``, made and marked if absent. One that exists
+    without the mark was not made here and is refused (:class:`RevisionError`),
+    never built into or removed."""
+    work = Path(root) / WORK
+    if work.is_symlink() or (work.exists() and not work.is_dir()):
+        raise RevisionError(f"{work} is not a directory a build made")
+    if work.is_dir():
+        if not _owned(work):
+            raise RevisionError(
+                f"{work} was not made by a build here (it has no {OWNER}): look at "
+                f"what it holds, and move it away if it is not needed"
+            )
+        return work
+    work.mkdir(parents=True)
+    _mark(work)
+    return work
+
+
+def remove_work(root: Path, *, only_if_empty: bool = False) -> bool:
+    """Remove the root's ``.work/`` if it is marked this module's (with
+    ``only_if_empty``: only when it holds nothing but the mark). Returns
+    whether it held anything besides the mark; an unmarked one is left."""
+    work = Path(root) / WORK
+    if not _owned(work):
+        return False
+    held = any(p.name != OWNER for p in work.iterdir())
+    if only_if_empty and held:
+        return held
+    shutil.rmtree(work)
+    return held
+
+
+def unclaimed(root: Path) -> list[str]:
+    """Names in the root that look like a build's or its work but hold no
+    owner's mark: left in place, for the user to look at."""
+    root = Path(root)
+    if not root.is_dir():
+        return []
+    out = [
+        p.name
+        for p in root.iterdir()
+        if p.name.startswith(BUILDING_PREFIX) and not _owned(p)
+    ]
+    work = root / WORK
+    if (work.exists() or work.is_symlink()) and not _owned(work):
+        out.append(WORK)
+    return sorted(out)
+
+
 def list_revisions(root: Path) -> list[str]:
     base = Path(root) / REVISIONS
     if not base.is_dir():
@@ -242,14 +327,18 @@ def list_revisions(root: Path) -> list[str]:
 
 
 def unfinished_builds(root: Path) -> list[Path]:
-    """``.building-*`` directories left by builds that did not finish."""
+    """Builds that did not finish: ``.building-<rev>`` directories with a
+    revision's name that hold the owner's mark (:func:`start_build`). A
+    directory merely named like one is not returned (:func:`unclaimed`)."""
     root = Path(root)
     if not root.is_dir():
         return []
     return sorted(
         p
         for p in root.iterdir()
-        if p.name.startswith(BUILDING_PREFIX) and p.is_dir() and not p.is_symlink()
+        if p.name.startswith(BUILDING_PREFIX)
+        and is_revision_name(p.name[len(BUILDING_PREFIX) :])
+        and _owned(p)
     )
 
 
@@ -330,6 +419,9 @@ def publish(root: Path, building: Path, rev: str) -> Path:
     target.parent.mkdir(parents=True, exist_ok=True)
     if target.exists():
         raise FileExistsError(f"revision {rev} already exists at {target}")
+    # A revision holds no mark; a kill after this leaves an unmarked build,
+    # which is kept (the safe direction).
+    (Path(building) / OWNER).unlink(missing_ok=True)
     os.replace(building, target)
     point_current(root, rev)
     return target
@@ -612,8 +704,7 @@ def derive(
             raise RevisionError(f"stage {name} cannot be added: {why}")
 
     rev = fresh_revision(root, stage_key(**dict(sorted(keys.items()))))
-    building = building_dir(root, rev)
-    building.mkdir(parents=True)
+    building = start_build(root, rev)
     derived = Derived(
         revision=rev,
         directory=revision_dir(root, rev),
@@ -636,8 +727,10 @@ def derive(
                 },
             )
         for name, st in sorted(stages.items()):
+            # Copied, not linked: the caller keeps a writable path to what
+            # it staged, and a published revision must not change with it.
             for p in check_stage_paths(st.paths):
-                link_path(Path(st.source) / p, building / p)
+                copy_path(Path(st.source) / p, building / p)
             write_stage_record(
                 building,
                 name,
@@ -648,6 +741,13 @@ def derive(
                 result=dict(st.result),
                 reused_from=None,
             )
+        for name in [*carried, *stages]:
+            record = stage_record(building, name) or {}
+            missing = [
+                p for p in record.get("paths") or () if not (building / p).exists()
+            ]
+            if missing:
+                raise RevisionError(f"stage {name}: {', '.join(missing)} not made")
         manifest(base_dir, building, derived)
         if not (building / MANIFEST).is_file():
             raise RevisionError("the manifest writer wrote no manifest.json")
@@ -766,6 +866,11 @@ def link_tree(src: Path, dst: Path) -> int:
     src, dst = Path(src), Path(dst)
     if not src.is_dir() or src.is_symlink():
         raise FileNotFoundError(f"{src}: no stage directory to link from")
+    # Made even for an empty tree: a stage that is an empty directory is
+    # still its path.
+    if dst.exists() and not dst.is_dir():
+        raise FileExistsError(f"{dst} exists: a stage is never linked over a file")
+    dst.mkdir(parents=True, exist_ok=True)
     n = 0
     for path in sorted(src.rglob("*")):
         rel = path.relative_to(src)
@@ -780,6 +885,40 @@ def link_tree(src: Path, dst: Path) -> int:
     return n
 
 
+def copy_path(src: Path, dst: Path) -> int:
+    """A stage's path, a directory or a file, copied into a build with inodes
+    of its own (never over a file that exists); returns the files copied.
+    For files a caller staged and can still write: a link would let them
+    change a published revision."""
+    src, dst = Path(src), Path(dst)
+    if src.is_symlink():
+        raise RevisionError(f"{src} is a link; a revision holds none")
+    if src.is_file():
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if dst.exists() or dst.is_symlink():
+            raise FileExistsError(f"{dst} exists: a stage is never copied over a file")
+        _copy_new(src, dst)
+        return 1
+    if not src.is_dir():
+        raise FileNotFoundError(f"{src}: no stage file or directory to copy from")
+    if dst.exists() and not dst.is_dir():
+        raise FileExistsError(f"{dst} exists: a stage is never copied over a file")
+    dst.mkdir(parents=True, exist_ok=True)
+    n = 0
+    for path in sorted(src.rglob("*")):
+        out = dst / path.relative_to(src)
+        if path.is_symlink():
+            raise RevisionError(f"{path} is a link; a revision holds none")
+        if path.is_dir():
+            out.mkdir(parents=True, exist_ok=True)
+            continue
+        if out.exists() or out.is_symlink():
+            raise FileExistsError(f"{out} exists: a stage is never copied over a file")
+        _copy_new(path, out)
+        n += 1
+    return n
+
+
 __all__ = [
     "BUILDING_PREFIX",
     "CURRENT",
@@ -787,6 +926,7 @@ __all__ = [
     "ENTRIES",
     "LOCK",
     "MANIFEST",
+    "OWNER",
     "REVISIONS",
     "REVISION_NAME",
     "STAGES",
@@ -801,6 +941,8 @@ __all__ = [
     "check_pointers",
     "check_root",
     "check_stage_paths",
+    "claim_work",
+    "copy_path",
     "current_revision",
     "derive",
     "fresh_revision",
@@ -816,10 +958,13 @@ __all__ = [
     "publish",
     "published_revision",
     "record_paths",
+    "remove_work",
     "resolve_current",
     "revision_dir",
     "stage_names",
     "stage_record",
+    "start_build",
+    "unclaimed",
     "unfinished_builds",
     "whole_stage",
     "write_stage_record",

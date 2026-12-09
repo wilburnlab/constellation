@@ -157,9 +157,10 @@ def atlas_run_mismatch(atlas: Atlas, run_dir: Path | str) -> str | None:
     made from). A reader that shows the atlas beside its run (the browser:
     list and detail from the atlas, Inspect by replay of the run) does so
     only when this is None (review of 2026-12-07, V1)."""
-    from constellation.core.stages import file_sha256, read_json
+    from constellation.core.stages import file_sha256
     from constellation.sequencing.transcriptome.atlas.identity import (
         different_run,
+        run_generation,
         run_identity,
     )
 
@@ -169,10 +170,8 @@ def atlas_run_mismatch(atlas: Atlas, run_dir: Path | str) -> str | None:
     if other is not None:
         return f"atlas revision {atlas.revision} is of another run: {other}"
     rebuild = f"rebuild it: constellation transcriptome atlas --run {run_dir}"
-    record = read_json(run_dir / "manifest.json")
-    record = record if isinstance(record, dict) else {}
-    # As the builder recorded it.
-    now = record.get("created_at") or record.get("finished_at")
+    # The builder's rule (``identity.run_generation``).
+    now = run_generation(run_dir)
     if m.run_created_at:
         if now != m.run_created_at:
             return (

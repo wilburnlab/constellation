@@ -40,6 +40,7 @@ from constellation.core import revisions as R
 from constellation.core.stages import file_sha256, read_json, stage_key
 from constellation.sequencing.transcriptome.atlas.identity import (
     different_run,
+    run_generation,
     run_identity,
 )
 from constellation.sequencing.transcriptome.atlas.manifest import AtlasManifest
@@ -766,27 +767,41 @@ def _same_run_revisions(atlas_dir: Path, identity: dict, run_dir: Path) -> list[
     return out
 
 
-def _holds(directory: Path, keys: dict) -> bool:
+def _holds(directory: Path, keys: dict, generation: str | None) -> bool:
     """``directory`` holds exactly these stages (its own and any it carries),
-    each whole under its key."""
-    return R.stage_names(directory) == set(keys) and all(
-        _finished(directory, n, k) is not None for n, k in keys.items()
-    )
+    each whole under its key, and was made from this finalization of the run
+    (``identity.run_generation``, the reader's rule too: a revision the
+    browser would refuse is never up to date)."""
+    from constellation.core.manifests import ManifestError, read_manifest
+
+    if not (
+        R.stage_names(directory) == set(keys)
+        and all(_finished(directory, n, k) is not None for n, k in keys.items())
+    ):
+        return False
+    try:
+        made_from = read_manifest(directory, AtlasManifest).run_created_at
+    except ManifestError:
+        return False
+    return made_from == generation
 
 
-def _clear_leftovers(atlas_dir: Path) -> list[str]:
-    """Remove a build's work and unfinished builds (the atlas's own; the
-    directory was checked to be an atlas): what a kill or a failure left."""
+def _clear_leftovers(
+    atlas_dir: Path, say: Callable[[str], None] | None = None
+) -> list[str]:
+    """Remove what a kill or a failure left that is marked a build's of this
+    atlas (``core.revisions``: ``.building-<rev>`` and ``.work`` holding the
+    owner's mark). Anything merely named like one is left, and named."""
     removed = []
     for stale in R.unfinished_builds(atlas_dir):
         shutil.rmtree(stale)
         removed.append(stale.name)
-    work = Path(atlas_dir) / R.WORK
-    if work.is_dir() and not work.is_symlink():
-        # An empty work directory is not a leftover worth reporting.
-        if any(work.iterdir()):
-            removed.append(R.WORK)
-        shutil.rmtree(work)
+    # An empty work directory is not a leftover worth reporting.
+    if R.remove_work(atlas_dir):
+        removed.append(R.WORK)
+    if say is not None:
+        for name in R.unclaimed(atlas_dir):
+            say(f"left in place: {name} (not marked as a build of this atlas)")
     return removed
 
 
@@ -880,7 +895,7 @@ def build_atlas(
             # beside it (``report["prune_error"]``) rather than losing it.
             try:
                 pruned = R.prune(atlas_dir, removable=_other_run, holding_lock=True)
-                leftovers = _clear_leftovers(atlas_dir)
+                leftovers = _clear_leftovers(atlas_dir, say)
             except (R.RevisionError, OSError) as exc:
                 build.report["prune_error"] = str(exc)
                 say(f"pruning failed: {exc}")
@@ -943,6 +958,7 @@ def _build_locked(
     r = last_round(run_dir)
     rules = run_rules(run_dir, r)
     samples = find_samples(run_dir, demux_dir)
+    generation = run_generation(run_dir)
 
     current = R.resolve_current(atlas_dir)
     other = None
@@ -990,6 +1006,7 @@ def _build_locked(
     def check(revision_dir: Path) -> None:
         if asked:
             say(f"verification: rebuilding reads from revision {revision_dir.name}")
+            R.claim_work(atlas_dir)
             report["verify"] = verify_revision(
                 revision_dir,
                 run_dir,
@@ -999,46 +1016,50 @@ def _build_locked(
                 threads=threads,
             )
             shutil.rmtree(work / "verify", ignore_errors=True)
-            try:
-                work.rmdir()  # only when nothing else is in it
-            except OSError:
-                pass
+            R.remove_work(atlas_dir, only_if_empty=True)
 
     # Up to date only for this run's own revision: another run's (built over
     # with force) can lend its stages, whose keys say they hold the same, but
     # never its manifest.
     mine = _same_run_revisions(atlas_dir, identity, run_dir)
-    if current is not None and other is None and _holds(current, all_keys):
+    if current is not None and other is None and _holds(current, all_keys, generation):
         say(f"up to date: revision {current.name}")
-        if not resume and (cleared := _clear_leftovers(atlas_dir)):
-            report["cleared"] = cleared
         check(current)
+        if not resume and (cleared := _clear_leftovers(atlas_dir, say)):
+            report["cleared"] = cleared
         return _published(atlas_dir, current, report, adopted=False)
     # A revision of this run that holds every stage under these keys is what
     # this build would make: published instead (R2: one a kill left between
     # its rename and the repoint). Not told by name: a name's time is to the
     # second, and two revisions of one second sort by their digests.
+    # Checked before it is pointed at: a revision whose verification fails
+    # is never made current, and what a resume needs is kept until then.
     for d in mine:
         if d == current:
             continue
-        if _holds(d, all_keys):
+        if _holds(d, all_keys, generation):
+            check(d)
             R.point_current(atlas_dir, d.name)
             say(f"published revision {d.name}, which holds every stage already")
-            if not resume and (cleared := _clear_leftovers(atlas_dir)):
+            if not resume and (cleared := _clear_leftovers(atlas_dir, say)):
                 report["cleared"] = cleared
-            check(d)
             return _published(atlas_dir, d, report, adopted=True)
 
     # An interrupted build's finished stages are kept for a resume (their
     # stage record is written only once a stage is whole); otherwise cleared.
+    # Only builds and work marked this atlas's (``core.revisions``); a
+    # ``.work`` not so marked is refused here, before anything is made.
     donors: list[Path] = []
     for stale in R.unfinished_builds(atlas_dir):
         if resume:
             donors.append(stale)
         else:
             shutil.rmtree(stale)
-    if not resume and work.exists():
-        shutil.rmtree(work)
+    for name in R.unclaimed(atlas_dir):
+        say(f"left in place: {name} (not marked as a build of this atlas)")
+    if not resume:
+        R.remove_work(atlas_dir)
+    R.claim_work(atlas_dir)
     # Where a stage may be linked from, in order: the current revision (this
     # run's, or another's when forced: a key says what a stage holds), this
     # run's other revisions, newest first, then unfinished builds.
@@ -1051,8 +1072,7 @@ def _build_locked(
     # Unique among builds and revisions: a resumed build can start within the
     # second the one it resumes did.
     rev = R.fresh_revision(atlas_dir, stage_key(**all_keys))
-    building = R.building_dir(atlas_dir, rev)
-    building.mkdir(parents=True)
+    building = R.start_build(atlas_dir, rev)
     (building / "stages").mkdir()
 
     reused: dict[str, str] = {}
@@ -1170,8 +1190,6 @@ def _build_locked(
         # The store was linked, not built: the check asked for is made on it.
         check(building)
         verified = {**report["verify"], "of": "linked store"}
-    run_record = read_json(run_dir / "manifest.json")
-    run_record = run_record if isinstance(run_record, dict) else {}
     if samples is not None:
         demux_record = str(samples.parent)
     elif "samples" in keys and was is not None:
@@ -1181,7 +1199,7 @@ def _build_locked(
     manifest = AtlasManifest(
         revision=rev,
         run_dir=str(run_dir),
-        run_created_at=run_record.get("created_at") or run_record.get("finished_at"),
+        run_created_at=generation,
         run_identity=identity,
         demux_dir=demux_record,
         round=r,
@@ -1217,7 +1235,7 @@ def _build_locked(
     del store
     write_manifest(building, manifest)
     target = R.publish(atlas_dir, building, rev)
-    shutil.rmtree(work, ignore_errors=True)
+    R.remove_work(atlas_dir)
     for donor in donors:
         shutil.rmtree(donor, ignore_errors=True)
     say(f"published revision {rev}")

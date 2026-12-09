@@ -237,6 +237,66 @@ def test_a_carried_stage_whose_paths_a_new_one_takes_is_dropped(tmp_path):
     assert d.carried == [] and "overlap" in d.dropped["old"]
 
 
+def test_a_derived_revision_does_not_change_with_its_staging_files(tmp_path):
+    """A new stage is copied, not linked: rewriting the caller's staging file
+    in place leaves the published revision as it was (Codex's review of
+    PR1.1, 4). Carried stages stay linked."""
+    root = _root(tmp_path, {"tables": ("t1", ("tables",), {})})
+    new = _new(tmp_path, "a1", paths=("annotation", "layer.json"))
+    d = R.derive(root, {"ann": new}, manifest=_manifest)
+    rev = R.revision_dir(root, d.revision)
+    for rel in ("annotation/data.txt", "layer.json"):
+        staged, published = new.source / rel, rev / rel
+        assert staged.stat().st_ino != published.stat().st_ino
+        with open(staged, "r+") as fh:  # in place, the same inode
+            fh.write("CHANGED")
+        assert published.read_text() == f"{rel.split('/')[0]}\n"
+    base = R.revision_dir(root, "base")
+    assert (rev / "tables/data.txt").stat().st_ino == (base / "tables/data.txt").stat().st_ino
+    assert R.stage_record(rev, "ann")["key"] == "a1"
+
+
+def test_a_stage_that_is_an_empty_directory_is_published_and_carried(tmp_path):
+    """Codex's review of PR1.1, 5: the path is made, and a later derive can
+    carry it."""
+    root = _root(tmp_path, {"tables": ("t1", ("tables",), {})})
+    source = tmp_path / "staging-empty"
+    (source / "empty").mkdir(parents=True)
+    d = R.derive(
+        root,
+        {"ann": R.NewStage(key="e1", source=source, paths=("empty",), depends={})},
+        manifest=_manifest,
+    )
+    rev = R.revision_dir(root, d.revision)
+    assert (rev / "empty").is_dir() and not any((rev / "empty").iterdir())
+    assert R.whole_stage(rev, "ann", "e1") is not None
+    d2 = R.derive(root, {"more": _new(tmp_path, "m1")}, manifest=_manifest)
+    assert "ann" in d2.carried
+    assert (R.revision_dir(root, d2.revision) / "empty").is_dir()
+    linked = tmp_path / "linked"
+    assert R.link_tree(source / "empty", linked) == 0 and linked.is_dir()
+
+
+def test_only_marked_builds_and_work_are_this_module_s(tmp_path):
+    root = tmp_path / "root"
+    mine = R.start_build(root, R.new_revision("k"))
+    copied = R.building_dir(root, R.new_revision("j"))
+    copied.mkdir()
+    (copied / R.OWNER).write_text(json.dumps({"name": "someone-else"}))
+    (root / ".building-notes").mkdir()
+    assert R.unfinished_builds(root) == [mine]
+    assert R.unclaimed(root) == sorted([".building-notes", copied.name])
+    (root / R.WORK).mkdir()
+    (root / R.WORK / "keep").write_text("mine")
+    assert not R.remove_work(root) and (root / R.WORK / "keep").is_file()
+    with pytest.raises(R.RevisionError, match="not made by a build"):
+        R.claim_work(root)
+    (root / R.WORK / "keep").unlink()
+    (root / R.WORK).rmdir()
+    work = R.claim_work(root)
+    assert R.remove_work(root, only_if_empty=True) is False and not work.exists()
+
+
 def test_a_failed_derive_removes_its_own_build_and_nothing_else(tmp_path):
     root = _root(tmp_path, {"tables": ("t1", ("tables",), {})})
     other = R.building_dir(root, "someone-else")
@@ -248,12 +308,14 @@ def test_a_failed_derive_removes_its_own_build_and_nothing_else(tmp_path):
     new = _new(tmp_path, "a1")
     with pytest.raises(RuntimeError, match="manifest writer"):
         R.derive(root, {"ann": new}, manifest=broken)
-    assert R.unfinished_builds(root) == [other]
+    # Its own build is gone; the unmarked one is not a build of this module.
+    assert R.unfinished_builds(root) == [] and other.is_dir()
+    assert R.unclaimed(root) == [other.name]
     assert R.list_revisions(root) == ["base"] and R.current_revision(root) == "base"
     assert (new.source / "new" / "data.txt").is_file()
     with pytest.raises(R.RevisionError, match="no manifest"):
         R.derive(root, {"ann": new}, manifest=lambda *a: None)
-    assert R.unfinished_builds(root) == [other]
+    assert R.unfinished_builds(root) == [] and other.is_dir()
 
 
 def test_derive_runs_under_the_lock_and_needs_a_published_revision(tmp_path):

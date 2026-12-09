@@ -892,6 +892,64 @@ def test_r2_a_revision_published_but_not_pointed_at_is_adopted(
     assert R.list_revisions(atlas) == sorted([first.revision, orphan[0]])
 
 
+def test_r2_a_revision_is_verified_before_it_is_pointed_at(run, tmp_path, monkeypatch):
+    """A revision a kill left unpointed is made current only once the
+    verification asked for has passed (Codex's review of PR1.1, 3)."""
+    from constellation.sequencing.transcriptome.cluster.denovo.em import atlas as A
+
+    _demux, run_dir = run
+    atlas = tmp_path / "atlas"
+    first = _build(run_dir, atlas, evidence=False, fasta=False)
+    run2 = _changed_tables(run_dir, tmp_path / "run2")
+
+    def killed(*_a, **_k):
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as m:
+        m.setattr(R, "point_current", killed)
+        with pytest.raises(KeyboardInterrupt):
+            _build(run2, atlas, evidence=False, fasta=False)
+    orphan = [r for r in R.list_revisions(atlas) if r != first.revision]
+    assert len(orphan) == 1
+
+    def failed(*_a, **_k):
+        raise A.AtlasBuildError("verification failed")
+
+    with monkeypatch.context() as m:
+        m.setattr(A, "verify_revision", failed)
+        with pytest.raises(A.AtlasBuildError, match="verification failed"):
+            _build(run2, atlas, evidence=False, fasta=False, verify="all")
+    assert R.current_revision(atlas) == first.revision
+    got = _build(run2, atlas, evidence=False, fasta=False, verify="all")
+    assert got.report["adopted"] == orphan[0] == R.current_revision(atlas)
+    assert got.report["verify"]
+
+
+def test_r2_a_run_finalized_again_gets_a_revision_of_its_own(run, tmp_path):
+    """Finalized again with the same outputs: the stages are reused by link,
+    and a revision recording the run as it now is is published, so the
+    reader's rule and the builder's agree (Codex's review of PR1.1, 2)."""
+    from constellation.sequencing.transcriptome.atlas.read import (
+        atlas_run_mismatch,
+        open_atlas,
+    )
+
+    _demux, run_dir = run
+    run2 = _copy_run(run_dir, tmp_path / "run2", another=False)
+    atlas = run2 / "atlas"
+    first = _build(run2, atlas, evidence=False, fasta=False)
+    record = json.loads((run2 / "manifest.json").read_text())
+    record["created_at"] = "2099-01-01T00:00:00+00:00"
+    (run2 / "manifest.json").write_text(json.dumps(record))
+    assert "finalized again" in atlas_run_mismatch(open_atlas(atlas), run2)
+    again = _build(run2, atlas, evidence=False, fasta=False)
+    assert again.built and again.revision != first.revision
+    assert set(again.manifest.reused) >= {"support", "tables"}
+    assert again.manifest.run_created_at == "2099-01-01T00:00:00+00:00"
+    assert atlas_run_mismatch(open_atlas(atlas), run2) is None
+    assert not _build(run2, atlas, evidence=False, fasta=False).built
+
+
 # R3: a stage removed by hand
 
 
@@ -1024,20 +1082,51 @@ def test_r4_a_bgzip_that_dies_is_a_build_error_with_what_it_said(tmp_path, monke
 
 
 def test_r5_an_up_to_date_build_clears_what_a_failed_one_left(run, tmp_path):
+    """Only what a build marked its own is cleared: an interrupted build and
+    its work go; a directory merely named like a build stays, and is named
+    (Codex's review of PR1.1, 1)."""
     _demux, run_dir = run
     atlas = tmp_path / "atlas"
     first = _build(run_dir, atlas, evidence=False, fasta=False)
-    stale = R.building_dir(atlas, R.new_revision("x"))
-    stale.mkdir()
+    stale = R.start_build(atlas, R.new_revision("x"))
     (stale / "half").write_text("x")
+    R.claim_work(atlas)
     (atlas / R.WORK / "support").mkdir(parents=True)
     (atlas / R.WORK / "support" / "facts.arrow").write_text("x")
+    foreign = atlas / ".building-not-an-atlas"
+    foreign.mkdir()
+    (foreign / "keep").write_text("mine")
+    named = R.building_dir(atlas, R.new_revision("y"))  # a revision's name, no mark
+    named.mkdir()
+    (named / "keep").write_text("mine")
     kept = _build(run_dir, atlas, evidence=False, fasta=False, resume=True)
     assert "cleared" not in kept.report and stale.exists()
-    again = _build(run_dir, atlas, evidence=False, fasta=False)
+    said: list[str] = []
+    again = _build(run_dir, atlas, evidence=False, fasta=False, progress=said.append)
     assert not again.built and again.revision == first.revision
     assert sorted(again.report["cleared"]) == sorted([stale.name, R.WORK])
     assert not stale.exists() and not (atlas / R.WORK).exists()
+    assert (foreign / "keep").read_text() == "mine"
+    assert (named / "keep").read_text() == "mine"
+    assert any(foreign.name in line and "left in place" in line for line in said)
+
+
+def test_r5_a_work_directory_no_build_made_is_never_used_or_removed(run, tmp_path):
+    from constellation.sequencing.transcriptome.cluster.denovo.em.atlas import (
+        AtlasBuildError,
+    )
+
+    _demux, run_dir = run
+    atlas = tmp_path / "atlas"
+    _build(run_dir, atlas, evidence=False, fasta=False)
+    (atlas / R.WORK).mkdir()
+    (atlas / R.WORK / "keep").write_text("mine")
+    again = _build(run_dir, atlas, evidence=False, fasta=False)  # up to date
+    assert "cleared" not in again.report
+    with pytest.raises(AtlasBuildError, match="was not made by a build here"):
+        _build(run_dir, atlas, evidence=False, fasta=True)
+    assert (atlas / R.WORK / "keep").read_text() == "mine"
+    assert R.list_revisions(atlas) == [again.revision]
 
 
 def test_r5_a_one_worker_build_keeps_no_removed_file_mapped(run, tmp_path):

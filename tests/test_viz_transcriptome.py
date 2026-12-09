@@ -672,6 +672,17 @@ def test_v1_a_session_open_before_the_run_changed_sees_it_on_the_next_request(
     page = client.get(f"{base}/clusters?limit=1")
     assert page.status_code == 200 and "X-Atlas-Revision" not in page.headers
     assert _runs(client, sid)[0]["capabilities"]["store"] is False
+    # The rebuild the refusal asks for makes the store servable again, in
+    # the same session (Codex's review of PR1.1, 2).
+    from constellation.sequencing.transcriptome.cluster.denovo.em.atlas import build_atlas
+
+    rebuilt = build_atlas(copy)
+    assert rebuilt.built
+    page = client.get(f"{base}/clusters?limit=1")
+    assert page.headers.get("X-Atlas-Revision") == rebuilt.revision
+    assert _runs(client, sid)[0]["capabilities"]["store"] is True
+    cid = _arrow(page).column("cluster_id")[0].as_py()
+    assert client.get(f"{base}/clusters/{cid}/support?source=store").status_code == 200
 
 
 def test_v1_a_revision_without_the_run_s_time_is_checked_by_its_inputs(with_atlas, tmp_path) -> None:
