@@ -57,6 +57,29 @@ def build_parser(subs: argparse._SubParsersAction) -> None:
     w.add_argument("--release", default=None)
     w.set_defaults(func=_cmd_where)
 
+    ix = dsubs.add_parser(
+        "index",
+        help="Build a database's search index for an annotator now, not at its first search",
+    )
+    ix.add_argument("name", choices=names)
+    ix.add_argument("--release", default=None)
+    ix.add_argument(
+        "--tool", choices=("mmseqs2",), default="mmseqs2", help="(default mmseqs2)"
+    )
+    ix.add_argument(
+        "--sensitivity",
+        type=float,
+        default=7.5,
+        help="the search sensitivity it is for (mmseqs -s; default 7.5, homology's)",
+    )
+    ix.add_argument(
+        "--no-kmer-index",
+        action="store_true",
+        help="the mmseqs database only, no precomputed k-mer index",
+    )
+    ix.add_argument("--threads", type=int, default=4)
+    ix.set_defaults(func=_cmd_index)
+
     r = dsubs.add_parser(
         "remove", help="Remove one installed release and its derived indexes"
     )
@@ -113,6 +136,28 @@ def _cmd_where(args: argparse.Namespace) -> int:
     except DatabaseError as exc:
         _say(f"error: {exc}")
         return 2
+    return 0
+
+
+def _cmd_index(args: argparse.Namespace) -> int:
+    from constellation.annotation.databases import DatabaseError, open_database
+    from constellation.annotation.homology import Homology, database_target
+    from constellation.thirdparty.mmseqs2_run import MmseqsRunError
+    from constellation.thirdparty.registry import ToolNotFoundError
+
+    try:
+        target = database_target(open_database(args.name, args.release))
+        homology = Homology(
+            targets=[target],
+            sensitivity=args.sensitivity,
+            threads=args.threads,
+            index=not args.no_kmer_index,
+        )
+        path = homology.index(target)
+    except (DatabaseError, MmseqsRunError, ToolNotFoundError) as exc:
+        _say(f"error: {exc}")
+        return 2
+    print(path.parent)
     return 0
 
 

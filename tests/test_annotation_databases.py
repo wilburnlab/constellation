@@ -170,3 +170,28 @@ def test_an_unmarked_directory_blocks_a_fetch(served):
     (served["root"] / "swissprot" / "2026_05").mkdir(parents=True)
     with pytest.raises(StageConflict):
         dbm.fetch("swissprot")
+
+
+def test_the_index_verb_builds_the_index_homology_reads(served, capsys):
+    import shutil as _shutil
+
+    if _shutil.which("mmseqs") is None:
+        pytest.skip("mmseqs not installed")
+    import argparse
+
+    from constellation.annotation.homology import Homology, database_target
+    from constellation.cli.databases import build_parser
+
+    db = dbm.fetch("swissprot")
+    parser = argparse.ArgumentParser()
+    build_parser(parser.add_subparsers())
+    args = parser.parse_args(["databases", "index", "swissprot", "--threads", "1"])
+    assert args.func(args) == 0
+    built = Path(capsys.readouterr().out.strip())
+    assert built.parent == db.derived_dir("x", "x", {}).parent
+    # The annotator finds it and builds nothing: the same directory.
+    target = database_target(dbm.open_database("swissprot"))
+    assert Homology(targets=[target], threads=1).index(target).parent == built
+    # A missing database is a message, not a traceback.
+    args = parser.parse_args(["databases", "index", "swissprot", "--release", "1999_01"])
+    assert args.func(args) == 2

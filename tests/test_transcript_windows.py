@@ -162,6 +162,26 @@ def test_left_outer_keeps_unmatched_left_rows_and_drops_ambiguous_ones():
     assert got.n_left_ambiguous == 2 and got.n_right_ambiguous == 1
 
 
+def test_left_outer_keeps_a_left_side_whose_fields_are_not_null():
+    # An atlas's reads are declared not-null; the join's output is not, and
+    # the unmatched rows taken from the left side could not be appended to it.
+    left = pa.table(
+        {"cluster_id": [1, 2], "read_id": ["r1", "r2"]},
+        schema=pa.schema(
+            [
+                pa.field("cluster_id", pa.int64(), nullable=False),
+                pa.field("read_id", pa.string(), nullable=False),
+            ]
+        ),
+    )
+    right = pa.table({"read_id": ["r1"], "gene_id": [7]})
+    got = join_on_windows(left, right, join_type="left outer")
+    assert sorted(got.table.to_pylist(), key=lambda r: r["read_id"]) == [
+        {"cluster_id": 1, "read_id": "r1", "gene_id": 7},
+        {"cluster_id": 2, "read_id": "r2", "gene_id": None},
+    ]
+
+
 @pytest.mark.parametrize("join_type", ["right outer", "full outer", "left anti", "right anti"])
 def test_join_types_it_cannot_honour_are_refused(join_type):
     # Codex, 2026-12-01: these silently lost the unmatched right rows.

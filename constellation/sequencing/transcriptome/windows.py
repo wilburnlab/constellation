@@ -39,6 +39,7 @@ JOIN_TYPES = ("inner", "left outer")
 
 _ROW = "__window_join_left_row"
 _RIGHT_START = "__window_join_right_start"
+_CODE = "__window_join_read_code"
 
 
 @dataclass(frozen=True)
@@ -85,25 +86,6 @@ def _with_window_start(table: pa.Table) -> pa.Table:
     return table.set_column(i, "window_start", table.column("window_start").cast(pa.int32()))
 
 
-def _ids(table: pa.Table) -> pa.Array:
-    return pc.unique(table.column("read_id"))
-
-
-def _ids_with_unknown_window(table: pa.Table) -> pa.Array:
-    return _ids(table.filter(pc.is_null(table.column("window_start"))))
-
-
-def _single_row_ids(table: pa.Table) -> pa.Array:
-    """The ``read_id``s with exactly one row in ``table``."""
-    counts = table.select(["read_id"]).group_by("read_id").aggregate([("read_id", "count")])
-    one = pc.equal(counts.column("read_id_count"), 1)
-    return counts.column("read_id").filter(one).combine_chunks()
-
-
-def _in(table: pa.Table, ids: pa.Array) -> pa.Array:
-    return pc.is_in(table.column("read_id"), value_set=ids)
-
-
 def join_on_windows(
     left: pa.Table,
     right: pa.Table,
@@ -141,57 +123,78 @@ def join_on_windows(
             R.column_names.index("read_id"), "read_id", R.column("read_id").cast(id_type)
         )
 
+    # Every set operation below is on integer codes of the read ids, one
+    # dictionary over both sides: ``is_in`` against millions of strings
+    # rebuilt a hash set per call (113 of 119 s on 8M reads, 2026-12-09).
+    nL = L.num_rows
+    ids = pa.chunked_array(
+        [*L.column("read_id").chunks, *R.column("read_id").chunks], id_type
+    )
+    if pa.types.is_string(id_type):
+        ids = ids.cast(pa.large_string())
+    encoded = pc.dictionary_encode(ids.combine_chunks())
+    codes = encoded.indices.to_numpy(zero_copy_only=False).astype(np.int64)
+    n_ids = len(encoded.dictionary)
+    Lc, Rc = codes[:nL], codes[nL:]
+
     # A read is decided on the window unless some row of it, on either
     # side, has no window.
-    unknown = pc.unique(
-        pa.concat_arrays([_ids_with_unknown_window(L), _ids_with_unknown_window(R)])
-    )
-    L_unknown, R_unknown = _in(L, unknown), _in(R, unknown)
+    L_null = np.asarray(L.column("window_start").is_null().to_numpy(zero_copy_only=False))
+    R_null = np.asarray(R.column("window_start").is_null().to_numpy(zero_copy_only=False))
+    unknown = np.zeros(n_ids, dtype=bool)
+    unknown[Lc[L_null]] = True
+    unknown[Rc[R_null]] = True
+    L_unknown, R_unknown = unknown[Lc], unknown[Rc]
 
-    by_window = L.filter(pc.invert(L_unknown)).join(
-        R.filter(pc.invert(R_unknown)), keys=list(WINDOW_KEY), join_type="inner"
+    by_window = L.filter(pa.array(~L_unknown)).join(
+        R.filter(pa.array(~R_unknown)), keys=list(WINDOW_KEY), join_type="inner"
     )
 
-    L_rest, R_rest = L.filter(L_unknown), R.filter(R_unknown)
-    single = _single_row_ids(L_rest)
-    single = single.filter(pc.is_in(single, value_set=_single_row_ids(R_rest)))
-    R_named = R_rest.rename_columns(
-        [_RIGHT_START if c == "window_start" else c for c in R_rest.column_names]
+    count_L = np.bincount(Lc[L_unknown], minlength=n_ids)
+    count_R = np.bincount(Rc[R_unknown], minlength=n_ids)
+    single = (count_L == 1) & (count_R == 1)
+    ambiguous = (count_L > 0) & (count_R > 0) & ~single
+    L_single, R_single = L_unknown & single[Lc], R_unknown & single[Rc]
+    left_ambiguous = L_unknown & ambiguous[Lc]
+    n_left_amb = int(left_ambiguous.sum())
+    n_right_amb = int((R_unknown & ambiguous[Rc]).sum())
+
+    # The single pairs, joined on their code (the right side's read_id is
+    # the left's).
+    L_pairs = L.filter(pa.array(L_single)).append_column(
+        _CODE, pa.array(Lc[L_single])
     )
-    by_read = L_rest.filter(_in(L_rest, single)).join(
-        R_named.filter(_in(R_named, single)), keys="read_id", join_type="inner"
+    R_pairs = (
+        R.filter(pa.array(R_single))
+        .rename_columns(
+            [_RIGHT_START if c == "window_start" else c for c in R.column_names]
+        )
+        .drop_columns(["read_id"])
+        .append_column(_CODE, pa.array(Rc[R_single]))
     )
+    by_read = L_pairs.join(R_pairs, keys=_CODE, join_type="inner").drop_columns([_CODE])
     # The pair is one window: keep whichever side knew where it starts.
     start = pc.coalesce(by_read.column("window_start"), by_read.column(_RIGHT_START))
     by_read = by_read.set_column(
         by_read.column_names.index("window_start"), "window_start", start
     ).drop_columns([_RIGHT_START])
 
-    shared = _ids(L_rest)
-    shared = shared.filter(pc.is_in(shared, value_set=_ids(R_rest)))
-    ambiguous = shared.filter(pc.invert(pc.is_in(shared, value_set=single)))
-    left_ambiguous = _in(L_rest, ambiguous)
-    n_left_amb = int(pc.sum(left_ambiguous).as_py() or 0)
-    n_right_amb = int(pc.sum(_in(R_rest, ambiguous)).as_py() or 0)
-
     columns = by_window.column_names
     matched = pa.concat_tables([by_window, by_read.select(columns)])
     if join_type == "left outer":
-        dropped = pc.unique(
-            pa.concat_arrays(
-                [
-                    matched.column(_ROW).combine_chunks(),
-                    L_rest.filter(left_ambiguous).column(_ROW).combine_chunks(),
-                ]
-            )
-        )
-        unmatched = L.filter(pc.invert(pc.is_in(L.column(_ROW), value_set=dropped)))
+        dropped = left_ambiguous.copy()
+        dropped[matched.column(_ROW).to_numpy()] = True
+        unmatched = L.filter(pa.array(~dropped))
         extra = [c for c in columns if c not in unmatched.column_names]
         for name in extra:
             unmatched = unmatched.append_column(
                 name, pa.nulls(unmatched.num_rows, matched.schema.field(name).type)
             )
-        matched = pa.concat_tables([matched, unmatched.select(columns)])
+        # A join drops the left side's not-null flags; the unmatched rows,
+        # taken from the left side itself, still carry them.
+        matched = pa.concat_tables(
+            [matched, unmatched.select(columns).cast(matched.schema)]
+        )
     matched = matched.sort_by(_ROW).drop_columns([_ROW])
     if "window_start" not in left.column_names and "window_start" not in right.column_names:
         matched = matched.drop_columns(["window_start"])
