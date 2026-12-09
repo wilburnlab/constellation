@@ -24,6 +24,11 @@ class AtlasManifest(Manifest):
     #: The EM run the atlas was made from, and what identifies it.
     run_dir: str = ""
     run_created_at: str | None = None
+    #: What tells this run from another wherever it is (``identity.run_identity``:
+    #: its corpus digest and the sha256 of the records written when it began).
+    #: Empty in a revision from before it was recorded, which is told by
+    #: ``run_dir``.
+    run_identity: dict = field(default_factory=dict)
     demux_dir: str | None = None
     #: The run's last round (the one its final clusters were made from).
     round: int = 0
@@ -33,11 +38,22 @@ class AtlasManifest(Manifest):
     contents: list = field(default_factory=list)
     stages: dict = field(default_factory=dict)
     reused: dict = field(default_factory=dict)
+    #: Why a stage was carried from the revision before rather than built
+    #: (``--no-evidence``, samples not found), or left out.
+    notes: dict = field(default_factory=dict)
     #: The final stage's rules each read was judged under, and where they
     #: were read (``final`` / ``round`` / ``manifest``).
     rules: dict = field(default_factory=dict)
     error_model: dict = field(default_factory=dict)
     orf: dict = field(default_factory=dict)
+    #: How the last round's E-step chose (``em.atlas.estep_record``): its
+    #: ``round``, ``aligner``, ``round1_rule``, and ``runner_up_measured`` —
+    #: False where the round never measured who came second, so a read
+    #: without a runner-up is unknown there, not uncontested. Empty in a
+    #: revision from before it was recorded (read as unknown). A field added
+    #: with a default, so ``SCHEMA_VERSION`` stays 1 (``core.manifests``):
+    #: a bump would make every revision before it unreadable.
+    estep: dict = field(default_factory=dict)
     support_format: int = 0
     wire_version: int = 0
     #: Read counts by placement and role, from the store.

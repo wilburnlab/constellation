@@ -9,6 +9,9 @@ template, so against its final consensus almost every member passes too.
   (gene C's haplotypes), a survivor the final merge rebuilt, templates over
   the M-step's member cap (gene A has 40 reads, the cap is 12), and a read
   holding two windows (a concatemer of genes A and B).
+* :func:`fold_run` — a copy of a run finalized again with two of its
+  clusters reported the same, so the EM's own closing fold folds one into
+  the other (the panel folds nothing on its own).
 * :func:`synthetic_support` — a small corpus and two consensus sequences,
   where any read can be made a member of any cluster: the members that pass,
   fall below the floor, are refused for extent, are placed over too little,
@@ -27,15 +30,11 @@ import pyarrow as pa
 from _em_fixtures import mutate, random_utr, three_gene_panel
 
 
-def atlas_run(base: Path, *, rounds: int = 1, cap: int = 12) -> tuple[Path, Path]:
-    """``(demux_dir, run_dir)``: the three-gene panel with its concatemer,
-    clustered by ``rounds`` EM rounds with the member cap at ``cap``."""
+def _em_params(*, rounds: int, cap: int):
     from constellation.sequencing.transcriptome.cluster.denovo.em.mstep_pool import MStepParams
-    from constellation.sequencing.transcriptome.cluster.denovo.em.rounds import EmParams, run_em
+    from constellation.sequencing.transcriptome.cluster.denovo.em.rounds import EmParams
 
-    demux = three_gene_panel(base, concatemer=True)
-    run = base / "em"
-    params = EmParams(
+    return EmParams(
         rounds=rounds,
         threads=1,
         mstep_workers=1,
@@ -44,8 +43,78 @@ def atlas_run(base: Path, *, rounds: int = 1, cap: int = 12) -> tuple[Path, Path
         estep_aligner="native",
         mstep=MStepParams(max_members_per_template=cap),
     )
-    run_em(demux, run, params=params, report=False)
+
+
+def atlas_run(base: Path, *, rounds: int = 1, cap: int = 12) -> tuple[Path, Path]:
+    """``(demux_dir, run_dir)``: the three-gene panel with its concatemer,
+    clustered by ``rounds`` EM rounds with the member cap at ``cap``."""
+    from constellation.sequencing.transcriptome.cluster.denovo.em.rounds import run_em
+
+    demux = three_gene_panel(base, concatemer=True)
+    run = base / "em"
+    run_em(demux, run, params=_em_params(rounds=rounds, cap=cap), report=False)
     return demux, run
+
+
+def fold_run(
+    demux: Path, run_dir: Path, dest: Path, pair: tuple[int, int], *, cap: int = 12
+) -> Path:
+    """A copy of ``run_dir`` at ``dest``, finalized again (``--resume
+    --rounds 0``) with the final clusters whose round nodes are ``pair``
+    (two node template ids) reported the same by the graph of the clusters
+    as written. Only that verdict is given: the EM's own closing fold
+    (``rounds._fold_same_final``) groups the pair, picks the survivor,
+    checks every absorbed read's extent against the survivor's consensus
+    and writes the fold to ``cluster_nodes.parquet``
+    (``folded_node_template_ids``), ``folded_final.parquet``, the membership
+    and the counts. ``run_dir``'s final merge must have rebuilt a survivor,
+    since the fold runs only then.
+
+    The panel folds nothing on its own: two clusters are the same after
+    the final rebuild only by an accident of the rebuild, which no small
+    panel can be made to have on purpose.
+    """
+    import shutil
+
+    import numpy as np
+
+    from constellation.sequencing.transcriptome.cluster.denovo.em import rounds as R
+
+    shutil.copytree(run_dir, dest, symlinks=True)
+    ids: list[int] = []
+    relate, mergeable = R._relate_final_clusters, R.gr.mergeable_pairs
+
+    def related(rd, final, params, log):
+        ids[:] = [int(i) for i in final["export_graph"]["ids"]]
+        return relate(rd, final, params, log)
+
+    def same(edges, predicate, *, exact_only=False):
+        out = mergeable(edges, predicate, exact_only=exact_only)
+        # The final merge asks too (not exact only), before the clusters
+        # are related: only the closing fold is told.
+        if not exact_only or not ids:
+            return out
+        a, b = (int(t) for t in pair)
+        add = {
+            "src_template_id": a,
+            "dst_template_id": b,
+            "src_row": ids.index(a),
+            "dst_row": ids.index(b),
+            "off_5p": 0,
+            "off_3p": 0,
+        }
+        for name, value in add.items():
+            out[name] = np.append(out[name], np.int64(value))
+        out["identical"] = np.append(out["identical"], False)
+        out["kin_exempt"] = np.append(out["kin_exempt"], True)
+        return out
+
+    R._relate_final_clusters, R.gr.mergeable_pairs = related, same
+    try:
+        R.run_em(demux, dest, params=_em_params(rounds=0, cap=cap), resume=True, report=False)
+    finally:
+        R._relate_final_clusters, R.gr.mergeable_pairs = relate, mergeable
+    return dest
 
 
 #: Status names a member must get (the store's placement bits, by name).

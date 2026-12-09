@@ -51,6 +51,66 @@ class StoreError(ValueError):
     """A support store is missing, unfinished or of another format."""
 
 
+#: Every file a support store holds; :func:`clear_store_dir` removes these
+#: and refuses anything else.
+STORE_FILES = (
+    READS_FILE,
+    DEPARTURES_FILE,
+    INSERTIONS_FILE,
+    READ_OFFSETS_FILE,
+    CLUSTERS_FILE,
+    READ_INDEX_FILE,
+    STAMP_FILE,
+)
+
+
+def _fresh(path: Path) -> Path:
+    """``path`` with nothing at it: a file there is unlinked rather than
+    truncated, so a hard link into a published revision is never written
+    through (review of 2026-12-07, D4)."""
+    if path.is_symlink() or path.exists():
+        path.unlink()
+    return path
+
+
+def check_store_dir(directory: Path) -> None:
+    """Raise :class:`StoreError` unless ``directory`` is absent, empty or
+    holds only a store's files: the directories a store may be written to
+    (review of 2026-12-07, D2)."""
+    directory = Path(directory)
+    if directory.is_symlink() or (directory.exists() and not directory.is_dir()):
+        raise StoreError(f"{directory} is not a directory")
+    if not directory.exists():
+        return
+    allowed = set(STORE_FILES) | {f"{name}.tmp" for name in STORE_FILES}
+    foreign = sorted(
+        p.name
+        for p in directory.iterdir()
+        if p.name not in allowed or p.is_dir() or p.is_symlink()
+    )
+    if foreign:
+        shown = ", ".join(foreign[:5]) + (
+            f" and {len(foreign) - 5} more" if len(foreign) > 5 else ""
+        )
+        raise StoreError(
+            f"{directory} holds {shown}, which a support store does not: give a "
+            f"new or empty directory, or a support store's own"
+        )
+
+
+def clear_store_dir(directory: Path) -> None:
+    """Make ``directory`` ready for a store: create it, or remove the store
+    files in it. Anything else in it is refused (:func:`check_store_dir`)
+    and nothing is removed: a caller's directory is never emptied."""
+    directory = Path(directory)
+    check_store_dir(directory)
+    if not directory.exists():
+        directory.mkdir(parents=True)
+        return
+    for p in list(directory.iterdir()):
+        p.unlink()
+
+
 _GAP = ord("-")
 #: The wire's allele code of every byte, for whole arrays at once.
 _ALLELE_LUT = np.array([allele_of_byte(b) for b in range(256)], dtype=np.int64)
@@ -80,7 +140,7 @@ class SupportStoreWriter:
         if stamp.exists():
             stamp.unlink()
         self._sinks = [
-            pa.OSFile(str(self.directory / name), "wb")
+            pa.OSFile(str(_fresh(self.directory / name)), "wb")
             for name in (READS_FILE, DEPARTURES_FILE, INSERTIONS_FILE)
         ]
         self._reads, self._deps, self._ins = (
@@ -216,7 +276,10 @@ class SupportStoreWriter:
 
 def _write_one(path: Path, table: pa.Table) -> None:
     """One file, one record batch (so a reader views a column without a copy)."""
-    with pa.OSFile(str(path), "wb") as sink, pa.ipc.new_file(sink, table.schema) as w:
+    with (
+        pa.OSFile(str(_fresh(path)), "wb") as sink,
+        pa.ipc.new_file(sink, table.schema) as w,
+    ):
         w.write_table(table.combine_chunks(), max_chunksize=max(table.num_rows, 1))
 
 
@@ -296,8 +359,15 @@ class ClusterSlice:
 
 
 def _open(path: Path) -> pa.Table:
-    mm = pa.memory_map(str(path), "r")
-    return pa.ipc.open_file(mm).read_all()
+    """A store file, memory-mapped; one that is missing or not Arrow is a
+    :class:`StoreError` (a damaged store, not a reader's defect)."""
+    try:
+        mm = pa.memory_map(str(path), "r")
+        return pa.ipc.open_file(mm).read_all()
+    except (OSError, pa.ArrowInvalid) as exc:
+        raise StoreError(
+            f"{path}: not a readable file of a support store: {exc}"
+        ) from None
 
 
 class SupportStore:
@@ -316,6 +386,8 @@ class SupportStore:
                 f"{self.directory}: support store format {self.stamp.get('format')!r}; "
                 f"this code reads {SUPPORT_FORMAT}"
             )
+        # Sizes first: a file grown or cut under its stamp may not open.
+        self._check_sizes()
         self.reads = _open(self.directory / READS_FILE)
         self.departures = _open(self.directory / DEPARTURES_FILE)
         self.insertions = _open(self.directory / INSERTIONS_FILE)
@@ -344,6 +416,63 @@ class SupportStore:
             if index.num_rows
             else np.empty(0, np.int64)
         )
+        self._check_stamp()
+
+    def _check_stamp(self) -> None:
+        """The files are the ones the stamp was written over (C3 at read
+        time; review of 2026-12-07, S4): its counts, its offsets' ends and
+        its byte sizes. A file swapped, cut short or repaired by hand would
+        otherwise open, and reads be rebuilt wrong without a word."""
+        st = self.stamp
+        n = self.reads.num_rows
+        found = {
+            "n_reads": n,
+            "n_clusters": int(self.cluster_ids.size),
+            "n_departures": self.departures.num_rows,
+            "n_insertions": self.insertions.num_rows,
+        }
+        bad = [
+            f"{k} {v} (stamped {st.get(k)})"
+            for k, v in found.items()
+            if st.get(k) is not None and int(st[k]) != v
+        ]
+        for name, offsets, total in (
+            ("departure", self._dep_offset, self.departures.num_rows),
+            ("insertion", self._ins_offset, self.insertions.num_rows),
+        ):
+            if offsets.size != n + 1 or (
+                offsets.size and (int(offsets[0]) != 0 or int(offsets[-1]) != total)
+            ):
+                bad.append(
+                    f"{name} offsets of {offsets.size} rows ending at "
+                    f"{int(offsets[-1]) if offsets.size else None}, for {n} reads "
+                    f"and {total} {name}s"
+                )
+        if self._read_index.size != n:
+            bad.append(f"a read index of {self._read_index.size} rows for {n} reads")
+        if self._hi.size and (int(self._lo[0]) != 0 or int(self._hi[-1]) != n):
+            bad.append(
+                f"cluster ranges covering [{int(self._lo[0])}, {int(self._hi[-1])})"
+            )
+        if bad:
+            raise StoreError(
+                f"{self.directory}: not the store its stamp describes: "
+                + "; ".join(bad)
+            )
+
+    def _check_sizes(self) -> None:
+        """The stamp's byte sizes, before anything is read."""
+        bad = []
+        for name, size in (self.stamp.get("bytes") or {}).items():
+            path = self.directory / name
+            have = path.stat().st_size if path.is_file() else None
+            if have != int(size):
+                bad.append(f"{name} of {have} bytes (stamped {size})")
+        if bad:
+            raise StoreError(
+                f"{self.directory}: not the store its stamp describes: "
+                + "; ".join(bad)
+            )
 
     @classmethod
     def open(cls, directory: Path) -> "SupportStore":
@@ -386,8 +515,14 @@ class SupportStore:
         return np.sort(self._read_index[lo:hi]).astype(np.int64)
 
     def cluster_of_row(self, row: int) -> int:
-        """The cluster whose range holds reads.arrow row ``row``."""
-        i = int(np.searchsorted(self._lo, int(row), side="right")) - 1
+        """The cluster whose range holds reads.arrow row ``row``; ``KeyError``
+        outside ``[0, n_reads)`` (S5)."""
+        row = int(row)
+        if not 0 <= row < self.n_reads:
+            raise KeyError(row)
+        i = int(np.searchsorted(self._lo, row, side="right")) - 1
+        if i < 0 or row >= int(self._hi[i]):
+            raise KeyError(row)
         return int(self.cluster_ids[i])
 
     # ── what a cluster's rows say ─────────────────────────────────────
@@ -478,11 +613,12 @@ class SupportStore:
         a known allele there (A C G T or gap: an N or other IUPAC byte is no
         vote), ``base_cov`` those with a base, ``major`` the commonest of the
         five and ``minor_frac`` the share of everything else — the support
-        wire's definitions. ``hp_run`` is the consensus's homopolymer run and
-        ``eps`` the error rate the run's ``ErrorModel`` gives the column's
-        context (``variants.context_eps``, with ``minor`` the runner-up
-        allele as the M-step reads it), under ``model`` (the run's recorded
-        model; the default ``ErrorModel()`` otherwise).
+        wire's definitions. ``hp_run`` is the consensus's homopolymer run (a
+        column that is no base taking the base most voted there, as the
+        M-step reads it) and ``eps`` the error rate the run's ``ErrorModel``
+        gives the column's context (``variants.context_eps``, with ``minor``
+        the runner-up allele as the M-step reads it), under ``model`` (the
+        run's recorded model; the default ``ErrorModel()`` otherwise).
         """
         from constellation.sequencing.transcriptome.cluster.denovo._cigar import (
             base_codes,
@@ -506,7 +642,12 @@ class SupportStore:
             minor_frac = np.where(
                 depth > 0, (depth - counts.max(axis=1)) / np.maximum(depth, 1), 0.0
             )
-        hp_run = homopolymer_runs(base_codes(consensus)) if n else np.zeros(0, np.int32)
+        # The M-step's context codes (``em.columns._context_codes``): a column
+        # whose consensus is no base (N, a gap) sits in the run of the base
+        # most voted there.
+        codes = base_codes(consensus).astype(np.int64)
+        codes = np.where(codes < 4, codes, np.argmax(counts[:, :4], axis=1))
+        hp_run = homopolymer_runs(codes) if n else np.zeros(0, np.int32)
         eps = context_eps(major, minor, hp_run, model or ErrorModel(), eps_floor)
         return pa.table(
             {
@@ -549,9 +690,12 @@ class _Permuted:
 
 
 __all__ = [
+    "STORE_FILES",
     "ClusterSlice",
     "StoreError",
     "SupportStore",
     "SupportStoreWriter",
+    "check_store_dir",
+    "clear_store_dir",
     "rebuild_window",
 ]

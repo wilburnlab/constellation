@@ -528,27 +528,34 @@ def _library_warnings(rd: Path) -> list[str]:
 FLOAT_RTOL = 1e-9
 
 
-def _same(a, b, drift: list[float]) -> bool:
+def _same(a, b, drift: list[float], rtol: float = FLOAT_RTOL) -> bool:
     """Equality for values read back from Parquet: NaN equals NaN, and floats
-    within :data:`FLOAT_RTOL` (the largest relative difference accepted is
-    kept in ``drift[0]``)."""
+    within ``rtol`` (:data:`FLOAT_RTOL`; the largest relative difference
+    accepted is kept in ``drift[0]``). ``rtol=math.inf`` compares only what
+    is not a finite float."""
     if isinstance(a, float) and isinstance(b, float):
         if a == b or (math.isnan(a) and math.isnan(b)):
             return True
         if not (math.isfinite(a) and math.isfinite(b)):
             return False
         rel = abs(a - b) / max(abs(a), abs(b))
-        if rel <= FLOAT_RTOL or abs(a - b) <= 1e-300:
+        if rel <= rtol or abs(a - b) <= 1e-300:
             drift[0] = max(drift[0], rel)
             return True
         return False
     if isinstance(a, list) and isinstance(b, list):
-        return len(a) == len(b) and all(_same(x, y, drift) for x, y in zip(a, b))
+        return len(a) == len(b) and all(
+            _same(x, y, drift, rtol) for x, y in zip(a, b)
+        )
     return a == b
 
 
 def _rows_differ(
-    stored: pa.Table, mine: pa.Table, sort: list[str], drift: list[float]
+    stored: pa.Table,
+    mine: pa.Table,
+    sort: list[str],
+    drift: list[float],
+    rtol: float = FLOAT_RTOL,
 ) -> str | None:
     """Why two tables of one template's rows differ, or None."""
     if stored.num_rows != mine.num_rows:
@@ -558,7 +565,7 @@ def _rows_differ(
     m_rows = mine.sort_by(keys).to_pylist() if mine.num_rows else []
     for s_row, m_row in zip(s_rows, m_rows):
         for name, value in s_row.items():
-            if name in m_row and not _same(value, m_row[name], drift):
+            if name in m_row and not _same(value, m_row[name], drift, rtol):
                 return f"{name} differs"
     return None
 
@@ -568,12 +575,21 @@ def _verify_template(index: RoundIndex, rep: TemplateReplay) -> list[str]:
     return verify_result(index, rep.template_id, rep.result, rep.warnings)
 
 
-def verify_result(index: RoundIndex, template_id: int, result, warnings: list) -> list[str]:
+def verify_result(
+    index: RoundIndex,
+    template_id: int,
+    result,
+    warnings: list,
+    *,
+    float_rtol: float = FLOAT_RTOL,
+) -> list[str]:
     """What differs between ``result`` (``refine_one_template``'s, of
     ``template_id``) and what the round stored: every node row, every read's
     node, the template's record and its compact evidence — each read from
     the one unit's shards that hold this template. A note on floating-point
-    drift is appended to ``warnings``."""
+    drift is appended to ``warnings``. ``float_rtol=math.inf`` asks whether
+    the two differ in anything but finite floats (another machine's libm can
+    move a p-value further than :data:`FLOAT_RTOL` and change nothing else)."""
     from constellation.sequencing.transcriptome.cluster.denovo.em.mstep_pool import (
         _rows_to_nodes,
     )
@@ -585,7 +601,7 @@ def verify_result(index: RoundIndex, template_id: int, result, warnings: list) -
     stored = index.nodes_at(rows)
     mine = _rows_to_nodes(result.node_rows)
     why = _rows_differ(
-        stored.select(mine.column_names), mine, ["haplotype_id"], drift
+        stored.select(mine.column_names), mine, ["haplotype_id"], drift, float_rtol
     )
     if why:
         out.append(f"nodes: {why}")
@@ -638,7 +654,7 @@ def verify_result(index: RoundIndex, template_id: int, result, warnings: list) -
         if table is None or key not in evidence:
             continue
         stored_ev = table.filter(pc.equal(table.column("template_id"), tid))
-        why = _rows_differ(stored_ev, evidence[key], sort, drift)
+        why = _rows_differ(stored_ev, evidence[key], sort, drift, float_rtol)
         if why:
             out.append(f"{key}: {why}")
     if drift[0] > 0:

@@ -193,6 +193,29 @@ ATLAS_SEQUENCE_TABLE = pa.schema(
     metadata={b"schema_name": b"AtlasSequenceTable"},
 )
 
+#: ``tables/nodes.parquet``: every node of the run's last round (r), sorted
+#: by ``node_template_id`` (its id as a round r + 1 template, so node order).
+#: A round-r template's nodes are its rows by ``parent_template_id``, and each
+#: says the final cluster it ended in: so a read's runner-up template (a
+#: round-r template) projects onto clusters through here, even where the
+#: runner-up's node was absorbed into another template's survivor.
+ATLAS_NODE_TABLE = pa.schema(
+    [
+        pa.field("node_template_id", pa.int64(), nullable=False),
+        pa.field("parent_template_id", pa.int64(), nullable=False),
+        pa.field("haplotype_id", pa.int32(), nullable=False),
+        # Rows of the round's node membership: every read assigned to the
+        # node, sampled or not.
+        pa.field("n_reads", pa.int32(), nullable=False),
+        # The final cluster it ended in; null where no final cluster names it.
+        pa.field("cluster_id", pa.int64(), nullable=True),
+        # wire.ROLE_*: the cluster's own node, absorbed by the final merge,
+        # folded by the closing fold; null with cluster_id.
+        pa.field("role", pa.int8(), nullable=True),
+    ],
+    metadata={b"schema_name": b"AtlasNodeTable"},
+)
+
 #: ``evidence/``: the M-step's evidence for each final cluster (C6). It
 #: describes the PARENT template's sample in its last round — siblings
 #: included, capped at ``n_members_used`` — not the cluster's own reads, and
@@ -237,6 +260,13 @@ ATLAS_EVIDENCE_COLUMN_TABLE = pa.schema(
         pa.field("signature", pa.int32(), nullable=False),
         pa.field("signature_kind", pa.string(), nullable=True),
         pa.field("resolving", pa.bool_(), nullable=True),
+        # Provenance from the round's record (null in a round from before
+        # it): the weight of read spans starting or ending at the column,
+        # what the error model expected there, and whether the column was
+        # inside the co-occurrence budget.
+        pa.field("boundary_mass", pa.float64(), nullable=True),
+        pa.field("boundary_expected", pa.float64(), nullable=True),
+        pa.field("budget_kept", pa.bool_(), nullable=True),
     ],
     metadata={b"schema_name": b"AtlasEvidenceColumnTable"},
 )
@@ -250,6 +280,10 @@ ATLAS_EVIDENCE_ARC_TABLE = pa.schema(
         pa.field("v_status", pa.string(), nullable=False),
         pa.field("u_frame_col", pa.int32(), nullable=False),
         pa.field("v_frame_col", pa.int32(), nullable=False),
+        # The template's columns at the two ends (null where the columns
+        # table holds no such candidate).
+        pa.field("u_template_col", pa.int32(), nullable=True),
+        pa.field("v_template_col", pa.int32(), nullable=True),
         pa.field("self_edge", pa.bool_(), nullable=False),
         pa.field("n11", pa.int64(), nullable=False),
         pa.field("n", pa.int64(), nullable=False),
@@ -274,8 +308,13 @@ ATLAS_EVIDENCE_CLUSTER_TABLE = pa.schema(
         pa.field("n_assigned", pa.int64(), nullable=False),
         pa.field("n_members_used", pa.int32(), nullable=False),
         pa.field("subsample_fraction", pa.float32(), nullable=False),
-        # True: the replay matched the round's record; False: it did not
-        # (``detail`` says how) and the mapping is ``aligned``.
+        # True: the replay made this cluster's node as the round did (nodes,
+        # membership, record and evidence; floats within FLOAT_RTOL, or
+        # beyond it and nothing else, when ``detail`` starts
+        # ``float_drift``), and the mapping is the node's own: ``replay``,
+        # or ``replay+aligned`` onto a consensus rebuilt from it. False: it
+        # did not (``detail`` says how) and the template is aligned to the
+        # consensus (``aligned``). The values are always the round's.
         pa.field("replay_verified", pa.bool_(), nullable=False),
         pa.field("mapping", pa.string(), nullable=False),
         pa.field("detail", pa.string(), nullable=True),
@@ -294,6 +333,7 @@ for _name, _schema in (
     ("AtlasEvidenceClusterTable", ATLAS_EVIDENCE_CLUSTER_TABLE),
     ("AtlasIndexTable", ATLAS_INDEX_TABLE),
     ("AtlasSequenceTable", ATLAS_SEQUENCE_TABLE),
+    ("AtlasNodeTable", ATLAS_NODE_TABLE),
     ("AtlasReadTable", ATLAS_READ_TABLE),
     ("AtlasReadOffsets", ATLAS_READ_OFFSETS),
     ("AtlasDepartureTable", ATLAS_DEPARTURE_TABLE),
@@ -315,6 +355,7 @@ __all__ = [
     "MAP_STATUSES",
     "ATLAS_DEPARTURE_TABLE",
     "ATLAS_INDEX_TABLE",
+    "ATLAS_NODE_TABLE",
     "ATLAS_SEQUENCE_TABLE",
     "ATLAS_INSERTION_TABLE",
     "ATLAS_READ_INDEX",

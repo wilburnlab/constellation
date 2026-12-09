@@ -40,14 +40,23 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
-from constellation.core.stages import file_sha256, input_identity, stage_key
+from constellation.core.stages import (
+    file_sha256,
+    input_identity,
+    read_json,
+    stage_key,
+    write_json,
+)
 from constellation.sequencing.transcriptome.atlas.schemas import (
     ATLAS_READ_TABLE,
     SUPPORT_FORMAT,
 )
 from constellation.sequencing.transcriptome.atlas.store import (
+    StoreError,
     SupportStore,
     SupportStoreWriter,
+    check_store_dir,
+    clear_store_dir,
     rebuild_window,
 )
 from constellation.sequencing.transcriptome.atlas.wire import (
@@ -83,6 +92,15 @@ _FACTS = "facts.arrow"
 _CONSENSUS = "consensus.arrow"
 _BLOCKS = "blocks"
 _STAMP = "stamp.json"
+_PREP = "prep.json"
+#: Marks a directory as a support build's work, the only kind
+#: :func:`build_support` removes.
+_WORK_MARK = ".atlas-support-work"
+#: What a support build's work directory holds (one from before the mark
+#: is recognised by these alone).
+_WORK_ENTRIES = frozenset(
+    {_WORK_MARK, _FACTS, f"{_FACTS}.tmp", _CONSENSUS, f"{_CONSENSUS}.tmp", _BLOCKS, _PREP}
+)
 
 
 class AtlasBuildError(RuntimeError):
@@ -98,41 +116,42 @@ def last_round(run_dir: Path) -> int:
         finished_rounds,
     )
 
-    rounds = finished_rounds(Path(run_dir))
+    run_dir = Path(run_dir)
+    rounds = finished_rounds(run_dir)
     if not rounds:
         raise AtlasBuildError(f"{run_dir}: no finished round")
-    if not (Path(run_dir) / "clusters.parquet").exists():
+    if not (run_dir / "clusters.parquet").exists():
         raise AtlasBuildError(
             f"{run_dir}: no clusters.parquet — the run did not finish"
         )
+    # The round the final clusters were made from, as cluster_nodes records
+    # it: a later round that finished without a final stage is not it
+    # (review of 2026-12-07, R6).
+    path = run_dir / "cluster_nodes.parquet"
+    if path.exists() and "round" in pq.read_schema(path).names:
+        recorded = pc.unique(pq.read_table(path, columns=["round"]).column(0))
+        recorded = [int(x) for x in recorded.to_pylist() if x is not None]
+        if len(recorded) > 1:
+            raise AtlasBuildError(
+                f"{path} names rounds {sorted(recorded)}; a run's final clusters "
+                f"come from one"
+            )
+        if recorded:
+            if recorded[0] not in {int(x) for x in rounds}:
+                raise AtlasBuildError(
+                    f"{path} names round {recorded[0]}, which did not finish"
+                )
+            return recorded[0]
     return int(rounds[-1])
 
 
-def recover_membership(run_dir: Path, round_index: int | None = None) -> pa.Table:
-    """``(read_row, cluster_id, role, source_node, parent_template_id)`` for
-    every member read, sorted by ``read_row``.
-
-    The last round's node membership carries ``read_row``; a node's row in
-    node order (``(parent_template_id, haplotype_id)`` ascending) gives its
-    id, ``template_id_for(r + 1, row)``, which ``cluster_nodes`` names as a
-    cluster's own node (``ROLE_OWN``), one the final merge absorbed
-    (``ROLE_ABSORBED``) or one the closing fold folded in (``ROLE_FOLDED``).
-    """
-    from constellation.sequencing.transcriptome.cluster.denovo.em.refine import (
-        template_id_for,
-    )
-    from constellation.sequencing.transcriptome.cluster.denovo.em.replay import (
-        cluster_node_map,
-        index_round,
-    )
+def _membership_nodes(rd: Path, index) -> tuple[pa.Table, np.ndarray]:
+    """Round ``rd``'s membership, and each row's node, as its row in node
+    order (``(parent_template_id, haplotype_id)`` ascending)."""
     from constellation.sequencing.transcriptome.cluster.denovo.em.round_io import (
         read_round_membership,
     )
 
-    run_dir = Path(run_dir)
-    r = last_round(run_dir) if round_index is None else int(round_index)
-    rd = run_dir / "rounds" / f"r{r:02d}"
-    index = index_round(rd)
     if index.node_hap.size and int(index.node_hap.max()) >= 1 << 16:
         raise AtlasBuildError("a haplotype id over 2**16; widen the packed node key")
     node_keys = (index.node_parent << 16) | index.node_hap
@@ -141,13 +160,26 @@ def recover_membership(run_dir: Path, round_index: int | None = None) -> pa.Tabl
     m_hap = mem.column("haplotype_id").to_numpy().astype(np.int64)
     m_keys = (m_parent << 16) | m_hap
     node_row = np.searchsorted(node_keys, m_keys)
-    if node_keys.size == 0 or not np.array_equal(
-        node_keys[np.minimum(node_row, node_keys.size - 1)], m_keys
+    if m_keys.size and (
+        node_keys.size == 0
+        or not np.array_equal(
+            node_keys[np.minimum(node_row, node_keys.size - 1)], m_keys
+        )
     ):
         raise AtlasBuildError(
-            f"{rd.name}: a membership row names a node the round did not emit"
+            f"{Path(rd).name}: a membership row names a node the round did not emit"
         )
-    node_tid = template_id_for(r + 1, node_row).astype(np.int64)
+    return mem, node_row
+
+
+def node_clusters(run_dir: Path) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Every round node a final cluster names, by node template id
+    (ascending): the cluster, and how the node is the cluster's — its own
+    (``ROLE_OWN``), absorbed by the final merge (``ROLE_ABSORBED``) or folded
+    in by the closing fold (``ROLE_FOLDED``), as ``cluster_nodes`` says."""
+    from constellation.sequencing.transcriptome.cluster.denovo.em.replay import (
+        cluster_node_map,
+    )
 
     cn = cluster_node_map(run_dir)
     cid_all = cn.column("cluster_id").to_numpy().astype(np.int64)
@@ -175,10 +207,87 @@ def recover_membership(run_dir: Path, round_index: int | None = None) -> pa.Tabl
     )
     if np.any(np.diff(tid) == 0):
         raise AtlasBuildError("a round node belongs to two clusters")
-    at = np.minimum(np.searchsorted(tid, node_tid), max(tid.size - 1, 0))
-    found = tid.size > 0 and (tid[at] == node_tid)
+    return tid, cid, role
+
+
+def _lookup(sorted_ids: np.ndarray, ids: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Where each of ``ids`` sits in ``sorted_ids``, and whether it is there."""
+    at = np.minimum(np.searchsorted(sorted_ids, ids), max(sorted_ids.size - 1, 0))
+    found = sorted_ids[at] == ids if sorted_ids.size else np.zeros(ids.size, dtype=bool)
+    return at, found
+
+
+def round_nodes(run_dir: Path, round_index: int | None = None) -> pa.Table:
+    """``ATLAS_NODE_TABLE``: every node of the run's last round, in node
+    order (its ``node_template_id``, ``template_id_for(r + 1, row)``,
+    ascending), with its parent template, its haplotype, the reads its
+    membership holds, and the final cluster it ended in and how (own,
+    absorbed, folded; null for a node no final cluster names). A read's
+    runner-up template is a round-r template: its clusters are the rows of
+    its ``parent_template_id`` here (review of 2026-12-07, P3)."""
+    from constellation.sequencing.transcriptome.atlas.schemas import ATLAS_NODE_TABLE
+    from constellation.sequencing.transcriptome.cluster.denovo.em.refine import (
+        template_id_for,
+    )
+    from constellation.sequencing.transcriptome.cluster.denovo.em.replay import (
+        index_round,
+    )
+
+    run_dir = Path(run_dir)
+    r = last_round(run_dir) if round_index is None else int(round_index)
+    rd = run_dir / "rounds" / f"r{r:02d}"
+    index = index_round(rd)
+    n = int(index.node_parent.size)
+    _mem, node_row = _membership_nodes(rd, index)
+    node_tid = template_id_for(r + 1, np.arange(n, dtype=np.int64)).astype(np.int64)
+    tid, cid, role = node_clusters(run_dir)
+    at, found = _lookup(tid, node_tid)
+    return pa.table(
+        {
+            "node_template_id": pa.array(node_tid),
+            "parent_template_id": pa.array(index.node_parent.astype(np.int64)),
+            "haplotype_id": pa.array(index.node_hap.astype(np.int32)),
+            "n_reads": pa.array(np.bincount(node_row, minlength=n).astype(np.int32)),
+            "cluster_id": pa.array(
+                cid[at] if tid.size else np.zeros(n, np.int64), mask=~found
+            ),
+            "role": pa.array(
+                role[at] if tid.size else np.zeros(n, np.int8), mask=~found
+            ),
+        },
+        schema=ATLAS_NODE_TABLE,
+    )
+
+
+def recover_membership(run_dir: Path, round_index: int | None = None) -> pa.Table:
+    """``(read_row, cluster_id, role, source_node, parent_template_id)`` for
+    every member read, sorted by ``read_row``.
+
+    The last round's node membership carries ``read_row``; a node's row in
+    node order (``(parent_template_id, haplotype_id)`` ascending) gives its
+    id, ``template_id_for(r + 1, row)``, which ``cluster_nodes`` names as a
+    cluster's own node (``ROLE_OWN``), one the final merge absorbed
+    (``ROLE_ABSORBED``) or one the closing fold folded in (``ROLE_FOLDED``).
+    """
+    from constellation.sequencing.transcriptome.cluster.denovo.em.refine import (
+        template_id_for,
+    )
+    from constellation.sequencing.transcriptome.cluster.denovo.em.replay import (
+        index_round,
+    )
+
+    run_dir = Path(run_dir)
+    r = last_round(run_dir) if round_index is None else int(round_index)
+    rd = run_dir / "rounds" / f"r{r:02d}"
+    index = index_round(rd)
+    mem, node_row = _membership_nodes(rd, index)
+    m_parent = mem.column("parent_template_id").to_numpy().astype(np.int64)
+    node_tid = template_id_for(r + 1, node_row).astype(np.int64)
+
+    tid, cid, role = node_clusters(run_dir)
+    at, found = _lookup(tid, node_tid)
     if not np.all(found):
-        n = int((~np.asarray(found)).sum()) if tid.size else node_tid.size
+        n = int((~np.asarray(found)).sum())
         raise AtlasBuildError(
             f"{n} member rows sit in round nodes no final cluster names "
             f"(cluster_nodes.parquet)"
@@ -827,18 +936,37 @@ def _block_dir(work: Path, b: int) -> Path:
     return work / _BLOCKS / f"b{b:05d}"
 
 
-def _block_valid(directory: Path, key: str) -> dict | None:
-    """The block's stamp when it is whole and of this build, else None."""
+def _ipc_rows(path: Path) -> int:
+    reader = pa.ipc.open_file(pa.memory_map(str(path), "r"))
+    return sum(reader.get_batch(i).num_rows for i in range(reader.num_record_batches))
+
+
+def _block_valid(directory: Path, key: str, lo: int, hi: int) -> dict | None:
+    """The block's stamp when it is whole and of this build, else None: the
+    key, its range, each file's bytes and each bucket's row counts (C4)."""
+    stamp = read_json(directory / _STAMP)
+    if not isinstance(stamp, dict) or stamp.get("key") != key:
+        return None
+    if stamp.get("lo") != int(lo) or stamp.get("hi") != int(hi):
+        return None
+    sizes = stamp.get("bytes") or {}
+    buckets = stamp.get("buckets") or {}
     try:
-        stamp = json.loads((directory / _STAMP).read_text())
-    except (OSError, ValueError):
+        for name, size in sizes.items():
+            path = directory / name
+            if not path.is_file() or path.stat().st_size != int(size):
+                return None
+        n_reads = 0
+        for p, (n_r, n_d, n_i) in buckets.items():
+            for suffix, n in (("reads", n_r), ("deps", n_d), ("ins", n_i)):
+                name = f"p{int(p):04d}-{suffix}.arrow"
+                if name not in sizes or _ipc_rows(directory / name) != int(n):
+                    return None
+            n_reads += int(n_r)
+    except (OSError, ValueError, TypeError, pa.ArrowInvalid):
         return None
-    if stamp.get("key") != key:
+    if n_reads != int(hi) - int(lo):
         return None
-    for name, size in stamp.get("bytes", {}).items():
-        p = directory / name
-        if not p.is_file() or p.stat().st_size != int(size):
-            return None
     return stamp
 
 
@@ -857,7 +985,7 @@ def align_block(
     stamp last. Module-level, for the fork pool."""
     work_p = Path(work)
     directory = _block_dir(work_p, b)
-    stamp = _block_valid(directory, key)
+    stamp = _block_valid(directory, key, lo, hi)
     if stamp is not None:
         return {**stamp, "reused": True}
     if directory.exists():
@@ -899,9 +1027,7 @@ def align_block(
         "bytes": sizes,
         "counts": _placement_counts(placement),
     }
-    tmp = directory / (_STAMP + ".tmp")
-    tmp.write_text(json.dumps(stamp, sort_keys=True))
-    tmp.replace(directory / _STAMP)
+    write_json(directory / _STAMP, stamp, sort_keys=True)
     return {**stamp, "reused": False}
 
 
@@ -962,9 +1088,13 @@ def reduce_blocks(
 ) -> dict:
     """The blocks' rows into the store: one bucket at a time, sorted by
     ``(cluster_id, read_row)``, handed to the writer ``BATCH_ROWS`` at a
-    time; the departures and insertions of each read follow it by range."""
-    if out_dir.exists():
-        shutil.rmtree(out_dir)
+    time; the departures and insertions of each read follow it by range.
+    ``out_dir`` must be new, empty or a support store (D2: a directory of
+    anything else is refused, never emptied)."""
+    try:
+        clear_store_dir(out_dir)
+    except StoreError as exc:
+        raise AtlasBuildError(str(exc)) from None
     writer = SupportStoreWriter(out_dir)
     for p in range(n_buckets):
         parts = []
@@ -1121,11 +1251,13 @@ def verify_revision(
     *,
     work: Path,
     sample: int | None = None,
+    seed: int = 0,
     threads: int = 1,
 ) -> dict:
     """Rebuild the reads of a published (or about to be published)
     revision's store from it and compare them with the run's corpus: every
-    read (``sample=None``) or those of ``sample`` random clusters."""
+    read (``sample=None``) or those of ``sample`` clusters drawn by
+    ``seed``."""
     work = Path(work)
     work.mkdir(parents=True, exist_ok=True)
     cons = work / "verify-consensus.arrow"
@@ -1136,6 +1268,7 @@ def verify_revision(
             cons,
             Path(run_dir) / "corpus" / "reads.arrow",
             sample=sample,
+            seed=seed,
             threads=threads,
         )
     finally:
@@ -1157,16 +1290,16 @@ def support_inputs(run_dir: Path, round_index: int, rules: RunRules) -> dict:
 
     run_dir = Path(run_dir)
     rd = run_dir / "rounds" / f"r{int(round_index):02d}"
-    params = (
-        json.loads((rd / "params.json").read_text())
-        if (rd / "params.json").exists()
-        else {}
-    )
-    # Identities relative to the run, so a moved run is the same run.
-    corpus = params.get("corpus_digest") or [
+    params = read_json(rd / "params.json") or {}
+    # Identities relative to the run, so a moved run is the same run. The
+    # digest covers read ids, sequences and windows; the builder also reads
+    # each read's sample and quality, so the file itself is in the key too
+    # (review of 2026-12-07, W4).
+    corpus_file = [
         x.replace(str(run_dir), "<run>")
         for x in input_identity([run_dir / "corpus" / "reads.arrow"])
     ]
+    corpus = params.get("corpus_digest") or corpus_file
     shard_dirs = [
         rd / "assignments",
         rd / "mstep" / "node_membership",
@@ -1192,6 +1325,7 @@ def support_inputs(run_dir: Path, round_index: int, rules: RunRules) -> dict:
     return {
         "round": int(round_index),
         "corpus": corpus,
+        "corpus_file": corpus_file,
         "shards": [s.replace(str(run_dir), "<run>") for s in shards],
         "files": files,
         "records": records,
@@ -1218,6 +1352,26 @@ class SupportBuild:
     report: dict
 
 
+def _claim_work(work: Path) -> None:
+    """Make ``work`` a support build's own: create and mark it, or accept it
+    if it is marked or holds only what a build writes. Any other directory
+    is refused (D2), since the build removes its work when it is done."""
+    if work.is_symlink() or (work.exists() and not work.is_dir()):
+        raise AtlasBuildError(f"{work} is not a directory")
+    if work.exists():
+        foreign = sorted(p.name for p in work.iterdir() if p.name not in _WORK_ENTRIES)
+        if foreign and not (work / _WORK_MARK).is_file():
+            shown = ", ".join(foreign[:5]) + (
+                f" and {len(foreign) - 5} more" if len(foreign) > 5 else ""
+            )
+            raise AtlasBuildError(
+                f"{work} holds {shown}, which a support build does not write: "
+                f"give a new or empty work directory"
+            )
+    work.mkdir(parents=True, exist_ok=True)
+    (work / _WORK_MARK).touch()
+
+
 def build_support(
     run_dir: Path,
     out_dir: Path,
@@ -1227,6 +1381,7 @@ def build_support(
     block_rows: int = BLOCK_ROWS,
     bucket_bytes: int = BUCKET_BYTES,
     verify: int | None = None,
+    verify_seed: int = 0,
     keep_work: bool = False,
     progress: Callable[[str], None] | None = None,
 ) -> SupportBuild:
@@ -1244,7 +1399,13 @@ def build_support(
         if work_dir is not None
         else out_dir.parent / f".{out_dir.name}.work"
     )
-    work.mkdir(parents=True, exist_ok=True)
+    # Both directories are checked before any work (D2): neither is emptied
+    # unless it holds only what this build writes.
+    try:
+        check_store_dir(out_dir)
+    except StoreError as exc:
+        raise AtlasBuildError(str(exc)) from None
+    _claim_work(work)
     seconds: dict[str, float] = {}
     t = time.perf_counter()
 
@@ -1256,10 +1417,11 @@ def build_support(
 
     # Facts and consensus: reused when the work directory's stamp is this key.
     t = time.perf_counter()
-    prep_stamp = work / "prep.json"
+    prep_stamp = work / _PREP
+    prep = read_json(prep_stamp)
     prepared = (
-        prep_stamp.exists()
-        and json.loads(prep_stamp.read_text()).get("key") == key
+        isinstance(prep, dict)
+        and prep.get("key") == key
         and (work / _FACTS).exists()
         and (work / _CONSENSUS).exists()
     )
@@ -1282,7 +1444,7 @@ def build_support(
             w.write_table(facts, max_chunksize=int(block_rows))
         tmp.replace(work / _FACTS)
         write_consensus(run_dir, work / _CONSENSUS)
-        prep_stamp.write_text(json.dumps({"key": key}))
+        write_json(prep_stamp, {"key": key})
         facts = _read_ipc(work / _FACTS)
     seconds["prepare"] = time.perf_counter() - t
     n = facts.num_rows
@@ -1341,9 +1503,17 @@ def build_support(
     if verify != 0:
         say("verification: rebuilding reads from the store")
         checked = verify_store(
-            out_dir, work / _CONSENSUS, Path(corpus), sample=verify, threads=threads
+            out_dir,
+            work / _CONSENSUS,
+            Path(corpus),
+            sample=verify,
+            seed=verify_seed,
+            threads=threads,
         )
     seconds["verify"] = time.perf_counter() - t
+    # The handles a one-worker build opened in this process map the work
+    # files; closed here, so removing the work frees its disk (R5).
+    _HANDLES.clear()
     if not keep_work:
         shutil.rmtree(work, ignore_errors=True)
     report = {

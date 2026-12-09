@@ -682,7 +682,9 @@ def write_em_manifest(
         # No align dir: this is a reference-free clusterer, the same as the
         # kmer path writes.
         align_dir="",
-        demux_dir=str(demux_dir),
+        # Absolute: a reader of the run (the atlas) resolves it from wherever
+        # it runs.
+        demux_dir=str(Path(demux_dir).expanduser().resolve()),
         parameters=parameters,
         stages=stages,
         outputs=outputs,

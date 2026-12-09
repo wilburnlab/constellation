@@ -5,22 +5,26 @@ run's rounds nor its corpus to be read.
 A revision holds::
 
     manifest.json        AtlasManifest (kind transcriptome_atlas)
-    stages/<stage>.json  each stage's key, inputs, time, and where it was reused from
+    stages/<stage>.json  each stage's key, paths, the stages it depends on, inputs,
+                         time, and where it was reused from (core.revisions)
     support/             every member aligned afresh (em.atlas_build, atlas.store)
-    tables/              index.parquet, sequences.parquet, feature_quant.parquet,
-                         cluster_edges.parquet
+    evidence/            the last round's M-step evidence on the clusters
+    tables/              index.parquet, sequences.parquet, nodes.parquet,
+                         feature_quant.parquet, cluster_edges.parquet
     fasta/               cluster.fa.gz and proteins.fa.gz, bgzip with .fai / .gzi
     samples/             the demultiplexing's samples, when they can be found
 
 Each stage is keyed by everything it depends on (C4). A stage whose key is
 the current revision's is hard-linked from it, never rebuilt; anything else
 is built in ``.building-<rev>/`` and the revision published by repointing
-``CURRENT`` (``atlas.revisions``).
+``CURRENT`` (``core.revisions``). A stage the builder does not make (one an
+annotation export added through ``core.revisions.derive``) is carried into
+the new revision while the stages it depends on keep their keys, and
+dropped by name, with a note, when one does not.
 """
 
 from __future__ import annotations
 
-import json
 import shutil
 import time
 from collections.abc import Callable
@@ -32,8 +36,13 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
-from constellation.core.stages import file_sha256, stage_key
-from constellation.sequencing.transcriptome.atlas import revisions as R
+from constellation.core import revisions as R
+from constellation.core.stages import file_sha256, read_json, stage_key
+from constellation.sequencing.transcriptome.atlas.identity import (
+    different_run,
+    run_generation,
+    run_identity,
+)
 from constellation.sequencing.transcriptome.atlas.manifest import AtlasManifest
 from constellation.sequencing.transcriptome.atlas.schemas import (
     ATLAS_INDEX_TABLE,
@@ -62,10 +71,14 @@ from constellation.sequencing.transcriptome.cluster.denovo.em.atlas_build import
 )
 
 #: Bump when what a stage writes changes, so a revision from before is
-#: never reused for one after.
-TABLES_VERSION = 1
-FASTA_VERSION = 1
+#: never reused for one after. Tables 2: ``nodes.parquet``.
+TABLES_VERSION = 2
+FASTA_VERSION = 2
 SAMPLES_VERSION = 1
+#: What ``build_tables`` writes into ``sequences.parquet``, the one file the
+#: FASTA reads: the FASTA is keyed on it and ``clusters.parquet``, not on the
+#: whole tables stage (review of 2026-12-07, "Keys").
+SEQUENCES_VERSION = 1
 #: Rows per row group of sequences.parquet: one cluster's read is one group.
 SEQUENCE_ROW_GROUP = 8_192
 INDEX_ROW_GROUP = 65_536
@@ -77,6 +90,14 @@ STAGE_PATHS = {
     "tables": ("tables",),
     "fasta": ("fasta",),
     "samples": ("samples",),
+}
+#: The stages each stage is made from, beyond its own inputs: recorded with
+#: their keys (``core.revisions.write_stage_record``), so a stage another
+#: program adds can say what it reads and be carried by the same rule. The
+#: FASTA is keyed on the sequences themselves, not on the tables stage.
+STAGE_DEPENDS = {
+    "evidence": ("support",),
+    "tables": ("support", "evidence"),
 }
 
 
@@ -159,11 +180,20 @@ def _support_stats(store: SupportStore, ids: np.ndarray) -> dict[str, np.ndarray
 
 
 def build_tables(
-    run_dir: Path, store_dir: Path, out: Path, evidence_dir: Path | None = None
+    run_dir: Path,
+    store_dir: Path,
+    out: Path,
+    evidence_dir: Path | None = None,
+    *,
+    round_index: int | None = None,
 ) -> dict:
     """``tables/``: the index (one narrow row per cluster, with what the
-    store found of its reads), the sequences, and the run's quantities and
-    cluster edges as they are."""
+    store found of its reads), the sequences, every node of the last round
+    (``nodes.parquet``, :func:`~.atlas_build.round_nodes`), and the run's
+    quantities and cluster edges as they are."""
+    from constellation.sequencing.transcriptome.cluster.denovo.em.atlas_build import (
+        round_nodes,
+    )
     from constellation.sequencing.transcriptome.cluster.denovo.em.replay import (
         ReplayError,
         cluster_node_map,
@@ -324,12 +354,22 @@ def build_tables(
         compression="zstd",
         row_group_size=INDEX_ROW_GROUP,
     )
+    n_nodes = None
+    if nodes is not None:
+        node_table = round_nodes(run_dir, round_index)
+        pq.write_table(
+            node_table,
+            tables / "nodes.parquet",
+            compression="zstd",
+            row_group_size=INDEX_ROW_GROUP,
+        )
+        n_nodes = node_table.num_rows
     copied = []
     for name in ("feature_quant.parquet", "cluster_edges.parquet"):
         if (run_dir / name).exists():
             shutil.copy2(run_dir / name, tables / name)
             copied.append(name)
-    return {"n_clusters": index.num_rows, "copied": copied}
+    return {"n_clusters": index.num_rows, "n_nodes": n_nodes, "copied": copied}
 
 
 def tables_inputs(
@@ -358,45 +398,97 @@ def tables_inputs(
 class _BgzipSink:
     """A BGZF file written through ``bgzip -@ threads`` where the env has one
     (deflate is the stage's whole cost: about 12x faster at 6 threads, the
-    same bytes), else through pysam's single-threaded writer."""
+    same bytes), else through pysam's single-threaded writer. A bgzip that
+    fails is an ``AtlasBuildError`` carrying what it said (R4)."""
 
     def __init__(self, path: Path, threads: int) -> None:
         import subprocess
+        import tempfile
 
         from constellation.thirdparty.compress import resolve_bgzip
 
         self.path = path
         self._fh = None
+        self._err = None
         self._proc = None
         self._pysam = None
         bgzip = resolve_bgzip()
         if bgzip is not None:
             self._fh = open(path, "wb")
+            self._err = tempfile.TemporaryFile()
             self._proc = subprocess.Popen(
                 [str(bgzip), "-@", str(max(1, int(threads))), "-c"],
                 stdin=subprocess.PIPE,
                 stdout=self._fh,
+                stderr=self._err,
             )
         else:
             from pysam.libcbgzf import BGZFile
 
             self._pysam = BGZFile(str(path), "wb")
 
+    def _failure(self, what: str) -> AtlasBuildError:
+        code = self._proc.wait()
+        self._err.seek(0)
+        said = self._err.read().decode("utf-8", "replace").strip()
+        return AtlasBuildError(
+            f"bgzip {what} writing {self.path} (exit {code})"
+            + (f": {said}" if said else "")
+        )
+
     def write(self, data: bytes) -> None:
-        if self._proc is not None:
-            self._proc.stdin.write(data)
-        else:
+        if self._proc is None:
             self._pysam.write(data)
+            return
+        try:
+            self._proc.stdin.write(data)
+        except OSError as exc:  # BrokenPipeError: bgzip has gone
+            self.abort()
+            raise self._failure("stopped") from exc
 
     def close(self) -> None:
-        if self._proc is not None:
-            self._proc.stdin.close()
-            code = self._proc.wait()
-            self._fh.close()
-            if code != 0:
-                raise AtlasBuildError(f"bgzip exited {code} writing {self.path}")
-        else:
+        if self._proc is None:
             self._pysam.close()
+            return
+        try:
+            try:
+                self._proc.stdin.close()
+            except OSError:
+                pass
+            code = self._proc.wait()
+        finally:
+            self._fh.close()
+        if code != 0:
+            raise self._failure("failed")
+        self._err.close()
+
+    def abort(self) -> None:
+        """Stop without finishing the file (another sink failed)."""
+        if self._proc is None:
+            try:
+                self._pysam.close()
+            except Exception:  # noqa: BLE001 - closing what is being abandoned
+                pass
+            return
+        if self._proc.poll() is None:
+            self._proc.kill()
+        try:
+            self._proc.stdin.close()
+        except OSError:
+            pass
+        self._proc.wait()
+        self._fh.close()
+
+
+def fasta_inputs(run_dir: Path) -> dict:
+    """What the FASTA depends on: the sequences, which ``build_tables``
+    takes from ``clusters.parquet`` alone."""
+    path = Path(run_dir) / "clusters.parquet"
+    return {
+        "clusters": file_sha256(path) if path.exists() else None,
+        "sequences_version": SEQUENCES_VERSION,
+        "version": FASTA_VERSION,
+    }
 
 
 def build_fasta(tables_dir: Path, out: Path, *, threads: int = 1) -> dict:
@@ -409,7 +501,11 @@ def build_fasta(tables_dir: Path, out: Path, *, threads: int = 1) -> dict:
     pf = pq.ParquetFile(Path(tables_dir) / "sequences.parquet")
     counts = {"cluster.fa.gz": 0, "proteins.fa.gz": 0}
     nt = _BgzipSink(fasta / "cluster.fa.gz", threads)
-    aa = _BgzipSink(fasta / "proteins.fa.gz", threads)
+    try:
+        aa = _BgzipSink(fasta / "proteins.fa.gz", threads)
+    except BaseException:
+        nt.abort()
+        raise
     try:
         for batch in pf.iter_batches(batch_size=65_536):
             ids = batch.column(0).to_pylist()
@@ -424,8 +520,13 @@ def build_fasta(tables_dir: Path, out: Path, *, threads: int = 1) -> dict:
             kept = [(c, p) for c, p in zip(ids, prots) if p]
             aa.write("".join(f">cluster_{c}\n{p}\n" for c, p in kept).encode("ascii"))
             counts["proteins.fa.gz"] += len(kept)
-    finally:
+    except BaseException:
+        nt.abort()
+        aa.abort()
+        raise
+    try:
         nt.close()
+    finally:
         aa.close()
     for name, n in counts.items():
         if n:
@@ -439,18 +540,25 @@ def build_fasta(tables_dir: Path, out: Path, *, threads: int = 1) -> dict:
 
 
 def find_samples(run_dir: Path, demux_dir: Path | None) -> Path | None:
-    """The demultiplexing's ``samples/`` bundle: from ``demux_dir``, else
-    the one the run's manifest names, when it is there."""
-    candidates = []
+    """The demultiplexing's ``samples/`` bundle: from ``demux_dir``, which
+    must hold one, else the one the run's manifest names, when it is there.
+    A relative path in the manifest is the run's, never the shell's working
+    directory (review of 2026-12-07, W2)."""
     if demux_dir is not None:
-        candidates.append(Path(demux_dir))
-    manifest = Path(run_dir) / "manifest.json"
-    if manifest.exists():
-        recorded = json.loads(manifest.read_text()).get("demux_dir")
-        if recorded:
-            candidates.append(Path(recorded))
-    for d in candidates:
-        if (d / "samples" / "samples.parquet").exists():
+        d = Path(demux_dir).expanduser()
+        if not (d / "samples" / "samples.parquet").is_file():
+            raise AtlasBuildError(
+                f"--demux-dir {d} holds no samples/samples.parquet: is it the "
+                f"run's `transcriptome demultiplex` directory?"
+            )
+        return d / "samples"
+    record = read_json(Path(run_dir) / "manifest.json")
+    recorded = record.get("demux_dir") if isinstance(record, dict) else None
+    if recorded:
+        d = Path(recorded)
+        if not d.is_absolute():
+            d = Path(run_dir) / d
+        if (d / "samples" / "samples.parquet").is_file():
             return d / "samples"
     return None
 
@@ -462,6 +570,51 @@ def samples_inputs(samples: Path | None) -> dict:
             if p.is_file():
                 files[str(p.relative_to(samples))] = file_sha256(p)
     return {"files": files, "version": SAMPLES_VERSION}
+
+
+# ── which run ─────────────────────────────────────────────────────────
+# (``run_identity`` and ``different_run`` are the reader's, ``atlas.identity``.)
+
+
+def _other_run(keep_dir: Path, other_dir: Path) -> str | None:
+    """``prune``'s test: a revision of another run than the current one's is
+    spared."""
+    from constellation.core.manifests import ManifestError, read_manifest
+
+    try:
+        keep = read_manifest(keep_dir, AtlasManifest)
+        other = read_manifest(other_dir, AtlasManifest)
+    except ManifestError as exc:
+        return f"manifest unreadable: {exc}"
+    reason = different_run(
+        other.run_identity, other.run_dir, keep.run_identity, keep.run_dir
+    )
+    return None if reason is None else f"another run's: {reason}"
+
+
+# ── the E-step ────────────────────────────────────────────────────────
+
+
+def estep_record(run_dir: Path, round_index: int) -> dict:
+    """How the last round's E-step chose, for a reader of each read's
+    runner-up (review of 2026-12-07, P3): the aligner and round-1 rule the
+    run's stamp records, and whether the round measured who came second
+    (where not, a read's missing runner-up is unknown, not "no rival")."""
+    from constellation.sequencing.transcriptome.cluster.denovo.em.round_io import (
+        round_runner_up_measured,
+    )
+
+    run_dir = Path(run_dir)
+    stamp = read_json(run_dir / "rounds" / "estep.json")
+    stamp = stamp if isinstance(stamp, dict) else {}
+    rd = run_dir / "rounds" / f"r{int(round_index):02d}"
+    return {
+        "round": int(round_index),
+        # A run without a stamp is minimap2's (round_io's reading).
+        "aligner": stamp.get("estep_aligner", "minimap2"),
+        "round1_rule": stamp.get("round1_rule", "replication"),
+        "runner_up_measured": bool(round_runner_up_measured(rd)),
+    }
 
 
 # ── the atlas ─────────────────────────────────────────────────────────
@@ -481,8 +634,175 @@ class AtlasBuild:
 
 
 def _stage_record(directory: Path, name: str) -> dict | None:
-    path = directory / "stages" / f"{name}.json"
-    return json.loads(path.read_text()) if path.exists() else None
+    """A stage's completion record, or None: none, or one that cannot be
+    read (a kill while it was written), which is no record (R1)."""
+    return R.stage_record(directory, name)
+
+
+def _finished(directory: Path | None, name: str, key: str) -> dict | None:
+    """The record of stage ``name`` in ``directory`` when it is of ``key``
+    and its files are there (a stage removed by hand is not reused, R3). A
+    record from before records named their paths has the builder's."""
+    return R.whole_stage(directory, name, key, default_paths=STAGE_PATHS.get(name))
+
+
+def _depends(name: str, keys: dict) -> dict:
+    """The stages ``name`` is made from, with their keys."""
+    return {d: keys[d] for d in STAGE_DEPENDS.get(name, ()) if d in keys}
+
+
+def carried_stages(
+    current: Path | None, keys: dict
+) -> tuple[dict[str, dict], dict[str, str]]:
+    """The stages of ``current`` the builder does not make (an annotation
+    export's), carried into a revision holding ``keys`` while every stage
+    each depends on keeps its key and its files are whole; the others,
+    dropped by name with why (review of 2026-12-07, P2)."""
+    if current is None:
+        return {}, {}
+    foreign = {}
+    for name in sorted(R.stage_names(current) - set(STAGE_PATHS)):
+        record = R.stage_record(current, name)
+        if record is not None:
+            foreign[name] = record
+    # The builder's own stages' paths are its, whether or not built.
+    held_paths = [p for paths in STAGE_PATHS.values() for p in paths]
+    carried, dropped = R.carry(foreign, keys, held_paths)
+    for name, record in list(carried.items()):
+        if R.whole_stage(current, name, record.get("key")) is None:
+            del carried[name]
+            dropped[name] = "its files are not whole in the current revision"
+    # What depended on a stage dropped just now goes too.
+    if dropped:
+        again, more = R.carry(carried, keys, held_paths)
+        carried, dropped = again, {**dropped, **more}
+    return carried, dropped
+
+
+@dataclass
+class StagePlan:
+    """Which stages a revision holds, each one's key and inputs, and why a
+    stage is carried from the current revision or left out."""
+
+    keys: dict
+    inputs: dict
+    notes: dict = field(default_factory=dict)
+
+
+def plan_stages(
+    run_dir: Path,
+    round_index: int,
+    rules,
+    *,
+    samples: Path | None,
+    evidence: bool,
+    fasta: bool,
+    current: Path | None = None,
+) -> StagePlan:
+    """Every stage's inputs and key (C4). ``evidence`` / ``fasta`` False do
+    not build the stage, and carry the current revision's where its key
+    still holds (a flag means "do not build", never "drop"). Samples not
+    found are carried from the current revision when it has them."""
+    from constellation.sequencing.transcriptome.cluster.denovo.em.atlas_evidence import (
+        evidence_inputs,
+    )
+
+    run_dir = Path(run_dir)
+    inputs = {"support": support_inputs(run_dir, round_index, rules)}
+    keys = {"support": stage_key(**inputs["support"])}
+    notes: dict = {}
+
+    def optional(name: str, wanted: bool, make_inputs, flag: str) -> None:
+        held = _stage_record(current, name) if current is not None else None
+        if not wanted and held is None:
+            return
+        got = make_inputs()
+        key = stage_key(**got)
+        if wanted:
+            inputs[name], keys[name] = got, key
+        elif _finished(current, name, key) is not None:
+            inputs[name], keys[name] = got, key
+            notes[name] = f"carried: {flag} keeps the current revision's"
+        else:
+            notes[name] = (
+                f"left out: {flag}, and the current revision's no longer holds"
+            )
+
+    optional(
+        "evidence",
+        evidence,
+        lambda: {"support": keys["support"], **evidence_inputs(run_dir, round_index)},
+        "--no-evidence",
+    )
+    inputs["tables"] = tables_inputs(run_dir, keys["support"], keys.get("evidence"))
+    keys["tables"] = stage_key(**inputs["tables"])
+    optional("fasta", fasta, lambda: fasta_inputs(run_dir), "--no-fasta")
+    if samples is not None:
+        inputs["samples"] = samples_inputs(samples)
+        keys["samples"] = stage_key(**inputs["samples"])
+    elif current is not None:
+        held = _stage_record(current, "samples")
+        if held is not None and _finished(current, "samples", held.get("key")):
+            inputs["samples"] = held.get("inputs") or {}
+            keys["samples"] = held["key"]
+            notes["samples"] = (
+                "carried: the demultiplexing's samples/ was not found (give --demux-dir)"
+            )
+    return StagePlan(keys=keys, inputs=inputs, notes=notes)
+
+
+def _same_run_revisions(atlas_dir: Path, identity: dict, run_dir: Path) -> list[Path]:
+    """This run's revisions, newest first."""
+    from constellation.core.manifests import ManifestError, read_manifest
+
+    out = []
+    for rev in reversed(R.list_revisions(atlas_dir)):
+        d = R.revision_dir(atlas_dir, rev)
+        try:
+            m = read_manifest(d, AtlasManifest)
+        except ManifestError:
+            continue
+        if different_run(m.run_identity, m.run_dir, identity, run_dir) is None:
+            out.append(d)
+    return out
+
+
+def _holds(directory: Path, keys: dict, generation: str | None) -> bool:
+    """``directory`` holds exactly these stages (its own and any it carries),
+    each whole under its key, and was made from this finalization of the run
+    (``identity.run_generation``, the reader's rule too: a revision the
+    browser would refuse is never up to date)."""
+    from constellation.core.manifests import ManifestError, read_manifest
+
+    if not (
+        R.stage_names(directory) == set(keys)
+        and all(_finished(directory, n, k) is not None for n, k in keys.items())
+    ):
+        return False
+    try:
+        made_from = read_manifest(directory, AtlasManifest).run_created_at
+    except ManifestError:
+        return False
+    return made_from == generation
+
+
+def _clear_leftovers(
+    atlas_dir: Path, say: Callable[[str], None] | None = None
+) -> list[str]:
+    """Remove what a kill or a failure left that is marked a build's of this
+    atlas (``core.revisions``: ``.building-<rev>`` and ``.work`` holding the
+    owner's mark). Anything merely named like one is left, and named."""
+    removed = []
+    for stale in R.unfinished_builds(atlas_dir):
+        shutil.rmtree(stale)
+        removed.append(stale.name)
+    # An empty work directory is not a leftover worth reporting.
+    if R.remove_work(atlas_dir):
+        removed.append(R.WORK)
+    if say is not None:
+        for name in R.unclaimed(atlas_dir):
+            say(f"left in place: {name} (not marked as a build of this atlas)")
+    return removed
 
 
 def build_atlas(
@@ -495,6 +815,9 @@ def build_atlas(
     fasta: bool = True,
     evidence: bool = True,
     verify: int | str | None = None,
+    verify_seed: int = 0,
+    force: bool = False,
+    prune: bool = False,
     block_rows: int = BLOCK_ROWS,
     bucket_bytes: int = BUCKET_BYTES,
     progress: Callable[[str], None] | None = None,
@@ -502,20 +825,37 @@ def build_atlas(
     """Make (or bring up to date) the atlas of the EM run at ``run_dir`` in
     ``atlas_dir`` (``<run>/atlas`` by default).
 
-    Every stage is keyed (C4); a stage whose key the current revision holds
-    is linked from it. When every stage is, nothing is built. ``resume``
-    keeps an interrupted build's work: its stamped blocks, and every stage
-    it finished under the same key (linked from it); without it both are
-    cleared. The work is kept until the revision is published.
+    Every stage is keyed (C4); a stage whose key the current revision, or
+    another revision of this run, holds whole is linked from it. When the
+    current revision holds every stage, nothing is built; another revision
+    of this run that holds every stage (one a kill left between its rename
+    and the repoint) is published instead (``adopted`` in the report). ``resume`` keeps an interrupted build's work: its
+    stamped blocks, and every stage it finished under the same key (linked
+    from it); without it both are cleared. The work is kept until the
+    revision is published.
 
     ``verify``: reads rebuilt from the finished store and compared with the
     corpus. ``None`` (the default) checks every read when the support is
     built here, and nothing more when it is not; ``"all"`` or a number of
-    random clusters is a request, honoured whether or not anything is built
-    (an up-to-date atlas, or a store linked from an earlier revision, is
-    checked from its own tables); ``0`` checks none beyond the per-read check
-    made while aligning. ``evidence``: replay the last round's evidence
-    templates and put their evidence on the clusters (C6).
+    clusters drawn by ``verify_seed`` is a request, honoured whether or not
+    anything is built (an up-to-date atlas, or a store linked from an
+    earlier revision, is checked from its own tables); ``0`` checks none
+    beyond the per-read check made while aligning. ``evidence``: replay the
+    last round's evidence templates and put their evidence on the clusters
+    (C6). ``evidence`` / ``fasta`` False build no such stage, and carry the
+    current revision's where its key still holds. A stage of the current
+    revision the builder does not make (one ``core.revisions.derive`` added)
+    is carried while the stages it depends on keep their keys, and dropped
+    by name otherwise (``report["notes"]``, the manifest's ``notes``).
+
+    ``atlas_dir`` must be new, empty or an atlas, and an atlas made from
+    another run is refused unless ``force`` (its revisions are then kept,
+    and never pruned with this run's). ``prune``: afterwards, under the same
+    lock, remove this run's revisions that the current one supersedes
+    (:func:`~constellation.core.revisions.prune`)
+    and what failed builds left; what was removed and spared is in
+    ``report["pruned"]``. A prune that fails leaves the revision published
+    and says why in ``report["prune_error"]``.
     """
     from constellation.core.locks import file_lock
 
@@ -526,21 +866,66 @@ def build_atlas(
     say = progress or (lambda _msg: None)
     run_dir = Path(run_dir).resolve()
     atlas_dir = Path(atlas_dir) if atlas_dir is not None else run_dir / "atlas"
+    try:
+        R.check_root(atlas_dir, what="an atlas")
+    except R.RevisionError as exc:
+        raise AtlasBuildError(str(exc)) from None
     atlas_dir.mkdir(parents=True, exist_ok=True)
     with file_lock(atlas_dir / R.LOCK, wait=False):
-        return _build_locked(
-            run_dir,
-            atlas_dir,
-            demux_dir=demux_dir,
-            threads=threads,
-            resume=resume,
-            fasta=fasta,
-            evidence=evidence,
-            verify=verify,
-            block_rows=block_rows,
-            bucket_bytes=bucket_bytes,
-            say=say,
-        )
+        try:
+            build = _build_locked(
+                run_dir,
+                atlas_dir,
+                demux_dir=demux_dir,
+                threads=threads,
+                resume=resume,
+                fasta=fasta,
+                evidence=evidence,
+                verify=verify,
+                verify_seed=verify_seed,
+                force=force,
+                block_rows=block_rows,
+                bucket_bytes=bucket_bytes,
+                say=say,
+            )
+        except R.RevisionError as exc:
+            raise AtlasBuildError(str(exc)) from None
+        if prune:
+            # The revision is published by now: a prune that fails says so
+            # beside it (``report["prune_error"]``) rather than losing it.
+            try:
+                pruned = R.prune(atlas_dir, removable=_other_run, holding_lock=True)
+                leftovers = _clear_leftovers(atlas_dir, say)
+            except (R.RevisionError, OSError) as exc:
+                build.report["prune_error"] = str(exc)
+                say(f"pruning failed: {exc}")
+                return build
+            build.report["pruned"] = {
+                "kept": pruned.kept,
+                "removed": pruned.removed,
+                "spared": pruned.spared,
+                "leftovers": leftovers,
+            }
+            for rev in pruned.removed:
+                say(f"pruned revision {rev}")
+            for name in leftovers:
+                say(f"removed {name}")
+        return build
+
+
+def _published(atlas_dir, revision_dir, report, *, adopted: bool) -> AtlasBuild:
+    from constellation.core.manifests import read_manifest
+
+    if adopted:
+        report["adopted"] = revision_dir.name
+    return AtlasBuild(
+        atlas_dir=atlas_dir,
+        revision=revision_dir.name,
+        revision_dir=revision_dir,
+        built=False,
+        manifest=read_manifest(revision_dir, AtlasManifest),
+        report=report,
+    )
 
 
 def _build_locked(
@@ -553,132 +938,175 @@ def _build_locked(
     fasta,
     evidence,
     verify,
+    verify_seed,
+    force,
     block_rows,
     bucket_bytes,
     say,
 ):
+    from constellation.core.manifests import (
+        ManifestError,
+        read_manifest,
+        write_manifest,
+    )
+
     t_all = time.perf_counter()
+    # Before any work: a CURRENT this build could not repoint (a copied
+    # atlas's) fails now, not after the alignment.
+    R.check_pointers(atlas_dir)
+    identity = run_identity(run_dir)
     r = last_round(run_dir)
     rules = run_rules(run_dir, r)
     samples = find_samples(run_dir, demux_dir)
-
-    inputs = {"support": support_inputs(run_dir, r, rules)}
-    keys = {"support": stage_key(**inputs["support"])}
-    if evidence:
-        from constellation.sequencing.transcriptome.cluster.denovo.em.atlas_evidence import (
-            evidence_inputs,
-        )
-
-        inputs["evidence"] = {"support": keys["support"], **evidence_inputs(run_dir, r)}
-        keys["evidence"] = stage_key(**inputs["evidence"])
-    inputs["tables"] = tables_inputs(run_dir, keys["support"], keys.get("evidence"))
-    keys["tables"] = stage_key(**inputs["tables"])
-    if fasta:
-        inputs["fasta"] = {"tables": keys["tables"], "version": FASTA_VERSION}
-        keys["fasta"] = stage_key(**inputs["fasta"])
-    if samples is not None:
-        inputs["samples"] = samples_inputs(samples)
-        keys["samples"] = stage_key(**inputs["samples"])
+    generation = run_generation(run_dir)
 
     current = R.resolve_current(atlas_dir)
-    held = {}
+    other = None
+    was = None
     if current is not None:
-        for name in STAGE_PATHS:
-            rec = _stage_record(current, name)
-            if rec is not None:
-                held[name] = rec.get("key")
+        try:
+            was = read_manifest(current, AtlasManifest)
+        except ManifestError as exc:
+            raise AtlasBuildError(
+                f"{atlas_dir}: the current revision's manifest is unreadable ({exc})"
+            ) from None
+        other = different_run(was.run_identity, was.run_dir, identity, run_dir)
+        if other is not None and not force:
+            raise AtlasBuildError(
+                f"{atlas_dir} is the atlas of another run ({other}). Give this run's "
+                f"atlas its own --output-dir, or --force to build it here (the other "
+                f"run's revisions are kept)."
+            )
+    plan = plan_stages(
+        run_dir,
+        r,
+        rules,
+        samples=samples,
+        evidence=evidence,
+        fasta=fasta,
+        current=current if other is None else None,
+    )
+    keys, inputs = plan.keys, plan.inputs
+    # Stages another program added to this run's current revision: carried
+    # while what they depend on holds, dropped by name otherwise (P2).
+    carried, dropped = carried_stages(current if other is None else None, keys)
+    for name, why in dropped.items():
+        plan.notes[name] = f"dropped: {why}"
+    all_keys = {**keys, **{n: rec["key"] for n, rec in carried.items()}}
+    for name, note in plan.notes.items():
+        say(f"{name}: {note}")
+
     # A request to verify (anything but the default and 0) is honoured
     # whether or not the support is built here.
     asked = verify is not None and verify != 0
     sample = None if verify in (None, "all") else int(verify)
     work = atlas_dir / R.WORK
-    if current is not None and held == keys:
-        from constellation.core.manifests import read_manifest
+    report: dict = {"notes": dict(plan.notes)} if plan.notes else {}
 
-        say(f"up to date: revision {current.name}")
-        report: dict = {}
+    def check(revision_dir: Path) -> None:
         if asked:
-            say("verification: rebuilding reads from the current revision")
+            say(f"verification: rebuilding reads from revision {revision_dir.name}")
+            R.claim_work(atlas_dir)
             report["verify"] = verify_revision(
-                current, run_dir, work=work / "verify", sample=sample, threads=threads
+                revision_dir,
+                run_dir,
+                work=work / "verify",
+                sample=sample,
+                seed=verify_seed,
+                threads=threads,
             )
             shutil.rmtree(work / "verify", ignore_errors=True)
-        return AtlasBuild(
-            atlas_dir=atlas_dir,
-            revision=current.name,
-            revision_dir=current,
-            built=False,
-            manifest=read_manifest(current, AtlasManifest),
-            report=report,
-        )
+            R.remove_work(atlas_dir, only_if_empty=True)
+
+    # Up to date only for this run's own revision: another run's (built over
+    # with force) can lend its stages, whose keys say they hold the same, but
+    # never its manifest.
+    mine = _same_run_revisions(atlas_dir, identity, run_dir)
+    if current is not None and other is None and _holds(current, all_keys, generation):
+        say(f"up to date: revision {current.name}")
+        check(current)
+        if not resume and (cleared := _clear_leftovers(atlas_dir, say)):
+            report["cleared"] = cleared
+        return _published(atlas_dir, current, report, adopted=False)
+    # A revision of this run that holds every stage under these keys is what
+    # this build would make: published instead (R2: one a kill left between
+    # its rename and the repoint). Not told by name: a name's time is to the
+    # second, and two revisions of one second sort by their digests.
+    # Checked before it is pointed at: a revision whose verification fails
+    # is never made current, and what a resume needs is kept until then.
+    for d in mine:
+        if d == current:
+            continue
+        if _holds(d, all_keys, generation):
+            check(d)
+            R.point_current(atlas_dir, d.name)
+            say(f"published revision {d.name}, which holds every stage already")
+            if not resume and (cleared := _clear_leftovers(atlas_dir, say)):
+                report["cleared"] = cleared
+            return _published(atlas_dir, d, report, adopted=True)
 
     # An interrupted build's finished stages are kept for a resume (their
     # stage record is written only once a stage is whole); otherwise cleared.
+    # Only builds and work marked this atlas's (``core.revisions``); a
+    # ``.work`` not so marked is refused here, before anything is made.
     donors: list[Path] = []
     for stale in R.unfinished_builds(atlas_dir):
         if resume:
             donors.append(stale)
         else:
-            shutil.rmtree(stale, ignore_errors=True)
-    if not resume and work.exists():
-        shutil.rmtree(work)
+            shutil.rmtree(stale)
+    for name in R.unclaimed(atlas_dir):
+        say(f"left in place: {name} (not marked as a build of this atlas)")
+    if not resume:
+        R.remove_work(atlas_dir)
+    R.claim_work(atlas_dir)
+    # Where a stage may be linked from, in order: the current revision (this
+    # run's, or another's when forced: a key says what a stage holds), this
+    # run's other revisions, newest first, then unfinished builds.
+    sources: list[tuple[Path, str]] = []
+    if current is not None:
+        sources.append((current, current.name))
+    sources += [(d, d.name) for d in mine if d != current]
+    sources += [(d, f"unfinished build {d.name}") for d in donors]
+
     # Unique among builds and revisions: a resumed build can start within the
     # second the one it resumes did.
-    base_rev = rev = R.new_revision(stage_key(**keys))
-    n = 1
-    while (
-        R.building_dir(atlas_dir, rev).exists()
-        or R.revision_dir(atlas_dir, rev).exists()
-    ):
-        n += 1
-        rev = f"{base_rev}-{n}"
-    building = R.building_dir(atlas_dir, rev)
-    building.mkdir(parents=True)
+    rev = R.fresh_revision(atlas_dir, stage_key(**all_keys))
+    building = R.start_build(atlas_dir, rev)
     (building / "stages").mkdir()
 
     reused: dict[str, str] = {}
     seconds: dict[str, float] = {}
-    report: dict = {}
-
-    def finished_in(directory: Path, name: str) -> dict | None:
-        rec = _stage_record(directory, name)
-        if rec is None or rec.get("key") != keys[name]:
-            return None
-        if not all((directory / rel).exists() for rel in STAGE_PATHS[name]):
-            return None
-        return rec
 
     def stage(name: str, make: Callable[[], dict]) -> dict:
         t = time.perf_counter()
-        source = None
-        if current is not None and held.get(name) == keys[name]:
-            source, label = current, current.name
-        else:
-            for donor in donors:
-                if finished_in(donor, name) is not None:
-                    source, label = donor, f"unfinished build {donor.name}"
-                    break
+        source = record = None
+        for d, label in sources:
+            record = _finished(d, name, keys[name])
+            if record is not None:
+                source = (d, label)
+                break
         if source is not None:
+            d, label = source
             for rel in STAGE_PATHS[name]:
-                R.link_tree(source / rel, building / rel)
+                R.link_tree(d / rel, building / rel)
             reused[name] = label
-            rec = _stage_record(source, name) or {}
-            out = {**rec.get("result", {}), "reused_from": label}
+            out = {**record.get("result", {}), "reused_from": label}
             say(f"{name}: reused from {label}")
         else:
             say(f"{name}: building")
             out = make()
         seconds[name] = round(time.perf_counter() - t, 2)
-        record = {
-            "stage": name,
-            "key": keys[name],
-            "inputs": inputs[name],
-            "seconds": seconds[name],
-            "reused_from": reused.get(name),
-            "result": {k: v for k, v in out.items() if k != "reused_from"},
-        }
-        (building / "stages" / f"{name}.json").write_text(
-            json.dumps(record, indent=1, default=str)
+        R.write_stage_record(
+            building,
+            name,
+            key=keys[name],
+            paths=STAGE_PATHS[name],
+            depends=_depends(name, keys),
+            inputs=inputs[name],
+            seconds=seconds[name],
+            reused_from=reused.get(name),
+            result={k: v for k, v in out.items() if k != "reused_from"},
         )
         return out
 
@@ -692,6 +1120,7 @@ def _build_locked(
             bucket_bytes=bucket_bytes,
             # Built here: every read unless a sample (or none) was asked for.
             verify=sample if verify not in (None, "all") else None,
+            verify_seed=verify_seed,
             # Kept until the revision is published: a later stage's failure
             # must not cost the alignment (resume).
             keep_work=True,
@@ -700,7 +1129,7 @@ def _build_locked(
         return b.report
 
     report["support"] = stage("support", make_support)
-    if evidence:
+    if "evidence" in keys:
         from constellation.sequencing.transcriptome.cluster.denovo.em.atlas_evidence import (
             build_evidence,
         )
@@ -722,49 +1151,64 @@ def _build_locked(
             run_dir,
             building / "support",
             building,
-            evidence_dir=building / "evidence" if evidence else None,
+            evidence_dir=building / "evidence" if "evidence" in keys else None,
+            round_index=r,
         ),
     )
-    if fasta:
+    if "fasta" in keys:
         report["fasta"] = stage(
             "fasta", lambda: build_fasta(building / "tables", building, threads=threads)
         )
-    if samples is not None:
+    if "samples" in keys:
 
         def make_samples() -> dict:
             shutil.copytree(samples, building / "samples")
             return {"from": str(samples)}
 
         report["samples"] = stage("samples", make_samples)
+    for name, record in sorted(carried.items()):
+        for rel in R.record_paths(record):
+            R.link_path(current / rel, building / rel)
+        R.write_stage_record(
+            building,
+            name,
+            **{
+                **{k: v for k, v in record.items() if k != "stage"},
+                "reused_from": current.name,
+            },
+        )
+        reused[name] = current.name
+        say(f"{name}: carried from {current.name}")
 
     store = SupportStore.open(building / "support")
-    support_rec = json.loads((building / "stages" / "support.json").read_text())[
-        "result"
-    ]
+    support_rec = (_stage_record(building, "support") or {}).get("result", {})
     verified = {
         k: support_rec.get(k)
         for k in ("verified_reads", "verified_clusters", "sampled")
     }
     if asked and "support" in reused:
         # The store was linked, not built: the check asked for is made on it.
-        say("verification: rebuilding reads from the linked store")
-        report["verify"] = verify_revision(
-            building, run_dir, work=work / "verify", sample=sample, threads=threads
-        )
+        check(building)
         verified = {**report["verify"], "of": "linked store"}
-    run_manifest = run_dir / "manifest.json"
-    run_record = json.loads(run_manifest.read_text()) if run_manifest.exists() else {}
+    if samples is not None:
+        demux_record = str(samples.parent)
+    elif "samples" in keys and was is not None:
+        demux_record = was.demux_dir
+    else:
+        demux_record = None
     manifest = AtlasManifest(
         revision=rev,
         run_dir=str(run_dir),
-        run_created_at=run_record.get("created_at") or run_record.get("finished_at"),
-        demux_dir=str(samples.parent) if samples is not None else None,
+        run_created_at=generation,
+        run_identity=identity,
+        demux_dir=demux_record,
         round=r,
         n_clusters=int(store.cluster_ids.size),
         n_reads=int(store.n_reads),
-        contents=[name for name in STAGE_PATHS if name in keys],
-        stages=dict(keys),
+        contents=[name for name in STAGE_PATHS if name in keys] + sorted(carried),
+        stages=dict(all_keys),
         reused=reused,
+        notes=dict(plan.notes),
         rules={
             "p_floor": rules.p_floor,
             "quality_scale": rules.quality_scale,
@@ -781,17 +1225,17 @@ def _build_locked(
             "caller": "best_sense_orf",
             "source": rules.source,
         },
+        estep=estep_record(run_dir, r),
         support_format=SUPPORT_FORMAT,
         wire_version=WIRE_VERSION,
         placement=support_rec.get("placement", {}),
         by_role={str(k): v for k, v in (support_rec.get("by_role") or {}).items()},
         verified=verified,
     )
-    from constellation.core.manifests import write_manifest
-
+    del store
     write_manifest(building, manifest)
     target = R.publish(atlas_dir, building, rev)
-    shutil.rmtree(work, ignore_errors=True)
+    R.remove_work(atlas_dir)
     for donor in donors:
         shutil.rmtree(donor, ignore_errors=True)
     say(f"published revision {rev}")
@@ -808,11 +1252,20 @@ def _build_locked(
 
 __all__ = [
     "FASTA_VERSION",
+    "SEQUENCES_VERSION",
+    "STAGE_DEPENDS",
     "STAGE_PATHS",
     "TABLES_VERSION",
     "AtlasBuild",
+    "StagePlan",
     "build_atlas",
     "build_fasta",
     "build_tables",
+    "carried_stages",
+    "different_run",
+    "estep_record",
+    "fasta_inputs",
     "find_samples",
+    "plan_stages",
+    "run_identity",
 ]

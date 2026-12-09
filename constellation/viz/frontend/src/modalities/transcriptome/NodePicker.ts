@@ -3,6 +3,7 @@
 // searched by cluster id, content id, protein fragment or read id.
 
 import { tableFromIPC } from 'apache-arrow';
+import { failureDetail } from '../../engine/arrow_client';
 
 export interface ClusterRow {
   cluster_id: number;
@@ -17,16 +18,27 @@ export interface NodePickerOptions {
   host: HTMLElement;
   /** `/api/transcriptome/sessions/{sid}/runs/{key}` */
   base: string;
-  onSelect(row: ClusterRow): void;
+  /** ``revision``: the atlas revision the list is of (null from the run). */
+  onSelect(row: ClusterRow, revision: string | null): void;
   pageSize?: number;
+  /** The run's list comes from its atlas: offer the store's sorts too. */
+  atlas?: boolean;
 }
 
-const SORTS: Array<[string, string]> = [
-  ['n_reads', 'reads'],
-  ['length', 'length'],
-  ['protein_length', 'protein'],
-  ['n_absorbed', 'merged'],
-  ['cluster_id', 'id'],
+/** Sort key, label, and whether it runs high to low. */
+const SORTS: Array<[string, string, boolean]> = [
+  ['n_reads', 'reads', true],
+  ['length', 'length', true],
+  ['protein_length', 'protein', true],
+  ['n_absorbed', 'merged', true],
+  ['cluster_id', 'id', false],
+];
+/** What the atlas's fresh alignments found (the server's ATLAS_SORTS):
+ *  the worst first. */
+const ATLAS_SORTS: Array<[string, string, boolean]> = [
+  ['median_aln_identity', 'lowest identity', false],
+  ['n_unplaced', 'unaligned reads', true],
+  ['n_below_floor', 'reads below floor', true],
 ];
 
 export class NodePicker {
@@ -43,6 +55,12 @@ export class NodePicker {
   private selected: number | null = null;
   private generation = 0;
   private debounce: ReturnType<typeof setTimeout> | null = null;
+  /** The request of the page being loaded; aborted when another starts. */
+  private inFlight: AbortController | null = null;
+  /** The atlas revision this listing is of (its first page's
+   *  `X-Atlas-Revision`): its later pages ask for it, so a revision
+   *  published while paging neither skips nor repeats rows. */
+  private revision: string | null = null;
 
   constructor(opts: NodePickerOptions) {
     this.opts = opts;
@@ -56,7 +74,7 @@ export class NodePicker {
     this.search.className = 'tx-input tx-picker-search';
     this.sort = document.createElement('select');
     this.sort.className = 'tx-select';
-    for (const [value, label] of SORTS) {
+    for (const [value, label] of [...SORTS, ...(opts.atlas ? ATLAS_SORTS : [])]) {
       const o = document.createElement('option');
       o.value = value;
       o.textContent = `by ${label}`;
@@ -110,29 +128,42 @@ export class NodePicker {
 
   /** The URL of the next page. */
   pageUrl(offset: number): string {
+    const sort = [...SORTS, ...ATLAS_SORTS].find(([v]) => v === this.sort.value);
     const params = new URLSearchParams({
       sort: this.sort.value,
-      descending: this.sort.value === 'cluster_id' ? 'false' : 'true',
+      descending: String(sort ? sort[2] : true),
       min_reads: String(Math.max(0, Number(this.minReads.value) || 0)),
       offset: String(offset),
       limit: String(this.opts.pageSize ?? 200),
     });
     const q = this.search.value.trim();
     if (q) params.set('q', q);
+    if (offset > 0 && this.revision) params.set('revision', this.revision);
     return `${this.opts.base}/clusters?${params.toString()}`;
+  }
+
+  /** The atlas revision the listing is of, or null (the run's own index). */
+  get listRevision(): string | null {
+    return this.revision;
   }
 
   async load(reset: boolean): Promise<void> {
     const gen = ++this.generation;
+    // A page still on its way is of a listing being replaced.
+    this.inFlight?.abort();
+    const abort = new AbortController();
+    this.inFlight = abort;
     if (reset) {
       this.rows = [];
       this.list.innerHTML = '';
+      this.revision = null;
     }
     this.status.textContent = this.rows.length ? 'loading…' : 'loading clusters… (the first listing indexes the run)';
     try {
-      const response = await fetch(this.pageUrl(this.rows.length));
-      if (!response.ok) throw new Error(`${response.status} ${await response.text()}`);
+      const response = await fetch(this.pageUrl(this.rows.length), { signal: abort.signal });
+      if (!response.ok) throw new Error(`${response.status} ${await failureDetail(response)}`);
       if (gen !== this.generation) return;
+      if (reset) this.revision = response.headers.get('X-Atlas-Revision');
       this.total = Number(response.headers.get('X-Total-Rows') ?? '0');
       const table = tableFromIPC(await response.arrayBuffer());
       if (gen !== this.generation) return;
@@ -153,6 +184,8 @@ export class NodePicker {
       this.more.hidden = this.rows.length >= this.total;
     } catch (err) {
       if (gen === this.generation) this.status.textContent = `failed: ${(err as Error).message}`;
+    } finally {
+      if (this.inFlight === abort) this.inFlight = null;
     }
   }
 
@@ -187,12 +220,14 @@ export class NodePicker {
     this.selected = row.cluster_id;
     for (const tr of Array.from(this.list.querySelectorAll('tr.selected'))) tr.classList.remove('selected');
     this.list.querySelector(`tr[data-cluster="${row.cluster_id}"]`)?.classList.add('selected');
-    this.opts.onSelect(row);
+    this.opts.onSelect(row, this.revision);
   }
 
   dispose(): void {
     if (this.debounce) clearTimeout(this.debounce);
     this.generation += 1;
+    this.inFlight?.abort();
+    this.inFlight = null;
     this.root.remove();
   }
 }

@@ -2330,9 +2330,28 @@ def _build_transcriptome_parser(subs) -> None:
         ),
     )
     p_atlas.add_argument(
+        "--verify-seed",
+        type=int,
+        default=0,
+        metavar="SEED",
+        help="the seed that draws the N clusters of --verify N (default 0)",
+    )
+    p_atlas.add_argument(
         "--prune",
         action="store_true",
-        help="afterwards, remove every revision but the current one",
+        help=(
+            "afterwards, remove this run's revisions that the current one "
+            "supersedes (another run's are kept; refused unless CURRENT names "
+            "a revision soundly)"
+        ),
+    )
+    p_atlas.add_argument(
+        "--force",
+        action="store_true",
+        help=(
+            "build here even though the atlas directory's current revision was "
+            "made from another run (that run's revisions are kept)"
+        ),
     )
     p_atlas.set_defaults(func=_cmd_transcriptome_atlas)
 
@@ -4248,7 +4267,7 @@ def _cmd_transcriptome_cluster_em(
         ChainedClusterError,
     )
 
-    demux_dir = Path(args.demux_dir)
+    demux_dir = Path(args.demux_dir).expanduser().resolve()
     for sub in ("read_demux", "reads"):
         if not (demux_dir / sub).exists():
             print(
@@ -4655,12 +4674,19 @@ def _cmd_transcriptome_atlas(args: argparse.Namespace) -> int:
     from pathlib import Path
 
     from constellation.core.locks import LockHeld
-    from constellation.sequencing.transcriptome.atlas.revisions import prune
+    from constellation.core.manifests import ManifestError
+    from constellation.sequencing.transcriptome.atlas.store import StoreError
     from constellation.sequencing.transcriptome.cluster.denovo.em.atlas import (
         build_atlas,
     )
     from constellation.sequencing.transcriptome.cluster.denovo.em.atlas_build import (
         AtlasBuildError,
+    )
+    from constellation.sequencing.transcriptome.cluster.denovo.em.replay import (
+        ReplayError,
+    )
+    from constellation.sequencing.transcriptome.cluster.denovo.em.round_io import (
+        StaleShardsError,
     )
 
     run = Path(args.run).expanduser()
@@ -4685,18 +4711,36 @@ def _cmd_transcriptome_atlas(args: argparse.Namespace) -> int:
             fasta=not args.no_fasta,
             evidence=not args.no_evidence,
             verify=args.verify,
+            verify_seed=args.verify_seed,
+            force=args.force,
+            prune=args.prune,
             progress=say,
         )
     except LockHeld:
         where = out or run / "atlas"
         print(f"error: another build of {where} is running (it holds {where}/.lock)", file=sys.stderr)
         return 1
-    except AtlasBuildError as exc:
+    except (
+        AtlasBuildError,
+        ReplayError,
+        StaleShardsError,
+        StoreError,
+        ManifestError,
+        OSError,
+    ) as exc:
+        # OSError: a read-only or full --output-dir, a file in the way.
         print(f"error: {exc}", file=sys.stderr)
         return 1
     m = b.manifest
-    state = "built" if b.built else "up to date"
+    if b.built:
+        state = "built"
+    elif "adopted" in b.report:
+        state = "published (a finished revision that holds every stage)"
+    else:
+        state = "up to date"
     print(f"atlas {state}: {b.revision_dir}")
+    for name, note in sorted(b.report.get("notes", {}).items()):
+        print(f"  {name}: {note}")
     print(f"  {m.n_clusters:,} clusters, {m.n_reads:,} member reads (round {m.round})")
     if m.placement:
         p = m.placement
@@ -4713,9 +4757,20 @@ def _cmd_transcriptome_atlas(args: argparse.Namespace) -> int:
             f"  verified: {checked['verified_reads']:,} reads of "
             f"{checked['verified_clusters']:,} clusters rebuilt from the store"
         )
-    if args.prune:
-        removed = prune(b.atlas_dir)
-        print(f"  pruned {len(removed)} older revision(s)")
+    cleared = b.report.get("cleared")
+    if cleared:
+        print(f"  removed what an earlier build left: {', '.join(cleared)}")
+    pruned = b.report.get("pruned")
+    if pruned is not None:
+        removed = pruned["removed"]
+        print(f"  pruned {len(removed)} older revision(s){': ' if removed else ''}{', '.join(removed)}")
+        for rev, why in sorted(pruned["spared"].items()):
+            print(f"  kept {rev}: {why}")
+        if pruned.get("leftovers"):
+            print(f"  removed what an earlier build left: {', '.join(pruned['leftovers'])}")
+    if "prune_error" in b.report:
+        print(f"error: the atlas is published, but pruning failed: {b.report['prune_error']}", file=sys.stderr)
+        return 1
     return 0
 
 

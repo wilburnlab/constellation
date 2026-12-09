@@ -1,8 +1,10 @@
-import { Bool, Int32, Int64, Table, tableToIPC, vectorFromArray } from 'apache-arrow';
+import { Bool, Int32, Int64, Table, Uint8, tableToIPC, vectorFromArray } from 'apache-arrow';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { STORE_REVISION, storeMeta, storeTables } from './__fixtures__/store';
 import { supportMeta, supportTables } from './__fixtures__/support';
+import { NodePicker } from './NodePicker';
 import { TranscriptomeBrowser, parseInitial, parseTemplate } from './TranscriptomeBrowser';
-import type { SupportView } from './SupportView';
+import { FLAG_COLOURS, type SupportView } from './SupportView';
 import type { RunInfo, SupportMeta } from './types';
 
 const SID = 's1';
@@ -431,7 +433,7 @@ describe('Explore and Inspect', () => {
     expect(summary).toContain('12 of its 36 reads');
     expect(summary).toContain('not these reads');
     expect(host.querySelector('.tx-foot')!.textContent).toContain('the consensus checked against its digest');
-    expect(location.hash).toBe('#cluster=42&ws=explore');
+    expect(location.hash).toBe('#run=src-run&cluster=42&ws=explore');
   });
 
   it('Inspect re-reads the cluster by replay, and back', async () => {
@@ -446,7 +448,7 @@ describe('Explore and Inspect', () => {
     expect(replayed).toHaveLength(7);
     for (const u of replayed) expect(u).toContain('source=replay');
     expect((host.querySelectorAll('.tx-support select')[0] as HTMLSelectElement).hidden).toBe(false);
-    expect(location.hash).toBe('#cluster=42&ws=inspect');
+    expect(location.hash).toBe('#run=src-run&cluster=42&ws=inspect');
     server.urls.length = 0;
     wsButton('Explore').click();
     await flush();
@@ -498,5 +500,250 @@ describe('Explore and Inspect', () => {
     const support = server.urls.filter((u) => u.includes('/clusters/42/support'));
     expect(support.length).toBeGreaterThan(0);
     for (const u of support) expect(u).toContain('source=replay');
+  });
+});
+
+// ── review of the atlas (2026-12-07, V2 and V4-V6) ────────────────────
+
+const RUN_A: RunInfo = { ...RUN, key: 'run-a', label: 'A', capabilities: { store: true, replay: true } };
+const RUN_B: RunInfo = { ...RUN, key: 'run-b', label: 'B', capabilities: { store: false, replay: true } };
+
+interface Runs {
+  urls: string[];
+  /** A response to use instead, by URL substring. */
+  fail: Record<string, { status: number; detail: string }>;
+}
+
+/** The session's runs; a store request is answered with the store-shaped
+ *  fixture (the reader's own output), a replay with the template's; a list
+ *  of a run with an atlas says its revision. */
+function serveRuns(runs: RunInfo[], opts: { revision?: string; total?: number } = {}): Runs {
+  const state: Runs = { urls: [], fail: {} };
+  vi.stubGlobal('fetch', async (input: string) => {
+    state.urls.push(input);
+    for (const [part, f] of Object.entries(state.fail)) {
+      if (input.includes(part)) return new Response(JSON.stringify({ detail: f.detail }), { status: f.status });
+    }
+    const url = new URL(input, 'http://x');
+    const path = url.pathname;
+    const json = (body: unknown) => new Response(JSON.stringify(body), { status: 200 });
+    const arrow = (t: Table, headers: Record<string, string> = {}) =>
+      new Response(tableToIPC(t, 'stream') as Uint8Array<ArrayBuffer>, { status: 200, headers });
+    if (path === `/api/transcriptome/sessions/${SID}/runs`) return json(runs);
+    const m = path.match(/\/runs\/([^/]+)\/(.*)$/);
+    if (!m) return new Response('not found', { status: 404 });
+    const run = runs.find((r) => r.key === m[1])!;
+    const rest = m[2];
+    const store = url.searchParams.get('source') === 'store';
+    if (rest === 'clusters') {
+      const headers: Record<string, string> = { 'X-Total-Rows': String(opts.total ?? 3) };
+      if (run.capabilities?.store && opts.revision) headers['X-Atlas-Revision'] = opts.revision;
+      return arrow(clusterPage(), headers);
+    }
+    const table = rest.match(/\/support\/(\w+)$/);
+    if (table) return arrow((store ? storeTables() : supportTables())[table[1]]);
+    const cid = Number(rest.match(/^clusters\/(\d+)/)?.[1]);
+    if (rest.endsWith('/support')) {
+      return json(
+        store
+          ? { ...storeMeta(), cluster_id: cid }
+          : supportMeta({ kind: 'node', cluster_id: cid, haplotype_id: 0, reference: '0' }),
+      );
+    }
+    if (/^clusters\/\d+$/.test(rest)) return json({ ...DETAIL, cluster_id: cid });
+    return new Response('not found', { status: 404 });
+  });
+  return state;
+}
+
+function chooseRun(key: string): void {
+  const sel = host.querySelector('.tx-top select.tx-select') as HTMLSelectElement;
+  sel.value = key;
+  sel.dispatchEvent(new Event('change'));
+}
+
+describe('review of the atlas: the browser', () => {
+  it('a run switch starts clean, and the URL names the run (V2)', async () => {
+    const runs = serveRuns([RUN_B, RUN_A]);
+    browser = new TranscriptomeBrowser({ host, sessionId: SID, initial: { cluster: 42, workspace: 'inspect' } });
+    await browser.mount();
+    await flush();
+    expect(location.hash).toBe('#run=run-b&cluster=42&ws=inspect');
+    runs.urls.length = 0;
+    chooseRun('run-a');
+    await flush();
+    // Run A's cluster 42 is another transcript: nothing of it is opened, and
+    // the URL no longer names a cluster.
+    expect(location.hash).toBe('#run=run-a&ws=inspect');
+    expect(runs.urls.some((u) => u.includes('/runs/run-a/clusters/42'))).toBe(false);
+    expect(host.querySelector('.tx-detail')!.textContent).toBe('');
+    runs.urls.length = 0;
+    chooseRun('run-b');
+    await flush();
+    // The URL's cluster was for the first run shown, once.
+    expect(runs.urls.some((u) => u.includes('/clusters/42'))).toBe(false);
+    expect(location.hash).toBe('#run=run-b&ws=inspect');
+  });
+
+  it('opens the run the URL names first (V2)', async () => {
+    expect(parseInitial('#run=run-a&cluster=42&ws=explore')).toEqual({ run: 'run-a', cluster: 42, workspace: 'explore' });
+    expect(parseInitial('#run=run-a')).toEqual({ run: 'run-a' });
+    expect(parseInitial('#run=run-a&template=1:7')).toEqual({ run: 'run-a', template: { round: 1, templateId: 2 ** 40 + 7 } });
+    const runs = serveRuns([RUN_B, RUN_A]);
+    browser = new TranscriptomeBrowser({ host, sessionId: SID, initial: { run: 'run-a', cluster: 42 } });
+    await browser.mount();
+    await flush();
+    expect((host.querySelector('.tx-top select.tx-select') as HTMLSelectElement).value).toBe('run-a');
+    expect(runs.urls.some((u) => u.includes('/runs/run-a/clusters/42/support?') && u.includes('source=store'))).toBe(true);
+    browser.dispose();
+    host.innerHTML = '';
+    browser = new TranscriptomeBrowser({ host, sessionId: SID, initial: { run: 'gone', cluster: 42 } });
+    await browser.mount();
+    await flush();
+    expect((host.querySelector('.tx-top select.tx-select') as HTMLSelectElement).value).toBe('run-b');
+  });
+
+  it('pages, the detail and Explore\'s support are of the list\'s revision (V5)', async () => {
+    const runs = serveRuns([RUN_A], { revision: 'rev1', total: 10 });
+    browser = new TranscriptomeBrowser({ host, sessionId: SID });
+    await browser.mount();
+    await flush();
+    const first = runs.urls.find((u) => u.includes('/clusters?'))!;
+    expect(first).not.toContain('revision=');
+    expect(runs.urls).toContain(`/api/transcriptome/sessions/${SID}/runs/run-a/clusters/42?revision=rev1`);
+    const summary = runs.urls.find((u) => /\/clusters\/42\/support\?/.test(u))!;
+    expect(summary).toContain('source=store');
+    expect(summary).toContain('revision=rev1');
+    runs.urls.length = 0;
+    (host.querySelector('.tx-picker-more') as HTMLButtonElement).click();
+    await flush();
+    const more = runs.urls.find((u) => u.includes('/clusters?'))!;
+    expect(more).toContain('offset=3');
+    expect(more).toContain('revision=rev1');
+    // A new listing takes the revision published now.
+    runs.urls.length = 0;
+    const sort = host.querySelector('.tx-picker-controls select') as HTMLSelectElement;
+    sort.value = 'length';
+    sort.dispatchEvent(new Event('change'));
+    await flush();
+    expect(runs.urls.find((u) => u.includes('/clusters?'))).not.toContain('revision=');
+    // A replay is of the run: Inspect sends no revision.
+    runs.urls.length = 0;
+    wsButton('Inspect').click();
+    await flush();
+    for (const u of runs.urls.filter((x) => x.includes('/support'))) {
+      expect(u).toContain('source=replay');
+      expect(u).not.toContain('revision=');
+    }
+  });
+
+  it('draws, counts and legends the store\'s flags; the identity names its source (V4)', async () => {
+    serveRuns([RUN_A]);
+    browser = new TranscriptomeBrowser({ host, sessionId: SID });
+    await browser.mount();
+    await flush();
+    const summary = host.querySelector('.tx-summary')!.textContent!;
+    expect(summary).toContain('4 flagged');
+    expect(summary).toContain('3 with an extent not judged');
+    const fills = new Set(Array.from(host.querySelectorAll('.tx-side rect[x="4"]')).map((r) => r.getAttribute('fill')));
+    expect(fills).toEqual(new Set([FLAG_COLOURS.refused, FLAG_COLOURS.unplaced, FLAG_COLOURS.unjudged]));
+    const legend = host.querySelector('.tx-legend')!.textContent!;
+    expect(legend).toContain('extent not judged');
+    expect(legend).toContain("identity to the cluster's consensus");
+    expect(legend).not.toContain('identity to the template');
+    wsButton('Inspect').click();
+    await flush();
+    expect(host.querySelector('.tx-legend')!.textContent).toContain('identity to the consensus shown');
+  });
+
+  it('says so when no read\'s extent was judged (a run from before the rule)', async () => {
+    serveRuns([RUN_A]);
+    const real = globalThis.fetch;
+    vi.stubGlobal('fetch', async (input: string) => {
+      const response = await real(input);
+      if (!/\/support\/reads\?/.test(input) || !input.includes('source=store')) return response;
+      // Every placed read unjudged, nothing refused: em_261116's case.
+      const t = storeTables().reads;
+      const placement = Array.from({ length: t.numRows }, (_, i) => (Number(t.getChild('placement')!.get(i)) & 1 ? 17 : 0));
+      const cols: Record<string, unknown> = {};
+      for (const f of t.schema.fields) cols[f.name] = f.name === 'placement' ? vectorFromArray(placement, new Uint8()) : t.getChild(f.name)!;
+      return new Response(tableToIPC(new Table(cols as never), 'stream') as Uint8Array<ArrayBuffer>, { status: 200 });
+    });
+    browser = new TranscriptomeBrowser({ host, sessionId: SID });
+    await browser.mount();
+    await flush();
+    const summary = host.querySelector('.tx-summary')!.textContent!;
+    expect(summary).toContain('the run had no end tolerance, so no read’s extent was judged');
+    expect(summary).toContain('1 flagged');
+  });
+
+  it('an export says what made it and whose the arcs are (C6)', async () => {
+    serveRuns([RUN_A]);
+    browser = new TranscriptomeBrowser({ host, sessionId: SID });
+    await browser.mount();
+    await flush();
+    const support = (browser as unknown as { support: SupportView }).support;
+    const explore = support.exportSvg()!;
+    expect(explore).toContain(`Explore: the atlas (revision ${STORE_REVISION}), every member aligned afresh`);
+    wsButton('Inspect').click();
+    await flush();
+    const inspect = support.exportSvg()!;
+    expect(inspect).toContain('Inspect: the M-step replayed');
+    const title = (svg: string) => svg.match(/<title>([^<]*)<\/title>/)![1];
+    expect(title(explore)).not.toBe(title(inspect));
+  });
+
+  it('a failed request shows what the server said (V6)', async () => {
+    const runs = serveRuns([RUN_A]);
+    runs.fail['/clusters/42/support?'] = {
+      status: 409,
+      detail: 'the run was finalized again after atlas revision r1 was made from it',
+    };
+    runs.fail['/clusters/42?'] = { status: 404, detail: 'atlas r1: no cluster 42' };
+    browser = new TranscriptomeBrowser({ host, sessionId: SID });
+    await browser.mount();
+    await flush();
+    expect(host.querySelector('.tx-loading')!.textContent).toContain('the run was finalized again');
+    delete runs.fail['/clusters/42/support?'];
+    runs.fail['/support/arcs?'] = { status: 409, detail: 'not the store its stamp describes' };
+    wsButton('Inspect').click();
+    await flush();
+    expect(host.querySelector('.tx-loading')!.textContent).toContain('arcs: 409 not the store its stamp describes');
+  });
+});
+
+describe('NodePicker', () => {
+  it('aborts the page it superseded, and drops a late reply (V6)', async () => {
+    const signals: AbortSignal[] = [];
+    vi.stubGlobal('fetch', (_input: string, init?: RequestInit) => {
+      signals.push(init!.signal!);
+      return new Promise<Response>((_resolve, reject) => {
+        init!.signal!.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')));
+      });
+    });
+    const picker = new NodePicker({ host, base: BASE, onSelect: () => {} });
+    void picker.load(true);
+    void picker.load(true);
+    await flush();
+    expect(signals).toHaveLength(2);
+    expect(signals[0].aborted).toBe(true);
+    expect(signals[1].aborted).toBe(false);
+    picker.dispose();
+    expect(signals[1].aborted).toBe(true);
+  });
+
+  it('offers the atlas\'s sorts only from an atlas, worst first (V6)', () => {
+    const options = (p: NodePicker) => Array.from(p.root.querySelectorAll('option')).map((o) => o.value);
+    const plain = new NodePicker({ host, base: BASE, onSelect: () => {} });
+    expect(options(plain)).not.toContain('median_aln_identity');
+    plain.dispose();
+    const atlas = new NodePicker({ host, base: BASE, onSelect: () => {}, atlas: true });
+    expect(options(atlas)).toEqual(expect.arrayContaining(['median_aln_identity', 'n_unplaced', 'n_below_floor']));
+    const sort = atlas.root.querySelector('select') as HTMLSelectElement;
+    sort.value = 'median_aln_identity';
+    expect(atlas.pageUrl(0)).toContain('descending=false');
+    sort.value = 'n_unplaced';
+    expect(atlas.pageUrl(0)).toContain('descending=true');
+    atlas.dispose();
   });
 });

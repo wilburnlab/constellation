@@ -72,12 +72,27 @@ export async function fetchTrackData(
   return { table, mode };
 }
 
+/** What a failed response says: the server's `detail` (FastAPI's error
+ *  body), else its text, else its status text. */
+export async function failureDetail(response: Response): Promise<string> {
+  const body = await response.text().catch(() => '');
+  try {
+    const data: unknown = JSON.parse(body);
+    if (data && typeof data === 'object' && 'detail' in data) {
+      const detail = (data as { detail: unknown }).detail;
+      return typeof detail === 'string' ? detail : JSON.stringify(detail);
+    }
+  } catch {
+    /* not JSON */
+  }
+  return body || response.statusText;
+}
+
 /** An Arrow IPC stream from any route (not only track data). */
 export async function fetchArrow(path: string, signal?: AbortSignal): Promise<Table> {
   const response = await fetch(path, { signal });
   if (!response.ok) {
-    const body = await response.text().catch(() => '');
-    throw new Error(`fetch ${path} failed (${response.status}): ${body || response.statusText}`);
+    throw new Error(`fetch ${path} failed (${response.status}): ${await failureDetail(response)}`);
   }
   return tableFromIPC(await response.arrayBuffer());
 }
@@ -85,7 +100,8 @@ export async function fetchArrow(path: string, signal?: AbortSignal): Promise<Ta
 export async function fetchJson<T>(path: string, signal?: AbortSignal): Promise<T> {
   const response = await fetch(path, { signal });
   if (!response.ok) {
-    throw new Error(`fetch ${path} failed: ${response.status}`);
+    const detail = await failureDetail(response);
+    throw new Error(`fetch ${path} failed: ${response.status}${detail ? ` — ${detail}` : ''}`);
   }
   return (await response.json()) as T;
 }
