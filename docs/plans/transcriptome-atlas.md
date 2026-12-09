@@ -401,6 +401,35 @@ It depends on PR1.1. In this section "review" means [docs/reviews/transcriptome-
 | P5 | The layers, the feature table, and `export` through `core.revisions.derive`. The verb: `transcriptome annotate --atlas DIR --annotators … [--align-dir DIR] [--reference HANDLE] [--min-reads 2] [--threads N]`. |
 | P6 | **em_261116 at ≥ 2 reads**, plus docs. Reported: <ul><li>timings and peak memory per annotator;</li><li>SwissProt and mouse-proteome hit rates;</li><li>the read vote, with the join's accounting, against the 2026-11-29 review: 230,091 clusters of ≥ 2 reads labelled, median purity 1.000, 0.74% below 0.9, 19,781 genes;</li><li>`shared_reads` and `same_gene` components against loci;</li><li>em_261120's proteins annotated through the cache, and the overlap reused;</li><li>a rerun after an injected failure.</li></ul> |
 
+**Starting PR2 (2026-12-08): what the code and this machine hold.** Checked against `main` at `90b6100` (PR1.1 merged) before the first commit:
+
+- **Already there from PR1.1:**
+  - `core.revisions.derive`, which copies new stages and carries the rest by their dependencies;
+  - `atlas.derive.derive_atlas`, `tables/nodes.parquet` and the manifest's `estep` block (review P1–P3).
+- **Still missing:**
+  - `constellation/annotation/`;
+  - `core.stages.stamped_build` (review P4: PR2 adds it, in P3);
+  - `sequencing/transcriptome/annotate/`.
+- **The workload on em_261116** (reference atlas, `20261208T162638Z-91ce9631`):
+  - 1,672,894 clusters, 1,377,368 distinct proteins;
+  - at ≥ 2 reads, 282,535 clusters and **188,319 distinct proteins**;
+  - the 7,236 clusters at ≥ 2 reads with no `protein_content_id` are exactly those with no protein (`protein_length` 0), so the index has no missing key there (review P8's recomputation is for older runs).
+- **Tools:**
+  - `mmseqs` in the env is **20.ae60e**, while `thirdparty.mmseqs2.MMSEQS2_VERSION` (`15-6f452`) is the static installer's pin. The survey records 20, and the adapter's identity takes the version it probes.
+  - `metapredict` is not installed; P0 installs v3 into the env and checks it with torch 2.15.
+  - DIAMOND is still absent (not needed).
+- **Caches:** `~/.constellation/` does not exist since the WSL rebuild: no references, no databases.
+  - SwissProt is fetched afresh by P3's `databases fetch` (UniProt, public data).
+  - The mouse proteome comes from the reference install.
+- **em_261116's other inputs**, read only from `/mnt/e/Davis/JT_MoUse_Testes_2026-04/Nov2026/`; each copy is its own action under the data-safety procedure:
+  - `align_261116/gene_assignments/`: 99 files, 350 MB.
+    - Columns `alignment_id, read_id, gene_id, overlap_fraction`, with **no `window_start`**: the run predates PR0, so the read vote joins on `read_id` alone, which `join_on_windows` allows only where each side has one row.
+  - The align `manifest.json`: reference `mus_musculus@refseq-GCF_000001635.27`, demux path at OSC.
+  - `reference/mus_musculus/refseq-GCF_000001635.27/`: 2.0 GB; 97,339 proteins; `meta.toml` schema 2.
+    - Its `[sha256]` holds the downloads' hashes, not `stored_protein_faa`, so it goes into the cache through `reference import`/`link` (which records the stored file's hash), not as a bare copy.
+    - The gene names the read vote reports come from its `annotation/features.parquet`.
+- **Memory:** 19 GB RAM and 10 cores here. `mmseqs search` of 188k queries against SwissProt (~570k) runs under `--split-memory-limit`, which P4 sets from the machine. The mouse proteome is the smaller target.
+
 **Moved out of PR2:**
 - Sample metadata (D8 of the original plan) and the Explore column picker go to PR4, which builds the server-side filter and sort they need.
 - DIAMOND goes to PR3, if mmseqs2's sensitivity is measured short.
