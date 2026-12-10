@@ -195,6 +195,28 @@ def test_remove_never_leaves_the_cache(served, tmp_path):
     assert (outside / "protein.faa").exists()
 
 
+def test_remove_never_follows_a_link_standing_for_the_database(served, tmp_path):
+    # Review of PR3.0, 2026-12-10: the containment check trusted the resolved
+    # <root>/<name>, so a link there sent removal of a stamped install of the
+    # same name and release outside the cache.
+    db = dbm.fetch("swissprot")
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    db.dir.parent.rename(elsewhere / "swissprot")
+    (served["root"] / "swissprot").symlink_to(elsewhere / "swissprot")
+    with pytest.raises(DatabaseError, match="not inside"):
+        dbm.remove("swissprot", "2026_05")
+    assert (elsewhere / "swissprot" / "2026_05" / "meta.toml").is_file()
+    # A root that is itself a link is still the cache.
+    (served["root"] / "swissprot").unlink()
+    (elsewhere / "swissprot").rename(served["root"] / "swissprot")
+    linked_root = tmp_path / "linked_root"
+    linked_root.symlink_to(served["root"])
+    assert dbm.removal_target("swissprot", "2026_05", root=linked_root) == (
+        linked_root / "swissprot" / "2026_05"
+    )
+
+
 def test_remove_takes_only_an_install_its_meta_names(served):
     db = dbm.fetch("swissprot")
     # The same directory under another release's name: not that release.

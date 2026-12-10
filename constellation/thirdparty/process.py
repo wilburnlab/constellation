@@ -18,7 +18,10 @@ and stopped (:mod:`.jvm`'s jars, :mod:`.mmseqs2_run`'s mmseqs):
   threads time to clean up, and unwind the main thread with
   ``SystemExit(128 + signal)`` (:func:`cancellation_scope`). By default
   they would end Python at once with no ``finally``, leaving the child
-  running. Code that runs children in worker threads enters the scope
+  running. A child still running ``_STOP_GRACE_S`` after the request
+  (one that ignores SIGTERM) has its group killed by the thread waiting
+  on it in :func:`wait_for_exit`, so a worker thread is never left
+  blocked on a child that will not stop. Code that runs children in worker threads enters the scope
   in the main thread around the whole fan-out, and calls
   :func:`request_stop` when it catches a ``KeyboardInterrupt``.
 - SIGKILL of the parent cannot be intercepted; the children run on.
@@ -68,8 +71,15 @@ _RUNS: set[tuple[int, object]] = set()
 #: cleaning up before the main thread unwinds: the SIGTERM-then-SIGKILL
 #: grace of :func:`reap_process_group`, twice over, and some slack.
 _CANCEL_WAIT_S = 15.0
+#: How long a child may take to stop after a stop request before the
+#: thread waiting on it kills its group (:func:`_wait_for_exit`); the
+#: grace :func:`reap_process_group` gives too.
+_STOP_GRACE_S = 5.0
+#: How often :func:`_wait_for_exit` looks at its child and at a stop request.
+_WAIT_POLL_S = 0.05
 _scope_depth = 0
 _cancelled: int | None = None  # the signal that asked us to stop, once one has
+_stop_requested_at: float | None = None  # time.monotonic() of that request
 _main_is_launching = False
 
 
@@ -84,8 +94,9 @@ def request_stop(signum: int = signal.SIGINT) -> None:
     ``signum``, and no JVM is started until the outermost scope is
     entered again.
     """
-    global _cancelled
+    global _cancelled, _stop_requested_at
     _cancelled = signum
+    _stop_requested_at = time.monotonic()
     for proc in list(_LIVE.values()):
         _signal_group(proc.pid, signal.SIGTERM)
 
@@ -145,13 +156,14 @@ def cancellation_scope() -> Iterator[None]:
     nothing. The previous handlers are restored on exit, so the scope
     costs nothing outside it.
     """
-    global _scope_depth, _cancelled
+    global _scope_depth, _cancelled, _stop_requested_at
     active = (
         os.name == "posix" and threading.current_thread() is threading.main_thread()
     )
     if active:
         if _scope_depth == 0:
             _cancelled = None
+            _stop_requested_at = None
             for sig in _CANCEL_SIGNALS:
                 previous = signal.getsignal(sig)
                 if previous is signal.SIG_IGN or previous is None:
@@ -226,17 +238,47 @@ def _signal_group(pgid: int, sig: int) -> bool:
     return True
 
 
+def _stop_overdue() -> bool:
+    """A stop was requested and its grace has passed."""
+    at = _stop_requested_at
+    return (
+        _cancelled is not None
+        and at is not None
+        and time.monotonic() - at >= _STOP_GRACE_S
+    )
+
+
 def _wait_for_exit(proc: subprocess.Popen) -> None:
     """Block until ``proc`` has exited, without reaping it where possible.
 
     An exited-but-unreaped process still owns its pid, so the process
     group it leads can be signalled with no chance of the id having been
     reused. :func:`reap_process_group` does the reaping.
+
+    A stop request sends the group SIGTERM once (:func:`request_stop`).
+    If ``proc`` is still running ``_STOP_GRACE_S`` later, its group is
+    killed here: the waiting thread is the only one that can, since it
+    alone knows the pid is still ``proc``'s (review of PR3.0,
+    2026-12-10: a worker thread waited on a child that ignored SIGTERM
+    for ever, past its parent's exit).
     """
+    killed = False
     if os.name == "posix" and hasattr(os, "waitid"):
-        os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOWAIT)
+        flags = os.WEXITED | os.WNOWAIT | os.WNOHANG
+        while os.waitid(os.P_PID, proc.pid, flags) is None:
+            if not killed and _stop_overdue():
+                _signal_group(proc.pid, signal.SIGKILL)
+                killed = True
+            time.sleep(_WAIT_POLL_S)
     else:  # Windows, and Pythons whose platform lacks waitid
-        proc.wait()
+        while True:
+            try:
+                proc.wait(timeout=_WAIT_POLL_S)
+                return
+            except subprocess.TimeoutExpired:
+                if not killed and _stop_overdue():
+                    proc.kill()
+                    killed = True
 
 
 def reap_process_group(proc: subprocess.Popen, *, grace_s: float = 5.0) -> int:

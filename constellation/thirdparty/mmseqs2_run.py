@@ -297,8 +297,18 @@ def run_mmseqs(
 
 def mmseqs_identity() -> dict[str, str | None]:
     """The resolved mmseqs: its version, path and SHA-256 (cached by path
-    and mtime)."""
+    and mtime).
+
+    Raises :class:`ToolNotFoundError` when the resolved binary does not
+    answer ``mmseqs version``: one that cannot run that cannot run a search
+    either, and a store keyed by no version would name no tool.
+    """
     handle = find("mmseqs2")
+    if handle.version is None:
+        raise ToolNotFoundError(
+            f"mmseqs at {handle.path} did not answer 'mmseqs version'; "
+            "it cannot be run here"
+        )
     return {
         "tool": "mmseqs2",
         "version": handle.version,

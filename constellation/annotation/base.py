@@ -299,6 +299,10 @@ class Annotator(Protocol):
 def check_identity(identity: Mapping[str, Any]) -> dict[str, Any]:
     """``identity`` as plain JSON data with a ``name`` and an
     ``adapter_version``, or :class:`AnnotatorContractError`."""
+    if not isinstance(identity, Mapping):
+        raise AnnotatorContractError(
+            f"an annotator's identity is a mapping, not {type(identity).__name__}"
+        )
     for key in ("name", "adapter_version"):
         if key not in identity:
             raise AnnotatorContractError(f"an annotator's identity needs {key!r}")
@@ -421,6 +425,17 @@ def _check_shape_rows(name: str, shape: str, table: pa.Table, batch: Batch) -> N
             wrong = pc.or_(wrong, pc.greater(b, top))
         return pc.fill_null(wrong, False)
 
+    for lo, hi, what in (
+        ("ali_start", "ali_end", "alignment"),
+        ("hmm_start", "hmm_end", "model span"),
+    ):
+        # A span is both ends or neither: null propagation would otherwise
+        # let a lone end through every check below (review of PR3.0).
+        half = pc.xor(pc.is_null(on.column(lo)), pc.is_null(on.column(hi)))
+        if pc.any(half).as_py():
+            raise AnnotatorContractError(f"{name}: a domain's {what} has one end")
+    if pc.any(pc.fill_null(pc.less_equal(on.column("model_length"), 0), False)).as_py():
+        raise AnnotatorContractError(f"{name}: a domain's model length is not positive")
     for lo, hi, top, what in (
         ("env_start", "env_end", n, "envelope"),
         ("ali_start", "ali_end", n, "alignment"),
@@ -440,6 +455,52 @@ def _check_shape_rows(name: str, shape: str, table: pa.Table, batch: Batch) -> N
     if not pc.all(pc.fill_null(inside, True)).as_py():
         raise AnnotatorContractError(
             f"{name}: a domain's alignment leaves its envelope"
+        )
+    _check_domain_ranks(name, table)
+
+
+def _check_domain_ranks(name: str, table: pa.Table) -> None:
+    """A protein's domains of one feature set are ranked 0, 1, ... along
+    it, by envelope start and then accession (the exporter orders an
+    architecture by rank, so a rank out of order is a wrong architecture;
+    review of PR3.0, 2026-12-10). Ranks are already unique."""
+    group = [*_KEY, "feature_set"]
+    counts = table.group_by(group).aggregate(
+        [("rank", "min"), ("rank", "max"), ("rank", "count")]
+    )
+    if not (
+        pc.all(pc.equal(counts.column("rank_min"), 0)).as_py()
+        and pc.all(
+            pc.equal(
+                pc.add(counts.column("rank_max").cast(pa.int64()), 1),
+                counts.column("rank_count"),
+            )
+        ).as_py()
+    ):
+        raise AnnotatorContractError(
+            f"{name}: a protein's domain ranks are not 0, 1, ... in order"
+        )
+    t = table.select([*group, "rank", "env_start", "accession"]).sort_by(
+        [(c, "ascending") for c in (*group, "rank")]
+    )
+    if t.num_rows < 2:
+        return
+    a, b = t.slice(0, t.num_rows - 1), t.slice(1)
+    same = pc.equal(a.column(group[0]), b.column(group[0]))
+    for c in group[1:]:
+        same = pc.and_(same, pc.equal(a.column(c), b.column(c)))
+    e0, e1 = a.column("env_start"), b.column("env_start")
+    in_order = pc.or_(
+        pc.less(e0, e1),
+        pc.and_(
+            pc.equal(e0, e1),
+            pc.less_equal(a.column("accession"), b.column("accession")),
+        ),
+    )
+    if pc.any(pc.and_(same, pc.invert(in_order))).as_py():
+        raise AnnotatorContractError(
+            f"{name}: a protein's domains are not ranked by envelope start, "
+            "then accession"
         )
 
 

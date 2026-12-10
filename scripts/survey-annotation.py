@@ -598,7 +598,20 @@ def survey_eggnog(records: list[tuple[str, str]], prefix: Path, fixtures: Path,
     return survey
 
 
-def main() -> int:
+def check_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    """A survey asked for by ``--only`` must have its inputs, and eggNOG's
+    prefix and fixtures come together: a run that cannot do what it was
+    asked exits 2 before surveying anything, never 0 having skipped it
+    (review of PR3.0, 2026-12-10)."""
+    if args.only == "pyhmmer" and args.pfam_dir is None:
+        parser.error("--only pyhmmer needs --pfam-dir")
+    if args.only == "eggnog" and args.emapper_prefix is None:
+        parser.error("--only eggnog needs --emapper-prefix and --emapper-fixtures")
+    if (args.emapper_prefix is None) != (args.emapper_fixtures is None):
+        parser.error("give --emapper-prefix and --emapper-fixtures together")
+
+
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--only", choices=("mmseqs2", "metapredict", "pyhmmer", "eggnog"))
     parser.add_argument("--pfam-dir", type=Path,
@@ -609,7 +622,8 @@ def main() -> int:
                         help="tests/fixtures of eggNOG-mapper's source at its tag (eggnog)")
     parser.add_argument("--emapper-commit", default="unknown",
                         help="the commit those fixtures come from")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    check_args(parser, args)
     records = read_fasta(FIXTURE)
     print(f"{len(records)} fixture proteins", file=sys.stderr)
     if args.only in (None, "mmseqs2"):
@@ -621,13 +635,19 @@ def main() -> int:
             f"metapredict {s['version']}: {len(s['proteins'])} proteins",
             file=sys.stderr,
         )
-    if args.only in (None, "pyhmmer") and args.pfam_dir:
-        s = survey_pyhmmer(records, args.pfam_dir)
-        print(f"pyhmmer {s['version']} on Pfam {s['pfam_release']}", file=sys.stderr)
-    if args.only in (None, "eggnog") and args.emapper_prefix:
-        s = survey_eggnog(records, args.emapper_prefix, args.emapper_fixtures,
-                          args.emapper_commit)
-        print(f"eggnog-mapper {s['version']}", file=sys.stderr)
+    if args.only in (None, "pyhmmer"):
+        if args.pfam_dir is None:
+            print("pyhmmer: not surveyed (no --pfam-dir)", file=sys.stderr)
+        else:
+            s = survey_pyhmmer(records, args.pfam_dir)
+            print(f"pyhmmer {s['version']} on Pfam {s['pfam_release']}", file=sys.stderr)
+    if args.only in (None, "eggnog"):
+        if args.emapper_prefix is None:
+            print("eggnog-mapper: not surveyed (no --emapper-prefix)", file=sys.stderr)
+        else:
+            s = survey_eggnog(records, args.emapper_prefix, args.emapper_fixtures,
+                              args.emapper_commit)
+            print(f"eggnog-mapper {s['version']}", file=sys.stderr)
     return 0
 
 

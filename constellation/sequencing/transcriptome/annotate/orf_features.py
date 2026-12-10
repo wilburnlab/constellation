@@ -321,8 +321,12 @@ def compute_orf_features(
         if key_stop.size
         else np.zeros(pu.size, bool)
     )
-    stop_end_local = np.where(
-        found, p_stop_sorted[jc] - off[su] + 3, np.iinfo(np.int64).max
+    # where() evaluates both branches: with no stop in the batch there is
+    # nothing to index, and nothing is found.
+    stop_end_local = (
+        np.where(found, p_stop_sorted[jc] - off[su] + 3, np.iinfo(np.int64).max)
+        if key_stop.size
+        else np.full(pu.size, np.iinfo(np.int64).max, np.int64)
     )
     contained = found & (stop_end_local <= s[su])
     n_uatg = np.bincount(su, minlength=n).astype(np.int32)

@@ -341,6 +341,8 @@ def test_run_mmseqs_search_explicit_scratch_kept(
 
 _FAKE_MMSEQS_SLOW = """#!/usr/bin/env bash
 if [ "$1" = "version" ]; then echo "15-fake"; exit 0; fi
+# A stubborn mmseqs ignores SIGTERM, and so does its child (inherited).
+if [ -n "$FAKE_MMSEQS_STUBBORN" ]; then trap '' TERM; fi
 sleep 300 &
 echo "$$ $!" > "$FAKE_MMSEQS_PIDFILE"
 wait
@@ -350,7 +352,10 @@ _MMSEQS_WRAPPER = """
 import sys, threading
 from pathlib import Path
 from constellation.thirdparty.mmseqs2_run import run_mmseqs
+from constellation.thirdparty import process
 from constellation.thirdparty.process import cancellation_scope
+
+process._STOP_GRACE_S = float(sys.argv[3])
 
 def search():
     run_mmseqs(["search"], log_dir=Path(sys.argv[1]), name="search", check=False)
@@ -391,9 +396,14 @@ def _gone_within(pid: int, seconds: float = 15.0) -> bool:
 @pytest.mark.skipif(os.name != "posix", reason="process groups and signals")
 @pytest.mark.parametrize("mode", ["main", "thread"])
 @pytest.mark.parametrize("signame", ["SIGTERM", "SIGHUP"])
+@pytest.mark.parametrize("stubborn", [False, True], ids=["obliging", "stubborn"])
 def test_signalling_the_parent_stops_mmseqs(
-    tmp_path: Path, mode: str, signame: str
+    tmp_path: Path, mode: str, signame: str, stubborn: bool
 ) -> None:
+    """A stop signal to the parent stops mmseqs and its child, whether mmseqs
+    runs in the main thread or a worker's; one that ignores SIGTERM is killed
+    after the grace (review of PR3.0, 2026-12-10: a worker thread waited on
+    it for ever, and the parent never exited)."""
     import signal
     import subprocess
     import sys
@@ -409,11 +419,12 @@ def test_signalling_the_parent_stops_mmseqs(
     pidfile = tmp_path / "pids"
     signum = getattr(signal, signame)
     wrapper = subprocess.Popen(
-        [sys.executable, "-c", _MMSEQS_WRAPPER, str(tmp_path / "logs"), mode],
+        [sys.executable, "-c", _MMSEQS_WRAPPER, str(tmp_path / "logs"), mode, "0.5"],
         env={
             **os.environ,
             "CONSTELLATION_MMSEQS2_HOME": str(home),
             "FAKE_MMSEQS_PIDFILE": str(pidfile),
+            "FAKE_MMSEQS_STUBBORN": "1" if stubborn else "",
         },
         cwd=Path(constellation.__file__).parents[1],
     )

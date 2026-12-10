@@ -226,6 +226,13 @@ def test_good_domains_and_terms_pass():
         ({"ali_start": 4, "ali_end": 4}, "alignment"),
         ({"hmm_end": 11}, "model span"),
         ({"ali_start": 1, "ali_end": 5}, "leaves its envelope"),
+        # Review of PR3.0, 2026-12-10: a lone end, a negative start beside a
+        # null end, and a rank that is not 0, 1, ... passed.
+        ({"ali_start": None, "ali_end": 500}, "alignment has one end"),
+        ({"hmm_start": -1, "hmm_end": None}, "model span has one end"),
+        ({"model_length": 0, "hmm_start": None, "hmm_end": None}, "model length"),
+        ({"rank": -1}, "ranks are not 0, 1"),
+        ({"rank": 1}, "ranks are not 0, 1"),
     ],
 )
 def test_a_domain_off_its_protein_or_model_is_refused(change, what):
@@ -277,6 +284,36 @@ def test_a_domain_rank_given_twice_is_refused():
                 ]
             )
         )
+
+
+def test_domain_ranks_follow_the_protein():
+    second = {
+        "env_start": 10,
+        "env_end": 20,
+        "ali_start": 11,
+        "ali_end": 19,
+        "accession": "TD0002.1",
+    }
+    # Ranked against the envelopes: refused.
+    with pytest.raises(AnnotatorContractError, match="envelope start"):
+        checked(Toy(domains=[{"p": 0, "rank": 1}, {"p": 0, "rank": 0, **second}]))
+    # Ranks with a gap: refused.
+    with pytest.raises(AnnotatorContractError, match="ranks are not 0, 1"):
+        checked(Toy(domains=[{"p": 0}, {"p": 0, "rank": 2, **second}]))
+    # At one envelope start, by accession.
+    same_start = {**second, "env_start": 2, "ali_start": 3, "ali_end": 6}
+    with pytest.raises(AnnotatorContractError, match="then accession"):
+        checked(
+            Toy(
+                domains=[
+                    {"p": 0, "rank": 1},
+                    {"p": 0, "rank": 0, **same_start, "accession": "TD0009.1"},
+                ]
+            )
+        )
+    checked(Toy(domains=[{"p": 0}, {"p": 0, "rank": 1, **same_start}]))
+    # Each protein ranks from 0.
+    checked(Toy(domains=[{"p": 0}, {"p": 0, "rank": 1, **second}, {"p": 2}]))
 
 
 def test_a_term_given_twice_is_refused_but_from_two_fields_is_two():

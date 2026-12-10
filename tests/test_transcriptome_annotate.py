@@ -201,6 +201,22 @@ def test_a_hand_made_consensus_reads_as_designed():
     assert (row["cds_length"], row["utr5_length"], row["utr3_length"]) == (21, 27, 6)
 
 
+def test_an_upstream_atg_in_a_batch_without_stops_is_an_overlapping_uatg():
+    # Codex, 2026-12-10: with no stop codon anywhere in the batch, an
+    # upstream ATG indexed an empty array before where() could mask it.
+    seq = "CATGCC" + "ATG" + "GCT" * 4
+    assert not any(seq[i : i + 3] in STOPS for i in range(len(seq) - 2))
+    row = _features([seq], [6], [len(seq)])[0]
+    assert row == {
+        "cluster_id": 0,
+        **_oracle(seq, 6, len(seq)),
+        "state": HIT,
+        "reason": None,
+    }
+    assert row["n_uatg"] == 1 and row["n_overlapping_uorf"] == 1
+    assert row["completeness"] == "open"
+
+
 def test_an_orf_from_the_first_base_is_open_at_5p_with_an_unknown_kozak():
     seq = "ATGGCTGCTTAACC"
     row = _features([seq], [0], [12])[0]
@@ -1367,3 +1383,68 @@ def test_the_feature_table_schema_depends_on_the_request_alone(atlas, tmp_path):
     assert {"motif.k__rare", "motif.kk__kk_n", "motif.db__target"} <= set(
         empty.column_names
     )
+
+
+def test_read_vote_refuses_features_of_another_reference(tmp_path):
+    """Gene ids are local to a reference: an align counted against one
+    install, named from another's features, attaches unrelated names (review
+    of PR #123, again of PR3.0, 2026-12-10). The same install, by directory
+    or recorded handle, is accepted; an align recording none is refused."""
+    from constellation.sequencing.transcriptome.annotate.workflow import (
+        AnnotateError,
+        Reference,
+        annotate_atlas,
+        check_vote_reference,
+        reference_from_dir,
+    )
+
+    def install(name: str, handle: str) -> Reference:
+        d = tmp_path / name
+        (d / "annotation").mkdir(parents=True)
+        (d / "annotation" / "features.parquet").write_bytes(b"")
+        (d / "meta.toml").write_text(f'schema_version = 2\nhandle = "{handle}"\n')
+        return reference_from_dir(d)
+
+    a = install("a", "mus_musculus@ensembl-110")
+    b = install("b", "mus_musculus@ensembl-111")
+
+    def align(name: str, **recorded) -> Path:
+        d = tmp_path / name
+        d.mkdir()
+        (d / "manifest.json").write_text(json.dumps({"kind": "align", **recorded}))
+        return d
+
+    by_handle = align("al1", reference_handle=a.label, reference_path="/gone/a")
+    by_path = align("al2", reference_handle=None, reference_path=str(a.directory))
+    silent = align("al3", demux_dir=None)
+
+    check_vote_reference(a, by_handle)
+    check_vote_reference(a, by_path)
+    copy = install("copy_of_a", a.label)  # a copy keeps its meta.toml
+    check_vote_reference(copy, by_handle)
+    with pytest.raises(AnnotateError, match="aligned against mus_musculus@ensembl-110"):
+        check_vote_reference(b, by_handle)
+    with pytest.raises(AnnotateError, match="--reference-dir"):
+        check_vote_reference(b, by_path)
+    with pytest.raises(AnnotateError, match="does not record the reference"):
+        check_vote_reference(a, silent)
+    # The workflow checks before it opens anything.
+    with pytest.raises(AnnotateError, match="aligned against"):
+        annotate_atlas(
+            tmp_path / "no_atlas_needed",
+            annotators=["read_vote"],
+            align_dir=by_handle,
+            reference=b,
+            cache_root=tmp_path / "cache",
+        )
+    # A reference with no gene features names nothing, and is not checked.
+    proteome_only = Reference("other@x", tmp_path / "b", None, None)
+    with pytest.raises(Exception) as caught:
+        annotate_atlas(
+            tmp_path / "no_atlas_needed",
+            annotators=["read_vote"],
+            align_dir=by_handle,
+            reference=proteome_only,
+            cache_root=tmp_path / "cache",
+        )
+    assert "aligned against" not in str(caught.value)

@@ -137,3 +137,29 @@ def test_the_pfam_subset_holds_every_model_that_hit():
     with gzip.open(path, "rt") as fh:
         held = {line.split()[1] for line in fh if line.startswith("ACC ")}
     assert held == hit
+
+
+@pytest.mark.parametrize(
+    "argv, says",
+    [
+        (["--only", "pyhmmer"], "needs --pfam-dir"),
+        (["--only", "eggnog"], "needs --emapper-prefix"),
+        (["--only", "eggnog", "--emapper-prefix", "/x"], "together"),
+        (["--emapper-fixtures", "/x"], "together"),
+    ],
+)
+def test_the_survey_refuses_a_run_it_cannot_do(argv, says, capsys):
+    """Review of PR3.0, 2026-12-10: ``--only pyhmmer`` without its Pfam exited
+    0 having surveyed nothing, and a prefix without fixtures reached
+    ``None.resolve()``. Refused before any survey runs."""
+    import importlib.util
+
+    script = Path(__file__).parents[1] / "scripts" / "survey-annotation.py"
+    spec = importlib.util.spec_from_file_location("survey_annotation", script)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    with pytest.raises(SystemExit) as exc:
+        mod.main(argv)
+    assert exc.value.code == 2
+    err = capsys.readouterr().err
+    assert says in err and "fixture proteins" not in err

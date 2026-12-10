@@ -68,14 +68,7 @@ def reference_from_dir(directory: Path | str, label: str | None = None) -> Refer
     if not d.is_dir():
         raise AnnotateError(f"{d}: no such reference directory")
     if label is None:
-        from constellation.sequencing.reference.handle import read_meta_toml
-
-        try:
-            meta = read_meta_toml(d)
-        except (ValueError, OSError):
-            meta = None
-        handle = (meta or {}).get("handle")
-        label = handle if isinstance(handle, str) and handle else None
+        label = _install_handle(d)
     faa = d / "protein.faa"
     feats = d / "annotation" / "features.parquet"
     return Reference(
@@ -100,6 +93,58 @@ def align_reference_handle(align_dir: Path) -> str | None:
     if not m.is_file():
         return None
     return json.loads(m.read_text()).get("reference_handle")
+
+
+def _install_handle(directory: Path) -> str | None:
+    from constellation.sequencing.reference.handle import read_meta_toml
+
+    try:
+        meta = read_meta_toml(directory)
+    except (ValueError, OSError):
+        return None
+    handle = (meta or {}).get("handle")
+    return handle if isinstance(handle, str) and handle else None
+
+
+def check_vote_reference(reference: Reference, align_dir: Path | str) -> None:
+    """Refuse to name the genes of ``align_dir`` from ``reference``'s
+    features unless it is the reference the align counted against.
+
+    Gene ids are local to a reference (``gene_assignments`` holds feature
+    ids), so the features of another install attach its names and biotypes
+    to unrelated genes, and the ``same_gene`` layer with them, with nothing
+    failing (review of PR #123, again in PR3.0's). The same install is the
+    same directory or the same recorded handle (a copy of an install keeps
+    its ``meta.toml``); an align that records neither cannot be checked and
+    is refused too.
+    """
+    m = Path(align_dir) / "manifest.json"
+    manifest = json.loads(m.read_text()) if m.is_file() else {}
+    a_handle = manifest.get("reference_handle") or None
+    a_path = manifest.get("reference_path") or None
+    if a_handle is None and a_path is None:
+        raise AnnotateError(
+            f"read_vote: {align_dir} does not record the reference it was "
+            f"aligned against, so its genes cannot be named from "
+            f"{reference.label}'s features; leave out --reference / "
+            "--reference-dir, or read_vote"
+        )
+    if a_path is not None:
+        try:
+            if Path(a_path).resolve() == Path(reference.directory).resolve():
+                return
+        except OSError:
+            pass
+    mine = {reference.label, _install_handle(Path(reference.directory))} - {None}
+    if a_handle is not None and a_handle in mine:
+        return
+    raise AnnotateError(
+        f"read_vote: {align_dir} was aligned against "
+        f"{a_handle or a_path}, not {reference.label}; its gene ids would be "
+        "named from another reference's features. Give that reference "
+        f"({'--reference ' + a_handle if a_handle else '--reference-dir ' + str(a_path)}), "
+        "or leave read_vote out"
+    )
 
 
 def scope_of(atlas, min_reads: int) -> np.ndarray:
@@ -178,6 +223,12 @@ def annotate_atlas(
         )
     if min_reads < 1:
         raise AnnotateError("--min-reads must be at least 1")
+    if (
+        "read_vote" in annotators
+        and reference is not None
+        and reference.features is not None
+    ):
+        check_vote_reference(reference, align_dir)
 
     atlas = open_atlas(atlas_path)
     if atlas.atlas_dir is None:
@@ -389,6 +440,7 @@ __all__ = [
     "SEQUENCE_KEYED",
     "align_reference_handle",
     "annotate_atlas",
+    "check_vote_reference",
     "proteins_in_scope",
     "reference_from_dir",
     "reference_from_handle",

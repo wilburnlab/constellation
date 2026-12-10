@@ -408,8 +408,12 @@ def removal_target(name: str, release: str, *, root: Path | str | None = None) -
     directory = parent / release
     if directory.is_symlink() or not directory.is_dir():
         raise DatabaseError(f"{directory} is not a database install here")
-    if directory.resolve().parent != parent.resolve():
-        raise DatabaseError(f"{directory} is not inside {parent}")
+    # Under the cache's own <name>/ directory, not through a link standing
+    # in for it (review of PR3.0, 2026-12-10: a link at <root>/<name> sent
+    # removal of a stamped install outside the cache). The root itself may
+    # be a link (a databases home on another drive).
+    if directory.resolve() != root.resolve() / name / release:
+        raise DatabaseError(f"{directory} is not inside {root / name}")
     if not is_done(directory) or not (directory / META).is_file():
         raise DatabaseError(f"{directory} is not a whole database install")
     try:

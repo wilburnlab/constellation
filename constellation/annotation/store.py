@@ -205,6 +205,12 @@ class Store:
             identity = json.loads(path.read_text())
         except (OSError, ValueError) as exc:
             raise CacheError(f"{path}: not readable ({exc})") from None
+        if not isinstance(identity, dict):
+            # Valid JSON of the wrong kind (review of PR3.0, 2026-12-10:
+            # ``null`` raised TypeError out of ``annotation list``).
+            raise CacheError(
+                f"{path}: records a {type(identity).__name__}, not an identity"
+            )
         if identity_key(identity) != key:
             raise CacheError(f"{path} records an identity whose key is not {key}")
         return cls(root, identity, create=False)
@@ -443,9 +449,15 @@ def list_stores(root: Path | str | None = None) -> list[StoreSummary]:
         except (CacheError, AnnotatorContractError) as exc:
             out.append(StoreSummary(d.name, d, None, problem=str(exc)))
             continue
-        with store._shared():
-            ids = store._batch_ids()
-            status = store._status()
+        try:
+            with store._shared():
+                ids = store._batch_ids()
+                status = store._status()
+        except (OSError, pa.ArrowException) as exc:
+            out.append(
+                StoreSummary(d.name, d, store.identity, problem=f"not readable ({exc})")
+            )
+            continue
         states: dict[str, dict[str, int]] = {}
         if status.num_rows:
             counts = status.group_by(["feature_set", "state"]).aggregate(

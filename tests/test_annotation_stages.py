@@ -6,6 +6,7 @@ and the read API reads across stages as one table."""
 
 from __future__ import annotations
 
+import json
 import shutil
 import sys
 from pathlib import Path
@@ -213,6 +214,13 @@ def test_a_revision_from_before_reads_as_before(atlas_dir):
     assert E.annotation_stages(a) == ["annotation"]
     assert E.read_features(a).column_names == ["cluster_id", "prot__value"]
     assert E.read_record(a)["annotators"] == []
+    # The descriptor readers answer as they did before stages, and more.
+    stored = json.loads((Path(a.path) / "annotation" / "features.json").read_text())
+    descs = E.read_feature_descriptors(a)
+    assert descs["report"] == stored["report"]
+    assert [
+        {k: v for k, v in d.items() if k != "stage"} for d in descs["descriptors"]
+    ] == stored["descriptors"]
 
 
 def test_a_column_or_layer_in_two_stages_is_refused(atlas_dir, tmp_path):

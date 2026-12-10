@@ -178,6 +178,20 @@ def test_list_stores_counts_states_and_names_what_is_not_a_store(tmp_path):
         "stray"
     ].problem
     assert list_stores(tmp_path / "absent") == []
+    # Valid JSON that is not an identity is a problem of that entry, not an
+    # error of the listing (review of PR3.0, 2026-12-10: null raised
+    # TypeError), and --use is refused it the same way.
+    for name, text in (("null", "null"), ("list", '["name"]'), ("number", "3")):
+        (root / name).mkdir()
+        (root / name / "identity.json").write_text(text)
+    found = {s.key: s for s in list_stores(root)}
+    for name in ("null", "list", "number"):
+        assert found[name].identity is None and "not an identity" in found[
+            name
+        ].problem
+        with pytest.raises(CacheError, match="not an identity"):
+            Store.open(root, name)
+    assert tags["a"].key in found
 
 
 def test_the_list_verb_shows_stores_and_whether_they_are_readable(tmp_path, capsys):
@@ -232,22 +246,70 @@ def _disorder_without_metapredict(tmp_path, monkeypatch):
     return disorder.Disorder()
 
 
+def _homology_with_mmseqs_that_does_not_run(tmp_path, monkeypatch):
+    """An mmseqs the registry resolves but which answers no version (a
+    binary missing its libraries, say)."""
+    import stat
+
+    from constellation.annotation.homology import Homology, proteome_target
+
+    home = tmp_path / "mmseqs_home"
+    (home / "bin").mkdir(parents=True)
+    exe = home / "bin" / "mmseqs"
+    exe.write_text("#!/bin/sh\necho 'cannot load libgomp' >&2\nexit 127\n")
+    exe.chmod(exe.stat().st_mode | stat.S_IXUSR)
+    monkeypatch.setenv("CONSTELLATION_MMSEQS2_HOME", str(home))
+    monkeypatch.setenv("CONSTELLATION_DATABASES_HOME", str(tmp_path / "dbs"))
+    faa = tmp_path / "protein.faa"
+    faa.write_text(">p\nMKT\n")
+    return Homology(targets=[proteome_target(faa, "x@y")])
+
+
+def _disorder_installed_but_not_importable(tmp_path, monkeypatch):
+    """metapredict's package records intact, its import failing."""
+    import sys
+
+    from constellation.annotation import disorder
+
+    real = metadata.version
+
+    def version(name):
+        return "3.0" if name == "metapredict" else real(name)
+
+    monkeypatch.setattr(disorder.metadata, "version", version)
+    monkeypatch.setitem(sys.modules, "metapredict", None)  # import fails
+    return disorder.Disorder()
+
+
 #: A builder of each registered annotator with its tool absent.
 WITHOUT_TOOL = {
     "homology": _homology_without_mmseqs,
     "disorder": _disorder_without_metapredict,
 }
+#: ... and with its tool present but unusable (review of PR3.0, 2026-12-10:
+#: the first annotator committed and disorder wrote failed rows).
+BROKEN_TOOL = {
+    "homology": _homology_with_mmseqs_that_does_not_run,
+    "disorder": _disorder_installed_but_not_importable,
+}
 
 
 def test_every_registered_annotator_is_tested_without_its_tool():
     assert set(WITHOUT_TOOL) == set(ANNOTATORS)
+    assert set(BROKEN_TOOL) == set(ANNOTATORS)
 
 
-@pytest.mark.parametrize("name", sorted(WITHOUT_TOOL))
+@pytest.mark.parametrize(
+    ("name", "factories"),
+    [(n, WITHOUT_TOOL) for n in sorted(WITHOUT_TOOL)]
+    + [(n, BROKEN_TOOL) for n in sorted(BROKEN_TOOL)],
+    ids=[f"{n}-absent" for n in sorted(WITHOUT_TOOL)]
+    + [f"{n}-broken" for n in sorted(BROKEN_TOOL)],
+)
 def test_a_missing_tool_is_an_error_before_anything_is_written(
-    name, tmp_path, monkeypatch
+    name, factories, tmp_path, monkeypatch
 ):
-    a = WITHOUT_TOOL[name](tmp_path, monkeypatch)
+    a = factories[name](tmp_path, monkeypatch)
     batch = Batch("b", protein_keys(PROTEINS))
     # check() does not ask the tool, and refuses nothing for its absence.
     assert check_refuses_nothing(a, batch)

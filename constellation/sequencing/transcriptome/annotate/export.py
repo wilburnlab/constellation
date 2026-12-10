@@ -429,15 +429,22 @@ def read_features(atlas, columns: list[str] | None = None) -> pa.Table:
 
 
 def read_feature_descriptors(atlas) -> dict:
-    """Every column's descriptor (each naming its ``stage``), and each
-    stage's report by stage."""
+    """Every column's descriptor (each naming its ``stage``), each stage's
+    report by stage (``reports``), and, as before stages, the ``annotation``
+    stage's report as ``report`` (empty when it has none): a caller written
+    against an annotation-only revision reads it unchanged (review of
+    PR3.0, 2026-12-10)."""
     descriptors: list[dict] = []
     reports: dict[str, dict] = {}
     for s in _feature_stages(atlas):
         meta = json.loads((Path(atlas.path) / s / "features.json").read_text())
         descriptors += [{**d, "stage": s} for d in meta.get("descriptors", [])]
         reports[s] = meta.get("report", {})
-    return {"descriptors": descriptors, "reports": reports}
+    return {
+        "descriptors": descriptors,
+        "report": reports.get(STAGE, {}),
+        "reports": reports,
+    }
 
 
 def _layer_stage(atlas, name: str) -> str | None:

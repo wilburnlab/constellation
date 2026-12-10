@@ -112,6 +112,12 @@ class Disorder:
         )
 
     def identity(self) -> dict[str, Any]:
+        # The runtime itself, not only its metadata: an install whose
+        # package records are intact but which cannot be imported must be
+        # unavailable before any batch, not a batch of failed rows (review
+        # of PR3.0, 2026-12-10).
+        import metapredict  # noqa: F401
+
         torch_version = metadata.version("torch").split("+")[0]
         return {
             "name": self.name,
