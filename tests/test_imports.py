@@ -8,6 +8,24 @@ immediate signal if someone breaks the import DAG.
 # ruff: noqa: F401
 
 import constellation
+import constellation.annotation
+import constellation.annotation.base
+import constellation.annotation.databases
+import constellation.annotation.disorder
+import constellation.annotation.homology
+import constellation.annotation.keys
+import constellation.annotation.registry
+import constellation.annotation.run
+import constellation.annotation.store
+import constellation.annotation.schemas
+import constellation.sequencing.transcriptome.annotate
+import constellation.sequencing.transcriptome.annotate.base
+import constellation.sequencing.transcriptome.annotate.export
+import constellation.sequencing.transcriptome.annotate.features
+import constellation.sequencing.transcriptome.annotate.layers
+import constellation.sequencing.transcriptome.annotate.orf_features
+import constellation.sequencing.transcriptome.annotate.read_vote
+import constellation.sequencing.transcriptome.annotate.workflow
 import constellation.core
 import constellation.core.chem
 import constellation.core.chem.elements
