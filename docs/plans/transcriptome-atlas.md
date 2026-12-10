@@ -1,6 +1,6 @@
 # The transcriptome atlas, an annotation engine, and a browser built on them
 
-**Status:** program approved by the PI on 2026-12-01 (revision 2, after Codex's review of revision 1); contracts C1–C9 approved 2026-12-03. PR0 (#120) and PR1 (#121) merged on 2026-12-03. A review of PR1 and of this plan on 2026-12-07 ([docs/reviews/transcriptome-atlas-2026-12-07.md](../reviews/transcriptome-atlas-2026-12-07.md)) found PR1's stored data right and defects around it, four of them able to delete data; their fixes are **PR1.1** (§6), and **PR2 is revised** (§7). The PI approved both revisions on 2026-12-07, with PR1.1 as a PR of its own.
+**Status:** program approved by the PI on 2026-12-01 (revision 2, after Codex's review of revision 1); contracts C1–C9 approved 2026-12-03. PR0 (#120) and PR1 (#121) merged on 2026-12-03. A review of PR1 and of this plan on 2026-12-07 ([docs/reviews/transcriptome-atlas-2026-12-07.md](../reviews/transcriptome-atlas-2026-12-07.md)) found PR1's stored data right and defects around it, four of them able to delete data; their fixes are **PR1.1** (§6), and **PR2 is revised** (§7). The PI approved both revisions on 2026-12-07, with PR1.1 as a PR of its own. PR1.1 merged as #122 (2026-12-08) and PR2 as #123 (2026-12-09). **PR3's detailed plan is §8 (revision 2, after a review of revision 1)**: three PRs run in parallel, PR3.0 (stages and publication, shared), PR3a (protein) and PR3b (genome). The PI decided six of its questions on 2026-12-09 and the other three on 2026-12-10 (§8, "Decisions"): no InterProScan, so nothing leaves this machine and the transfer archive is deferred.
 
 **Companions:**
 - [docs/reviews/transcriptome-browser-2026-11-29.md](../reviews/transcriptome-browser-2026-11-29.md), *the review*. It measures why the browser is slow, why history is unusable and why genes cannot be compared.
@@ -58,7 +58,7 @@ Each contract is pinned by schema files and tests in the first phase of the PR t
 - **The corpus orders by `window_start` last** (after `read_id`, `sequence`, `sample_id`), so two windows of one read with one sequence have one order.
   - `corpus_digest` covers `window_start` when the column exists (`rows/2`).
   - A corpus without the column digests exactly as before (`rows/1`), so a run on one resumes as itself.
-- The align run and the EM run must name the same demux. The read vote checks this, from the manifests' `demux_dir` plus a digest of `read_demux/`, and refuses on a mismatch unless forced.
+- The align run and the EM run should name the same demux. *As shipped in PR2, superseding the digest-and-refuse rule written here on 2026-12-03 (review P7, 2026-12-07):* the read vote compares the manifests' `demux_dir` and only warns on a difference, since the same demux may sit at another path; what decides is the join's own accounting, and the vote is refused when fewer than half the members are found (`read_vote.DEFAULT_MIN_FOUND_FRACTION`).
 
 **A cluster is `cluster_id` within an atlas revision.** The run identity is recorded in the manifest.
 
@@ -158,7 +158,8 @@ Each (entity, feature set) has exactly one state:
 | `not_in_scope` | excluded, e.g. by `--min-reads` | no |
 
 - **Atomic commit.** Result rows and their completion record are written into one staging directory and renamed in a single step. An interrupted run leaves no completion record and is retried.
-- **Exported.** `atlas/annotation/status.parquet` holds the state per entity and feature set. The feature table carries a categorical `<set>__state` column beside each feature set.
+- **Exported.** *As shipped in PR2, superseding the separate `atlas/annotation/status.parquet` written here on 2026-12-03:* the feature table carries `<set>__state` and `<set>__reason` beside each feature set, one row per cluster, and no separate status file is written. `not_in_scope` is a state of the export, never of the shared cache.
+- **Refused is a property of the sequence, never of the machine** (added with PR3's plan, revision 2): a tool that cannot run here is an error before any batch, never a `refused` state.
 - **Filters must say how a non-`hit` state counts.** The UI default excludes it and shows the count.
 
 ### C8 · ORF provenance
@@ -183,8 +184,10 @@ Each (entity, feature set) has exactly one state:
 | PR1 Atlas | C2–C6 and C8; `support/`; tables; read API; Explore v1; the workspace toggle | PR0's window column (an old run builds with legacy keys) | PR0 |
 | PR1.1 Atlas fixes | the 2026-12-07 review's fixes; `core.revisions` and revisions that carry other builders' stages; the atlas's node table and E-step record | PR1 | — |
 | PR2 Annotation foundations | C7; the engine; a content-keyed cache; databases; unlicensed annotators; feature table and layer contracts | PR0, PR1.1 | PR5 |
-| PR3 Annotation suite | pyhmmer + Pfam; InterProScan 6 (pinned); eggNOG-mapper v3 + eggNOG 7; licensed tools you download yourself; consensus → genome; homology and graph-relation layers | PR2 | PR4 (de novo frame), PR5 |
-| PR4 Explore v2 | feature table UI, selection sets and bus, saved views, constellation pages on a de novo frame. Pages in genome coordinates come after PR3's genome alignment. | PR2 | PR3 |
+| PR3.0 Stages and publication | stage ownership and the feature table across stages; `domains` and `terms`; publication by identity | PR2 | PR3a, PR3b, PR5 |
+| PR3a Protein annotation | pyhmmer + Pfam; eggNOG-mapper 2.1.15 (§8); SignalP 6, DeepTMHMM and IUPred3, downloaded by the PI; homology by target; protein layers | PR3.0 | PR3b, PR4 (de novo frame), PR5 |
+| PR3b Genome frame | consensus → genome; SQANTI-style categories; the browser track; locus and graph-relation layers; groupings on request | PR3.0 | PR3a, PR4 (de novo frame), PR5 |
+| PR4 Explore v2 | feature table UI, selection sets and bus, saved views, constellation pages on a de novo frame. Pages in genome coordinates come after PR3b's genome alignment. | PR2 | PR3a, PR3b |
 | PR5 History + Inspect | C9; `history/`; Inspect's views | PR1 | PR2–PR4 |
 | PR6 Star field | layered CSR graph, a core layout module, graph statistics, the WebGL spike, the field | generic parts any time; integration after PR3 and PR4 | — |
 | PR7 Embeddings | ProtT5 (memory benchmarked first), kNN transfer, ProstT5 → Foldseek; TMbed lives here, since it needs ProtT5 | PR2 | PR3+ |
@@ -325,13 +328,13 @@ Branch `fix/atlas-review`; one commit per phase; each defect gets a test that fa
 
 | Phase | What |
 |---|---|
-| P0 | em_261116's atlas inputs back on ext4, copied (never moved) from `/mnt/e`: the corpus, the last round, the run's top-level files; demux `samples/`; align `gene_assignments/` and manifest; the mouse reference. The atlas rebuilt from them on `main` and timed against §9 as the baseline. *As built:* only what the atlas build reads went to `~/data/Nov2026/` (2026-12-07, under the data-safety procedure, two reviewers, logged in the workstation's changelog): 5,569 files, 26.8 GB; the run's top-level files, `corpus/` without `reads.fa`, `qa/`, `diagnostics/`, `rounds/estep.json`, `rounds/r12`, and the two records `atlas.identity` names a run by (`seed/params.json`, `rounds/r01/params.json`); demux `samples/`. Align and the reference wait for the PR that reads them (PR2's annotation). SHA-256 identical to E: for every file, and the corpus digest recomputed on the copy equals the one recorded at OSC. |
+| P0 | em_261116's atlas inputs back on ext4, copied (never moved) from `/mnt/e`: the corpus, the last round, the run's top-level files; demux `samples/`; align `gene_assignments/` and manifest; the mouse reference. The atlas rebuilt from them on `main` and timed against §10 as the baseline. *As built:* only what the atlas build reads went to `~/data/Nov2026/` (2026-12-07, under the data-safety procedure, two reviewers, logged in the workstation's changelog): 5,569 files, 26.8 GB; the run's top-level files, `corpus/` without `reads.fa`, `qa/`, `diagnostics/`, `rounds/estep.json`, `rounds/r12`, and the two records `atlas.identity` names a run by (`seed/params.json`, `rounds/r01/params.json`); demux `samples/`. Align and the reference wait for the PR that reads them (PR2's annotation). SHA-256 identical to E: for every file, and the corpus digest recomputed on the copy equals the one recorded at OSC. |
 | P1 | **Nothing removed that the atlas did not make** (D1–D4). `prune` refuses unless `CURRENT` resolves (either pointer, agreeing when both exist), removes only revisions whose manifest is this run's atlas, runs inside the build's lock and lists what it removes. `build_support` builds into a directory it creates and marks and removes only that; an `out_dir` that is neither empty nor a store is refused. `link_tree` copies only on `EXDEV` / `EPERM` / `EMLINK` / `ENOTSUP` and never opens an existing path. The store writer writes to a temporary file and renames it, never truncating. A `CURRENT` that is not a symlink, as a copied atlas has, is refused before `publish` renames anything. Revision names are validated. A build refuses an atlas whose `CURRENT` belongs to another run (corpus digest, `clusters.parquet` sha256) unless `--force`. A test per scenario. |
 | P2 | **A build that survives a kill** (R1–R6, W2–W4, the flags). One atomic JSON writer in `core.stages` for every record and stamp, and an unreadable record read as absent. A revision left between the rename and the repoint is adopted. Reuse from `CURRENT` checks the stage's paths. Samples: carried from `CURRENT` when not found; a relative demux path resolved against the run; an explicit `--demux-dir` without `samples/` an error. `evidence_templates` reads the recorded shards. The corpus file's `input_identity` in the support key. Block stamps checked for rows and range. The round from `cluster_nodes.round`. `--no-evidence` / `--no-fasta` carry the current stage instead of dropping it, and FASTA is keyed on the sequences. The CLI maps every expected error to a message and exit 1; the bgzip sink raises `AtlasBuildError` with bgzip's stderr and closes both processes. `.work/` and stale `.building-*` are removed after publication, and by `--prune` (listed). `--verify N` takes a seed. Tests: the C4 failure-injection set (a kill in the reduction, between an evidence unit and its stamp, between `sort_assignments` and its stamp, between the rename and the repoint), and the invalidation table, one parametrized case per listed input of every stage. |
 | P3 | **Evidence on the right columns** (W1, W5, C6). The fallback uses the E-step's anchored aligner (`realign.align_finalist`), shorter into longer. A replay that matched nodes and membership and differs only in floats uses its own exact mapping (`replay`, with a `float_drift` detail). The round's stored values are kept, with the drift note. Provenance per record: template columns on arcs; `boundary_mass`, `boundary_expected` and `budget_kept` on columns. The evidence version is bumped, so only evidence and tables are rebuilt. Tests: a node covering the middle of its template, and one extended at 5′, against the true mapping. |
 | P4 | **What PR2 needs of the atlas** (review P1–P3). `sequencing/transcriptome/atlas/revisions.py` moves to `core.revisions`, a clean move as in PR0. A stage record names its own paths and the stage keys it depends on. `derive(atlas_dir, stages)` makes a new revision from `CURRENT` plus new stages under the atlas lock: it carries every stage whose dependencies hold and drops the others by name, and `build_atlas` carries stages it does not own by the same rule. `tables/nodes.parquet` holds every last-round node (`node_template_id`, `parent_template_id`, `haplotype_id`, `n_reads`, `cluster_id`, `role`). The manifest gains an `estep` block (`aligner`, `runner_up_measured`). The tables version and the manifest's `SCHEMA_VERSION` are bumped. Tests: a foreign stage carried through an evidence rebuild and dropped by name when tables change; an absorbed node's parent template found on the fixture. *As built:* the tables version is 2, but `SCHEMA_VERSION` stays 1: `core.manifests` refuses any version it does not know, so a bump would make every revision before it unreadable, the current one included, and an added field with a default is not a bump under its rules (an old revision reads `estep` as `{}`, unknown). `estep` also records `round` and `round1_rule`. The atlas side of `derive` is `atlas.derive.derive_atlas`. A stage's paths are checked (relative, inside the revision, not `stages/` or the manifest, disjoint from every other stage's); `derive` refuses a revision whose records predate `paths` / `depends` (build it again first) and a new stage whose dependencies the new revision would not hold. A revision of this run is adopted only when it also holds every stage the build would carry. |
 | P5 | **The reader and the browser** (S1–S6, V1–V6). The reader:<ul><li>`open_atlas` resolves its path;</li><li>`Atlas.index` assigns `_ids` before `_index`;</li><li>`reads_by_id` concatenates one-row slices and takes a bare string as one id;</li><li>a store is checked at open against its stamp's counts and offsets;</li><li>`cluster_of_row` is bounded;</li><li>`export_bam` compares case-insensitively and says it keeps no case, uses MAPQ 255, leaves an insertion-only read unmapped, names a windowless read by its id, and checks the consensus digest everywhere;</li><li>`atlas_support` counts the evidence columns it does not draw.</li></ul>A test for each, with the tests that cannot fail rewritten (§2 of the review). In the browser: The atlas is checked against its run when the session is described, and per request through `run_revision`; on a mismatch `store` is dropped with a warning. A run switch resets the cluster, the hash carries `run=`, and `initial` is consumed once. A pinned revision is matched by its manifest. `EXTENT_UNJUDGED` is drawn, counted and in the legend; the identity legend names its source; `flagNote` shows 4 decimals. List pages and the detail carry and accept the revision pin. Also: store errors as 404 / 409, with the client showing `detail`; `CURRENT` re-checked for a run that had none at open; superseded handles evicted; the C6 label on the export. A test for each, and vitest on a store-shaped wire (clips, unplaced reads, every placement bit, absorbed and folded roles, `large_binary` insertions) and on run switching. *As built:* two commits, the reader and the browser. `atlas.read.atlas_run_mismatch` decides whether a revision still describes its run: first by the run's identity, then by the run manifest's `created_at`, which the revision records (for an older revision, by the sha256 of `cluster_nodes.parquet` its tables were made from). The modality asks once per revision and `run_revision`. `run_identity` moved to `atlas/identity.py`, so the reader still imports nothing of the EM. `flagNote` prints the fewest places, 4 to 7, that tell two numbers apart: 0.96996 against a float32 0.97 is still equal at 4. The V6 test found that a store file of another size than its stamp raised `ArrowInvalid`, a 500; sizes are now checked before anything is read. The vitest store fixture is made by the Python reader (`tests/_viz_tx_store_fixture.py`) and held by the fixture drift guard. The protein scan's per-request read stays deferred. |
-| P6 | **The rest of the verification list, and the real data.** A fixture with a fold. An independent oracle on a built store: `n_match`, `aln_len` and `score` from the walk, an edit distance no greater than the stored one, injected mutations recovered. Departures against replay at equal edit distance. A two-round fixture for the id space. em_261116 rebuilt and re-measured: evidence mapping by method, columns the fix moved, timings. `--prune` and a kill-and-resume tried on it. Docs: this plan's §9, `sequencing/CLAUDE.md`, `viz/CLAUDE.md`. *As built:* the tests are `tests/test_transcriptome_atlas_verification.py`. The fold is `_atlas_fixtures.fold_run`: the run is finalized again with the graph of its clusters saying that two of them, one split template's nodes, are the same. The EM's own closing fold does the rest (survivor, extent check, every output). The two-round run's round-2 template ids (`2 << 40`) are the numbers a one-round run gives its nodes, and the atlas keeps them apart. Against replay, 35 of the fixture's 36 comparable reads have the same span and edit distance and the same departures; the 36th needs one edit fewer in the store. None of these tests found a defect. em_261116 rebuilt on `main` and on the branch (2026-12-08, §9, "PR1.1 P6 measurements"): the same members, placements and verification; every evidence cluster now maps by replay; the columns the fix moved are all in clusters `main` had aligned. A kill and resume, a rebuild by hard link and `--prune` were tried on a separate build (same section, "Kill, resume and prune"): each gave the reference atlas file for file. |
+| P6 | **The rest of the verification list, and the real data.** A fixture with a fold. An independent oracle on a built store: `n_match`, `aln_len` and `score` from the walk, an edit distance no greater than the stored one, injected mutations recovered. Departures against replay at equal edit distance. A two-round fixture for the id space. em_261116 rebuilt and re-measured: evidence mapping by method, columns the fix moved, timings. `--prune` and a kill-and-resume tried on it. Docs: this plan's §10, `sequencing/CLAUDE.md`, `viz/CLAUDE.md`. *As built:* the tests are `tests/test_transcriptome_atlas_verification.py`. The fold is `_atlas_fixtures.fold_run`: the run is finalized again with the graph of its clusters saying that two of them, one split template's nodes, are the same. The EM's own closing fold does the rest (survivor, extent check, every output). The two-round run's round-2 template ids (`2 << 40`) are the numbers a one-round run gives its nodes, and the atlas keeps them apart. Against replay, 35 of the fixture's 36 comparable reads have the same span and edit distance and the same departures; the 36th needs one edit fewer in the store. None of these tests found a defect. em_261116 rebuilt on `main` and on the branch (2026-12-08, §9, "PR1.1 P6 measurements"): the same members, placements and verification; every evidence cluster now maps by replay; the columns the fix moved are all in clusters `main` had aligned. A kill and resume, a rebuild by hard link and `--prune` were tried on a separate build (same section, "Kill, resume and prune"): each gave the reference atlas file for file. |
 
 **Deferred, and recorded as such:**
 - R7: whole-run int32 string columns and the parent's whole-run membership, a limit near 55M members that 9.4M does not reach.
@@ -446,22 +449,296 @@ It depends on PR1.1. In this section "review" means [docs/reviews/transcriptome-
 - **Local runs only.** DeepTMHMM through BioLib is refused, because the sequences would leave the machine.
 - Licensed outputs are committed to `_raw/` only where the licence allows.
 
-## 8. PRs 3–7 in outline (each gets a detailed plan when it starts)
+## 8. PR3 Annotation suite (revision 2, 2026-12-09, for the PI's approval)
 
-**PR3 Annotation suite**
-- **Tools:**
-  - pyhmmer + Pfam-A, run locally.
-  - InterProScan 6, where Nextflow ≥ 25.10.4 and Docker, Singularity or Apptainer exist (OSC; this WSL machine has none). Workflow tag, data release and runtime are pinned together.
-  - eggNOG-mapper v3 + eggNOG 7 (about 45 GB of core data; the data is keyed by MAJOR.MINOR).
-  - SignalP 6, DeepTMHMM, DeepLoc 2.1 and IUPred3, which you download yourself.
-- **Consensus → genome:** minimap2 splice alignment through a reference `derived/` index; SQANTI-style categories; a track in the genome browser.
-- **Layers:** protein homology; graph relations re-measured with `graph.PRODUCED_RELATIONS` made a parameter; same locus.
-- **A baseline grouping** scored against loci: offered to the user, never imposed.
-- **Risks:**
-  - runtime on 1.38M distinct proteins;
-  - containers;
-  - licences on outputs;
-  - the graph's candidate join undercounts the relations it drops today.
+**Revision 2** answers a review of revision 1 (2026-12-09, recorded in §10). Revision 1 split PR3 into a protein half and a genome half that "share no code". The review showed they do share code:
+- Both publish into the atlas.
+- The export replaces the whole `annotation` stage, so a protein export would erase genome fields.
+- Revision 1 gave no way to publish a cache made on another machine. (Moot since 2026-12-10: with no InterProScan nothing is made on another machine, and the transfer archive is deferred.)
+
+That shared work is now a PR of its own, done first:
+- **PR3.0 Stages and publication.** Stage ownership, the feature table read across stages, the two new result shapes, and publication by identity. PR3a and PR3b both depend on it.
+- **PR3a Protein annotation.** Pfam, eggNOG-mapper, SignalP 6, DeepTMHMM, IUPred3, and the `same_protein` and `protein_homology` layers.
+- **PR3b Genome frame.** Consensus → genome, SQANTI-style categories, the genome-browser track, the `same_locus` and `relations` layers, and the grouping.
+
+**The three run in parallel** (PI, 2026-12-09). PR3a and PR3b build on PR3.0's interfaces, so PR3.0's contracts are settled first, as its P0–P1 (the field mapping, the shapes, the stage-ownership table and `--use`), and the other two branch from PR3.0's branch once those are committed, rebasing as it moves. PR3.0 merges first. PR4's genome-frame pages need PR3b only.
+
+Terms used in this section:
+- "the engine" is `constellation/annotation/`;
+- "the export" is `sequencing.transcriptome.annotate.export`;
+- "carry" is `core.revisions.carry`: a stage is kept while every key it depends on holds, and dropped otherwise.
+
+**Where the code lives:**
+
+| Where | Holds |
+|---|---|
+| `constellation/annotation/` | PR3.0: the `domains` and `terms` shapes; class-level feature-set declarations, so a store is read without constructing its tool. PR3a: `pfam` (pyhmmer), `eggnog` (output reader plus launcher), `licensed/` (SignalP 6, DeepTMHMM, IUPred3, each a subprocess in its own venv); `homology` split into one identity per target. |
+| `constellation/thirdparty/` | `ToolSpec`s for eggNOG-mapper and each licensed tool. `mmseqs2_run` forwards SIGTERM and SIGHUP (PR2 follow-up). |
+| `sequencing/reference/` | PR3b: a `derived/` directory per install, for indexes built from it through `core.stages.stamped_build`; `remove`, `validate` and `summary` learn it. |
+| `sequencing/transcriptome/annotate/` | PR3.0: the export split by owner, and the feature-table and layer readers across stages. PR3a: the protein layers. PR3b: the `genome` stage's builder, the `genome_features` stage (categories, `same_locus`, `relations`) and `grouping-<name>` stages. |
+| `sequencing/transcriptome/cluster/denovo/em/graph.py` | PR3b: `PRODUCED_RELATIONS` becomes a parameter of the graph's entry point. The default is unchanged, so the EM's golden digests do not move. |
+| `viz/modalities/genome/` | PR3b: an `atlas` source kind and a track of consensus alignments. |
+
+### PR3.0 Stages and publication
+
+**Stage ownership** (approved by the PI, 2026-12-10). Today one `annotation` stage holds every feature set and every layer, and each export replaces it whole. In PR3 each kind of result has one owning stage. Each stage keeps its own `features.parquet` / `features.json` and `layers/` / `layers.json`, in index order, with column and layer names unique across stages (the export refuses a clash).
+
+| Stage | Holds | Depends on (by key) | Its own key adds |
+|---|---|---|---|
+| `annotation` | every feature set from an annotator (sequence- and cluster-keyed); the layers `equivalent`, `contained`, `same_gene`, `shared_reads`, `same_protein`, `protein_homology` | `tables`, `support` | the export version; per feature set, the store identity key and a digest of its snapshot |
+| `genome` | `alignments.parquet`, `blocks.parquet` (no features) | `tables` | the genome FASTA's stored SHA-256, minimap2's version and SHA-256, the parameters, the index's part count |
+| `genome_features` | the `genome` feature set (categories, matches, junctions, internal priming); the layers `same_locus` and `relations` | `genome`, `tables` | the reference annotation's SHA-256 (`annotation/features.parquet`, hashed by path, size and mtime), the classifier version, the relation set and candidate-join parameters |
+| `grouping-<name>` | one grouping, its scores, and the input layers named with their owning stages | every stage owning one of its layers, plus `annotation` when the vote's genes are scored | the layer list, the method, and the scoring label sources |
+
+What this guarantees, each with a test in PR3.0 (a fixture builder makes small `genome` and `genome_features` stages, so the tests do not wait for PR3b):
+- **A protein export never touches genome results.** It replaces `annotation` only; `genome` and `genome_features` are carried, since `tables` holds.
+- **A genome remap invalidates what was computed from the old mapping.** It gives `genome` a new key, so carry drops `genome_features` and any grouping over its layers until they are rebuilt. The verb rebuilds `genome_features` in the same revision.
+- **A reference annotation change alone invalidates categories.** An identical genome FASTA keeps `genome`, but `genome_features` gets a new key and is rebuilt.
+- **Order does not matter.** Protein then genome, and genome then protein, publish the same files.
+- **The read API.** `read_features` / `read_layer` / `read_*_descriptors` (now in `export.py`) read across stages: the feature table is the per-stage tables joined by position (all in index order, checked by `cluster_id`), and a layer is found by name in whichever stage owns it. A revision made before PR3 has only `annotation` and reads as it does today.
+
+**Publication by identity.**
+- Publication reads stores by identity. It never constructs a tool to learn its identity.
+- Each annotator class declares its feature sets as a function of its configuration (`declared_feature_sets(identity)`). Publication can then read any store whose `identity.json` names that annotator and an adapter version this code knows, without probing an executable.
+- `transcriptome annotate --use NAME=IDENTITY_KEY` (repeatable) publishes from a named store: a non-default identity (an explicit eggNOG-mapper v3 run, a homology store made before the split), or a licensed tool's results after its install is gone. `constellation annotation list` shows the stores, with their identities and counts.
+- An annotator whose tool is not here can be published from its store, and is refused only when asked to run.
+
+**Unavailable is not refused.** C7's `refused` is a property of a sequence under an identity, such as an `X` for metapredict or a length over a tool's maximum. It is never a property of the machine.
+- A tool that cannot run here is an error before any batch, writing nothing.
+- No annotator's `check` may return a refusal for a missing tool, and a test holds every registered annotator to this with its tool absent.
+- The rule keeps the cache from holding states that are false: a store whose tool was missing once would otherwise refuse, for good, proteins the tool can annotate.
+
+**The result shapes**, frozen only after PR3.0's P0 has mapped captured outputs from each producer (pyhmmer, eggNOG-mapper 2.1.15, the three licensed tools) field by field. A table in P0 lists every field of each producer's output, the column it lands in, its coordinate convention and whether it may be null.
+
+- **`domains`**, one row per domain *location*:
+  - Columns: key, `database`, `accession`, `name`, `rank`; `env_start`, `env_end` (the envelope); `hmm_start`, `hmm_end`, `model_length` (nullable); `bits`, `bias` (nullable); `i_evalue`, `c_evalue` (both nullable).
+  - No `fragments` column: it was for InterProScan's discontinuous domains, and pyhmmer reports every domain as one span. A producer that reports discontinuous domains adds it with a shape version.
+  - The alignment span: `ali_start`, `ali_end` (nullable).
+  - All coordinates are 0-based and half-open on the protein, converted from each producer's 1-based inclusive.
+  - **Which E-value means what is declared per feature set**, in its descriptor.
+- **`terms`**, one row per term:
+  - Columns: key, `namespace` (`GO:BP`, `GO:MF`, `GO:CC`, `EC`, `KEGG_ko`, `KEGG_pathway`, `COG`, `Reactome`, `BiGG`, `pfam_clan`, …), `term`, `source` (the producer's field it came from), `evidence` (nullable).
+- **No existing schema changes.** `hits` keeps its required columns. eggNOG-mapper's seed ortholog, which has no identity or alignment, goes into scalars instead (`eggnog.seed`: text `seed_ortholog`; values `seed_evalue`, `seed_bits`).
+- Tests: a domain round-trips with every field; a seed without alignment detail is scalars; a store made before PR3 reads unchanged.
+
+### PR3a Protein annotation
+
+**The homology identity, one per target** (corrects revision 1's Q7).
+- Today `homology` is one annotator whose identity holds every target, so changing the proteome's label or file changes the identity for SwissProt as well, and both would be recomputed.
+- PR3a makes each target its own annotator identity: `homology.swissprot` keyed by the database's release and SHA-256, `homology.proteome` by the FASTA's SHA-256 alone.
+- **Hit labels.** The `database` column of a hit row becomes the target's name (`swissprot`, `proteome`). The label (the reference handle) is a display name attached at export from the export's arguments.
+- **Migration.**
+  - Option A (recommended): a one-off `constellation annotation migrate-homology` copies each feature set's batches from the combined store into the new per-target stores, rewriting only the `database` label column. It checks that the counts and every other column are equal, and leaves the old store in place; removing it is the PI's call under the data-safety procedure.
+  - Option B: recompute, about 1:27 h for em_261116 and 36 min for em_261120 here.
+
+**Annotators:**
+- **`pfam`** (pyhmmer, in-process, native threads, no torch):
+  - **Database.** Pfam-A is a database in the databases cache: `pfam/<release>/data/{Pfam-A.hmm.gz, Pfam-A.hmm.dat.gz, Pfam-A.clans.tsv.gz, relnotes.txt}`. The release is read from `relnotes.txt` and the SHA-256s recorded at fetch. The pressed models are `derived/pyhmmer-<ver>-pressed/`.
+  - **Thresholds.** The gathering thresholds (`bit_cutoffs="gathering"`).
+  - **Orientation, chosen so every stored field is a property of the protein alone.** In hmmscan's orientation (one protein against every model, as `pfam_scan` does), `Z` is the number of models and `domZ` the number of models significant *for that protein*. Both i- and c-E-values then depend on the protein alone. In hmmsearch's orientation, `domZ` is the number of significant *sequences in the batch*, so a protein's c-E-value moves with its batch even with `Z` pinned.
+    - The default is hmmscan's orientation.
+    - If P0 shows it too slow at scale, the fallback is hmmsearch with `Z` pinned and the c-E-value recomputed per protein as the domain P-value × that protein's own count of significant models. This works only if pyhmmer exposes the domain P-value, which P0 checks; otherwise `c_evalue` is null and the descriptor says why.
+    - Test: a protein alone, and beside proteins that pass the same models' thresholds, gives identical values in every persisted field.
+  - **What the cache keeps.** Every domain that passes GA. Clan competition (`pfam_scan`'s rule) is a projection at export with the release's clan table, so the cache keeps what it drops.
+  - **Feature sets.** `pfam.domains` (`domains`) and `pfam.clans` (`terms`, namespace `pfam_clan`).
+- **`eggnog`** (eggNOG-mapper, a subprocess in its own environment):
+  - **The pin is decided by test, not by preference.** A pre-release does not qualify as the default. v3.0.0-beta6 (a GitHub pre-release of 13 Aug 2026, for eggNOG 7) has open issues in exactly the fields exported: COG categories as numeric ids (#616), OG names truncated at a `|` (#620). The review reports that v3 removes `Description`; P0 checks this against the release notes.
+  - **So the default is eggNOG-mapper 2.1.15 with eggNOG 5.** P0 names the exact artifact (bioconda build string and SHA-256) and the data files fetched (their URLs and SHA-256s), and installs both into a tool environment and the databases cache.
+  - A v3 run is allowed as an explicit, non-default identity once a release, or a beta the PI accepts, passes the same output-coverage test.
+  - **Output coverage by version.** A table in P0 lists each field each version fills. The feature sets publish only fields the pinned version fills, and the test is against captured output of that version.
+  - **Feature sets.** `eggnog.seed` (scalars, as above); `eggnog.og` (terms: the OGs at each level, the COG category); `eggnog.function` (terms: GO, EC, KEGG ko and pathway, Reactome, BiGG); `eggnog.name` (text scalars: preferred name, and description where the version has one).
+  - DIAMOND enters only as eggNOG-mapper's own dependency, inside its environment.
+- **Licensed tools you download yourself.** The pattern is §7's ("Licensed tools you download yourself").
+  - **SignalP 6:** `signalp.peptide` (regions), `signalp.summary` (scalars: type, cleavage site, probability).
+  - **DeepTMHMM:** `tm.topology` (regions), `tm.summary` (scalars: helices, topology class). Local only; BioLib is refused.
+  - **IUPred3:** `iupred.regions`, `iupred.summary`, a second disorder estimate beside metapredict.
+  - **How they run.** Each runs as a subprocess, so its torch never meets ours. On the CPU here unless P0 shows the 4 GB GPU holds it.
+  - **Which tools.** SignalP 6, DeepTMHMM and IUPred3 (PI, 2026-12-10). Not DeepLoc 2.1.
+  - **Licences.** Results carry their licence in their descriptors and are kept out of committed fixtures unless the licence allows.
+
+**Layers:**
+- **`same_protein`**: clusters that share a protein key, as a star on each protein's deepest cluster, from the index. No tool.
+- **`protein_homology`, a threshold graph, not a top-k graph:**
+  - **Edges.** An edge for every pair of distinct proteins in scope that meets the e-value and both coverage thresholds, in either direction.
+  - **Filter before truncation.** The thresholds are given to mmseqs (`-e`, `-c` with `--cov-mode 0`), so its result cap and the adapter's `max_hits` apply only to qualifying hits. `max_hits` for this search is its own parameter, default 1,000 (not homology's 5), plus one for the self-hit, which is then dropped. The prefilter's `--max-seqs` is set at least as high.
+  - **Capped proteins.** A protein whose qualifying hits reach the cap is flagged `capped` in the layer's report: its edges may be incomplete.
+  - **Ties and reciprocity.** Within the cap, ties are broken by target key. A pair is one undirected edge, weighted by the better direction's bits (ties to the lower key), with both directions' identity, coverages and e-value kept as attributes.
+  - **Placement.** Edges join each protein's deepest cluster.
+  - **Fixture.** The only qualifying non-self hit ranks sixth among raw hits. It is an edge here; under homology's cap of 5 it would not be.
+
+**The feature table** gains each set's states and a per-protein summary:
+- `pfam`: the number of domains and the architecture as text (after clan competition);
+- `terms` sets: counts per namespace;
+- licensed tools: their scalars.
+Full rows stay in the cache, read through the API.
+
+### PR3b Genome frame
+
+**The `genome` stage: consensus → genome.**
+- **Alignment.** minimap2 `-ax splice -uf --cs=long --secondary=yes -N 5` (the consensus is in transcript sense). Supplementary alignments are kept, for fusion calls.
+- **Index.** Built once per reference, minimap2 version and parameters, under the reference install's `derived/` through `stamped_build`.
+- **Contents.**
+  - `alignments.parquet`: cluster, rank, contig, strand, start, end, CIGAR, `cs`, MAPQ, `n_match`, identity, primary or secondary or supplementary.
+  - `blocks.parquet`: exon blocks, and introns with their motifs.
+- **Scope.** Every cluster with a consensus.
+- **A split index needs a gate.** minimap2's manual warns that MAPQ is wrong with a multi-part index (`-I` smaller than the genome), and this stage publishes MAPQ.
+  - The single index is the default.
+  - If it does not fit here (P0 measures), a multi-part build is allowed only after a gate: on a fixed, seeded sample of 20,000 clusters, a multi-part mapping is compared with a single-index mapping made where it fits (one chromosome set at a time), and primary placements must agree for ≥ 99.5 %.
+  - Under a multi-part index MAPQ is written null, the stage records its part count, and nothing downstream reads MAPQ.
+
+**The `genome_features` stage:**
+- **Categories: SQANTI's, implemented natively; SQANTI3 is not installed or run (PI, 2026-12-09).** Each rule below cites the SQANTI3 definition it implements, from its published documentation and paper. A deliberate deviation is listed with its reason. Each category and each boundary between two categories has a hand-built case with the expected answer written by hand. On real data the check is internal: a FSM or ISM call's reference gene against the read vote's gene, which is independent of the genome.
+- **The rules, written out in P0 before code:**
+  - **Inputs.** The primary alignment. A cluster without one is `no_hit`, and one whose primary is below a stated identity is `refused`.
+  - **Matching.** Reference transcripts on the same strand overlapping the alignment by at least one exon base. Antisense is an opposite-strand overlap with no same-strand one.
+  - **Multi-exon.** FSM is an equal intron chain. ISM is a consecutive sub-chain, typed 5′ / 3′ / internal by which reference junctions are missing. NIC uses known donors and acceptors only; NNC has at least one novel site.
+  - **Mono-exon.** Decided by exon overlap, not by intron chains. Mono-exon FSM overlaps a mono-exon reference transcript. Mono-exon ISM lies within an exon of a multi-exon reference transcript. Genic intron lies wholly within a reference intron. Genic genomic overlaps both exon and intron. Intergenic overlaps no gene on either strand.
+  - **Precedence.** SQANTI3's documented order, with fusion first.
+  - **Fusion.** Primary or supplementary segments of one cluster whose junctions match two or more genes that do not overlap each other.
+  - **Ties among matching transcripts.** Most matched junctions, then the smallest sum of end distances, then transcript id.
+- **Internal priming.**
+  - The window is the 20 nt of genome immediately past the alignment's 3′ end in transcript sense: `[end, end+20)` on +, the reverse complement of `[start−20, start)` on −.
+  - The A fraction is reported with the window's length, which is under 20 where the contig ends.
+  - A threshold is applied only in a flag whose threshold is in the descriptor.
+- **`same_locus`.**
+  - **Edges.** Two clusters' primary alignments, on one strand, sharing an intron (same donor and acceptor) or overlapping in exon by at least 1 nt.
+  - **Multi-mappers.** A cluster with a secondary alignment whose `n_match` is at least 0.98 of its primary's is a multi-mapper and enters no locus; the excluded clusters are counted. MAPQ is not read, so the rule is the same under a split index.
+  - **A locus is a connected component of those edges**, as gene models usually are, so a bridge joins A and C through B though they share nothing. Bridges are reported: the descriptor counts pairs in one locus with no edge between them, and the largest component's span.
+  - Held as a star on each locus's deepest cluster.
+  - Fixture: A–B–C with A and C disjoint gives one locus with one bridged pair.
+- **`relations`.** The template graph re-measured over the atlas's consensus sequences with `relations=` naming the set produced.
+  - **Measured first.** P0 measures the candidate join's recall per relation on a synthetic panel (pairs at known stagger, divergent end and internal variant). The descriptor records it, and a relation found below 0.9 is held back.
+  - **Imports.** The builder lives in `transcriptome/annotate/`, which may import `em`; only the atlas reader may not.
+
+**Groupings, on request only:**
+- **Name.** `transcriptome annotate --grouping NAME=LAYER[,LAYER…]` writes stage `grouping-<NAME>`. A slash is not allowed in a stage name (`core.revisions.STAGE_NAME`, checked: `grouping/x` is refused).
+- **Method.** Connected components with directed edges taken as undirected (stated in the record), or stars.
+- **What it records.** Its input layers with their owning stages' keys.
+- **Scores.**
+  - The grouping is scored against the read vote's genes and the genome's loci with the 2026-11-29 review's measures (purity, contiguity, ARI).
+  - A score against a label source that built the grouping (loci when `same_locus` is an input, genes when `same_gene` is) is reported as **agreement**, not validation.
+  - A validation claim needs an independent label source.
+  - Every score reports the scored subset's coverage (clusters with both a group and a label, against those in scope).
+- **Not a default.** Nothing reads a grouping unless asked.
+
+### Phases
+
+**PR3.0, stages and publication:**
+
+| Phase | What |
+|---|---|
+| P0 | Captured outputs mapped to the shapes, field by field: pyhmmer (both orientations), eggNOG-mapper 2.1.15, SignalP 6, DeepTMHMM and IUPred3. The contracts C1 and C7 brought into line with what shipped (done in this revision). |
+| P1 | The `domains` and `terms` shapes, their checks, the store's snapshot of them; a pre-PR3 store read unchanged. |
+| P2 | Stage ownership: the export split by owner, the read API across stages, a fixture builder for `genome` / `genome_features`, and the four ownership tests. |
+| P3 | Class-level feature-set declarations; `annotation list`; publication by `--use`; unavailable-is-not-refused, tested across the registry; `mmseqs2_run` signal forwarding. |
+
+**PR3a, protein annotation:**
+
+| Phase | What |
+|---|---|
+| P0 | The start-of-PR check, and the surveys. <ul><li>Pfam's current release confirmed from `relnotes.txt` (secondary sources list 39.0 with 53,275 families: [InterPro](https://www.ebi.ac.uk/interpro/), [Zenodo](https://zenodo.org/records/24465684)).</li><li>`pfam` timed on 5,000 distinct proteins in both orientations at that release, and projected to 188,319 and 1.38M.</li><li>eggNOG-mapper 2.1.15's exact artifact and data, and the output-coverage table by version.</li><li>SignalP 6, DeepTMHMM and IUPred3: each licence read and recorded, each run on the fixture, with GPU memory.</li></ul> |
+| P1 | `homology` split by target, and the migration (option as approved). |
+| P2 | `pfam`: database, pressed index, annotator; every persisted field independent of the batch; clan competition at export against hand-made overlaps. |
+| P3 | `eggnog` at the pinned version. |
+| P4 | The licensed-tool installer and the adapters for SignalP 6, DeepTMHMM and IUPred3. |
+| P5 | `same_protein` and `protein_homology` (with the sixth-hit fixture); feature-table columns. |
+| P6 | **em_261116 at ≥ 2 reads**, plus docs. Reported: <ul><li>wall time and peak memory per annotator;</li><li>Pfam and eggNOG coverage, and their agreement with homology's best hit;</li><li>signal peptides and transmembrane helices against each other (a signal peptide read as a first helix is the known confusion), and IUPred3 against metapredict;</li><li>`protein_homology` components against the vote's genes (agreement: independent of the layer);</li><li>a projection to the whole atlas's 1.38M proteins (homology alone ran at about 2,200 proteins a minute).</li></ul> And **the sensitivity question**, below. |
+
+**The sensitivity experiment (PR3a P6), defined in advance:**
+- **Sampling unit: distinct proteins.** 188,319 − 116,029 = **72,290** distinct proteins in scope have no SwissProt hit (the 95,404 of §10 counts clusters, and would overweight proteins many clusters share). A seeded sample of 5,000 of them; the seed and the denominator are recorded.
+- **Acceptance**, the same in every arm: e-value ≤ 1e-3, and query and target coverage as homology reports them, against the same SwissProt release.
+- **Arms:** mmseqs2 at `-s 7.5` (the baseline: no hit by construction), mmseqs2 `--exhaustive-search`, and DIAMOND `--ultra-sensitive`, installed into a tool environment for this experiment only.
+- **Decisions, fixed now:**
+  - If exhaustive mmseqs2 recovers ≥ 2 % of the sample, homology's default sensitivity is raised, at the cost P6 measures.
+  - DIAMOND is adopted only if it recovers ≥ 2 % of the sample that *neither* mmseqs2 arm finds.
+  - Otherwise DIAMOND is dropped from the program.
+
+**PR3b, the genome frame:**
+
+| Phase | What |
+|---|---|
+| P0 | The start-of-PR check. <ul><li>The single splice index's size and peak RSS here; the split-index gate run if needed.</li><li>The mouse reference imported into `~/.constellation/references/` through `reference import` (a copy; the copy in `~/data` stays as it is).</li><li>The category rules written out against SQANTI3's documentation, each with its citation, the deviations listed, and the hand-built cases with their expected answers.</li><li>The candidate join's recall per relation.</li></ul> |
+| P1 | Reference `derived/`: `stamped_build` under the install; `validate` and `summary` show it; `remove` removes it with the install and nothing else; `align.map.map_to_genome` reuses the reference's index when its parameters match. |
+| P2 | The `genome` stage and its verb, `transcriptome map-atlas --atlas DIR --reference HANDLE [--threads N]`, which also builds `genome_features` in the same revision; a resume. |
+| P3 | `genome_features`: categories against the hand-built cases, internal priming (both strands and a clipped window), `same_locus` (the bridge fixture, multi-mapper exclusion). |
+| P4 | The browser: an `atlas` source kind (the atlas reader declared in `DOMAIN_IMPORTS`), a track of consensus alignments coloured by category, and a link from Explore's cluster detail to its locus. |
+| P5 | `relations` with `PRODUCED_RELATIONS` a parameter (golden digests unchanged); groupings on request with their scores. |
+| P6 | **em_261116, every cluster mapped**, plus docs. Reported: <ul><li>mapping time, memory and rate;</li><li>categories by read depth; for FSM and ISM calls, the reference gene against the read vote's gene;</li><li>the vote's gene against the genome's, where both exist; the 15 genes PR2 P6 left untraced, looked for here;</li><li>`same_locus` against `same_gene` (independent label sources for each other);</li><li>the dropped relations' counts;</li><li>a grouping over `same_locus ∪ contained`, scored against the vote's genes (validation) and loci (agreement), with coverage.</li></ul> |
+
+### Starting PR3 (2026-12-09): what the code and this machine hold
+
+Checked against `main` at `b6e4301` (PR2 merged):
+
+- **Already there:**
+  - the engine (`scalars`, `regions`, `hits`), the databases cache with SwissProt 2026_04, `homology`, `disorder`;
+  - the cluster-keyed annotators;
+  - one `annotation` stage holding every feature set and layer, replaced whole by each export (`export.STAGE`, depending on `tables` and `support`).
+- **Things the review checked in the code:**
+  - The workflow opens each store from a locally constructed annotator's `identity()`. A refusal is terminal and suppresses later results.
+  - `homology`'s identity lists every target (`targets`, each with its label as `database`). `max_hits` is 5.
+  - Stage names are `[A-Za-z0-9][A-Za-z0-9_-]*`.
+- **The graph.** `PRODUCED_RELATIONS = (EQUIVALENT, CONTAINED)` is a module constant read at three sites; the other relations are counted in the stats' `dropped`.
+- **The published atlas.** em_261116, revision `20261209T222752Z-d049dd06`, at `~/data/Nov2026/em_261116/atlas/`.
+- **The mouse reference** is in `~/data/Nov2026/reference/mus_musculus/refseq-GCF_000001635.27/` (`genome/` 1.3 GB, `annotation/features.parquet` 97 MB). There is no `~/.constellation/references/`.
+- **Tools here:**
+  - present: minimap2, samtools, mmseqs 20.ae60e, Java, metapredict 3.1.1, torch 2.15.0;
+  - absent: pyhmmer, HMMER, DIAMOND, eggNOG-mapper, SignalP 6, DeepTMHMM, IUPred3.
+- **Hardware here:** 10 cores, 19 GB RAM, a GTX 1650 (4 GB), 894 GB free on `/`.
+- **Upstream, as found on 2026-12-09** (P0 confirms each before pinning):
+  - **eggNOG-mapper v3.0.0-beta6** is a pre-release for eggNOG 7, with open output issues ([releases](https://github.com/eggnogdb/eggnog-mapper/releases), [#616](https://github.com/eggnogdb/eggnog-mapper/issues/616), [#620](https://github.com/eggnogdb/eggnog-mapper/issues/620)); eggNOG 7 is described in [NAR](https://www.ncbi.nlm.nih.gov/pmc/articles/PMC12807745/).
+  - **Pfam:** 39.0 with 53,275 families, from the secondary sources cited in P0.
+  - **The licensed tools:** DeepTMHMM's local copy is free for academics ([DTU](https://services.healthtech.dtu.dk/services/DeepTMHMM-1.0/)); SignalP 6's and IUPred3's licences are to be read in P0.
+
+### Decisions (PI, 2026-12-09 and 2026-12-10)
+
+1. **PR3.0, PR3a and PR3b run in parallel**, PR3.0's contracts settled first and PR3.0 merged first (above).
+2. **The result shapes are frozen only after P0's field mapping**, with eggNOG's seed as scalars.
+3. **Import is per batch and resumable** (the archive itself deferred since 2026-12-10, decision 8).
+4. **eggNOG-mapper 2.1.15 + eggNOG 5 is the default**; v3 only as an explicit identity after a release (or a beta the PI accepts) passes the coverage test.
+5. **Homology is split by target, and the existing results are copied across** (option A), the old store left in place.
+6. **No SQANTI3**: categories are native, from its published definitions, tested on hand-built cases.
+7. **Stage ownership as tabled in PR3.0** (2026-12-10): one owning stage per kind of result, each keyed by what it is made from.
+8. **No InterProScan** (2026-12-10). Domains come from Pfam through pyhmmer, here; no protein sequence leaves this machine. The transfer archive, whose only consumer was an InterProScan run on OSC, is deferred (below, "Moved out of PR3"); publication by identity stays, since it serves non-default identities and stores whose tool is gone.
+9. **Licensed tools: SignalP 6, DeepTMHMM and IUPred3** (2026-12-10); not DeepLoc 2.1.
+
+Nothing is open.
+
+### Risks
+
+- **Runtime at 1.38M proteins.** Homology alone projects to about 10.5 h here; Pfam and eggNOG are unmeasured until P0. Every run is on this machine, so PR3a P6 covers ≥ 2 reads and projects the rest; the whole atlas waits on those numbers.
+- **Memory.** The mouse splice index and eggNOG's data on 19 GB; P0 measures both, and the split-index gate guards MAPQ.
+- **Pins outside this repository** (eggNOG data, the Pfam release, the licensed tools' archives) are in the identities, so a change makes a new cache, never a silently different one.
+- **Licences on outputs** are marked in the descriptors.
+- **The candidate join undercounts** the relations it drops today; measured before any is published.
+- **Native categories can drift from SQANTI3's definitions**, with no SQANTI3 run to catch it. Each rule cites its definition, each boundary has a hand-built case, and the real-data check against the read vote catches gross errors but not a misplaced boundary between two categories.
+
+**Moved out of PR3:**
+- TMbed stays in PR7.
+- InterProScan and DeepLoc 2.1 (PI, 2026-12-10).
+- **The transfer archive** (deferred 2026-12-10, its design kept here as revision 2 wrote it, for when a run needs a cluster job). Per-batch, resumable import was approved on 2026-12-09 and stays the rule if it returns.
+  - `constellation annotation export --identity KEY [--keys FILE] OUT.tar` writes:
+    - `transfer.json`: archive format version; the producing Constellation version; the engine's schema version for each shape; the identity key; and one entry per member with its path, size and SHA-256;
+    - `identity.json`;
+    - per batch, the batch's input keys (`input.parquet`, the `PROTEIN_KEY_TABLE` rows the annotator was given), its states and its rows.
+    - `failed` states are not exported.
+  - `constellation annotation import ARCHIVE` validates everything before committing anything:
+    - **Members.** Only the entries `transfer.json` names: regular files at relative paths, no links or devices, each within a size bound and the whole within a total bound, each hash matching.
+    - **Versions.** A format, schema or adapter version this code does not know is refused.
+    - **Identity.** An `identity.json` that differs from the store's for that key is refused.
+    - **Batches.** Each batch is checked by `check_batch_result` against its own `input.parquet` and the feature sets the *local* class declares for that identity. The trust root is this repository's code, never the archive's declarations.
+  - **Atomicity is per batch, and an import is resumable.** Each batch commits whole or not at all, through the existing commit filter under the store's lock; a killed import leaves a prefix of batches committed, and running it again commits the rest. Whole-archive atomicity is rejected because it would need a transaction record over many renames, while the per-batch guarantee is the one C7 already gives every run.
+  - **A conflicting state is reported, never applied.** The commit filter keeps what is already terminal. An imported state that differs from it (`hit` against `no_hit`, or different rows) is counted and written to the import report; for one identity the tool should be deterministic, so a conflict is a defect to investigate.
+  - Tests:
+    - a kill after the first batch's commit, then a rerun;
+    - a repeated import (commits nothing);
+    - a repeated import after `compact` (commits nothing: the filter works by key and state, not by batch name);
+    - a conflicting terminal state;
+    - a member not in the manifest, a link, an oversized member, a hash mismatch, an unknown version;
+    - a round trip from a store written on a "remote" fixture to publication here, with the tool absent.
+- Genome-frame constellation pages stay in PR4, after PR3b.
+- A nucleotide-keyed alignment cache shared by atlases waits for PR3b P6, which measures how many consensus sequences em_261116 and em_261120 share.
+
+## 9. PRs 4–7 in outline (each gets a detailed plan when it starts)
 
 **PR4 Explore v2**
 - From PR2 (2026-12-07): sample metadata (D8: `--sample-metadata TSV` → a typed table on `Samples`, copied into the atlas) and the feature-column picker in the Explore list.
@@ -507,7 +784,7 @@ It depends on PR1.1. In this section "review" means [docs/reviews/transcriptome-
   - a new optional dependency group;
   - the weight licences checked first.
 
-## 9. Status
+## 10. Status
 
 | PR | Phase | State |
 |---|---|---|
@@ -541,6 +818,11 @@ It depends on PR1.1. In this section "review" means [docs/reviews/transcriptome-
 | PR2 | P5: layers, feature table, export, the verb | `sequencing.transcriptome.annotate.{layers, features, export, workflow}` and `transcriptome annotate`. Layers: `equivalent` / `contained` from `tables/cluster_edges.parquet`; `same_gene` held as a star on each gene's deepest cluster (the clique of a gene with thousands of clusters is millions of edges, and sameness is transitive); `shared_reads` from each read's runner-up through `tables/nodes.parquet`, never divided by abundance, unknown where the round did not measure runner-ups. Tested against a plain-loop oracle on a two-round fixture (the one-round fixture's lazy walk measures none). The feature table in index order with `<set>__state` / `<set>__reason` and descriptors; the hit completeness call from the best hit's coverages. The export a stage `annotation` of a new revision (`derive_atlas`, depending on `tables` and `support`), replaced by the next export with every other stage carried under its key. On em_261116 at ≥ 2 reads, without publishing (the real atlas is left as it is until P6): `equivalent` 895,413 edges, `contained` 4,803,286, `same_gene` 210,325 (19,766 genes, 16,146 with several clusters), `shared_reads` 648,063 from 7.62M reads, 98.4 % of its read-weighted rivalry within one gene; the 1,672,894-row table (32 columns, 300 MB in memory) in 11 s; peak 5.7 GB |
 | PR2 | P6: the real data, docs | em_261116 at ≥ 2 reads annotated and published as a new revision; em_261120's proteins through the cache, the overlap reused; a rerun after an injected failure (below, "PR2 P6 measurements"). One defect found: `--reference-dir` labelled the proteome by the directory's name, so the same install named by its handle and by its directory were two homology identities and the publish began recomputing every protein; the label is now the `handle` the install's `meta.toml` records (`reference_from_dir`, with a test) |
 | PR2 | Codex's review of #123 (2026-12-09) | Seven findings, all fixed, each with a test that fails on the code before. (1) The exporter read states and result rows separately, and a compaction between the two removed the batches the states named, so a hit could publish without values: readers now hold the store's lock shared (`core.locks.file_lock(shared=True)`), the exporter reads one `Store.snapshot()`, and `results()` refuses a status a compaction has made stale (`StaleStatus`). (2) `databases remove` joined the release into the path unchecked and took any `meta.toml` as ownership: a release is one plain path component, and only an install this cache made (finished stamp, `meta.toml` naming that database and release, a real directory directly under it) is removed, checked again under the release's lock. (3) The vote counted every assignment, supplementary ones included (the align's `primary_only` is off by default): non-primary alignments are dropped through `alignments/` when the align has it (else a warning), repeated assignments of one window's gene are one, a member paired with two genes is ambiguous, and `n_found + n_unmatched + n_ambiguous == n_members` is asserted (`read_vote` adapter 2). em_261116's align has one assignment per read (8,547,035 rows, 8,547,035 reads), so neither the P6 figures nor the 15-gene gap come from this. (4) A proteome's index was stamped with its label, so the same bytes under a second label met `StageConflict` and every batch failed: the index is keyed by the FASTA's SHA-256 under a new name (`…-by-content`); an index built before is left in place and built again once. (5) `--min-reads` above every cluster's depth raised `ClusterTableError` (`pc.all` of nothing is null): an empty table passes, and an unknown found fraction is reported as such. (6) Scalar and region columns were discovered from whatever the shared cache held: they come from each set's declared features (`FeatureSet.text_features` new; the batch check refuses an undeclared feature), typed and null when nothing is cached, and only in-scope proteins' rows are read. (7) `join_on_windows` raised on a null `read_id` (a null dictionary index): a null id matches nothing and is never ambiguous; with nulls on one side this is `main`'s result, checked against `main`'s join on 800 random cases; with nulls on both sides `main` counted the null as an ambiguous read and dropped the left rows, which it no longer does |
+| PR2 | merged as #123 (2026-12-09) | |
+| PR3 | detailed plan, revision 1 | drafted 2026-12-09: split into a protein and a genome half, two result shapes, cache transfer |
+| PR3 | review of revision 1 (2026-12-09) | Nine findings, all taken; the code-level ones checked first. (1) An imported InterProScan identity had no way to publication, and a local `check` would have stored refusals that later hits could not replace: publication now reads stores by identity (`--use`, class-level feature-set declarations), and an unavailable tool is an error, never `refused` (C7 amended). (2) The archive promised more than `check_batch_result` can check from stored batches: a versioned manifest, a bounded reader, each batch's input keys, the local code as trust root, per-batch resumable atomicity. (3) One `annotation` stage replaced whole would let a protein export erase genome fields and a remap leave stale categories: one owning stage per kind of result, keyed by what it depends on (the reference annotation's digest and the classifier version included). (4) The shapes could not hold a discontinuous InterProScan domain or a seed ortholog without alignment: fragments as a list, eggNOG's seed as scalars, fields mapped from captured output before the shapes are frozen. (5) Pinning `Z` leaves the c-E-value batch-dependent under hmmsearch (`domZ`): hmmscan's orientation by default. (6) Category, priming-window and split-index rules written out, with a pinned SQANTI3 as oracle. (7) `max_hits` 5 truncated the homology graph before its filters: a threshold graph, filtered before truncation. (8) `grouping/<name>` is not a valid stage name (`STAGE_NAME`, checked), and a score against a grouping's own input is agreement: `grouping-<name>`, inputs recorded, agreement and validation told apart. (9) The sensitivity sample was of clusters (95,404) rather than distinct proteins (72,290), and exhaustive mmseqs2 cannot speak for DIAMOND: distinct proteins, seeded, three arms, decision thresholds fixed in advance. Also: C1 and C7 brought into line with what PR2 shipped; Q7's cost corrected (the combined identity recomputes both targets; homology is split by target); Pfam's release (39.0 by secondary sources) and eggNOG-mapper v3's status (a pre-release with open output issues) refreshed; the program table split; `same_locus` given a bridge rule and a multi-mapper rule |
+| PR3 | detailed plan, revision 2 | 2026-12-09 (§8). The PI decided six of nine questions the same day: the three PRs in parallel, shapes frozen after the field mapping, per-batch resumable import, eggNOG-mapper 2.1.15, homology split by target with the results copied across, and no SQANTI3 (categories native, from its definitions). Open: stage ownership, InterProScan on OSC, the licensed tools |
+| PR3 | the last three decisions | 2026-12-10 (§8, "Decisions" 7–9): stage ownership as tabled; no InterProScan, so nothing leaves this machine, the transfer archive is deferred and PR3.0 is renamed *Stages and publication*; SignalP 6, DeepTMHMM and IUPred3, not DeepLoc 2.1. PR3a's phases renumbered (P4 licensed tools, P5 layers, P6 the real-data run) |
 | PR0 | 1–6 | merged as #120 (2026-12-03): five phase commits and one for Codex's five findings |
 
 ### PR2 P6 measurements (ext4, this 12-core workstation, 2026-12-09)
