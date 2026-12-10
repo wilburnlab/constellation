@@ -1,0 +1,11 @@
+## <date>
+## emapper-2.1.15
+## $PREFIX/bin/emapper.py -m diamond -i $TMP/fixture.fasta --data_dir $FIXTURES --output_dir $TMP -o fixture --cpu 1 --override
+##
+##$PREFIX/bin/diamond blastp -d '$FIXTURES/eggnog_proteins.dmnd' -q '$TMP/fixture.fasta' --threads 1 -o '$TMP/fixture.emapper.hits' --tmpdir '$TMP/emappertmp_<random>' --sensitive --iterate -e 0.001 --top 3  --outfmt 6 qseqid sseqid pident length mismatch gapopen qstart qend sstart send evalue bitscore qcovhsp scovhsp
+#qseqid	sseqid	evalue	bitscore	qstart	qend	sstart	send	pident	qcov	scov
+q4	7176.CPIJ005169-PA	1.87e-17	77.0	42	163	215	336	35.0	64.6	33.0
+q15	7176.CPIJ005169-PA	1.87e-17	77.0	42	163	215	336	35.0	64.6	33.0
+## 2 queries scanned
+## Total time (seconds): <seconds>
+## Rate: <rate>

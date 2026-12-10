@@ -33,3 +33,31 @@ identical (the help text's default thread count is masked).
 So the engine canonicalises a protein (`annotation.keys.canonical_protein`)
 before either tool sees it, and a protein with `X` or `U` is `refused` for
 disorder rather than `failed`.
+
+## `pyhmmer/<version>/` and `eggnog-mapper/<version>/` (PR3.0 P0)
+
+The tools PR3a wraps, surveyed so that the `domains` and `terms` shapes
+could be frozen from what they actually write
+([docs/plans/annotation-field-mapping.md](../../../../docs/plans/annotation-field-mapping.md)
+maps every field):
+
+- `pyhmmer/0.12.3/`: the fixture against Pfam 39.0 (gathering thresholds),
+  every field of every hit and domain, in hmmscan's orientation
+  (`outputs/hmmscan.json`, each protein alone and the batch together) and
+  in hmmsearch's with `Z` pinned (`outputs/hmmsearch.json`); and
+  `outputs/pfam-39.0-subset.hmm.gz`, the 82 models that hit the fixture
+  (Pfam is CC0), so a test runs pyhmmer without the 1.5 GB release.
+  Found: in hmmscan's orientation no field moves with the batch; in
+  hmmsearch's only `c_evalue` does. pyhmmer digitizes `X`, `U`, `*` and
+  lower case without error.
+- `eggnog-mapper/2.1.15/`: `emapper.py -h`, and its three output files for
+  its own test queries and for the fixture (DIAMOND mode), with run times,
+  paths and the date masked. Found: run inside a git repository, it takes
+  that repository's tag as its own version and writes it into every
+  header, unless run with `GIT_DIR=/dev/null` (`survey.json`,
+  `version_string`); a query can have a seed and no annotation row.
+
+Re-run with `--only pyhmmer --pfam-dir DIR` or `--only eggnog
+--emapper-prefix PREFIX --emapper-fixtures DIR --emapper-commit SHA`
+(the script's docstring).
+

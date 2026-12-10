@@ -1,0 +1,272 @@
+{
+ "tool": "eggnog-mapper",
+ "version": "2.1.15",
+ "expected_db_version": "5.0.2",
+ "conda_build": [
+  "eggnog-mapper-2.1.15-pyhdfd78af_1.json"
+ ],
+ "diamond": "diamond version 2.0.15",
+ "version_string": {
+  "inside_this_repository": "emapper-<the enclosing repository's tag> / Expected eggNOG DB version: 5.0.2 / Installed eggNOG DB version: unknown / Diamond version found: diamond version 2.0.15 / MMseqs2 version found: 16.747c6 / Compatible novel families DB version: 1.0.1",
+  "with_GIT_DIR_dev_null": "emapper-2.1.15 / Expected eggNOG DB version: 5.0.2 / Installed eggNOG DB version: unknown / Diamond version found: diamond version 2.0.15 / MMseqs2 version found: 16.747c6 / Compatible novel families DB version: 1.0.1"
+ },
+ "databases": "upstream test fixtures (eggnog.db, eggnog_proteins.dmnd) of tag v2.1.15, commit 74cec65609153afd0ffea41957f988c263907a59",
+ "databases_sha256": {
+  "eggnog.db": "8f878877e7d9b68cc9d5fa44948762599a5915e43515c066164f187d226ce9b7",
+  "eggnog_proteins.dmnd": "54f95aaecccab962f14e0f530c8aec469e7e7b6f2f0583beee886df761bd5e34",
+  "eggnog.taxa.db": "57a208bdc259d8a191aca4f69b2dc6b7001f1fef221167ce72415d31595e17dc",
+  "test_queries.fa": "dbf71fc3878b5a60e858012393fc14f06725da784463711921f9a83477916b9f"
+ },
+ "runs": {
+  "upstream": {
+   "args": [
+    "-m",
+    "diamond",
+    "-i",
+    "$FIXTURES/test_queries.fa",
+    "--data_dir",
+    "$FIXTURES",
+    "--output_dir",
+    "$TMP",
+    "-o",
+    "upstream",
+    "--cpu",
+    "1",
+    "--override"
+   ],
+   "exit": 0,
+   "stderr_tail": "\u001b[1;32mFunctional annotation of hits...\u001b[0m\n2 4.034526109695435 0.50 q/s (% mem usage: 20.40, % mem avail: 79.56)\n"
+  },
+  "fixture": {
+   "args": [
+    "-m",
+    "diamond",
+    "-i",
+    "$TMP/fixture.fasta",
+    "--data_dir",
+    "$FIXTURES",
+    "--output_dir",
+    "$TMP",
+    "-o",
+    "fixture",
+    "--cpu",
+    "1",
+    "--override"
+   ],
+   "exit": 0,
+   "stderr_tail": "\u001b[1;32mFunctional annotation of hits...\u001b[0m\n2 0.2188096046447754 9.14 q/s (% mem usage: 20.40, % mem avail: 79.57)\n"
+  }
+ },
+ "columns": {
+  "upstream.emapper.annotations": [
+   "#query",
+   "seed_ortholog",
+   "evalue",
+   "score",
+   "eggNOG_OGs",
+   "max_annot_lvl",
+   "COG_category",
+   "Description",
+   "Preferred_name",
+   "GOs",
+   "EC",
+   "KEGG_ko",
+   "KEGG_Pathway",
+   "KEGG_Module",
+   "KEGG_Reaction",
+   "KEGG_rclass",
+   "BRITE",
+   "KEGG_TC",
+   "CAZy",
+   "BiGG_Reaction",
+   "PFAMs"
+  ],
+  "upstream.emapper.seed_orthologs": [
+   "#qseqid",
+   "sseqid",
+   "evalue",
+   "bitscore",
+   "qstart",
+   "qend",
+   "sstart",
+   "send",
+   "pident",
+   "qcov",
+   "scov"
+  ],
+  "upstream.emapper.hits": [
+   "1000565.METUNv1_03812",
+   "1000565.METUNv1_03812",
+   "100",
+   "363",
+   "0",
+   "0",
+   "1",
+   "363",
+   "1",
+   "363",
+   "9.10e-262",
+   "708",
+   "100",
+   "100"
+  ],
+  "fixture.emapper.annotations": [
+   "#query",
+   "seed_ortholog",
+   "evalue",
+   "score",
+   "eggNOG_OGs",
+   "max_annot_lvl",
+   "COG_category",
+   "Description",
+   "Preferred_name",
+   "GOs",
+   "EC",
+   "KEGG_ko",
+   "KEGG_Pathway",
+   "KEGG_Module",
+   "KEGG_Reaction",
+   "KEGG_rclass",
+   "BRITE",
+   "KEGG_TC",
+   "CAZy",
+   "BiGG_Reaction",
+   "PFAMs"
+  ],
+  "fixture.emapper.seed_orthologs": [
+   "#qseqid",
+   "sseqid",
+   "evalue",
+   "bitscore",
+   "qstart",
+   "qend",
+   "sstart",
+   "send",
+   "pident",
+   "qcov",
+   "scov"
+  ],
+  "fixture.emapper.hits": [
+   "q4",
+   "7176.CPIJ005169-PA",
+   "35.0",
+   "123",
+   "78",
+   "2",
+   "42",
+   "163",
+   "215",
+   "336",
+   "1.87e-17",
+   "77.0",
+   "64.6",
+   "33.0"
+  ]
+ },
+ "fixture_sha256": "6894b3b50a5919b3d0a5c80fa792cd2f2a65186eea04f67994399b59864b3fb6",
+ "proteins": {
+  "q0": {
+   "header": "uniprot:P01326 INS2_MOUSE signal peptide (insulin-2)",
+   "length": 110,
+   "seed": false,
+   "annotated": false
+  },
+  "q1": {
+   "header": "uniprot:P07724 ALBU_MOUSE signal peptide and propeptide (albumin)",
+   "length": 608,
+   "seed": false,
+   "annotated": false
+  },
+  "q2": {
+   "header": "uniprot:P15409 OPSD_MOUSE seven transmembrane helices (rhodopsin)",
+   "length": 348,
+   "seed": false,
+   "annotated": false
+  },
+  "q3": {
+   "header": "uniprot:P0DP26 CALM1_MOUSE EF-hand domains (calmodulin-1)",
+   "length": 149,
+   "seed": false,
+   "annotated": false
+  },
+  "q4": {
+   "header": "uniprot:Q61411 RASH_MOUSE small GTPase domain (HRas)",
+   "length": 189,
+   "seed": true,
+   "annotated": false
+  },
+  "q5": {
+   "header": "uniprot:P07978 PRM2_MOUSE disordered, arginine-rich (protamine-2)",
+   "length": 107,
+   "seed": false,
+   "annotated": false
+  },
+  "q6": {
+   "header": "uniprot:P02340 P53_MOUSE disordered termini around a DNA-binding domain (p53)",
+   "length": 390,
+   "seed": false,
+   "annotated": false
+  },
+  "q7": {
+   "header": "uniprot:O55042 SYUA_MOUSE intrinsically disordered (alpha-synuclein)",
+   "length": 140,
+   "seed": false,
+   "annotated": false
+  },
+  "q8": {
+   "header": "uniprot:P11352 GPX1_MOUSE selenocysteine U (glutathione peroxidase 1)",
+   "length": 201,
+   "seed": false,
+   "annotated": false
+  },
+  "q9": {
+   "header": "em_261116:1172 most reads of a cluster with a protein, 50149 reads, 107 aa",
+   "length": 107,
+   "seed": false,
+   "annotated": false
+  },
+  "q10": {
+   "header": "em_261116:200 second most reads of a cluster with a protein, 46685 reads, 305 aa",
+   "length": 305,
+   "seed": false,
+   "annotated": false
+  },
+  "q11": {
+   "header": "em_261116:1529817 longest protein, 4 reads, 2671 aa",
+   "length": 2671,
+   "seed": false,
+   "annotated": false
+  },
+  "q12": {
+   "header": "em_261116:535 shortest protein, 1 reads, 30 aa",
+   "length": 30,
+   "seed": false,
+   "annotated": false
+  },
+  "q13": {
+   "header": "edge:x calmodulin-1 with X at position 20",
+   "length": 149,
+   "seed": false,
+   "annotated": false
+  },
+  "q14": {
+   "header": "edge:terminal_stop insulin-2 ending in *",
+   "length": 111,
+   "seed": false,
+   "annotated": false
+  },
+  "q15": {
+   "header": "edge:lowercase HRas in lower case",
+   "length": 189,
+   "seed": true,
+   "annotated": false
+  },
+  "q16": {
+   "header": "edge:length1 a single M",
+   "length": 1,
+   "seed": false,
+   "annotated": false
+  }
+ },
+ "platform": "Linux-6.18.58.1-microsoft-standard-WSL2-x86_64-with-glibc2.43"
+}
