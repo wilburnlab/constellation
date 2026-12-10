@@ -25,10 +25,25 @@ only for a ``hit``.
 
 - scalars: one value per protein and feature (``value`` float64, or ``text``);
 - regions: intervals on the canonical protein, 0-based and half-open;
-- hits: database matches, ranked from 0 (the best).
+- hits: database matches, ranked from 0 (the best);
+- domains: profile matches, one row per domain location (Pfam through
+  pyhmmer): the envelope, the alignment, the model's span and both
+  E-values, every field a property of the protein alone (each feature
+  set's descriptor says which E-value is which);
+- terms: identifiers a tool assigns a protein (GO, EC, KEGG, an eggNOG
+  orthologous group, a Pfam clan), one row per term, with the producer's
+  field it came from.
 
-Coordinates are residues of the canonical protein; fractions (identity,
-coverage) are in [0, 1].
+Coordinates are residues of the canonical protein (a domain's ``hmm_*``,
+positions of its model), 0-based and half-open, converted from each
+producer's 1-based inclusive; fractions (identity, coverage) are in [0, 1].
+
+**The column a feature set declares its features in** is ``feature`` for
+scalars and regions, ``database`` for hits and domains, and ``namespace``
+for terms (:data:`FEATURE_COLUMNS`).
+
+A store written before a shape existed has no file of it, and reads as no
+rows of it.
 """
 
 from __future__ import annotations
@@ -115,11 +130,76 @@ ANNOTATION_HIT_TABLE = pa.schema(
     ]
 )
 
+ANNOTATION_DOMAIN_TABLE = pa.schema(
+    [
+        *_KEY,
+        # The profile database (``pfam``), as the feature set declares it.
+        pa.field("database", pa.string(), nullable=False),
+        # The model, as the database writes it (``PF00036.39``, ``EF-hand_1``).
+        pa.field("accession", pa.string(), nullable=False),
+        pa.field("name", pa.string(), nullable=False),
+        pa.field("description", pa.string(), nullable=True),
+        # Order along the protein, from 0: by envelope start, then accession.
+        pa.field("rank", pa.int16(), nullable=False),
+        # The envelope: where the domain is.
+        pa.field("env_start", pa.int32(), nullable=False),
+        pa.field("env_end", pa.int32(), nullable=False),
+        # The aligned stretch inside it, and the model's positions it covers.
+        pa.field("ali_start", pa.int32(), nullable=True),
+        pa.field("ali_end", pa.int32(), nullable=True),
+        pa.field("hmm_start", pa.int32(), nullable=True),
+        pa.field("hmm_end", pa.int32(), nullable=True),
+        pa.field("model_length", pa.int32(), nullable=True),
+        # The domain's score and the composition-bias correction taken off it.
+        pa.field("bits", pa.float32(), nullable=False),
+        pa.field("bias", pa.float32(), nullable=True),
+        # Independent and conditional E-values; which the producer gives is
+        # in the feature set's descriptor, and a value it cannot give for
+        # the protein alone is null.
+        pa.field("i_evalue", pa.float64(), nullable=True),
+        pa.field("c_evalue", pa.float64(), nullable=True),
+        # The whole match of the model to the protein (all its domains).
+        pa.field("hit_bits", pa.float32(), nullable=True),
+        pa.field("hit_evalue", pa.float64(), nullable=True),
+    ]
+)
+
+ANNOTATION_TERM_TABLE = pa.schema(
+    [
+        *_KEY,
+        # ``GO``, ``EC``, ``KEGG_ko``, ``eggNOG_OG``, ``COG_category``,
+        # ``pfam_clan``, ...: as the feature set declares it.
+        pa.field("namespace", pa.string(), nullable=False),
+        # The identifier, without a prefix its namespace already says
+        # (``K06942``, not ``ko:K06942``).
+        pa.field("term", pa.string(), nullable=False),
+        # A name for it where the producer gives one (an orthologous
+        # group's level, a clan's name).
+        pa.field("label", pa.string(), nullable=True),
+        # The producer's field it came from (``KEGG_ko``, ``GOs``).
+        pa.field("source", pa.string(), nullable=False),
+        # Evidence for this term where the producer gives it per term; a
+        # filter applied to all of them is in the identity instead.
+        pa.field("evidence", pa.string(), nullable=True),
+    ]
+)
+
 #: The result tables by shape.
 RESULT_SCHEMAS = {
     "scalars": ANNOTATION_SCALAR_TABLE,
     "regions": ANNOTATION_REGION_TABLE,
     "hits": ANNOTATION_HIT_TABLE,
+    "domains": ANNOTATION_DOMAIN_TABLE,
+    "terms": ANNOTATION_TERM_TABLE,
+}
+
+#: The column of each shape a feature set's declared features name.
+FEATURE_COLUMNS = {
+    "scalars": "feature",
+    "regions": "feature",
+    "hits": "database",
+    "domains": "database",
+    "terms": "namespace",
 }
 
 
@@ -158,17 +238,22 @@ for _name, _schema in (
     ("AnnotationScalarTable", ANNOTATION_SCALAR_TABLE),
     ("AnnotationRegionTable", ANNOTATION_REGION_TABLE),
     ("AnnotationHitTable", ANNOTATION_HIT_TABLE),
+    ("AnnotationDomainTable", ANNOTATION_DOMAIN_TABLE),
+    ("AnnotationTermTable", ANNOTATION_TERM_TABLE),
 ):
     register_schema(_name, _schema)
 
 __all__ = [
+    "ANNOTATION_DOMAIN_TABLE",
     "ANNOTATION_HIT_TABLE",
     "ANNOTATION_REGION_TABLE",
     "ANNOTATION_SCALAR_TABLE",
     "ANNOTATION_STATUS_TABLE",
+    "ANNOTATION_TERM_TABLE",
     "CACHE_STATES",
     "EXPORT_STATES",
     "FAILED",
+    "FEATURE_COLUMNS",
     "HIT",
     "NOT_IN_SCOPE",
     "NO_HIT",

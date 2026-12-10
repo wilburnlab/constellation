@@ -72,7 +72,8 @@ class CacheSet:
     annotator's store, the set's name and shape, its licence, and the
     features it declares (``FeatureSet.features`` / ``text_features``; a
     scalar or region set's columns are made from these, whatever the cache
-    holds, so the table's schema depends on the request alone)."""
+    holds, so the table's schema depends on the request alone; the same
+    for a domain set's databases and a term set's namespaces)."""
 
     store: object  # annotation.store.Store
     name: str
@@ -83,7 +84,7 @@ class CacheSet:
     text_features: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
-        if self.shape in ("scalars", "regions") and not self.features:
+        if self.shape != "hits" and not self.features:
             raise ValueError(
                 f"{self.name}: a {self.shape} set needs its declared features"
             )
@@ -251,6 +252,61 @@ def _per_protein_regions(
     return out, descs
 
 
+def _per_protein_domains(
+    rows: pa.Table, features: Sequence[str]
+) -> tuple[pa.Table, list[Descriptor]]:
+    """Per database: how many domains, and their names in order along the
+    protein (every domain the cache holds: a database's own rule for
+    overlaps, such as Pfam's clans, is the annotator's to apply)."""
+    out = rows.select(_KEY).group_by(_KEY).aggregate([])
+    descs = []
+    for db in features:
+        mine = rows.filter(pc.equal(rows.column("database"), db)).sort_by(
+            [*((k, "ascending") for k in _KEY), ("rank", "ascending")]
+        )
+        agg = mine.group_by(_KEY, use_threads=False).aggregate(
+            [([], "count_all"), ("name", "list")]
+        )
+        arch = pa.array(
+            [" ".join(v) for v in agg.column("name_list").to_pylist()], pa.string()
+        )
+        agg = pa.table(
+            {
+                **{k: agg.column(k) for k in _KEY},
+                f"{db}_n": agg.column("count_all"),
+                f"{db}_architecture": arch,
+            }
+        )
+        out = out.join(agg, _KEY, join_type="left outer")
+        descs += [
+            Descriptor(f"{db}_n", "int32", "count", f"{db} domains", ""),
+            Descriptor(
+                f"{db}_architecture",
+                "string",
+                "label",
+                f"the {db} domains' names in order along the protein",
+                "",
+            ),
+        ]
+    return out, descs
+
+
+def _per_protein_terms(
+    rows: pa.Table, features: Sequence[str]
+) -> tuple[pa.Table, list[Descriptor]]:
+    """Per namespace: how many distinct terms (the terms are read through
+    the cache)."""
+    out = rows.select(_KEY).group_by(_KEY).aggregate([])
+    descs = []
+    for ns in features:
+        mine = rows.filter(pc.equal(rows.column("namespace"), ns))
+        agg = mine.group_by(_KEY).aggregate([("term", "count_distinct")])
+        agg = agg.rename_columns([*_KEY, f"{ns}_n"])
+        out = out.join(agg, _KEY, join_type="left outer")
+        descs.append(Descriptor(f"{ns}_n", "int32", "count", f"{ns} terms", ""))
+    return out, descs
+
+
 def _column(n: int, rows: np.ndarray, values: pa.Array, typ: pa.DataType) -> pa.Array:
     """``values`` placed at ``rows`` of an ``n``-row column, null elsewhere."""
     full = np.full(n, -1, np.int64)
@@ -389,8 +445,16 @@ def build_feature_table(
             per, descs = _per_protein_hits(results, coverage)
         elif cs.shape == "scalars":
             per, descs = _per_protein_scalars(results, cs.features, cs.text_features)
-        else:
+        elif cs.shape == "regions":
             per, descs = _per_protein_regions(results, cs.features)
+        elif cs.shape == "domains":
+            per, descs = _per_protein_domains(results, cs.features)
+        elif cs.shape == "terms":
+            per, descs = _per_protein_terms(results, cs.features)
+        else:
+            raise ValueError(
+                f"{cs.name}: no feature-table summary of shape {cs.shape!r}"
+            )
         on = joined.select([*_KEY, "_row", "state"]).join(
             per, _KEY, join_type="left outer"
         )
@@ -407,7 +471,10 @@ def build_feature_table(
         }
         # A region feature a hit protein lacks has no row: none of it.
         for d in descs:
-            if cs.shape == "regions" and d.kind in ("count", "length"):
+            if cs.shape in ("regions", "domains", "terms") and d.kind in (
+                "count",
+                "length",
+            ):
                 v = values[d.name]
                 hit_mask = pa.array(np.isin(np.arange(n), hit_rows))
                 values[d.name] = pc.if_else(
