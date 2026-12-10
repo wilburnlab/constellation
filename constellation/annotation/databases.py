@@ -39,6 +39,7 @@ from __future__ import annotations
 import gzip
 import json
 import os
+import re
 import shutil
 import tomllib
 from collections.abc import Callable, Mapping
@@ -60,6 +61,8 @@ __all__ = [
     "fetch",
     "installed",
     "open_database",
+    "check_release",
+    "removal_target",
     "remove",
 ]
 
@@ -225,7 +228,7 @@ def fetch(
     root = Path(root) if root is not None else databases_root()
     current = spec.current_release(timeout)
     if release is not None and release != current:
-        installed_dir = root / name / release
+        installed_dir = root / name / check_release(release)
         if is_done(installed_dir):
             return open_database(name, release, root=root)
         raise DatabaseError(
@@ -377,14 +380,58 @@ def open_database(
     return sorted(found, key=lambda db: (db.release, not db.legacy))[-1]
 
 
-def remove(name: str, release: str, *, root: Path | str | None = None) -> Path:
-    """Remove an installed release (and its derived indexes). Refuses a
-    legacy install, which belongs to the reference cache."""
+#: A release as a database names it (``2026_04``): one plain path component.
+_RELEASE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+
+
+def check_release(release: str) -> str:
+    """``release`` if it can name a release directory: one plain path
+    component, not hidden, not a legacy install's name; else DatabaseError."""
+    if (
+        not isinstance(release, str)
+        or not _RELEASE.fullmatch(release)
+        or ".." in release
+        or release.startswith("legacy-")
+    ):
+        raise DatabaseError(f"{release!r} is not a release name")
+    return release
+
+
+def removal_target(name: str, release: str, *, root: Path | str | None = None) -> Path:
+    """The directory :func:`remove` would remove: an install this cache
+    made (a finished stamp, and a ``meta.toml`` naming ``name`` and
+    ``release``), a real directory directly under ``<root>/<name>/``."""
     root = Path(root) if root is not None else databases_root()
     _spec(name)
-    directory = root / name / release
-    if not (directory / META).exists():
+    check_release(release)
+    parent = root / name
+    directory = parent / release
+    if directory.is_symlink() or not directory.is_dir():
         raise DatabaseError(f"{directory} is not a database install here")
+    if directory.resolve().parent != parent.resolve():
+        raise DatabaseError(f"{directory} is not inside {parent}")
+    if not is_done(directory) or not (directory / META).is_file():
+        raise DatabaseError(f"{directory} is not a whole database install")
+    try:
+        meta = tomllib.loads((directory / META).read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        raise DatabaseError(f"{directory}: its {META} cannot be read ({exc})") from None
+    if meta.get("name") != name or meta.get("release") != release:
+        raise DatabaseError(
+            f"{directory}: its {META} names {meta.get('name')!r} {meta.get('release')!r}, "
+            f"not {name!r} {release!r}"
+        )
+    return directory
+
+
+def remove(name: str, release: str, *, root: Path | str | None = None) -> Path:
+    """Remove an installed release (and its derived indexes): only an
+    install this cache made (:func:`removal_target`), checked again under
+    the release's lock. Never a legacy install, which belongs to the
+    reference cache."""
+    root = Path(root) if root is not None else databases_root()
+    directory = removal_target(name, release, root=root)
     with file_lock(root / name / f".{release}.lock"):
+        directory = removal_target(name, release, root=root)
         shutil.rmtree(directory)
     return directory

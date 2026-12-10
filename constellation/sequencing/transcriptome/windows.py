@@ -109,6 +109,9 @@ def join_on_windows(
     counted, since it is not a row without a match). Other join types are
     refused rather than approximated.
 
+    A row whose ``read_id`` is null names no read: it matches nothing and is
+    never counted ambiguous (a left outer join keeps it, unmatched).
+
     Non-key columns the two sides share other than ``window_start`` must be
     renamed by the caller first, as for any Arrow join.
     """
@@ -133,25 +136,34 @@ def join_on_windows(
     if pa.types.is_string(id_type):
         ids = ids.cast(pa.large_string())
     encoded = pc.dictionary_encode(ids.combine_chunks())
-    codes = encoded.indices.to_numpy(zero_copy_only=False).astype(np.int64)
+    # A null read_id names no read: it gets a code of its own, past the
+    # dictionary, that is never unknown, single or ambiguous, so its rows
+    # match nothing (an Arrow join does not match null keys) and a left
+    # outer join keeps them unmatched.
     n_ids = len(encoded.dictionary)
+    codes = (
+        pc.fill_null(encoded.indices, n_ids)
+        .to_numpy(zero_copy_only=False)
+        .astype(np.int64)
+    )
     Lc, Rc = codes[:nL], codes[nL:]
 
     # A read is decided on the window unless some row of it, on either
     # side, has no window.
     L_null = np.asarray(L.column("window_start").is_null().to_numpy(zero_copy_only=False))
     R_null = np.asarray(R.column("window_start").is_null().to_numpy(zero_copy_only=False))
-    unknown = np.zeros(n_ids, dtype=bool)
+    unknown = np.zeros(n_ids + 1, dtype=bool)
     unknown[Lc[L_null]] = True
     unknown[Rc[R_null]] = True
+    unknown[n_ids] = False
     L_unknown, R_unknown = unknown[Lc], unknown[Rc]
 
     by_window = L.filter(pa.array(~L_unknown)).join(
         R.filter(pa.array(~R_unknown)), keys=list(WINDOW_KEY), join_type="inner"
     )
 
-    count_L = np.bincount(Lc[L_unknown], minlength=n_ids)
-    count_R = np.bincount(Rc[R_unknown], minlength=n_ids)
+    count_L = np.bincount(Lc[L_unknown], minlength=n_ids + 1)
+    count_R = np.bincount(Rc[R_unknown], minlength=n_ids + 1)
     single = (count_L == 1) & (count_R == 1)
     ambiguous = (count_L > 0) & (count_R > 0) & ~single
     L_single, R_single = L_unknown & single[Lc], R_unknown & single[Rc]

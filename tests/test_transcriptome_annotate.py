@@ -367,6 +367,118 @@ def test_a_vote_of_other_reads_is_refused_with_its_accounting():
     )
 
 
+def _balanced(report):
+    return (
+        report["n_found"] + report["n_unmatched"] + report["n_ambiguous"]
+        == report["n_members"]
+    )
+
+
+@pytest.mark.parametrize("windowed", [True, False])
+def test_a_member_has_one_vote_however_many_assignments_name_its_gene(windowed):
+    # Codex, 2026-12-09: a primary and a supplementary alignment of one read
+    # window in one gene counted twice (n_found 2 of 1 member, ambiguous -1)
+    # when windowed, and made the read ambiguous when not.
+    ws = 0 if windowed else None
+    members = _members([(1, "a", ws), (1, "b", ws)])
+    assignments = pa.table(
+        {
+            "read_id": ["a", "a", "b"],
+            "gene_id": pa.array([10, 10, 10], pa.int64()),
+            "window_start": pa.array([ws, ws, ws], pa.int32()),
+        }
+    )
+    table, report = compute_read_vote(members, assignments, min_found_fraction=0)
+    row = table.to_pylist()[0]
+    assert (row["n_members"], row["n_found"], row["n_ambiguous"]) == (2, 2, 0)
+    assert row["leading_count"] == 2 and row["leading_share"] == pytest.approx(1.0)
+    assert report["found_fraction"] == 1.0 and report["n_assignments_repeated"] == 1
+    assert _balanced(report)
+
+
+@pytest.mark.parametrize("windowed", [True, False])
+def test_a_member_paired_with_two_genes_is_ambiguous_not_two_votes(windowed):
+    ws = 0 if windowed else None
+    members = _members([(1, "a", ws), (1, "b", ws)])
+    assignments = pa.table(
+        {
+            "read_id": ["a", "a", "b"],
+            "gene_id": pa.array([10, 20, 10], pa.int64()),
+            "window_start": pa.array([ws, ws, ws], pa.int32()),
+        }
+    )
+    table, report = compute_read_vote(members, assignments, min_found_fraction=0)
+    row = table.to_pylist()[0]
+    assert (row["n_members"], row["n_found"], row["n_ambiguous"]) == (2, 1, 1)
+    assert row["leading_gene_id"] == 10 and row["n_genes"] == 1
+    assert _balanced(report) and report["found_fraction"] == 0.5
+
+
+def _align_with_supplementary(tmp_path, *, with_alignments=True):
+    """An align as ``transcriptome align`` writes it: read ``a``'s primary
+    alignment in gene 10, a supplementary one in gene 20 (one window)."""
+    align = tmp_path / "align"
+    (align / "gene_assignments").mkdir(parents=True)
+    pq.write_table(
+        pa.table(
+            {
+                "alignment_id": pa.array([1, 2, 3], pa.int64()),
+                "read_id": ["a", "a", "b"],
+                "gene_id": pa.array([10, 20, 10], pa.int64()),
+                "overlap_fraction": pa.array([1.0, 1.0, 1.0], pa.float32()),
+                "window_start": pa.array([0, 0, 0], pa.int32()),
+            }
+        ),
+        align / "gene_assignments" / "part-00000.parquet",
+    )
+    if with_alignments:
+        (align / "alignments").mkdir()
+        pq.write_table(
+            pa.table(
+                {
+                    "alignment_id": pa.array([1, 2, 3], pa.int64()),
+                    "is_secondary": [False, False, False],
+                    "is_supplementary": [False, True, False],
+                }
+            ),
+            align / "alignments" / "part-00000.parquet",
+        )
+    return align
+
+
+def test_only_primary_alignments_vote(tmp_path):
+    from constellation.sequencing.transcriptome.annotate.read_vote import (
+        primary_assignments,
+    )
+
+    align = _align_with_supplementary(tmp_path)
+    assignments = pq.read_table(align / "gene_assignments")
+    kept, primary = primary_assignments(assignments, align / "alignments")
+    assert primary["n_dropped"] == 1 and primary["filtered_by"]
+    assert "alignment_id" not in kept.column_names
+    members = _members([(1, "a", 0), (1, "b", 0)])
+    table, report = compute_read_vote(members, kept, min_found_fraction=0)
+    row = table.to_pylist()[0]
+    assert (row["n_found"], row["n_ambiguous"], row["n_genes"]) == (2, 0, 1)
+    assert row["leading_gene_id"] == 10 and _balanced(report)
+
+
+def test_an_align_without_alignments_cannot_filter_and_says_so(tmp_path):
+    from constellation.sequencing.transcriptome.annotate.read_vote import (
+        primary_assignments,
+    )
+
+    align = _align_with_supplementary(tmp_path, with_alignments=False)
+    assignments = pq.read_table(align / "gene_assignments")
+    kept, primary = primary_assignments(assignments, align / "alignments")
+    assert primary["filtered_by"] is None and "alignments/" in primary["reason"]
+    # Unfiltered, the read with genes 10 and 20 is ambiguous: no second vote.
+    members = _members([(1, "a", 0), (1, "b", 0)])
+    table, report = compute_read_vote(members, kept, min_found_fraction=0)
+    row = table.to_pylist()[0]
+    assert (row["n_found"], row["n_ambiguous"]) == (1, 1) and _balanced(report)
+
+
 def test_gene_names_come_from_gene_features():
     features = pa.table(
         {
@@ -818,6 +930,70 @@ class Motif:
         return BatchResult(status, results)
 
 
+def test_a_compaction_during_the_export_leaves_no_hit_without_values(
+    atlas, tmp_path, monkeypatch
+):
+    # Codex, 2026-12-09: the exporter read states, then rows; a compaction
+    # between the two removed the batches the states named, and the table
+    # published hit states with null values.
+    import threading
+    import time
+
+    import pyarrow.compute as pc
+
+    from constellation.annotation import store as store_mod
+    from constellation.annotation.run import annotate
+    from constellation.annotation.store import Store
+    from constellation.sequencing.transcriptome.annotate.features import (
+        CacheSet,
+        build_feature_table,
+    )
+    from constellation.sequencing.transcriptome.atlas.read import atlas_sequences
+
+    ids = atlas.index.column("cluster_id").to_pylist()
+    proteins = [
+        p for p in atlas_sequences(atlas, ids).column("protein").to_pylist() if p
+    ]
+    motif = Motif()
+    cache = tmp_path / "cache"
+    annotate(proteins, [motif], cache_root=cache, batch_size=2)
+    store = Store(cache, motif.identity())
+    assert len(store.batch_ids()) > 1
+    real = store_mod.Store._dataset
+    started = []
+
+    def read_then_compact(self, ids_, filename, schema):
+        out = real(self, ids_, filename, schema)
+        if filename == store_mod.STATUS_FILE and not started:
+            started.append(
+                threading.Thread(target=Store(cache, motif.identity()).compact)
+            )
+            started[0].start()
+            time.sleep(0.5)
+        return out
+
+    monkeypatch.setattr(store_mod.Store, "_dataset", read_then_compact)
+    ft = build_feature_table(
+        atlas,
+        min_reads=1,
+        cache_sets=[
+            CacheSet.of(store, fs, "toy") for fs in motif.capabilities.feature_sets
+        ],
+    )
+    monkeypatch.setattr(store_mod.Store, "_dataset", real)
+    started[0].join(10)
+    t = ft.table
+    hit = pc.equal(t.column("motif.k__state"), "hit")
+    assert pc.sum(hit).as_py() > 0
+    assert t.column("motif.k__n_k").filter(hit).null_count == 0
+    assert (
+        t.column("motif.db__target")
+        .filter(pc.equal(t.column("motif.db__state"), "hit"))
+        .null_count
+        == 0
+    )
+
+
 def test_the_feature_table_projects_the_cache_onto_every_cluster(atlas, tmp_path):
     import re
 
@@ -851,8 +1027,7 @@ def test_the_feature_table_projects_the_cache_onto_every_cluster(atlas, tmp_path
         min_reads=min_reads,
         cluster_sets=[orf],
         cache_sets=[
-            CacheSet(store, fs.name, fs.shape, "toy")
-            for fs in motif.capabilities.feature_sets
+            CacheSet.of(store, fs, "toy") for fs in motif.capabilities.feature_sets
         ],
     )
     t = ft.table
@@ -1087,3 +1262,108 @@ def test_a_reference_directory_is_labelled_by_the_handle_its_meta_records(
     assert reference_from_dir(bare).label == "bare"
     (bare / "meta.toml").write_text("schema_version = 99\n")
     assert reference_from_dir(bare).label == "bare"
+
+
+def test_an_empty_selection_publishes_every_set_out_of_scope(atlas, tmp_path, capsys):
+    # Codex, 2026-12-09: --min-reads above every cluster's depth raised
+    # ClusterTableError (pc.all of nothing is null) and then formatted an
+    # undefined found fraction as a percentage.
+    import shutil
+
+    from constellation.cli.__main__ import main
+    from constellation.sequencing.transcriptome.annotate.export import read_features
+    from constellation.sequencing.transcriptome.atlas.read import open_atlas
+
+    copy = tmp_path / "atlas"
+    shutil.copytree(Path(atlas.atlas_dir), copy, symlinks=True)
+    before = open_atlas(copy)
+    deepest = max(before.index.column("n_reads").to_pylist())
+    align = _fake_align(before, tmp_path)
+    code = main(
+        [
+            "transcriptome", "annotate", "--atlas", str(copy),
+            "--annotators", "orf_features,read_vote", "--align-dir", str(align),
+            "--min-reads", str(deepest + 1), "--cache-dir", str(tmp_path / "cache"),
+        ]
+    )  # fmt: skip
+    out = capsys.readouterr()
+    assert code == 0, out.err
+    after = open_atlas(copy)
+    assert after.revision != before.revision
+    ft = read_features(after)
+    assert ft.num_rows == after.index.num_rows
+    for name in ("orf", "read_vote"):
+        assert set(ft.column(f"{name}__state").to_pylist()) == {"not_in_scope"}
+    assert "read_vote__leading_gene_id" in ft.column_names
+
+
+def test_the_feature_table_schema_depends_on_the_request_alone(atlas, tmp_path):
+    # Codex, 2026-12-09: columns were discovered from whatever the shared
+    # cache held, so an unrelated protein cached by another run added one,
+    # and an empty or all-refused scope lost the set's own columns.
+    from constellation.annotation.run import annotate
+    from constellation.annotation.store import Store
+    from constellation.sequencing.transcriptome.annotate.features import (
+        CacheSet,
+        build_feature_table,
+    )
+    from constellation.sequencing.transcriptome.atlas.read import atlas_sequences
+
+    ids = atlas.index.column("cluster_id").to_pylist()
+    proteins = [
+        p for p in atlas_sequences(atlas, ids).column("protein").to_pylist() if p
+    ]
+    deepest = max(atlas.index.column("n_reads").to_pylist())
+
+    class Wider(Motif):
+        """Motif, writing one more scalar for proteins it alone sees."""
+
+        def __init__(self):
+            super().__init__()
+            from constellation.annotation.base import Capabilities, FeatureSet
+
+            self.capabilities = Capabilities(
+                feature_sets=(
+                    FeatureSet("motif.k", "scalars", ("n_k", "rare")),
+                    FeatureSet("motif.kk", "regions", ("kk",)),
+                    FeatureSet("motif.db", "hits", ("toy@1",)),
+                )
+            )
+
+        def run(self, batch, work_dir):
+            res = super().run(batch, work_dir)
+            from constellation.annotation.base import BatchResult
+
+            scal = res.results["scalars"]
+            unrelated = [i for i, s in enumerate(batch.sequences) if s == "MWWKKWW"]
+            if unrelated:
+                extra = scal.slice(unrelated[0], 1)
+                extra = extra.set_column(
+                    extra.column_names.index("feature"), "feature", pa.array(["rare"])
+                ).cast(scal.schema)
+                scal = pa.concat_tables([scal, extra])
+            return BatchResult(res.status, {**res.results, "scalars": scal})
+
+    def table(cache, min_reads):
+        motif = Wider()
+        store = Store(cache, motif.identity())
+        return build_feature_table(
+            atlas,
+            min_reads=min_reads,
+            cache_sets=[
+                CacheSet.of(store, fs, "toy") for fs in motif.capabilities.feature_sets
+            ],
+        ).table
+
+    cold, warm = tmp_path / "cold", tmp_path / "warm"
+    annotate(proteins, [Wider()], cache_root=cold)
+    rep = annotate(proteins + ["MWWKKWW"], [Wider()], cache_root=warm)
+    assert not rep["motif"].failed_batches
+    assert table(cold, 1).schema == table(warm, 1).schema
+    assert table(cold, 1).equals(table(warm, 1))
+    # Nothing in scope, and a cold cache: the declared columns, typed, null.
+    empty = table(tmp_path / "nothing", deepest + 1)
+    assert empty.schema == table(warm, 1).schema
+    assert {"motif.k__rare", "motif.kk__kk_n", "motif.db__target"} <= set(
+        empty.column_names
+    )

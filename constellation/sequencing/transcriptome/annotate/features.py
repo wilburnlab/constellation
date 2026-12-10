@@ -69,13 +69,37 @@ class FeatureTable:
 @dataclass(frozen=True)
 class CacheSet:
     """A sequence-keyed feature set to read from the shared cache: the
-    annotator's store, the set's name and shape, and its licence."""
+    annotator's store, the set's name and shape, its licence, and the
+    features it declares (``FeatureSet.features`` / ``text_features``; a
+    scalar or region set's columns are made from these, whatever the cache
+    holds, so the table's schema depends on the request alone)."""
 
     store: object  # annotation.store.Store
     name: str
     shape: str
     source: str
     licence: str = "see source"
+    features: tuple[str, ...] = ()
+    text_features: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if self.shape in ("scalars", "regions") and not self.features:
+            raise ValueError(
+                f"{self.name}: a {self.shape} set needs its declared features"
+            )
+
+    @classmethod
+    def of(cls, store, feature_set, source: str, licence: str = "see source"):
+        """The set an annotator declares (an ``annotation.base.FeatureSet``)."""
+        return cls(
+            store,
+            feature_set.name,
+            feature_set.shape,
+            source,
+            licence,
+            tuple(feature_set.features),
+            tuple(feature_set.text_features),
+        )
 
 
 def cluster_keys(atlas, cluster_ids: np.ndarray) -> pa.Table:
@@ -175,14 +199,14 @@ def _per_protein_hits(
 
 
 def _per_protein_scalars(
-    rows: pa.Table, features: Sequence[str]
+    rows: pa.Table, features: Sequence[str], text_features: Sequence[str] = ()
 ) -> tuple[pa.Table, list[Descriptor]]:
     keys = rows.select(_KEY).group_by(_KEY).aggregate([])
     out = keys
     descs = []
     for feat in features:
         mine = rows.filter(pc.equal(rows.column("feature"), feat))
-        is_text = mine.column("text").null_count < mine.num_rows
+        is_text = feat in text_features
         col = "text" if is_text else "value"
         part = mine.select([*_KEY, col]).rename_columns([*_KEY, feat])
         out = out.join(part, _KEY, join_type="left outer")
@@ -319,12 +343,24 @@ def build_feature_table(
         keys = cluster_keys(atlas, ids[in_scope & has_protein])
         k_rows = keys.column("row").to_numpy()
         k_table = keys.select(_KEY).append_column("_row", pa.array(k_rows))
-    statuses: dict[int, pa.Table] = {}
+        # Each protein in scope once (clusters may share one), to keep only
+        # its rows of the shared cache.
+        scope_keys = keys.select(_KEY).group_by(_KEY).aggregate([])
+        scope_keys = scope_keys.append_column(
+            "_in", pa.array(np.ones(scope_keys.num_rows, bool))
+        )
+    # One snapshot per store: its states and the rows of every shape asked
+    # of it, read together (a compaction between two reads would leave hit
+    # states without their rows).
+    snapshots: dict[int, object] = {}
     for cs in cache_sets:
         sid = id(cs.store)
-        if sid not in statuses:
-            statuses[sid] = cs.store.status()
-        status = statuses[sid]
+        if sid not in snapshots:
+            shapes = sorted({c.shape for c in cache_sets if c.store is cs.store})
+            snapshots[sid] = cs.store.snapshot(shapes)
+    for cs in cache_sets:
+        snap = snapshots[id(cs.store)]
+        status = snap.status
         mine = status.filter(pc.equal(status.column("feature_set"), cs.name)).select(
             [*_KEY, "state", "reason"]
         )
@@ -341,16 +377,20 @@ def build_feature_table(
         state[rows] = st
         reason[rows] = rs
 
-        hits_state = cs.store.results(cs.shape, status=status)
-        results = hits_state.filter(pc.equal(hits_state.column("feature_set"), cs.name))
+        cached = snap.results[cs.shape]
+        results = cached.filter(pc.equal(cached.column("feature_set"), cs.name))
+        # Only the proteins in scope: the cache is shared with other runs.
+        results = (
+            results.join(scope_keys, _KEY, join_type="inner")
+            .drop_columns(["_in"])
+            .select(results.column_names)
+        )
         if cs.shape == "hits":
             per, descs = _per_protein_hits(results, coverage)
         elif cs.shape == "scalars":
-            feats = sorted(set(results.column("feature").to_pylist()))
-            per, descs = _per_protein_scalars(results, feats)
+            per, descs = _per_protein_scalars(results, cs.features, cs.text_features)
         else:
-            feats = sorted(set(results.column("feature").to_pylist()))
-            per, descs = _per_protein_regions(results, feats)
+            per, descs = _per_protein_regions(results, cs.features)
         on = joined.select([*_KEY, "_row", "state"]).join(
             per, _KEY, join_type="left outer"
         )

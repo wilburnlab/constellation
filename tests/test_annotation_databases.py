@@ -166,6 +166,61 @@ def test_remove_takes_one_release(served):
     assert not db.dir.exists() and dbm.installed("swissprot") == []
 
 
+@pytest.mark.parametrize(
+    "release",
+    ["..", "../..", "a/b", "/abs", ".hidden", "legacy-2025_04", "", "x/../y", "2026_05/"],
+)
+def test_remove_refuses_a_release_that_is_not_one_path_component(served, release):
+    # Codex, 2026-12-09: the release was joined into the path unchecked, and
+    # meta.toml (which reference installs also have) taken as ownership.
+    with pytest.raises(DatabaseError):
+        dbm.remove("swissprot", release)
+
+
+def test_remove_never_leaves_the_cache(served, tmp_path):
+    # A reference install outside the cache, with a meta.toml of its own,
+    # reached through the database's directory by '..'.
+    outside = served["root"] / "victim"
+    outside.mkdir(parents=True)
+    (outside / "meta.toml").write_text('handle = "mus_musculus@x"\n')
+    (outside / "protein.faa").write_bytes(FASTA)
+    (served["root"] / "swissprot").mkdir(parents=True)
+    with pytest.raises(DatabaseError):
+        dbm.remove("swissprot", "../victim")
+    assert (outside / "protein.faa").exists()
+    # A link inside the cache pointing out of it is not an install either.
+    (served["root"] / "swissprot" / "2026_06").symlink_to(outside)
+    with pytest.raises(DatabaseError):
+        dbm.remove("swissprot", "2026_06")
+    assert (outside / "protein.faa").exists()
+
+
+def test_remove_takes_only_an_install_its_meta_names(served):
+    db = dbm.fetch("swissprot")
+    # The same directory under another release's name: not that release.
+    other = db.dir.parent / "2026_07"
+    db.dir.rename(other)
+    with pytest.raises(DatabaseError, match="names"):
+        dbm.remove("swissprot", "2026_07")
+    assert other.exists()
+    # Unstamped (an interrupted build left in place): refused.
+    other.rename(db.dir)
+    (db.dir / "_SUCCESS").unlink()
+    with pytest.raises(DatabaseError, match="whole"):
+        dbm.remove("swissprot", "2026_05")
+    assert db.dir.exists()
+
+
+def test_the_remove_verb_refuses_before_it_asks(served, capsys, monkeypatch):
+    from constellation.cli.__main__ import main
+
+    asked = []
+    monkeypatch.setattr("builtins.input", lambda *_: asked.append(1) or "y")
+    rc = main(["databases", "remove", "swissprot", "--release", "../x"])
+    assert rc == 2 and not asked
+    assert "not a release name" in capsys.readouterr().err
+
+
 def test_an_unmarked_directory_blocks_a_fetch(served):
     (served["root"] / "swissprot" / "2026_05").mkdir(parents=True)
     with pytest.raises(StageConflict):

@@ -9,6 +9,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pyarrow as pa
+import pyarrow.compute as pc
 import pytest
 
 from constellation.annotation import store as store_mod
@@ -53,7 +54,9 @@ class Lysine:
         self.capabilities = Capabilities(
             feature_sets=(
                 FeatureSet("lysine.fraction", "scalars", ("fraction_k",)),
-                FeatureSet("lysine.count", "scalars", ("count_k",)),
+                FeatureSet(
+                    "lysine.count", "scalars", ("count_k",), text_features=("count_k",)
+                ),
             ),
             alphabet=STANDARD_RESIDUES,
             min_length=3,
@@ -241,6 +244,55 @@ def test_compaction_is_invisible_to_a_reader(tmp_path):
     )
     assert before == after
     assert st.compact() is None  # one batch: nothing to do
+
+
+def test_a_status_read_before_a_compaction_is_refused_not_emptied(tmp_path):
+    # Codex, 2026-12-09: results(status=<read before a compaction>) skipped
+    # the removed batches and returned no rows for hit states.
+    from constellation.annotation.store import StaleStatus
+
+    a = Lysine()
+    st = Store(tmp_path, a.identity())
+    for i, seqs in enumerate((["MKKV", "MAAV"], ["MKAV"])):
+        st.commit(f"b{i}", _result(a, seqs), now=T0 + timedelta(seconds=i))
+    status = st.status()
+    st.compact()
+    with pytest.raises(StaleStatus):
+        st.results("scalars", status=status)
+
+
+def test_a_snapshot_is_whole_while_a_compaction_waits(tmp_path, monkeypatch):
+    # The exporter's read: states and rows in one snapshot. A compaction
+    # begun between its two reads waits for it, and every hit has its rows.
+    import threading
+    import time
+
+    a = Lysine()
+    st = Store(tmp_path, a.identity())
+    for i, seqs in enumerate((["MKKV", "MAAV"], ["MKAV"], ["MWWW", "MKWK"])):
+        st.commit(f"b{i}", _result(a, seqs), now=T0 + timedelta(seconds=i))
+    real = Store._status
+    threads = []
+
+    def status_then_compact(self, **kw):
+        out = real(self, **kw)
+        if not threads:
+            other = Store(tmp_path, a.identity())
+            threads.append(threading.Thread(target=other.compact))
+            threads[0].start()
+            time.sleep(0.3)  # the compaction is now waiting on the lock
+        return out
+
+    monkeypatch.setattr(Store, "_status", status_then_compact)
+    snap = st.snapshot(["scalars"])
+    monkeypatch.setattr(Store, "_status", real)
+    threads[0].join(10)
+    hits = snap.status.filter(pc.equal(snap.status.column("state"), HIT))
+    rows = snap.results["scalars"]
+    want = {(r["content_id"], r["feature_set"]) for r in hits.to_pylist()}
+    have = {(r["content_id"], r["feature_set"]) for r in rows.to_pylist()}
+    assert want and want == have
+    assert len(st.batch_ids()) == 1  # the compaction ran, after the snapshot
 
 
 def test_compaction_interrupted_before_removal_counts_nothing_twice(

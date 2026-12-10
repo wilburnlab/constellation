@@ -108,12 +108,15 @@ class FeatureSet:
     """One feature set an annotator computes: its name (unique across
     annotators, e.g. ``homology.swissprot``), the result table it writes,
     and the features in it (``feature`` of a scalar or region row; a hit
-    row's ``database``)."""
+    row's ``database``). The features declared are every feature its rows
+    may name, and what a reader makes columns of whether or not any row has
+    them; ``text_features`` are the scalars held as ``text``, not ``value``."""
 
     name: str
     shape: Shape
     features: tuple[str, ...]
     description: str = ""
+    text_features: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if self.shape not in RESULT_SCHEMAS:
@@ -122,6 +125,16 @@ class FeatureSet:
             )
         if not self.name or not self.features:
             raise ValueError("a feature set needs a name and at least one feature")
+        if len(set(self.features)) != len(self.features):
+            raise ValueError(f"feature set {self.name}: a feature is named twice")
+        if not set(self.text_features) <= set(self.features):
+            raise ValueError(
+                f"feature set {self.name}: text features not among its features"
+            )
+        if self.text_features and self.shape != "scalars":
+            raise ValueError(
+                f"feature set {self.name}: only scalars hold text features"
+            )
 
 
 @dataclass(frozen=True)
@@ -323,6 +336,29 @@ def _pairs(table: pa.Table) -> pa.Table:
     return table.select([*_KEY, "feature_set"])
 
 
+def _check_features(name: str, fs: FeatureSet, table: pa.Table) -> None:
+    """Rows of ``fs`` name only its declared features, and a scalar is held
+    as text exactly when it is declared a text feature."""
+    mine = table.filter(pc.equal(table.column("feature_set"), fs.name))
+    feats = mine.column("feature")
+    undeclared = pc.invert(pc.is_in(feats, pa.array(list(fs.features), pa.string())))
+    if feats.null_count or pc.any(undeclared).as_py():
+        bad = sorted(set(feats.filter(undeclared).to_pylist()) - {None})
+        raise AnnotatorContractError(
+            f"{name}: {fs.name} rows of undeclared features {bad}"
+        )
+    if fs.shape == "scalars" and mine.num_rows:
+        is_text = pc.is_in(feats, pa.array(list(fs.text_features), pa.string()))
+        wrong = pc.or_(
+            pc.and_(is_text, pc.is_null(mine.column("text"))),
+            pc.and_(pc.invert(is_text), pc.is_valid(mine.column("text"))),
+        )
+        if pc.any(wrong).as_py():
+            raise AnnotatorContractError(
+                f"{name}: {fs.name} holds a text feature as a value or the reverse"
+            )
+
+
 def check_batch_result(
     annotator: Annotator, batch: Batch, result: BatchResult
 ) -> BatchResult:
@@ -406,10 +442,13 @@ def check_batch_result(
                 raise AnnotatorContractError(
                     f"{name}: {shape} rows of undeclared feature set {s!r}"
                 )
-            if caps.feature_set(s).shape != shape:
+            fs = caps.feature_set(s)
+            if fs.shape != shape:
                 raise AnnotatorContractError(
-                    f"{name}: feature set {s} is {caps.feature_set(s).shape}, not {shape}"
+                    f"{name}: feature set {s} is {fs.shape}, not {shape}"
                 )
+            if shape in ("scalars", "regions"):
+                _check_features(name, fs, table)
         if table.num_rows:
             on = table.select([*_KEY, "feature_set"]).join(
                 hits, [*_KEY, "feature_set"], join_type="left outer"

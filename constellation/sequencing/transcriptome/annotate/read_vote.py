@@ -3,8 +3,14 @@
 The atlas's member reads (every read of the cluster: its own node's, those
 the final merge absorbed and those the closing fold folded in) joined to a
 genome-guided ``transcriptome align`` of the same reads, through its
-``gene_assignments/`` (one row per primary alignment the align's filters
-kept and its overlap step assigned to a gene). The join is
+``gene_assignments/`` (one row per alignment the align's filters kept and
+its overlap step assigned to a gene: supplementary ones too, since the
+align's ``primary_only`` filter is off by default). Only primary alignments
+vote: those the align's ``alignments/`` marks secondary or supplementary
+are dropped by ``alignment_id`` before the join (an align copied without
+``alignments/`` cannot be filtered, and the report says so). Assignments
+repeating a read window's gene are one; a member still paired with two
+genes is ambiguous, never two votes. The join is
 :func:`~constellation.sequencing.transcriptome.windows.join_on_windows`: on
 ``(read_id, window_start)`` where both sides name the window, on
 ``read_id`` alone where a read has exactly one row on each side, and not
@@ -44,10 +50,12 @@ from constellation.sequencing.transcriptome.annotate.base import (
 from constellation.sequencing.transcriptome.windows import join_on_windows
 
 FEATURE_SET = "read_vote"
-ADAPTER_VERSION = 1
+ADAPTER_VERSION = 2
 
 #: Below this fraction of members found, the vote is refused.
 DEFAULT_MIN_FOUND_FRACTION = 0.5
+
+_MEMBER = "__read_vote_member"
 
 _SOURCE = "atlas members joined to the align's gene_assignments"
 _GENES = "the reference annotation's gene features"
@@ -198,17 +206,26 @@ def compute_read_vote(
     row per member window) against ``assignments`` (``read_id, gene_id[,
     window_start]``), with names from ``genes`` (:func:`gene_names`).
 
+    Each member has at most one vote: assignments repeating a read
+    window's gene count once, and a member the join pairs with two genes is
+    ambiguous. ``n_found + n_unmatched + n_ambiguous == n_members``.
+
     Returns the feature table (one row per cluster of ``members``) and the
     join's accounting; raises :class:`ReadVoteRefused` below
     ``min_found_fraction``."""
-    left_cols = ["cluster_id", "read_id"] + (
-        ["window_start"] if "window_start" in members.column_names else []
-    )
+    has_ws = "window_start" in members.column_names
+    left_cols = ["cluster_id", "read_id"] + (["window_start"] if has_ws else [])
     right_cols = ["read_id", "gene_id"] + (
         ["window_start"] if "window_start" in assignments.column_names else []
     )
-    left = members.select(left_cols)
+    left = members.select(left_cols).append_column(
+        _MEMBER, pa.array(np.arange(members.num_rows, dtype=np.int64))
+    )
     right = assignments.select(right_cols)
+    n_assignments = right.num_rows
+    # A gene repeated for one read window (a primary and a supplementary
+    # alignment in one gene, say) is one assignment.
+    right = right.group_by(right_cols, use_threads=False).aggregate([])
     join = join_on_windows(left, right, join_type="left outer")
     t = join.table
 
@@ -221,13 +238,35 @@ def compute_read_vote(
             return np.zeros(m, np.int64)
         return np.bincount(np.searchsorted(clusters, ids), minlength=m)
 
-    j_cid = t.column("cluster_id").to_numpy()
+    # Per member: the rows the join gave it and the distinct genes on them.
+    j_member = t.column(_MEMBER).to_numpy()
     j_gene = t.column("gene_id")
-    found = np.asarray(j_gene.is_valid().to_numpy(zero_copy_only=False))
-    n_rows = per_cluster(j_cid)
-    n_found = per_cluster(j_cid[found])
-    n_unmatched = n_rows - n_found
-    n_ambiguous = n_members - n_rows
+    valid = np.asarray(j_gene.is_valid().to_numpy(zero_copy_only=False))
+    gene_v = j_gene.fill_null(-1).to_numpy()
+    nm = members.num_rows
+    rows_of = np.bincount(j_member, minlength=nm)
+    pairs = np.unique(
+        np.stack([j_member[valid], gene_v[valid]], axis=1).reshape(-1, 2), axis=0
+    )
+    genes_of = (
+        np.bincount(pairs[:, 0], minlength=nm) if pairs.size else np.zeros(nm, np.int64)
+    )
+    one = genes_of == 1
+    member_gene = np.full(nm, -1, np.int64)
+    if pairs.size:
+        single_pairs = pairs[one[pairs[:, 0]]]
+        member_gene[single_pairs[:, 0]] = single_pairs[:, 1]
+    conflicting = genes_of > 1
+    joined = rows_of > 0
+    unmatched = joined & (genes_of == 0)
+    ambiguous = ~joined | conflicting
+
+    member_cid = cid_all
+    n_found = per_cluster(member_cid[one])
+    n_unmatched = per_cluster(member_cid[unmatched])
+    n_ambiguous = per_cluster(member_cid[ambiguous])
+    if not np.array_equal(n_found + n_unmatched + n_ambiguous, n_members):
+        raise AssertionError("read_vote: the members' accounting does not balance")
 
     total = int(n_members.sum())
     total_found = int(n_found.sum())
@@ -236,6 +275,9 @@ def compute_read_vote(
         "n_found": total_found,
         "n_unmatched": int(n_unmatched.sum()),
         "n_ambiguous": int(n_ambiguous.sum()),
+        "n_conflicting": int(conflicting.sum()),
+        "n_assignments": int(n_assignments),
+        "n_assignments_repeated": int(n_assignments - right.num_rows),
         "n_by_window": int(join.n_by_window),
         "n_by_read_id": int(join.n_by_read_id),
         "n_left_ambiguous": int(join.n_left_ambiguous),
@@ -256,7 +298,10 @@ def compute_read_vote(
     # ties to the lower gene id.
     votes = (
         pa.table(
-            {"cluster_id": j_cid[found], "gene_id": j_gene.filter(pa.array(found))}
+            {
+                "cluster_id": pa.array(member_cid[one], pa.int64()),
+                "gene_id": pa.array(member_gene[one], pa.int64()),
+            }
         )
         .group_by(["cluster_id", "gene_id"])
         .aggregate([([], "count_all")])
@@ -338,6 +383,50 @@ def compute_read_vote(
     return table, report
 
 
+def primary_assignments(
+    assignments: pa.Table, alignments_dir: Path
+) -> tuple[pa.Table, dict]:
+    """``assignments`` less those of alignments ``alignments_dir`` (an
+    align's ``alignments/``) marks secondary or supplementary, joined by
+    ``alignment_id``; and what was done. Unfiltered, with the reason, where
+    either side lacks what the filter needs."""
+    n = assignments.num_rows
+    if "alignment_id" not in assignments.column_names:
+        return assignments, {
+            "filtered_by": None,
+            "reason": "its gene_assignments carry no alignment_id",
+            "n_dropped": 0,
+        }
+    if not alignments_dir.is_dir():
+        return assignments.drop_columns(["alignment_id"]), {
+            "filtered_by": None,
+            "reason": f"no {alignments_dir.name}/ beside its gene_assignments",
+            "n_dropped": 0,
+        }
+    al = ds.dataset(alignments_dir)
+    need = {"alignment_id", "is_secondary", "is_supplementary"}
+    if not need <= set(al.schema.names):
+        return assignments.drop_columns(["alignment_id"]), {
+            "filtered_by": None,
+            "reason": f"its {alignments_dir.name}/ lacks {sorted(need - set(al.schema.names))}",
+            "n_dropped": 0,
+        }
+    # Only the non-primary ids are read: a small set beside every alignment.
+    other = al.to_table(
+        columns=["alignment_id"],
+        filter=pc.field("is_secondary") | pc.field("is_supplementary"),
+    ).column("alignment_id")
+    drop = pc.is_in(
+        assignments.column("alignment_id"), value_set=other.combine_chunks()
+    )
+    out = assignments.filter(pc.invert(drop)).drop_columns(["alignment_id"])
+    return out, {
+        "filtered_by": str(alignments_dir),
+        "reason": None,
+        "n_dropped": n - out.num_rows,
+    }
+
+
 def _same_dir(a: str | None, b: str | None) -> bool:
     if not a or not b:
         return True
@@ -391,13 +480,24 @@ def read_vote(
         )
     dataset = ds.dataset(ga)
     want = [
-        c for c in ("read_id", "gene_id", "window_start") if c in dataset.schema.names
+        c
+        for c in ("alignment_id", "read_id", "gene_id", "window_start")
+        if c in dataset.schema.names
     ]
     assignments = dataset.to_table(columns=want)
+    assignments, primary = primary_assignments(assignments, align_dir / "alignments")
+    if primary["filtered_by"] is None:
+        warnings.warn(
+            f"{align_dir}: {primary['reason']}; supplementary alignments, if any, "
+            "vote beside primary ones (a read window paired with two genes is "
+            "counted ambiguous)",
+            stacklevel=2,
+        )
     genes = gene_names(pq.read_table(features)) if features else None
     table, report = compute_read_vote(
         members, assignments, genes=genes, min_found_fraction=min_found_fraction
     )
+    report["primary"] = primary
     if cluster_ids is not None:
         # A cluster asked for with no member in the store is not silently dropped.
         missing = np.setdiff1d(
@@ -435,5 +535,6 @@ __all__ = [
     "compute_read_vote",
     "gene_names",
     "identity",
+    "primary_assignments",
     "read_vote",
 ]

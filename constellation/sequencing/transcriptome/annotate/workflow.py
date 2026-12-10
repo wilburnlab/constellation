@@ -257,9 +257,9 @@ def annotate_atlas(
         )
         cluster_sets.append(vote)
         timings["read_vote"] = time.monotonic() - t0
-        say(
-            f"read_vote: {vote.report['found_fraction']:.1%} of members found; {vote.state_counts()}"
-        )
+        frac = vote.report["found_fraction"]
+        found = "an unknown share" if frac is None else f"{frac:.1%}"
+        say(f"read_vote: {found} of members found; {vote.state_counts()}")
 
     # Layers.
     t0 = time.monotonic()
@@ -274,10 +274,9 @@ def annotate_atlas(
     # The feature table, and the export.
     t0 = time.monotonic()
     cache_sets = [
-        CacheSet(
+        CacheSet.of(
             Store(root, a.identity()),
-            fs.name,
-            fs.shape,
+            fs,
             fs.description or a.name,
             licences.get(fs.name, "see source"),
         )

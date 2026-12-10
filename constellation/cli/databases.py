@@ -162,9 +162,17 @@ def _cmd_index(args: argparse.Namespace) -> int:
 
 
 def _cmd_remove(args: argparse.Namespace) -> int:
-    from constellation.annotation.databases import DatabaseError, databases_root, remove
+    from constellation.annotation.databases import (
+        DatabaseError,
+        removal_target,
+        remove,
+    )
 
-    target = databases_root() / args.name / args.release
+    try:
+        target = removal_target(args.name, args.release)
+    except DatabaseError as exc:
+        _say(f"error: {exc}")
+        return 2
     if not args.yes:
         reply = input(f"remove {target} and its derived indexes? [y/N] ")
         if reply.strip().lower() not in ("y", "yes"):

@@ -24,7 +24,11 @@ next commit clears, and its proteins are retried.
 **Reading.** The union of the batches (as one ``pa.dataset``), less those a
 compaction replaced; per (protein, feature set) a terminal state wins over
 ``failed``, then the latest. Result rows are those of the chosen ``hit``'s
-own batch.
+own batch. A reader holds the lock shared, so no commit or compaction
+changes the batches while it reads; states and results read together come
+from one :meth:`Store.snapshot` (a compaction between two separate reads
+removes the batches the first read's states name, and :meth:`Store.results`
+then refuses that status rather than return its hits without their rows).
 
 **Compaction** writes what a reader sees as one batch that names the
 batches it replaces, renamed in under the lock, and then removes them: a
@@ -37,7 +41,7 @@ import json
 import os
 import shutil
 import uuid
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -58,6 +62,8 @@ from constellation.core.locks import file_lock
 
 __all__ = [
     "CacheError",
+    "Snapshot",
+    "StaleStatus",
     "Store",
     "default_cache_root",
     "new_batch_id",
@@ -71,6 +77,11 @@ REPLACES_FILE = "replaces.json"
 
 class CacheError(RuntimeError):
     """The cache directory is not what this code writes."""
+
+
+class StaleStatus(CacheError):
+    """A status read earlier names batches a compaction has since replaced:
+    read states and results together (:meth:`Store.snapshot`)."""
 
 
 def default_cache_root() -> Path:
@@ -122,6 +133,19 @@ def _choose(status: pa.Table) -> pa.Table:
     return status.take(pc.take(rows, pc.sort_indices(rows)))
 
 
+def _terminal(status: pa.Table) -> pa.Table:
+    terminal = pc.is_in(status.column("state"), pa.array(sorted(TERMINAL_STATES)))
+    return status.filter(terminal).select(_PAIR)
+
+
+@dataclass(frozen=True)
+class Snapshot:
+    """States and result rows read under one lock."""
+
+    status: pa.Table
+    results: dict[str, pa.Table]
+
+
 @dataclass(frozen=True)
 class Commit:
     """What one commit kept and dropped."""
@@ -165,8 +189,15 @@ class Store:
 
     # -- reading ----------------------------------------------------------
 
+    def _shared(self):
+        return file_lock(self.lock_path, shared=True)
+
     def batch_ids(self) -> list[str]:
         """Committed batches a reader sees: all, less those a compaction replaced."""
+        with self._shared():
+            return self._batch_ids()
+
+    def _batch_ids(self) -> list[str]:
         names = sorted(
             p.name
             for p in self.batches_dir.iterdir()
@@ -189,17 +220,40 @@ class Store:
     def status(self, *, chosen: bool = True) -> pa.Table:
         """Every (protein, feature set)'s state (``chosen``), or every row of
         every visible batch."""
-        rows = self._dataset(self.batch_ids(), STATUS_FILE, ANNOTATION_STATUS_TABLE)
+        with self._shared():
+            return self._status(chosen=chosen)
+
+    def _status(self, *, chosen: bool = True) -> pa.Table:
+        rows = self._dataset(self._batch_ids(), STATUS_FILE, ANNOTATION_STATUS_TABLE)
         return _choose(rows) if chosen else rows
 
     def results(self, shape: str, *, status: pa.Table | None = None) -> pa.Table:
-        """The result rows of the chosen ``hit`` states, each from its own batch."""
+        """The result rows of the chosen ``hit`` states, each from its own
+        batch. With ``status`` read earlier, :class:`StaleStatus` if a batch
+        it names is gone; :meth:`snapshot` reads both at once."""
+        with self._shared():
+            return self._results(shape, self._status() if status is None else status)
+
+    def snapshot(self, shapes: Sequence[str] = tuple(RESULT_SCHEMAS)) -> Snapshot:
+        """The chosen states and the result rows of ``shapes``, read under
+        one shared lock."""
+        with self._shared():
+            status = self._status()
+            return Snapshot(
+                status, {shape: self._results(shape, status) for shape in shapes}
+            )
+
+    def _results(self, shape: str, status: pa.Table) -> pa.Table:
         schema = RESULT_SCHEMAS[shape]
-        status = self.status() if status is None else status
         hits = status.filter(pc.equal(status.column("state"), "hit"))
         ids = sorted(set(hits.column("batch").to_pylist()))
         parts = []
         for b in ids:
+            if not (self.batches_dir / b).is_dir():
+                raise StaleStatus(
+                    f"{self.dir}: batch {b} of the status given is gone (compacted "
+                    "since it was read); read states and results in one snapshot()"
+                )
             f = self.batches_dir / b / f"{shape}.parquet"
             if not f.exists():
                 continue
@@ -215,8 +269,7 @@ class Store:
     def terminal_keys(self, status: pa.Table | None = None) -> pa.Table:
         """(content_id, seq_digest, feature_set) of every terminal state."""
         status = self.status() if status is None else status
-        terminal = pc.is_in(status.column("state"), pa.array(sorted(TERMINAL_STATES)))
-        return status.filter(terminal).select(_PAIR)
+        return _terminal(status)
 
     # -- writing ----------------------------------------------------------
 
@@ -248,7 +301,7 @@ class Store:
             status = status.select(ANNOTATION_STATUS_TABLE.names).cast(
                 ANNOTATION_STATUS_TABLE
             )
-            done = self.terminal_keys()
+            done = _terminal(self._status())
             if done.num_rows and n:
                 done = done.append_column(
                     "_done", pa.array([True] * done.num_rows, pa.bool_())
@@ -286,15 +339,15 @@ class Store:
         was at most one)."""
         with file_lock(self.lock_path):
             self._clear_staging()
-            ids = self.batch_ids()
+            ids = self._batch_ids()
             if len(ids) <= 1:
                 return None
-            status = self.status()
+            status = self._status()
             batch_id = new_batch_id(now)
             stage = self.staging_dir / f"{batch_id}.{uuid.uuid4().hex[:8]}"
             stage.mkdir(parents=True)
             for shape in RESULT_SCHEMAS:
-                rows = self.results(shape, status=status)
+                rows = self._results(shape, status)
                 if rows.num_rows:
                     _write(rows, stage / f"{shape}.parquet")
             # The merged batch's status keeps each row's commit time; its

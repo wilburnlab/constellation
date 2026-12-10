@@ -95,6 +95,10 @@ class Target:
     #: Where its mmseqs index lives (``derived/`` of a database install).
     derived_root: Path
     db: Database | None = field(default=None, compare=False)
+    #: What the index's files depend on (the FASTA's bytes; never the
+    #: label, which names the target only in hit rows and the annotator's
+    #: identity). None: ``identity``.
+    index_identity: dict[str, Any] | None = None
 
 
 def database_target(db: Database, *, name: str | None = None) -> Target:
@@ -120,6 +124,7 @@ def proteome_target(fasta: Path | str, label: str, *, name: str = "proteome") ->
         fasta=fasta,
         identity={"proteome": label, "sha256": sha},
         derived_root=databases_root() / "_proteomes" / sha[:32] / "derived",
+        index_identity={"fasta_sha256": sha},
     )
 
 
@@ -266,8 +271,17 @@ class Homology:
             else None,
         }
         version = str(tool["version"])
-        key = stage_key(target=target.identity, tool=tool["sha256"], params=params)
-        final = target.derived_root / f"mmseqs2-{version}-{stage_key(**params)[:12]}"
+        content = (
+            target.identity if target.index_identity is None else target.index_identity
+        )
+        key = stage_key(target=content, tool=tool["sha256"], params=params)
+        # The name says what the files are; ``by-content`` keeps an index
+        # stamped by the label (before 2026-12-09) apart rather than in
+        # conflict with this one.
+        final = target.derived_root / (
+            f"mmseqs2-{version}-{stage_key(**params)[:12]}"
+            + ("-by-content" if target.index_identity is not None else "")
+        )
 
         def build(tmp: Path) -> None:
             logs = tmp / "logs"

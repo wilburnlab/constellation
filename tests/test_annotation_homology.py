@@ -145,3 +145,25 @@ def test_check_takes_every_canonical_protein(tmp_path, monkeypatch):
     assert h.check(b).taken == [0, 1]
     out = check_batch_result(h, b, h.run(b, tmp_path))
     assert out.status.column("state").to_pylist() == [NO_HIT, NO_HIT]
+
+
+def test_one_proteome_under_two_labels_shares_its_index(tmp_path, monkeypatch):
+    # Codex, 2026-12-09: the index was stamped with the label, so the same
+    # bytes under a second label met StageConflict and every batch failed.
+    _mmseqs_or_skip()
+    monkeypatch.setenv("CONSTELLATION_DATABASES_HOME", str(tmp_path / "db"))
+    target = tmp_path / "p.faa"
+    target.write_text(">a\nMKVLAAGIVALLLAAGCSS\n>b\nMSTNPKPQRKTKRNTNRRPQDVKFPGG\n")
+    a = Homology(targets=[proteome_target(target, "one@label")], threads=1, index=False)
+    b = Homology(
+        targets=[proteome_target(target, "other-dir-name")], threads=1, index=False
+    )
+    built = a.index(a.targets[0])
+    assert b.index(b.targets[0]) == built
+    # The label still names the target in the identity, and in hit rows.
+    assert a.identity() != b.identity()
+    batch = Batch("b", protein_keys(["MKVLAAGIVALLLAAGCSS"]))
+    work = tmp_path / "w"
+    work.mkdir()
+    out = check_batch_result(b, batch, b.run(batch, work))
+    assert set(out.results["hits"].column("database").to_pylist()) == {"other-dir-name"}

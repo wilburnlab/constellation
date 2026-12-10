@@ -105,6 +105,8 @@ def check_cluster_table(table: pa.Table, descriptors) -> None:
     ids = table.column("cluster_id")
     if ids.null_count:
         raise ClusterTableError("a null cluster_id")
+    if table.num_rows == 0:
+        return  # no clusters asked for (pc.all of nothing is null, not true)
     if table.num_rows > 1:
         a = ids.combine_chunks()
         if not pc.all(pc.greater(a.slice(1), a.slice(0, len(a) - 1))).as_py():

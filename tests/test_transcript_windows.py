@@ -195,6 +195,141 @@ def test_a_null_window_start_is_not_a_window_key():
     assert has_window_key(_members())
 
 
+def _main_join(left: pa.Table, right: pa.Table, join_type: str):
+    """``join_on_windows`` as it was on ``main`` before the integer codes
+    (90b6100), kept as the oracle for null read ids: set logic by ``is_in``
+    on the ids themselves."""
+    from constellation.sequencing.transcriptome import windows as W
+
+    def ids(t):
+        return pc.unique(t.column("read_id"))
+
+    def unknown_ids(t):
+        return ids(t.filter(pc.is_null(t.column("window_start"))))
+
+    def single_ids(t):
+        c = t.select(["read_id"]).group_by("read_id").aggregate([("read_id", "count")])
+        return c.column("read_id").filter(pc.equal(c.column("read_id_count"), 1)).combine_chunks()
+
+    def is_in(t, v):
+        return pc.is_in(t.column("read_id"), value_set=v)
+
+    L = W._with_window_start(left)
+    L = L.append_column(W._ROW, pa.array(np.arange(L.num_rows, dtype=np.int64)))
+    R = W._with_window_start(right)
+    unknown = pc.unique(pa.concat_arrays([unknown_ids(L), unknown_ids(R)]))
+    L_unk, R_unk = is_in(L, unknown), is_in(R, unknown)
+    by_window = L.filter(pc.invert(L_unk)).join(
+        R.filter(pc.invert(R_unk)), keys=list(W.WINDOW_KEY), join_type="inner"
+    )
+    L_rest, R_rest = L.filter(L_unk), R.filter(R_unk)
+    single = single_ids(L_rest)
+    single = single.filter(pc.is_in(single, value_set=single_ids(R_rest)))
+    R_named = R_rest.rename_columns(
+        [W._RIGHT_START if c == "window_start" else c for c in R_rest.column_names]
+    )
+    by_read = L_rest.filter(is_in(L_rest, single)).join(
+        R_named.filter(is_in(R_named, single)), keys="read_id", join_type="inner"
+    )
+    start = pc.coalesce(by_read.column("window_start"), by_read.column(W._RIGHT_START))
+    by_read = by_read.set_column(
+        by_read.column_names.index("window_start"), "window_start", start
+    ).drop_columns([W._RIGHT_START])
+    shared = ids(L_rest)
+    shared = shared.filter(pc.is_in(shared, value_set=ids(R_rest)))
+    ambiguous = shared.filter(pc.invert(pc.is_in(shared, value_set=single)))
+    left_amb = is_in(L_rest, ambiguous)
+    columns = by_window.column_names
+    matched = pa.concat_tables([by_window, by_read.select(columns)])
+    if join_type == "left outer":
+        dropped = pc.unique(
+            pa.concat_arrays(
+                [
+                    matched.column(W._ROW).combine_chunks(),
+                    L_rest.filter(left_amb).column(W._ROW).combine_chunks(),
+                ]
+            )
+        )
+        unmatched = L.filter(pc.invert(pc.is_in(L.column(W._ROW), value_set=dropped)))
+        for name in [c for c in columns if c not in unmatched.column_names]:
+            unmatched = unmatched.append_column(
+                name, pa.nulls(unmatched.num_rows, matched.schema.field(name).type)
+            )
+        matched = pa.concat_tables([matched, unmatched.select(columns)])
+    matched = matched.sort_by(W._ROW).drop_columns([W._ROW])
+    return (
+        matched.to_pylist(),
+        by_window.num_rows,
+        by_read.num_rows,
+        int(pc.sum(left_amb).as_py() or 0),
+        int(pc.sum(is_in(R_rest, ambiguous)).as_py() or 0),
+    )
+
+
+def _random_side(rng, n: int, column: str, null_ids: bool) -> pa.Table:
+    reads = rng.integers(0, 6, n)
+    read_id = [f"r{r}" for r in reads]
+    if null_ids:
+        for i in rng.choice(n, size=max(1, n // 4), replace=False):
+            read_id[i] = None
+    starts = rng.choice([0, 5, 330], n).astype(object)
+    starts[rng.random(n) < 0.3] = None
+    return pa.table(
+        {
+            "read_id": pa.array(read_id, pa.string()),
+            "window_start": pa.array(list(starts), pa.int32()),
+            column: pa.array(np.arange(n), pa.int64()),
+        }
+    )
+
+
+@pytest.mark.parametrize("join_type", ["inner", "left outer"])
+@pytest.mark.parametrize("nulls_on", ["left", "right"])
+def test_null_read_ids_on_one_side_join_as_they_did_on_main(join_type, nulls_on):
+    # Codex, 2026-12-09: a null read id became an invalid integer code and
+    # raised IndexError. With nulls on one side, main's semantics hold:
+    # a null id matches nothing and, in a left outer join, stays unmatched.
+    rng = np.random.default_rng(7)
+    for _ in range(200):
+        left = _random_side(rng, int(rng.integers(1, 12)), "cluster_id", nulls_on == "left")
+        right = _random_side(rng, int(rng.integers(1, 12)), "gene_id", nulls_on == "right")
+        got = join_on_windows(left, right, join_type=join_type)
+        rows, n_win, n_read, n_la, n_ra = _main_join(left, right, join_type)
+        assert got.table.to_pylist() == rows
+        assert (got.n_by_window, got.n_by_read_id) == (n_win, n_read)
+        assert (got.n_left_ambiguous, got.n_right_ambiguous) == (n_la, n_ra)
+
+
+def test_a_null_read_id_on_both_sides_names_no_read():
+    # Where both sides have a null id, main counted the null "read" as
+    # ambiguous and dropped the left rows from a left outer join; a null
+    # names no read, so its rows are kept unmatched and counted nowhere.
+    left = pa.table(
+        {
+            "read_id": pa.array(["r1", None], pa.string()),
+            "window_start": pa.array([0, None], pa.int32()),
+            "cluster_id": [1, 2],
+        }
+    )
+    right = pa.table(
+        {
+            "read_id": pa.array(["r1", None], pa.string()),
+            "window_start": pa.array([0, None], pa.int32()),
+            "gene_id": [10, 20],
+        }
+    )
+    inner = join_on_windows(left, right)
+    assert inner.table.to_pylist() == [
+        {"read_id": "r1", "window_start": 0, "cluster_id": 1, "gene_id": 10}
+    ]
+    outer = join_on_windows(left, right, join_type="left outer")
+    assert outer.table.to_pylist() == [
+        {"read_id": "r1", "window_start": 0, "cluster_id": 1, "gene_id": 10},
+        {"read_id": None, "window_start": None, "cluster_id": 2, "gene_id": None},
+    ]
+    assert outer.n_left_ambiguous == outer.n_right_ambiguous == 0
+
+
 # ── where window_start comes from ─────────────────────────────────────
 
 
