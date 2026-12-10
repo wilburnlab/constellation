@@ -184,11 +184,45 @@ def parse_convertalis(
     return rows
 
 
+def _feature_set(name: str, label: str) -> FeatureSet:
+    return FeatureSet(f"homology.{name}", "hits", (label,), f"mmseqs2 hits in {label}")
+
+
+def _target_label(entry: dict[str, Any]) -> str:
+    """A target's hit-row label (``Target.database``) from its entry in an
+    identity: a proteome's label, or ``<database>@<release>``."""
+    if "proteome" in entry:
+        return str(entry["proteome"])
+    return f"{entry['database']}@{entry['release']}"
+
+
 class Homology:
     """Proteins searched against ``targets`` by mmseqs2."""
 
     name = "homology"
     ADAPTER_VERSION = 1
+    ADAPTER_VERSIONS = (1,)
+
+    @classmethod
+    def declared_feature_sets(cls, identity: dict[str, Any]) -> tuple[FeatureSet, ...]:
+        """One ``homology.<target>`` per target the identity names."""
+        return tuple(
+            _feature_set(t["name"], _target_label(t)) for t in identity["targets"]
+        )
+
+    @classmethod
+    def declared_licences(cls, identity: dict[str, Any]) -> dict[str, str]:
+        from constellation.annotation.databases import DATABASES
+
+        out = {}
+        for t in identity["targets"]:
+            if "proteome" in t:
+                licence = f"the reference's ({t['proteome']})"
+            else:
+                spec = DATABASES.get(str(t.get("database")))
+                licence = spec.licence if spec is not None else "see source"
+            out[f"homology.{t['name']}"] = licence
+        return out
 
     def __init__(
         self,
@@ -218,15 +252,7 @@ class Homology:
         #: own sensitivity).
         self.precompute_index = index
         self.capabilities = Capabilities(
-            feature_sets=tuple(
-                FeatureSet(
-                    f"homology.{t.name}",
-                    "hits",
-                    (t.database,),
-                    f"mmseqs2 hits in {t.database}",
-                )
-                for t in self.targets
-            ),
+            feature_sets=tuple(_feature_set(t.name, t.database) for t in self.targets),
             batch_size=20_000,
         )
         self._mmseqs: dict[str, Any] | None = None

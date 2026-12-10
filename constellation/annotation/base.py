@@ -32,6 +32,22 @@ count is not).
 
 :func:`check_batch_result` holds a result to the contract; the engine
 calls it before anything is committed.
+
+**Unavailable is not refused** (C7). ``refused`` is a property of a
+protein under an identity, never of the machine: ``check`` must not
+refuse a protein because the tool is missing. A tool that cannot run here
+makes ``identity()`` raise (it cannot say what would compute the
+results), and the engine turns that into :class:`AnnotatorUnavailable`
+before any batch, writing nothing.
+
+**Declared by the class.** An annotator class also offers
+``declared_feature_sets(identity)`` (a classmethod): the feature sets an
+instance with that identity computes, from the identity alone, and
+``declared_licences(identity)``: each set's licence. So a store is read,
+listed and published by its ``identity.json`` without constructing the
+annotator or probing its tool (``registry.declared_feature_sets``). A
+class lists the adapter versions whose stores it can read in
+``ADAPTER_VERSIONS`` (default: its ``ADAPTER_VERSION``).
 """
 
 from __future__ import annotations
@@ -60,6 +76,7 @@ __all__ = [
     "ANNOTATOR_STATUS_TABLE",
     "Annotator",
     "AnnotatorContractError",
+    "AnnotatorUnavailable",
     "Batch",
     "BatchResult",
     "Capabilities",
@@ -102,6 +119,11 @@ _KEY = ["content_id", "seq_digest"]
 class AnnotatorContractError(ValueError):
     """An annotator's answer broke the contract: a bug in the annotator,
     never a property of a protein."""
+
+
+class AnnotatorUnavailable(RuntimeError):
+    """An annotator's tool cannot run here: an error before any batch,
+    never a state of a protein."""
 
 
 @dataclass(frozen=True)

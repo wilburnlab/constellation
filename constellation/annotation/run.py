@@ -17,6 +17,12 @@ recorded ``failed`` with the exception as its reason, and the next batch
 goes on, so a rerun retries exactly those proteins. A broken contract
 (``AnnotatorContractError``) is a bug in the annotator and stops the run;
 what was committed before it stays.
+
+Every annotator's identity is taken before any work. One that cannot say
+what would compute its results (its tool or package is missing) raises
+``AnnotatorUnavailable`` then, and nothing is written for any annotator:
+a missing tool is never recorded as a state (C7, "unavailable is not
+refused").
 """
 
 from __future__ import annotations
@@ -32,6 +38,8 @@ import pyarrow.compute as pc
 
 from constellation.annotation.base import (
     Annotator,
+    AnnotatorContractError,
+    AnnotatorUnavailable,
     Batch,
     BatchResult,
     Refusals,
@@ -48,7 +56,14 @@ from constellation.annotation.schemas import (
 )
 from constellation.annotation.store import Store, default_cache_root, new_batch_id
 
-__all__ = ["AnnotationReport", "AnnotatorReport", "annotate", "distinct_proteins"]
+__all__ = [
+    "AnnotationReport",
+    "AnnotatorReport",
+    "annotate",
+    "distinct_proteins",
+    "identity_of",
+    "state_counts",
+]
 
 _KEY = ["content_id", "seq_digest"]
 #: The longest reason an exception leaves.
@@ -152,9 +167,11 @@ def _combine(parts: list[BatchResult]) -> BatchResult:
     return BatchResult(status, results)
 
 
-def _counts(
+def state_counts(
     store: Store, proteins: pa.Table, feature_sets: Sequence[str]
 ) -> dict[str, dict[str, int]]:
+    """Per feature set, the count of each state over ``proteins`` (a
+    ``PROTEIN_KEY_TABLE``); a protein the store lacks is ``missing``."""
     status = store.status()
     asked = proteins.select(_KEY).append_column(
         "_asked", pa.array([True] * proteins.num_rows, pa.bool_())
@@ -179,8 +196,23 @@ def _counts(
     return out
 
 
+def identity_of(annotator: Annotator) -> dict:
+    """``annotator.identity()``, or :class:`AnnotatorUnavailable` when it
+    cannot be taken (its tool or package is not here)."""
+    try:
+        return annotator.identity()
+    except AnnotatorContractError:
+        raise
+    except Exception as exc:  # what a missing tool raises varies by tool
+        raise AnnotatorUnavailable(
+            f"{annotator.name} cannot run here ({type(exc).__name__}: {exc}); "
+            "nothing was annotated"
+        ) from exc
+
+
 def _annotate_one(
     annotator: Annotator,
+    identity: dict,
     proteins: pa.Table,
     *,
     cache_root: Path,
@@ -191,7 +223,7 @@ def _annotate_one(
     started = time.monotonic()
     caps = annotator.capabilities
     sets = caps.feature_set_names
-    store = Store(cache_root, annotator.identity())
+    store = Store(cache_root, identity)
     report = AnnotatorReport(annotator.name, store.key, store.dir, proteins.num_rows)
 
     todo = _anti_join(proteins, _complete(store, sets))
@@ -240,7 +272,7 @@ def _annotate_one(
         report.batches += 1
         say(f"{annotator.name}: {min(offset + size, todo.num_rows)} / {todo.num_rows}")
 
-    report.states = _counts(store, proteins, sets)
+    report.states = state_counts(store, proteins, sets)
     report.seconds = time.monotonic() - started
     return report
 
@@ -260,10 +292,11 @@ def annotate(
     names = [a.name for a in annotators]
     if len(set(names)) != len(names):
         raise ValueError(f"an annotator is given twice: {names}")
+    identities = [identity_of(a) for a in annotators]  # before anything is written
     reports = [
         _annotate_one(
-            a, table, cache_root=root, batch_size=batch_size, progress=progress
+            a, ident, table, cache_root=root, batch_size=batch_size, progress=progress
         )
-        for a in annotators
+        for a, ident in zip(annotators, identities)
     ]
     return AnnotationReport(table.num_rows, reports)

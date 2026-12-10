@@ -33,6 +33,11 @@ then refuses that status rather than return its hits without their rows).
 **Compaction** writes what a reader sees as one batch that names the
 batches it replaces, renamed in under the lock, and then removes them: a
 crash before the removal leaves them ignored, never counted twice.
+
+**Opening a store by its key** (:meth:`Store.open`) reads its
+``identity.json`` and checks that the identity has that key: nothing about
+the annotator is constructed, so a store is read, listed
+(:func:`list_stores`) and published after its tool is gone.
 """
 
 from __future__ import annotations
@@ -52,7 +57,12 @@ import pyarrow.compute as pc
 import pyarrow.dataset as ds
 import pyarrow.parquet as pq
 
-from constellation.annotation.base import BatchResult, check_identity, identity_key
+from constellation.annotation.base import (
+    AnnotatorContractError,
+    BatchResult,
+    check_identity,
+    identity_key,
+)
 from constellation.annotation.schemas import (
     ANNOTATION_STATUS_TABLE,
     RESULT_SCHEMAS,
@@ -65,7 +75,9 @@ __all__ = [
     "Snapshot",
     "StaleStatus",
     "Store",
+    "StoreSummary",
     "default_cache_root",
+    "list_stores",
     "new_batch_id",
 ]
 
@@ -158,7 +170,11 @@ class Commit:
 class Store:
     """The cache of one annotator identity."""
 
-    def __init__(self, root: Path | str, identity: Mapping[str, Any]) -> None:
+    def __init__(
+        self, root: Path | str, identity: Mapping[str, Any], *, create: bool = True
+    ) -> None:
+        """The store of ``identity`` under ``root``, made if absent; with
+        ``create=False`` an existing store, nothing made or written."""
         self.identity = check_identity(identity)
         self.key = identity_key(self.identity)
         self.root = Path(root)
@@ -167,7 +183,31 @@ class Store:
         self.staging_dir = self.dir / ".staging"
         self.work_root = self.dir / ".work"
         self.lock_path = self.dir / ".lock"
-        self._init()
+        if create:
+            self._init()
+        else:
+            self._check_existing()
+
+    def _check_existing(self) -> None:
+        path = self.dir / "identity.json"
+        if not path.is_file() or json.loads(path.read_text()) != self.identity:
+            raise CacheError(f"{self.dir} is not the store of this identity")
+
+    @classmethod
+    def open(cls, root: Path | str, key: str) -> Store:
+        """The store ``key`` under ``root``, as its ``identity.json`` records
+        it; :class:`CacheError` if there is none, or it names another key.
+        Opening makes and writes nothing (a commit to it still can)."""
+        path = Path(root) / key / "identity.json"
+        if not path.is_file():
+            raise CacheError(f"no annotation store {key} under {root}")
+        try:
+            identity = json.loads(path.read_text())
+        except (OSError, ValueError) as exc:
+            raise CacheError(f"{path}: not readable ({exc})") from None
+        if identity_key(identity) != key:
+            raise CacheError(f"{path} records an identity whose key is not {key}")
+        return cls(root, identity, create=False)
 
     def _init(self) -> None:
         self.batches_dir.mkdir(parents=True, exist_ok=True)
@@ -198,6 +238,8 @@ class Store:
             return self._batch_ids()
 
     def _batch_ids(self) -> list[str]:
+        if not self.batches_dir.is_dir():
+            return []
         names = sorted(
             p.name
             for p in self.batches_dir.iterdir()
@@ -365,6 +407,66 @@ class Store:
             for b in ids:
                 shutil.rmtree(self.batches_dir / b)
         return batch_id
+
+
+@dataclass(frozen=True)
+class StoreSummary:
+    """One store of a cache root, as :func:`list_stores` finds it."""
+
+    key: str
+    directory: Path
+    #: Its ``identity.json`` (None if absent or unreadable: see ``problem``).
+    identity: dict[str, Any] | None
+    batches: int = 0
+    #: Per feature set, the count of each state.
+    states: dict[str, dict[str, int]] | None = None
+    problem: str | None = None
+
+    @property
+    def name(self) -> str | None:
+        return None if self.identity is None else self.identity.get("name")
+
+
+def list_stores(root: Path | str | None = None) -> list[StoreSummary]:
+    """Every store under ``root`` (``default_cache_root()``), by key, with
+    its identity and the count of each state per feature set. A directory
+    that is not a store this code wrote is listed with its ``problem``."""
+    root = Path(root) if root is not None else default_cache_root()
+    if not root.is_dir():
+        return []
+    out = []
+    for d in sorted(p for p in root.iterdir() if p.is_dir()):
+        if d.name.startswith("."):
+            continue
+        try:
+            store = Store.open(root, d.name)
+        except (CacheError, AnnotatorContractError) as exc:
+            out.append(StoreSummary(d.name, d, None, problem=str(exc)))
+            continue
+        with store._shared():
+            ids = store._batch_ids()
+            status = store._status()
+        states: dict[str, dict[str, int]] = {}
+        if status.num_rows:
+            counts = status.group_by(["feature_set", "state"]).aggregate(
+                [("state", "count")]
+            )
+            for fs, state, n in zip(
+                counts.column("feature_set").to_pylist(),
+                counts.column("state").to_pylist(),
+                counts.column("state_count").to_pylist(),
+            ):
+                states.setdefault(fs, {})[state] = int(n)
+        out.append(
+            StoreSummary(
+                d.name,
+                d,
+                store.identity,
+                batches=len(ids),
+                states={k: dict(sorted(v.items())) for k, v in sorted(states.items())},
+            )
+        )
+    return out
 
 
 def _before_publish(stage: Path) -> None:

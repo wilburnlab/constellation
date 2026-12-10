@@ -552,9 +552,9 @@ def test_ctrl_c_stops_searches_running_in_worker_threads(tmp_path, jar, inputs, 
     threads (each in a session of its own) must be told to stop."""
     import signal
 
-    from constellation.thirdparty import jvm
+    from constellation.thirdparty import jvm, process
 
-    monkeypatch.setattr(jvm, "_cancelled", None)  # and put back afterwards
+    monkeypatch.setattr(process, "_cancelled", None)  # and put back afterwards
     both = threading.Barrier(2)
 
     def running(unit_dir: Path) -> None:

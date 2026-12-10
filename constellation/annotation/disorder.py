@@ -53,11 +53,38 @@ __all__ = ["Disorder"]
 ROUND = 4
 
 
+#: What every instance computes, whatever its parameters.
+FEATURE_SETS = (
+    FeatureSet(
+        "disorder.summary",
+        "scalars",
+        ("fraction_disordered", "mean_score", "n_regions"),
+        "metapredict disorder, summarised",
+    ),
+    FeatureSet(
+        "disorder.regions",
+        "regions",
+        ("idr",),
+        "metapredict disordered regions",
+    ),
+)
+LICENCE = "metapredict (MIT)"
+
+
 class Disorder:
     """metapredict v3 disorder of proteins."""
 
     name = "disorder"
     ADAPTER_VERSION = 1
+    ADAPTER_VERSIONS = (1,)
+
+    @classmethod
+    def declared_feature_sets(cls, identity: dict[str, Any]) -> tuple[FeatureSet, ...]:
+        return FEATURE_SETS
+
+    @classmethod
+    def declared_licences(cls, identity: dict[str, Any]) -> dict[str, str]:
+        return {fs.name: LICENCE for fs in FEATURE_SETS}
 
     def __init__(
         self,
@@ -78,20 +105,7 @@ class Disorder:
         }
         self.device = device
         self.capabilities = Capabilities(
-            feature_sets=(
-                FeatureSet(
-                    "disorder.summary",
-                    "scalars",
-                    ("fraction_disordered", "mean_score", "n_regions"),
-                    "metapredict disorder, summarised",
-                ),
-                FeatureSet(
-                    "disorder.regions",
-                    "regions",
-                    ("idr",),
-                    "metapredict disordered regions",
-                ),
-            ),
+            feature_sets=FEATURE_SETS,
             alphabet=STANDARD_RESIDUES,
             batch_size=5_000,
             in_process=True,

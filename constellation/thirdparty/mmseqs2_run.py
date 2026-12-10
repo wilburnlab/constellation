@@ -8,6 +8,11 @@ but without the bundled-runtime fallback — mmseqs2 is a native binary,
 so resolution is just the registry's env-var → versioned-layout →
 $PATH cascade.
 
+Each mmseqs runs in a session of its own and is stopped with its parent
+(:mod:`.process`, shared with the JVM runner): an exception, Ctrl-C, or
+a SIGTERM / SIGHUP to this process stops its process group, rather than
+leaving it to run on.
+
 mmseqs2's primary entrypoint here is ``mmseqs easy-search`` — the
 one-shot search wrapper that handles indexing internally. Future
 callers may compose other subcommands (``createdb``, ``search``,
@@ -26,6 +31,7 @@ import time
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
+from constellation.thirdparty.process import launch, retire, supervised, wait_for_exit
 from constellation.thirdparty.registry import ToolNotFoundError, find
 
 
@@ -190,47 +196,50 @@ def _run_argv(
     stdout_tail: list[str] = []  # unused for raises but symmetric
 
     start = time.perf_counter()
-    proc = subprocess.Popen(
-        argv,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        cwd=str(cwd) if cwd is not None else None,
-        env=dict(env) if env is not None else None,
-        bufsize=0,
-    )
     threads_: list[threading.Thread] = []
-    if proc.stdout is not None:
-        t_out = threading.Thread(
-            target=_stream_to_file_and_mirror,
-            args=(
-                proc.stdout,
-                stdout_log,
-                sys.stderr if stream_to_stderr else None,
-                stdout_tail,
-                tail_lines,
-            ),
-            daemon=True,
-        )
-        t_out.start()
-        threads_.append(t_out)
-    if proc.stderr is not None:
-        t_err = threading.Thread(
-            target=_stream_to_file_and_mirror,
-            args=(
-                proc.stderr,
-                stderr_log,
-                sys.stderr if stream_to_stderr else None,
-                stderr_tail,
-                tail_lines,
-            ),
-            daemon=True,
-        )
-        t_err.start()
-        threads_.append(t_err)
-
-    returncode = proc.wait()
-    for t in threads_:
-        t.join()
+    proc: subprocess.Popen[bytes] | None = None
+    returncode = -1
+    # In a session of its own, stopped with this process: SIGTERM and SIGHUP
+    # stop it as they stop a JVM (``thirdparty.process``), and an exception
+    # or Ctrl-C here stops it in the ``finally`` rather than leaving it to
+    # run on (review of PR2, 2026-12-09: it outlived its parent).
+    with supervised():
+        try:
+            proc = launch(
+                argv,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                cwd=str(cwd) if cwd is not None else None,
+                env=dict(env) if env is not None else None,
+                bufsize=0,
+            )
+            for src, log, tail in (
+                (proc.stdout, stdout_log, stdout_tail),
+                (proc.stderr, stderr_log, stderr_tail),
+            ):
+                if src is None:
+                    continue
+                t = threading.Thread(
+                    target=_stream_to_file_and_mirror,
+                    args=(
+                        src,
+                        log,
+                        sys.stderr if stream_to_stderr else None,
+                        tail,
+                        tail_lines,
+                    ),
+                    daemon=True,
+                )
+                t.start()
+                threads_.append(t)
+            wait_for_exit(proc)
+        finally:
+            # Before the joins, so nothing holding a pipe open keeps a
+            # reader thread alive.
+            if proc is not None:
+                returncode = retire(proc)
+            for t in threads_:
+                t.join()
     elapsed = time.perf_counter() - start
 
     result = MmseqsResult(

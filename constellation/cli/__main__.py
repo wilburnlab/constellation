@@ -880,6 +880,9 @@ def _build_parser() -> argparse.ArgumentParser:
     # The databases the annotation engine searches (SwissProt).
     from constellation.cli.databases import build_parser as _build_databases_parser
     _build_databases_parser(subs)
+    # The annotation cache's stores (what `transcriptome annotate --use` names).
+    from constellation.cli.annotation import build_parser as _build_annotation_parser
+    _build_annotation_parser(subs)
 
     # Mass-spectrometry workflows (EncyclopeDIA jar wrappers + the novel
     # peptide classifier + DIA collision filter). Lazy import so the
@@ -2455,6 +2458,17 @@ def _build_transcriptome_parser(subs) -> None:
         type=float,
         default=None,
         help="read_vote is refused below this fraction of members found in the align (default 0.5)",
+    )
+    p_ann.add_argument(
+        "--use",
+        action="append",
+        default=[],
+        metavar="NAME=IDENTITY_KEY",
+        help=(
+            "publish a sequence-keyed annotator (homology, disorder) from that "
+            "store of the cache, as it is, without running it (repeatable; "
+            "`constellation annotation list` shows the stores)"
+        ),
     )
     p_ann.add_argument("--progress", action="store_true", help="say each step on stderr")
     p_ann.set_defaults(func=_cmd_transcriptome_annotate)
@@ -4777,6 +4791,7 @@ def _cmd_transcriptome_annotate(args: argparse.Namespace) -> int:
     import sys
     from pathlib import Path
 
+    from constellation.annotation.base import AnnotatorUnavailable
     from constellation.annotation.databases import DatabaseError
     from constellation.core.locks import LockHeld
     from constellation.core.revisions import RevisionError
@@ -4797,6 +4812,15 @@ def _cmd_transcriptome_annotate(args: argparse.Namespace) -> int:
 
     names = [a.strip() for a in args.annotators.split(",") if a.strip()]
     databases = [d.strip() for d in args.databases.split(",") if d.strip()]
+    use: dict[str, str] = {}
+    for item in args.use:
+        name, sep, key = item.partition("=")
+        name, key = name.strip(), key.strip()
+        if not sep or not name or not key:
+            return err(f"--use {item!r}: give NAME=IDENTITY_KEY", 2)
+        if name in use:
+            return err(f"--use names {name} twice", 2)
+        use[name] = key
     if args.reference and args.reference_dir:
         return err("give --reference or --reference-dir, not both", 2)
     if args.threads < 1:
@@ -4829,6 +4853,7 @@ def _cmd_transcriptome_annotate(args: argparse.Namespace) -> int:
             threads=args.threads,
             cache_root=Path(args.cache_dir).expanduser() if args.cache_dir else None,
             min_found_fraction=args.min_found_fraction,
+            use=use,
             progress=say,
         )
     except LockHeld:
@@ -4841,6 +4866,7 @@ def _cmd_transcriptome_annotate(args: argparse.Namespace) -> int:
         DatabaseError,
         RevisionError,
         ToolNotFoundError,
+        AnnotatorUnavailable,
         FileNotFoundError,
     ) as exc:
         return err(str(exc))
