@@ -1054,3 +1054,36 @@ def test_the_verb_annotates_and_maps_errors_to_messages(atlas, tmp_path, capsys)
         == 1
     )
     assert "unknown annotator" in capsys.readouterr().err
+
+
+def test_a_reference_directory_is_labelled_by_the_handle_its_meta_records(
+    tmp_path, monkeypatch
+):
+    """A copy of an install under another name is still that install: its
+    label (in hit rows and the homology cache identity) is the recorded
+    handle, so --reference-dir and --reference reuse one cache."""
+    from constellation.annotation.homology import proteome_target
+    from constellation.sequencing.transcriptome.annotate.workflow import (
+        reference_from_dir,
+    )
+
+    monkeypatch.setenv("CONSTELLATION_DATABASES_HOME", str(tmp_path / "dbs"))
+    install = tmp_path / "copied" / "refseq-GCF_1"
+    install.mkdir(parents=True)
+    (install / "protein.faa").write_text(">p1\nMKV\n")
+    (install / "meta.toml").write_text(
+        'schema_version = 2\nhandle = "mus_musculus@refseq-GCF_1"\n'
+        'organism = "mus_musculus"\n'
+    )
+    by_dir = reference_from_dir(install)
+    assert by_dir.label == "mus_musculus@refseq-GCF_1"
+    assert reference_from_dir(install, label="given").label == "given"
+    by_handle = proteome_target(install / "protein.faa", "mus_musculus@refseq-GCF_1")
+    assert proteome_target(by_dir.protein_fasta, by_dir.label).identity == (
+        by_handle.identity
+    )
+    bare = tmp_path / "bare"
+    bare.mkdir()
+    assert reference_from_dir(bare).label == "bare"
+    (bare / "meta.toml").write_text("schema_version = 99\n")
+    assert reference_from_dir(bare).label == "bare"

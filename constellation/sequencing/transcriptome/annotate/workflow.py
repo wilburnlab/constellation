@@ -53,9 +53,23 @@ class Reference:
 
 
 def reference_from_dir(directory: Path | str, label: str | None = None) -> Reference:
+    """A reference install's directory. Its label, unless given, is the
+    handle its ``meta.toml`` records (a copy of an install is still that
+    install), else the directory's name. The label names the proteome in
+    hit rows and enters the homology annotator's cache identity, so the same
+    install must get the same label whichever way it was named."""
     d = Path(directory).expanduser()
     if not d.is_dir():
         raise AnnotateError(f"{d}: no such reference directory")
+    if label is None:
+        from constellation.sequencing.reference.handle import read_meta_toml
+
+        try:
+            meta = read_meta_toml(d)
+        except (ValueError, OSError):
+            meta = None
+        handle = (meta or {}).get("handle")
+        label = handle if isinstance(handle, str) and handle else None
     faa = d / "protein.faa"
     feats = d / "annotation" / "features.parquet"
     return Reference(
