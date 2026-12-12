@@ -7,6 +7,12 @@ The clusters in scope (at least ``min_reads`` reads) are annotated:
   computed again, whichever atlas it came from);
 - the clusters themselves, by each cluster-keyed annotator.
 
+A sequence-keyed annotator named in ``use`` (``--use NAME=IDENTITY_KEY``)
+is not run: its feature sets are published from that store of the cache,
+as its ``identity.json`` declares them (``annotation.registry``), whether
+or not its tool is here. Proteins in scope the store lacks are
+``missing``.
+
 Then the layers and the feature table are made and published as a new
 revision of the atlas (:mod:`.export`).
 """
@@ -15,7 +21,7 @@ from __future__ import annotations
 
 import json
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -62,14 +68,7 @@ def reference_from_dir(directory: Path | str, label: str | None = None) -> Refer
     if not d.is_dir():
         raise AnnotateError(f"{d}: no such reference directory")
     if label is None:
-        from constellation.sequencing.reference.handle import read_meta_toml
-
-        try:
-            meta = read_meta_toml(d)
-        except (ValueError, OSError):
-            meta = None
-        handle = (meta or {}).get("handle")
-        label = handle if isinstance(handle, str) and handle else None
+        label = _install_handle(d)
     faa = d / "protein.faa"
     feats = d / "annotation" / "features.parquet"
     return Reference(
@@ -94,6 +93,58 @@ def align_reference_handle(align_dir: Path) -> str | None:
     if not m.is_file():
         return None
     return json.loads(m.read_text()).get("reference_handle")
+
+
+def _install_handle(directory: Path) -> str | None:
+    from constellation.sequencing.reference.handle import read_meta_toml
+
+    try:
+        meta = read_meta_toml(directory)
+    except (ValueError, OSError):
+        return None
+    handle = (meta or {}).get("handle")
+    return handle if isinstance(handle, str) and handle else None
+
+
+def check_vote_reference(reference: Reference, align_dir: Path | str) -> None:
+    """Refuse to name the genes of ``align_dir`` from ``reference``'s
+    features unless it is the reference the align counted against.
+
+    Gene ids are local to a reference (``gene_assignments`` holds feature
+    ids), so the features of another install attach its names and biotypes
+    to unrelated genes, and the ``same_gene`` layer with them, with nothing
+    failing (review of PR #123, again in PR3.0's). The same install is the
+    same directory or the same recorded handle (a copy of an install keeps
+    its ``meta.toml``); an align that records neither cannot be checked and
+    is refused too.
+    """
+    m = Path(align_dir) / "manifest.json"
+    manifest = json.loads(m.read_text()) if m.is_file() else {}
+    a_handle = manifest.get("reference_handle") or None
+    a_path = manifest.get("reference_path") or None
+    if a_handle is None and a_path is None:
+        raise AnnotateError(
+            f"read_vote: {align_dir} does not record the reference it was "
+            f"aligned against, so its genes cannot be named from "
+            f"{reference.label}'s features; leave out --reference / "
+            "--reference-dir, or read_vote"
+        )
+    if a_path is not None:
+        try:
+            if Path(a_path).resolve() == Path(reference.directory).resolve():
+                return
+        except OSError:
+            pass
+    mine = {reference.label, _install_handle(Path(reference.directory))} - {None}
+    if a_handle is not None and a_handle in mine:
+        return
+    raise AnnotateError(
+        f"read_vote: {align_dir} was aligned against "
+        f"{a_handle or a_path}, not {reference.label}; its gene ids would be "
+        "named from another reference's features. Give that reference "
+        f"({'--reference ' + a_handle if a_handle else '--reference-dir ' + str(a_path)}), "
+        "or leave read_vote out"
+    )
 
 
 def scope_of(atlas, min_reads: int) -> np.ndarray:
@@ -128,10 +179,16 @@ def annotate_atlas(
     threads: int = 4,
     cache_root: Path | str | None = None,
     min_found_fraction: float | None = None,
+    use: Mapping[str, str] | None = None,
     progress: Callable[[str], None] | None = None,
 ) -> AnnotateResult:
-    from constellation.annotation.run import annotate
-    from constellation.annotation.store import Store, default_cache_root
+    from constellation.annotation.registry import (
+        UnknownIdentity,
+        declared_feature_sets,
+        declared_licences,
+    )
+    from constellation.annotation.run import annotate, distinct_proteins, state_counts
+    from constellation.annotation.store import CacheError, Store, default_cache_root
     from constellation.sequencing.transcriptome.annotate.export import export_annotation
     from constellation.sequencing.transcriptome.annotate.features import (
         CacheSet,
@@ -145,6 +202,14 @@ def annotate_atlas(
     from constellation.sequencing.transcriptome.atlas.read import open_atlas
 
     say = progress or (lambda _m: None)
+    use = dict(use or {})
+    not_seq = sorted(set(use) - set(SEQUENCE_KEYED))
+    if not_seq:
+        raise AnnotateError(
+            f"--use names a store of a sequence-keyed annotator ({', '.join(SEQUENCE_KEYED)}), not {not_seq}"
+        )
+    # A store asked for is published whether or not the annotator is listed.
+    annotators = [*annotators, *(n for n in use if n not in annotators)]
     unknown = sorted(set(annotators) - set(ANNOTATORS))
     if unknown:
         raise AnnotateError(
@@ -158,6 +223,12 @@ def annotate_atlas(
         )
     if min_reads < 1:
         raise AnnotateError("--min-reads must be at least 1")
+    if (
+        "read_vote" in annotators
+        and reference is not None
+        and reference.features is not None
+    ):
+        check_vote_reference(reference, align_dir)
 
     atlas = open_atlas(atlas_path)
     if atlas.atlas_dir is None:
@@ -171,10 +242,29 @@ def annotate_atlas(
     )
     root = Path(cache_root) if cache_root is not None else default_cache_root()
 
+    # Sequence-keyed stores to publish from, as they are: by key, nothing run.
+    used: dict[str, Store] = {}
+    for name, key in use.items():
+        try:
+            store = Store.open(root, key)
+        except CacheError as exc:
+            raise AnnotateError(f"--use {name}={key}: {exc}") from None
+        if store.identity.get("name") != name:
+            raise AnnotateError(
+                f"--use {name}={key}: that store is {store.identity.get('name')!r}'s"
+            )
+        try:
+            declared_feature_sets(store.identity)
+        except UnknownIdentity as exc:
+            raise AnnotateError(f"--use {name}={key}: {exc}") from None
+        used[name] = store
+
     # Sequence-keyed: into the shared cache.
     seq_annotators = []
     licences: dict[str, str] = {}
-    if "homology" in annotators:
+    for store in used.values():
+        licences.update(declared_licences(store.identity))
+    if "homology" in annotators and "homology" not in used:
         from constellation.annotation.databases import open_database
         from constellation.annotation.homology import (
             Homology,
@@ -195,7 +285,7 @@ def annotate_atlas(
                 f"the reference's ({reference.label})"
             )
         seq_annotators.append(Homology(targets=targets, threads=threads))
-    if "disorder" in annotators:
+    if "disorder" in annotators and "disorder" not in used:
         from constellation.annotation.disorder import Disorder
 
         seq_annotators.append(Disorder())
@@ -224,6 +314,17 @@ def annotate_atlas(
         }
         for a in rep.annotators:
             timings[a.name] = a.seconds
+    if used:
+        keys = distinct_proteins(proteins_in_scope(atlas, scope))
+        for name, store in used.items():
+            sets = [fs.name for fs in declared_feature_sets(store.identity)]
+            seq_report[name] = {
+                "identity_key": store.key,
+                "from_store": True,
+                "proteins": keys.num_rows,
+                "states": state_counts(store, keys, sets),
+            }
+            say(f"{name}: published from store {store.key}, not run")
 
     # Cluster-keyed.
     cluster_sets = []
@@ -282,6 +383,15 @@ def annotate_atlas(
         )
         for a in seq_annotators
         for fs in a.capabilities.feature_sets
+    ] + [
+        CacheSet.of(
+            store,
+            fs,
+            fs.description or name,
+            licences.get(fs.name, "see source"),
+        )
+        for name, store in used.items()
+        for fs in declared_feature_sets(store.identity)
     ]
     features = build_feature_table(
         atlas,
@@ -302,8 +412,10 @@ def annotate_atlas(
             else None
         ),
         "align_dir": str(align_dir) if align_dir else None,
+        "used_stores": {name: store.key for name, store in used.items()},
         "identities": {
             **{a.name: a.identity() for a in seq_annotators},
+            **{name: store.identity for name, store in used.items()},
             **{cf.feature_set: cf.identity for cf in cluster_sets},
         },
         "sequence_keyed": seq_report,
@@ -328,6 +440,7 @@ __all__ = [
     "SEQUENCE_KEYED",
     "align_reference_handle",
     "annotate_atlas",
+    "check_vote_reference",
     "proteins_in_scope",
     "reference_from_dir",
     "reference_from_handle",

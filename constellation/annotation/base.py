@@ -32,6 +32,22 @@ count is not).
 
 :func:`check_batch_result` holds a result to the contract; the engine
 calls it before anything is committed.
+
+**Unavailable is not refused** (C7). ``refused`` is a property of a
+protein under an identity, never of the machine: ``check`` must not
+refuse a protein because the tool is missing. A tool that cannot run here
+makes ``identity()`` raise (it cannot say what would compute the
+results), and the engine turns that into :class:`AnnotatorUnavailable`
+before any batch, writing nothing.
+
+**Declared by the class.** An annotator class also offers
+``declared_feature_sets(identity)`` (a classmethod): the feature sets an
+instance with that identity computes, from the identity alone, and
+``declared_licences(identity)``: each set's licence. So a store is read,
+listed and published by its ``identity.json`` without constructing the
+annotator or probing its tool (``registry.declared_feature_sets``). A
+class lists the adapter versions whose stores it can read in
+``ADAPTER_VERSIONS`` (default: its ``ADAPTER_VERSION``).
 """
 
 from __future__ import annotations
@@ -49,6 +65,7 @@ from constellation.annotation.keys import PROTEIN_KEY_TABLE
 from constellation.annotation.schemas import (
     ANNOTATION_STATUS_TABLE,
     CACHE_STATES,
+    FEATURE_COLUMNS,
     HIT,
     RESULT_SCHEMAS,
     check_status,
@@ -59,6 +76,7 @@ __all__ = [
     "ANNOTATOR_STATUS_TABLE",
     "Annotator",
     "AnnotatorContractError",
+    "AnnotatorUnavailable",
     "Batch",
     "BatchResult",
     "Capabilities",
@@ -77,7 +95,7 @@ __all__ = [
 ]
 
 #: Which result table a feature set writes (``schemas.RESULT_SCHEMAS``).
-Shape = Literal["scalars", "regions", "hits"]
+Shape = Literal["scalars", "regions", "hits", "domains", "terms"]
 
 #: The twenty standard residues.
 STANDARD_RESIDUES = frozenset("ACDEFGHIKLMNPQRSTVWY")
@@ -103,14 +121,21 @@ class AnnotatorContractError(ValueError):
     never a property of a protein."""
 
 
+class AnnotatorUnavailable(RuntimeError):
+    """An annotator's tool cannot run here: an error before any batch,
+    never a state of a protein."""
+
+
 @dataclass(frozen=True)
 class FeatureSet:
     """One feature set an annotator computes: its name (unique across
     annotators, e.g. ``homology.swissprot``), the result table it writes,
-    and the features in it (``feature`` of a scalar or region row; a hit
-    row's ``database``). The features declared are every feature its rows
-    may name, and what a reader makes columns of whether or not any row has
-    them; ``text_features`` are the scalars held as ``text``, not ``value``."""
+    and the features in it (``feature`` of a scalar or region row, a hit
+    or domain row's ``database``, a term row's ``namespace``:
+    ``schemas.FEATURE_COLUMNS``). The features declared are every feature
+    its rows may name, and what a reader makes columns of whether or not
+    any row has them; ``text_features`` are the scalars held as ``text``,
+    not ``value``."""
 
     name: str
     shape: Shape
@@ -274,6 +299,10 @@ class Annotator(Protocol):
 def check_identity(identity: Mapping[str, Any]) -> dict[str, Any]:
     """``identity`` as plain JSON data with a ``name`` and an
     ``adapter_version``, or :class:`AnnotatorContractError`."""
+    if not isinstance(identity, Mapping):
+        raise AnnotatorContractError(
+            f"an annotator's identity is a mapping, not {type(identity).__name__}"
+        )
     for key in ("name", "adapter_version"):
         if key not in identity:
             raise AnnotatorContractError(f"an annotator's identity needs {key!r}")
@@ -337,10 +366,11 @@ def _pairs(table: pa.Table) -> pa.Table:
 
 
 def _check_features(name: str, fs: FeatureSet, table: pa.Table) -> None:
-    """Rows of ``fs`` name only its declared features, and a scalar is held
-    as text exactly when it is declared a text feature."""
+    """Rows of ``fs`` name only its declared features (in the shape's
+    feature column), and a scalar is held as text exactly when it is
+    declared a text feature."""
     mine = table.filter(pc.equal(table.column("feature_set"), fs.name))
-    feats = mine.column("feature")
+    feats = mine.column(FEATURE_COLUMNS[fs.shape])
     undeclared = pc.invert(pc.is_in(feats, pa.array(list(fs.features), pa.string())))
     if feats.null_count or pc.any(undeclared).as_py():
         bad = sorted(set(feats.filter(undeclared).to_pylist()) - {None})
@@ -359,6 +389,121 @@ def _check_features(name: str, fs: FeatureSet, table: pa.Table) -> None:
             )
 
 
+#: Rows a shape holds once per protein and feature set: these columns
+#: identify one (a domain by its rank; a term by namespace, term and source).
+_UNIQUE_ROWS = {
+    "domains": ("rank",),
+    "terms": ("namespace", "term", "source"),
+}
+
+
+def _check_shape_rows(name: str, shape: str, table: pa.Table, batch: Batch) -> None:
+    """What a shape promises of each row beyond its schema: a domain's
+    spans are ordered and on the protein (its model span on the model), and
+    no row is given twice."""
+    if not table.num_rows:
+        return
+    unique = _UNIQUE_ROWS.get(shape)
+    if unique:
+        cols = [*_KEY, "feature_set", *unique]
+        if table.select(cols).group_by(cols).aggregate([]).num_rows != table.num_rows:
+            raise AnnotatorContractError(
+                f"{name}: {shape} rows repeat a {'/'.join(unique)} of one protein"
+            )
+    if shape != "domains":
+        return
+    lengths = batch.proteins.select(_KEY).append_column(
+        "_len", pc.utf8_length(batch.proteins.column("protein"))
+    )
+    on = table.join(lengths, _KEY, join_type="left outer")
+    n = on.column("_len")
+
+    def bad(lo: str, hi: str, top) -> pa.Array:
+        a, b = on.column(lo), on.column(hi)
+        wrong = pc.or_(pc.less(a, 0), pc.greater_equal(a, b))
+        if top is not None:
+            wrong = pc.or_(wrong, pc.greater(b, top))
+        return pc.fill_null(wrong, False)
+
+    for lo, hi, what in (
+        ("ali_start", "ali_end", "alignment"),
+        ("hmm_start", "hmm_end", "model span"),
+    ):
+        # A span is both ends or neither: null propagation would otherwise
+        # let a lone end through every check below (review of PR3.0).
+        half = pc.xor(pc.is_null(on.column(lo)), pc.is_null(on.column(hi)))
+        if pc.any(half).as_py():
+            raise AnnotatorContractError(f"{name}: a domain's {what} has one end")
+    if pc.any(pc.fill_null(pc.less_equal(on.column("model_length"), 0), False)).as_py():
+        raise AnnotatorContractError(f"{name}: a domain's model length is not positive")
+    for lo, hi, top, what in (
+        ("env_start", "env_end", n, "envelope"),
+        ("ali_start", "ali_end", n, "alignment"),
+        ("hmm_start", "hmm_end", on.column("model_length"), "model span"),
+    ):
+        if pc.any(bad(lo, hi, top)).as_py():
+            raise AnnotatorContractError(
+                f"{name}: a domain's {what} is empty, reversed or past its end"
+            )
+    inside = pc.or_(
+        pc.is_null(on.column("ali_start")),
+        pc.and_(
+            pc.greater_equal(on.column("ali_start"), on.column("env_start")),
+            pc.less_equal(on.column("ali_end"), on.column("env_end")),
+        ),
+    )
+    if not pc.all(pc.fill_null(inside, True)).as_py():
+        raise AnnotatorContractError(
+            f"{name}: a domain's alignment leaves its envelope"
+        )
+    _check_domain_ranks(name, table)
+
+
+def _check_domain_ranks(name: str, table: pa.Table) -> None:
+    """A protein's domains of one feature set are ranked 0, 1, ... along
+    it, by envelope start and then accession (the exporter orders an
+    architecture by rank, so a rank out of order is a wrong architecture;
+    review of PR3.0, 2026-12-10). Ranks are already unique."""
+    group = [*_KEY, "feature_set"]
+    counts = table.group_by(group).aggregate(
+        [("rank", "min"), ("rank", "max"), ("rank", "count")]
+    )
+    if not (
+        pc.all(pc.equal(counts.column("rank_min"), 0)).as_py()
+        and pc.all(
+            pc.equal(
+                pc.add(counts.column("rank_max").cast(pa.int64()), 1),
+                counts.column("rank_count"),
+            )
+        ).as_py()
+    ):
+        raise AnnotatorContractError(
+            f"{name}: a protein's domain ranks are not 0, 1, ... in order"
+        )
+    t = table.select([*group, "rank", "env_start", "accession"]).sort_by(
+        [(c, "ascending") for c in (*group, "rank")]
+    )
+    if t.num_rows < 2:
+        return
+    a, b = t.slice(0, t.num_rows - 1), t.slice(1)
+    same = pc.equal(a.column(group[0]), b.column(group[0]))
+    for c in group[1:]:
+        same = pc.and_(same, pc.equal(a.column(c), b.column(c)))
+    e0, e1 = a.column("env_start"), b.column("env_start")
+    in_order = pc.or_(
+        pc.less(e0, e1),
+        pc.and_(
+            pc.equal(e0, e1),
+            pc.less_equal(a.column("accession"), b.column("accession")),
+        ),
+    )
+    if pc.any(pc.and_(same, pc.invert(in_order))).as_py():
+        raise AnnotatorContractError(
+            f"{name}: a protein's domains are not ranked by envelope start, "
+            "then accession"
+        )
+
+
 def check_batch_result(
     annotator: Annotator, batch: Batch, result: BatchResult
 ) -> BatchResult:
@@ -370,7 +515,10 @@ def check_batch_result(
     * states the cache holds (``refused`` with a reason is allowed: a tool
       may refuse at run time), reasons where C7 needs them;
     * result rows only of declared feature sets, each written to its
-      shape's table, and a ``hit`` exactly where a feature set has rows.
+      shape's table, naming only declared features, and a ``hit`` exactly
+      where a feature set has rows;
+    * what a shape promises of its rows (a domain's spans on the protein
+      and in order, no domain rank or term given twice).
     """
     name = annotator.name
     caps = annotator.capabilities
@@ -447,8 +595,8 @@ def check_batch_result(
                 raise AnnotatorContractError(
                     f"{name}: feature set {s} is {fs.shape}, not {shape}"
                 )
-            if shape in ("scalars", "regions"):
-                _check_features(name, fs, table)
+            _check_features(name, fs, table)
+        _check_shape_rows(name, shape, table, batch)
         if table.num_rows:
             on = table.select([*_KEY, "feature_set"]).join(
                 hits, [*_KEY, "feature_set"], join_type="left outer"

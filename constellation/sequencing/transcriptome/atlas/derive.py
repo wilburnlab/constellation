@@ -21,7 +21,7 @@ carries such stages through its own rebuilds by the same rule.
 from __future__ import annotations
 
 import dataclasses
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 
 from constellation.core import revisions as R
@@ -29,14 +29,25 @@ from constellation.core.manifests import read_manifest, write_manifest
 from constellation.sequencing.transcriptome.atlas.manifest import AtlasManifest
 
 
-def derive_atlas(atlas_dir: Path, stages: Mapping[str, R.NewStage]) -> R.Derived:
+def derive_atlas(
+    atlas_dir: Path,
+    stages: Mapping[str, R.NewStage],
+    *,
+    check: Callable[[Path, R.Derived], None] | None = None,
+) -> R.Derived:
     """Publish a new revision of the atlas at ``atlas_dir``: the current one
     plus ``stages`` (:func:`core.revisions.derive`, under the atlas's lock).
     The manifest is the current one's, with the new revision's stages,
     contents (the current order, then the new stages), what was carried,
-    and a note for each stage dropped."""
+    and a note for each stage dropped.
+
+    ``check(building, derived)``, if given, sees the new revision whole
+    (carried stages linked, new ones copied) before its manifest is written;
+    whatever it raises stops the publication, and the build is removed."""
 
     def manifest(base_dir: Path, building: Path, derived: R.Derived) -> None:
+        if check is not None:
+            check(building, derived)
         was = read_manifest(base_dir, AtlasManifest)
         notes = {k: v for k, v in was.notes.items() if k in derived.keys}
         for name in derived.added:
