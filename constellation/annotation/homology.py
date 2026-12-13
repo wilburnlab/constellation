@@ -1,11 +1,21 @@
 """``homology``: proteins searched against protein databases by mmseqs2.
 
-One feature set per target, ``homology.<target>`` (``hits``):
-``homology.swissprot`` against an installed SwissProt
-(``annotation.databases``), and ``homology.proteome`` against an organism's
-proteome (a reference install's ``protein.faa``, given by path; review P9).
-A protein with a hit has up to ``max_hits`` rows, ranked from 0 by mmseqs's
-own order (e-value, then bit score); one with none is ``no_hit``.
+One annotator and one cache identity per target (PR3a §3), each giving one
+feature set ``homology.<target>`` (``hits``): ``homology.swissprot``
+against an installed SwissProt (``annotation.databases``), and
+``homology.proteome`` against an organism's proteome (a reference install's
+``protein.faa``, given by path; review P9). A protein with a hit has up to
+``max_hits`` rows, ranked from 0 by mmseqs's own order (e-value, then bit
+score); one with none is ``no_hit``. A hit row's ``database`` is the
+target's name (``swissprot``, ``proteome``); what the target is called —
+the release, the reference handle — is a display label kept in the store's
+provenance, never in the identity, so the same bytes under two labels are
+one store.
+
+``homology`` itself is the shorthand ``transcriptome annotate`` expands to
+the targets, and the reader of stores made before the split (adapter 1:
+one identity over every target, the label in the identity and in each hit
+row).
 
 Each target is made into an mmseqs database and index once
 (``createdb`` + ``createindex``, through ``core.stages.stamped_build``,
@@ -20,17 +30,16 @@ mmseqs takes every canonical residue (``X``, ``U``, ``B``, ...: the survey,
 ``data/_raw/annotation/mmseqs2/``), so nothing is refused; a protein too
 short to seed a k-mer (a single residue) is ``no_hit``, not an error.
 
-The identity holds mmseqs's version and SHA-256, each target's identity
-(a database's release and fetched SHA-256; a proteome's name and
-SHA-256), and every parameter that changes a hit. Threads and the memory
-split do not.
+The identity holds mmseqs's version and SHA-256, the target's content (a
+database's release and fetched SHA-256; a proteome's SHA-256), and every
+parameter that changes a hit. Threads and the memory split do not.
 """
 
 from __future__ import annotations
 
 import os
 import shutil
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -57,10 +66,15 @@ from constellation.core.stages import stage_key, stamped_build
 __all__ = [
     "CONVERTALIS_FORMAT",
     "Homology",
+    "TARGET_NAMES",
     "Target",
+    "database_target",
     "parse_convertalis",
     "proteome_target",
 ]
+
+#: The targets registered as annotators (``homology.<name>``).
+TARGET_NAMES = ("swissprot", "proteome")
 
 #: The columns asked of ``convertalis``, in order (``theader`` last: a
 #: header may hold anything but a tab).
@@ -85,8 +99,9 @@ CONVERTALIS_FORMAT = (
 
 @dataclass(frozen=True)
 class Target:
-    """A protein FASTA searched as feature set ``homology.<name>``, labelled
-    ``database`` in hit rows (``<db>@<release>``)."""
+    """A protein FASTA searched as feature set ``homology.<name>``.
+    ``database`` is its display label (``<db>@<release>``, a reference
+    handle), kept in provenance; ``identity`` is its content."""
 
     name: str
     database: str
@@ -96,9 +111,10 @@ class Target:
     derived_root: Path
     db: Database | None = field(default=None, compare=False)
     #: What the index's files depend on (the FASTA's bytes; never the
-    #: label, which names the target only in hit rows and the annotator's
-    #: identity). None: ``identity``.
+    #: label). None: ``identity``.
     index_identity: dict[str, Any] | None = None
+    licence: str | None = None
+    attribution: str | None = None
 
 
 def database_target(db: Database, *, name: str | None = None) -> Target:
@@ -109,22 +125,33 @@ def database_target(db: Database, *, name: str | None = None) -> Target:
         identity=db.identity(),
         derived_root=db.derived_dir("x", "x", {}).parent,
         db=db,
+        licence=db.meta.get("licence"),
+        attribution=db.meta.get("attribution"),
     )
 
 
-def proteome_target(fasta: Path | str, label: str, *, name: str = "proteome") -> Target:
-    """An organism's proteome (``protein.faa`` of a reference install),
-    ``label`` naming it in hit rows (its handle, e.g.
-    ``mus_musculus@refseq-GCF_000001635.27``)."""
+def proteome_target(
+    fasta: Path | str,
+    label: str,
+    *,
+    name: str = "proteome",
+    licence: str | None = None,
+    attribution: str | None = None,
+) -> Target:
+    """An organism's proteome (``protein.faa`` of a reference install).
+    ``label`` (its handle, e.g. ``mus_musculus@refseq-GCF_000001635.27``) is
+    what the store's provenance records it as; its identity is its bytes."""
     fasta = Path(fasta)
     sha = cached_sha256(fasta)
     return Target(
         name=name,
         database=label,
         fasta=fasta,
-        identity={"proteome": label, "sha256": sha},
+        identity={"proteome_sha256": sha},
         derived_root=databases_root() / "_proteomes" / sha[:32] / "derived",
         index_identity={"fasta_sha256": sha},
+        licence=licence,
+        attribution=attribution,
     )
 
 
@@ -184,50 +211,100 @@ def parse_convertalis(
     return rows
 
 
-def _feature_set(name: str, label: str) -> FeatureSet:
-    return FeatureSet(f"homology.{name}", "hits", (label,), f"mmseqs2 hits in {label}")
+def _feature_set(name: str, feature: str) -> FeatureSet:
+    return FeatureSet(f"homology.{name}", "hits", (feature,), f"mmseqs2 hits in {name}")
 
 
 def _target_label(entry: dict[str, Any]) -> str:
-    """A target's hit-row label (``Target.database``) from its entry in an
-    identity: a proteome's label, or ``<database>@<release>``."""
+    """An adapter-1 target's hit-row label from its entry in an identity: a
+    proteome's label, or ``<database>@<release>``."""
     if "proteome" in entry:
         return str(entry["proteome"])
     return f"{entry['database']}@{entry['release']}"
 
 
-class Homology:
-    """Proteins searched against ``targets`` by mmseqs2."""
+def identity_v2(
+    target: Mapping[str, Any],
+    *,
+    mmseqs: Mapping[str, Any],
+    search: list[str],
+    max_hits: int,
+    fmt: list[str],
+) -> dict[str, Any]:
+    """An adapter-2 identity: ``target`` is its name and content
+    (``{"name", ...}``), ``mmseqs`` the tool's version and SHA-256. What
+    :meth:`Homology.identity` returns, and what a store migrated from
+    adapter 1 is made under (``annotation.migrate``)."""
+    return {
+        "name": f"homology.{target['name']}",
+        "adapter_version": 2,
+        "mmseqs2": {"version": mmseqs["version"], "sha256": mmseqs["sha256"]},
+        "target": dict(target),
+        "search": list(search),
+        "max_hits": int(max_hits),
+        "format": list(fmt),
+    }
 
-    name = "homology"
-    ADAPTER_VERSION = 1
-    ADAPTER_VERSIONS = (1,)
+
+def target_from_v1(entry: Mapping[str, Any]) -> tuple[dict[str, Any], str]:
+    """An adapter-1 target entry as adapter 2's ``(target, label)``: a
+    proteome by its FASTA's SHA-256, a database by its identity; the label
+    (what adapter 1 wrote in hit rows) goes to provenance."""
+    label = _target_label(dict(entry))
+    if "proteome" in entry:
+        return {"name": entry["name"], "proteome_sha256": entry["sha256"]}, label
+    return {
+        "name": entry["name"],
+        "database": entry["database"],
+        "release": entry["release"],
+        "sha256": entry["sha256"],
+    }, label
+
+
+class Homology:
+    """Proteins searched against one target by mmseqs2, as
+    ``homology.<target>``."""
+
+    ADAPTER_VERSION = 2
+    #: 1: before the split (one identity over every target; read only).
+    ADAPTER_VERSIONS = (1, 2)
+
+    @classmethod
+    def provided_feature_sets(cls, name: str) -> tuple[str, ...]:
+        if not name.startswith("homology.") or name.removeprefix("homology.") not in TARGET_NAMES:
+            raise ValueError(f"{name!r} is not a homology target (homology.<{'|'.join(TARGET_NAMES)}>)")
+        return (name,)
 
     @classmethod
     def declared_feature_sets(cls, identity: dict[str, Any]) -> tuple[FeatureSet, ...]:
-        """One ``homology.<target>`` per target the identity names."""
-        return tuple(
-            _feature_set(t["name"], _target_label(t)) for t in identity["targets"]
-        )
+        """Adapter 2: the one set of its target; adapter 1: one per target
+        the identity names, each labelled as it was."""
+        if identity.get("adapter_version") == 1:
+            return tuple(
+                _feature_set(t["name"], _target_label(t)) for t in identity["targets"]
+            )
+        t = identity["target"]["name"]
+        return (_feature_set(t, t),)
 
     @classmethod
     def declared_licences(cls, identity: dict[str, Any]) -> dict[str, str]:
         from constellation.annotation.databases import DATABASES
 
-        out = {}
-        for t in identity["targets"]:
-            if "proteome" in t:
-                licence = f"the reference's ({t['proteome']})"
-            else:
-                spec = DATABASES.get(str(t.get("database")))
-                licence = spec.licence if spec is not None else "see source"
-            out[f"homology.{t['name']}"] = licence
-        return out
+        def licence(entry: dict[str, Any]) -> str:
+            if "proteome" in entry or "proteome_sha256" in entry:
+                return "the proteome's source (see the store's provenance)"
+            spec = DATABASES.get(str(entry.get("database")))
+            return spec.licence if spec is not None else "see source"
+
+        if identity.get("adapter_version") == 1:
+            return {f"homology.{t['name']}": licence(t) for t in identity["targets"]}
+        t = identity["target"]
+        return {f"homology.{t['name']}": licence(t)}
 
     def __init__(
         self,
         *,
-        targets: Sequence[Target] | None = None,
+        target: Target | None = None,
         sensitivity: float = 7.5,
         evalue: float = 1e-3,
         max_hits: int = 5,
@@ -235,12 +312,10 @@ class Homology:
         split_memory_limit: str | None = None,
         index: bool = True,
     ) -> None:
-        if targets is None:
-            targets = [database_target(open_database("swissprot"))]
-        names = [t.name for t in targets]
-        if not targets or len(set(names)) != len(names):
-            raise ValueError(f"homology needs targets, each named once: {names}")
-        self.targets = tuple(targets)
+        if target is None:
+            target = database_target(open_database("swissprot"))
+        self.target = target
+        self.name = f"homology.{target.name}"
         self.sensitivity = sensitivity
         self.evalue = evalue
         self.max_hits = max_hits
@@ -252,7 +327,7 @@ class Homology:
         #: own sensitivity).
         self.precompute_index = index
         self.capabilities = Capabilities(
-            feature_sets=tuple(_feature_set(t.name, t.database) for t in self.targets),
+            feature_sets=(_feature_set(target.name, target.name),),
             batch_size=20_000,
         )
         self._mmseqs: dict[str, Any] | None = None
@@ -268,18 +343,21 @@ class Homology:
         return ["-s", str(self.sensitivity), "-e", format(self.evalue, "g"), "-a"]
 
     def identity(self) -> dict[str, Any]:
-        tool = self._tool()
+        return identity_v2(
+            {"name": self.target.name, **self.target.identity},
+            mmseqs=self._tool(),
+            search=self._search_args(),
+            max_hits=self.max_hits,
+            fmt=list(CONVERTALIS_FORMAT),
+        )
+
+    def provenance(self) -> dict[str, Any]:
+        """What the store records of its target (never part of the key)."""
         return {
-            "name": self.name,
-            "adapter_version": self.ADAPTER_VERSION,
-            "mmseqs2": {"version": tool["version"], "sha256": tool["sha256"]},
-            "targets": [
-                {"name": t.name, "database": t.database, **t.identity}
-                for t in self.targets
-            ],
-            "search": self._search_args(),
-            "max_hits": self.max_hits,
-            "format": list(CONVERTALIS_FORMAT),
+            "label": self.target.database,
+            "source": str(self.target.fasta),
+            "licence": self.target.licence,
+            "attribution": self.target.attribution,
         }
 
     def check(self, batch: Batch) -> Refusals:
@@ -351,7 +429,7 @@ class Homology:
         threads = ["--threads", str(self.threads)]
         status_parts, hit_parts = [], []
         queries = list(range(len(batch)))
-        for t in self.targets:
+        for t in (self.target,):
             tdb = self.index(t)
             aln = work_dir / f"aln_{t.name}"
             run_mmseqs(
@@ -398,7 +476,7 @@ class Homology:
                     "content_id": keys.column("content_id"),
                     "seq_digest": keys.column("seq_digest"),
                     "feature_set": [fs] * len(rows),
-                    "database": [t.database] * len(rows),
+                    "database": [t.name] * len(rows),
                 }
                 for name in ANNOTATION_HIT_TABLE.names[4:]:
                     cols[name] = [r[name] for r in rows]

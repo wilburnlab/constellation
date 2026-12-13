@@ -79,6 +79,10 @@ class Disorder:
     ADAPTER_VERSIONS = (1,)
 
     @classmethod
+    def provided_feature_sets(cls, name: str) -> tuple[str, ...]:
+        return tuple(f.name for f in FEATURE_SETS)
+
+    @classmethod
     def declared_feature_sets(cls, identity: dict[str, Any]) -> tuple[FeatureSet, ...]:
         return FEATURE_SETS
 

@@ -277,7 +277,17 @@ class BatchResult:
 
 @runtime_checkable
 class Annotator(Protocol):
-    """A tool that computes feature sets of proteins."""
+    """A tool that computes feature sets of proteins.
+
+    Optional, beside the protocol's members:
+
+    - ``auxiliary_sources() -> {name: path}``: where to copy each auxiliary
+      file its identity declares (``store``) from, when its store is made;
+    - ``provenance() -> {label, source, licence, attribution}``: what the
+      store records of where its inputs came from (never part of the key);
+    - on the class, ``provided_feature_sets(name)``, ``declared_feature_sets``,
+      ``declared_licences`` (``registry``) and a summary (``summary``).
+    """
 
     name: str
     capabilities: Capabilities

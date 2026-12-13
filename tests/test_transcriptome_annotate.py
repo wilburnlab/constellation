@@ -1189,6 +1189,7 @@ def test_annotate_publishes_a_revision_with_the_annotation_stage(atlas, tmp_path
         "contained",
         "same_gene",
         "shared_reads",
+        "same_protein",
     }
     same = read_layer(after, "same_gene")
     assert same.num_rows > 0  # two clusters per fake gene

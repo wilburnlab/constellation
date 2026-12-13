@@ -790,7 +790,9 @@ def _doctor_annotation_rows() -> list[tuple[str, str, str, str]]:
             )
             continue
         db = found[-1]
-        where = f"{db.data_path}" + (" (legacy reference install)" if db.legacy else "")
+        where = f"{db.dir / 'data' if db.files else db.data_path}" + (
+            " (legacy reference install)" if db.legacy else ""
+        )
         rows.append((name, "ok", db.release, where))
     # metapredict runs in-process (the disorder annotator): report the
     # installed package without importing it (it loads torch).
@@ -803,6 +805,16 @@ def _doctor_annotation_rows() -> list[tuple[str, str, str, str]]:
     else:
         status = "ok" if int(version.split(".")[0]) >= 3 else "too old"
         rows.append(("metapredict", status, version, "python package (in-process)"))
+    # pyhmmer runs in-process (the pfam annotator), pinned to the minor
+    # version its fields were surveyed under.
+    try:
+        version = metadata.version("pyhmmer")
+    except metadata.PackageNotFoundError:
+        rows.append(("pyhmmer", "not found", "—", "(pip install 'pyhmmer>=0.12.3,<0.13')"))
+    else:
+        parts = tuple(int(x) for x in version.split(".")[:3] if x.isdigit())
+        status = "ok" if (0, 12, 3) <= parts < (0, 13) else "unsupported"
+        rows.append(("pyhmmer", status, version, "python package (in-process)"))
     return rows
 
 
@@ -2403,10 +2415,11 @@ def _build_transcriptome_parser(subs) -> None:
         "annotate",
         help=(
             "Annotate an atlas's clusters (those with at least --min-reads "
-            "reads): their proteins by homology and disorder into the shared "
-            "annotation cache, the clusters by their ORF call and the gene "
-            "their reads were aligned to; then the layers (equivalent, "
-            "contained, same_gene, shared_reads) and one feature table, "
+            "reads): their proteins by homology, disorder, Pfam and eggNOG into "
+            "the shared annotation cache, the clusters by their ORF call and the "
+            "gene their reads were aligned to; then the layers (equivalent, "
+            "contained, same_gene, shared_reads, same_protein, and "
+            "protein_homology when asked) and one feature table, "
             "published as a new revision of the atlas."
         ),
     )
@@ -2415,10 +2428,14 @@ def _build_transcriptome_parser(subs) -> None:
     )
     p_ann.add_argument(
         "--annotators",
-        default="orf_features,homology,disorder,read_vote",
+        default=None,
         help=(
-            "comma-separated, of orf_features, homology, disorder, read_vote "
-            "(default: all four; read_vote needs --align-dir)"
+            "comma-separated, of orf_features, homology (shorthand for "
+            "homology.swissprot and, given a reference, homology.proteome), "
+            "homology.swissprot, homology.proteome, disorder, pfam, eggnog, "
+            "read_vote (default: orf_features, homology, disorder, read_vote; read_vote "
+            "needs --align-dir). Each feature set has one provider: a set a "
+            "--use store gives is not run, and naming it here as well is refused"
         ),
     )
     p_ann.add_argument(
@@ -2465,9 +2482,23 @@ def _build_transcriptome_parser(subs) -> None:
         default=[],
         metavar="NAME=IDENTITY_KEY",
         help=(
-            "publish a sequence-keyed annotator (homology, disorder) from that "
-            "store of the cache, as it is, without running it (repeatable; "
-            "`constellation annotation list` shows the stores)"
+            "publish a sequence-keyed annotator (homology.swissprot, "
+            "homology.proteome, disorder, pfam, eggnog, or homology for a store made before "
+            "the split by target) from that store of the cache, as it is, "
+            "without running it (repeatable; `constellation annotation list` "
+            "shows the stores)"
+        ),
+    )
+    p_ann.add_argument(
+        "--layer",
+        action="append",
+        default=[],
+        choices=["protein_homology"],
+        help=(
+            "also build a layer that is built only when asked (repeatable): "
+            "protein_homology, an mmseqs2 search of the in-scope proteins "
+            "against themselves, from its cache entry if present; refused "
+            "before any work when neither the entry nor mmseqs is available"
         ),
     )
     p_ann.add_argument("--progress", action="store_true", help="say each step on stderr")
@@ -4810,7 +4841,11 @@ def _cmd_transcriptome_annotate(args: argparse.Namespace) -> int:
         print(f"error: {msg}", file=sys.stderr)
         return code
 
-    names = [a.strip() for a in args.annotators.split(",") if a.strip()]
+    names = (
+        None
+        if args.annotators is None
+        else list(dict.fromkeys(a.strip() for a in args.annotators.split(",") if a.strip()))
+    )
     databases = [d.strip() for d in args.databases.split(",") if d.strip()]
     use: dict[str, str] = {}
     for item in args.use:
@@ -4854,6 +4889,7 @@ def _cmd_transcriptome_annotate(args: argparse.Namespace) -> int:
             cache_root=Path(args.cache_dir).expanduser() if args.cache_dir else None,
             min_found_fraction=args.min_found_fraction,
             use=use,
+            optional_layers=args.layer,
             progress=say,
         )
     except LockHeld:
@@ -4873,6 +4909,8 @@ def _cmd_transcriptome_annotate(args: argparse.Namespace) -> int:
     print(f"annotated: revision {result.revision} at {result.directory}")
     for name, states in result.record["feature_table"]["sets"].items():
         print(f"  {name}: " + ", ".join(f"{k} {v:,}" for k, v in sorted(states.items())))
+    for name, status in result.record.get("layers", {}).items():
+        print(f"  layer {name}: {status}")
     return 0
 
 
