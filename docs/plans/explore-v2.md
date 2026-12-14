@@ -630,6 +630,18 @@ Each records its result here and confirms or revises §8 before the work that de
 - the `demux_dir` defect is fixed: a saved session keeps each source's scalar fields beyond path, kind and label (`viz/sessions/cache.py::_normalize_source`), with a test that fails on `main`;
 - the synthetic atlas is in place (`tests/_explore_fixtures.py`). It holds every C7 state and reason, nullable hits, a sample with no reads, counts above 2^24, unassigned reads, punctuation and a non-ASCII letter in sample names, six layers, optional FASTA, and a re-finalized twin.
 
+### P3's report (2026-12-14)
+
+The grammar is `viz.explore.grammar` (lexer, parser, bounds, canonical form) and `viz.explore.filter` (names resolved against the catalogue, types checked, the Arrow evaluator). The oracle in `tests/test_viz_explore_filter.py` agrees with the evaluator on 3,600 random expressions over random tables and 1,500 over the synthetic atlas's own columns. It found two places where Arrow's answer was not the truth table's, both fixed:
+- `is_in` hashes `-0.0` apart from `0.0`, though `=` holds them equal. A float `in [...]` now carries both zeros.
+- An integer literal that no float holds (past 2^53) was rounded before it met a float column, so `f = 9007199254740993` matched 2^53. Comparisons are now exact both ways: an integer column against a float literal, and a float column against any integer. A float32 column is compared in float64, so a literal is never narrowed into it.
+
+Two rules the plan did not state, now in the code and the help:
+- A float NaN is a value and compares as IEEE does (`!=` true, every other comparison false), not as a null.
+- The canonical text names ids and is fully parenthesized, so it can be longer than what was written. It is bounded at 8,000 characters (`MAX_CANONICAL`), and a saved view's text is parsed back against that bound, not against the 2,000 for what is typed. The 1,000-literal bound on `in [...]` is reachable only in a canonical text.
+
+`<set> is <state>` takes a set's name or its state column, and canonicalizes to the state column's id.
+
 ## 8. Budgets (em_261116, this workstation; p95 unless stated)
 
 | What | Budget |

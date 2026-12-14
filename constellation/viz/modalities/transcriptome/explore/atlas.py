@@ -116,7 +116,9 @@ class AtlasExplore:
         for name, d in atlas_index_descriptors().items():
             if name not in held:
                 continue
-            typ = K.logical_type(self.handle.index.schema.field(name).type)
+            atype = self.handle.index.schema.field(name).type
+            typ = K.logical_type(atype)
+            width = atype.byte_width if pa.types.is_fixed_size_binary(atype) else None
             out.append(
                 K.Column(
                     id=K.column_id("index", name),
@@ -133,6 +135,7 @@ class AtlasExplore:
                     reducer=d.get("reducer"),
                     aliases=(name,),
                     source=("index", name),
+                    extra={"byte_width": width} if width else {},
                 )
             )
         return out
