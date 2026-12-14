@@ -470,12 +470,65 @@ def run_mmseqs_search(
             scratch_ctx.cleanup()
 
 
+def write_line_counts(
+    qdb: Path | str,
+    tdb: Path | str,
+    result: Path | str,
+    out_tsv: Path | str,
+    *,
+    log_dir: Path,
+    name: str,
+    threads: int | str = 1,
+) -> Path:
+    """Write ``out_tsv``: for every query of ``result`` (a prefilter or
+    alignment database), the number of result lines it holds, ``0`` where it
+    holds none (``result2stats --stat linecount`` then ``createtsv``).
+
+    These counts are made by mmseqs from the result database itself, not
+    from any file converted from it, so they say what a whole conversion of
+    it holds: a ``convertalis`` output that disagrees with them was cut short
+    (review of PR3a, 2026-12-13)."""
+    out_tsv = Path(out_tsv)
+    stats = out_tsv.with_suffix("")
+    th = ["--threads", str(threads)]
+    run_mmseqs(
+        ["result2stats", qdb, tdb, result, stats, "--stat", "linecount", *th],
+        log_dir=log_dir,
+        name=f"{name}_result2stats",
+    )
+    run_mmseqs(
+        ["createtsv", qdb, stats, out_tsv, *th],
+        log_dir=log_dir,
+        name=f"{name}_createtsv",
+    )
+    return out_tsv
+
+
+def read_line_counts(path: Path | str) -> dict[str, int]:
+    """A :func:`write_line_counts` table as ``{query name: lines}``; a row
+    that is not ``name<TAB>count``, or a name given twice, is a
+    ``ValueError``."""
+    out: dict[str, int] = {}
+    for line in Path(path).read_text().splitlines():
+        if not line:
+            continue
+        parts = line.split("\t")
+        if len(parts) != 2 or not parts[1].isdigit():
+            raise ValueError(f"{Path(path).name}: not a line count: {line[:200]!r}")
+        if parts[0] in out:
+            raise ValueError(f"{Path(path).name}: {parts[0]!r} counted twice")
+        out[parts[0]] = int(parts[1])
+    return out
+
+
 __all__ = [
     "DEFAULT_FORMAT_OUTPUT",
     "MmseqsResult",
     "MmseqsRunError",
     "build_easy_search_args",
     "mmseqs_identity",
+    "read_line_counts",
     "run_mmseqs",
     "run_mmseqs_search",
+    "write_line_counts",
 ]

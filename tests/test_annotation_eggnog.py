@@ -226,9 +226,12 @@ if [ "$1" = "-c" ]; then
 fi
 shift  # emapper.py
 argv="$*"
-out=""; name=""
+out=""; name=""; data=""; inp=""
 while [ $# -gt 0 ]; do
-  case "$1" in --output_dir) out="$2"; shift 2;; -o) name="$2"; shift 2;; *) shift;; esac
+  case "$1" in
+    --output_dir) out="$2"; shift 2;; -o) name="$2"; shift 2;;
+    --data_dir) data="$2"; shift 2;; -i) inp="$2"; shift 2;; *) shift;;
+  esac
 done
 echo "$argv GIT_DIR=$GIT_DIR" > "$out/../argv.txt"
 if [ -n "$FAKE_EMAPPER_PIDFILE" ]; then
@@ -238,6 +241,9 @@ if [ -n "$FAKE_EMAPPER_PIDFILE" ]; then
   wait
   exit 0
 fi
+# As emapper does, the paths are read from its own working directory.
+[ -d "$data" ] || { echo "no data directory $data" >&2; exit 3; }
+[ -f "$inp" ] || { echo "no input $inp" >&2; exit 3; }
 mode="$FAKE_EMAPPER_WRITE"
 if [ -n "$FAKE_EMAPPER_ONCE" ] && [ ! -e "$FAKE_EMAPPER_ONCE" ]; then
   touch "$FAKE_EMAPPER_ONCE"; mode=none   # the first run exits 0 having written nothing
@@ -327,6 +333,21 @@ def test_a_run_writes_its_settings_and_reads_its_outputs(fake_home, tmp_path):
     argv = (work / "argv.txt").read_text()
     assert "--dmnd_algo 0" in argv and "--sensmode sensitive" in argv
     assert "--dbmem" not in argv and "GIT_DIR=/dev/null" in argv
+
+
+def test_relative_paths_name_the_same_files_in_emapper(fake_home, tmp_path, monkeypatch):
+    """A relative databases root and work directory are made absolute
+    before emapper changes directory (review of PR3a, 2026-12-13)."""
+    monkeypatch.chdir(tmp_path)
+    batch = Batch("b", protein_keys(_distinct_fixture()))
+    eg = Eggnog(database=_Db(Path("db") / "eggnog"), cpus=1)
+    work = Path("work")
+    work.mkdir()
+    res = check_batch_result(eg, batch, eg.run(batch, work))
+    assert HIT in res.status.column("state").to_pylist()
+    argv = (tmp_path / "work" / "argv.txt").read_text().split()
+    data = argv[argv.index("--data_dir") + 1]
+    assert data == str(tmp_path / "db" / "eggnog" / "data")
 
 
 def _distinct_fixture() -> list[str]:

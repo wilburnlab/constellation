@@ -466,7 +466,10 @@ class Eggnog:
         from constellation.thirdparty.eggnog_mapper import emapper_home, run_emapper
         from constellation.thirdparty.registry import find
 
-        work_dir = Path(work_dir)
+        # Absolute before emapper's change of directory: a relative work
+        # directory or databases root would otherwise name nothing there
+        # (review of PR3a, 2026-12-13).
+        work_dir = Path(work_dir).absolute()
         fasta = work_dir / "query.fasta"
         with fasta.open("w") as fh:
             for i, seq in enumerate(batch.sequences):
@@ -479,7 +482,7 @@ class Eggnog:
         for k, v in SETTINGS.items():
             args += [k, v]
         args += [
-            "-i", fasta, "--data_dir", self.db.dir / "data", "--output_dir", out,
+            "-i", fasta, "--data_dir", Path(self.db.dir).absolute() / "data", "--output_dir", out,
             "-o", "run", "--temp_dir", tmp, "--cpu", str(self.cpus), "--override",
         ]  # fmt: skip
         run_emapper(

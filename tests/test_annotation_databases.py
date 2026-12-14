@@ -518,6 +518,47 @@ def test_a_single_file_install_written_before_pr3a_opens_unchanged(served):
     assert {k: v for k, v in target.items() if k != "name"} == db.identity()
 
 
+@pytest.mark.parametrize(
+    "damage",
+    ["not_toml", "no_name", "no_release", "no_files", "files_not_a_table", "other_release"],
+)
+def test_malformed_metadata_does_not_hide_a_healthy_release(two_files, damage):
+    """Review of PR3a, 2026-12-13: a ``meta.toml`` that was not TOML, or
+    lacked a key, raised its own error out of the listing."""
+    import tomllib
+
+    old = dbm.fetch("swissprot", release="38.0")
+    dbm.fetch("swissprot", release="39.0")
+    meta_path = old.dir / dbm.META
+    meta = tomllib.loads(meta_path.read_text())
+    if damage == "not_toml":
+        text = "name = [unterminated\n"
+    else:
+        lines = meta_path.read_text().splitlines()
+        if damage == "no_name":
+            lines = [x for x in lines if not x.startswith("name ")]
+        elif damage == "no_release":
+            lines = [x for x in lines if not x.startswith("release ")]
+        elif damage == "no_files":
+            assert "data_files" in meta
+            lines = [x for x in lines if not x.startswith("data_files")]
+            lines = [x for x in lines if not x.startswith("data_file ")]
+        elif damage == "files_not_a_table":
+            lines = [x.replace("data_files = [", "data_files = 7 #[") for x in lines]
+        else:
+            lines = [x.replace('"38.0"', '"39.0"') if x.startswith("release ") else x for x in lines]
+        text = "\n".join(lines) + "\n"
+    meta_path.write_text(text)
+    faults: list[str] = []
+    assert [db.release for db in dbm.installed("swissprot", faults=faults)] == ["39.0"]
+    assert len(faults) == 1 and "38.0" in faults[0]
+    with pytest.raises(DatabaseError):
+        dbm.open_database("swissprot", "38.0")
+    with pytest.raises(DatabaseError):
+        dbm.installed("swissprot")
+    assert dbm.open_database("swissprot").release == "39.0"
+
+
 def test_a_damaged_release_does_not_keep_a_healthy_one_from_opening(two_files, capsys):
     """Review of PR3a, 2026-12-12: opening one release opened every one,
     so a damaged older release kept the newer from opening."""

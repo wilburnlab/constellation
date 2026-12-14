@@ -700,10 +700,36 @@ def _check_size(directory: Path, rel: str, recorded: int | None) -> Path:
 
 
 def _open_installed(directory: Path) -> Database:
+    """The install at ``directory``; anything wrong with it, its metadata
+    unreadable, malformed or missing a key included, is a DatabaseError
+    naming it, so that a listing can pass over it (review of PR3a,
+    2026-12-13: a damaged ``meta.toml`` raised its own error and hid every
+    healthy release)."""
+    try:
+        db = _read_installed(directory)
+    except DatabaseError:
+        raise
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError) as exc:
+        raise DatabaseError(
+            f"{directory}: {META} is not a database install's "
+            f"({type(exc).__name__}: {exc})"
+        ) from exc
+    if (db.name, db.release) != (directory.parent.name, directory.name):
+        raise DatabaseError(
+            f"{directory}: {META} names {db.name} {db.release}, not the "
+            "database and release of its directory"
+        )
+    return db
+
+
+def _read_installed(directory: Path) -> Database:
     meta_path = directory / META
     if not is_done(directory) or not meta_path.exists():
         raise DatabaseError(f"{directory} is not a whole database install")
     meta = tomllib.loads(meta_path.read_text(encoding="utf-8"))
+    for key, typ in (("name", str), ("release", str)):
+        if not isinstance(meta.get(key), typ):
+            raise DatabaseError(f"{directory}: {META} has no {key}")
     if "data_files" in meta:
         recorded = meta.get("files", {})
         files: dict[str, DataFile] = {}

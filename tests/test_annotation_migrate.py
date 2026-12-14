@@ -321,7 +321,10 @@ def test_a_disagreeing_result_is_reported_never_applied(tmp_path, monkeypatch, c
     annotate(PROTEINS[:1], [Current(proteome_entry("x"), salt="-other")], cache_root=root)
     report = migrate(root, key)
     pr = report.targets[1]
-    assert not report.ok and pr.conflicts == 1 and pr.source_equivalent
+    assert not report.ok and pr.conflicts == 1
+    # Every source pair is there, but one differs: covered, not equivalent.
+    assert pr.source_covered and not pr.source_equivalent
+    assert report.to_json()["targets"][1]["source_equivalent"] is False
     (c,) = report.conflicts
     assert c["feature_set"] == "homology.proteome" and c["source_state"] == HIT
     assert c["source_rows"][0]["target"] != c["destination_rows"][0]["target"]

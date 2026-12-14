@@ -565,8 +565,9 @@ def protein_homology_layer(atlas, cluster_ids, entry, *, reused: bool = False) -
                 f"protein_homology: cache entry {entry.path} holds other proteins "
                 "than this scope's"
             )
-        prot = entry.proteins()
-        hits = entry.hits()
+        # Held to everything the entry says of itself, the same contract as
+        # the preflight's (review of PR3a, 2026-12-13).
+        prot, hits = entry.tables()
         record = entry.record
     head = heads.column("head").to_numpy()
     q = hits.column("query").to_numpy().astype(np.int64)

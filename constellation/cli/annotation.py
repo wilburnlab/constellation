@@ -109,7 +109,7 @@ def _cmd_migrate_homology(args: argparse.Namespace) -> int:
             f"{t.feature_set} -> {t.destination}: {t.source_terminal:,} source pairs, "
             f"{t.committed:,} committed, {t.present:,} already present, "
             f"{t.conflicts:,} conflicts"
-            + ("" if t.source_equivalent else "  (NOT every source pair is in the destination)")
+            + ("" if t.source_covered else "  (NOT every source pair is in the destination)")
         )
     if not report.ok:
         print(

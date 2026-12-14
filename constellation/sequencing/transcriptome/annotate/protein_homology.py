@@ -175,49 +175,137 @@ class Entry:
         return str(self.record["key"])
 
     def proteins(self) -> pa.Table:
-        return pq.read_table(self.path / "proteins.parquet")
+        return self.tables()[0]
 
     def hits(self) -> pa.Table:
-        return pq.read_table(self.path / "hits.parquet")
+        return self.tables()[1]
 
-    def damage(self) -> list[str]:
-        """What keeps this entry from being read: its tables missing, not
-        readable, not of their schemas, or not of the counts its record
-        gives. Footers only; nothing is loaded (review of PR3a, 2026-12-12:
-        a stamped entry missing a table passed the preflight)."""
-        faults = []
-        if not (self.path / "layer.json").is_file():
-            faults.append("layer.json is missing")
-        for name, schema, rows in (
-            ("proteins.parquet", PROTEINS_SCHEMA, self.record.get("n_proteins")),
-            ("hits.parquet", HITS_SCHEMA, self.record.get("hits")),
-        ):
-            path = self.path / name
-            if not path.is_file():
-                faults.append(f"{name} is missing")
-                continue
-            try:
-                meta = pq.read_metadata(path)
-                got = meta.schema.to_arrow_schema()
-            except Exception as exc:  # noqa: BLE001 - any unreadable file is damage
-                faults.append(f"{name} is not readable ({type(exc).__name__}: {exc})")
-                continue
-            if [(f.name, f.type) for f in got] != [(f.name, f.type) for f in schema]:
-                faults.append(f"{name} is not of its schema")
-            elif rows is not None and meta.num_rows != rows:
-                faults.append(f"{name} has {meta.num_rows} rows, its record {rows}")
-        return faults
-
-    def check(self) -> Entry:
-        """This entry, or LayerUnavailable naming its damage."""
-        faults = self.damage()
+    def tables(self) -> tuple[pa.Table, pa.Table]:
+        """``(proteins, hits)``, read and held to everything the entry says
+        of itself, or LayerUnavailable naming what is wrong. The one contract
+        between the cache and its readers: the preflight (:meth:`check`) and
+        publication both read through it, so nothing publication relies on
+        (positions into the proteins, which proteins, the counts, the
+        thresholds) goes unchecked (review of PR3a, 2026-12-13)."""
+        faults, tables = _validate(self.path, self.record)
         if faults:
             raise LayerUnavailable(
                 f"protein_homology: the cache entry {self.path} is damaged ("
                 + "; ".join(faults)
                 + "); remove it to search again"
             )
+        return tables
+
+    def damage(self) -> list[str]:
+        """What keeps this entry from being read (empty when nothing)."""
+        return _validate(self.path, self.record)[0]
+
+    def check(self) -> Entry:
+        """This entry, or LayerUnavailable naming its damage."""
+        self.tables()
         return self
+
+
+#: What every entry's record gives, and of what type.
+_RECORD_FIELDS: dict[str, type | tuple[type, ...]] = {
+    "version": int,
+    "key": str,
+    "proteins_digest": str,
+    "n_proteins": int,
+    "params": dict,
+    "mmseqs": dict,
+    "hits": int,
+    "saturated": int,
+    "capped": int,
+}
+
+
+def _read_parquet(path: Path, schema: pa.Schema, faults: list[str]) -> pa.Table | None:
+    name = path.name
+    if not path.is_file():
+        faults.append(f"{name} is missing")
+        return None
+    try:
+        t = pq.read_table(path)
+    except Exception as exc:  # noqa: BLE001 - any unreadable file is damage
+        faults.append(f"{name} is not readable ({type(exc).__name__}: {exc})")
+        return None
+    if [(f.name, f.type) for f in t.schema] != [(f.name, f.type) for f in schema]:
+        faults.append(f"{name} is not of its schema")
+        return None
+    if any(c.null_count for c in t.columns):
+        faults.append(f"{name} has nulls")
+        return None
+    return t.combine_chunks()
+
+
+def _validate(
+    path: Path, record: Mapping[str, Any]
+) -> tuple[list[str], tuple[pa.Table, pa.Table] | None]:
+    """The faults of the entry at ``path`` against its record, and its
+    tables when there are none."""
+    faults: list[str] = []
+    if not (path / "layer.json").is_file():
+        faults.append("layer.json is missing")
+    for name, typ in _RECORD_FIELDS.items():
+        v = record.get(name)
+        if v is None or isinstance(v, bool) or not isinstance(v, typ):
+            faults.append(f"its record has no {name}")
+    if faults:
+        return faults, None
+    if record["version"] != SEARCH_VERSION:
+        faults.append(f"its record is of version {record['version']}, not {SEARCH_VERSION}")
+    try:
+        params = SearchParams(**record["params"])
+    except (TypeError, ValueError) as exc:
+        faults.append(f"its record's parameters are not a search's ({exc})")
+        params = None
+    prot = _read_parquet(path / "proteins.parquet", PROTEINS_SCHEMA, faults)
+    hits = _read_parquet(path / "hits.parquet", HITS_SCHEMA, faults)
+    if faults or prot is None or hits is None or params is None:
+        return faults, None
+
+    n = prot.num_rows
+    if n != record["n_proteins"]:
+        faults.append(f"proteins.parquet has {n} rows, its record {record['n_proteins']}")
+    if hits.num_rows != record["hits"]:
+        faults.append(f"hits.parquet has {hits.num_rows} rows, its record {record['hits']}")
+    # Which proteins, in the order the hits index them.
+    keys = prot.select(["content_id", "seq_digest"])
+    if not keys.equals(distinct_keys(keys)):
+        faults.append("proteins.parquet is not distinct proteins in key order")
+    elif proteins_digest(keys) != record["proteins_digest"]:
+        faults.append("proteins.parquet holds other proteins than its record names")
+    n_pref = prot.column("n_prefilter").to_numpy().astype(np.int64)
+    n_qual = prot.column("n_qualifying").to_numpy().astype(np.int64)
+    sat = prot.column("saturated").to_numpy(zero_copy_only=False)
+    cap = prot.column("capped").to_numpy(zero_copy_only=False)
+    if n and (n_pref.min() < 1 or n_qual.min() < 0 or np.any(n_qual > n_pref - 1)):
+        faults.append("proteins.parquet has counts no search makes")
+    if not np.array_equal(sat, n_pref >= params.max_seqs) or not np.array_equal(
+        cap, n_qual >= params.max_hits
+    ):
+        faults.append("proteins.parquet's flags disagree with its counts")
+    if int(sat.sum()) != record["saturated"] or int(cap.sum()) != record["capped"]:
+        faults.append("proteins.parquet's flags disagree with its record")
+
+    q = hits.column("query").to_numpy().astype(np.int64)
+    t = hits.column("target").to_numpy().astype(np.int64)
+    if q.size and (min(q.min(), t.min()) < 0 or max(q.max(), t.max()) >= n):
+        faults.append("hits.parquet names a protein the entry does not hold")
+        return faults, None
+    if np.any(q == t):
+        faults.append("hits.parquet holds a self-hit")
+    if q.size > 1 and not np.all((q[1:] > q[:-1]) | ((q[1:] == q[:-1]) & (t[1:] > t[:-1]))):
+        faults.append("hits.parquet is not distinct pairs in order")
+    if not np.array_equal(np.bincount(q, minlength=n), np.minimum(n_qual, params.max_hits)):
+        faults.append("hits.parquet's hits per protein disagree with proteins.parquet")
+    ev = hits.column("evalue").to_numpy()
+    qc = hits.column("q_cov").to_numpy()
+    tc = hits.column("t_cov").to_numpy()
+    if not np.all((ev <= params.evalue) & (qc >= params.coverage) & (tc >= params.coverage)):
+        faults.append("hits.parquet holds a hit its parameters do not accept")
+    return faults, (None if faults else (prot, hits))
 
 
 def distinct_keys(keys: pa.Table) -> pa.Table:
@@ -370,27 +458,40 @@ def _index_of(names: pa.ChunkedArray, n: int, what: str) -> np.ndarray:
     return idx
 
 
+def _line_counts(path: Path, n: int) -> np.ndarray:
+    """A ``write_line_counts`` table of proteins ``p0 … p<n-1>`` as an array
+    by index; anything but one count for each is LayerSearchError."""
+    stats = _read_tsv(
+        path, ["query", "count"], {"query": pa.string(), "count": pa.int64()}
+    )
+    sq = _index_of(stats.column("query"), n, path.name)
+    if stats.num_rows != n or np.unique(sq).size != n:
+        raise LayerSearchError(
+            f"protein_homology: {path.name} has {stats.num_rows} rows "
+            f"({np.unique(sq).size} proteins), not one for each of {n}"
+        )
+    counts = stats.column("count")
+    if counts.null_count:
+        raise LayerSearchError(f"protein_homology: {path.name} has a row without a count")
+    out = np.zeros(n, np.int64)
+    out[sq] = counts.to_numpy()
+    return out
+
+
 def _parse(
     work: Path, n: int, params: SearchParams
 ) -> tuple[pa.Table, np.ndarray, np.ndarray]:
     """The qualifying non-self hits, and per protein its prefilter and
     qualifying counts."""
-    stats = _read_tsv(
-        work / "pref_stats.tsv",
-        ["query", "count"],
-        {"query": pa.string(), "count": pa.int64()},
-    )
     # A whole search has one count per protein, each at least its self-hit.
-    sq = _index_of(stats.column("query"), n, "pref_stats.tsv")
-    if stats.num_rows != n or np.unique(sq).size != n:
-        raise LayerSearchError(
-            f"protein_homology: pref_stats.tsv has {stats.num_rows} rows "
-            f"({np.unique(sq).size} proteins), not one for each of {n}"
-        )
-    n_pref = np.zeros(n, np.int64)
-    n_pref[sq] = stats.column("count").to_numpy()
+    n_pref = _line_counts(work / "pref_stats.tsv", n)
     if n and n_pref.min() < 1:
         raise LayerSearchError("protein_homology: a protein without its own prefilter hit")
+    n_aln = _line_counts(work / "aln_stats.tsv", n)
+    if np.any(n_aln > n_pref):
+        raise LayerSearchError(
+            "protein_homology: more alignments than prefilter candidates for a protein"
+        )
 
     types = {
         "query": pa.string(),
@@ -404,6 +505,15 @@ def _parse(
     t = _read_tsv(work / "aln.tsv", list(_FORMAT), types)
     q = _index_of(t.column("query"), n, "aln.tsv")
     s = _index_of(t.column("target"), n, "aln.tsv")
+    # Every line the alignment database holds, each query's in full.
+    per_query = np.bincount(q, minlength=n)
+    if not np.array_equal(per_query, n_aln):
+        bad = int(np.count_nonzero(per_query != n_aln))
+        raise LayerSearchError(
+            f"protein_homology: aln.tsv holds {int(per_query.sum())} of the "
+            f"{int(n_aln.sum())} alignments mmseqs made ({bad} proteins differ): "
+            "a file cut short"
+        )
     # mmseqs keeps every protein's self-hit, whatever its e-value (measured
     # down to an all-X protein at e 360): one missing is a file cut short.
     selfs = np.unique(q[q == s])
@@ -452,7 +562,7 @@ def _parse(
 
 
 def _run_search(work: Path, fasta: Path, params: SearchParams, threads: int) -> None:
-    from constellation.thirdparty.mmseqs2_run import run_mmseqs
+    from constellation.thirdparty.mmseqs2_run import run_mmseqs, write_line_counts
 
     logs = work / "logs"
     th = ["--threads", str(threads)]
@@ -474,16 +584,8 @@ def _run_search(work: Path, fasta: Path, params: SearchParams, threads: int) -> 
         log_dir=logs,
         name="prefilter",
     )
-    stats = work / "pref_stats"
-    run_mmseqs(
-        ["result2stats", db, db, pref, stats, "--stat", "linecount", *th],
-        log_dir=logs,
-        name="result2stats",
-    )
-    run_mmseqs(
-        ["createtsv", db, stats, work / "pref_stats.tsv", *th],
-        log_dir=logs,
-        name="createtsv",
+    write_line_counts(
+        db, db, pref, work / "pref_stats.tsv", log_dir=logs, name="pref", threads=threads
     )
     aln = work / "aln"
     run_mmseqs(
@@ -521,6 +623,12 @@ def _run_search(work: Path, fasta: Path, params: SearchParams, threads: int) -> 
         log_dir=logs,
         name="convertalis",
     )
+    # What the alignment database holds, counted by mmseqs from it rather
+    # than from aln.tsv: the check that aln.tsv is whole (review of PR3a,
+    # 2026-12-13: a file cut after the last self-hit passed every other).
+    write_line_counts(
+        db, db, aln, work / "aln_stats.tsv", log_dir=logs, name="aln", threads=threads
+    )
 
 
 def search(
@@ -557,6 +665,11 @@ def search(
         rec_path = final / "layer.json"
         rec = json.loads(rec_path.read_text()) if rec_path.is_file() else {}
         Entry(final, rec).check()
+        if rec.get("key") != key:
+            raise LayerUnavailable(
+                f"protein_homology: the cache entry {final} records another key "
+                "than its stamp; remove it to search again"
+            )
     record = {
         "version": SEARCH_VERSION,
         "key": key,

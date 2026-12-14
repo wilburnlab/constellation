@@ -66,8 +66,10 @@ from constellation.core.stages import stage_key, stamped_build
 __all__ = [
     "CONVERTALIS_FORMAT",
     "Homology",
+    "HomologyOutputError",
     "TARGET_NAMES",
     "Target",
+    "check_complete",
     "database_target",
     "parse_convertalis",
     "proteome_target",
@@ -162,6 +164,36 @@ def _memory_limit() -> str:
     except (ValueError, OSError):  # pragma: no cover
         return "8G"
     return f"{max(1, pages * 2 // 3 // (1 << 30))}G"
+
+
+class HomologyOutputError(RuntimeError):
+    """mmseqs finished without the whole output its result database holds:
+    the batch fails, and is searched again on the next run."""
+
+
+def check_complete(text: str, counts: Mapping[str, int], n: int, what: str) -> None:
+    """``text`` (``convertalis`` output of queries ``q0 … q<n-1>``) holds
+    exactly the lines ``counts`` (:func:`~constellation.thirdparty.mmseqs2_run.read_line_counts`
+    of its result database) gives each query, and ``counts`` names every
+    query; else HomologyOutputError."""
+    want = {f"q{i}" for i in range(n)}
+    if set(counts) != want:
+        raise HomologyOutputError(
+            f"{what}: mmseqs counted the results of {len(set(counts) & want)} of "
+            f"{n} queries"
+            + (f" and of {len(set(counts) - want)} it was not given" if set(counts) - want else "")
+        )
+    got: dict[str, int] = {}
+    for line in text.splitlines():
+        if line:
+            name = line.split("\t", 1)[0]
+            got[name] = got.get(name, 0) + 1
+    bad = [q for q in want if got.get(q, 0) != counts[q]] + [q for q in got if q not in want]
+    if bad:
+        raise HomologyOutputError(
+            f"{what} holds {sum(got.values())} of the {sum(counts.values())} result "
+            f"lines mmseqs made ({len(bad)} queries differ): a file cut short"
+        )
 
 
 def parse_convertalis(
@@ -414,7 +446,11 @@ class Homology:
         return stamped_build(final, key, build) / "db"
 
     def run(self, batch: Batch, work_dir: Path) -> BatchResult:
-        from constellation.thirdparty.mmseqs2_run import run_mmseqs
+        from constellation.thirdparty.mmseqs2_run import (
+            read_line_counts,
+            run_mmseqs,
+            write_line_counts,
+        )
 
         work_dir = Path(work_dir)
         logs = work_dir / "logs"
@@ -462,7 +498,22 @@ class Homology:
                 log_dir=logs,
                 name=f"convertalis_{t.name}",
             )
-            rows = parse_convertalis(out.read_text(), queries, max_hits=self.max_hits)
+            text = out.read_text()
+            # A query with no line in the output is no_hit only if mmseqs's
+            # own count of its results says so: the output is held to those
+            # counts, so a file cut short fails the batch rather than becoming
+            # terminal no_hit states (review of PR3a, 2026-12-13).
+            counts_tsv = write_line_counts(
+                qdb,
+                tdb,
+                aln,
+                work_dir / f"{t.name}_counts.tsv",
+                log_dir=logs,
+                name=f"counts_{t.name}",
+                threads=self.threads,
+            )
+            check_complete(text, read_line_counts(counts_tsv), len(batch), out.name)
+            rows = parse_convertalis(text, queries, max_hits=self.max_hits)
             hit_q = sorted({r["query"] for r in rows})
             states = [NO_HIT] * len(batch)
             for q in hit_q:

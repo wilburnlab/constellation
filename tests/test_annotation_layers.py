@@ -115,21 +115,26 @@ def test_same_protein_is_unchanged_by_the_order_of_its_input():
 # ── protein_homology, from an entry ────────────────────────────────────
 
 
-def _entry(tmp_path, proteins: pa.Table, hits, *, saturated=(), capped=()):
-    """A hand-made cache entry: ``hits`` as ``(query, target, bits)`` by
-    index into ``proteins`` in key order."""
+def _entry(tmp_path, proteins: pa.Table, hits):
+    """A hand-made cache entry, whole and consistent: ``hits`` as
+    ``(query, target, bits)`` by index into ``proteins`` in key order."""
+    import pyarrow.parquet as pq
+
     t = ph.distinct_keys(proteins)
     n = t.num_rows
     d = tmp_path / "entry"
-    d.mkdir()
+    d.mkdir(parents=True)
+    hits = sorted(hits)
+    n_qual = np.bincount(np.array([q for q, _, _ in hits], np.int64), minlength=n)
+    params = ph.SearchParams()
     prot = pa.table(
         {
             "content_id": t.column("content_id"),
             "seq_digest": t.column("seq_digest"),
-            "n_prefilter": pa.array([1] * n, pa.int32()),
-            "n_qualifying": pa.array([0] * n, pa.int32()),
-            "saturated": pa.array([i in saturated for i in range(n)]),
-            "capped": pa.array([i in capped for i in range(n)]),
+            "n_prefilter": pa.array(n_qual + 1, pa.int32()),
+            "n_qualifying": pa.array(n_qual, pa.int32()),
+            "saturated": pa.array(n_qual + 1 >= params.max_seqs),
+            "capped": pa.array(n_qual >= params.max_hits),
         }
     ).cast(ph.PROTEINS_SCHEMA)
     h = pa.table(
@@ -143,17 +148,160 @@ def _entry(tmp_path, proteins: pa.Table, hits, *, saturated=(), capped=()):
             "bits": pa.array([float(b) for _, _, b in hits]),
         }
     ).cast(ph.HITS_SCHEMA)
-    import pyarrow.parquet as pq
-
     pq.write_table(prot, d / "proteins.parquet")
     pq.write_table(h, d / "hits.parquet")
     rec = {
+        "version": ph.SEARCH_VERSION,
         "key": "k" * 64,
         "proteins_digest": ph.proteins_digest(t),
-        "params": ph.SearchParams().to_dict(),
-        "mmseqs": {"version": "x"},
+        "n_proteins": n,
+        "params": params.to_dict(),
+        "mmseqs": {"version": "x", "sha256": None},
+        "hits": h.num_rows,
+        "saturated": int(prot.column("saturated").to_numpy().sum()),
+        "capped": int(prot.column("capped").to_numpy().sum()),
     }
+    (d / "layer.json").write_text(json.dumps(rec))
     return ph.Entry(d, rec)
+
+
+def _rewrite(entry, name, table):
+    import pyarrow.parquet as pq
+
+    pq.write_table(table, entry.path / name)
+
+
+def _damaged_entries():
+    """``(what, mutate)``: each makes a whole hand-made entry wrong in one
+    way that its footers and schemas do not show."""
+
+    def drop(field):
+        return lambda e: e.record.pop(field)
+
+    def prot_col(name, fn):
+        def f(e):
+            p = pa.Table.from_pydict(
+                {c: e_tables(e)[0].column(c) for c in ph.PROTEINS_SCHEMA.names}
+            )
+            i = p.schema.get_field_index(name)
+            _rewrite(e, "proteins.parquet", p.set_column(i, name, fn(p.column(name))))
+        return f
+
+    def hits_of(fn):
+        def f(e):
+            _rewrite(e, "hits.parquet", fn(e_tables(e)[1]).cast(ph.HITS_SCHEMA))
+        return f
+
+    def flip(col):
+        return pa.array([not v for v in col.to_pylist()])
+
+    return {
+        # The reviewer's case: no hits count, an empty hits table, proteins
+        # saying they have qualifying hits.
+        "no_hits_count_and_empty_hits": lambda e: (
+            e.record.pop("hits"),
+            _rewrite(e, "hits.parquet", ph.HITS_SCHEMA.empty_table()),
+        ),
+        "no_n_proteins": drop("n_proteins"),
+        "no_proteins_digest": drop("proteins_digest"),
+        "no_params": drop("params"),
+        "no_version": drop("version"),
+        "other_version": lambda e: e.record.update(version=ph.SEARCH_VERSION + 1),
+        "bad_params": lambda e: e.record.update(params={"evalue": -1}),
+        "count_a_string": lambda e: e.record.update(hits=str(e.record["hits"])),
+        "hits_count_wrong": lambda e: e.record.update(hits=e.record["hits"] + 1),
+        "hits_emptied": hits_of(lambda h: h.slice(0, 0)),
+        "a_hit_dropped": hits_of(lambda h: h.slice(0, h.num_rows - 1)),
+        "proteins_of_another_entry": prot_col(
+            "content_id", lambda c: pa.array([v + 1 for v in c.to_pylist()], pa.int64())
+        ),
+        "proteins_reordered": lambda e: _rewrite(
+            e, "proteins.parquet", e_tables(e)[0].take(pa.array([1, 0, 2, 3]))
+        ),
+        "qualifying_without_hits": prot_col(
+            "n_qualifying", lambda c: pa.array([v + 1 for v in c.to_pylist()], pa.int32())
+        ),
+        "flags_flipped": prot_col("saturated", flip),
+        "hit_out_of_range": hits_of(
+            lambda h: h.set_column(1, "target", pa.array([99] * h.num_rows, pa.int32()))
+        ),
+        "self_hit": hits_of(lambda h: h.set_column(1, "target", h.column("query"))),
+        "duplicate_pair": hits_of(lambda h: pa.concat_tables([h, h.slice(0, 1)]).sort_by(
+            [("query", "ascending"), ("target", "ascending")]
+        )),
+        "a_hit_the_thresholds_refuse": hits_of(
+            lambda h: h.set_column(
+                3, "q_cov", pa.array([0.1] * h.num_rows, pa.float64())
+            )
+        ),
+        "hits_of_another_entry_same_schema": hits_of(
+            lambda h: h.set_column(
+                0, "query", pa.array([(q + 1) % 4 for q in h.column("query").to_pylist()], pa.int32())
+            ).sort_by([("query", "ascending"), ("target", "ascending")])
+        ),
+    }
+
+
+def e_tables(e):
+    import pyarrow.parquet as pq
+
+    return pq.read_table(e.path / "proteins.parquet"), pq.read_table(e.path / "hits.parquet")
+
+
+def _four_proteins():
+    rng = random.Random(8)
+    prots = distinct_proteins([_rand(rng, 50) for _ in range(4)])
+    hits = [(0, 1, 90.0), (0, 2, 80.0), (1, 0, 90.0), (3, 2, 70.0)]
+    return prots, hits
+
+
+@pytest.mark.parametrize("damage", sorted(_damaged_entries()))
+def test_an_entry_inconsistent_with_itself_is_refused(tmp_path, damage):
+    """Review of PR3a, 2026-12-13: the preflight read footers, schemas and
+    optional counts, and publication trusted positions into tables nothing
+    had held to the entry's record."""
+    prots, hits = _four_proteins()
+    entry = _entry(tmp_path, prots, hits)
+    assert entry.damage() == []
+    entry.check()
+    _damaged_entries()[damage](entry)
+    assert entry.damage()
+    with pytest.raises(ph.LayerUnavailable, match="damaged"):
+        entry.check()
+    with pytest.raises(ph.LayerUnavailable, match="damaged"):
+        entry.tables()
+
+
+def test_publication_reads_through_the_same_contract(tmp_path):
+    rng = random.Random(9)
+    p = [_rand(rng, 60) for _ in range(3)]
+    atlas = FakeAtlas([(10, 5, p[0]), (20, 4, p[1]), (30, 1, p[2])])
+    scope = atlas.scope()
+    prots = atlas.in_scope_proteins(scope)
+    entry = _entry(tmp_path, prots, [(0, 1, 50.0), (1, 0, 60.0)])
+    assert protein_homology_layer(atlas, scope, entry).table.num_rows == 1
+    _rewrite(entry, "hits.parquet", ph.HITS_SCHEMA.empty_table())
+    with pytest.raises(ph.LayerUnavailable, match="damaged"):
+        protein_homology_layer(atlas, scope, entry)
+
+
+def test_a_copied_entry_with_damage_is_refused_by_find_entry(tmp_path, monkeypatch):
+    from constellation.core.stages import mark_done
+
+    prots, hits = _four_proteins()
+    entry = _entry(tmp_path / "made", prots, hits)
+    root = tmp_path / "cache"
+    copy = ph.cache_dir(root) / "entry"
+    shutil.copytree(entry.path, copy)
+    mark_done(copy, entry.record["key"])
+    digest = ph.proteins_digest(prots)
+    assert ph.find_entry(root, digest, ph.SearchParams(), None).path == copy
+    rec = json.loads((copy / "layer.json").read_text())
+    del rec["hits"]
+    (copy / "layer.json").write_text(json.dumps(rec))
+    _rewrite(ph.Entry(copy, rec), "hits.parquet", ph.HITS_SCHEMA.empty_table())
+    with pytest.raises(ph.LayerUnavailable, match="damaged"):
+        ph.find_entry(root, digest, ph.SearchParams(), None)
 
 
 def test_one_edge_per_pair_with_both_directions_or_one():
@@ -285,7 +433,19 @@ def test_a_build_that_dies_leaves_no_entry(tmp_path, monkeypatch):
     assert not [p for p in ph.cache_dir(tmp_path).iterdir() if not p.name.startswith(".")]
 
 
-@pytest.mark.parametrize("fault", ["no_stats", "no_aln", "aln_cut", "stats_cut", "stats_empty"])
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "no_stats",
+        "no_aln",
+        "aln_cut",
+        "aln_cut_after_every_self_hit",
+        "aln_stats_missing",
+        "aln_stats_cut",
+        "stats_cut",
+        "stats_empty",
+    ],
+)
 def test_a_search_missing_an_output_leaves_no_entry(tmp_path, monkeypatch, fault):
     """mmseqs exiting 0 without whole outputs fails the build: never an
     empty graph, never an unsaturated one (review of PR3a, 2026-12-12)."""
@@ -304,6 +464,22 @@ def test_a_search_missing_an_output_leaves_no_entry(tmp_path, monkeypatch, fault
         elif fault == "aln_cut":
             lines = aln.read_text().splitlines(keepends=True)
             aln.write_text("".join(lines[: len(lines) // 2]))
+        elif fault == "aln_cut_after_every_self_hit":
+            # Review of PR3a, 2026-12-13: the last non-self alignment lost,
+            # every self-hit still there.
+            lines = aln.read_text().splitlines(keepends=True)
+            last = max(
+                i for i, x in enumerate(lines) if x.split("\t")[0] != x.split("\t")[1]
+            )
+            kept = lines[:last] + lines[last + 1 :]
+            names = {x.split("\t")[0] for x in lines}
+            assert {x.split("\t")[0] for x in kept if x.split("\t")[0] == x.split("\t")[1]} == names
+            aln.write_text("".join(kept))
+        elif fault == "aln_stats_missing":
+            (work / "aln_stats.tsv").unlink()
+        elif fault == "aln_stats_cut":
+            p = work / "aln_stats.tsv"
+            p.write_text("".join(p.read_text().splitlines(keepends=True)[:-1]))
         elif fault == "stats_cut":
             stats.write_text("".join(stats.read_text().splitlines(keepends=True)[:-1]))
         else:

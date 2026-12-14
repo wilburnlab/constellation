@@ -152,7 +152,8 @@ def run_emapper(
 ) -> int:
     """Run ``emapper.py <args>`` under supervision, its output in
     ``log_dir/<name>.{stdout,stderr}.log``; raise :class:`EmapperRunError`
-    on a non-zero exit."""
+    on a non-zero exit. Arguments given as :class:`~pathlib.Path` are passed
+    absolute (against this process's directory), whatever ``cwd`` is."""
     from constellation.thirdparty.process import (
         launch,
         retire,
@@ -162,8 +163,16 @@ def run_emapper(
 
     if home is None:
         home = emapper_home(find("eggnog-mapper").path)
-    home = Path(home)
-    argv = [str(home / "bin" / "python"), str(home / "bin" / "emapper.py"), *map(str, args)]
+    home = Path(home).absolute()
+    # emapper runs in ``cwd``: every path given as a Path is made absolute
+    # here, against the caller's directory, so that a relative one (a
+    # relative CONSTELLATION_DATABASES_HOME, say) names the same file on both
+    # sides of the change of directory (review of PR3a, 2026-12-13).
+    argv = [
+        str(home / "bin" / "python"),
+        str(home / "bin" / "emapper.py"),
+        *(str(a.absolute()) if isinstance(a, Path) else str(a) for a in args),
+    ]
     log_dir = Path(log_dir)
     log_dir.mkdir(parents=True, exist_ok=True)
     out_log, err_log = log_dir / f"{name}.stdout.log", log_dir / f"{name}.stderr.log"
@@ -176,7 +185,7 @@ def run_emapper(
                 stdout=out,
                 stderr=err,
                 stdin=subprocess.DEVNULL,
-                cwd=str(cwd) if cwd is not None else None,
+                cwd=str(Path(cwd).absolute()) if cwd is not None else None,
                 env=emapper_env(home),
             )
             wait_for_exit(proc)

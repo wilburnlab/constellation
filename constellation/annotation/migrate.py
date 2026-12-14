@@ -80,7 +80,12 @@ class TargetMigration:
     present: int = 0
     conflicts: int = 0
     batches: list[str] = field(default_factory=list)
-    #: After the last commit: every source pair present and equal, or a conflict.
+    #: After the last commit: every source pair is in the destination
+    #: (equal, or a conflict).
+    source_covered: bool = False
+    #: After the last commit: every source pair is in the destination and
+    #: equal to it (covered, and no conflict). Covered alone had been called
+    #: equivalent (review of PR3a, 2026-12-13).
     source_equivalent: bool = False
 
 
@@ -92,7 +97,7 @@ class MigrationReport:
 
     @property
     def ok(self) -> bool:
-        return not self.conflicts and all(t.source_equivalent for t in self.targets)
+        return all(t.source_equivalent for t in self.targets) and not self.conflicts
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -324,10 +329,11 @@ def migrate_homology(
             tm.batches.append(commit.batch)
             say(f"{fs}: batch {commit.batch}, {commit.states:,} pairs")
 
-        # Source equivalence, on the destination as it now is.
+        # Coverage and equivalence, on the destination as it now is.
         missing, conflicts, _present = compare()
         tm.conflicts = len(conflicts)
-        tm.source_equivalent = missing.num_rows == 0
+        tm.source_covered = missing.num_rows == 0
+        tm.source_equivalent = tm.source_covered and not conflicts
         report.conflicts.extend(conflicts)
     return report
 
