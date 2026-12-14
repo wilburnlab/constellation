@@ -235,6 +235,26 @@ def atlas_samples(atlas: Atlas) -> dict[int, str]:
     return atlas._samples
 
 
+def atlas_sample_bundle(atlas: Atlas):
+    """The revision's ``samples/`` bundle as a ``sequencing.samples.Samples``
+    (its ``metadata`` the typed columns per sample, or None), or None where
+    the revision has no samples (docs/plans/explore-v2.md §3.2). A bundle
+    whose metadata names other samples is an ``AtlasError``."""
+    from constellation.sequencing.samples import SampleMetadataError, load_samples
+
+    path = atlas.path / "samples"
+    if not (path / "samples.parquet").is_file():
+        return None
+    got = getattr(atlas, "_sample_bundle", None)
+    if got is None:
+        try:
+            got = load_samples(path)
+        except (SampleMetadataError, ValueError) as exc:
+            raise AtlasError(f"atlas {atlas.revision}: its samples/ is damaged: {exc}") from None
+        atlas._sample_bundle = got
+    return got
+
+
 def atlas_index(atlas: Atlas, columns: list[str] | None = None) -> pa.Table:
     """One narrow row per cluster (``ATLAS_INDEX_TABLE``), sorted by id."""
     t = atlas.index
@@ -847,6 +867,7 @@ __all__ = [
     "atlas_info",
     "atlas_reads",
     "atlas_run_mismatch",
+    "atlas_sample_bundle",
     "atlas_samples",
     "atlas_sequences",
     "atlas_support",
