@@ -23,6 +23,11 @@ cache does not hold is ``failed`` (``not in the cache``), which a rerun of
   completeness call from the best hit's coverages: ``full_length`` (both
   ≥ ``coverage``), ``fragment`` (the protein covers less of the target),
   ``extended`` (the target covers less of the protein), ``partial``.
+
+An annotator whose class gives its own summary (``annotation.summary``)
+replaces these defaults for all of its sets: its declared columns, checked
+against the contract, with its ``SUMMARY_VERSION`` in their descriptors and
+in the report.
 """
 
 from __future__ import annotations
@@ -35,6 +40,7 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from constellation.annotation.registry import declared_feature_sets, summary_reader
 from constellation.annotation.schemas import FAILED, NOT_IN_SCOPE, STATE_SUFFIX
 from constellation.sequencing.transcriptome.annotate.base import (
     REASON,
@@ -340,7 +346,14 @@ def build_feature_table(
     }
 
     def add(
-        feature_set, values: dict[str, pa.Array], descs, state, reason, source, licence
+        feature_set,
+        values: dict[str, pa.Array],
+        descs,
+        state,
+        reason,
+        source,
+        licence,
+        extra: Mapping | None = None,
     ):
         for d in descs:
             col = f"{feature_set}{SEP}{d.name}"
@@ -354,6 +367,7 @@ def build_feature_table(
                 if d.licence == "constellation" and licence
                 else d.licence,
             )
+            entry.update(extra or {})
             descriptors.append(entry)
         columns[f"{feature_set}{STATE_SUFFIX}"] = pa.array(state, pa.string())
         columns[f"{feature_set}{REASON_SUFFIX}"] = pa.array(reason, pa.string())
@@ -408,14 +422,32 @@ def build_feature_table(
     # One snapshot per store: its states and the rows of every shape asked
     # of it, read together (a compaction between two reads would leave hit
     # states without their rows).
-    snapshots: dict[int, object] = {}
+    # Stores are told apart by where they are (their directory), never by
+    # object: two objects of one store are one snapshot and one summary
+    # (review of PR3a, 2026-12-12: each feature set's own Store object read
+    # and summarized the store again, and a commit between two reads could
+    # put two snapshots of one annotator in one table).
+    def store_id(store) -> str:
+        return str(Path(store.dir).resolve())
+
+    snapshots: dict[str, object] = {}
+    summaries: dict[str, tuple] = {}
     for cs in cache_sets:
-        sid = id(cs.store)
+        sid = store_id(cs.store)
         if sid not in snapshots:
-            shapes = sorted({c.shape for c in cache_sets if c.store is cs.store})
-            snapshots[sid] = cs.store.snapshot(shapes)
+            shapes = {c.shape for c in cache_sets if store_id(c.store) == sid}
+            cls = summary_reader(cs.store.identity)
+            if cls is not None:
+                # A summary reads every set of its identity, asked for or not.
+                shapes |= {f.shape for f in declared_feature_sets(cs.store.identity)}
+            snapshots[sid] = cs.store.snapshot(sorted(shapes))
+            if cls is not None:
+                summaries[sid] = _summary(cls, cs.store, snapshots[sid], scope_keys)
+                report.setdefault("summaries", {})[cs.store.identity["name"]] = (
+                    cls.SUMMARY_VERSION
+                )
     for cs in cache_sets:
-        snap = snapshots[id(cs.store)]
+        snap = snapshots[store_id(cs.store)]
         status = snap.status
         mine = status.filter(pc.equal(status.column("feature_set"), cs.name)).select(
             [*_KEY, "state", "reason"]
@@ -433,15 +465,22 @@ def build_feature_table(
         state[rows] = st
         reason[rows] = rs
 
-        cached = snap.results[cs.shape]
-        results = cached.filter(pc.equal(cached.column("feature_set"), cs.name))
-        # Only the proteins in scope: the cache is shared with other runs.
-        results = (
-            results.join(scope_keys, _KEY, join_type="inner")
-            .drop_columns(["_in"])
-            .select(results.column_names)
-        )
-        if cs.shape == "hits":
+        summary = summaries.get(store_id(cs.store))
+        if summary is None:
+            cached = snap.results[cs.shape]
+            results = cached.filter(
+                pc.equal(cached.column("feature_set"), cs.name)
+            )
+            # Only the proteins in scope: the cache is shared with other runs.
+            results = (
+                results.join(scope_keys, _KEY, join_type="inner")
+                .drop_columns(["_in"])
+                .select(results.column_names)
+            )
+        if summary is not None:
+            # The summary replaces the raw rows, which are not read here.
+            per, descs = _summary_columns(summary, cs.name)
+        elif cs.shape == "hits":
             per, descs = _per_protein_hits(results, coverage)
         elif cs.shape == "scalars":
             per, descs = _per_protein_scalars(results, cs.features, cs.text_features)
@@ -469,8 +508,9 @@ def build_feature_table(
             )
             for d in descs
         }
-        # A region feature a hit protein lacks has no row: none of it.
-        for d in descs:
+        # A region feature a hit protein lacks has no row: none of it. (A
+        # summary says its own nulls, checked by its contract.)
+        for d in descs if summary is None else ():
             if cs.shape in ("regions", "domains", "terms") and d.kind in (
                 "count",
                 "length",
@@ -481,9 +521,51 @@ def build_feature_table(
                     pc.and_(hit_mask, pc.is_null(v)), pa.scalar(0, v.type), v
                 )
         lic = (licences or {}).get(cs.name, cs.licence)
-        add(cs.name, values, descs, state, reason, cs.source, lic)
+        extra = (
+            {"summary": summary[2], "summary_version": summary[3]}
+            if summary is not None
+            else None
+        )
+        add(cs.name, values, descs, state, reason, cs.source, lic, extra)
 
     return FeatureTable(pa.table(columns), descriptors, report)
+
+
+def _summary(cls, store, snap, scope_keys: pa.Table) -> tuple:
+    """``cls``'s summary of the in-scope proteins of ``store``:
+    ``(table, columns, annotator name, version)``."""
+    from constellation.annotation.registry import declared_feature_sets
+    from constellation.annotation.summary import SummaryContext, run_summary
+
+    keys = scope_keys.select(_KEY)
+    sets = [f.name for f in declared_feature_sets(store.identity)]
+    st = snap.status.filter(
+        pc.is_in(snap.status.column("feature_set"), pa.array(sets, pa.string()))
+    ).select([*_KEY, "feature_set", "state"])
+    st = st.join(keys, _KEY, join_type="inner", use_threads=False)
+    rows = {}
+    for fs in declared_feature_sets(store.identity):
+        t = snap.results[fs.shape]
+        t = t.filter(pc.equal(t.column("feature_set"), fs.name))
+        rows[fs.name] = t.join(keys, _KEY, join_type="inner", use_threads=False).select(
+            t.column_names
+        )
+    ctx = SummaryContext(dict(store.identity), keys, st, rows, store.auxiliary_path)
+    table, columns = run_summary(cls, ctx)
+    return table, columns, str(store.identity["name"]), int(cls.SUMMARY_VERSION)
+
+
+def _summary_columns(summary: tuple, feature_set: str) -> tuple[pa.Table, list[Descriptor]]:
+    """The columns of ``summary`` that belong to ``feature_set``, as a
+    default summary gives them (key columns, then values, and descriptors)."""
+    table, columns, _name, _version = summary
+    mine = [c for c in columns if c.feature_set == feature_set]
+    per = table.select([*_KEY, *(c.name for c in mine)])
+    descs = [
+        Descriptor(c.name, c.dtype, c.kind, c.description, "", reducer=c.reducer, levels=c.levels)
+        for c in mine
+    ]
+    return per, descs
 
 
 def write_feature_table(ft: FeatureTable, directory: Path) -> dict[str, Path]:

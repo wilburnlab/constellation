@@ -223,7 +223,11 @@ def _annotate_one(
     started = time.monotonic()
     caps = annotator.capabilities
     sets = caps.feature_set_names
-    store = Store(cache_root, identity)
+    sources = getattr(annotator, "auxiliary_sources", None)
+    store = Store(cache_root, identity, auxiliary=sources() if sources else None)
+    provenance = getattr(annotator, "provenance", None)
+    if provenance is not None:
+        store.record_provenance(provenance())
     report = AnnotatorReport(annotator.name, store.key, store.dir, proteins.num_rows)
 
     todo = _anti_join(proteins, _complete(store, sets))

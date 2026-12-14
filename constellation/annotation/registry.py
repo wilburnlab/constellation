@@ -30,13 +30,22 @@ __all__ = [
     "available",
     "declared_feature_sets",
     "declared_licences",
+    "provided_feature_sets",
     "register",
+    "summary_reader",
 ]
 
 #: name → (module, class): the engine's own, sequence-keyed annotators.
 ANNOTATORS: dict[str, tuple[str, str]] = {
+    #: ``homology`` reads stores made before the split by target (and is
+    #: ``transcriptome annotate``'s shorthand for the targets); each target
+    #: is an annotator of its own.
     "homology": ("constellation.annotation.homology", "Homology"),
+    "homology.swissprot": ("constellation.annotation.homology", "Homology"),
+    "homology.proteome": ("constellation.annotation.homology", "Homology"),
     "disorder": ("constellation.annotation.disorder", "Disorder"),
+    "pfam": ("constellation.annotation.pfam", "Pfam"),
+    "eggnog": ("constellation.annotation.eggnog", "Eggnog"),
 }
 
 _REGISTERED: dict[str, type] = {}
@@ -110,6 +119,34 @@ def declared_licences(identity: Mapping[str, Any]) -> dict[str, str]:
     sets = declared_feature_sets(identity)
     given = cls.declared_licences(identity) if hasattr(cls, "declared_licences") else {}
     return {fs.name: str(given.get(fs.name, "see source")) for fs in sets}
+
+
+def summary_reader(identity: Mapping[str, Any]) -> type | None:
+    """The class that summarizes a store of ``identity`` for the feature
+    table (``annotation.summary``), or None where the shapes' defaults do.
+
+    An annotator no one registered (a library caller's own, handed to
+    ``build_feature_table`` with its store) has no summary hook: the defaults.
+    :class:`UnknownIdentity` if a registered class cannot read the identity:
+    falling back to the defaults would publish other columns under the same
+    identity and hide an adapter-version mismatch (review of PR3a,
+    2026-12-12)."""
+    from constellation.annotation.summary import has_summary
+
+    if str(identity.get("name")) not in available():
+        return None
+    cls = _reader(identity)
+    return cls if has_summary(cls) else None
+
+
+def provided_feature_sets(name: str) -> tuple[str, ...]:
+    """The feature sets a run of the annotator registered as ``name``
+    provides, known before it is built (``provided_feature_sets(name)`` on
+    its class; else the sets its class declares for an identity named so)."""
+    cls = annotator_class(name)
+    if hasattr(cls, "provided_feature_sets"):
+        return tuple(cls.provided_feature_sets(name))
+    raise ValueError(f"{name}: its class does not say which feature sets it provides")
 
 
 def annotator(name: str, **options: Any) -> Annotator:

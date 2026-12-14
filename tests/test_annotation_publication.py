@@ -75,21 +75,40 @@ def test_homology_declares_its_targets_from_the_identity(tmp_path, monkeypatch):
         derived_root=tmp_path / "derived",
         db=db,
     )
-    h = Homology(
-        targets=[swiss, proteome_target(faa, "mus_musculus@refseq-X")], index=False
-    )
-    monkeypatch.setattr(
-        h, "_tool", lambda: {"version": "20.ae60e", "sha256": "cd" * 32}
-    )
-    identity = h.identity()
-    assert declared_feature_sets(identity) == h.capabilities.feature_sets
-    assert [fs.features for fs in declared_feature_sets(identity)] == [
+    tool = {"version": "20.ae60e", "sha256": "cd" * 32}
+    for target, feature, licence in (
+        (swiss, "swissprot", "CC BY 4.0"),
+        (
+            proteome_target(faa, "mus_musculus@refseq-X"),
+            "proteome",
+            "the proteome's source (see the store's provenance)",
+        ),
+    ):
+        h = Homology(target=target, index=False)
+        monkeypatch.setattr(h, "_tool", lambda: tool)
+        identity = h.identity()
+        assert identity["name"] == h.name == f"homology.{feature}"
+        assert declared_feature_sets(identity) == h.capabilities.feature_sets
+        assert [fs.features for fs in declared_feature_sets(identity)] == [(feature,)]
+        assert declared_licences(identity) == {f"homology.{feature}": licence}
+        # The label is provenance, never identity.
+        assert "mus_musculus@refseq-X" not in str(identity)
+    # A store from before the split (adapter 1) is still read as it was.
+    legacy = {
+        "name": "homology",
+        "adapter_version": 1,
+        "targets": [
+            {"name": "swissprot", "database": "swissprot", "release": "2026_04", "sha256": "ab" * 32},
+            {"name": "proteome", "database": "mus@x", "proteome": "mus@x", "sha256": "ef" * 32},
+        ],
+    }
+    assert [fs.features for fs in declared_feature_sets(legacy)] == [
         ("swissprot@2026_04",),
-        ("mus_musculus@refseq-X",),
+        ("mus@x",),
     ]
-    assert declared_licences(identity) == {
+    assert declared_licences(legacy) == {
         "homology.swissprot": "CC BY 4.0",
-        "homology.proteome": "the reference's (mus_musculus@refseq-X)",
+        "homology.proteome": "the proteome's source (see the store's provenance)",
     }
 
 
@@ -214,19 +233,39 @@ def test_the_list_verb_shows_stores_and_whether_they_are_readable(tmp_path, caps
 # ── unavailable is not refused, for every registered annotator ─────────
 
 
-def _homology_without_mmseqs(tmp_path, monkeypatch):
-    from constellation.annotation.homology import Homology, proteome_target
-    from constellation.thirdparty import mmseqs2_run
-    from constellation.thirdparty.registry import ToolNotFoundError
+def _target(tmp_path, which: str):
+    """A homology target of each kind, needing no install."""
+    from constellation.annotation.databases import Database
+    from constellation.annotation.homology import Target, proteome_target
 
-    def missing(name):
-        raise ToolNotFoundError(f"{name} is not installed")
-
-    monkeypatch.setattr(mmseqs2_run, "find", missing)
-    monkeypatch.setenv("CONSTELLATION_DATABASES_HOME", str(tmp_path / "dbs"))
     faa = tmp_path / "protein.faa"
     faa.write_text(">p\nMKT\n")
-    return Homology(targets=[proteome_target(faa, "x@y")])
+    if which == "proteome":
+        return proteome_target(faa, "x@y")
+    return Target(
+        name="swissprot",
+        database="swissprot@2026_04",
+        fasta=faa,
+        identity={"database": "swissprot", "release": "2026_04", "sha256": "ab" * 32},
+        derived_root=tmp_path / "derived",
+        db=Database.__new__(Database),
+    )
+
+
+def _homology_without_mmseqs(which):
+    def build(tmp_path, monkeypatch):
+        from constellation.annotation.homology import Homology
+        from constellation.thirdparty import mmseqs2_run
+        from constellation.thirdparty.registry import ToolNotFoundError
+
+        def missing(name):
+            raise ToolNotFoundError(f"{name} is not installed")
+
+        monkeypatch.setattr(mmseqs2_run, "find", missing)
+        monkeypatch.setenv("CONSTELLATION_DATABASES_HOME", str(tmp_path / "dbs"))
+        return Homology(target=_target(tmp_path, which))
+
+    return build
 
 
 def _disorder_without_metapredict(tmp_path, monkeypatch):
@@ -246,23 +285,25 @@ def _disorder_without_metapredict(tmp_path, monkeypatch):
     return disorder.Disorder()
 
 
-def _homology_with_mmseqs_that_does_not_run(tmp_path, monkeypatch):
+def _homology_with_mmseqs_that_does_not_run(which):
     """An mmseqs the registry resolves but which answers no version (a
     binary missing its libraries, say)."""
-    import stat
 
-    from constellation.annotation.homology import Homology, proteome_target
+    def build(tmp_path, monkeypatch):
+        import stat
 
-    home = tmp_path / "mmseqs_home"
-    (home / "bin").mkdir(parents=True)
-    exe = home / "bin" / "mmseqs"
-    exe.write_text("#!/bin/sh\necho 'cannot load libgomp' >&2\nexit 127\n")
-    exe.chmod(exe.stat().st_mode | stat.S_IXUSR)
-    monkeypatch.setenv("CONSTELLATION_MMSEQS2_HOME", str(home))
-    monkeypatch.setenv("CONSTELLATION_DATABASES_HOME", str(tmp_path / "dbs"))
-    faa = tmp_path / "protein.faa"
-    faa.write_text(">p\nMKT\n")
-    return Homology(targets=[proteome_target(faa, "x@y")])
+        from constellation.annotation.homology import Homology
+
+        home = tmp_path / "mmseqs_home"
+        (home / "bin").mkdir(parents=True)
+        exe = home / "bin" / "mmseqs"
+        exe.write_text("#!/bin/sh\necho 'cannot load libgomp' >&2\nexit 127\n")
+        exe.chmod(exe.stat().st_mode | stat.S_IXUSR)
+        monkeypatch.setenv("CONSTELLATION_MMSEQS2_HOME", str(home))
+        monkeypatch.setenv("CONSTELLATION_DATABASES_HOME", str(tmp_path / "dbs"))
+        return Homology(target=_target(tmp_path, which))
+
+    return build
 
 
 def _disorder_installed_but_not_importable(tmp_path, monkeypatch):
@@ -281,22 +322,88 @@ def _disorder_installed_but_not_importable(tmp_path, monkeypatch):
     return disorder.Disorder()
 
 
+def _pfam_with(pyhmmer_module):
+    """pfam on a database that needs no install, with ``pyhmmer`` as given
+    (None: its import fails; an empty module: installed but broken)."""
+
+    def build(tmp_path, monkeypatch):
+        import sys
+
+        from constellation.annotation.databases import Database
+        from constellation.annotation.pfam import Pfam
+
+        monkeypatch.setitem(sys.modules, "pyhmmer", pyhmmer_module)
+        db = Database(
+            name="pfam",
+            release="39.0",
+            dir=tmp_path,
+            data_path=tmp_path / "Pfam-A.hmm.gz",
+            sha256="0" * 64,
+            meta={"models": 1},
+        )
+        return Pfam(database=db, cpus=1)
+
+    return build
+
+
+def _eggnog_with(python: str | None):
+    """eggNOG-mapper absent (``python`` None), or installed with an
+    interpreter that cannot report its version; its data present."""
+
+    def build(tmp_path, monkeypatch):
+        import stat
+
+        from constellation.annotation.eggnog import Eggnog
+        from constellation.thirdparty import registry
+
+        home = tmp_path / "emapper"
+        if python is not None:
+            (home / "bin").mkdir(parents=True)
+            (home / "bin" / "emapper.py").write_text("# fake\n")
+            exe = home / "bin" / "python"
+            exe.write_text(python)
+            exe.chmod(exe.stat().st_mode | stat.S_IXUSR)
+        monkeypatch.setenv("CONSTELLATION_EGGNOG_MAPPER_HOME", str(home))
+        monkeypatch.setattr(registry, "_THIRD_PARTY_ROOT", tmp_path / "no_third_party")
+
+        class Db:
+            dir = tmp_path / "db"
+            release = "5.0.2"
+            meta: dict = {}
+
+            def identity(self):
+                return {"database": "eggnog", "release": "5.0.2"}
+
+        return Eggnog(database=Db(), cpus=1)
+
+    return build
+
+
 #: A builder of each registered annotator with its tool absent.
 WITHOUT_TOOL = {
-    "homology": _homology_without_mmseqs,
+    "homology.swissprot": _homology_without_mmseqs("swissprot"),
+    "homology.proteome": _homology_without_mmseqs("proteome"),
     "disorder": _disorder_without_metapredict,
+    "pfam": _pfam_with(None),
+    "eggnog": _eggnog_with(None),
 }
 #: ... and with its tool present but unusable (review of PR3.0, 2026-12-10:
 #: the first annotator committed and disorder wrote failed rows).
 BROKEN_TOOL = {
-    "homology": _homology_with_mmseqs_that_does_not_run,
+    "homology.swissprot": _homology_with_mmseqs_that_does_not_run("swissprot"),
+    "homology.proteome": _homology_with_mmseqs_that_does_not_run("proteome"),
     "disorder": _disorder_installed_but_not_importable,
+    "pfam": _pfam_with(__import__("types").ModuleType("pyhmmer")),
+    "eggnog": _eggnog_with("#!/bin/sh\nexit 1\n"),
 }
+#: Registered to read stores, never run: ``homology`` (before the split by
+#: target, PR3a).
+READ_ONLY = {"homology"}
 
 
 def test_every_registered_annotator_is_tested_without_its_tool():
-    assert set(WITHOUT_TOOL) == set(ANNOTATORS)
-    assert set(BROKEN_TOOL) == set(ANNOTATORS)
+    assert set(WITHOUT_TOOL) == set(ANNOTATORS) - READ_ONLY
+    assert set(BROKEN_TOOL) == set(ANNOTATORS) - READ_ONLY
 
 
 @pytest.mark.parametrize(
@@ -427,7 +534,11 @@ def test_use_publishes_a_store_without_its_tool(atlas, tmp_path, monkeypatch):
     assert "disorder.summary__mean_score" in ft.column_names
     record = read_record(after)
     assert record["used_stores"] == {"disorder": key}
-    assert record["annotators"] == ["orf_features", "disorder"]
+    assert record["annotators"] == ["orf_features"]
+    assert record["providers"] == {
+        "disorder.summary": "use:disorder",
+        "disorder.regions": "use:disorder",
+    }
     assert record["identities"]["disorder"] == OldDisorder().identity()
     seq = record["sequence_keyed"]["disorder"]
     assert seq["from_store"] is True and seq["identity_key"] == key

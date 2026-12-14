@@ -5,6 +5,9 @@ shared by every run (``default_cache_root()``)::
 
     <root>/<identity_key>/
         identity.json            the identity, written once
+        aux/<name>               files the identity declares (``auxiliary``),
+                                 copied in before identity.json is written
+        provenance.json          where the inputs came from (not the key)
         .lock                    core.locks: commits and compaction
         .staging/                batches being written (under the lock)
         .work/                   annotators' scratch (``work_dir``)
@@ -34,6 +37,20 @@ then refuses that status rather than return its hits without their rows).
 batches it replaces, renamed in under the lock, and then removes them: a
 crash before the removal leaves them ignored, never counted twice.
 
+**Auxiliary files.** An identity may declare files a reader needs beside
+the rows (``"auxiliary": {name: {"sha256": ..., "bytes": ...}}``: Pfam's
+clan table, say). The store copies each in, checking its hash, before it
+writes ``identity.json``, so a store that has an identity has them; a copy
+of the store carries them, and a summary reads them from the store, never
+from a database (atlas plan §8, PR3a §2.2). A declared file missing or of
+the wrong size is a :class:`CacheError` when the store is opened.
+
+**Provenance** (``provenance.json``) is what a person needs to read the
+results and the key leaves out: the label the inputs were known by, where
+they lived, their licence and attribution. It is written once, when the
+store is made; a later run under another label adds it to
+``labels_seen``. It never changes what the store holds.
+
 **Opening a store by its key** (:meth:`Store.open`) reads its
 ``identity.json`` and checks that the identity has that key: nothing about
 the annotator is constructed, so a store is read, listed
@@ -42,8 +59,10 @@ the annotator is constructed, so a store is read, listed
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import re
 import shutil
 import uuid
 from collections.abc import Mapping, Sequence
@@ -85,6 +104,11 @@ _KEY = ["content_id", "seq_digest"]
 _PAIR = [*_KEY, "feature_set"]
 STATUS_FILE = "status.parquet"
 REPLACES_FILE = "replaces.json"
+AUX_DIR = "aux"
+PROVENANCE_FILE = "provenance.json"
+#: The fields of a provenance record (``labels_seen`` is kept by the store).
+PROVENANCE_FIELDS = ("label", "source", "licence", "attribution")
+_AUX_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 
 class CacheError(RuntimeError):
@@ -120,6 +144,36 @@ def _write(table: pa.Table, path: Path) -> None:
     pq.write_table(table, path)
     with open(path, "rb") as fh:
         os.fsync(fh.fileno())
+
+
+def declared_auxiliary(identity: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+    """The auxiliary files ``identity`` declares, by name: ``{"sha256", "bytes"}``."""
+    aux = identity.get("auxiliary") or {}
+    if not isinstance(aux, Mapping):
+        raise CacheError(f"an identity's auxiliary files are a mapping, not {aux!r}")
+    out = {}
+    for name, spec in aux.items():
+        if not isinstance(name, str) or not _AUX_NAME.match(name):
+            raise CacheError(f"auxiliary file name {name!r} is not one plain file name")
+        if (
+            not isinstance(spec, Mapping)
+            or not isinstance(spec.get("sha256"), str)
+            or not isinstance(spec.get("bytes"), int)
+        ):
+            raise CacheError(f"auxiliary file {name}: needs its sha256 and bytes")
+        out[name] = {"sha256": spec["sha256"], "bytes": spec["bytes"]}
+    return out
+
+
+def auxiliary_spec(path: Path | str) -> dict[str, Any]:
+    """``{"sha256", "bytes"}`` of a file, as an identity declares it."""
+    h = hashlib.sha256()
+    n = 0
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+            n += len(chunk)
+    return {"sha256": h.hexdigest(), "bytes": n}
 
 
 def _choose(status: pa.Table) -> pa.Table:
@@ -171,11 +225,19 @@ class Store:
     """The cache of one annotator identity."""
 
     def __init__(
-        self, root: Path | str, identity: Mapping[str, Any], *, create: bool = True
+        self,
+        root: Path | str,
+        identity: Mapping[str, Any],
+        *,
+        create: bool = True,
+        auxiliary: Mapping[str, Path | str] | None = None,
     ) -> None:
         """The store of ``identity`` under ``root``, made if absent; with
-        ``create=False`` an existing store, nothing made or written."""
+        ``create=False`` an existing store, nothing made or written.
+        ``auxiliary`` gives the source of each file the identity declares,
+        copied in when the store is made (or when a declared one is missing)."""
         self.identity = check_identity(identity)
+        self.auxiliary_files = declared_auxiliary(self.identity)
         self.key = identity_key(self.identity)
         self.root = Path(root)
         self.dir = self.root / self.key
@@ -183,8 +245,10 @@ class Store:
         self.staging_dir = self.dir / ".staging"
         self.work_root = self.dir / ".work"
         self.lock_path = self.dir / ".lock"
+        self.aux_dir = self.dir / AUX_DIR
+        self._aux_verified: set[str] = set()
         if create:
-            self._init()
+            self._init(dict(auxiliary or {}))
         else:
             self._check_existing()
 
@@ -192,6 +256,125 @@ class Store:
         path = self.dir / "identity.json"
         if not path.is_file() or json.loads(path.read_text()) != self.identity:
             raise CacheError(f"{self.dir} is not the store of this identity")
+        self._check_auxiliary()
+
+    def _aux_missing(self) -> list[str]:
+        out = []
+        for name, spec in self.auxiliary_files.items():
+            f = self.aux_dir / name
+            if not f.is_file() or f.stat().st_size != spec["bytes"]:
+                out.append(name)
+        return out
+
+    def _check_auxiliary(self) -> None:
+        missing = self._aux_missing()
+        if missing:
+            raise CacheError(
+                f"{self.dir}: auxiliary file(s) {missing} missing or of the wrong size"
+            )
+
+    def auxiliary_path(self, name: str) -> Path:
+        """The store's copy of the auxiliary file ``name``, its content
+        checked against the identity's SHA-256 before it is first used
+        (opening checks only its size; review of PR3a, 2026-12-12: a
+        same-size change would have published other values under the same
+        identity). CacheError if it differs."""
+        if name not in self.auxiliary_files:
+            raise KeyError(f"{name!r} is not an auxiliary file of {self.key}")
+        path = self.aux_dir / name
+        if name not in self._aux_verified:
+            fault = self._aux_fault(name)
+            if fault:
+                raise CacheError(f"{self.dir}: {fault}")
+            self._aux_verified.add(name)
+        return path
+
+    def _aux_fault(self, name: str) -> str | None:
+        spec = self.auxiliary_files[name]
+        path = self.aux_dir / name
+        if not path.is_file():
+            return f"auxiliary file {name} is missing"
+        got = auxiliary_spec(path)
+        if got != spec:
+            return (
+                f"auxiliary file {name} is {got}, not the {spec} its identity "
+                "declares (changed since it was copied in)"
+            )
+        return None
+
+    def verify_auxiliary(self) -> list[str]:
+        """Every auxiliary file checked by content: the faults, or none."""
+        return [f for f in (self._aux_fault(n) for n in sorted(self.auxiliary_files)) if f]
+
+    def _copy_auxiliary(self, sources: Mapping[str, Path | str]) -> None:
+        """Under the lock: every declared file not yet here, copied from its
+        source and checked against the identity before it is renamed in."""
+        missing = self._aux_missing()
+        if not missing:
+            return
+        lacking = sorted(set(missing) - set(sources))
+        if lacking:
+            raise CacheError(
+                f"{self.dir}: auxiliary file(s) {lacking} are missing and no source was given"
+            )
+        self.aux_dir.mkdir(parents=True, exist_ok=True)
+        for name in missing:
+            spec = self.auxiliary_files[name]
+            tmp = self.aux_dir / f".{name}.{uuid.uuid4().hex[:8]}.tmp"
+            try:
+                shutil.copyfile(sources[name], tmp)
+                got = auxiliary_spec(tmp)
+                if got != spec:
+                    raise CacheError(
+                        f"auxiliary file {name} from {sources[name]}: {got} is not the "
+                        f"{spec} the identity declares"
+                    )
+                with open(tmp, "rb") as fh:
+                    os.fsync(fh.fileno())
+                os.replace(tmp, self.aux_dir / name)
+            finally:
+                if tmp.exists():
+                    tmp.unlink()  # our own staging copy, never a store's file
+        _fsync_dir(self.aux_dir)
+
+    # -- provenance -------------------------------------------------------
+
+    @property
+    def provenance(self) -> dict[str, Any]:
+        """The provenance record (empty if none was written)."""
+        path = self.dir / PROVENANCE_FILE
+        if not path.is_file():
+            return {}
+        try:
+            out = json.loads(path.read_text())
+        except (OSError, ValueError) as exc:
+            raise CacheError(f"{path}: not readable ({exc})") from None
+        if not isinstance(out, dict):
+            raise CacheError(f"{path}: records a {type(out).__name__}, not a mapping")
+        return out
+
+    def record_provenance(self, record: Mapping[str, Any]) -> dict[str, Any]:
+        """Write the provenance record if there is none; else add its label
+        to ``labels_seen``. Returns the record as it now stands."""
+        unknown = set(record) - set(PROVENANCE_FIELDS)
+        if unknown:
+            raise CacheError(f"provenance fields {sorted(unknown)} are not known")
+        path = self.dir / PROVENANCE_FILE
+        with file_lock(self.lock_path):
+            have = self.provenance
+            label = record.get("label")
+            if not have:
+                new = {k: record.get(k) for k in PROVENANCE_FIELDS}
+                new["labels_seen"] = [label] if label is not None else []
+            else:
+                seen = list(have.get("labels_seen") or [])
+                if label is None or label in seen:
+                    return have
+                new = {**have, "labels_seen": [*seen, label]}
+            tmp = path.with_suffix(f".{uuid.uuid4().hex[:8]}.tmp")
+            tmp.write_text(json.dumps(new, sort_keys=True, indent=1) + "\n")
+            os.replace(tmp, path)
+            return new
 
     @classmethod
     def open(cls, root: Path | str, key: str) -> Store:
@@ -215,7 +398,7 @@ class Store:
             raise CacheError(f"{path} records an identity whose key is not {key}")
         return cls(root, identity, create=False)
 
-    def _init(self) -> None:
+    def _init(self, auxiliary: Mapping[str, Path | str]) -> None:
         self.batches_dir.mkdir(parents=True, exist_ok=True)
         path = self.dir / "identity.json"
         if path.exists():
@@ -224,8 +407,13 @@ class Store:
                 raise CacheError(
                     f"{path} records another identity than its key {self.key} names"
                 )
+            if self._aux_missing():
+                with file_lock(self.lock_path):
+                    self._copy_auxiliary(auxiliary)
             return
         with file_lock(self.lock_path):
+            # The auxiliary files first: a store with an identity has them.
+            self._copy_auxiliary(auxiliary)
             if not path.exists():
                 tmp = path.with_suffix(f".{uuid.uuid4().hex[:8]}.tmp")
                 tmp.write_text(
@@ -442,7 +630,7 @@ def list_stores(root: Path | str | None = None) -> list[StoreSummary]:
         return []
     out = []
     for d in sorted(p for p in root.iterdir() if p.is_dir()):
-        if d.name.startswith("."):
+        if d.name.startswith((".", "_")):  # hidden, or a cache of its own (_layers)
             continue
         try:
             store = Store.open(root, d.name)

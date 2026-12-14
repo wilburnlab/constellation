@@ -11,7 +11,7 @@
 
 The test databases are upstream's fixtures, not eggNOG 5. The mapping needs fields, not coverage: coverage, timing and the data's checksums are PR3a P0's.
 
-**What was not captured:** SignalP 6, DeepTMHMM and IUPred3 are not installed (the PI downloads them). Their outputs map onto shapes that already exist (`regions` and `scalars`), so the frozen shapes do not depend on them; their field mapping is PR3a P0's, on captured output.
+**What was not captured:** SignalP 6, DeepTMHMM and IUPred3, which were not installed and have since been taken out of PR3 (PI, 2026-12-11). Their outputs would map onto shapes that already exist (`regions` and `scalars`), so the frozen shapes do not depend on them.
 
 ## Conventions
 

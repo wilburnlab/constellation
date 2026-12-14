@@ -72,7 +72,12 @@ viz        = [
     "httpx>=0.27",  # used by the FastAPI test client; keep with viz so the
                     # viz test suite installs cleanly without dev extras.
 ]
-all        = ["constellation-bio[ms,sequencing,structure,dynamics,viz]"]
+# The annotation engine's in-process annotators (constellation.annotation):
+# pyhmmer for `pfam` (pinned to the minor version its fields were surveyed
+# under; the version enters pfam's identity), metapredict for `disorder`.
+# mmseqs2 and eggNOG-mapper are binaries, through scripts/install-*.sh.
+annotation = ["pyhmmer>=0.12.3,<0.13", "metapredict>=3"]
+all        = ["constellation-bio[ms,sequencing,structure,dynamics,viz,annotation]"]
 dev        = ["pytest>=8.0", "ruff>=0.9", "pre-commit>=4.0"]
 
 [project.urls]

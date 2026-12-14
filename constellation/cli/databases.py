@@ -3,7 +3,10 @@
 ::
 
     constellation databases fetch swissprot      the current release, unless installed
-    constellation databases list                 every install, with its derived indexes
+                                                 (swissprot, pfam or eggnog)
+    constellation databases list [--verify]      every install, with its derived indexes
+                                                 (--verify: re-hash every file, and say
+                                                 what its download was checked against)
     constellation databases where swissprot      the data file of the latest (or --release)
     constellation databases remove swissprot --release 2026_05 [-y]
 
@@ -24,7 +27,7 @@ def build_parser(subs: argparse._SubParsersAction) -> None:
     names = sorted(DATABASES)
     p = subs.add_parser(
         "databases",
-        help="Fetch and list the databases annotators search (SwissProt)",
+        help="Fetch and list the databases annotators search (SwissProt, Pfam, eggNOG)",
         description=(
             "Databases the annotation engine searches, cached per release under "
             "$CONSTELLATION_DATABASES_HOME (default ~/.constellation/databases)."
@@ -50,6 +53,11 @@ def build_parser(subs: argparse._SubParsersAction) -> None:
         "list", help="List installed databases and their derived indexes"
     )
     ls.add_argument("name", nargs="?", choices=names)
+    ls.add_argument(
+        "--verify",
+        action="store_true",
+        help="re-hash every data file against the checksum recorded when it was fetched",
+    )
     ls.set_defaults(func=_cmd_list)
 
     w = dsubs.add_parser("where", help="Print the data file of an installed database")
@@ -64,7 +72,11 @@ def build_parser(subs: argparse._SubParsersAction) -> None:
     ix.add_argument("name", choices=names)
     ix.add_argument("--release", default=None)
     ix.add_argument(
-        "--tool", choices=("mmseqs2",), default="mmseqs2", help="(default mmseqs2)"
+        "--tool",
+        choices=("mmseqs2", "pyhmmer"),
+        default=None,
+        help="mmseqs2 (a protein database, for homology) or pyhmmer (pfam's pressed "
+        "models); default: the database's own",
     )
     ix.add_argument(
         "--sensitivity",
@@ -103,29 +115,80 @@ def _cmd_fetch(args: argparse.Namespace) -> int:
     except DatabaseError as exc:
         _say(f"error: {exc}")
         return 2
-    print(f"{db.name} {db.release}: {db.sequences} sequences, sha256 {db.sha256}")
-    print(db.data_path)
+    except OSError as exc:  # the network: refused, dropped, cut short
+        _say(f"error: {args.name}: the download failed ({exc}); nothing was installed")
+        return 1
+    n = f"{db.sequences} sequences, " if db.sequences is not None else ""
+    files = f"{len(db.files)} files, " if db.files else ""
+    print(f"{db.name} {db.release}: {n}{files}sha256 {db.sha256}")
+    print(db.data_path if not db.files else db.dir / "data")
     return 0
 
 
-def _cmd_list(args: argparse.Namespace) -> int:
-    from constellation.annotation.databases import databases_root, installed
+def _size(nbytes: int | None) -> str:
+    if nbytes is None:
+        return ""
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if nbytes < 1000 or unit == "TB":
+            return f"{nbytes:.0f} {unit}" if unit == "B" else f"{nbytes:.1f} {unit}"
+        nbytes /= 1000
+    return ""
 
-    found = installed(args.name)
+
+def _cmd_list(args: argparse.Namespace) -> int:
+    from constellation.annotation.databases import (
+        DatabaseError,
+        databases_root,
+        installed,
+        verify,
+    )
+
+    damaged: list[str] = []
+    try:
+        found = installed(args.name, faults=damaged)
+    except DatabaseError as exc:
+        _say(f"error: {exc}")
+        return 2
+    status = 0
+    for fault in damaged:  # each damaged install on its own; the rest listed
+        print(f"DAMAGED {fault}")
+        status = 1
     if not found:
-        print(f"no databases installed under {databases_root()}")
-        return 0
+        if not damaged:
+            print(f"no databases installed under {databases_root()}")
+        return status
     for db in found:
         tag = " (legacy reference install, read only)" if db.legacy else ""
         n = f"{db.sequences} sequences, " if db.sequences is not None else ""
+        files = f"{len(db.files)} files, " if db.files else ""
+        size = _size(db.total_bytes)
+        size = f"{size}, " if size else ""
+        where = db.dir / "data" if db.files else db.data_path
         print(
-            f"{db.name} {db.release}{tag}: {n}sha256 {db.sha256[:16]}…  {db.data_path}"
+            f"{db.name} {db.release}{tag}: {n}{files}{size}sha256 {db.sha256[:16]}…  {where}"
         )
+        if args.verify:
+            faults = verify(db)
+            for fault in faults:
+                print(f"    FAULT {fault}")
+                status = 1
+            if not faults:
+                print(
+                    "    local integrity: every file matches the sha256 recorded "
+                    "when it was fetched"
+                )
+            # Where the download was checked against, which the local
+            # checksums cannot say (review of PR3a, 2026-12-12).
+            check = db.meta.get("archive_check")
+            if check:
+                print(f"    origin: {check}")
+            elif db.meta.get("archives"):
+                print("    origin: the archives were not checked against pinned checksums")
         derived = db.derived_dir("x", "x", {}).parent
         for d in sorted(derived.iterdir()) if derived.is_dir() else []:
             if d.is_dir() and not d.name.startswith("."):
                 print(f"    derived: {d.name}")
-    return 0
+    return status
 
 
 def _cmd_where(args: argparse.Namespace) -> int:
@@ -140,15 +203,39 @@ def _cmd_where(args: argparse.Namespace) -> int:
 
 
 def _cmd_index(args: argparse.Namespace) -> int:
+    from constellation.annotation.base import AnnotatorUnavailable
     from constellation.annotation.databases import DatabaseError, open_database
     from constellation.annotation.homology import Homology, database_target
     from constellation.thirdparty.mmseqs2_run import MmseqsRunError
     from constellation.thirdparty.registry import ToolNotFoundError
 
+    from constellation.annotation.databases import DATABASES
+
+    # What each database is indexed with is declared on its spec, and
+    # refused here before anything is opened (review of PR3a, 2026-12-12:
+    # eggnog's eggnog.db was handed to mmseqs as a protein FASTA).
+    indexers = DATABASES[args.name].indexers
+    if not indexers:
+        _say(f"error: {args.name} is used as it is installed; it has no index to build")
+        return 2
+    tool = args.tool or indexers[0]
+    if tool not in indexers:
+        _say(f"error: {args.name} is not indexed by {tool} (only {', '.join(indexers)})")
+        return 2
+    if tool == "pyhmmer":
+        from constellation.annotation.pfam import Pfam
+
+        try:
+            path = Pfam(database=open_database(args.name, args.release)).pressed()
+        except (DatabaseError, AnnotatorUnavailable, ValueError) as exc:
+            _say(f"error: {exc}")
+            return 2
+        print(path.parent)
+        return 0
     try:
         target = database_target(open_database(args.name, args.release))
         homology = Homology(
-            targets=[target],
+            target=target,
             sensitivity=args.sensitivity,
             threads=args.threads,
             index=not args.no_kmer_index,

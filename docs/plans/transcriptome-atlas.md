@@ -1,6 +1,6 @@
 # The transcriptome atlas, an annotation engine, and a browser built on them
 
-**Status:** program approved by the PI on 2026-12-01 (revision 2, after Codex's review of revision 1); contracts C1–C9 approved 2026-12-03. PR0 (#120) and PR1 (#121) merged on 2026-12-03. A review of PR1 and of this plan on 2026-12-07 ([docs/reviews/transcriptome-atlas-2026-12-07.md](../reviews/transcriptome-atlas-2026-12-07.md)) found PR1's stored data right and defects around it, four of them able to delete data; their fixes are **PR1.1** (§6), and **PR2 is revised** (§7). The PI approved both revisions on 2026-12-07, with PR1.1 as a PR of its own. PR1.1 merged as #122 (2026-12-08) and PR2 as #123 (2026-12-09). **PR3's detailed plan is §8 (revision 2, after a review of revision 1)**: three PRs run in parallel, PR3.0 (stages and publication, shared), PR3a (protein) and PR3b (genome). The PI decided six of its questions on 2026-12-09 and the other three on 2026-12-10 (§8, "Decisions"): no InterProScan, so nothing leaves this machine and the transfer archive is deferred. PR3.0's four phases are implemented on `feat/annotation-stages` (2026-12-10; §10); the field mapping is [annotation-field-mapping.md](annotation-field-mapping.md).
+**Status:** program approved by the PI on 2026-12-01 (revision 2, after Codex's review of revision 1); contracts C1–C9 approved 2026-12-03. PR0 (#120) and PR1 (#121) merged on 2026-12-03. A review of PR1 and of this plan on 2026-12-07 ([docs/reviews/transcriptome-atlas-2026-12-07.md](../reviews/transcriptome-atlas-2026-12-07.md)) found PR1's stored data right and defects around it, four of them able to delete data; their fixes are **PR1.1** (§6), and **PR2 is revised** (§7). The PI approved both revisions on 2026-12-07, with PR1.1 as a PR of its own. PR1.1 merged as #122 (2026-12-08) and PR2 as #123 (2026-12-09). **PR3's detailed plan is §8 (revision 2, after a review of revision 1)**: PR3.0 (stages and publication, shared), PR3a (protein) and PR3b (genome). The PI decided six of its questions on 2026-12-09 and the other three on 2026-12-10 (§8, "Decisions"): no InterProScan, so nothing leaves this machine and the transfer archive is deferred. PR3.0 merged as #125 (2026-12-11); the field mapping is [annotation-field-mapping.md](annotation-field-mapping.md). On 2026-12-11 the PI set the order to PR3b next, then PR3a, and took SignalP 6, DeepTMHMM and IUPred3 out of PR3; PR3a's detailed plan is [protein-annotation.md](protein-annotation.md) (revision 2, after Codex's review of revision 1). PR3a's P0–P6 are done on `feat/protein-annotation`: Pfam, eggNOG and the protein-homology layer published on em_261116 as revision `20261213T041850Z-d92d43ea` after every release gate passed (§10, "PR3a P6 measurements").
 
 **Companions:**
 - [docs/reviews/transcriptome-browser-2026-11-29.md](../reviews/transcriptome-browser-2026-11-29.md), *the review*. It measures why the browser is slow, why history is unusable and why genes cannot be compared.
@@ -185,11 +185,11 @@ Each (entity, feature set) has exactly one state:
 | PR1.1 Atlas fixes | the 2026-12-07 review's fixes; `core.revisions` and revisions that carry other builders' stages; the atlas's node table and E-step record | PR1 | — |
 | PR2 Annotation foundations | C7; the engine; a content-keyed cache; databases; unlicensed annotators; feature table and layer contracts | PR0, PR1.1 | PR5 |
 | PR3.0 Stages and publication | stage ownership and the feature table across stages; `domains` and `terms`; publication by identity | PR2 | PR3a, PR3b, PR5 |
-| PR3a Protein annotation | pyhmmer + Pfam; eggNOG-mapper 2.1.15 (§8); SignalP 6, DeepTMHMM and IUPred3, downloaded by the PI; homology by target; protein layers | PR3.0 | PR3b, PR4 (de novo frame), PR5 |
-| PR3b Genome frame | consensus → genome; SQANTI-style categories; the browser track; locus and graph-relation layers; groupings on request | PR3.0 | PR3a, PR4 (de novo frame), PR5 |
-| PR4 Explore v2 | feature table UI, selection sets and bus, saved views, constellation pages on a de novo frame. Pages in genome coordinates come after PR3b's genome alignment. | PR2 | PR3a, PR3b |
+| PR3a Protein annotation | pyhmmer + Pfam; eggNOG-mapper 2.1.15 (§8); homology by target; protein layers ([protein-annotation.md](protein-annotation.md)) | PR3.0; after PR3b (PI, 2026-12-11) | PR4 (de novo frame), PR5 |
+| PR3b Genome frame | consensus → genome; SQANTI-style categories; the browser track; locus and graph-relation layers; groupings on request | PR3.0; next (PI, 2026-12-11) | PR4 (de novo frame), PR5 |
+| PR4 Explore v2 | feature table UI, selection sets and bus, saved views, constellation pages on a de novo frame. Pages in genome coordinates come after PR3b's genome alignment. | PR2; its genome pages PR3b | PR3a |
 | PR5 History + Inspect | C9; `history/`; Inspect's views | PR1 | PR2–PR4 |
-| PR6 Star field | layered CSR graph, a core layout module, graph statistics, the WebGL spike, the field | generic parts any time; integration after PR3 and PR4 | — |
+| PR6 Star field | layered CSR graph, a core layout module, graph statistics, the WebGL spike, the field | generic parts any time; integration after PR3b and PR4 (PR3a's labels are used when present, not needed) | — |
 | PR7 Embeddings | ProtT5 (memory benchmarked first), kNN transfer, ProstT5 → Foldseek; TMbed lives here, since it needs ProtT5 | PR2 | PR3+ |
 
 **Conventions:**
@@ -436,9 +436,9 @@ It depends on PR1.1. In this section "review" means [docs/reviews/transcriptome-
 **Moved out of PR2:**
 - Sample metadata (D8 of the original plan) and the Explore column picker go to PR4, which builds the server-side filter and sort they need.
 - DIAMOND goes to PR3, if mmseqs2's sensitivity is measured short.
-- The licensed-tool pattern below stays as written and is built in PR3.
+- The licensed-tool pattern below stays as written. It was to be built in PR3; since 2026-12-11 it waits for a licensed tool to be chosen.
 
-**Licensed tools you download yourself** (the pattern is fixed here; the tools are built in PR3):
+**Licensed tools you download yourself** (the pattern is fixed here; no tool is scheduled since 2026-12-11):
 - A `ToolSpec` per tool, with `CONSTELLATION_<TOOL>_HOME`.
 - `scripts/install-<tool>.sh --from <archive>`:
   - requires `CONSTELLATION_ACCEPT_<TOOL>_LICENSE=1` or an interactive yes;
@@ -458,10 +458,10 @@ It depends on PR1.1. In this section "review" means [docs/reviews/transcriptome-
 
 That shared work is now a PR of its own, done first:
 - **PR3.0 Stages and publication.** Stage ownership, the feature table read across stages, the two new result shapes, and publication by identity. PR3a and PR3b both depend on it.
-- **PR3a Protein annotation.** Pfam, eggNOG-mapper, SignalP 6, DeepTMHMM, IUPred3, and the `same_protein` and `protein_homology` layers.
+- **PR3a Protein annotation.** Pfam, eggNOG-mapper, homology split by target, and the `same_protein` and `protein_homology` layers. Its detailed plan is [protein-annotation.md](protein-annotation.md).
 - **PR3b Genome frame.** Consensus → genome, SQANTI-style categories, the genome-browser track, the `same_locus` and `relations` layers, and the grouping.
 
-**The three run in parallel** (PI, 2026-12-09). PR3a and PR3b build on PR3.0's interfaces, so PR3.0's contracts are settled first, as its P0–P1 (the field mapping, the shapes, the stage-ownership table and `--use`), and the other two branch from PR3.0's branch once those are committed, rebasing as it moves. PR3.0 merges first. PR4's genome-frame pages need PR3b only.
+**Order** (PI, 2026-12-11; this replaces the parallel plan of 2026-12-09): PR3.0 (merged as #125), then **PR3b**, then **PR3a**. PR3b comes first because the browser needs it (PR4's genome-frame pages and the genome track); nothing in PR4–PR7 needs PR3a. SignalP 6, DeepTMHMM and IUPred3 are taken out of PR3 (PI, 2026-12-11).
 
 Terms used in this section:
 - "the engine" is `constellation/annotation/`;
@@ -472,8 +472,8 @@ Terms used in this section:
 
 | Where | Holds |
 |---|---|
-| `constellation/annotation/` | PR3.0: the `domains` and `terms` shapes; class-level feature-set declarations, so a store is read without constructing its tool. PR3a: `pfam` (pyhmmer), `eggnog` (output reader plus launcher), `licensed/` (SignalP 6, DeepTMHMM, IUPred3, each a subprocess in its own venv); `homology` split into one identity per target. |
-| `constellation/thirdparty/` | `ToolSpec`s for eggNOG-mapper and each licensed tool. `mmseqs2_run` forwards SIGTERM and SIGHUP (PR2 follow-up). |
+| `constellation/annotation/` | PR3.0: the `domains` and `terms` shapes; class-level feature-set declarations, so a store is read without constructing its tool. PR3a: `pfam` (pyhmmer), `eggnog` (output reader plus launcher); `homology` split into one identity per target. |
+| `constellation/thirdparty/` | A `ToolSpec` for eggNOG-mapper. `mmseqs2_run` forwards SIGTERM and SIGHUP (PR2 follow-up). |
 | `sequencing/reference/` | PR3b: a `derived/` directory per install, for indexes built from it through `core.stages.stamped_build`; `remove`, `validate` and `summary` learn it. |
 | `sequencing/transcriptome/annotate/` | PR3.0: the export split by owner, and the feature-table and layer readers across stages. PR3a: the protein layers. PR3b: the `genome` stage's builder, the `genome_features` stage (categories, `same_locus`, `relations`) and `grouping-<name>` stages. |
 | `sequencing/transcriptome/cluster/denovo/em/graph.py` | PR3b: `PRODUCED_RELATIONS` becomes a parameter of the graph's entry point. The default is unchanged, so the EM's golden digests do not move. |
@@ -523,54 +523,15 @@ What this guarantees, each with a test in PR3.0 (a fixture builder makes small `
 
 ### PR3a Protein annotation
 
-**The homology identity, one per target** (corrects revision 1's Q7).
-- Today `homology` is one annotator whose identity holds every target, so changing the proteome's label or file changes the identity for SwissProt as well, and both would be recomputed.
-- PR3a makes each target its own annotator identity: `homology.swissprot` keyed by the database's release and SHA-256, `homology.proteome` by the FASTA's SHA-256 alone.
-- **Hit labels.** The `database` column of a hit row becomes the target's name (`swissprot`, `proteome`). The label (the reference handle) is a display name attached at export from the export's arguments.
-- **Migration.**
-  - Option A (recommended): a one-off `constellation annotation migrate-homology` copies each feature set's batches from the combined store into the new per-target stores, rewriting only the `database` label column. It checks that the counts and every other column are equal, and leaves the old store in place; removing it is the PI's call under the data-safety procedure.
-  - Option B: recompute, about 1:27 h for em_261116 and 36 min for em_261120 here.
+The detailed plan is [protein-annotation.md](protein-annotation.md) (2026-12-11, for the PI's approval). In short:
+- **Homology, one identity per target.** `homology.swissprot` and `homology.proteome`, each keyed by its target's content and never by a label; hit rows name the target, and the label is a display name at export. The existing store is copied across by `constellation annotation migrate-homology` and left in place (decision 5).
+- **`pfam`.** Pfam-A in the databases cache, pressed by pyhmmer, scanned in hmmscan's orientation unless P0's rule picks hmmsearch with per-protein c-E-values. Every domain passing GA is cached; clan competition is applied at export, through a class-level summary hook, so the feature table still names no tool.
+- **`eggnog`.** eggNOG-mapper 2.1.15 with eggNOG 5.0.2 (decision 4): an install script, a `ToolSpec`, the data in the databases cache, the four feature sets of the field mapping.
+- **Layers.** `same_protein` (a star per protein key) and `protein_homology` (an approximate threshold graph from one all-against-all mmseqs search, built only when asked, its recall measured against exhaustive search and its saturated and capped proteins reported, cached by its input).
+- **Engine contracts** it needs: one provider per feature set, resolved before any work; a store that publishes with no tool, database or index present (auxiliary files in the store, tool-dependent layers only when asked); provenance kept beside an identity, a reference verified by hash before its label is used; an annotator's own feature-table summary, versioned into the stage key; databases of several files, with SwissProt's identity keys unchanged.
+- **The run.** em_261116 at ≥ 2 reads: five release gates, then an exploratory report and the sensitivity experiment (below).
 
-**Annotators:**
-- **`pfam`** (pyhmmer, in-process, native threads, no torch):
-  - **Database.** Pfam-A is a database in the databases cache: `pfam/<release>/data/{Pfam-A.hmm.gz, Pfam-A.hmm.dat.gz, Pfam-A.clans.tsv.gz, relnotes.txt}`. The release is read from `relnotes.txt` and the SHA-256s recorded at fetch. The pressed models are `derived/pyhmmer-<ver>-pressed/`.
-  - **Thresholds.** The gathering thresholds (`bit_cutoffs="gathering"`).
-  - **Orientation, chosen so every stored field is a property of the protein alone.** In hmmscan's orientation (one protein against every model, as `pfam_scan` does), `Z` is the number of models and `domZ` the number of models significant *for that protein*. Both i- and c-E-values then depend on the protein alone. In hmmsearch's orientation, `domZ` is the number of significant *sequences in the batch*, so a protein's c-E-value moves with its batch even with `Z` pinned.
-    - The default is hmmscan's orientation.
-    - If P0 shows it too slow at scale, the fallback is hmmsearch with `Z` pinned and the c-E-value recomputed per protein as the domain P-value × that protein's own count of significant models. This works only if pyhmmer exposes the domain P-value, which P0 checks; otherwise `c_evalue` is null and the descriptor says why.
-    - Test: a protein alone, and beside proteins that pass the same models' thresholds, gives identical values in every persisted field.
-  - **What the cache keeps.** Every domain that passes GA. Clan competition (`pfam_scan`'s rule) is a projection at export with the release's clan table, so the cache keeps what it drops.
-  - **Feature sets.** `pfam.domains` (`domains`) and `pfam.clans` (`terms`, namespace `pfam_clan`).
-- **`eggnog`** (eggNOG-mapper, a subprocess in its own environment):
-  - **The pin is decided by test, not by preference.** A pre-release does not qualify as the default. v3.0.0-beta6 (a GitHub pre-release of 13 Aug 2026, for eggNOG 7) has open issues in exactly the fields exported: COG categories as numeric ids (#616), OG names truncated at a `|` (#620). The review reports that v3 removes `Description`; P0 checks this against the release notes.
-  - **So the default is eggNOG-mapper 2.1.15 with eggNOG 5.** P0 names the exact artifact (bioconda build string and SHA-256) and the data files fetched (their URLs and SHA-256s), and installs both into a tool environment and the databases cache.
-  - A v3 run is allowed as an explicit, non-default identity once a release, or a beta the PI accepts, passes the same output-coverage test.
-  - **Output coverage by version.** A table in P0 lists each field each version fills. The feature sets publish only fields the pinned version fills, and the test is against captured output of that version.
-  - **Feature sets.** `eggnog.seed` (scalars, as above); `eggnog.og` (terms: the OGs at each level, the COG category); `eggnog.function` (terms: GO, EC, KEGG ko and pathway, Reactome, BiGG); `eggnog.name` (text scalars: preferred name, and description where the version has one).
-  - DIAMOND enters only as eggNOG-mapper's own dependency, inside its environment.
-- **Licensed tools you download yourself.** The pattern is §7's ("Licensed tools you download yourself").
-  - **SignalP 6:** `signalp.peptide` (regions), `signalp.summary` (scalars: type, cleavage site, probability).
-  - **DeepTMHMM:** `tm.topology` (regions), `tm.summary` (scalars: helices, topology class). Local only; BioLib is refused.
-  - **IUPred3:** `iupred.regions`, `iupred.summary`, a second disorder estimate beside metapredict.
-  - **How they run.** Each runs as a subprocess, so its torch never meets ours. On the CPU here unless P0 shows the 4 GB GPU holds it.
-  - **Which tools.** SignalP 6, DeepTMHMM and IUPred3 (PI, 2026-12-10). Not DeepLoc 2.1.
-  - **Licences.** Results carry their licence in their descriptors and are kept out of committed fixtures unless the licence allows.
-
-**Layers:**
-- **`same_protein`**: clusters that share a protein key, as a star on each protein's deepest cluster, from the index. No tool.
-- **`protein_homology`, a threshold graph, not a top-k graph:**
-  - **Edges.** An edge for every pair of distinct proteins in scope that meets the e-value and both coverage thresholds, in either direction.
-  - **Filter before truncation.** The thresholds are given to mmseqs (`-e`, `-c` with `--cov-mode 0`), so its result cap and the adapter's `max_hits` apply only to qualifying hits. `max_hits` for this search is its own parameter, default 1,000 (not homology's 5), plus one for the self-hit, which is then dropped. The prefilter's `--max-seqs` is set at least as high.
-  - **Capped proteins.** A protein whose qualifying hits reach the cap is flagged `capped` in the layer's report: its edges may be incomplete.
-  - **Ties and reciprocity.** Within the cap, ties are broken by target key. A pair is one undirected edge, weighted by the better direction's bits (ties to the lower key), with both directions' identity, coverages and e-value kept as attributes.
-  - **Placement.** Edges join each protein's deepest cluster.
-  - **Fixture.** The only qualifying non-self hit ranks sixth among raw hits. It is an edge here; under homology's cap of 5 it would not be.
-
-**The feature table** gains each set's states and a per-protein summary:
-- `pfam`: the number of domains and the architecture as text (after clan competition);
-- `terms` sets: counts per namespace;
-- licensed tools: their scalars.
-Full rows stay in the cache, read through the API.
+Taken out (PI, 2026-12-11): SignalP 6, DeepTMHMM and IUPred3. §7's licensed-tool pattern stays written and unbuilt; a new annotator needs no engine change (its feature sets land on the existing shapes and bring their own columns).
 
 ### PR3b Genome frame
 
@@ -632,17 +593,7 @@ Full rows stay in the cache, read through the API.
 | P2 | Stage ownership: the export split by owner, the read API across stages, a fixture builder for `genome` / `genome_features`, and the four ownership tests. |
 | P3 | Class-level feature-set declarations; `annotation list`; publication by `--use`; unavailable-is-not-refused, tested across the registry; `mmseqs2_run` signal forwarding. |
 
-**PR3a, protein annotation:**
-
-| Phase | What |
-|---|---|
-| P0 | The start-of-PR check, and the surveys. <ul><li>Pfam's current release confirmed from `relnotes.txt` (secondary sources list 39.0 with 53,275 families: [InterPro](https://www.ebi.ac.uk/interpro/), [Zenodo](https://zenodo.org/records/24465684)).</li><li>`pfam` timed on 5,000 distinct proteins in both orientations at that release, and projected to 188,319 and 1.38M.</li><li>eggNOG-mapper 2.1.15's exact artifact and data, and the output-coverage table by version.</li><li>SignalP 6, DeepTMHMM and IUPred3: each licence read and recorded, each run on the fixture, with GPU memory.</li></ul> |
-| P1 | `homology` split by target, and the migration (option as approved). |
-| P2 | `pfam`: database, pressed index, annotator; every persisted field independent of the batch; clan competition at export against hand-made overlaps. |
-| P3 | `eggnog` at the pinned version. |
-| P4 | The licensed-tool installer and the adapters for SignalP 6, DeepTMHMM and IUPred3. |
-| P5 | `same_protein` and `protein_homology` (with the sixth-hit fixture); feature-table columns. |
-| P6 | **em_261116 at ≥ 2 reads**, plus docs. Reported: <ul><li>wall time and peak memory per annotator;</li><li>Pfam and eggNOG coverage, and their agreement with homology's best hit;</li><li>signal peptides and transmembrane helices against each other (a signal peptide read as a first helix is the known confusion), and IUPred3 against metapredict;</li><li>`protein_homology` components against the vote's genes (agreement: independent of the layer);</li><li>a projection to the whole atlas's 1.38M proteins (homology alone ran at about 2,200 proteins a minute).</li></ul> And **the sensitivity question**, below. |
+**PR3a, protein annotation:** P0 measurements and pins; P1 the engine contracts; P2 homology by target and the migration; P3 `pfam`; P4 `eggnog`; P5 the layers; P6 em_261116, its release gates, the report and the sensitivity experiment. Each phase with its tests and its "done when" is in [protein-annotation.md](protein-annotation.md) §7.
 
 **The sensitivity experiment (PR3a P6), defined in advance:**
 - **Sampling unit: distinct proteins.** 188,319 − 116,029 = **72,290** distinct proteins in scope have no SwissProt hit (the 95,404 of §10 counts clusters, and would overweight proteins many clusters share). A seeded sample of 5,000 of them; the seed and the denominator are recorded.
@@ -652,6 +603,7 @@ Full rows stay in the cache, read through the API.
   - If exhaustive mmseqs2 recovers ≥ 2 % of the sample, homology's default sensitivity is raised, at the cost P6 measures.
   - DIAMOND is adopted only if it recovers ≥ 2 % of the sample that *neither* mmseqs2 arm finds.
   - Otherwise DIAMOND is dropped from the program.
+- **Outcome (2026-12-13):** exhaustive mmseqs2 recovered 0.12 % and DIAMOND 0.10 % that neither mmseqs2 arm found, so homology's sensitivity stays and DIAMOND is dropped (§10, "PR3a P6 measurements").
 
 **PR3b, the genome frame:**
 
@@ -691,7 +643,7 @@ Checked against `main` at `b6e4301` (PR2 merged):
 
 ### Decisions (PI, 2026-12-09 and 2026-12-10)
 
-1. **PR3.0, PR3a and PR3b run in parallel**, PR3.0's contracts settled first and PR3.0 merged first (above).
+1. **PR3.0, PR3a and PR3b run in parallel**, PR3.0's contracts settled first and PR3.0 merged first. *Superseded by 10.*
 2. **The result shapes are frozen only after P0's field mapping**, with eggNOG's seed as scalars.
 3. **Import is per batch and resumable** (the archive itself deferred since 2026-12-10, decision 8).
 4. **eggNOG-mapper 2.1.15 + eggNOG 5 is the default**; v3 only as an explicit identity after a release (or a beta the PI accepts) passes the coverage test.
@@ -699,22 +651,24 @@ Checked against `main` at `b6e4301` (PR2 merged):
 6. **No SQANTI3**: categories are native, from its published definitions, tested on hand-built cases.
 7. **Stage ownership as tabled in PR3.0** (2026-12-10): one owning stage per kind of result, each keyed by what it is made from.
 8. **No InterProScan** (2026-12-10). Domains come from Pfam through pyhmmer, here; no protein sequence leaves this machine. The transfer archive, whose only consumer was an InterProScan run on OSC, is deferred (below, "Moved out of PR3"); publication by identity stays, since it serves non-default identities and stores whose tool is gone.
-9. **Licensed tools: SignalP 6, DeepTMHMM and IUPred3** (2026-12-10); not DeepLoc 2.1.
+9. **Licensed tools: SignalP 6, DeepTMHMM and IUPred3** (2026-12-10); not DeepLoc 2.1. *Superseded by 10.*
+10. **Order and scope** (2026-12-11): PR3b next, then PR3a; SignalP 6, DeepTMHMM and IUPred3 taken out of PR3.
 
-Nothing is open.
+The four questions of [protein-annotation.md](protein-annotation.md) §10 for PR3a: 1, 3 and 4 taken as proposed; 2 answered 2026-12-12 (eggNOG's data in the databases cache).
 
 ### Risks
 
-- **Runtime at 1.38M proteins.** Homology alone projects to about 10.5 h here; Pfam and eggNOG are unmeasured until P0. Every run is on this machine, so PR3a P6 covers ≥ 2 reads and projects the rest; the whole atlas waits on those numbers.
+- **Runtime at 1.38M proteins.** Homology alone projects to about 10.5 h here. From PR3a P6's runs at 188,319 proteins (§10): Pfam about 9 h, eggNOG about 12.8 h (seven runs), and `protein_homology`'s all-against-all search between 4 h (linear) and 29 h (quadratic in the protein count; P0's 137 h came from a 20,000-protein measurement). Publication's memory must come down first: the build holds each store's raw rows (PR3a P6: 9.5 GB at 188,319 proteins after eggNOG's summary was fixed).
 - **Memory.** The mouse splice index and eggNOG's data on 19 GB; P0 measures both, and the split-index gate guards MAPQ.
-- **Pins outside this repository** (eggNOG data, the Pfam release, the licensed tools' archives) are in the identities, so a change makes a new cache, never a silently different one.
-- **Licences on outputs** are marked in the descriptors.
+- **Pins outside this repository** (eggNOG data, the Pfam release) are in the identities, so a change makes a new cache, never a silently different one.
+- **Licences on outputs** (SwissProt, Pfam, eggNOG) are marked in the descriptors.
 - **The candidate join undercounts** the relations it drops today; measured before any is published.
 - **Native categories can drift from SQANTI3's definitions**, with no SQANTI3 run to catch it. Each rule cites its definition, each boundary has a hand-built case, and the real-data check against the read vote catches gross errors but not a misplaced boundary between two categories.
 
 **Moved out of PR3:**
 - TMbed stays in PR7.
 - InterProScan and DeepLoc 2.1 (PI, 2026-12-10).
+- SignalP 6, DeepTMHMM and IUPred3 (PI, 2026-12-11).
 - **The transfer archive** (deferred 2026-12-10, its design kept here as revision 2 wrote it, for when a run needs a cluster job). Per-batch, resumable import was approved on 2026-12-09 and stays the rule if it returns.
   - `constellation annotation export --identity KEY [--keys FILE] OUT.tar` writes:
     - `transfer.json`: archive format version; the producing Constellation version; the engine's schema version for each shape; the identity key; and one entry per member with its path, size and SHA-256;
@@ -829,6 +783,54 @@ Nothing is open.
 | PR3.0 | P2: stage ownership | `export.publish_stages` (owners `annotation`, `genome`, `genome_features`, `grouping-<name>`, each keyed by its dependencies' keys), the clash check inside the publication, the read API across stages; `tests/_annotation_stage_fixtures.py` and the four guarantees |
 | PR3.0 | P3: publication by identity | `declared_feature_sets` / `declared_licences` per class (`annotation.registry`), `Store.open` (writes nothing), `list_stores` and `constellation annotation list`, `transcriptome annotate --use NAME=KEY`, every identity taken before any work (`AnnotatorUnavailable`, tested for every registered annotator with its tool absent); `thirdparty.process` (the JVM runner's supervision, shared) and mmseqs run under it |
 | PR3.0 | review fixes (Codex, 2026-12-10) | eight findings and one note, each with a test that fails on the code before: a child still running `_STOP_GRACE_S` after a stop request has its group killed by the thread waiting on it (`process._wait_for_exit`; a worker waited for ever on an mmseqs ignoring SIGTERM); disorder imports metapredict and homology refuses an mmseqs that answers no version when taking their identities, so an installed but unusable tool is `AnnotatorUnavailable` before any batch; `read_vote` refuses a reference's features unless the align recorded that reference (`workflow.check_vote_reference`, PR2's finding); an upstream ATG in a batch without stops no longer raises; `read_feature_descriptors` keeps the `annotation` stage's `report`; a domain's span has both ends or neither, its model length is positive and its ranks are 0, 1, ... by envelope start then accession; `annotation list` and `--use` report an `identity.json` that is not a mapping; the survey script refuses a survey it cannot run; database removal refuses a link standing for `<root>/<name>` |
+| PR3.0 | merged as #125 (2026-12-11) | |
+| PR3 | reordered (PI, 2026-12-11) | PR3b next, then PR3a; SignalP 6, DeepTMHMM and IUPred3 taken out of PR3. PR3a's detailed plan drafted ([protein-annotation.md](protein-annotation.md)), with four questions for the PI. Codex's review of it the same day (twelve findings: the homology graph is approximate, not complete; migration over the store's logical snapshot; publication with no tool present; the summary, provenance and provider contracts; the database checklist; phase order; installer paths; batch-independence policy; layer tests; release gates) answered in its revision 2 (§12 there) |
+| PR3a | P0: measurements and pins | Pfam 39.0 timed on 5,000 em_261116 proteins in both orientations (hmmsearch 102.5 s, hmmscan 274.5 s, every field equal: hmmsearch adopted by the rule); `protein_homology`'s search on 20,000 (recall 0.952 against an exhaustive search; none saturated at `--max-seqs` 4,000); eggNOG 5.0.2's URLs and sizes (12.06 GB compressed, no published checksums, no licence stated beside the data). Numbers in [protein-annotation.md](protein-annotation.md) §13 |
+| PR3a | P1: the engine contracts | one provider per feature set, a store that publishes on its own (the clean room: no databases, no tools, no tool homes), a store's provenance beside its identity, auxiliary files, an annotator's own summary (`annotation.summary`), databases of several files with archives unpacked inside the build and free space checked first |
+| PR3a | P2: homology by target | `homology.swissprot` / `homology.proteome`, one identity each, `homology` kept as shorthand and reader of old stores; `constellation annotation migrate-homology` over a store's logical snapshot; `4c5f5f40…` copied into `9531c5b9…` and `7afb876a…` (the same state counts; the source left in place), and 300 proteins run afresh equal to the migrated rows |
+| PR3a | P3: `pfam` | the database (`databases fetch pfam`), models pressed once per pyhmmer version, the annotator (hmmsearch, gathering cutoffs, batch 10,000), `pfam.compete` and the summary from the store's own copies of the clan and dat files |
+| PR3a | P4: `eggnog` | `scripts/install-eggnog-mapper.sh` (bioconda 2.1.15 build `pyhdfd78af_1`, DIAMOND 2.0.15, built aside and never touching another install), the `ToolSpec` and supervised runner, the `eggnog` database spec, the annotator and its summary, tested on the survey's captured outputs and with a fake emapper; eggNOG 5.0.2 fetched (2026-12-12, 50.9 GB); DIAMOND's block pinned at 0.5 to fit in memory; batch independence passed on 500 em_261116 proteins (one batch against five); a run costs about 2,150 s plus 0.03 s a protein, so the batch is 200,000 (the plan's 10 % overhead rule cannot be met; [protein-annotation.md](protein-annotation.md) §13) |
+| PR3a | P5: the layers | `same_protein` (a star on each protein's deepest cluster) always; `protein_homology` with `--layer protein_homology`, refused before any work where it can neither run nor find its cache entry, its report saying what is saturated, capped and measured |
+| PR3a | Codex's review of the implementation (2026-12-12) | seven P1/P2 findings and the lower-priority items, each reproduced and fixed with a test that fails before ([protein-annotation.md](protein-annotation.md) §14) |
+| PR3a | P6: em_261116 | every release gate passed, then revision `20261213T041850Z-d92d43ea` published (`CURRENT` repointed, earlier revisions kept); eggNOG's summary rewritten in Arrow (publication 16.8 → 9.5 GB, the same table); the report and the sensitivity experiment below ([protein-annotation.md](protein-annotation.md) §15) |
+
+### PR3a P6 measurements (em_261116, ext4, this 12-core workstation, 8 threads, 2026-12-12 and 13)
+
+**Scope:** clusters of ≥ 2 reads: 282,535; 275,299 carry a protein; 188,319 distinct proteins. Rates below are over those proteins and those clusters.
+
+| Step | Wall | Peak RSS | Result |
+|---|---|---|---|
+| `databases fetch pfam` (39.0) | 19:25 | 0.76 GB | on the second of retries 10 minutes apart; EBI refused or cut the first three attempts |
+| `pfam` (hmmsearch, batches of 10,000) | 1:13:20 | 3.8 GB | domains: hit 96,765, no_hit 91,554; clans: hit 69,058; no failed batch |
+| `eggnog` (one batch of 188,319) | 1:46:48 | 9.9 GB | seed, OG and name: hit 119,446; function: hit 116,006; no failed batch (P4 projected 2.2 h; its 5,000-protein batch peaked at 1.9 GB) |
+| `protein_homology`'s search | 32:52 | 5.7 GB | 857,890 qualifying hits, 443,083 edges; 47,500 proteins (75,899 clusters) saturated, none capped (P0 projected 2.6 h) |
+| `transcriptome annotate` publish, all from the cache | 6:50 | 16.8 GB | revision `20261213T041850Z-d92d43ea`; 1,672,894 rows, 75 declared features in 99 columns |
+| the same after eggNOG's summary was fixed (on a copy) | 1:46 | 9.5 GB | the same feature table |
+| the sensitivity experiment | 21:33 | 2.5 GB | below |
+
+**Coverage** (distinct proteins / clusters): a Pfam domain 51.4 % / 56.6 %; an eggNOG seed ortholog 63.4 % / 67.3 %; eggNOG functions 61.6 % / 65.3 %. By namespace, over proteins: GO 54.9 %, `Pfam_name` 58.9 %, KEGG KO 44.2 %, BRITE 44.2 %, KEGG pathway 24.8 %, EC 13.6 %, KEGG module 7.0 %, KEGG reaction 5.9 %, KEGG rclass 5.5 %, KEGG TC 3.5 %, CAZy 0.6 %, BiGG 0 (eggNOG 5.0.2 holds BiGG reactions for 14,657 proteins, all of bacterial models, none human or mouse).
+
+**Agreement:**
+- eggNOG's `preferred_name` and the gene name (`GN=`) of homology's best SwissProt hit: 111,284 proteins have both, and 98,396 agree (88.4 %; clusters 88.4 %).
+- Pfam's families (after competition) and eggNOG's `Pfam_name` terms: 91,352 proteins have both, and 79,597 share a name (87.1 %).
+
+**Competition:** of the 96,765 proteins with a domain, 18,976 (19.6 %; 32,163 clusters) lose one to clan competition; domains 209,021 before, 161,609 after.
+
+**`protein_homology` against the vote's genes** (components of `protein_homology` ∪ `same_protein` over in-scope clusters; the layer reads no genes): 29,529 components of ≥ 2 clusters hold 191,047 clusters, the largest 2,124. 25,398 of them hold a voted cluster, and 21,756 of those (85.7 %) one gene. Of the 19,606 voted genes, 5,037 have all their clusters in one component.
+
+**Projection to 1.38M proteins:** eggNOG about 12.8 h (seven runs of the fixed 2,150 s plus 0.023 s a protein), Pfam about 9 h (linear), the layer search 4 h (linear) to 29 h (quadratic).
+
+**The sensitivity experiment** (defined in §8): 5,000 of 72,290 proteins without a SwissProt hit (seed 20261212; SwissProt 2026_04; e ≤ 1e-3).
+
+| Arm | Wall | Recovered | Median q / t coverage |
+|---|---|---|---|
+| mmseqs2 `-s 7.5` (the baseline) | 71 s | 0 | — |
+| mmseqs2 `--exhaustive-search` | 1,071 s | 6 (0.12 %) | 0.52 / 0.28 |
+| DIAMOND 2.2.9 `--ultra-sensitive` | 133 s (+5 s `makedb`) | 6, 5 of them (0.10 %) found by neither mmseqs2 arm | 0.48 / 0.17 |
+
+Both rules miss by far (2 %): homology's sensitivity stays, and DIAMOND is dropped from the program.
+
+**Publication's memory.** The 16.8 GB peak was eggNOG's summary, which made every result row a Python dict (14.7M GO terms; 207 s, 16.7 GB alone). Computed by Arrow joins it takes 30 s at 6.8 GB on the real store, identical in every column of all 188,319 rows. The rest is each store's raw rows, held for the build (eggNOG's: 3.1 GB), which is the next thing to stream before the whole atlas.
 
 ### PR2 P6 measurements (ext4, this 12-core workstation, 2026-12-09)
 

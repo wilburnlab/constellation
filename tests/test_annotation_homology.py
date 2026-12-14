@@ -13,12 +13,14 @@ import constellation.data
 from constellation.annotation.base import Batch, check_batch_result
 from constellation.annotation.homology import (
     Homology,
+    HomologyOutputError,
+    check_complete,
     parse_convertalis,
     proteome_target,
 )
 from constellation.annotation.keys import canonical_protein, protein_keys
 from constellation.annotation.run import annotate
-from constellation.annotation.schemas import HIT, NO_HIT
+from constellation.annotation.schemas import FAILED, HIT, NO_HIT
 from constellation.annotation.store import Store
 
 RAW = Path(constellation.data.__file__).parent / "_raw" / "annotation"
@@ -81,11 +83,9 @@ def test_a_real_search_of_the_fixture_against_itself(tmp_path, monkeypatch):
     seqs = sorted({canonical_protein(s) for _, s in _fixture()})
     target = tmp_path / "proteome.faa"
     target.write_text("".join(f">t{i} protein {i}\n{s}\n" for i, s in enumerate(seqs)))
-    h = Homology(
-        targets=[proteome_target(target, "fixture@test")], threads=1, index=False
-    )
+    h = Homology(target=proteome_target(target, "fixture@test"), threads=1, index=False)
     rep = annotate(seqs, [h], cache_root=tmp_path / "cache")
-    counts = rep["homology"].states["homology.proteome"]
+    counts = rep["homology.proteome"].states["homology.proteome"]
     assert counts[HIT] == len(seqs) - 1 and counts[NO_HIT] == 1  # "M" alone
     st = Store(tmp_path / "cache", h.identity())
     hits = st.results("hits")
@@ -121,18 +121,65 @@ def test_a_real_search_of_the_fixture_against_itself(tmp_path, monkeypatch):
         own = [r for r in rows if r[0] == c and r[1] == names[c]]
         assert own, f"{names[c]} did not find itself"
         _, _, qs, qe, ql, bits, db = own[0]
-        assert (qs, qe) == (0, ql) and bits == best_bits[c] and db == "fixture@test"
+        assert (qs, qe) == (0, ql) and bits == best_bits[c] and db == "proteome"
+    assert st.provenance["label"] == "fixture@test"
     # The index was built once, under the databases cache, and is reused.
     built = list((tmp_path / "db" / "_proteomes").glob("*/derived/mmseqs2-*"))
     assert len(built) == 1
-    again = Homology(
-        targets=[proteome_target(target, "fixture@test")], threads=1, index=False
-    )
+    again = Homology(target=proteome_target(target, "fixture@test"), threads=1, index=False)
     assert again.identity() == h.identity()
     assert (
-        annotate(seqs, [again], cache_root=tmp_path / "cache")["homology"].attempted
+        annotate(seqs, [again], cache_root=tmp_path / "cache")["homology.proteome"].attempted
         == 0
     )
+
+
+def test_an_output_is_held_to_mmseqs_own_counts():
+    """Review of PR3a, 2026-12-13: a query absent from the output became a
+    terminal no_hit whether or not the output was whole."""
+    counts = {"q0": 2, "q1": 1, "q2": 0}
+    whole = "q0\ta\nq0\tb\nq1\tc\n"
+    check_complete(whole, counts, 3, "x.tsv")
+    # Cut after every query with a result has already appeared.
+    with pytest.raises(HomologyOutputError, match="cut short"):
+        check_complete("q0\ta\nq1\tc\n", counts, 3, "x.tsv")
+    with pytest.raises(HomologyOutputError, match="cut short"):
+        check_complete("", counts, 3, "x.tsv")
+    with pytest.raises(HomologyOutputError, match="2 of 3"):
+        check_complete(whole, {"q0": 2, "q1": 1}, 3, "x.tsv")
+    with pytest.raises(HomologyOutputError, match="not given"):
+        check_complete(whole, {**counts, "q9": 0}, 3, "x.tsv")
+    check_complete("", {"q0": 0}, 1, "x.tsv")  # a whole output of no results
+
+
+def test_a_search_output_cut_short_fails_the_batch(tmp_path, monkeypatch):
+    _mmseqs_or_skip()
+    import constellation.thirdparty.mmseqs2_run as mr
+
+    monkeypatch.setenv("CONSTELLATION_DATABASES_HOME", str(tmp_path / "db"))
+    seqs = sorted({canonical_protein(s) for _, s in _fixture()})
+    target = tmp_path / "proteome.faa"
+    target.write_text("".join(f">t{i} protein {i}\n{s}\n" for i, s in enumerate(seqs)))
+    real = mr.run_mmseqs
+
+    def cut(args, **kw):
+        res = real(args, **kw)
+        if args[0] == "convertalis":
+            out = Path(args[4])
+            lines = out.read_text().splitlines(keepends=True)
+            out.write_text("".join(lines[:-1]))  # its last line lost
+        return res
+
+    monkeypatch.setattr(mr, "run_mmseqs", cut)
+    h = Homology(target=proteome_target(target, "fixture@test"), threads=1, index=False)
+    rep = annotate(seqs, [h], cache_root=tmp_path / "cache")
+    counts = rep["homology.proteome"].states["homology.proteome"]
+    assert counts.get(NO_HIT, 0) == 0 and counts.get(HIT, 0) == 0
+    assert counts[FAILED] == len(seqs)
+    monkeypatch.setattr(mr, "run_mmseqs", real)
+    rep = annotate(seqs, [h], cache_root=tmp_path / "cache")
+    counts = rep["homology.proteome"].states["homology.proteome"]
+    assert counts[HIT] == len(seqs) - 1 and counts[NO_HIT] == 1
 
 
 def test_check_takes_every_canonical_protein(tmp_path, monkeypatch):
@@ -140,7 +187,7 @@ def test_check_takes_every_canonical_protein(tmp_path, monkeypatch):
     monkeypatch.setenv("CONSTELLATION_DATABASES_HOME", str(tmp_path / "db"))
     target = tmp_path / "p.faa"
     target.write_text(">a\nMKV\n")
-    h = Homology(targets=[proteome_target(target, "x@y")], threads=1, index=False)
+    h = Homology(target=proteome_target(target, "x@y"), threads=1, index=False)
     b = Batch("b", protein_keys(["MXUBZ", "M"]))
     assert h.check(b).taken == [0, 1]
     out = check_batch_result(h, b, h.run(b, tmp_path))
@@ -154,16 +201,15 @@ def test_one_proteome_under_two_labels_shares_its_index(tmp_path, monkeypatch):
     monkeypatch.setenv("CONSTELLATION_DATABASES_HOME", str(tmp_path / "db"))
     target = tmp_path / "p.faa"
     target.write_text(">a\nMKVLAAGIVALLLAAGCSS\n>b\nMSTNPKPQRKTKRNTNRRPQDVKFPGG\n")
-    a = Homology(targets=[proteome_target(target, "one@label")], threads=1, index=False)
-    b = Homology(
-        targets=[proteome_target(target, "other-dir-name")], threads=1, index=False
-    )
-    built = a.index(a.targets[0])
-    assert b.index(b.targets[0]) == built
-    # The label still names the target in the identity, and in hit rows.
-    assert a.identity() != b.identity()
+    a = Homology(target=proteome_target(target, "one@label"), threads=1, index=False)
+    b = Homology(target=proteome_target(target, "other-dir-name"), threads=1, index=False)
+    built = a.index(a.target)
+    assert b.index(b.target) == built
+    # Since the split by target (PR3a), the label is provenance: one
+    # identity, and hit rows name the target.
+    assert a.identity() == b.identity()
     batch = Batch("b", protein_keys(["MKVLAAGIVALLLAAGCSS"]))
     work = tmp_path / "w"
     work.mkdir()
     out = check_batch_result(b, batch, b.run(batch, work))
-    assert set(out.results["hits"].column("database").to_pylist()) == {"other-dir-name"}
+    assert set(out.results["hits"].column("database").to_pylist()) == {"proteome"}

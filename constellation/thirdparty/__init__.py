@@ -31,6 +31,7 @@ from constellation.thirdparty import (  # noqa: F401  (import-for-side-effect)
     busco,
     cactus,
     dorado,
+    eggnog_mapper,
     encyclopedia,
     hifiasm,
     iqtree,
