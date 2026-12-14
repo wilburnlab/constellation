@@ -139,3 +139,133 @@ def test_quantity_columns_read_through_the_catalogue(atlas) -> None:
     state = ex.read(cat["feature.annotation.orf__state"])
     assert pa.types.is_dictionary(state.type)
     assert ex.read(cat.resolve("n_reads")).to_pylist()[0] == 500
+
+
+# ── the query (§3.3) ──────────────────────────────────────────────────
+
+
+def _query(client, base, body, status=200):
+    r = client.post(f"{base}/query", json=body)
+    assert r.status_code == status, r.text
+    if status != 200:
+        return r.json()["detail"]
+    t = pa.ipc.open_stream(io.BytesIO(r.content)).read_all()
+    import json
+
+    return t, json.loads(t.schema.metadata[b"constellation.query"]), r.headers
+
+
+def test_a_query_answers_rows_with_its_identity(client, atlas) -> None:
+    sid = _open(client, atlas.atlas_dir)
+    base = _base(sid, atlas.atlas_dir)
+    body = {
+        "columns": ["n_reads", "homology.swissprot__identity", "read_vote__leading_gene_id"],
+        "filter": "homology.swissprot__identity >= 0 or read_vote__leading_gene_id is not null",
+        "sort": [["n_reads", "descending"]],
+        "window": {"offset": 0, "limit": 10},
+    }
+    t, meta, headers = _query(client, base, body)
+    assert t.column_names == [
+        "index.cluster_id",
+        "index.n_reads",
+        "feature.annotation.homology.swissprot__identity",
+        "feature.annotation.read_vote__leading_gene_id",
+    ]
+    assert t.schema.field("feature.annotation.read_vote__leading_gene_id").type == pa.int64()
+    reads = t.column("index.n_reads").to_pylist()
+    assert reads == sorted(reads, reverse=True) and t.num_rows == 10
+    assert headers["x-total-rows"] == str(meta["total"]) and meta["kind"] == "rows"
+    assert headers["x-query-id"] == meta["id"] and headers["x-atlas-revision"] == atlas.revision
+    assert meta["filter"] == (
+        "(feature.annotation.homology.swissprot__identity >= 0 or "
+        "feature.annotation.read_vote__leading_gene_id is not null)"
+    )
+    # ids past 2^53 arrive exact
+    genes, _, _ = _query(
+        client, base, {"columns": ["read_vote__leading_gene_id"], "filter": f"read_vote__leading_gene_id = {2**53 + 7}"}
+    )
+    assert set(genes.column("feature.annotation.read_vote__leading_gene_id").to_pylist()) == {2**53 + 7}
+    # the next page: the same rows, the same total
+    t2, meta2, _ = _query(client, base, {**body, "window": {"offset": 10, "limit": 10}})
+    assert meta2["rows_id"] == meta["rows_id"] and meta2["total"] == meta["total"]
+    whole, _, _ = _query(client, base, {**body, "window": {"offset": 0, "limit": 5000}})
+    assert whole.column("index.cluster_id").to_pylist()[10:20] == t2.column("index.cluster_id").to_pylist()
+
+
+def test_groups_and_their_members(client, atlas) -> None:
+    sid = _open(client, atlas.atlas_dir)
+    base = _base(sid, atlas.atlas_dir)
+    groups, meta, _ = _query(
+        client,
+        base,
+        {"group_by": "read_vote__leading_gene", "columns": ["n_reads", "quant.sample.0.count"],
+         "group_sort": [["size", "descending"]]},
+    )
+    assert meta["kind"] == "groups"
+    assert groups.column_names == ["key", "size", "reads", "deepest", "index.n_reads", "quant.sample.0.count"]
+    sizes = groups.column("size").to_pylist()
+    assert sizes == sorted(sizes, reverse=True) and sum(sizes) == 60
+    for g in groups.to_pylist():
+        members, mmeta, _ = _query(
+            client,
+            base,
+            {"group_by": "read_vote__leading_gene", "group_key": g["key"], "columns": ["n_reads"],
+             "sort": [["n_reads", "descending"]], "window": {"limit": 5000}},
+        )
+        assert mmeta["kind"] == "members" and members.num_rows == g["size"]
+        assert sum(members.column("index.n_reads").to_pylist()) == g["reads"] == g["index.n_reads"]
+        assert members.column("index.cluster_id")[0].as_py() == g["deepest"]
+
+
+def test_query_refusals(client, atlas) -> None:
+    sid = _open(client, atlas.atlas_dir)
+    base = _base(sid, atlas.atlas_dir)
+    got = _query(client, base, {"filter": "n_reads > 1 and nope = 2"}, 422)
+    assert got["position"] == 16 and got["field"] == "filter"
+    assert _query(client, base, {"sort": [["consensus_digest", "ascending"]]}, 422)["field"] == "sort[0]"
+    assert _query(client, base, {"population": "0" * 32}, 409)["field"] == "population"
+    assert _query(client, base, {"window": {"limit": 10**6}}, 422)["field"] == "limit"
+    r = client.post(f"{base}/query", content=b"{", headers={"content-type": "application/json"})
+    assert r.status_code == 422
+    r = client.post(f"{base}/query", json={"revision": "20990101T000000Z-00000000"})
+    assert r.status_code == 404
+
+
+def test_a_query_past_the_budget_is_refused_with_what_it_needs(client, atlas) -> None:
+    from constellation.viz.explore.budget import BUDGET
+
+    sid = _open(client, atlas.atlas_dir)
+    base = _base(sid, atlas.atlas_dir)
+    limit = BUDGET.limit
+    try:
+        BUDGET.set_limit(1)
+        got = _query(client, base, {"filter": 'homology.swissprot__target = "x"'}, 507)
+        assert got["needed"] > 1 and "needs" in got["error"]
+    finally:
+        BUDGET.set_limit(limit)
+
+
+def test_a_query_names_the_revision_that_answered_and_a_pinned_one_keeps_it(client, tmp_path) -> None:
+    from constellation.viz.explore.budget import BUDGET
+
+    a = explore_atlas(tmp_path / "a")
+    sid = _open(client, a.atlas_dir)
+    base = _base(sid, a.atlas_dir)
+    body = {"columns": ["n_reads"], "filter": "n_reads >= 1", "sort": [["n_reads", "descending"]]}
+    _, first, _ = _query(client, base, body)
+    assert first["revision"] == a.revision
+    old = str(a.revision_dir.resolve())
+    twin = explore_atlas(tmp_path / "a", twin_of=a)
+    _, now, headers = _query(client, base, body)
+    assert now["revision"] == twin.revision != first["revision"]
+    assert now["population"] != first["population"] and headers["x-atlas-revision"] == twin.revision
+    # what Explore held of the superseded revision is released
+    def held_of(d):
+        return [k for k in list(BUDGET._entries) if isinstance(k, tuple) and k and k[0] == ("atlas", d)]
+
+    assert not held_of(old) and held_of(str(twin.revision_dir.resolve()))
+    # pinned to the first revision: answered there
+    _, pinned, _ = _query(client, base, {**body, "revision": first["revision"]})
+    assert pinned["revision"] == first["revision"] and pinned["population"] == first["population"]
+    # the first population on the current revision: a conflict, not a reinterpretation
+    assert _query(client, base, {**body, "population": first["population"]}, 409)["field"] == "population"

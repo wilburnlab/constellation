@@ -35,11 +35,23 @@ def _set_of(column: str) -> str | None:
     return head if sep else None
 
 
+def source_key(revision_dir) -> tuple:
+    """What the budget keys a revision's entries by (its directory)."""
+    from pathlib import Path
+
+    return ("atlas", str(Path(revision_dir).resolve()))
+
+
 class AtlasExplore:
-    """Explore's view of one opened revision (an ``atlas.read.Atlas``)."""
+    """Explore's view of one opened revision (an ``atlas.read.Atlas``), and
+    the engine's source for it (``viz.explore.engine.Source``)."""
+
+    id_column = "index.cluster_id"
+    reads_column = "index.n_reads"
 
     def __init__(self, handle) -> None:
         self.handle = handle
+        self.key = source_key(handle.path)
         self._lock = threading.RLock()
         self._catalogue: K.Catalogue | None = None
         self._capabilities: dict | None = None
@@ -61,7 +73,16 @@ class AtlasExplore:
 
     @property
     def n_rows(self) -> int:
-        return self.handle.index.num_rows
+        return self.index.num_rows
+
+    @property
+    def index(self) -> pa.Table:
+        """The handle's index, pinned in the budget and counted (§3.3.2)."""
+        from constellation.viz.explore.budget import BUDGET
+
+        index = self.handle.index
+        BUDGET.pin((self.key, "index"), index, index.nbytes)
+        return index
 
     def samples(self):
         """The revision's ``Samples`` bundle (with its metadata), or None."""
@@ -341,26 +362,44 @@ class AtlasExplore:
                     raise KeyError("this revision holds no feature_quant")
                 ids, _names = self.quant_samples()
                 self._matrix = Q.build_matrix(
-                    self.handle.index.column("cluster_id").to_numpy(),
+                    self.index.column("cluster_id").to_numpy(),
                     pq.read_table(fq, columns=["feature_id", "sample_id", "count"]),
                     ids,
                 )
+                from constellation.viz.explore.budget import BUDGET
+
+                BUDGET.pin((self.key, "matrix"), self._matrix, self._matrix.nbytes)
             return self._matrix
 
     def read(self, column: K.Column) -> pa.Array:
         """The column's values, one per cluster in index order, as Explore
-        holds them (a string column dictionary-encoded where that pays)."""
+        holds them (a string column dictionary-encoded where that pays).
+        Not counted in the budget: the engine loads through ``load``."""
+        return self.load(column)
+
+    def load(self, column: K.Column) -> pa.Array:
         from constellation.sequencing.transcriptome.annotate.export import read_features
 
         src = column.source
         if src[0] == "index":
-            return encode(self.handle.index.column(src[1]))
+            return encode(self.index.column(src[1]))
         if src[0] == "feature":
             got = read_features(self.handle, [src[1]]).column(src[1])
             return encode(got)
         if src[0] == "quant":
             return self._quant(src)
         raise KeyError(f"no reader for {column.id}")
+
+    def load_many(self, columns: list[K.Column]) -> list[pa.Array]:
+        """Several columns: the feature table's in one read."""
+        from constellation.sequencing.transcriptome.annotate.export import read_features
+
+        feats = [c.source[1] for c in columns if c.source[0] == "feature"]
+        table = read_features(self.handle, list(dict.fromkeys(feats))) if feats else None
+        return [
+            encode(table.column(c.source[1])) if c.source[0] == "feature" else self.load(c)
+            for c in columns
+        ]
 
     def _quant(self, src: tuple) -> pa.Array:
         m = self.matrix()
@@ -380,6 +419,15 @@ class AtlasExplore:
         if measure == "mean_cpm":
             return Q.level_mean_cpm(m, members)
         return Q.level_fraction(m, members, Q.with_value(md.table, col))
+
+    def held_bytes(self, column: K.Column, arr: pa.Array) -> int:
+        """What loading ``column`` added: nothing for an index column held as
+        a view of the pinned index."""
+        if column.source[0] == "index":
+            chunked = self.handle.index.column(column.source[1])
+            if chunked.num_chunks == 1 and arr.type == chunked.type:
+                return 0
+        return int(arr.nbytes)
 
     def describe(self) -> dict:
         """The catalogue response: revision, population, semantics,
@@ -409,4 +457,4 @@ def for_handle(handle) -> AtlasExplore:
     return got
 
 
-__all__ = ["AtlasExplore", "for_handle"]
+__all__ = ["AtlasExplore", "for_handle", "source_key"]

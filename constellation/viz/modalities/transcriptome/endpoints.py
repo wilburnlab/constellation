@@ -427,6 +427,114 @@ async def list_columns(request: Request, session_id: str, key: str, revision: st
     return _plain(got)
 
 
+def _answer(ex, query, cancel) -> tuple[pa.Table, int, Any, str]:
+    """The query on one revision: its table (a window of rows, of groups or
+    of a group's members), the total, the plan and what kind it is."""
+    from constellation.viz.explore.budget import BUDGET
+    from constellation.viz.explore.engine import Run
+    from constellation.viz.explore.query import resolve
+
+    plan = resolve(query, ex.catalogue, revision=ex.revision, population=ex.population)
+    with BUDGET.lease() as lease:
+        run = Run(ex, lease, cancel)
+        run.prefetch(run.needs(plan))
+        if plan.group_by is not None and not plan.members:
+            groups = run.groups(plan)
+            total = groups.num_rows
+            table = groups.slice(query.offset, query.limit)
+            kind = "groups"
+        else:
+            rows = run.permutation(plan)
+            total = int(len(rows))
+            table = run.window(plan, rows)
+            kind = "members" if plan.members else "rows"
+    return table, total, plan, kind
+
+
+def _query_error(exc: Exception) -> HTTPException | None:
+    from constellation.viz.explore.budget import BudgetExceeded
+    from constellation.viz.explore.grammar import FilterError
+    from constellation.viz.explore.query import QueryError
+
+    if isinstance(exc, FilterError):
+        return HTTPException(422, {**exc.to_json(), "field": "filter"})
+    if isinstance(exc, QueryError):
+        # a request whose population is not the revision's is a conflict (§3.1)
+        return HTTPException(409 if exc.field == "population" else 422, exc.to_json())
+    if isinstance(exc, BudgetExceeded):
+        return HTTPException(
+            507, {"error": str(exc), "needed": exc.needed, "budget": exc.budget, "held": exc.held}
+        )
+    return _store_errors(exc)
+
+
+@router.post("/runs/{key}/query")
+async def explore_query(request: Request, session_id: str, key: str):
+    """Answer an Explore query (docs/plans/explore-v2.md §3.3) on the run's
+    atlas: a window of its rows, of its groups (``group_by``), or of one
+    group's members (``group_key``), as Arrow. The schema's metadata carries
+    ``constellation.query`` (the canonical query, its identity, the
+    normalized filter, the revision and population that answered, the total
+    and the kind); headers carry ``X-Total-Rows``, ``X-Atlas-Revision`` and
+    ``X-Query-Id``. A request whose client goes away is cancelled at its
+    next stage."""
+    import json
+
+    from constellation.viz.explore.budget import Cancel, Cancelled
+    from constellation.viz.explore.query import QueryError, parse_query
+
+    run = _run(request, session_id, key)
+    _finished(run)
+    try:
+        body = await request.json()
+    except ValueError:
+        raise HTTPException(422, {"error": "the body is not JSON", "field": ""}) from None
+    try:
+        query = parse_query(body)
+    except QueryError as exc:
+        raise HTTPException(422, exc.to_json()) from None
+    handle = await asyncio.to_thread(_atlas, run, query.revision)
+    ex = _explore(handle)
+    cancel = Cancel()
+    task = asyncio.ensure_future(asyncio.to_thread(_answer, ex, query, cancel))
+    try:
+        while not task.done():
+            await asyncio.wait({task}, timeout=0.1)
+            if not task.done() and await request.is_disconnected():
+                cancel.set()
+        table, total, plan, kind = task.result()
+    except asyncio.CancelledError:
+        cancel.set()
+        raise
+    except Cancelled:
+        raise HTTPException(499, "the request was cancelled") from None
+    except Exception as exc:  # noqa: BLE001 - mapped or re-raised
+        mapped = _query_error(exc)
+        if mapped is None:
+            raise
+        raise mapped from None
+    meta = {
+        "query": plan.canonical(),
+        "id": plan.id,
+        "rows_id": plan.rows_id,
+        "groups_id": plan.groups_id,
+        "filter": plan.filter_text,
+        "revision": plan.revision,
+        "population": plan.population,
+        "total": total,
+        "kind": kind,
+    }
+    table = table.replace_schema_metadata({"constellation.query": json.dumps(meta)})
+    return _arrow(
+        table,
+        headers={
+            "X-Total-Rows": str(total),
+            "X-Atlas-Revision": plan.revision,
+            "X-Query-Id": plan.id,
+        },
+    )
+
+
 # ── the support view ──────────────────────────────────────────────────
 
 

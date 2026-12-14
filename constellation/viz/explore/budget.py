@@ -1,0 +1,335 @@
+"""One process-wide memory budget for Explore (docs/plans/explore-v2.md §3.3.2).
+
+Every derived object (a loaded column, a quantity matrix, a permutation, a
+grouping, a page) is an entry of one byte-bounded LRU, with its size.
+
+- An entry may be **pinned** (an open handle's index): counted, never evicted.
+- An entry in use by a running request is **leased**: a request holds what
+  it reads until it is done, and eviction never removes a leased entry.
+- Concurrent requests for one missing entry share one computation
+  (single flight); the computation runs in the first requester's thread.
+- An entry that cannot be admitted, even with everything unleased evicted,
+  is refused: :class:`BudgetExceeded` says what it would need. So is a
+  computation estimated beforehand to need more than the budget.
+- At most ``heavy`` computations (a cold column, a grouping, a page) run at
+  once; others wait for a slot.
+- A computation takes a :class:`Cancel` token and stops at its next stage
+  boundary once its request is gone (:class:`Cancelled`).
+"""
+
+from __future__ import annotations
+
+import threading
+from collections import OrderedDict
+from collections.abc import Callable, Hashable, Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from typing import Any
+
+#: The default budget (this workstation; ``viz transcriptome --memory-budget``).
+DEFAULT_BYTES = 4 * 1024**3
+#: Heavy computations at once.
+DEFAULT_HEAVY = 2
+
+
+_UNITS = {"": 1, "B": 1, "K": 1024, "KB": 1024, "M": 1024**2, "MB": 1024**2,
+          "G": 1024**3, "GB": 1024**3, "T": 1024**4, "TB": 1024**4}
+
+
+def parse_size(text: str) -> int:
+    """Bytes from ``4G``, ``1500M``, ``2.5GB`` or a plain number (binary units)."""
+    import re
+
+    m = re.fullmatch(r"\s*([0-9]+(?:\.[0-9]+)?)\s*([A-Za-z]*)\s*", str(text))
+    unit = m.group(2).upper() if m else None
+    if m is None or unit not in _UNITS:
+        raise ValueError(f"{text!r} is not a size (e.g. 4G, 1500M)")
+    n = int(float(m.group(1)) * _UNITS[unit])
+    if n <= 0:
+        raise ValueError(f"{text!r} is no budget")
+    return n
+
+
+class BudgetExceeded(MemoryError):
+    """A request needing more memory than the budget allows."""
+
+    def __init__(self, what: str, needed: int, budget: int, held: int) -> None:
+        super().__init__(
+            f"{what} needs {_size(needed)}; the budget is {_size(budget)} "
+            f"with {_size(held)} held by running requests and pinned handles "
+            f"(viz transcriptome --memory-budget)"
+        )
+        self.what = what
+        self.needed = needed
+        self.budget = budget
+        self.held = held
+
+
+class Cancelled(Exception):
+    """The request a computation was for has gone."""
+
+
+def _size(n: int) -> str:
+    for unit in ("B", "KB", "MB", "GB"):
+        if abs(n) < 1024 or unit == "GB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
+    return f"{n:.1f} GB"
+
+
+class Cancel:
+    """A request's cancellation token: set when its client has gone."""
+
+    def __init__(self) -> None:
+        self._event = threading.Event()
+
+    def set(self) -> None:
+        self._event.set()
+
+    @property
+    def is_set(self) -> bool:
+        return self._event.is_set()
+
+    def check(self) -> None:
+        """Raise :class:`Cancelled` at a stage boundary once set."""
+        if self._event.is_set():
+            raise Cancelled("the request was cancelled")
+
+
+NEVER = Cancel()  # a token nothing sets
+
+
+@dataclass
+class _Entry:
+    value: Any
+    size: int
+    pinned: bool = False
+    leases: int = 0
+
+
+@dataclass
+class _Flight:
+    done: threading.Event = field(default_factory=threading.Event)
+    error: BaseException | None = None
+
+
+class Lease:
+    """What one request holds: released together when it is done."""
+
+    def __init__(self, budget: MemoryBudget) -> None:
+        self._budget = budget
+        self._keys: list[Hashable] = []
+
+    def _add(self, key: Hashable) -> None:
+        self._keys.append(key)
+
+    def release(self) -> None:
+        keys, self._keys = self._keys, []
+        self._budget._release(keys)
+
+    def __enter__(self) -> Lease:
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.release()
+
+
+class MemoryBudget:
+    def __init__(self, limit: int = DEFAULT_BYTES, heavy: int = DEFAULT_HEAVY) -> None:
+        self.limit = int(limit)
+        self._entries: OrderedDict[Hashable, _Entry] = OrderedDict()
+        self._flights: dict[Hashable, _Flight] = {}
+        self._lock = threading.Lock()
+        self._heavy = threading.BoundedSemaphore(heavy)
+        self.heavy_slots = heavy
+        #: how many heavy computations this thread is inside: a heavy one
+        #: (a grouping) that needs another (a cold column) already holds its
+        #: slot, so two of them cannot each wait for the other's
+        self._inside = threading.local()
+        #: computations run, by key, for the tests
+        self.computed: dict[Hashable, int] = {}
+
+    # ── what is held ─────────────────────────────────────────────────
+
+    @property
+    def used(self) -> int:
+        with self._lock:
+            return sum(e.size for e in self._entries.values())
+
+    def held(self) -> int:
+        """Bytes that cannot be evicted now (pinned or leased)."""
+        with self._lock:
+            return self._held()
+
+    def _held(self) -> int:
+        return sum(e.size for e in self._entries.values() if e.pinned or e.leases)
+
+    def __contains__(self, key: Hashable) -> bool:
+        with self._lock:
+            return key in self._entries
+
+    def stats(self) -> dict:
+        with self._lock:
+            return {
+                "limit": self.limit,
+                "used": sum(e.size for e in self._entries.values()),
+                "held": self._held(),
+                "entries": len(self._entries),
+                "pinned": sum(1 for e in self._entries.values() if e.pinned),
+            }
+
+    def set_limit(self, limit: int) -> None:
+        with self._lock:
+            self.limit = int(limit)
+            self._evict(0)
+
+    def clear(self) -> None:
+        """Drop every entry nothing holds (the tests; a closed session)."""
+        with self._lock:
+            for k in [k for k, e in self._entries.items() if not e.leases]:
+                del self._entries[k]
+
+    def drop(self, predicate: Callable[[Hashable], bool]) -> None:
+        """Drop the entries whose key ``predicate`` accepts (a handle
+        superseded), pinned ones included, unless leased."""
+        with self._lock:
+            for k in [k for k, e in self._entries.items() if predicate(k) and not e.leases]:
+                del self._entries[k]
+
+    # ── admitting ────────────────────────────────────────────────────
+
+    def _evict(self, need: int) -> bool:
+        """Evict unheld entries, least recent first, until ``need`` more
+        bytes fit; False if they cannot."""
+        total = sum(e.size for e in self._entries.values())
+        if total + need <= self.limit:
+            return True
+        for k in list(self._entries):
+            e = self._entries[k]
+            if e.pinned or e.leases:
+                continue
+            del self._entries[k]
+            total -= e.size
+            if total + need <= self.limit:
+                return True
+        return total + need <= self.limit
+
+    def pin(self, key: Hashable, value: Any, size: int) -> Any:
+        """Count ``value`` and never evict it (until dropped). A pin is
+        admitted even past the budget: what is already open stays open."""
+        with self._lock:
+            if key not in self._entries:
+                self._evict(size)
+                self._entries[key] = _Entry(value, int(size), pinned=True)
+            return self._entries[key].value
+
+    def check(self, what: str, needed: int) -> None:
+        """Refuse beforehand a computation estimated at ``needed`` bytes
+        that cannot fit beside what is held."""
+        with self._lock:
+            held = self._held()
+            if needed + held > self.limit:
+                raise BudgetExceeded(what, needed, self.limit, held)
+
+    def get(
+        self,
+        key: Hashable,
+        make: Callable[[], Any],
+        size_of: Callable[[Any], int],
+        lease: Lease,
+        *,
+        what: str = "",
+        heavy: bool = False,
+        cancel: Cancel = NEVER,
+    ) -> Any:
+        """The entry for ``key``, made by ``make`` if missing (once, however
+        many ask together), held by ``lease`` until it is released."""
+        while True:
+            with self._lock:
+                entry = self._entries.get(key)
+                if entry is not None:
+                    entry.leases += 1
+                    self._entries.move_to_end(key)
+                    lease._add(key)
+                    return entry.value
+                flight = self._flights.get(key)
+                mine = flight is None
+                if mine:
+                    flight = self._flights[key] = _Flight()
+            if not mine:
+                while not flight.done.wait(0.05):
+                    cancel.check()
+                if flight.error is not None and not isinstance(flight.error, Cancelled):
+                    raise flight.error
+                continue  # made (or its maker gave up): look again
+            try:
+                value = self._make(make, heavy, cancel)
+                size = int(size_of(value))
+                with self._lock:
+                    if not self._evict(size):
+                        raise BudgetExceeded(what or str(key), size, self.limit, self._held())
+                    self._entries[key] = _Entry(value, size, leases=1)
+                    lease._add(key)
+                    self.computed[key] = self.computed.get(key, 0) + 1
+                return value
+            except BaseException as exc:
+                flight.error = exc
+                raise
+            finally:
+                with self._lock:
+                    self._flights.pop(key, None)
+                flight.done.set()
+
+    def heavy(self, make: Callable[[], Any], cancel: Cancel = NEVER) -> Any:
+        """Run ``make`` in a heavy slot (not cached: a batch whose parts the
+        caller admits one by one)."""
+        return self._make(make, True, cancel)
+
+    def _make(self, make, heavy: bool, cancel: Cancel):
+        cancel.check()
+        depth = getattr(self._inside, "depth", 0)
+        if not heavy or depth:
+            return make()
+        while not self._heavy.acquire(timeout=0.05):
+            cancel.check()
+        self._inside.depth = 1
+        try:
+            cancel.check()
+            return make()
+        finally:
+            self._inside.depth = 0
+            self._heavy.release()
+
+    def _release(self, keys: list[Hashable]) -> None:
+        with self._lock:
+            for k in keys:
+                e = self._entries.get(k)
+                if e is not None and e.leases > 0:
+                    e.leases -= 1
+            self._evict(0)
+
+    @contextmanager
+    def lease(self) -> Iterator[Lease]:
+        lease = Lease(self)
+        try:
+            yield lease
+        finally:
+            lease.release()
+
+
+#: The process's budget.
+BUDGET = MemoryBudget()
+
+
+__all__ = [
+    "BUDGET",
+    "BudgetExceeded",
+    "Cancel",
+    "Cancelled",
+    "DEFAULT_BYTES",
+    "DEFAULT_HEAVY",
+    "Lease",
+    "MemoryBudget",
+    "NEVER",
+    "parse_size",
+]

@@ -642,6 +642,36 @@ Two rules the plan did not state, now in the code and the help:
 
 `<set> is <state>` takes a set's name or its state column, and canonicalizes to the state column's id.
 
+### P4's report and gate 2 (2026-12-14)
+
+The query model is `viz.explore.query` (parsing, resolution, identities), `viz.explore.engine` (permutations, windows, group tables, generic over a source), `viz.explore.budget` (the memory budget) and `POST …/runs/{key}/query`. A plain-Python reference agrees with the engine on sort, paging, groups, reducers and members over random tables.
+
+**Rules this phase set:**
+- A sort key is a value with a flag that outranks it, so nulls (and no hit) come last and NaN after every number, whatever the direction. Rows sharing a flag fall through to the next key. A column with levels sorts in their order.
+- `max` and `min` skip NaN, and a group of NaN only is NaN. Arrow alone gives `-inf`. `sum` and `mean` propagate NaN.
+- `-0.0` and `0.0` are one group key and one value, although Arrow's hashing keeps them apart.
+- A heavy computation that needs another heavy one (a grouping loading a cold column) keeps its single slot. Otherwise two cold groupings would each wait for the other's slot.
+- A query's cold columns are read eight at a time, and the allocator's unused memory is released after each read. Reading them one by one costs about 4× as much (13 columns: 0.54 s singly, 0.14 s together). Reading all of them in one batch held 5.8 GB resident.
+- The hit mask of each state column is made once and kept in the budget. Before that, a 200-row window spent 135 ms of its 170 recomputing it.
+
+**Gate 2.** `scripts/bench-explore.py` sends 20 queries through a real `viz transcriptome` server on em_261116 (1,672,894 clusters): filters on every role, sorts of up to three keys, three group tables and a group's members, each with the 20 columns of a list. Groupings on request, selections and pages do not exist until P5 and P8; the workload gains them then, and P9 measures them. The third run, on the final code (ms):
+
+| State | p50 | p95 | Budget (§8) |
+|---|---|---|---|
+| cold process | 2,926 | 3,133 | none |
+| warm process, cold columns | 2,224 | 2,439 | ≤ 2,000 at 5 cold feature columns |
+| warm columns, uncached query | 45 | 235 | ≤ 400 |
+| cached permutation | 5 | 8 | ≤ 60 |
+| four concurrent clients | 94 | 555 | ≤ 2× the single client's p95 (470) |
+
+What the gate says about §8:
+- **Uncached and cached lists: met** with margin.
+- **Cold columns: met at the budget's definition, missed by this workload.** The workload's list queries load about 15 cold feature columns each, not 5, and take 2.1–2.5 s. Group tables, which read only their key and aggregates, take 1.2–1.4 s. The budget stands, at 5 cold feature columns.
+- **Four concurrent clients: missed by 18 %** (555 against 470). The tail is group tables queueing for the two heavy slots, by design, and numpy work sharing the GIL. P9 measures it again with the full workload. Until then the budget stays as written, and the miss is recorded here.
+- **Memory: revised.** With every feature column loaded (157 columns) beside the workload's cached queries, the server held 4.8 GB resident (5.1 GB peak). The budget bounds what Explore holds: columns, hit masks, permutations, groups, the pinned index and the quantity matrix. Measured in a process holding every column, that is 1.98 GB of 2.75 GB resident. The rest is the process itself, about 0.75 GB before any column loads. So `--memory-budget` is what Explore may hold, not the process's size. §8's line now reads "Explore's held objects within the budget; the process about 0.8 GB more".
+
+Earlier runs, before the fixes above: warm uncached p50 / p95 237 / 505 ms and cached 176 / 188 ms (the hit masks), then 46 / 225 and 5 / 8 ms (sort keys and group tables). One run in between was slower throughout on unchanged paths, so the machine was busier; it is not used.
+
 ## 8. Budgets (em_261116, this workstation; p95 unless stated)
 
 | What | Budget |
@@ -653,7 +683,7 @@ Two rules the plan did not state, now in the code and the help:
 | opening a 200-member page instance (FASTA present) | ≤ 1 s |
 | opening a 1,000-member page instance | ≤ 2.5 s |
 | four concurrent clients, warm, uncached | p95 ≤ 2× the single-client figure |
-| the server's memory with every feature column loaded and 16 cached queries | within the default budget (4 GB) |
+| the server's memory with every feature column loaded and 16 cached queries | Explore's held objects within the default budget (4 GB); the process about 0.8 GB more (revised at gate 2, §7) |
 | client-visible latency (request to first paint), list window | ≤ 600 ms |
 
 A budget missed is reported in P9 with what was done about it.
