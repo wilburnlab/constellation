@@ -68,6 +68,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import tomllib
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -177,6 +178,35 @@ def _toml_escape(s: str) -> str:
     return s.replace("\\", "\\\\").replace('"', '\\"')
 
 
+_SOURCE_KEYS = ("path", "kind", "label")
+_EXTRA_KEY = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
+
+
+def _normalize_source(src: dict[str, Any]) -> dict[str, Any] | None:
+    """``path``, ``kind`` and ``label``, and every other field a modality
+    gave its source (a transcriptome source's ``demux_dir``) whose value is
+    a string, number or boolean; None and anything else are dropped. A
+    source without a path or kind is None.
+
+    Before 2026-12-14 only the three were kept, so a transcriptome source's
+    ``demux_dir`` was lost on save (docs/plans/explore-v2.md, §1)."""
+    path = src.get("path")
+    kind = src.get("kind")
+    if not path or not kind:
+        return None
+    out: dict[str, Any] = {
+        "path": str(path),
+        "kind": str(kind),
+        "label": str(src.get("label") or Path(str(path)).name),
+    }
+    for key, value in src.items():
+        if key in _SOURCE_KEYS or not isinstance(key, str) or not _EXTRA_KEY.fullmatch(key):
+            continue
+        if isinstance(value, (bool, int, float, str)):
+            out[key] = value
+    return out
+
+
 def _normalize_track_layout(
     entries: list[dict[str, Any]] | None,
 ) -> list[dict[str, Any]]:
@@ -264,19 +294,12 @@ def write_saved(
 
     normalized_sources: list[dict[str, Any]] = []
     for src in sources:
-        path = src.get("path")
-        kind = src.get("kind")
-        if not path or not kind:
+        got = _normalize_source(src)
+        if got is None:
             raise ValueError(
                 f"saved source missing required path/kind: {src!r}"
             )
-        normalized_sources.append(
-            {
-                "path": str(path),
-                "kind": str(kind),
-                "label": str(src.get("label") or Path(str(path)).name),
-            }
-        )
+        normalized_sources.append(got)
 
     normalized_layout = _normalize_track_layout(track_layout)
     normalized_options = _normalize_options(options)
@@ -295,6 +318,9 @@ def write_saved(
         lines.append(f'path = "{_toml_escape(src["path"])}"')
         lines.append(f'kind = "{_toml_escape(src["kind"])}"')
         lines.append(f'label = "{_toml_escape(src["label"])}"')
+        for key, value in src.items():
+            if key not in _SOURCE_KEYS:
+                lines.append(_format_toml_kv(key, value))
     if last_viewed_locus is not None:
         contig = str(last_viewed_locus.get("contig", ""))
         start = int(last_viewed_locus.get("start", 0))
@@ -404,17 +430,9 @@ def read_saved(slug: str, *, root: Path | None = None) -> SavedSession:
     for entry in sources_raw:
         if not isinstance(entry, dict):
             continue
-        path_val = entry.get("path")
-        kind_val = entry.get("kind")
-        if not path_val or not kind_val:
-            continue
-        sources.append(
-            {
-                "path": str(path_val),
-                "kind": str(kind_val),
-                "label": str(entry.get("label") or Path(str(path_val)).name),
-            }
-        )
+        got = _normalize_source(entry)
+        if got is not None:
+            sources.append(got)
     locus = raw.get("last_viewed_locus")
     last_viewed: dict[str, Any] | None = None
     if isinstance(locus, dict):

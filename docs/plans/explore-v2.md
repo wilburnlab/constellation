@@ -608,6 +608,28 @@ P0 ends with a short report in this plan. The dependent phases start only if:
 2. **The combined request.** A scripted workload (`scripts/bench-explore.py`: 20 representative queries mixing feature filters, sorts, a grouping, a selection and a page) runs through the real HTTP path. Each is measured in five states: cold process; warm process with cold columns; warm columns, uncached query; cached permutation; and four concurrent clients. Results are given as p50 and p95. Budgets (§8) are confirmed or revised here, never later in silence.
 3. **Grouped display.** The two-level design (§3.3.4) is prototyped in the table widget against a fake source of 100,000 groups. If it cannot be made to scroll and expand cleanly, grouped display moves out of PR4.
 
+### P0's report (2026-12-14)
+
+The PI approved the plan with §11's proposals, questions 7 and 8 included, on 2026-12-14.
+
+**1. Representation: passed.** `scripts/bench-explore-representation.py` on em_261116:
+- **Identity.** All 43 string columns of the feature table, held plain and as `viz.explore.columns.encode` holds them, give identical rows on 2,108 checks. The checks cover equality, `!=`, the four orders, `in`, substring and prefix on the most and least common values, three random values and an absent one, null tests, and sorts both ways through the rank key with `cluster_id` last.
+- **Size.** The string columns take 825 MB plain and 301 MB held.
+- **Memory.** In a fresh process, the index is pinned and every feature column is loaded one at a time, as the query model will load them. That holds 2,016 MB resident. Four concurrent warm queries (a three-term filter and a three-key sort over every cluster, three times each) peak at 2,105 MB, within the 4 GB budget. Each query takes 0.18–0.30 s.
+- **The load path matters.** Reading the whole feature table plain and then encoding it left 2.9 GB resident, because the allocator keeps what the plain table held. So columns are loaded one at a time (§3.3.2), and the pool's unused memory is released after each.
+
+So string columns are dictionary-encoded, and the budget stands.
+
+**2 and 3 run where their pieces exist.** The combined request needs the query endpoint, and grouped display needs the table widget. So:
+- the workload of item 2 runs at the end of P4, before P5 starts;
+- the prototype of item 3 is the first step of P6.
+
+Each records its result here and confirms or revises §8 before the work that depends on it.
+
+**Also in P0:**
+- the `demux_dir` defect is fixed: a saved session keeps each source's scalar fields beyond path, kind and label (`viz/sessions/cache.py::_normalize_source`), with a test that fails on `main`;
+- the synthetic atlas is in place (`tests/_explore_fixtures.py`). It holds every C7 state and reason, nullable hits, a sample with no reads, counts above 2^24, unassigned reads, punctuation and a non-ASCII letter in sample names, six layers, optional FASTA, and a re-finalized twin.
+
 ## 8. Budgets (em_261116, this workstation; p95 unless stated)
 
 | What | Budget |
