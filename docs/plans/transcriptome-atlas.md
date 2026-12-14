@@ -185,8 +185,8 @@ Each (entity, feature set) has exactly one state:
 | PR1.1 Atlas fixes | the 2026-12-07 review's fixes; `core.revisions` and revisions that carry other builders' stages; the atlas's node table and E-step record | PR1 | — |
 | PR2 Annotation foundations | C7; the engine; a content-keyed cache; databases; unlicensed annotators; feature table and layer contracts | PR0, PR1.1 | PR5 |
 | PR3.0 Stages and publication | stage ownership and the feature table across stages; `domains` and `terms`; publication by identity | PR2 | PR3a, PR3b, PR5 |
-| PR3a Protein annotation | pyhmmer + Pfam; eggNOG-mapper 2.1.15 (§8); homology by target; protein layers ([protein-annotation.md](protein-annotation.md)) | PR3.0; after PR3b (PI, 2026-12-11) | PR4 (de novo frame), PR5 |
-| PR3b Genome frame | consensus → genome; SQANTI-style categories; the browser track; locus and graph-relation layers; groupings on request | PR3.0; next (PI, 2026-12-11) | PR4 (de novo frame), PR5 |
+| PR3a Protein annotation | pyhmmer + Pfam; eggNOG-mapper 2.1.15 (§8); homology by target; protein layers ([protein-annotation.md](protein-annotation.md)) | PR3.0; ran before PR3b in the event (merged as #126, 2026-12-13; the 2026-12-11 order is superseded) | PR4 (de novo frame), PR5 |
+| PR3b Genome frame | consensus → genome; SQANTI-style categories; the browser track; locus and graph-relation layers; groupings on request | PR3.0; after PR4 if the PI approves [explore-v2.md](explore-v2.md) §11 question 6 | PR4 (de novo frame), PR5 |
 | PR4 Explore v2 | feature table UI, selection sets and bus, saved views, constellation pages on a de novo frame. Pages in genome coordinates come after PR3b's genome alignment. | PR2; its genome pages PR3b | PR3a |
 | PR5 History + Inspect | C9; `history/`; Inspect's views | PR1 | PR2–PR4 |
 | PR6 Star field | layered CSR graph, a core layout module, graph statistics, the WebGL spike, the field | generic parts any time; integration after PR3b and PR4 (PR3a's labels are used when present, not needed) | — |
@@ -461,7 +461,7 @@ That shared work is now a PR of its own, done first:
 - **PR3a Protein annotation.** Pfam, eggNOG-mapper, homology split by target, and the `same_protein` and `protein_homology` layers. Its detailed plan is [protein-annotation.md](protein-annotation.md).
 - **PR3b Genome frame.** Consensus → genome, SQANTI-style categories, the genome-browser track, the `same_locus` and `relations` layers, and the grouping.
 
-**Order** (PI, 2026-12-11; this replaces the parallel plan of 2026-12-09): PR3.0 (merged as #125), then **PR3b**, then **PR3a**. PR3b comes first because the browser needs it (PR4's genome-frame pages and the genome track); nothing in PR4–PR7 needs PR3a. SignalP 6, DeepTMHMM and IUPred3 are taken out of PR3 (PI, 2026-12-11).
+**Order** (PI, 2026-12-11; this replaces the parallel plan of 2026-12-09): PR3.0 (merged as #125), then **PR3b**, then **PR3a**. PR3b comes first because the browser needs it (PR4's genome-frame pages and the genome track); nothing in PR4–PR7 needs PR3a. SignalP 6, DeepTMHMM and IUPred3 are taken out of PR3 (PI, 2026-12-11). *Superseded in part (2026-12-13):* PR3a ran first (merged as #126), and PR4 is proposed before PR3b, its genome-frame pages waiting for PR3b ([explore-v2.md](explore-v2.md) §2, §11 question 6).
 
 Terms used in this section:
 - "the engine" is `constellation/annotation/`;
@@ -694,7 +694,7 @@ The four questions of [protein-annotation.md](protein-annotation.md) §10 for PR
 
 ## 9. PRs 4–7 in outline (each gets a detailed plan when it starts)
 
-**PR4 Explore v2**
+**PR4 Explore v2** (detailed plan: [explore-v2.md](explore-v2.md), revision 2, 2026-12-14)
 - From PR2 (2026-12-07): sample metadata (D8: `--sample-metadata TSV` → a typed table on `Samples`, copied into the atlas) and the feature-column picker in the Explore list.
 - Server-side filter and sort with a safe, state-aware expression grammar; columns are sent to the client on demand.
 - Colour, label and group.
@@ -793,6 +793,9 @@ The four questions of [protein-annotation.md](protein-annotation.md) §10 for PR
 | PR3a | P5: the layers | `same_protein` (a star on each protein's deepest cluster) always; `protein_homology` with `--layer protein_homology`, refused before any work where it can neither run nor find its cache entry, its report saying what is saturated, capped and measured |
 | PR3a | Codex's review of the implementation (2026-12-12) | seven P1/P2 findings and the lower-priority items, each reproduced and fixed with a test that fails before ([protein-annotation.md](protein-annotation.md) §14) |
 | PR3a | P6: em_261116 | every release gate passed, then revision `20261213T041850Z-d92d43ea` published (`CURRENT` repointed, earlier revisions kept); eggNOG's summary rewritten in Arrow (publication 16.8 → 9.5 GB, the same table); the report and the sensitivity experiment below ([protein-annotation.md](protein-annotation.md) §15) |
+| PR3a | merged as #126 (2026-12-13) | with Codex's second review answered ([protein-annotation.md](protein-annotation.md) §16) |
+| PR4 | detailed plan, revision 1 | 2026-12-13 ([explore-v2.md](explore-v2.md)), on `feat/explore-v2`: surveyed on em_261116 (a filter and sort over every cluster in under 0.1 s, components of the protein layers in 0.34 s, a gene's clusters aligned to its deepest at 0.4–0.7 ms a pair, its sequences through the FASTA index); six questions for the PI. Genome-frame pages wait for PR3b |
+| PR4 | review of revision 1 (Codex, 2026-12-14), revision 2 | seven P1, twelve P2 and six P3 findings, the code-level ones checked first, all answered ([explore-v2.md](explore-v2.md) §12): a population digest for ids across revisions, snapshot selections, one query model whose identity covers every resolved reference, one sample bundle per revision with a preservation rule, a written two-valued truth table, layer families and two scope modes for groupings, atomic saved views with immutable sidecars; P0 made a decision gate (dictionary-level evaluation measured: strings 825 → 301 MB, substring 14 ms, rank-key sort 186 ms); two new questions for the PI |
 
 ### PR3a P6 measurements (em_261116, ext4, this 12-core workstation, 8 threads, 2026-12-12 and 13)
 
