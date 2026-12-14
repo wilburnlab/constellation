@@ -428,6 +428,22 @@ def read_features(atlas, columns: list[str] | None = None) -> pa.Table:
     return pa.table({"cluster_id": ids, **out})
 
 
+def read_feature_columns(atlas) -> dict[str, dict]:
+    """Every column of the revision's feature table but ``cluster_id``:
+    ``{column: {"stage", "dtype"}}`` (the Arrow type as a string), in
+    reading order; empty where the revision holds none."""
+    try:
+        stages = _feature_stages(atlas)
+    except FileNotFoundError:
+        return {}
+    out: dict[str, dict] = {}
+    for s in stages:
+        for f in pq.read_schema(Path(atlas.path) / s / "features.parquet"):
+            if f.name != "cluster_id" and f.name not in out:
+                out[f.name] = {"stage": s, "dtype": str(f.type)}
+    return out
+
+
 def read_feature_descriptors(atlas) -> dict:
     """Every column's descriptor (each naming its ``stage``), each stage's
     report by stage (``reports``), and, as before stages, the ``annotation``
@@ -493,6 +509,7 @@ __all__ = [
     "grouping_stage",
     "is_annotation_stage",
     "publish_stages",
+    "read_feature_columns",
     "read_feature_descriptors",
     "read_features",
     "read_layer",

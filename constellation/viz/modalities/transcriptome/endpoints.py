@@ -400,6 +400,33 @@ async def cluster_detail(
     return await asyncio.to_thread(_detail, index, run, cluster_id)
 
 
+# ── Explore (docs/plans/explore-v2.md) ───────────────────────────────
+
+
+def _explore(handle):
+    from constellation.viz.modalities.transcriptome.explore.atlas import for_handle
+
+    return for_handle(handle)
+
+
+@router.get("/runs/{key}/columns")
+async def list_columns(request: Request, session_id: str, key: str, revision: str | None = None):
+    """The column catalogue of the run's atlas (``revision``, or the one
+    published): revision, population, semantics version, capabilities and
+    every column a query may name (§3.3.1)."""
+    run = _run(request, session_id, key)
+    _finished(run)
+    handle = await asyncio.to_thread(_atlas, run, revision)
+    try:
+        got = await asyncio.to_thread(lambda: _explore(handle).describe())
+    except Exception as exc:  # noqa: BLE001 - mapped or re-raised
+        mapped = _store_errors(exc)
+        if mapped is None:
+            raise
+        raise mapped from None
+    return _plain(got)
+
+
 # ── the support view ──────────────────────────────────────────────────
 
 

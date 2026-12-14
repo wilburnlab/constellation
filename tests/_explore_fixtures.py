@@ -417,37 +417,30 @@ def _files(root: Path, under: Path) -> dict[str, str]:
     return {str(p.relative_to(under)): _sha(p) for p in sorted(root.rglob("*")) if p.is_file()}
 
 
-def write_samples_bundle(directory: Path, names: dict[int, str] = SAMPLES) -> Path:
-    """A demultiplexing's ``samples/`` bundle (``Samples`` as a ParquetDir)."""
-    directory.mkdir(parents=True, exist_ok=True)
+def write_samples_bundle(
+    directory: Path, names: dict[int, str] = SAMPLES, *, genotype: dict | None = GENOTYPE
+) -> Path:
+    """A demultiplexing's ``samples/`` bundle (``Samples`` as a ParquetDir),
+    with metadata (``genotype:category``, ``batch:int``) unless ``genotype``
+    is None."""
+    from constellation.sequencing.samples import Samples, read_sample_metadata, save_samples
+
     ids = sorted(names)
-    pq.write_table(
-        pa.table(
-            {
-                "sample_id": pa.array(ids, pa.int64()),
-                "sample_name": pa.array([names[i] for i in ids]),
-                "description": pa.array([None] * len(ids), pa.string()),
-            }
-        ),
-        directory / "samples.parquet",
+    samples = Samples.from_records(
+        [{"sample_id": i, "sample_name": names[i]} for i in ids],
+        [{"sample_id": i, "acquisition_id": 0, "barcode_id": i + 1} for i in ids],
     )
-    pq.write_table(
-        pa.table(
-            {
-                "sample_id": pa.array(ids, pa.int64()),
-                "acquisition_id": pa.array([0] * len(ids), pa.int64()),
-                "barcode_id": pa.array([i + 1 for i in ids], pa.int64()),
-            }
-        ),
-        directory / "edges.parquet",
-    )
-    (directory / "manifest.json").write_text(
-        json.dumps(
-            {"format": "parquet_dir", "tables": ["samples", "edges"], "container": "Samples",
-             "schema_version": 1},
-            indent=2,
-        )
-    )
+    if genotype is not None:
+        directory.mkdir(parents=True, exist_ok=True)
+        tsv = directory.parent / f".{directory.name}-metadata.tsv"
+        rows = ["sample_name\tgenotype:category\tbatch:int"]
+        for i in ids:
+            g = genotype.get(i)
+            rows.append(f"{names[i]}\t{'' if g is None else g}\t{i % 2}")
+        tsv.write_text("\n".join(rows) + "\n", encoding="utf-8")
+        samples = samples.with_metadata(read_sample_metadata(tsv, samples))
+        tsv.unlink()
+    save_samples(samples, directory)
     return directory
 
 
