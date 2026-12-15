@@ -739,6 +739,50 @@ Other measurements:
 
 Against §8, `same_gene` + `protein_homology` is within 1.5 s once its layers are read (0.71–0.92 s), and 1.65 s in a process that must first read both. The time goes to scipy's `connected_components` (about 1.6 s on 5.7M random edges alone) and to reading the layers. Each grouping's own arithmetic, done with `bincount` and `ufunc.at`, is about 10 ms per pass. P9 measures this budget through the server, with the full workload.
 
+### P6's report (2026-12-15)
+
+**Gate item 3, grouped display: passed.** The widget (`widgets/table/`) was built first and its two levels tested against a fake source of 100,000 groups (`grouped.test.ts`, jsdom, on this workstation under other jobs' load):
+- A jump anywhere draws in 5.2 ms on average (11.8 ms p95), with at most 33 rows in the DOM.
+- 200 jumps fetched 649 group blocks. A jump fetches at most four: a view across two blocks, plus the margin.
+- A group opens as a list of its own on its own offsets; scrolled away and back, it keeps its members and its scroll position.
+- With 500 groups open, a jump draws in 14.6 ms p95 with 47 rows in the DOM.
+
+So grouped display stays in PR4. A real browser checks only what jsdom cannot (below).
+
+**The table widget** has the interface of §4:
+- `RowSource` and `ColumnSpec` (`types.ts`), with a `GroupSource` for two levels.
+- Rows are fetched in blocks: those in view plus a margin. Superseded fetches are aborted, and the least recently used blocks are evicted past a limit. Scrolling is compressed past 8,000,000 px.
+- Columns resize and reorder; a header click sorts, and a shift-click adds a key. It has keyboard navigation, with →/← opening and closing a group.
+- It knows no biology. The boundary test now also holds it to importing only itself and `engine/`. Its tests run on a synthetic source and on mass spec's identifications, adapted in the test.
+
+**The list** (`modalities/transcriptome/explore/`):
+- `ExploreState` holds the revision, population, query, selections, encodings and the open cluster as versioned, frozen snapshots and announces what changed (§3.10). A pinned view hears no focus or selection change.
+- Query sources pin the revision of their first page and refuse a page of another list (`StaleList`); the list is then read again, three times in a row at most.
+- A query naming a handle the server has forgotten uploads the selection's ids again and asks once more.
+- The filter bar shows the server's refusal and marks its position. Its builder writes one clause at a time in canonical text, quoting identifiers and literals as the grammar needs.
+- The column picker groups the catalogue by owner and feature set.
+- Rows are grouped by a column, or by the components of chosen layers with edge filters, a scope and its mode. The status gives the grouping's report.
+- Rows are coloured (categorical, or sequential over the list's range from two one-row queries) and labelled by a column. Where the atlas has them, the read-vote gene and eggNOG name are shown by default.
+- The selections panel offers snapshots of the list or of the open cluster, union, intersection and difference, and "show only". Refresh shows what was added and removed and replaces nothing until accepted. A selection of another population is reconciled, uploaded on its own revision first when the server no longer holds it.
+- A cluster's detail lists its neighbours in every layer.
+
+Inspect keeps its own list (`RunList.ts`, the run's cluster index, one sort key), on the same widget, so `NodePicker` is retired.
+
+**Defects found on the way, each fixed with a test that fails before:**
+- A snapshot made under a grouping could not be refreshed. Its recorded query carried the grouping's digest, which the request model refuses (`endpoints.py::refresh_selection`).
+- Reconciling a selection the server had forgotten retried with the old handle instead of the one the upload returned.
+- A grouping's refusal was overwritten in the status by the table's own message.
+
+**In a real browser** (headless Chrome against `viz transcriptome` on em_261116), the first run read the whole list: 1,373 window queries in 30 s of virtual time, offset 0 to 274,600. The list's host had no style, so the scroller grew to its content and every row was "in view". jsdom gives no layout, so it could not see this. Two fixes:
+- the host is a bounded flex column (`tx.css`);
+- the widget never treats more than the window's height as in view, whatever its host does (with a test).
+
+The same run then made two queries. The list shows 282,535 clusters, with the gene and name labels, and the first cluster opens with its detail and its support from the store.
+
+**Tests:**
+- Frontend: 468 in 35 files, plus typecheck. New: `widgets/table/{DataTable,grouped}.test.ts`, `explore/explore.test.ts` over a fake server (`__fixtures__/explore_server.ts`), and the browser's host test rewritten for the new lists.
+- Python: the Explore, transcriptome-viz and boundary tests (222) pass, and ruff is clean.
+
 ## 8. Budgets (em_261116, this workstation; p95 unless stated)
 
 | What | Budget |

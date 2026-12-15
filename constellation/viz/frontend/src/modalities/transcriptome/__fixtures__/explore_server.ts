@@ -1,0 +1,281 @@
+// Test-only: Explore's routes over six clusters, in memory.
+//
+// It answers what the client sends the way the server does (the query's
+// columns as Arrow with `constellation.query` metadata and X-Total-Rows;
+// groups and a group's members; selections as handles it can forget;
+// refusals as `detail` bodies), and evaluates only the little of the filter
+// grammar the tests write: `index.n_reads >= N` and `in set NAME`.
+
+import { Int32, Int64, Schema, Table, tableFromIPC, tableToIPC, Utf8, vectorFromArray } from 'apache-arrow';
+import type { CatalogueColumn } from '../explore/types';
+
+export const POP = 'pop1';
+export const REV = 'rev1';
+
+const col = (id: string, type: string, kind: string, extra: Partial<CatalogueColumn> = {}): CatalogueColumn => ({
+  id,
+  label: id.split('.').pop()!,
+  role: 'index',
+  owner: 'index',
+  provenance: null,
+  licence: null,
+  type,
+  kind,
+  levels: null,
+  units: null,
+  description: `the ${id}`,
+  feature_set: null,
+  state_column: null,
+  reducer: null,
+  filterable: true,
+  sortable: true,
+  ...extra,
+});
+
+export const GENE = 'feature.annotation.read_vote__leading_gene';
+
+export const COLUMNS: CatalogueColumn[] = [
+  col('index.cluster_id', 'int', 'id'),
+  col('index.n_reads', 'int', 'count', { units: 'reads', reducer: 'sum' }),
+  col('index.length', 'int', 'length', { units: 'nt', reducer: 'max' }),
+  col('index.protein_length', 'int', 'length', { units: 'aa' }),
+  col(GENE, 'string', 'label', { role: 'feature_value', owner: 'annotation', feature_set: 'read_vote', provenance: 'read_vote 1' }),
+];
+
+const DATA = {
+  'index.cluster_id': [11, 12, 13, 14, 15, 16],
+  'index.n_reads': [9, 7, 5, 3, 2, 1],
+  'index.length': [900, 800, 700, 600, 500, 400],
+  'index.protein_length': [250, 200, 150, 0, 90, 30],
+  [GENE]: ['A', 'A', 'B', 'B', 'C', null],
+} as Record<string, Array<number | string | null>>;
+
+/** Components of the `family` layer, by cluster. */
+const FAMILY: Record<number, number> = { 11: 11, 12: 11, 13: 11, 14: 14, 15: 14, 16: 16 };
+
+type Body = Record<string, any>;
+
+export interface Recorded {
+  path: string;
+  method: string;
+  body: Body | null;
+}
+
+function refusal(status: number, detail: Record<string, unknown>): Response {
+  return new Response(JSON.stringify({ detail }), { status, headers: { 'Content-Type': 'application/json' } });
+}
+
+function arrow(cols: Record<string, Array<unknown>>, metaKey: string, meta: unknown, headers: Record<string, string> = {}): Response {
+  const vectors: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(cols)) {
+    if (k === 'key' && v.some((x) => typeof x === 'string')) vectors[k] = vectorFromArray(v as string[], new Utf8());
+    else if (k === GENE) vectors[k] = vectorFromArray(v as string[], new Utf8());
+    else if (k === 'index.cluster_id' || k === 'cluster_id' || k === 'index.n_reads' || k === 'size' || k === 'reads' || k === 'deepest' || k === 'key')
+      vectors[k] = vectorFromArray(v.map((x) => (x === null ? null : BigInt(x as number))), new Int64());
+    else vectors[k] = vectorFromArray(v as number[], new Int32());
+  }
+  const t = new Table(vectors as never);
+  const withMeta = new Table(new Schema(t.schema.fields, new Map([[metaKey, JSON.stringify(meta)]])), t.batches);
+  return new Response(tableToIPC(withMeta, 'stream') as Uint8Array<ArrayBuffer>, { status: 200, headers });
+}
+
+export class ExploreServer {
+  readonly calls: Recorded[] = [];
+  /** Handles the server holds: digest → ids. */
+  readonly held = new Map<string, number[]>();
+  /** The next query answers for this revision (a revision moving under it). */
+  revision = REV;
+  /** Layers a grouping may name. */
+  layers = ['family'];
+  /** Change the list's identity on its next page (a stale list). */
+  bumpList = 0;
+
+  constructor(readonly base: string) {}
+
+  /** Forget every handle (as an eviction would). */
+  forget(): void {
+    this.held.clear();
+  }
+
+  queries(): Body[] {
+    return this.calls.filter((c) => c.path === '/query').map((c) => c.body!);
+  }
+
+  private keep(ids: number[]): string {
+    const digest = `sel-${ids.join('-') || 'empty'}`;
+    this.held.set(digest, ids);
+    return digest;
+  }
+
+  catalogue(): Record<string, unknown> {
+    return {
+      revision: this.revision,
+      population: POP,
+      semantics: 1,
+      n_rows: 6,
+      capabilities: { features: true, layers: this.layers, relations: true, samples: true, metadata: false, quantities: false, fasta: true, grouping_layers: this.layers },
+      columns: COLUMNS,
+    };
+  }
+
+  /** Row indices the body's filter keeps, in its sort, or a refusal. */
+  private rows(body: Body): number[] | Response {
+    for (const [name, ref] of Object.entries((body.selections ?? {}) as Record<string, { digest: string }>)) {
+      if (!this.held.has(ref.digest)) return refusal(409, { error: 'selection_unknown', handle: ref.digest, field: `selections.${name}` });
+    }
+    const filter = String(body.filter ?? '');
+    const bad = filter.indexOf('!!');
+    if (bad >= 0) return refusal(422, { error: 'unexpected "!!"', position: bad, length: 2, field: 'filter' });
+    for (const def of Object.values((body.groupings ?? {}) as Record<string, { layers: Array<string | { name: string }> }>)) {
+      for (const l of def.layers) {
+        const name = typeof l === 'string' ? l : l.name;
+        if (!this.layers.includes(name)) return refusal(422, { error: `no layer ${name}`, field: 'groupings.g.layers' });
+      }
+    }
+    let idx = DATA['index.cluster_id'].map((_, i) => i);
+    for (const m of filter.matchAll(/index\.n_reads >= (\d+)/g)) idx = idx.filter((i) => (DATA['index.n_reads'][i] as number) >= Number(m[1]));
+    for (const m of filter.matchAll(/in set (\w+)/g)) {
+      const ids = this.held.get(body.selections[m[1]].digest)!;
+      idx = idx.filter((i) => ids.includes(DATA['index.cluster_id'][i] as number));
+    }
+    for (const m of filter.matchAll(/(\S+) is not null/g)) idx = idx.filter((i) => DATA[m[1]]?.[i] !== null);
+    const [sortCol, dir] = ((body.sort ?? [])[0] ?? ['index.n_reads', 'descending']) as [string, string];
+    const v = DATA[sortCol];
+    if (v) idx.sort((a, b) => ((v[a] as number) - (v[b] as number)) * (dir === 'descending' ? -1 : 1));
+    return idx;
+  }
+
+  private groupKey(body: Body, i: number): number | string | null {
+    if (body.group_by === 'query.grouping.g.id') return FAMILY[DATA['index.cluster_id'][i] as number];
+    return DATA[body.group_by]?.[i] as number | string | null;
+  }
+
+  private listId(body: Body, kind: string): string {
+    const { window: _w, revision: _r, ...rest } = body;
+    return `${kind}:${JSON.stringify(rest)}:${this.bumpList}`;
+  }
+
+  private query(body: Body): Response {
+    const got = this.rows(body);
+    if (got instanceof Response) return got;
+    let idx = got;
+    const w = body.window ?? { offset: 0, limit: 200 };
+    const groupings: Record<string, unknown> = {};
+    if (body.groupings?.g) {
+      groupings.g = { digest: 'g1', mode: body.groupings.g.mode ?? 'restrict', groups: 3, in_scope: idx.length, largest: [{ id: 11, size: 3, reads: 21 }], layers: {}, notes: [] };
+    }
+    const metaOf = (kind: string, total: number) => ({
+      query: { ...body, revision: this.revision },
+      id: 'q',
+      rows_id: this.listId(body, 'rows'),
+      groups_id: this.listId(body, 'groups'),
+      filter: String(body.filter ?? ''),
+      revision: this.revision,
+      population: POP,
+      total,
+      kind,
+      groupings,
+    });
+    const headers = (n: number) => ({ 'X-Total-Rows': String(n), 'X-Atlas-Revision': this.revision, 'X-Query-Id': 'q' });
+    if (body.group_by && body.group_key === undefined) {
+      const order: Array<number | string | null> = [];
+      const by = new Map<number | string | null, number[]>();
+      for (const i of idx) {
+        const k = this.groupKey(body, i);
+        if (!by.has(k)) {
+          by.set(k, []);
+          order.push(k);
+        }
+        by.get(k)!.push(i);
+      }
+      const page = order.slice(w.offset, w.offset + w.limit);
+      const cols: Record<string, unknown[]> = {
+        key: page,
+        size: page.map((k) => by.get(k)!.length),
+        reads: page.map((k) => by.get(k)!.reduce((s, i) => s + (DATA['index.n_reads'][i] as number), 0)),
+        deepest: page.map((k) => DATA['index.cluster_id'][by.get(k)![0]]),
+      };
+      return arrow(cols, 'constellation.query', metaOf('groups', order.length), headers(order.length));
+    }
+    if (body.group_by) idx = idx.filter((i) => this.groupKey(body, i) === body.group_key);
+    const page = idx.slice(w.offset, w.offset + w.limit);
+    const cols: Record<string, unknown[]> = {};
+    for (const id of ['index.cluster_id', ...(body.columns ?? [])]) if (DATA[id]) cols[id] = page.map((i) => DATA[id][i]);
+    return arrow(cols, 'constellation.query', metaOf(body.group_by ? 'members' : 'rows', idx.length), headers(idx.length));
+  }
+
+  private selection(ids: number[], provenance: unknown, extra: Record<string, unknown> = {}): Response {
+    const digest = this.keep(ids);
+    const meta = { selection: digest, population: POP, count: ids.length, provenance, revision: this.revision, ...extra };
+    return arrow({ cluster_id: ids }, 'constellation.selection', meta);
+  }
+
+  private idsOf(body: Body): number[] | Response {
+    const { window: _w, ...rest } = body;
+    const got = this.rows({ ...rest, group_key: undefined, group_by: undefined });
+    if (got instanceof Response) return got;
+    let idx = got;
+    if (body.group_by && body.group_key !== undefined) idx = idx.filter((i) => this.groupKey(body, i) === body.group_key);
+    return idx.map((i) => DATA['index.cluster_id'][i] as number);
+  }
+
+  /** A fetch for the client: `fetch(url, init)`. */
+  readonly fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    const url = new URL(String(input), 'http://x');
+    const path = url.pathname.startsWith(this.base) ? url.pathname.slice(this.base.length) : url.pathname;
+    const method = init?.method ?? 'GET';
+    let body: Body | null = null;
+    if (typeof init?.body === 'string') body = JSON.parse(init.body);
+    this.calls.push({ path, method, body });
+    if (path === '/columns') return new Response(JSON.stringify(this.catalogue()), { status: 200 });
+    if (path === '/query') return this.query(body!);
+    if (path === '/selections' && method === 'POST') {
+      const t = tableFromIPC(init!.body as Uint8Array);
+      const ids = Array.from({ length: t.numRows }, (_, i) => Number(t.getChild('cluster_id')!.get(i)));
+      const meta = JSON.parse(t.schema.metadata.get('constellation.selection') ?? '{}');
+      const digest = this.keep(ids);
+      this.calls[this.calls.length - 1].body = { ids, ...meta };
+      return new Response(
+        JSON.stringify({ selection: digest, population: meta.population, count: ids.length, provenance: meta.provenance ?? {}, revision: this.revision }),
+        { status: 200 },
+      );
+    }
+    if (path === '/selections/query') {
+      const ids = this.idsOf(body!);
+      if (ids instanceof Response) return ids;
+      return this.selection(ids, { kind: 'query', query: { ...body, revision: this.revision } });
+    }
+    if (path === '/selections/combine') {
+      const sets: number[][] = [];
+      for (const d of body!.operands as string[]) {
+        if (!this.held.has(d)) return refusal(409, { error: 'selection_unknown', handle: d });
+        sets.push(this.held.get(d)!);
+      }
+      let out = sets[0];
+      for (const s of sets.slice(1)) {
+        if (body!.op === 'union') out = [...new Set([...out, ...s])].sort((a, b) => a - b);
+        else if (body!.op === 'intersection') out = out.filter((x) => s.includes(x));
+        else out = out.filter((x) => !s.includes(x));
+      }
+      return this.selection(out, { kind: body!.op, operands: body!.operands });
+    }
+    if (path === '/selections/refresh') {
+      const old = this.held.get(body!.selection);
+      if (!old) return refusal(409, { error: 'selection_unknown', handle: body!.selection });
+      const ids = this.idsOf(body!.query);
+      if (ids instanceof Response) return ids;
+      const added = ids.filter((x) => !old.includes(x));
+      const removed = old.filter((x) => !ids.includes(x));
+      return this.selection(ids, { kind: 'query', query: body!.query }, {
+        diff: { by: 'id', added, removed, n_added: added.length, n_removed: removed.length },
+      });
+    }
+    if (path === '/selections/reconcile') {
+      const old = this.held.get(body!.selection);
+      if (!old) return refusal(409, { error: 'selection_unknown', handle: body!.selection });
+      const here = old.filter((x) => x in FAMILY);
+      return this.selection(here, { kind: 'reconcile', from_revision: body!.from_revision }, { n_unmatched: old.length - here.length });
+    }
+    return new Response('not found', { status: 404 });
+  };
+}

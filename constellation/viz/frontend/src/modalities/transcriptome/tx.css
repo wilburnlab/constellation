@@ -55,6 +55,10 @@
 }
 .tx-browser .tx-right { flex: 1; min-width: 0; display: flex; flex-direction: column; min-height: 0; }
 
+/* The left pane's list host: a column the list fills, bounded so its
+   scroller, not the page, scrolls. */
+.tx-browser .tx-list { display: flex; flex-direction: column; flex: 1; min-height: 0; }
+.tx-browser .tx-runlist-table { display: flex; flex-direction: column; flex: 1; min-height: 0; }
 .tx-browser .tx-picker { display: flex; flex-direction: column; min-height: 0; flex: 1; }
 .tx-browser .tx-picker-controls { display: flex; flex-wrap: wrap; gap: 4px; padding: 6px; }
 .tx-browser .tx-picker-search { flex: 1 1 100%; }

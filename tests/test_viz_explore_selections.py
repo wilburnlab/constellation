@@ -248,6 +248,24 @@ def test_from_query_combine_and_refresh(client, atlas) -> None:
     assert got.status_code == 422
 
 
+def test_a_snapshot_made_under_a_grouping_refreshes(client, atlas) -> None:
+    # A provenance records each grouping with its digest, which a definition
+    # does not take: refresh reads the definition and computes it again.
+    sid = _open(client, atlas.atlas_dir)
+    base = _base(sid, atlas.atlas_dir)
+    q = {
+        "groupings": {"g": {"layers": [{"name": "equivalent", "filter": "n_edits <= 1"}], "scope": "n_reads >= 2"}},
+        "filter": "query.grouping.g.size >= 2",
+    }
+    s = _arrow(client.post(f"{base}/selections/query", json=q))
+    info = _meta(s, "constellation.selection")
+    assert "digest" in info["provenance"]["query"]["groupings"]["g"]
+    r = _arrow(client.post(f"{base}/selections/refresh",
+                           json={"query": info["provenance"]["query"], "selection": info["selection"]}))
+    rinfo = _meta(r, "constellation.selection")
+    assert rinfo["selection"] == info["selection"] and rinfo["diff"]["n_added"] == 0
+
+
 def test_reconcile_and_refresh_across_a_refinalized_twin(client, tmp_path) -> None:
     a = explore_atlas(tmp_path / "a")
     sid = _open(client, a.atlas_dir)

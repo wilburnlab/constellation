@@ -787,6 +787,13 @@ async def refresh_selection(request: Request, session_id: str, key: str):
     if not isinstance(raw, dict):
         raise HTTPException(422, {"error": "query is the provenance query", "field": "query"})
     raw = {k: v for k, v in raw.items() if k not in ("revision", "population", "window", "columns")}
+    # A provenance records each grouping with its digest; the definition is
+    # the rest, and the digest is computed again from it.
+    if isinstance(raw.get("groupings"), dict):
+        raw["groupings"] = {
+            n: ({k: v for k, v in g.items() if k != "digest"} if isinstance(g, dict) else g)
+            for n, g in raw["groupings"].items()
+        }
     query = _parse(raw)
     handle = await asyncio.to_thread(_atlas, run, body.get("revision"))
     ex = _explore(handle)
