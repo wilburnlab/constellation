@@ -80,7 +80,7 @@ constellation/core/signal/
 ├── calibration.py     # find_peak_in_window, linear_axis_calibration
 ├── windows.py         # sine_bell, hann, hamming, blackman, tukey, kaiser
 ├── phase.py           # apply_polynomial_phase
-└── (smoothing.py, peak_picking.py — deferred until 2D port wants them)
+└── (smoothing.py, peak_picking.py, linear_prediction.py — deferred; see *Follow-up work* below)
 ```
 
 `core.signal` may import `core.stats` (per the import DAG: signal sits between stats and structure) — relevant for smoothing / peak_picking when they land, not for the windows / phase / baseline / calibration primitives shipped in this port, which are leaf-style on `torch`. No imports from `chem`, `sequence`, `io`. Schema-stamped outputs (e.g. corrected `Trace1D`) go through `core.io` at the call site, not inside the algorithm. Domain modules (`nmr`, future `chromatography`) freely import from both `core.signal` and `core.stats`.
@@ -193,10 +193,19 @@ Each step is a self-contained change that lands `main`-ready (tests pass, invari
 
 ---
 
+## Follow-up work (planned after 1D ships)
+
+Named follow-ups that this port establishes the foundation for but does not implement. The first three each live in `core.signal` per the per-function generality rule, with NMR-fluent wrappers in `nmr.processing` where domain conventions earn their seat.
+
+- **Linear prediction** (`core.signal.linear_prediction`). AR-model fit + forward/backward extrapolation. Two distinct uses: (a) 1D FID extrapolation when acquisition is truncated short of full T₂* decay (reduces sinc-shaped truncation artifacts in the spectrum); (b) heavy use on the indirect dimension of 2D spectra where t₁ is sampled coarsely to save acquisition time — LP extension before FFT dramatically reduces indirect-dim truncation distortion. The clean `digital_filter.remove_digital_filter` step (1D port) is what makes LP cleanly applicable — AR fits across the filter-pre-ringing region would corrupt the model coefficients. LP is generic enough (speech coding, geophysics, radar) to earn `core.signal` placement.
+- **Better peak picking** (`core.signal.peak_picking`). The current `find_peak_in_window` in `core.signal.calibration` is a single-peak windowed argmax — sufficient for reference-peak detection but not a general picker. A proper module handles prominence thresholding, multiplet grouping, baseline-aware detection (consuming `core.signal.baseline` output), and 2D peak detection on hypercomplex spectra. The DEEP picker (Li et al. 2021) slots in as one 2D backend among others. Used by 1D integration workflows and as the input to 2D resonance assignment.
+- **Filter inversion for GRPDLY** (in `nmr.processing.digital_filter` or a sibling). Strictly more accurate than truncation: recovers the true t = 0 sample via filter convolution inverse rather than discarding the pre-ringing. Requires the `DSPFVS` / `DECIM`-indexed Bruker filter table (vintage-specific). Lower priority than LP and peak picking — truncation is "near-best" for typical pulse-acquire data and the residual sub-sample shift is absorbed by `ph1` phase correction.
+
+---
+
 ## Out of scope (this plan)
 
-- 2D HSQC pipeline (LP, Hilbert, hypercomplex transpose, 2D FFT, NMRPipe writer, peak volume integration). Separate plan.
-- DEEP picker (Li et al. 2021) integration as a 2D peak-picking backend. Separate plan once 2D lands.
-- Solvent suppression post-processing (`sol_boxcar`, `sol_gaussian`). Deferred — current Lysin data uses `zgesgp` water suppression in the pulse sequence, no post-processing needed.
-- High-level `pipeline.py` / `summarize.py` convenience wrappers. Deferred — example script is sufficient until external users appear.
-- nmrwelder repository decommissioning (archive flag, README pointer to constellation). Decision deferred until the 1D port is complete and validated.
+- **2D HSQC pipeline** (Hilbert, hypercomplex transpose, 2D FFT, States / States-TPPI / echo-antiecho decoding, NMRPipe writer, peak volume integration). LP and peak picking land first as standalone `core.signal` modules above; the 2D pipeline composes them. Separate plan once 1D ships.
+- **Solvent suppression post-processing** (`sol_boxcar`, `sol_gaussian`). Deferred — current Lysin data uses `zgesgp` water suppression in the pulse sequence, no post-processing needed.
+- **High-level convenience wrappers** (`pipeline.py`, `summarize.py`). Deferred — example script is sufficient until external users appear.
+- **nmrwelder repository decommissioning** (archive flag, README pointer to constellation). Decision deferred until the 1D port is complete and validated.

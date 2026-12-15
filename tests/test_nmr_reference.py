@@ -157,7 +157,7 @@ def _spectrum_with_lorentzian_peak(
         SFO1=sfo1_mhz,
     )
     fid_table = BrukerReader().read(tmp_path).primary
-    return fourier.fft(fid_table, apply_grpdly=False)
+    return fourier.fft(fid_table)
 
 
 def _spectrum_with_two_lorentzian_peaks(
@@ -200,7 +200,7 @@ def _spectrum_with_two_lorentzian_peaks(
         SFO1=sfo1_mhz,
     )
     fid_table = BrukerReader().read(tmp_path).primary
-    return fourier.fft(fid_table, apply_grpdly=False)
+    return fourier.fft(fid_table)
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -229,7 +229,7 @@ def test_hz_axis_endpoints_and_center(tmp_path: Path) -> None:
     write_synthetic_bruker_1d(
         tmp_path, n_complex=n, DTYPA=2, BYTORDA=0, SW_h=sw_hz
     )
-    spectrum = fourier.fft(BrukerReader().read(tmp_path).primary, apply_grpdly=False)
+    spectrum = fourier.fft(BrukerReader().read(tmp_path).primary)
 
     axis = reference.hz_axis(spectrum)
     assert axis.shape == (n,)

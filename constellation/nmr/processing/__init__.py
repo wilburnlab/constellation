@@ -12,9 +12,11 @@ an ``NMR_FID_TABLE`` out. Per-axis FT state lives in the
 ``"freq"`` on the relevant axis, other operations preserve it.
 
 Modules:
+    digital_filter  remove_digital_filter — time-domain truncation of the
+                    Bruker AVANCE GRPDLY pre-ringing (run first on Bruker data)
     apodization     em, gaussian, sine_bell — window-based FID weighting
     zerofill        zero-fill before FFT — increase frequency resolution
-    fourier         GRPDLY-aware FFT (Bruker digital-filter correction)
+    fourier         fft / ifft with the first-point (half-box) correction
     phase           ph0 + ph1 phase correction in degrees (NMR convention)
     reference       SOLVENT_PPM database + set_ppm_scale + hz_axis / ppm_axis
 """
@@ -23,10 +25,18 @@ from __future__ import annotations
 
 from constellation.nmr.processing import (  # noqa: F401
     apodization,
+    digital_filter,
     fourier,
     phase,
     reference,
     zerofill,
 )
 
-__all__ = ["apodization", "fourier", "phase", "reference", "zerofill"]
+__all__ = [
+    "apodization",
+    "digital_filter",
+    "fourier",
+    "phase",
+    "reference",
+    "zerofill",
+]

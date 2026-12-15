@@ -37,7 +37,6 @@ from constellation.core.io.schemas import unpack_metadata
 from constellation.core.signal import apodize as _apodize
 from constellation.core.signal.windows import sine_bell as _sine_bell_window
 from constellation.nmr.io.schemas import (
-    NMR_FID_TABLE,
     fid_to_complex,
     log_step,
     replace_fid_data,

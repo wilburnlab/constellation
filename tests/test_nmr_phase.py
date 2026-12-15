@@ -117,7 +117,7 @@ def _read_synthetic(tmp_path: Path, **kwargs):
 
 def test_zero_phase_is_identity(tmp_path: Path) -> None:
     result = _read_synthetic(tmp_path, n_complex=64, DTYPA=2)
-    spectrum = fourier.fft(result.primary, apply_grpdly=False)
+    spectrum = fourier.fft(result.primary)
     out = phase.phase_correct(spectrum, ph0=0.0, ph1=0.0, unit="deg")
     assert torch.allclose(
         fid_to_complex(out), fid_to_complex(spectrum), atol=1e-12
@@ -127,7 +127,7 @@ def test_zero_phase_is_identity(tmp_path: Path) -> None:
 def test_ph0_180_deg_negates_spectrum(tmp_path: Path) -> None:
     """A pure 180° zero-order phase = multiply by exp(iπ) = -1."""
     result = _read_synthetic(tmp_path, n_complex=64, DTYPA=2)
-    spectrum = fourier.fft(result.primary, apply_grpdly=False)
+    spectrum = fourier.fft(result.primary)
     out = phase.phase_correct(spectrum, ph0=180.0, ph1=0.0, unit="deg")
     assert torch.allclose(
         fid_to_complex(out), -fid_to_complex(spectrum), atol=1e-10
@@ -137,7 +137,7 @@ def test_ph0_180_deg_negates_spectrum(tmp_path: Path) -> None:
 def test_matches_apply_polynomial_phase_directly(tmp_path: Path) -> None:
     """Wrapper should be equivalent to calling apply_polynomial_phase with [ph0_rad, ph1_rad]."""
     result = _read_synthetic(tmp_path, n_complex=64, DTYPA=2)
-    spectrum = fourier.fft(result.primary, apply_grpdly=False)
+    spectrum = fourier.fft(result.primary)
     spec_tensor = fid_to_complex(spectrum)
 
     ph0_deg, ph1_deg = 30.0, 60.0
@@ -154,7 +154,7 @@ def test_matches_apply_polynomial_phase_directly(tmp_path: Path) -> None:
 
 def test_unit_rad_and_deg_equivalence(tmp_path: Path) -> None:
     result = _read_synthetic(tmp_path, n_complex=64, DTYPA=2)
-    spectrum = fourier.fft(result.primary, apply_grpdly=False)
+    spectrum = fourier.fft(result.primary)
     ph0_deg, ph1_deg = 45.0, 90.0
     out_deg = fid_to_complex(
         phase.phase_correct(spectrum, ph0=ph0_deg, ph1=ph1_deg, unit="deg")
@@ -172,7 +172,7 @@ def test_unit_rad_and_deg_equivalence(tmp_path: Path) -> None:
 
 def test_unrecognised_unit_raises(tmp_path: Path) -> None:
     result = _read_synthetic(tmp_path, n_complex=32, DTYPA=2)
-    spectrum = fourier.fft(result.primary, apply_grpdly=False)
+    spectrum = fourier.fft(result.primary)
     with pytest.raises(ValueError, match="unit"):
         phase.phase_correct(spectrum, ph0=0.0, ph1=0.0, unit="turns")
 
@@ -181,7 +181,7 @@ def test_pivot_only_constant_at_pivot(tmp_path: Path) -> None:
     """At the pivot index, only ph0 contributes."""
     n = 65  # odd so N // 2 is an exact integer index
     result = _read_synthetic(tmp_path, n_complex=n, DTYPA=2)
-    spectrum = fourier.fft(result.primary, apply_grpdly=False)
+    spectrum = fourier.fft(result.primary)
     spec_tensor = fid_to_complex(spectrum)
 
     pivot = n // 2
@@ -200,7 +200,7 @@ def test_pivot_only_constant_at_pivot(tmp_path: Path) -> None:
 
 def test_phase_correct_logs_step(tmp_path: Path) -> None:
     result = _read_synthetic(tmp_path, n_complex=32, DTYPA=2)
-    spectrum = fourier.fft(result.primary, apply_grpdly=False)
+    spectrum = fourier.fft(result.primary)
     out = phase.phase_correct(spectrum, ph0=45.0, ph1=10.0, unit="deg")
     history = unpack_metadata(out.schema.metadata).get("x.nmr.processing_history", [])
     # fft then phase_correct → two entries.

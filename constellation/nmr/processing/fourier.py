@@ -1,38 +1,53 @@
-"""Fourier transform with Bruker GRPDLY correction.
+"""Fourier transform with the first-point (half-box) correction.
 
-The classical FFT is one line (``torch.fft.fft``); what earns
-``fourier.py`` its NMR-specific seat is **GRPDLY correction**. Modern
-Bruker AVANCE instruments apply an oversampling digital filter on
-acquisition; the filter delays the FID by a fractional ``GRPDLY``
-number of points (typically 67-68 points). The standard fixes:
+The classical FFT is one line (``torch.fft.fft``). What earns
+``fourier.py`` its NMR-specific seat is the **first-point correction**
+on the time-domain side:
 
-    - **Time-domain truncation.** Discard the first ``floor(GRPDLY) + 1``
-      points and zero-fill back. Loses a small amount of early-FID
-      signal; simple but changes FID length.
-    - **Frequency-domain correction.** After FFT, multiply each
-      spectral point by ``exp(2πi · GRPDLY · k / N)`` — a linear-phase
-      ramp that removes the constant time-domain offset without
-      truncating. Recommended: TopSpin and nmrglue do it this way for
-      standard 1D processing.
+    The DFT is the rectangular-rule approximation to the continuous FT
+    integral ``∫ x(t) · exp(-i·2π·f·t) dt``. Under the rectangular rule
+    every sample gets equal weight ``dt``; the trapezoidal rule gives
+    the endpoints half-weight ``dt/2``. For a causal FID the only
+    endpoint that matters is ``t = 0`` because the FID has decayed
+    near zero by the end of acquisition. Multiplying ``fid[..., 0]``
+    by ``0.5`` upgrades the DFT from rectangular- to trapezoidal-rule
+    integration at the t=0 boundary. Without it, ``fid[0]`` contributes
+    ``fid[0] / N`` as a uniform DC offset to every spectral point —
+    visible as a constant baseline lift, particularly noticeable in
+    quantitative work where ``fid[0]`` is the largest sample.
 
-This module implements the frequency-domain approach as the default in
-:func:`fft`. The GRPDLY value is read from the table's
-``x.nmr.grpdly`` metadata key (stamped by the Bruker reader); pass
-``apply_grpdly=False`` to skip it (e.g., when working with non-Bruker
-data or with explicitly pre-processed datasets where the filter is
-already accounted for).
+The Bruker AVANCE digital-filter GRPDLY correction is *not* applied
+here. It lives in
+:mod:`constellation.nmr.processing.digital_filter` as its own
+explicit pipeline step (time-domain truncation of the filter
+pre-ringing). The expected 1D pipeline order is therefore:
 
-After FFT, the table's ``x.nmr.axis_domain`` flips from
-``["time"]`` to ``["freq"]`` for the affected axis. Other metadata
-(sweep width, carrier frequency, GRPDLY itself) is preserved — those
-are descriptions of the data's *origin* that remain meaningful in the
-frequency domain.
+    BrukerReader().read   # raw FID, including filter pre-ringing
+        ↓
+    digital_filter.remove_digital_filter   # drops pre-ringing, pads
+        ↓
+    apodization.em / gaussian / sine_bell  # window-based FID weighting
+        ↓
+    zerofill.to_next_power_of_two / double # frequency-axis interpolation
+        ↓
+    fourier.fft   # first-point correction + FFT + fftshift
 
-For 1D the FFT runs on the only dimension. The 2D extension applies
-FFT along the direct dimension first (with the same GRPDLY correction)
-and the indirect dimension afterward (typically without GRPDLY since
-indirect-dim digital filters work differently — they belong to the t1
-acquisition sequence, not the receiver).
+With the digital filter removed upstream, ``fid[..., 0]`` here is the
+genuine ``t = 0`` sample and the first-point correction operates on
+the right sample.
+
+After FFT, the table's ``x.nmr.axis_domain`` flips from ``["time"]``
+to ``["freq"]`` for the affected axis. Other metadata (sweep width,
+carrier frequency, ``x.nmr.grpdly``, ``x.nmr.digital_filter_removed``)
+is preserved — those describe the data's *origin* and remain
+meaningful in the frequency domain.
+
+The 2D / nD extension lands with the 2D reader. The first-point
+correction generalizes to the indirect dimension(s) in principle, but
+the specifics depend on quadrature encoding (States / States-TPPI /
+echo-antiecho) and on how the hypercomplex transpose interacts with
+the "multiply index 0 by 0.5" operation. Those details are deferred
+to the 2D port — this module is 1D-only today.
 """
 
 from __future__ import annotations
@@ -41,38 +56,47 @@ import pyarrow as pa
 import torch
 
 from constellation.core.io.schemas import (
-    pack_metadata,
     unpack_metadata,
     with_metadata,
 )
 from constellation.nmr.io.schemas import fid_to_complex, log_step, replace_fid_data
 
 
-def fft(table: pa.Table, apply_grpdly: bool = True) -> pa.Table:
-    """Forward FFT of an NMR FID, with Bruker GRPDLY correction.
+def fft(table: pa.Table, apply_first_point: bool = True) -> pa.Table:
+    """Forward FFT of an NMR FID, with the first-point correction.
 
     Pipeline:
 
         1. Extract the complex FID from the table.
-        2. ``torch.fft.fft`` along the direct (innermost) dimension.
-        3. ``torch.fft.fftshift`` so the carrier sits at the centre of
-           the spectrum (standard NMR display convention).
-        4. If ``apply_grpdly`` and ``x.nmr.grpdly`` is present and
-           non-zero: multiply by ``exp(2πi · GRPDLY · k / N)`` to
-           remove the Bruker digital-filter group delay.
+        2. If ``apply_first_point``: multiply ``fid[..., 0]`` by 0.5
+           (trapezoidal-rule weighting at the t=0 endpoint; removes
+           the ``fid[0] / N`` DC offset that the rectangular-rule DFT
+           would otherwise impose on every spectral point).
+        3. ``torch.fft.fft`` along the direct (innermost) dimension.
+        4. ``torch.fft.fftshift`` so the carrier sits at the centre
+           of the spectrum (standard NMR display convention).
         5. Stamp ``x.nmr.axis_domain`` to mark the direct axis as
            ``"freq"``.
+
+    The Bruker digital-filter GRPDLY pre-ringing is *not* corrected
+    here — call
+    :func:`constellation.nmr.processing.digital_filter.remove_digital_filter`
+    upstream of this function for that. With the filter removed, the
+    sample at index 0 is the physical t=0 of the FID and the
+    first-point correction operates on the right sample.
 
     Parameters
     ----------
     table : pa.Table
         ``NMR_FID_TABLE`` with time-domain data and the standard
         ``x.nmr.*`` metadata.
-    apply_grpdly : bool
-        Apply Bruker GRPDLY correction in the frequency domain.
-        Default ``True``. Set ``False`` for non-Bruker data, or for
-        Bruker data where GRPDLY has already been handled (e.g.
-        time-domain truncation upstream).
+    apply_first_point : bool
+        Apply the first-point (half-box / trapezoidal-rule)
+        correction in the time domain. Default ``True``. Set
+        ``False`` for FIDs where the correction has already been
+        applied upstream, or for analyses that explicitly want the
+        uncorrected DFT (matched-filter studies, certain
+        round-trip-equivalence checks).
 
     Returns
     -------
@@ -83,25 +107,18 @@ def fft(table: pa.Table, apply_grpdly: bool = True) -> pa.Table:
     fid = fid_to_complex(table)
     meta = unpack_metadata(table.schema.metadata)
 
+    # First-point correction (time domain): half the t=0 sample so
+    # the DFT integrates trapezoidally at the start of the FID
+    # instead of rectangularly. Clone before mutating so the caller's
+    # tensor (and any downstream re-use of the same FID) stays
+    # untouched.
+    if apply_first_point:
+        fid = fid.clone()
+        fid[..., 0] *= 0.5
+
     # FFT and fftshift on the direct (last) dimension.
     spectrum = torch.fft.fft(fid, dim=-1)
     spectrum = torch.fft.fftshift(spectrum, dim=-1)
-
-    # Bruker GRPDLY correction: multiply by exp(2πi · GRPDLY · k / N)
-    # where k runs over the fftshifted index. After fftshift, the
-    # carrier (k=0 in the unshifted convention) is at index N//2;
-    # constructing the phase ramp pre-shift and shifting along with
-    # the data is simpler than reasoning about the post-shift k axis.
-    grpdly = float(meta.get("x.nmr.grpdly", 0.0)) if apply_grpdly else 0.0
-    if grpdly != 0.0:
-        n = spectrum.shape[-1]
-        k = torch.arange(n, dtype=torch.float64)
-        # Build the ramp at the pre-shift convention (k = 0..N-1), then
-        # apply the same fftshift so it lines up with the shifted spectrum.
-        phase = 2.0 * torch.pi * grpdly * k / n
-        ramp = torch.exp(1j * phase).to(spectrum.dtype)
-        ramp = torch.fft.fftshift(ramp, dim=-1)
-        spectrum = spectrum * ramp
 
     out = replace_fid_data(table, spectrum)
 
@@ -110,23 +127,24 @@ def fft(table: pa.Table, apply_grpdly: bool = True) -> pa.Table:
     axis_domain = list(meta.get("x.nmr.axis_domain", ["time"]))
     axis_domain[-1] = "freq"
     out = with_metadata(out, {"x.nmr.axis_domain": axis_domain})
-    return log_step(out, "fourier.fft", apply_grpdly=apply_grpdly)
+    return log_step(out, "fourier.fft", apply_first_point=apply_first_point)
 
 
-def ifft(table: pa.Table, apply_grpdly: bool = True) -> pa.Table:
+def ifft(table: pa.Table, apply_first_point: bool = True) -> pa.Table:
     """Inverse FFT of an NMR spectrum back to time domain.
 
-    The inverse pipeline: undo GRPDLY (if it was applied on the forward
-    pass), inverse-fftshift, ``torch.fft.ifft`` along the direct
-    dimension, flip ``axis_domain[-1]`` back to ``"time"``. The round
-    trip ``ifft(fft(fid))`` recovers the input to numerical precision.
+    Inverse pipeline: ``ifftshift``, ``torch.fft.ifft`` along the
+    direct dimension, undo first-point (multiply ``fid[..., 0]`` by
+    2.0), flip ``axis_domain[-1]`` back to ``"time"``. The round
+    trip ``ifft(fft(fid))`` recovers the input to numerical precision
+    when the ``apply_first_point`` flags match.
 
     Parameters
     ----------
     table : pa.Table
         ``NMR_FID_TABLE`` carrying the frequency-domain spectrum.
-    apply_grpdly : bool
-        Undo Bruker GRPDLY correction. Match the value used on the
+    apply_first_point : bool
+        Undo the first-point correction. Match the value used on the
         forward FFT.
 
     Returns
@@ -137,23 +155,21 @@ def ifft(table: pa.Table, apply_grpdly: bool = True) -> pa.Table:
     spectrum = fid_to_complex(table)
     meta = unpack_metadata(table.schema.metadata)
 
-    grpdly = float(meta.get("x.nmr.grpdly", 0.0)) if apply_grpdly else 0.0
-    if grpdly != 0.0:
-        n = spectrum.shape[-1]
-        k = torch.arange(n, dtype=torch.float64)
-        phase = -2.0 * torch.pi * grpdly * k / n  # negate to invert
-        ramp = torch.exp(1j * phase).to(spectrum.dtype)
-        ramp = torch.fft.fftshift(ramp, dim=-1)
-        spectrum = spectrum * ramp
-
     fid = torch.fft.ifftshift(spectrum, dim=-1)
     fid = torch.fft.ifft(fid, dim=-1)
+
+    # Undo the first-point correction: multiply fid[..., 0] by 2.0
+    # so the forward+inverse pair round-trips exactly when both
+    # flags match.
+    if apply_first_point:
+        fid = fid.clone()
+        fid[..., 0] *= 2.0
 
     out = replace_fid_data(table, fid)
     axis_domain = list(meta.get("x.nmr.axis_domain", ["freq"]))
     axis_domain[-1] = "time"
     out = with_metadata(out, {"x.nmr.axis_domain": axis_domain})
-    return log_step(out, "fourier.ifft", apply_grpdly=apply_grpdly)
+    return log_step(out, "fourier.ifft", apply_first_point=apply_first_point)
 
 
 __all__ = ["fft", "ifft"]
