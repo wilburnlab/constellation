@@ -1,7 +1,7 @@
 """``TranscriptReference`` — spliced transcript records.
 
 Sibling to :class:`sequencing.reference.GenomeReference` and
-:class:`sequencing.annotation.Annotation`. Two origins:
+:class:`sequencing.reference.Annotation`. Two origins:
 
     Direct FASTA import      A standalone transcript FASTA →
                              ``read_fasta_transcriptome``

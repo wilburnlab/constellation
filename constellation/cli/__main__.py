@@ -499,6 +499,7 @@ def _cmd_doctor(_args: argparse.Namespace) -> int:
     # Taxonomy + catalog rows — surface bundled vs fetched + per-source counts.
     rows.append(_doctor_taxonomy_row())
     rows.append(_doctor_catalogs_row())
+    rows.extend(_doctor_annotation_rows())
     rows.append(_doctor_koina_row())
     rows.extend(_doctor_percolator_rows())
     rows.extend(_doctor_jchronologer_rows())
@@ -523,8 +524,8 @@ def _cmd_doctor(_args: argparse.Namespace) -> int:
 def _doctor_frontend_rows() -> list[tuple[str, str, str, str]]:
     """Probe ``constellation/viz/static/<entry>/`` for installed bundles.
 
-    Iterates over every known entry (``genome``, ``dashboard``) and
-    surfaces one row per entry. Reads `bundle.json` via
+    One row per entry: every entry the frontend source knows
+    (``index.<entry>.html``) and every one installed under ``static/``. Reads `bundle.json` via
     `constellation.viz.install.read_bundle_metadata` — a stdlib-only
     helper, so this runs even without the `[viz]` extras installed.
     """
@@ -532,9 +533,14 @@ def _doctor_frontend_rows() -> list[tuple[str, str, str, str]]:
 
     from constellation.viz.install import read_bundle_metadata
 
+    from constellation.viz.frontend.build import known_entries
+
     static_root = Path(__file__).resolve().parents[1] / "viz" / "static"
+    installed = (
+        {p.name for p in static_root.iterdir() if p.is_dir()} if static_root.is_dir() else set()
+    )
     rows: list[tuple[str, str, str, str]] = []
-    for entry in ("genome", "dashboard"):
+    for entry in sorted(set(known_entries()) | installed):
         entry_dir = static_root / entry
         metadata = read_bundle_metadata(entry_dir)
         # Vite's HTML output is named after the source file
@@ -765,6 +771,53 @@ def _doctor_catalogs_row() -> tuple[str, str, str, str]:
     )
 
 
+def _doctor_annotation_rows() -> list[tuple[str, str, str, str]]:
+    """The annotation engine's databases and its in-process tools."""
+    rows: list[tuple[str, str, str, str]] = []
+    try:
+        from constellation.annotation.databases import DATABASES, databases_root, installed
+    except Exception as exc:  # pragma: no cover
+        return [("databases", "warn", "—", f"import error: {exc}")]
+    for name in sorted(DATABASES):
+        try:
+            found = installed(name)
+        except Exception as exc:  # a broken install, reported, not raised
+            rows.append((name, "warn", "—", f"{exc}"))
+            continue
+        if not found:
+            rows.append(
+                (name, "ok", "—", f"(not fetched: constellation databases fetch {name}; {databases_root()})")
+            )
+            continue
+        db = found[-1]
+        where = f"{db.dir / 'data' if db.files else db.data_path}" + (
+            " (legacy reference install)" if db.legacy else ""
+        )
+        rows.append((name, "ok", db.release, where))
+    # metapredict runs in-process (the disorder annotator): report the
+    # installed package without importing it (it loads torch).
+    from importlib import metadata
+
+    try:
+        version = metadata.version("metapredict")
+    except metadata.PackageNotFoundError:
+        rows.append(("metapredict", "not found", "—", "(pip install 'metapredict>=3')"))
+    else:
+        status = "ok" if int(version.split(".")[0]) >= 3 else "too old"
+        rows.append(("metapredict", status, version, "python package (in-process)"))
+    # pyhmmer runs in-process (the pfam annotator), pinned to the minor
+    # version its fields were surveyed under.
+    try:
+        version = metadata.version("pyhmmer")
+    except metadata.PackageNotFoundError:
+        rows.append(("pyhmmer", "not found", "—", "(pip install 'pyhmmer>=0.12.3,<0.13')"))
+    else:
+        parts = tuple(int(x) for x in version.split(".")[:3] if x.isdigit())
+        status = "ok" if (0, 12, 3) <= parts < (0, 13) else "unsupported"
+        rows.append(("pyhmmer", status, version, "python package (in-process)"))
+    return rows
+
+
 def _cache_integrity_warnings(root) -> list[str]:
     """Walk the cache and collect human-readable warning lines."""
     from constellation.sequencing.reference.handle import (
@@ -835,6 +888,13 @@ def _build_parser() -> argparse.ArgumentParser:
     # Taxonomy + catalog management.
     _build_taxonomy_parser(subs)
     _build_catalog_parser(subs)
+
+    # The databases the annotation engine searches (SwissProt).
+    from constellation.cli.databases import build_parser as _build_databases_parser
+    _build_databases_parser(subs)
+    # The annotation cache's stores (what `transcriptome annotate --use` names).
+    from constellation.cli.annotation import build_parser as _build_annotation_parser
+    _build_annotation_parser(subs)
 
     # Mass-spectrometry workflows (EncyclopeDIA jar wrappers + the novel
     # peptide classifier + DIA collision filter). Lazy import so the
@@ -941,7 +1001,14 @@ def _build_transcriptome_parser(subs) -> None:
             "how multi-barcode multiplexing and multi-flowcell "
             "aggregation are expressed. The resolved Samples container "
             "is persisted under <output-dir>/samples/ so downstream "
-            "stages (align, cluster) don't need --samples re-supplied."
+            "stages (align, cluster) don't need --samples re-supplied. "
+            "Think about it here: give each biological individual one "
+            "sample_name and let its technical replicates share it. The "
+            "de novo clusterer (cluster --mode em-*) treats samples as "
+            "independent individuals and splits a site whose allele share "
+            "differs between them, so its reference depends on this sheet; "
+            "cluster --sample-units can regroup samples later without "
+            "re-demultiplexing."
         ),
     )
     p_dem.add_argument(
@@ -1397,7 +1464,9 @@ def _build_transcriptome_parser(subs) -> None:
         "--rounds",
         type=int,
         default=6,
-        help="em: EM rounds to run. On --resume this is how many MORE. At "
+        help="em: EM rounds to run. On --resume this is how many MORE, and "
+        "--resume --rounds 0 runs only the final stage (graph, merge, "
+        "rebuild, outputs) from the last finished round. At "
         "9.4M reads the templates stopped changing at round 6 (reference "
         "length, ORF length and fidelity flat from 6 to 12).",
     )
@@ -1416,6 +1485,21 @@ def _build_transcriptome_parser(subs) -> None:
         help="em: absolute admission floor on n_match/aln_len. A read with no "
         "candidate above it is emitted unassigned rather than forced "
         "somewhere. This is the pipeline's only absolute quality gate.",
+    )
+    p_cluster.add_argument(
+        "--end-tolerance",
+        type=_end_tolerance_arg,
+        default=None,
+        metavar="NT|none",
+        help="em: how far (nt) each end of a read may lie from its template's "
+        "for the read to join it (default 30). The EM removes sequencing "
+        "error only: a shorter or longer molecule (template-switching "
+        "artefact, another start or cleavage site, degradation) is a "
+        "relation between templates, answered after clustering by the "
+        "graph's `contained` edges. Also bounds --mode em-kmer's seed "
+        "overhangs (unless given), the final rebuild and the graph's "
+        "`equivalent` relation. 'none' turns the rule off (node ends still "
+        "follow their reads' medians, MStepParams.node_extent).",
     )
     p_cluster.add_argument(
         "--minimap2-n",
@@ -1493,8 +1577,8 @@ def _build_transcriptome_parser(subs) -> None:
         action="store_true",
         help="em: let templates an M-step split apart be merged again. Off by "
         "default: 51.6%% of the old merge's pairs were exactly that, a "
-        "split/merge cycle moving ~7.5%% of reads a round. Byte-identical "
-        "templates are mergeable either way.",
+        "split/merge cycle moving ~7.5%% of reads a round. Templates that are "
+        "the same (equivalent, no edits) are mergeable either way.",
     )
     p_cluster.add_argument(
         "--merge-from-round",
@@ -1681,6 +1765,17 @@ def _build_transcriptome_parser(subs) -> None:
         "M-step's critical path.",
     )
     p_cluster.add_argument(
+        "--mstep-evidence",
+        choices=["compact", "none"],
+        default=None,
+        help="em: what the M-step keeps beyond its nodes (default compact). "
+        "Every template's record and its disagreement statistics are always "
+        "written; compact adds each template's candidate columns, its "
+        "significant covariance edges with their 2x2 counts, and per-read "
+        "margins of the templates that split — the evidence the transcriptome "
+        "browser reads. Report-only: changes no node.",
+    )
+    p_cluster.add_argument(
         "--mstep-workers",
         type=int,
         default=0,
@@ -1695,6 +1790,158 @@ def _build_transcriptome_parser(subs) -> None:
         "allele (default: --no-coverage-route). Off is the operating point "
         "every bench result since 2026-09-23 was measured at; with it the "
         "templates split on alleles and never on extent.",
+    )
+    # ── how much evidence an M-step split needs (2026-11-28) ─────────
+    # Every flag defaults to None: a --split-profile sets them all, and a flag
+    # given explicitly overrides its field (the --organism-profile pattern).
+    p_cluster.add_argument(
+        "--split-profile",
+        choices=["default", "strict", "sensitive", "pure-covariance"],
+        default=None,
+        help="em: how much evidence an M-step split needs, as one choice "
+        "(default: default, the calibrated rule). strict asks for more "
+        "(fewer splits), sensitive for less (more splits); both are "
+        "unmeasured brackets of default. pure-covariance is the rule before "
+        "2026-11-28 exactly: every column pair tested, no effect size, "
+        "homopolymer length splitting like any change, no single-site or "
+        "sample route (for comparing against it, and for resuming a run made "
+        "before). Each flag below overrides its own field of the profile; "
+        "the resolved values are recorded and compared on --resume.",
+    )
+    p_cluster.add_argument(
+        "--min-linkage-phi",
+        type=float,
+        default=None,
+        help="em: a covariance edge needs an effect, not only a significant "
+        "p-value: phi at least this for co-occurring columns (default 0.5; "
+        "0 switches the effect floor off). Real splits sit at |phi| ~ 1; "
+        "low-quality reads erring at two homopolymers together co-vary at "
+        "0.1-0.3.",
+    )
+    p_cluster.add_argument(
+        "--depletion-max-ratio",
+        type=float,
+        default=None,
+        help="em: for columns that co-occur LESS than independence expects "
+        "(two minor alleles on different molecules), the edge needs "
+        "co-occurrence at most this fraction of the expectation, or "
+        "-phi >= --min-linkage-phi (default 0.25).",
+    )
+    p_cluster.add_argument(
+        "--homopolymer-splits",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="em: let a homopolymer run-length difference on its own separate "
+        "two nodes (default: --no-homopolymer-splits). Per-site homopolymer "
+        "error runs at 2-25%% on nanopore cDNA; off, run lengths never "
+        "distinguish a pattern, children differing only in run length are one "
+        "node, and a length allele splits only when it rides with another "
+        "site or differs between samples (--sample-splits). On also lets a "
+        "run split through the single-site route.",
+    )
+    p_cluster.add_argument(
+        "--homopolymer-min-run",
+        type=int,
+        default=None,
+        help="em: a gap column in a run at least this long is a homopolymer "
+        "length change for --no-homopolymer-splits (default 2). The error "
+        "model's homopolymer class is unchanged.",
+    )
+    p_cluster.add_argument(
+        "--single-site-min-frac",
+        type=float,
+        default=None,
+        help="em: a site with no covarying partner (a substitution) splits on "
+        "its own minor allele when that allele is at least this frequent "
+        "(default 0.2; 0 switches the route off). Substitution error is "
+        "~0.15%%; --single-site-min-reads is what keeps a lower fraction safe. "
+        "RNA editing (A>G) splits edited from unedited molecules.",
+    )
+    p_cluster.add_argument(
+        "--single-site-min-reads",
+        type=float,
+        default=None,
+        help="em: ...and carried by at least this many reads (default 20).",
+    )
+    p_cluster.add_argument(
+        "--single-site-indels",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="em: let a non-homopolymer single-base indel split through the "
+        "single-site route too (default: substitutions only).",
+    )
+    p_cluster.add_argument(
+        "--single-site-from-round",
+        type=int,
+        default=None,
+        help="em: the first round the single-site and sample routes act in "
+        "(default 2: round-1 templates are single seed reads; 1 includes "
+        "them).",
+    )
+    p_cluster.add_argument(
+        "--sample-splits",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="em: let a site with no covarying partner split when its minor "
+        "allele's share differs between samples beyond one shared error rate "
+        "(default on: per-sample variation is taken as biological; inert with "
+        "one sample). This is what keeps a real homopolymer length allele "
+        "(Atp11b: KO 67%% vs 6-11%%). The reference then depends on the sample "
+        "sheet, and a later genotype test on a cluster split this way is "
+        "selection-biased: such splits are recorded (results.split_history). "
+        "--no-sample-splits gives a reference that depends on the reads alone.",
+    )
+    p_cluster.add_argument(
+        "--sample-split-test",
+        choices=["adjusted-chi2", "beta-binomial"],
+        default=None,
+        help="em: the sample route's test (default adjusted-chi2: Pearson with "
+        "each sample allowed a little technical dispersion). beta-binomial is "
+        "robust to PCR duplicates sharing a state at shallow depth, at ~80 ms "
+        "a site and some power. Chosen by a screen of tests, "
+        "docs/plans/em-split-evidence.md.",
+    )
+    p_cluster.add_argument(
+        "--sample-split-alpha",
+        type=float,
+        default=None,
+        help="em: the sample route splits at p below this (default 1e-4)...",
+    )
+    p_cluster.add_argument(
+        "--sample-split-min-effect",
+        type=float,
+        default=None,
+        help="em: ...and Cramér's V at least this across samples (default "
+        "0.3): the effect, which stops a technical per-sample difference "
+        "splitting at depth.",
+    )
+    p_cluster.add_argument(
+        "--sample-split-overdispersion",
+        type=float,
+        default=None,
+        help="em: the between-sample dispersion the sample route's null "
+        "tolerates (rho, default 0.01).",
+    )
+    p_cluster.add_argument(
+        "--sample-split-min-reads",
+        type=float,
+        default=None,
+        help="em: the sample route tests a site only when at least this many "
+        "reads carry its minor allele (default 10).",
+    )
+    p_cluster.add_argument(
+        "--sample-units",
+        default=None,
+        metavar="TSV",
+        help="em: regroup the demux samples for the sample route without "
+        "re-demultiplexing: a TSV with header 'sample_name<TAB>unit'; samples "
+        "sharing a unit are one individual (technical replicates entered "
+        "under different names), '-' excludes a sample from the test (its "
+        "reads are still clustered), a sample not listed is its own unit. "
+        "Better still, give replicates one sample_name at demux. The units "
+        "are recorded and checked on --resume; the route is off in round 1, "
+        "so a copy of a run's corpus/, seed/ and rounds/r01/ resumes under "
+        "other units and reuses round 1.",
     )
     # ── kmer (--mode kmer) flags ────────────────────────────────────
     # The read-to-read gate. Shared by --mode kmer and --mode em-kmer, whose
@@ -2074,6 +2321,189 @@ def _build_transcriptome_parser(subs) -> None:
     )
     p_diag.set_defaults(func=_cmd_transcriptome_diagnose)
 
+    # ── Atlas (a finished EM run, read-optimised) ───────────────────
+    p_atlas = tx_subs.add_parser(
+        "atlas",
+        help=(
+            "Make a finished de novo EM run (transcriptome cluster --mode "
+            "em-*) into an atlas: every member read aligned afresh to its "
+            "cluster's consensus and kept whole, with the run's tables and "
+            "FASTA, as an immutable revision under <run>/atlas/ that the "
+            "browser reads without the run's rounds or corpus. Re-running "
+            "builds only what changed."
+        ),
+    )
+    p_atlas.add_argument(
+        "--run", required=True, help="the EM run directory (holds clusters.parquet and rounds/)"
+    )
+    p_atlas.add_argument(
+        "--output-dir",
+        default=None,
+        help="the atlas directory (default: <run>/atlas)",
+    )
+    p_atlas.add_argument(
+        "--demux-dir",
+        default=None,
+        help=(
+            "the run's demultiplexing directory, for its samples (default: "
+            "the one the run's manifest names, when it is there)"
+        ),
+    )
+    p_atlas.add_argument("--threads", type=int, default=1, help="alignment workers")
+    p_atlas.add_argument(
+        "--resume",
+        action="store_true",
+        help=(
+            "keep an interrupted build's aligned blocks, each checked by its "
+            "stamp before it is reused (without it they are cleared)"
+        ),
+    )
+    p_atlas.add_argument("--progress", action="store_true", help="say each step on stderr")
+    p_atlas.add_argument(
+        "--no-fasta", action="store_true", help="leave out fasta/ (bgzip FASTA with .fai/.gzi)"
+    )
+    p_atlas.add_argument(
+        "--no-evidence",
+        action="store_true",
+        help=(
+            "leave out evidence/: the last round's M-step evidence (candidate "
+            "columns and covariance arcs), replayed and put on each cluster's "
+            "consensus"
+        ),
+    )
+    p_atlas.add_argument(
+        "--verify",
+        type=_atlas_verify_arg,
+        default=None,
+        metavar="all|N",
+        help=(
+            "rebuild reads from the finished store and compare them with the "
+            "corpus: every read (all) or those of N random clusters, whether "
+            "or not anything is built (an up-to-date atlas is checked too). "
+            "Default: every read when the store is built, nothing otherwise; "
+            "0: none beyond the check of each read made while aligning it"
+        ),
+    )
+    p_atlas.add_argument(
+        "--verify-seed",
+        type=int,
+        default=0,
+        metavar="SEED",
+        help="the seed that draws the N clusters of --verify N (default 0)",
+    )
+    p_atlas.add_argument(
+        "--prune",
+        action="store_true",
+        help=(
+            "afterwards, remove this run's revisions that the current one "
+            "supersedes (another run's are kept; refused unless CURRENT names "
+            "a revision soundly)"
+        ),
+    )
+    p_atlas.add_argument(
+        "--force",
+        action="store_true",
+        help=(
+            "build here even though the atlas directory's current revision was "
+            "made from another run (that run's revisions are kept)"
+        ),
+    )
+    p_atlas.set_defaults(func=_cmd_transcriptome_atlas)
+
+    # ── Annotate an atlas ───────────────────────────────────────────
+    p_ann = tx_subs.add_parser(
+        "annotate",
+        help=(
+            "Annotate an atlas's clusters (those with at least --min-reads "
+            "reads): their proteins by homology, disorder, Pfam and eggNOG into "
+            "the shared annotation cache, the clusters by their ORF call and the "
+            "gene their reads were aligned to; then the layers (equivalent, "
+            "contained, same_gene, shared_reads, same_protein, and "
+            "protein_homology when asked) and one feature table, "
+            "published as a new revision of the atlas."
+        ),
+    )
+    p_ann.add_argument(
+        "--atlas", required=True, help="the atlas directory (or the run it belongs to)"
+    )
+    p_ann.add_argument(
+        "--annotators",
+        default=None,
+        help=(
+            "comma-separated, of orf_features, homology (shorthand for "
+            "homology.swissprot and, given a reference, homology.proteome), "
+            "homology.swissprot, homology.proteome, disorder, pfam, eggnog, "
+            "read_vote (default: orf_features, homology, disorder, read_vote; read_vote "
+            "needs --align-dir). Each feature set has one provider: a set a "
+            "--use store gives is not run, and naming it here as well is refused"
+        ),
+    )
+    p_ann.add_argument(
+        "--align-dir",
+        default=None,
+        help="a genome-guided `transcriptome align` of the same reads, for read_vote",
+    )
+    p_ann.add_argument(
+        "--reference",
+        default=None,
+        help=(
+            "a reference handle: its proteome is searched by homology and its "
+            "genes name the read vote (default: the align's reference, if installed)"
+        ),
+    )
+    p_ann.add_argument(
+        "--reference-dir",
+        default=None,
+        help="a reference install's directory, instead of --reference",
+    )
+    p_ann.add_argument(
+        "--databases",
+        default="swissprot",
+        help="comma-separated databases homology searches (default swissprot; '' for none)",
+    )
+    p_ann.add_argument(
+        "--min-reads", type=int, default=2, help="the clusters in scope (default 2)"
+    )
+    p_ann.add_argument("--threads", type=int, default=4)
+    p_ann.add_argument(
+        "--cache-dir",
+        default=None,
+        help="the annotation cache (default $CONSTELLATION_ANNOTATION_CACHE or ~/.constellation/annotation)",
+    )
+    p_ann.add_argument(
+        "--min-found-fraction",
+        type=float,
+        default=None,
+        help="read_vote is refused below this fraction of members found in the align (default 0.5)",
+    )
+    p_ann.add_argument(
+        "--use",
+        action="append",
+        default=[],
+        metavar="NAME=IDENTITY_KEY",
+        help=(
+            "publish a sequence-keyed annotator (homology.swissprot, "
+            "homology.proteome, disorder, pfam, eggnog, or homology for a store made before "
+            "the split by target) from that store of the cache, as it is, "
+            "without running it (repeatable; `constellation annotation list` "
+            "shows the stores)"
+        ),
+    )
+    p_ann.add_argument(
+        "--layer",
+        action="append",
+        default=[],
+        choices=["protein_homology"],
+        help=(
+            "also build a layer that is built only when asked (repeatable): "
+            "protein_homology, an mmseqs2 search of the in-scope proteins "
+            "against themselves, from its cache entry if present; refused "
+            "before any work when neither the entry nor mmseqs is available"
+        ),
+    )
+    p_ann.add_argument("--progress", action="store_true", help="say each step on stderr")
+    p_ann.set_defaults(func=_cmd_transcriptome_annotate)
+
 
 def _resolve_input_paths(reads_args: list[str]) -> list[Path]:
     """Expand --reads arguments into a deterministic list of files.
@@ -2439,7 +2869,7 @@ def _cmd_transcriptome_align(args: argparse.Namespace) -> int:
 
     from constellation.sequencing.align.map import _GENOME_MODE_ARGS, map_to_genome
     from constellation.sequencing.align.presets import resolve_minimap2_args
-    from constellation.sequencing.annotation.io import load_annotation
+    from constellation.sequencing.reference.annotation_io import load_annotation
     from constellation.sequencing.parallel import run_batched
     from constellation.core.progress import (
         NullProgress,
@@ -2467,9 +2897,9 @@ def _cmd_transcriptome_align(args: argparse.Namespace) -> int:
     # ── Mode dispatch ────────────────────────────────────────────────
     if args.reference is None and args.reference_dir is None:
         print(
-            "Mode B (de novo clustering) not yet implemented in this "
-            "release; pass --reference <handle> for reference-guided "
-            "gene counting (or --reference-dir <PATH> as an escape hatch).",
+            "error: transcriptome align needs a reference: --reference <handle> "
+            "(or --reference-dir <PATH> as an escape hatch). Clustering without "
+            "one is `transcriptome cluster --mode kmer | em-kmer | em-orf`.",
             file=sys.stderr,
         )
         return 2
@@ -2511,9 +2941,20 @@ def _cmd_transcriptome_align(args: argparse.Namespace) -> int:
     genome_dir = reference / "genome"
     annotation_dir = reference / "annotation"
     if not genome_dir.is_dir() or not annotation_dir.is_dir():
-        raise FileNotFoundError(
-            f"reference must contain genome/ + annotation/ subdirs: {reference}"
+        missing = [d.name for d in (genome_dir, annotation_dir) if not d.is_dir()]
+        print(
+            f"error: transcriptome align needs a reference with a genome and its "
+            f"annotation; {reference_handle or reference} has no "
+            f"{' or '.join(m + '/' for m in missing)}"
+            + (
+                " (a proteome- or cDNA-only install). Name a genome install by its "
+                "qualified handle; `constellation reference list` shows them."
+                if args.reference
+                else "."
+            ),
+            file=sys.stderr,
         )
+        return 1
 
     # Resolve --output-dir to an absolute path before any artifact paths
     # are constructed: manifest.json writes record `outputs.*` as `str(
@@ -2753,7 +3194,7 @@ def _cmd_transcriptome_align(args: argparse.Namespace) -> int:
         from constellation.sequencing.quant.derived_annotation import (
             build_derived_annotation,
         )
-        from constellation.sequencing.annotation.io import save_annotation
+        from constellation.sequencing.reference.annotation_io import save_annotation
 
         block_assignments_path = output_dir / "block_exon_assignments.parquet"
         derived_annotation, _ba_path, exon_psi = build_derived_annotation(
@@ -3804,6 +4245,16 @@ def _reject_inapplicable(args, mode: str, seeding: str) -> str | None:
             "nothing — only the --mode em-* E-step admits on a floor",
         ),
         (
+            "--end-tolerance",
+            getattr(args, "end_tolerance", None) is not None and not em,
+            "nothing — only the --mode em-* loop matches extents",
+        ),
+        (
+            "--mstep-evidence",
+            getattr(args, "mstep_evidence", None) is not None and not em,
+            "nothing — only the --mode em-* M-step keeps evidence",
+        ),
+        (
             "--estep-probes-per-read",
             args.estep_probes_per_read is not None
             and not (em and args.estep_aligner == "native"),
@@ -3811,6 +4262,40 @@ def _reject_inapplicable(args, mode: str, seeding: str) -> str | None:
             "the probes",
         ),
     ]
+    for flag in (
+        "--split-profile",
+        "--min-linkage-phi",
+        "--depletion-max-ratio",
+        "--homopolymer-splits",
+        "--homopolymer-min-run",
+        "--single-site-min-frac",
+        "--single-site-min-reads",
+        "--single-site-indels",
+        "--single-site-from-round",
+        "--sample-splits",
+        "--sample-split-test",
+        "--sample-split-alpha",
+        "--sample-split-min-effect",
+        "--sample-split-overdispersion",
+        "--sample-split-min-reads",
+        "--sample-units",
+    ):
+        value = getattr(args, flag[2:].replace("-", "_"), None)
+        if isinstance(value, bool) and flag in (
+            "--homopolymer-splits",
+            "--single-site-indels",
+            "--sample-splits",
+        ):
+            shown = flag if value else "--no-" + flag[2:]
+        else:
+            shown = flag
+        banned.append(
+            (
+                shown,
+                value is not None and not em,
+                "nothing — only the --mode em-* M-step splits on this evidence",
+            )
+        )
     graph_mode = "rounds" if args.template_graph is None else args.template_graph
     graph_on = em and graph_mode != "off"
     # Merge is on by default wherever there is a graph; `--template-graph
@@ -3931,7 +4416,7 @@ def _cmd_transcriptome_cluster_em(
         ChainedClusterError,
     )
 
-    demux_dir = Path(args.demux_dir)
+    demux_dir = Path(args.demux_dir).expanduser().resolve()
     for sub in ("read_demux", "reads"):
         if not (demux_dir / sub).exists():
             print(
@@ -3994,6 +4479,60 @@ def _cmd_transcriptome_cluster_em(
     return 0
 
 
+def _end_tolerance_arg(text: str) -> int | str:
+    """``--end-tolerance``: a count of nucleotides, or ``none``."""
+    if text.strip().lower() == "none":
+        return "none"
+    value = int(text)
+    if value < 0:
+        raise argparse.ArgumentTypeError("--end-tolerance must be >= 0 or 'none'")
+    return value
+
+
+def _end_tolerance_kwargs(args) -> dict:
+    """``end_tolerance`` for EmParams: absent keeps its default."""
+    value = getattr(args, "end_tolerance", None)
+    if value is None:
+        return {}
+    return {"end_tolerance": None if value == "none" else int(value)}
+
+
+def _split_evidence_kwargs(args) -> dict:
+    """The M-step's split-evidence fields: ``--split-profile``'s values, each
+    overridden by its flag when given, and ``--sample-units`` resolved
+    against the demux's samples. Refuses a flag the resolved settings ignore.
+    """
+    from constellation.sequencing.transcriptome.cluster.denovo.em.mstep_pool import (
+        MStepParams,
+    )
+    from constellation.sequencing.transcriptome.cluster.denovo.em.profiles import (
+        SPLIT_FLAGS,
+        check_split_flags,
+        read_sample_units,
+        split_settings,
+    )
+
+    explicit = {}
+    for flag, name in SPLIT_FLAGS.items():
+        value = getattr(args, flag[2:].replace("-", "_"), None)
+        if value is not None:
+            explicit[name] = value
+    kwargs = split_settings(getattr(args, "split_profile", None), explicit)
+    units_path = getattr(args, "sample_units", None)
+    if units_path is not None:
+        from constellation.sequencing.samples import load_samples
+
+        samples_dir = Path(args.demux_dir) / "samples"
+        if not samples_dir.is_dir():
+            raise ValueError(
+                f"--sample-units names samples, and {args.demux_dir} has no "
+                f"samples/ (demultiplexed without --samples)"
+            )
+        kwargs["sample_units"] = read_sample_units(units_path, load_samples(samples_dir))
+    check_split_flags(explicit, MStepParams(**kwargs))
+    return kwargs
+
+
 def _em_params(args, seeding, EmParams, GraphParams, MStepParams):  # noqa: N803
     """`EmParams` from the parsed flags, every `None` resolved for this mode.
 
@@ -4004,8 +4543,22 @@ def _em_params(args, seeding, EmParams, GraphParams, MStepParams):  # noqa: N803
         DEFAULT_MAX_CLUSTER_READ_FRAC,
         DEFAULT_MIN_CHAIN_CLUSTER_READS,
         DEFAULT_SEED_IDENTITY,
-        DEFAULT_SEED_MAX_3P,
-        DEFAULT_SEED_MAX_5P,
+    )
+
+    mstep = MStepParams(
+        # `min_aa_length` comes from EmParams, which sets it here itself.
+        # OFF unless asked for: the operating point of every bench result
+        # since 2026-09-23.
+        coverage_route=bool(args.coverage_route),
+        # rho defaults ON for the EM path's candidate-column test: at 1,525
+        # reads a point binomial under a 1% null admits 1,924 columns where
+        # rho=0.01 admits none. The shared flag's None default is resolved
+        # per mode for exactly this reason.
+        overdispersion=(
+            0.01 if args.overdispersion is None else float(args.overdispersion)
+        ),
+        max_members_per_template=int(args.max_members_per_template),
+        **_split_evidence_kwargs(args),
     )
 
     return EmParams(
@@ -4013,6 +4566,7 @@ def _em_params(args, seeding, EmParams, GraphParams, MStepParams):  # noqa: N803
         rounds=int(args.rounds),
         stop_frac_changed=float(args.stop_frac_changed),
         p_floor=float(args.p_floor),
+        **_end_tolerance_kwargs(args),
         minimap2_n=int(args.minimap2_n),
         index_batch_size=str(args.index_batch_size),
         estep_aligner=str(args.estep_aligner),
@@ -4031,6 +4585,11 @@ def _em_params(args, seeding, EmParams, GraphParams, MStepParams):  # noqa: N803
             32
             if args.estep_probes_per_read is None
             else int(args.estep_probes_per_read)
+        ),
+        mstep_evidence=(
+            "compact"
+            if getattr(args, "mstep_evidence", None) is None
+            else str(args.mstep_evidence)
         ),
         p_floor_quality_scale=(
             None
@@ -4095,15 +4654,12 @@ def _em_params(args, seeding, EmParams, GraphParams, MStepParams):  # noqa: N803
         seed_identity=(
             DEFAULT_SEED_IDENTITY if args.identity is None else float(args.identity)
         ),
+        # Unset: the end tolerance (EmParams resolves it).
         seed_max_5p_overhang=(
-            DEFAULT_SEED_MAX_5P
-            if args.max_5p_overhang is None
-            else int(args.max_5p_overhang)
+            None if args.max_5p_overhang is None else int(args.max_5p_overhang)
         ),
         seed_max_3p_overhang=(
-            DEFAULT_SEED_MAX_3P
-            if args.max_3p_overhang is None
-            else int(args.max_3p_overhang)
+            None if args.max_3p_overhang is None else int(args.max_3p_overhang)
         ),
         seed_grouping=str(args.seed_grouping),
         min_shared=int(args.min_shared),
@@ -4133,20 +4689,8 @@ def _em_params(args, seeding, EmParams, GraphParams, MStepParams):  # noqa: N803
         ),
         threads=int(args.threads),
         mstep_workers=int(args.mstep_workers),
-        mstep=MStepParams(
-            # `min_aa_length` comes from EmParams, which sets it here itself.
-            # OFF unless asked for: the operating point of every bench
-            # result since 2026-09-23.
-            coverage_route=bool(args.coverage_route),
-            # rho defaults ON for the EM path's candidate-column test: at
-            # 1,525 reads a point binomial under a 1% null admits 1,924
-            # columns where rho=0.01 admits none. The shared flag's None
-            # default is resolved per mode for exactly this reason.
-            overdispersion=(
-                0.01 if args.overdispersion is None else float(args.overdispersion)
-            ),
-            max_members_per_template=int(args.max_members_per_template),
-        ),
+        mstep=mstep,
+        split_profile=getattr(args, "split_profile", None),
     )
 
 
@@ -4260,6 +4804,222 @@ def _cmd_transcriptome_cluster_denovo(args: argparse.Namespace) -> int:
     return 0
 
 
+def _atlas_verify_arg(text: str):
+    """``--verify``: ``all`` or a count of clusters, 0 or more."""
+    if text == "all":
+        return "all"
+    try:
+        n = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError("--verify takes 'all' or a number of clusters") from None
+    if n < 0:
+        raise argparse.ArgumentTypeError("--verify must be 0 or more")
+    return n
+
+
+def _cmd_transcriptome_annotate(args: argparse.Namespace) -> int:
+    """Annotate an atlas and publish the result as a new revision."""
+    import sys
+    from pathlib import Path
+
+    from constellation.annotation.base import AnnotatorUnavailable
+    from constellation.annotation.databases import DatabaseError
+    from constellation.core.locks import LockHeld
+    from constellation.core.revisions import RevisionError
+    from constellation.sequencing.transcriptome.annotate.read_vote import ReadVoteRefused
+    from constellation.sequencing.transcriptome.annotate.workflow import (
+        AnnotateError,
+        align_reference_handle,
+        annotate_atlas,
+        reference_from_dir,
+        reference_from_handle,
+    )
+    from constellation.sequencing.transcriptome.atlas.read import AtlasError
+    from constellation.thirdparty.registry import ToolNotFoundError
+
+    def err(msg: str, code: int = 1) -> int:
+        print(f"error: {msg}", file=sys.stderr)
+        return code
+
+    names = (
+        None
+        if args.annotators is None
+        else list(dict.fromkeys(a.strip() for a in args.annotators.split(",") if a.strip()))
+    )
+    databases = [d.strip() for d in args.databases.split(",") if d.strip()]
+    use: dict[str, str] = {}
+    for item in args.use:
+        name, sep, key = item.partition("=")
+        name, key = name.strip(), key.strip()
+        if not sep or not name or not key:
+            return err(f"--use {item!r}: give NAME=IDENTITY_KEY", 2)
+        if name in use:
+            return err(f"--use names {name} twice", 2)
+        use[name] = key
+    if args.reference and args.reference_dir:
+        return err("give --reference or --reference-dir, not both", 2)
+    if args.threads < 1:
+        return err("--threads must be at least 1", 2)
+    align = Path(args.align_dir).expanduser() if args.align_dir else None
+    say = (lambda m: print(m, file=sys.stderr, flush=True)) if args.progress else None
+    try:
+        reference = None
+        if args.reference_dir:
+            reference = reference_from_dir(args.reference_dir)
+        elif args.reference:
+            reference = reference_from_handle(args.reference)
+        elif align is not None and (handle := align_reference_handle(align)):
+            try:
+                reference = reference_from_handle(handle)
+            except AnnotateError as exc:
+                print(
+                    f"note: the align's reference {handle} is not installed here "
+                    f"({exc}); no proteome search and no gene names. Give "
+                    f"--reference-dir to name one.",
+                    file=sys.stderr,
+                )
+        result = annotate_atlas(
+            Path(args.atlas).expanduser(),
+            annotators=names,
+            align_dir=align,
+            reference=reference,
+            databases=databases,
+            min_reads=args.min_reads,
+            threads=args.threads,
+            cache_root=Path(args.cache_dir).expanduser() if args.cache_dir else None,
+            min_found_fraction=args.min_found_fraction,
+            use=use,
+            optional_layers=args.layer,
+            progress=say,
+        )
+    except LockHeld:
+        return err(f"another build of {args.atlas} is running (it holds the atlas's lock)")
+    except ReadVoteRefused as exc:
+        return err(f"read_vote refused: {exc}")
+    except (
+        AnnotateError,
+        AtlasError,
+        DatabaseError,
+        RevisionError,
+        ToolNotFoundError,
+        AnnotatorUnavailable,
+        FileNotFoundError,
+    ) as exc:
+        return err(str(exc))
+    print(f"annotated: revision {result.revision} at {result.directory}")
+    for name, states in result.record["feature_table"]["sets"].items():
+        print(f"  {name}: " + ", ".join(f"{k} {v:,}" for k, v in sorted(states.items())))
+    for name, status in result.record.get("layers", {}).items():
+        print(f"  layer {name}: {status}")
+    return 0
+
+
+def _cmd_transcriptome_atlas(args: argparse.Namespace) -> int:
+    """Build (or bring up to date) a finished EM run's atlas."""
+    import sys
+    from pathlib import Path
+
+    from constellation.core.locks import LockHeld
+    from constellation.core.manifests import ManifestError
+    from constellation.sequencing.transcriptome.atlas.store import StoreError
+    from constellation.sequencing.transcriptome.cluster.denovo.em.atlas import (
+        build_atlas,
+    )
+    from constellation.sequencing.transcriptome.cluster.denovo.em.atlas_build import (
+        AtlasBuildError,
+    )
+    from constellation.sequencing.transcriptome.cluster.denovo.em.replay import (
+        ReplayError,
+    )
+    from constellation.sequencing.transcriptome.cluster.denovo.em.round_io import (
+        StaleShardsError,
+    )
+
+    run = Path(args.run).expanduser()
+    if not (run / "clusters.parquet").exists() or not (run / "rounds").is_dir():
+        print(
+            f"error: {run} is not a finished EM run (no clusters.parquet and rounds/)",
+            file=sys.stderr,
+        )
+        return 2
+    if args.threads < 1:
+        print("error: --threads must be at least 1", file=sys.stderr)
+        return 2
+    out = Path(args.output_dir).expanduser() if args.output_dir else None
+    say = (lambda m: print(m, file=sys.stderr, flush=True)) if args.progress else None
+    try:
+        b = build_atlas(
+            run,
+            out,
+            demux_dir=Path(args.demux_dir).expanduser() if args.demux_dir else None,
+            threads=args.threads,
+            resume=args.resume,
+            fasta=not args.no_fasta,
+            evidence=not args.no_evidence,
+            verify=args.verify,
+            verify_seed=args.verify_seed,
+            force=args.force,
+            prune=args.prune,
+            progress=say,
+        )
+    except LockHeld:
+        where = out or run / "atlas"
+        print(f"error: another build of {where} is running (it holds {where}/.lock)", file=sys.stderr)
+        return 1
+    except (
+        AtlasBuildError,
+        ReplayError,
+        StaleShardsError,
+        StoreError,
+        ManifestError,
+        OSError,
+    ) as exc:
+        # OSError: a read-only or full --output-dir, a file in the way.
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    m = b.manifest
+    if b.built:
+        state = "built"
+    elif "adopted" in b.report:
+        state = "published (a finished revision that holds every stage)"
+    else:
+        state = "up to date"
+    print(f"atlas {state}: {b.revision_dir}")
+    for name, note in sorted(b.report.get("notes", {}).items()):
+        print(f"  {name}: {note}")
+    print(f"  {m.n_clusters:,} clusters, {m.n_reads:,} member reads (round {m.round})")
+    if m.placement:
+        p = m.placement
+        print(
+            f"  placed {p.get('placed', 0):,} (admitted {p.get('admitted', 0):,}; below floor "
+            f"{p.get('below_floor', 0):,}, under-placed {p.get('under_placed', 0):,}, extent "
+            f"refused {p.get('extent_refused', 0):,}), unplaced {p.get('unplaced', 0):,}"
+        )
+    if m.reused and b.built:
+        print(f"  reused: {', '.join(f'{k} (from {v})' for k, v in sorted(m.reused.items()))}")
+    checked = b.report.get("verify")
+    if checked:
+        print(
+            f"  verified: {checked['verified_reads']:,} reads of "
+            f"{checked['verified_clusters']:,} clusters rebuilt from the store"
+        )
+    cleared = b.report.get("cleared")
+    if cleared:
+        print(f"  removed what an earlier build left: {', '.join(cleared)}")
+    pruned = b.report.get("pruned")
+    if pruned is not None:
+        removed = pruned["removed"]
+        print(f"  pruned {len(removed)} older revision(s){': ' if removed else ''}{', '.join(removed)}")
+        for rev, why in sorted(pruned["spared"].items()):
+            print(f"  kept {rev}: {why}")
+        if pruned.get("leftovers"):
+            print(f"  removed what an earlier build left: {', '.join(pruned['leftovers'])}")
+    if "prune_error" in b.report:
+        print(f"error: the atlas is published, but pruning failed: {b.report['prune_error']}", file=sys.stderr)
+        return 1
+    return 0
+
+
 def _cmd_transcriptome_diagnose(args: argparse.Namespace) -> int:
     """Regenerate diagnostic report(s) for an existing align / cluster dir.
 
@@ -4296,7 +5056,7 @@ def _cmd_transcriptome_diagnose(args: argparse.Namespace) -> int:
     reference = None
     annotation = None
     if args.reference is not None or args.reference_dir is not None:
-        from constellation.sequencing.annotation.io import load_annotation
+        from constellation.sequencing.reference.annotation_io import load_annotation
         from constellation.sequencing.reference.io import load_genome_reference
 
         ref_path, _ref_handle, _ref_assembly = _resolve_reference_args(
@@ -4559,12 +5319,29 @@ def _build_reference_parser(subs) -> None:
 
     p_imp = ref_subs.add_parser(
         "import",
-        help="Import local FASTA (+ optional GFF3) into ParquetDir bundles",
+        help=(
+            "Import local files into ParquetDir bundles or the reference cache: "
+            "a genome FASTA (+ optional GFF3), a protein FASTA and/or a cDNA FASTA"
+        ),
     )
     p_imp.add_argument(
         "--fasta",
-        required=True,
-        help="genome FASTA path (gzip-aware via .gz suffix)",
+        default=None,
+        help=(
+            "genome FASTA path (gzip-aware via .gz suffix); optional when "
+            "--protein or --cdna is given (a proteome- or transcriptome-only "
+            "reference, e.g. a de novo one)"
+        ),
+    )
+    p_imp.add_argument(
+        "--protein",
+        default=None,
+        help="protein FASTA, stored as protein.faa (with --to-cache)",
+    )
+    p_imp.add_argument(
+        "--cdna",
+        default=None,
+        help="cDNA / transcript FASTA, stored as cdna.fna (with --to-cache)",
     )
     p_imp.add_argument(
         "--gff3",
@@ -4584,7 +5361,7 @@ def _build_reference_parser(subs) -> None:
         action="store_true",
         help=(
             "write into the per-user reference cache; requires --handle "
-            "<organism_slug>@local-<YYYYMMDD>"
+            "<organism_slug>@local_import-<YYYYMMDD>"
         ),
     )
     p_imp.add_argument(
@@ -4592,7 +5369,7 @@ def _build_reference_parser(subs) -> None:
         default=None,
         help=(
             "handle for cache writes; required when --to-cache. Example: "
-            "'pichia_pastoris@local-20260516'"
+            "'pichia_pastoris@local_import-20260516'"
         ),
     )
     p_imp.set_defaults(func=_cmd_reference_import)
@@ -4721,8 +5498,8 @@ def _build_reference_parser(subs) -> None:
     p_link = ref_subs.add_parser(
         "link",
         help=(
-            "Create <analysis>/genome and <analysis>/annotation symlinks "
-            "pointing into the reference cache"
+            "Create <analysis>/{genome,annotation,protein.faa,cdna.fna} symlinks "
+            "pointing into the reference cache, for whichever the install holds"
         ),
     )
     p_link.add_argument("handle", help="handle to link (e.g. 'homo_sapiens')")
@@ -5286,7 +6063,7 @@ def _cmd_genome_scaffold(args: argparse.Namespace) -> int:
     import sys
     from pathlib import Path
 
-    from constellation.sequencing.annotation.busco import BuscoRunner
+    from constellation.sequencing.assembly.busco import BuscoRunner
     from constellation.sequencing.assembly.diagnostics import generate_assembly_report
     from constellation.sequencing.assembly.io import load_assembly, save_assembly
     from constellation.sequencing.assembly.ragtag import RagTagRunner
@@ -5341,7 +6118,7 @@ def _cmd_genome_polish(args: argparse.Namespace) -> int:
     import sys
     from pathlib import Path
 
-    from constellation.sequencing.annotation.busco import BuscoRunner
+    from constellation.sequencing.assembly.busco import BuscoRunner
     from constellation.sequencing.assembly.diagnostics import generate_assembly_report
     from constellation.sequencing.assembly.io import load_assembly, save_assembly
     from constellation.sequencing.assembly.manifest import read_manifest_dir
@@ -5506,19 +6283,23 @@ def _resolve_reference_args(
 
 
 def _cmd_reference_import(args: argparse.Namespace) -> int:
-    """Local FASTA (+ optional GFF3) → ParquetDir bundles."""
+    """Local files → ParquetDir bundles and/or a reference-cache install.
+
+    A genome FASTA (+ optional GFF3), a protein FASTA and a cDNA FASTA, in
+    any combination with at least one. ``--to-cache`` installs them the way
+    ``reference fetch`` installs downloads (``install_local_release``):
+    staged and renamed into place under the fetch lock, ``[contents]``
+    saying what is there, and the organism's ``current`` / default moved
+    by the same rule.
+    """
     import sys
     from pathlib import Path
 
-    from constellation.sequencing.annotation.io import save_annotation
     from constellation.sequencing.readers.fastx import read_fasta_genome
     from constellation.sequencing.readers.gff import read_gff3
-    from constellation.sequencing.reference.handle import (
-        cache_root,
-        parse_handle,
-        update_current_pointer,
-        write_meta_toml,
-    )
+    from constellation.sequencing.reference.annotation_io import save_annotation
+    from constellation.sequencing.reference.fetch import install_local_release
+    from constellation.sequencing.reference.handle import parse_handle
     from constellation.sequencing.reference.io import save_genome_reference
 
     if not args.to_cache and not args.output_dir:
@@ -5527,89 +6308,107 @@ def _cmd_reference_import(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 2
-    if args.to_cache and not args.handle:
+    if not (args.fasta or args.protein or args.cdna):
         print(
-            "error: --to-cache requires --handle "
-            "<organism_slug>@local-<YYYYMMDD>",
+            "error: give at least one of --fasta (a genome), --protein or --cdna",
             file=sys.stderr,
         )
         return 2
+    if args.gff3 and not args.fasta:
+        print("error: --gff3 annotates a genome; it needs --fasta", file=sys.stderr)
+        return 2
+    for flag, value in (("--fasta", args.fasta), ("--gff3", args.gff3),
+                        ("--protein", args.protein), ("--cdna", args.cdna)):
+        if value and not Path(value).is_file():
+            print(f"error: {flag} {value}: no such file", file=sys.stderr)
+            return 2
+    if (args.protein or args.cdna) and not args.to_cache:
+        print(
+            "error: --protein / --cdna are stored only in the reference cache; "
+            "add --to-cache",
+            file=sys.stderr,
+        )
+        return 2
+    handle = None
+    if args.to_cache:
+        if not args.handle:
+            print(
+                "error: --to-cache requires --handle "
+                "<organism_slug>@local_import-<YYYYMMDD>",
+                file=sys.stderr,
+            )
+            return 2
+        try:
+            handle = parse_handle(args.handle)
+        except ValueError as exc:
+            print(f"error: --handle {args.handle!r}: {exc}", file=sys.stderr)
+            return 2
+        if not handle.is_qualified():
+            print(
+                f"error: --handle must be fully qualified "
+                f"(<organism>@local_import-<YYYYMMDD>); got {args.handle!r}",
+                file=sys.stderr,
+            )
+            return 2
 
-    genome = read_fasta_genome(args.fasta)
-
+    genome = read_fasta_genome(args.fasta) if args.fasta else None
+    annotation = None
     if args.gff3:
         contig_name_to_id = {
-            row["name"]: row["contig_id"]
-            for row in genome.contigs.to_pylist()
+            row["name"]: row["contig_id"] for row in genome.contigs.to_pylist()
         }
         annotation = read_gff3(args.gff3, contig_name_to_id=contig_name_to_id)
         annotation.validate_against(genome)
-    else:
-        annotation = None
 
-    if args.output_dir:
+    if args.output_dir and genome is not None:
         out = Path(args.output_dir)
         out.mkdir(parents=True, exist_ok=True)
         save_genome_reference(genome, out / "genome")
         if annotation is not None:
             save_annotation(annotation, out / "annotation")
 
-    if args.to_cache:
-        handle = parse_handle(args.handle)
-        if not handle.is_qualified():
-            print(
-                f"error: --handle must be fully qualified "
-                f"(<organism>@local-<YYYYMMDD>); got {args.handle!r}",
-                file=sys.stderr,
+    if handle is not None:
+        urls = {
+            kind: {"url": f"file://{Path(value).resolve()}"}
+            for kind, value in (("fasta", args.fasta), ("gff3", args.gff3),
+                                ("protein", args.protein), ("cdna", args.cdna))
+            if value
+        }
+        try:
+            install_local_release(
+                handle,
+                genome=genome,
+                annotation=annotation,
+                protein_fasta=Path(args.protein) if args.protein else None,
+                cdna_fasta=Path(args.cdna) if args.cdna else None,
+                urls=urls,
             )
-            return 2
-        if handle.source != "local_import":
-            # Permit "local-<date>" as syntactic sugar for the user; the
-            # handle-parser still validates it.
-            pass
-        release_dir = cache_root() / handle.organism / handle.release_slug()
-        if release_dir.exists():
+        except FileExistsError as exc:
             print(
-                f"error: cache entry already exists: {release_dir}. "
-                f"Pass a different --handle date or delete the existing entry.",
+                f"error: {exc}. Pass a different --handle date or remove the "
+                "existing entry (`constellation reference remove`).",
                 file=sys.stderr,
             )
             return 1
-        release_dir.mkdir(parents=True)
-        save_genome_reference(genome, release_dir / "genome")
-        if annotation is not None:
-            save_annotation(annotation, release_dir / "annotation")
-        write_meta_toml(
-            release_dir,
-            handle=handle,
-            assembly_accession=None,
-            assembly_name=None,
-            annotation_release=None,
-            constellation_version=__import__("constellation").__version__,
-            urls={
-                "fasta": {"url": f"file://{Path(args.fasta).resolve()}"},
-                **(
-                    {"gff3": {"url": f"file://{Path(args.gff3).resolve()}"}}
-                    if args.gff3
-                    else {}
-                ),
-            },
-            sha256={},
-            source_checksum_verified=False,
-        )
-        update_current_pointer(release_dir.parent, handle.release_slug())
+        except ValueError as exc:
+            # An empty or non-FASTA input: refused before anything is staged.
+            print(f"error: {exc}; nothing was installed", file=sys.stderr)
+            return 2
 
-    n_features = annotation.n_features if annotation else 0
+    parts: list[str] = []
+    if genome is not None:
+        n_features = annotation.n_features if annotation else 0
+        parts.append(f"{genome.n_contigs} contigs ({genome.total_length} bp) + {n_features} features")
+    if args.protein:
+        parts.append(f"{_count_fasta_records(Path(args.protein)):,} proteins")
+    if args.cdna:
+        parts.append(f"{_count_fasta_records(Path(args.cdna)):,} cDNA sequences")
     destinations: list[str] = []
-    if args.output_dir:
+    if args.output_dir and genome is not None:
         destinations.append(str(Path(args.output_dir)))
-    if args.to_cache:
-        destinations.append(f"cache:{args.handle}")
-    print(
-        f"imported {genome.n_contigs} contigs ({genome.total_length} bp) + "
-        f"{n_features} features → {', '.join(destinations)}",
-        flush=True,
-    )
+    if handle is not None:
+        destinations.append(f"cache:{handle}")
+    print(f"imported {', '.join(parts)} → {', '.join(destinations)}", flush=True)
     return 0
 
 
@@ -5626,16 +6425,26 @@ def _cmd_reference_fetch(args: argparse.Namespace) -> int:
         )
         return 2
 
-    result = fetch_reference(
-        args.spec,
-        output_dir=args.output_dir,
-        release=args.release,
-        source=args.source,
-        timeout=args.timeout,
-        use_cache=not args.no_cache,
-        verify_source_checksums=not args.no_verify_checksums,
-        force=args.force,
-    )
+    import urllib.error
+
+    try:
+        result = fetch_reference(
+            args.spec,
+            output_dir=args.output_dir,
+            release=args.release,
+            source=args.source,
+            timeout=args.timeout,
+            use_cache=not args.no_cache,
+            verify_source_checksums=not args.no_verify_checksums,
+            force=args.force,
+        )
+    except (ValueError, LookupError, FileNotFoundError, urllib.error.URLError, TimeoutError) as exc:
+        # An unknown species, a catalog not yet downloaded, a spec no source
+        # recognises, an unreachable server: a message, not a traceback.
+        # (KeyError.__str__ is its argument's repr, hence args[0].)
+        text = exc.args[0] if isinstance(exc, KeyError) and exc.args else exc
+        print(f"error: reference fetch {args.spec!r}: {text}", file=sys.stderr)
+        return 1
     destinations: list[str] = []
     if result.cache_path is not None:
         prefix = "cache (cached)" if result.skipped_cache else "cache"
@@ -6151,10 +6960,17 @@ def _cmd_reference_link(args: argparse.Namespace) -> int:
 
     target_root = Path(args.into).expanduser().resolve()
     target_root.mkdir(parents=True, exist_ok=True)
-    sources = [release_dir / "genome", release_dir / "annotation"]
+    # Whatever the install holds: a proteome- or cDNA-only install has no
+    # genome/ or annotation/.
+    sources = [
+        release_dir / name
+        for name in ("genome", "annotation", "protein.faa", "cdna.fna")
+        if (release_dir / name).exists()
+    ]
+    if not sources:
+        print(f"error: {args.handle} at {release_dir} holds nothing to link", file=sys.stderr)
+        return 1
     for src in sources:
-        if not src.is_dir():
-            continue
         dst = target_root / src.name
         if dst.exists() or dst.is_symlink():
             if not args.force:
@@ -6517,7 +7333,7 @@ def _cmd_reference_summary(args: argparse.Namespace) -> int:
     from collections import Counter
     from pathlib import Path
 
-    from constellation.sequencing.annotation.io import load_annotation
+    from constellation.sequencing.reference.annotation_io import load_annotation
     from constellation.sequencing.reference.handle import read_meta_toml
     from constellation.sequencing.reference.io import load_genome_reference
 
@@ -6543,11 +7359,35 @@ def _cmd_reference_summary(args: argparse.Namespace) -> int:
                 continue
             print(f"{key}: {value}")
     genome_dir = root / "genome" if (root / "genome").is_dir() else root
-    genome = load_genome_reference(genome_dir)
-    print(
-        f"GenomeReference: {genome.n_contigs} contig(s), "
-        f"{genome.total_length} bp total"
+    declared = _declared_contents(root)
+    damaged = False
+    genome_declared = (
+        declared.get("has_genome", False) if declared is not None
+        else (genome_dir / "contigs.parquet").exists()
     )
+    if genome_declared:
+        try:
+            genome = load_genome_reference(genome_dir)
+            print(
+                f"GenomeReference: {genome.n_contigs} contig(s), "
+                f"{genome.total_length} bp total"
+            )
+        except Exception as exc:  # noqa: BLE001 — reported, not raised
+            damaged = True
+            print(
+                f"GenomeReference: DAMAGED — declared but unreadable ({type(exc).__name__}); "
+                "run `constellation reference validate`"
+            )
+    else:
+        print("GenomeReference: (none — a proteome- or cDNA-only install)")
+    if declared is not None:
+        for name, key, where, _digest in _REFERENCE_COMPONENTS[1:]:
+            if declared.get(key) and not (root / where).exists():
+                damaged = True
+                print(f"{where}: DAMAGED — declared in [contents] but missing")
+    for name, label in (("protein.faa", "proteins"), ("cdna.fna", "cDNA sequences")):
+        if (root / name).is_file():
+            print(f"{name}: {_count_fasta_records(root / name):,} {label}")
 
     annotation_dir = root / "annotation"
     if annotation_dir.is_dir():
@@ -6560,29 +7400,126 @@ def _cmd_reference_summary(args: argparse.Namespace) -> int:
         # would yield non-empty output.
         if "exon" in type_counts and ("mRNA" in type_counts or "transcript" in type_counts):
             print("  → TranscriptReference.from_annotation is viable")
-    else:
+    elif genome_declared:
         print("Annotation: (none — only genome was imported/fetched)")
-    return 0
+    return 1 if damaged else 0
+
+
+#: What an install can hold: its ``[contents]`` key, where it lives, and
+#: its digest key in ``[sha256]`` when it is a stored FASTA.
+_REFERENCE_COMPONENTS = (
+    ("genome", "has_genome", "genome", None),
+    ("annotation", "has_annotation", "annotation", None),
+    ("proteome", "has_proteome", "protein.faa", "stored_protein_faa"),
+    ("cdna", "has_cdna", "cdna.fna", "stored_cdna_fna"),
+)
+
+
+def _declared_contents(root: "Path") -> "dict[str, bool] | None":
+    """The install's own ``[contents]`` block, or ``None`` when it has none
+    (a bare bundle directory, or a ``meta.toml`` from before the block,
+    whose contents ``read_meta_toml`` would only infer from the disk)."""
+    import tomllib
+
+    meta_path = root / "meta.toml"
+    if not meta_path.is_file():
+        return None
+    try:
+        raw = tomllib.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError):
+        return None
+    contents = raw.get("contents")
+    return {k: bool(v) for k, v in contents.items()} if isinstance(contents, dict) else None
 
 
 def _cmd_reference_validate(args: argparse.Namespace) -> int:
-    """Load + run validate() + validate_against on a reference bundle."""
+    """Check a reference bundle against what it says it holds.
+
+    An install's ``[contents]`` is the authority: a component declared there
+    must be present and sound — the genome loads and passes its invariants,
+    the annotation's foreign keys close into the genome, each stored FASTA
+    holds records and matches the sha256 recorded when it was installed — and
+    a component it declares absent must not be there. A declared component
+    that is missing or unreadable is a damaged install, not an absent one.
+    Without a ``[contents]`` block (a bare bundle directory, an install from
+    before the block) what is on disk is checked.
+    """
+    import hashlib
+    import sys
     from pathlib import Path
 
-    from constellation.sequencing.annotation.io import load_annotation
+    from constellation.sequencing.reference.annotation_io import load_annotation
+    from constellation.sequencing.reference.handle import read_meta_toml
     from constellation.sequencing.reference.io import load_genome_reference
 
     root, _ = _resolve_reference_argument(args.ref_dir)
     root = Path(root)
-    genome_dir = root / "genome" if (root / "genome").is_dir() else root
-    genome = load_genome_reference(genome_dir)
-    print(f"  genome: {genome.n_contigs} contigs ok")
+    declared = _declared_contents(root)
+    recorded = (read_meta_toml(root) or {}).get("sha256", {})
+    failures: list[str] = []
 
-    annotation_dir = root / "annotation"
-    if annotation_dir.is_dir():
-        annotation = load_annotation(annotation_dir)
-        annotation.validate_against(genome)
-        print(f"  annotation: {annotation.n_features} features, FK closure ok")
+    def located(name: str, where: str) -> "Path | None":
+        if name == "genome":
+            if (root / "genome").is_dir():
+                return root / "genome"
+            return root if (root / "contigs.parquet").exists() else None
+        path = root / where
+        return path if path.exists() else None
+
+    genome = None
+    for name, key, where, digest_key in _REFERENCE_COMPONENTS:
+        path = located(name, where)
+        wanted = declared.get(key, False) if declared is not None else path is not None
+        if not wanted:
+            if path is not None:
+                failures.append(
+                    f"{name}: {path} is present but [contents] {key} = false"
+                )
+            else:
+                print(f"  {name}: not part of this install")
+            continue
+        if path is None:
+            failures.append(f"{name}: declared in [contents] but {root / where} is missing")
+            continue
+        try:
+            if name == "genome":
+                genome = load_genome_reference(path)
+                print(f"  genome: {genome.n_contigs} contigs ok")
+            elif name == "annotation":
+                annotation = load_annotation(path)
+                if genome is None:
+                    failures.append("annotation: no genome to check its foreign keys against")
+                    continue
+                annotation.validate_against(genome)
+                print(f"  annotation: {annotation.n_features} features, FK closure ok")
+            else:
+                n = _count_fasta_records(path)
+                if n == 0:
+                    failures.append(f"{name}: {path.name} holds no FASTA records")
+                    continue
+                want = recorded.get(digest_key)
+                if want is None:
+                    print(f"  {name}: {n:,} records (no stored digest to check; installed before 2026-12-01)")
+                    continue
+                h = hashlib.sha256()
+                with path.open("rb") as fh:
+                    for block in iter(lambda: fh.read(1 << 20), b""):
+                        h.update(block)
+                if h.hexdigest() != want:
+                    failures.append(f"{name}: {path.name} sha256 differs from the one recorded at install")
+                else:
+                    print(f"  {name}: {n:,} records, sha256 ok")
+        except Exception as exc:  # noqa: BLE001 — any load failure is damage, reported
+            failures.append(f"{name}: cannot be read ({type(exc).__name__}: {exc})")
+
+    if declared is None and genome is None and not any(
+        located(n, w) for n, _k, w, _d in _REFERENCE_COMPONENTS
+    ):
+        failures.append(f"nothing to validate at {root}")
+    for failure in failures:
+        print(f"  FAILED: {failure}", file=sys.stderr)
+    if failures:
+        return 1
     print("validation passed", flush=True)
     return 0
 

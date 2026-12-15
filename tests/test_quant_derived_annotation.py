@@ -26,8 +26,8 @@ from pathlib import Path
 
 import pyarrow as pa
 
-from constellation.sequencing.annotation.annotation import Annotation
-from constellation.sequencing.annotation.io import (
+from constellation.sequencing.reference.annotation import Annotation
+from constellation.sequencing.reference.annotation_io import (
     load_annotation,
     save_annotation,
 )

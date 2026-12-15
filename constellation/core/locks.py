@@ -1,4 +1,5 @@
-"""An exclusive lock on a file, across threads and processes.
+"""A lock on a file, across threads and processes: exclusive, or shared
+by readers.
 
 For read-modify-write of a small shared record (an experiment's manifest
 and acquisitions table, say) by several searches running at once,
@@ -33,7 +34,9 @@ class LockHeld(BlockingIOError):
 
 
 @contextmanager
-def file_lock(path: Path | str, *, wait: bool = True) -> Iterator[None]:
+def file_lock(
+    path: Path | str, *, wait: bool = True, shared: bool = False
+) -> Iterator[None]:
     """Hold an exclusive lock on ``path`` (created if missing) for the
     block. The file itself is left in place afterwards; its contents are
     never used.
@@ -41,6 +44,13 @@ def file_lock(path: Path | str, *, wait: bool = True) -> Iterator[None]:
     ``wait=False``: raise :class:`LockHeld` at once, before the block
     runs, if someone else holds it (for "one at a time, and tell the
     second one so" rather than "take turns").
+
+    ``shared=True``: a reader's lock, held by any number of readers at once
+    and by none while a writer holds it exclusively (for reading several
+    files of a record a writer replaces together). Without ``fcntl`` it is
+    exclusive. A holder of the lock must not take it again in the same
+    thread: each call opens the file anew, and two open files lock each
+    other out.
     """
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -57,7 +67,8 @@ def file_lock(path: Path | str, *, wait: bool = True) -> Iterator[None]:
     fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o644)
     try:
         try:
-            _fcntl.flock(fd, _fcntl.LOCK_EX if wait else _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+            mode = _fcntl.LOCK_SH if shared else _fcntl.LOCK_EX
+            _fcntl.flock(fd, mode if wait else mode | _fcntl.LOCK_NB)
         except BlockingIOError:
             raise LockHeld(f"{path} is held") from None
         try:

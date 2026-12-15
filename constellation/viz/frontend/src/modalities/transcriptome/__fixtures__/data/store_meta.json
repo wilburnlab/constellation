@@ -1,0 +1,46 @@
+{
+ "cluster_id": 7,
+ "columns_source": "store",
+ "consensus": "GAAACCGCCTGGGCTACAATACTGTACAATAGACTCCATACAATACCAGGTATAAGTTGANCTGAGAGACCTGGCCTTAA",
+ "evidence": null,
+ "evidence_drawn": null,
+ "haplotype_id": null,
+ "kind": "store",
+ "mismatch": [],
+ "n_absorbed_reads": 2,
+ "n_columns": 80,
+ "n_folded_reads": 1,
+ "n_reads": 9,
+ "n_sampled": 6,
+ "node_template_id": null,
+ "nodes": [
+  {
+   "haplotype_id": 0,
+   "n_reads": 9
+  }
+ ],
+ "rebuilt": null,
+ "reference": "cluster",
+ "revision": "20261207T000000Z-fixture",
+ "round": 0,
+ "rows": {
+  "arcs": 0,
+  "columns": 80,
+  "departures": 57,
+  "differences": 0,
+  "insertions": 36,
+  "reads": 9
+ },
+ "rules": {},
+ "source": "store",
+ "space": "consensus",
+ "template_id": null,
+ "verification": {
+  "detail": [],
+  "kind": "content_id",
+  "passed": true
+ },
+ "verified": true,
+ "warnings": [],
+ "wire": 2
+}

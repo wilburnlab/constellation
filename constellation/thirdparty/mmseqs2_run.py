@@ -8,6 +8,11 @@ but without the bundled-runtime fallback — mmseqs2 is a native binary,
 so resolution is just the registry's env-var → versioned-layout →
 $PATH cascade.
 
+Each mmseqs runs in a session of its own and is stopped with its parent
+(:mod:`.process`, shared with the JVM runner): an exception, Ctrl-C, or
+a SIGTERM / SIGHUP to this process stops its process group, rather than
+leaving it to run on.
+
 mmseqs2's primary entrypoint here is ``mmseqs easy-search`` — the
 one-shot search wrapper that handles indexing internally. Future
 callers may compose other subcommands (``createdb``, ``search``,
@@ -26,6 +31,7 @@ import time
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
+from constellation.thirdparty.process import launch, retire, supervised, wait_for_exit
 from constellation.thirdparty.registry import ToolNotFoundError, find
 
 
@@ -170,6 +176,147 @@ def build_easy_search_args(
     return args
 
 
+def _run_argv(
+    argv: list[str],
+    *,
+    handle,
+    mmseqs_sha: str,
+    stdout_log: Path,
+    stderr_log: Path,
+    stream_to_stderr: bool,
+    env: Mapping[str, str] | None,
+    cwd: Path | None,
+    check: bool,
+    tail_lines: int,
+) -> MmseqsResult:
+    """Run one mmseqs argv, tee'ing its output to the two logs."""
+    mmseqs_path = handle.path
+
+    stderr_tail: list[str] = []
+    stdout_tail: list[str] = []  # unused for raises but symmetric
+
+    start = time.perf_counter()
+    threads_: list[threading.Thread] = []
+    proc: subprocess.Popen[bytes] | None = None
+    returncode = -1
+    # In a session of its own, stopped with this process: SIGTERM and SIGHUP
+    # stop it as they stop a JVM (``thirdparty.process``), and an exception
+    # or Ctrl-C here stops it in the ``finally`` rather than leaving it to
+    # run on (review of PR2, 2026-12-09: it outlived its parent).
+    with supervised():
+        try:
+            proc = launch(
+                argv,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                cwd=str(cwd) if cwd is not None else None,
+                env=dict(env) if env is not None else None,
+                bufsize=0,
+            )
+            for src, log, tail in (
+                (proc.stdout, stdout_log, stdout_tail),
+                (proc.stderr, stderr_log, stderr_tail),
+            ):
+                if src is None:
+                    continue
+                t = threading.Thread(
+                    target=_stream_to_file_and_mirror,
+                    args=(
+                        src,
+                        log,
+                        sys.stderr if stream_to_stderr else None,
+                        tail,
+                        tail_lines,
+                    ),
+                    daemon=True,
+                )
+                t.start()
+                threads_.append(t)
+            wait_for_exit(proc)
+        finally:
+            # Before the joins, so nothing holding a pipe open keeps a
+            # reader thread alive.
+            if proc is not None:
+                returncode = retire(proc)
+            for t in threads_:
+                t.join()
+    elapsed = time.perf_counter() - start
+
+    result = MmseqsResult(
+        argv=argv,
+        returncode=returncode,
+        elapsed_seconds=elapsed,
+        stdout_log=stdout_log,
+        stderr_log=stderr_log,
+        mmseqs_path=mmseqs_path,
+        mmseqs_version=handle.version,
+        mmseqs_sha256=mmseqs_sha,
+    )
+
+    if check and returncode != 0:
+        raise MmseqsRunError(
+            returncode=returncode,
+            argv=argv,
+            stderr_tail="\n".join(stderr_tail),
+            stderr_log=stderr_log,
+        )
+    return result
+
+
+def run_mmseqs(
+    args: Sequence[str],
+    *,
+    log_dir: Path,
+    name: str,
+    stream_to_stderr: bool = False,
+    env: Mapping[str, str] | None = None,
+    cwd: Path | None = None,
+    check: bool = True,
+    tail_lines: int = 30,
+) -> MmseqsResult:
+    """Run ``mmseqs <args...>`` (any module: ``createdb``, ``search``,
+    ``convertalis``, ...), its output in ``log_dir/<name>.stdout.log`` and
+    ``.stderr.log``. Raises :class:`MmseqsRunError` on a non-zero exit
+    unless ``check=False``."""
+    handle = find("mmseqs2")
+    log_dir = Path(log_dir)
+    log_dir.mkdir(parents=True, exist_ok=True)
+    return _run_argv(
+        [str(handle.path), *(str(a) for a in args)],
+        handle=handle,
+        mmseqs_sha=_mmseqs_sha256(handle.path),
+        stdout_log=log_dir / f"{name}.stdout.log",
+        stderr_log=log_dir / f"{name}.stderr.log",
+        stream_to_stderr=stream_to_stderr,
+        env=env,
+        cwd=cwd,
+        check=check,
+        tail_lines=tail_lines,
+    )
+
+
+def mmseqs_identity() -> dict[str, str | None]:
+    """The resolved mmseqs: its version, path and SHA-256 (cached by path
+    and mtime).
+
+    Raises :class:`ToolNotFoundError` when the resolved binary does not
+    answer ``mmseqs version``: one that cannot run that cannot run a search
+    either, and a store keyed by no version would name no tool.
+    """
+    handle = find("mmseqs2")
+    if handle.version is None:
+        raise ToolNotFoundError(
+            f"mmseqs at {handle.path} did not answer 'mmseqs version'; "
+            "it cannot be run here"
+        )
+    return {
+        "tool": "mmseqs2",
+        "version": handle.version,
+        "path": str(handle.path),
+        "sha256": _mmseqs_sha256(handle.path),
+    }
+
+
 def run_mmseqs_search(
     *,
     query_fasta: Path,
@@ -306,76 +453,72 @@ def run_mmseqs_search(
             extra_args=extra_args,
         )
         argv: list[str] = [str(mmseqs_path), *args_tail]
-
-        stderr_tail: list[str] = []
-        stdout_tail: list[str] = []  # unused for raises but symmetric
-
-        start = time.perf_counter()
-        proc = subprocess.Popen(
+        return _run_argv(
             argv,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            cwd=str(cwd) if cwd is not None else None,
-            env=dict(env) if env is not None else None,
-            bufsize=0,
-        )
-        threads_: list[threading.Thread] = []
-        if proc.stdout is not None:
-            t_out = threading.Thread(
-                target=_stream_to_file_and_mirror,
-                args=(
-                    proc.stdout,
-                    stdout_log,
-                    sys.stderr if stream_to_stderr else None,
-                    stdout_tail,
-                    tail_lines,
-                ),
-                daemon=True,
-            )
-            t_out.start()
-            threads_.append(t_out)
-        if proc.stderr is not None:
-            t_err = threading.Thread(
-                target=_stream_to_file_and_mirror,
-                args=(
-                    proc.stderr,
-                    stderr_log,
-                    sys.stderr if stream_to_stderr else None,
-                    stderr_tail,
-                    tail_lines,
-                ),
-                daemon=True,
-            )
-            t_err.start()
-            threads_.append(t_err)
-
-        returncode = proc.wait()
-        for t in threads_:
-            t.join()
-        elapsed = time.perf_counter() - start
-
-        result = MmseqsResult(
-            argv=argv,
-            returncode=returncode,
-            elapsed_seconds=elapsed,
+            handle=handle,
+            mmseqs_sha=mmseqs_sha,
             stdout_log=stdout_log,
             stderr_log=stderr_log,
-            mmseqs_path=mmseqs_path,
-            mmseqs_version=handle.version,
-            mmseqs_sha256=mmseqs_sha,
+            stream_to_stderr=stream_to_stderr,
+            env=env,
+            cwd=cwd,
+            check=check,
+            tail_lines=tail_lines,
         )
-
-        if check and returncode != 0:
-            raise MmseqsRunError(
-                returncode=returncode,
-                argv=argv,
-                stderr_tail="\n".join(stderr_tail),
-                stderr_log=stderr_log,
-            )
-        return result
     finally:
         if scratch_ctx is not None:
             scratch_ctx.cleanup()
+
+
+def write_line_counts(
+    qdb: Path | str,
+    tdb: Path | str,
+    result: Path | str,
+    out_tsv: Path | str,
+    *,
+    log_dir: Path,
+    name: str,
+    threads: int | str = 1,
+) -> Path:
+    """Write ``out_tsv``: for every query of ``result`` (a prefilter or
+    alignment database), the number of result lines it holds, ``0`` where it
+    holds none (``result2stats --stat linecount`` then ``createtsv``).
+
+    These counts are made by mmseqs from the result database itself, not
+    from any file converted from it, so they say what a whole conversion of
+    it holds: a ``convertalis`` output that disagrees with them was cut short
+    (review of PR3a, 2026-12-13)."""
+    out_tsv = Path(out_tsv)
+    stats = out_tsv.with_suffix("")
+    th = ["--threads", str(threads)]
+    run_mmseqs(
+        ["result2stats", qdb, tdb, result, stats, "--stat", "linecount", *th],
+        log_dir=log_dir,
+        name=f"{name}_result2stats",
+    )
+    run_mmseqs(
+        ["createtsv", qdb, stats, out_tsv, *th],
+        log_dir=log_dir,
+        name=f"{name}_createtsv",
+    )
+    return out_tsv
+
+
+def read_line_counts(path: Path | str) -> dict[str, int]:
+    """A :func:`write_line_counts` table as ``{query name: lines}``; a row
+    that is not ``name<TAB>count``, or a name given twice, is a
+    ``ValueError``."""
+    out: dict[str, int] = {}
+    for line in Path(path).read_text().splitlines():
+        if not line:
+            continue
+        parts = line.split("\t")
+        if len(parts) != 2 or not parts[1].isdigit():
+            raise ValueError(f"{Path(path).name}: not a line count: {line[:200]!r}")
+        if parts[0] in out:
+            raise ValueError(f"{Path(path).name}: {parts[0]!r} counted twice")
+        out[parts[0]] = int(parts[1])
+    return out
 
 
 __all__ = [
@@ -383,5 +526,9 @@ __all__ = [
     "MmseqsResult",
     "MmseqsRunError",
     "build_easy_search_args",
+    "mmseqs_identity",
+    "read_line_counts",
+    "run_mmseqs",
     "run_mmseqs_search",
+    "write_line_counts",
 ]

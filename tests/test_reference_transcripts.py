@@ -7,7 +7,7 @@ from pathlib import Path
 import pyarrow as pa
 import pytest
 
-from constellation.sequencing.annotation.annotation import Annotation
+from constellation.sequencing.reference.annotation import Annotation
 from constellation.sequencing.readers.fastx import read_fasta_transcriptome
 from constellation.sequencing.reference.reference import GenomeReference
 from constellation.sequencing.transcripts.io import (

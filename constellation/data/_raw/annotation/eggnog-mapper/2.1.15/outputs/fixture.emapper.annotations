@@ -1,0 +1,8 @@
+## <date>
+## emapper-2.1.15
+## $PREFIX/bin/emapper.py -m diamond -i $TMP/fixture.fasta --data_dir $FIXTURES --output_dir $TMP -o fixture --cpu 1 --override
+##
+#query	seed_ortholog	evalue	score	eggNOG_OGs	max_annot_lvl	COG_category	Description	Preferred_name	GOs	EC	KEGG_ko	KEGG_Pathway	KEGG_Module	KEGG_Reaction	KEGG_rclass	BRITE	KEGG_TC	CAZy	BiGG_Reaction	PFAMs
+## 2 queries scanned
+## Total time (seconds): <seconds>
+## Rate: <rate>

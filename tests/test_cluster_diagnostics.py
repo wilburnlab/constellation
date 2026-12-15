@@ -92,7 +92,7 @@ def _membership_table(rows: list[dict]) -> pa.Table:
 def _annotation_with_genes(
     gene_specs: list[tuple[int, int, int, int]],
 ):
-    from constellation.sequencing.annotation.annotation import Annotation
+    from constellation.sequencing.reference.annotation import Annotation
     from constellation.sequencing.schemas.reference import FEATURE_TABLE
     rows = []
     for fid, cid, start, end in gene_specs:

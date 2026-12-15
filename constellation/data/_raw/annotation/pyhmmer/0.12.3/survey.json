@@ -1,0 +1,590 @@
+{
+ "tool": "pyhmmer",
+ "version": "0.12.3",
+ "hmmer": "0.12.3",
+ "pfam_release": "39.0",
+ "pfam_files_sha256": {
+  "Pfam-A.hmm.gz": "277356d1ceeba7ed3fc554bfe0ad58fdd87e52c26c1cf490cc90610dbc098f0e",
+  "Pfam-A.hmm.dat.gz": "31b1af360c8c54dcb34ce84e740b13f8c0ecc3537d36d0f8dc7b4161fe85b13c",
+  "Pfam-A.clans.tsv.gz": "69b2cfad70b4b0e201826b32d97a27bffa6f1cdf7b33d951a9e3a98fd020be20",
+  "relnotes.txt": "7e340aabd578d1d215de90e2f823ab2d713acb33acf45a1950b34d0173a8c48c"
+ },
+ "n_models": 53275,
+ "bit_cutoffs": "gathering",
+ "hmmscan": "every model per protein; Z = models, domZ = models significant for that protein",
+ "hmmsearch": "the 82 models that hit, Z pinned to 53275; domZ = significant sequences in the batch",
+ "hmmscan_fields_moved_by_batch": {
+  "q3": [],
+  "q13": []
+ },
+ "hmmsearch_fields_moved_by_batch": {
+  "q15 PF00025.28": [
+   {
+    "c_evalue": [
+     2.83246e-13,
+     5.66493e-13
+    ]
+   }
+  ],
+  "q4 PF00025.28": [
+   {
+    "c_evalue": [
+     2.83246e-13,
+     5.66493e-13
+    ]
+   }
+  ],
+  "q3 PF00036.40": [
+   {
+    "c_evalue": [
+     5.92834e-14,
+     1.18567e-13
+    ]
+   },
+   {
+    "c_evalue": [
+     5.78674e-13,
+     1.15735e-12
+    ]
+   },
+   {
+    "c_evalue": [
+     2.30651e-14,
+     4.61303e-14
+    ]
+   },
+   {
+    "c_evalue": [
+     1.70542e-14,
+     3.41084e-14
+    ]
+   }
+  ],
+  "q13 PF00036.40": [
+   {
+    "c_evalue": [
+     1.70268e-12,
+     3.40536e-12
+    ]
+   },
+   {
+    "c_evalue": [
+     5.78674e-13,
+     1.15735e-12
+    ]
+   },
+   {
+    "c_evalue": [
+     2.30651e-14,
+     4.61303e-14
+    ]
+   },
+   {
+    "c_evalue": [
+     1.70542e-14,
+     3.41084e-14
+    ]
+   }
+  ],
+  "q3 PF13202.14": [
+   {
+    "c_evalue": [
+     1.26566e-10,
+     2.53132e-10
+    ]
+   },
+   {
+    "c_evalue": [
+     3.08046e-09,
+     6.16093e-09
+    ]
+   },
+   {
+    "c_evalue": [
+     2.14857e-11,
+     4.29714e-11
+    ]
+   },
+   {
+    "c_evalue": [
+     8.23068e-09,
+     1.64614e-08
+    ]
+   }
+  ],
+  "q13 PF13202.14": [
+   {
+    "c_evalue": [
+     6.36143e-09,
+     1.27229e-08
+    ]
+   },
+   {
+    "c_evalue": [
+     3.08046e-09,
+     6.16093e-09
+    ]
+   },
+   {
+    "c_evalue": [
+     2.14857e-11,
+     4.29714e-11
+    ]
+   },
+   {
+    "c_evalue": [
+     8.23068e-09,
+     1.64614e-08
+    ]
+   }
+  ],
+  "q3 PF13405.14": [
+   {
+    "c_evalue": [
+     7.7784e-14,
+     1.55568e-13
+    ]
+   },
+   {
+    "c_evalue": [
+     8.41107e-15,
+     1.68221e-14
+    ]
+   }
+  ],
+  "q13 PF13405.14": [
+   {
+    "c_evalue": [
+     4.24705e-12,
+     8.4941e-12
+    ]
+   },
+   {
+    "c_evalue": [
+     8.41107e-15,
+     1.68221e-14
+    ]
+   }
+  ],
+  "q3 PF13499.14": [
+   {
+    "c_evalue": [
+     1.11884e-21,
+     2.23768e-21
+    ]
+   },
+   {
+    "c_evalue": [
+     4.1967e-27,
+     8.39339e-27
+    ]
+   }
+  ],
+  "q13 PF13499.14": [
+   {
+    "c_evalue": [
+     1.42455e-20,
+     2.84911e-20
+    ]
+   },
+   {
+    "c_evalue": [
+     4.1967e-27,
+     8.39339e-27
+    ]
+   }
+  ],
+  "q3 PF13833.13": [
+   {
+    "c_evalue": [
+     2.88146e-13,
+     5.76293e-13
+    ]
+   },
+   {
+    "c_evalue": [
+     1.55055e-09,
+     3.10111e-09
+    ]
+   },
+   {
+    "c_evalue": [
+     1.66901e-19,
+     3.33802e-19
+    ]
+   }
+  ],
+  "q13 PF13833.13": [
+   {
+    "c_evalue": [
+     1.08572e-14,
+     2.17144e-14
+    ]
+   },
+   {
+    "c_evalue": [
+     4.38973e-09,
+     8.77946e-09
+    ]
+   },
+   {
+    "c_evalue": [
+     7.98434e-20,
+     1.59687e-19
+    ]
+   }
+  ],
+  "q3 PF14658.13": [
+   {
+    "c_evalue": [
+     7.47093e-15,
+     1.49419e-14
+    ]
+   }
+  ],
+  "q13 PF14658.13": [
+   {
+    "c_evalue": [
+     1.27969e-13,
+     2.55939e-13
+    ]
+   }
+  ],
+  "q15 PF00009.34": [
+   {
+    "c_evalue": [
+     1.45739e-11,
+     2.91479e-11
+    ]
+   }
+  ],
+  "q4 PF00009.34": [
+   {
+    "c_evalue": [
+     1.45739e-11,
+     2.91479e-11
+    ]
+   }
+  ],
+  "q0 PF00049.24": [
+   {
+    "c_evalue": [
+     8.19804e-36,
+     1.63961e-35
+    ]
+   }
+  ],
+  "q14 PF00049.24": [
+   {
+    "c_evalue": [
+     8.44565e-36,
+     1.68913e-35
+    ]
+   }
+  ],
+  "q15 PF01926.31": [
+   {
+    "c_evalue": [
+     2.53187e-10,
+     5.06374e-10
+    ]
+   }
+  ],
+  "q4 PF01926.31": [
+   {
+    "c_evalue": [
+     2.53187e-10,
+     5.06374e-10
+    ]
+   }
+  ],
+  "q5 PF00841.27": [
+   {
+    "c_evalue": [
+     3.44673e-36,
+     6.89346e-36
+    ]
+   }
+  ],
+  "q9 PF00841.27": [
+   {
+    "c_evalue": [
+     3.44673e-36,
+     6.89346e-36
+    ]
+   }
+  ],
+  "q15 PF00071.30": [
+   {
+    "c_evalue": [
+     3.65431e-65,
+     7.30863e-65
+    ]
+   }
+  ],
+  "q4 PF00071.30": [
+   {
+    "c_evalue": [
+     3.65431e-65,
+     7.30863e-65
+    ]
+   }
+  ],
+  "q15 PF08477.20": [
+   {
+    "c_evalue": [
+     2.48363e-26,
+     4.96726e-26
+    ]
+   }
+  ],
+  "q4 PF08477.20": [
+   {
+    "c_evalue": [
+     2.48363e-26,
+     4.96726e-26
+    ]
+   }
+  ]
+ },
+ "fixture_sha256": "6894b3b50a5919b3d0a5c80fa792cd2f2a65186eea04f67994399b59864b3fb6",
+ "proteins": {
+  "q0": {
+   "header": "uniprot:P01326 INS2_MOUSE signal peptide (insulin-2)",
+   "length": 110,
+   "digitized": "same",
+   "models": [
+    "PF00049.24"
+   ],
+   "domZ": 1.0
+  },
+  "q1": {
+   "header": "uniprot:P07724 ALBU_MOUSE signal peptide and propeptide (albumin)",
+   "length": 608,
+   "digitized": "same",
+   "models": [
+    "PF00273.27",
+    "PF09164.17"
+   ],
+   "domZ": 2.0
+  },
+  "q2": {
+   "header": "uniprot:P15409 OPSD_MOUSE seven transmembrane helices (rhodopsin)",
+   "length": 348,
+   "digitized": "same",
+   "models": [
+    "PF00001.28",
+    "PF10413.16",
+    "PF10323.16",
+    "PF10324.16",
+    "PF10320.16"
+   ],
+   "domZ": 5.0
+  },
+  "q3": {
+   "header": "uniprot:P0DP26 CALM1_MOUSE EF-hand domains (calmodulin-1)",
+   "length": 149,
+   "digitized": "same",
+   "models": [
+    "PF00036.40",
+    "PF13499.14",
+    "PF13833.13",
+    "PF13405.14",
+    "PF13202.14",
+    "PF21008.5",
+    "PF14658.13",
+    "PF23564.3",
+    "PF12763.14",
+    "PF29176.2",
+    "PF24548.3",
+    "PF10591.16",
+    "PF08976.18",
+    "PF22592.4",
+    "PF00404.26"
+   ],
+   "domZ": 15.0
+  },
+  "q4": {
+   "header": "uniprot:Q61411 RASH_MOUSE small GTPase domain (HRas)",
+   "length": 189,
+   "digitized": "same",
+   "models": [
+    "PF00071.30",
+    "PF08477.20",
+    "PF00025.28",
+    "PF00009.34",
+    "PF01926.31"
+   ],
+   "domZ": 5.0
+  },
+  "q5": {
+   "header": "uniprot:P07978 PRM2_MOUSE disordered, arginine-rich (protamine-2)",
+   "length": 107,
+   "digitized": "same",
+   "models": [
+    "PF00841.27"
+   ],
+   "domZ": 1.0
+  },
+  "q6": {
+   "header": "uniprot:P02340 P53_MOUSE disordered termini around a DNA-binding domain (p53)",
+   "length": 390,
+   "digitized": "same",
+   "models": [
+    "PF00870.25",
+    "PF07710.17",
+    "PF08563.18"
+   ],
+   "domZ": 3.0
+  },
+  "q7": {
+   "header": "uniprot:O55042 SYUA_MOUSE intrinsically disordered (alpha-synuclein)",
+   "length": 140,
+   "digitized": "same",
+   "models": [
+    "PF01387.24"
+   ],
+   "domZ": 1.0
+  },
+  "q8": {
+   "header": "uniprot:P11352 GPX1_MOUSE selenocysteine U (glutathione peroxidase 1)",
+   "length": 201,
+   "digitized": "same",
+   "models": [
+    "PF00255.26"
+   ],
+   "domZ": 1.0
+  },
+  "q9": {
+   "header": "em_261116:1172 most reads of a cluster with a protein, 50149 reads, 107 aa",
+   "length": 107,
+   "digitized": "same",
+   "models": [
+    "PF00841.27"
+   ],
+   "domZ": 1.0
+  },
+  "q10": {
+   "header": "em_261116:200 second most reads of a cluster with a protein, 46685 reads, 305 aa",
+   "length": 305,
+   "digitized": "same",
+   "models": [
+    "PF00240.30",
+    "PF11976.16",
+    "PF14560.14",
+    "PF10790.17",
+    "PF13881.14",
+    "PF18396.9",
+    "PF10302.17",
+    "PF18037.9",
+    "PF21403.6",
+    "PF27055.3",
+    "PF21989.4",
+    "PF31699.1",
+    "PF38380.1",
+    "PF50971.1",
+    "PF42146.1",
+    "PF26390.2",
+    "PF23326.3",
+    "PF20170.6",
+    "PF18036.10",
+    "PF13860.14",
+    "PF20147.7"
+   ],
+   "domZ": 21.0
+  },
+  "q11": {
+   "header": "em_261116:1529817 longest protein, 4 reads, 2671 aa",
+   "length": 2671,
+   "digitized": "same",
+   "models": [
+    "PF25801.3",
+    "PF23271.3",
+    "PF26715.2",
+    "PF24987.3",
+    "PF02985.30",
+    "PF13513.14",
+    "PF24993.3",
+    "PF24714.3",
+    "PF24984.3",
+    "PF13646.14",
+    "PF25786.2",
+    "PF24492.3",
+    "PF23227.3",
+    "PF25757.3",
+    "PF25780.3",
+    "PF12348.16",
+    "PF12755.14",
+    "PF12717.15",
+    "PF33180.1",
+    "PF22958.4",
+    "PF20926.5",
+    "PF25782.4",
+    "PF08064.20",
+    "PF11865.16",
+    "PF12054.15",
+    "PF20416.6",
+    "PF10274.16"
+   ],
+   "domZ": 27.0
+  },
+  "q12": {
+   "header": "em_261116:535 shortest protein, 1 reads, 30 aa",
+   "length": 30,
+   "digitized": "same",
+   "models": [],
+   "domZ": 0.0
+  },
+  "q13": {
+   "header": "edge:x calmodulin-1 with X at position 20",
+   "length": 149,
+   "digitized": "same",
+   "models": [
+    "PF00036.40",
+    "PF13499.14",
+    "PF13833.13",
+    "PF13405.14",
+    "PF13202.14",
+    "PF14658.13",
+    "PF21008.5",
+    "PF23564.3",
+    "PF12763.14",
+    "PF29176.2",
+    "PF10591.16",
+    "PF08976.18",
+    "PF00404.26"
+   ],
+   "domZ": 13.0
+  },
+  "q14": {
+   "header": "edge:terminal_stop insulin-2 ending in *",
+   "length": 111,
+   "digitized": "same",
+   "models": [
+    "PF00049.24"
+   ],
+   "domZ": 1.0
+  },
+  "q15": {
+   "header": "edge:lowercase HRas in lower case",
+   "length": 189,
+   "digitized": "same",
+   "models": [
+    "PF00071.30",
+    "PF08477.20",
+    "PF00025.28",
+    "PF00009.34",
+    "PF01926.31"
+   ],
+   "domZ": 5.0
+  },
+  "q16": {
+   "header": "edge:length1 a single M",
+   "length": 1,
+   "digitized": "same",
+   "models": [],
+   "domZ": 0.0
+  }
+ },
+ "platform": "Linux-6.18.58.1-microsoft-standard-WSL2-x86_64-with-glibc2.43"
+}

@@ -30,8 +30,10 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Iterable
+import os
+from collections.abc import Callable, Iterable
 from pathlib import Path
+from typing import Any
 
 SUCCESS_MARKER = "_SUCCESS"
 
@@ -75,6 +77,38 @@ def file_sha256(path: Path | str) -> str:
     return h.hexdigest()
 
 
+def write_json(path: Path | str, obj: Any, **dumps: Any) -> Path:
+    """Write ``obj`` as JSON at ``path`` in one rename: a temporary file
+    beside it, flushed to disk, then ``os.replace``. A reader sees the old
+    record or the new one, never part of either, which is what a stamp or a
+    completion record needs (one cut short by a kill had blocked every later
+    ``--resume`` of the transcriptome atlas). ``dumps`` go to ``json.dump``
+    (``default=str``, ``indent``, ``sort_keys``)."""
+    path = Path(path)
+    tmp = path.with_name(f"{path.name}.tmp-{os.getpid()}")
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(obj, fh, **dumps)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+    return path
+
+
+def read_json(path: Path | str) -> Any | None:
+    """The JSON record at ``path``, or None when there is none or it cannot
+    be read (cut short, or not JSON): a record that cannot be read is no
+    record, and what it would have vouched for is made again."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return None
+
+
 def recorded_key(stage_dir: Path | str) -> str | None:
     """The key a finished stage recorded: ``None`` when the stage has no
     marker, ``""`` when it has one that carries no key."""
@@ -110,13 +144,75 @@ def mark_done(stage_dir: Path | str, key: str | None = None) -> None:
     (directory / SUCCESS_MARKER).write_text("" if key is None else key)
 
 
+class StageConflict(RuntimeError):
+    """``stamped_build`` found a finished directory made with another key."""
+
+
+def stamped_build(
+    final_dir: Path | str,
+    key: str,
+    build: Callable[[Path], None],
+) -> Path:
+    """``final_dir`` built by ``build(tmp)`` exactly once for ``key``.
+
+    The build runs into a fresh sibling ``.<name>.building-<random>/``;
+    when it returns, the directory is stamped (``mark_done(tmp, key)``),
+    fsynced and renamed to ``final_dir`` in one step, so ``final_dir``
+    either does not exist or is whole. All of it happens under a lock
+    beside it (``.<name>.lock``), so two builders of one directory take
+    turns and the second finds the first's.
+
+    A ``final_dir`` already done with ``key`` is returned untouched. One
+    done with another key, or without a marker, raises
+    :class:`StageConflict`: nothing here removes a directory it did not
+    just make. A build that raises leaves its temporary directory behind,
+    named for what it was, and the error propagates; it never becomes
+    ``final_dir``.
+    """
+    from constellation.core.locks import file_lock
+
+    final_dir = Path(final_dir)
+    parent = final_dir.parent
+    parent.mkdir(parents=True, exist_ok=True)
+    with file_lock(parent / f".{final_dir.name}.lock"):
+        if final_dir.exists():
+            if is_done(final_dir, key):
+                return final_dir
+            have = recorded_key(final_dir)
+            raise StageConflict(
+                f"{final_dir} exists and was not made with key {key} "
+                f"(it records {'no marker' if have is None else repr(have)})"
+            )
+        tmp = parent / f".{final_dir.name}.building-{os.urandom(4).hex()}"
+        tmp.mkdir()
+        build(tmp)
+        mark_done(tmp, key)
+        for path in (tmp / SUCCESS_MARKER, tmp):
+            fd = os.open(path, os.O_RDONLY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        os.rename(tmp, final_dir)
+        fd = os.open(parent, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    return final_dir
+
+
 __all__ = [
     "SUCCESS_MARKER",
+    "StageConflict",
     "file_sha256",
     "input_identity",
     "invalidate",
     "is_done",
     "mark_done",
+    "read_json",
     "recorded_key",
     "stage_key",
+    "stamped_build",
+    "write_json",
 ]

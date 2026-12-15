@@ -86,4 +86,6 @@ dependencies:
     # `sequencing` extra pulls in pysam, edlib, parasail, pod5 (all
     # PyPI manylinux wheels — no source build, fast on cluster nodes
     # without a C++ toolchain).
-    - -e .[dev,sequencing]
+    # The annotation engine's in-process annotators: pyhmmer (`pfam`)
+    # and metapredict (`disorder`); the `annotation` extra.
+    - -e .[dev,sequencing,annotation]

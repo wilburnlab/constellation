@@ -57,9 +57,11 @@ from constellation.sequencing.transcriptome.cluster.denovo.em import refine as r
 from constellation.sequencing.transcriptome.cluster.denovo.em.assign import (
     EM_ASSIGNMENT_TABLE,
     run_em_estep,
+    runner_up_measured,
 )
 from constellation.sequencing.transcriptome.cluster.denovo.em.corpus import (
     ReadStore,
+    chunked_take,
     write_corpus,
 )
 from constellation.sequencing.transcriptome.cluster.denovo.em.fold import fold_orfs
@@ -70,6 +72,8 @@ from constellation.sequencing.transcriptome.cluster.denovo.em.graph import (
 from constellation.sequencing.transcriptome.cluster.denovo.em.outputs import (
     CLUSTER_EDGES,
     build_cluster_tables,
+    cluster_node_table,
+    write_cluster_nodes,
     write_cluster_edges,
     write_em_manifest,
     write_em_outputs,
@@ -78,15 +82,33 @@ from constellation.sequencing.transcriptome.cluster.denovo.em.mstep_pool import 
     NODE_MEMBERSHIP_TABLE,
     REFINED_NODE_TABLE,
     MStepParams,
+    UnknownMStepFields,
     in_membership_order,
     in_node_order,
     iter_unit_batches,
+    mstep_output_keys,
+    mstep_params_from_record,
     mstep_worker,
     plan_mstep_units,
     sort_assignments_by_template,
 )
+from constellation.sequencing.transcriptome.cluster.denovo.em.evidence import (
+    MSTEP_TEMPLATE_TABLE,
+    STATUS_FALLBACK_POOLED,
+    STATUS_FALLBACK_TEMPLATE,
+    STATUSES,
+)
 from constellation.sequencing.transcriptome.cluster.denovo.em.rebuild import (
+    extent_refusals,
     rebuild_survivors,
+)
+from constellation.sequencing.transcriptome.cluster.denovo.em.round_io import (
+    FINAL_PARAMS,
+    read_round_membership,
+    read_round_nodes,
+)
+from constellation.sequencing.transcriptome.cluster.denovo.em.scheduler import (
+    DEFAULT_END_TOLERANCE,
 )
 from constellation.sequencing.transcriptome.cluster.denovo.em.seed import (
     extract_seed_orfs,
@@ -97,6 +119,7 @@ from constellation.sequencing.transcriptome.cluster.denovo.em.seed_kmer import (
     DEFAULT_SEED_IDENTITY,
     DEFAULT_SEED_MAX_3P,
     DEFAULT_SEED_MAX_5P,
+    ChainedClusterError,
     seed_by_kmer_clustering,
 )
 from constellation.sequencing.transcriptome.cluster.denovo.em.templates import (
@@ -119,6 +142,15 @@ class EmParams:
     stop_frac_changed: float = 0.005
     # The pool (A1) — a correctness parameter, not a cost one.
     p_floor: float = 0.97
+    #: How far (nt) each end of a read may lie from its template's end for
+    #: the read to join it (`scheduler.extent_ok`; PI, 2026-11-20: the EM
+    #: removes sequencing error only, and a molecule of another extent is a
+    #: relation between templates, answered after clustering). The same
+    #: value bounds the kmer seeder's overhangs, the final rebuild and,
+    #: unless set apart, the graph's `equivalent` relation. ``None`` turns
+    #: the rule off (as before 2026-11-20); node ends are a separate setting,
+    #: ``MStepParams.node_extent`` ("median" unless set to "union").
+    end_tolerance: int | None = DEFAULT_END_TOLERANCE
     minimap2_n: int = 500
     index_batch_size: str = "16G"
     # The E-step's base aligner. "minimap2" is the single pass (`-c` on every
@@ -183,6 +215,14 @@ class EmParams:
     #: Let templates separated by the same split merge again. Off: that is the
     #: split/merge limit cycle (51.6% of the old merge's pairs).
     merge_siblings: bool = False
+    #: Which kin the split-origin guard lets through (`graph.KIN_EXEMPT`):
+    #: "same" (2026-11-24) — equivalent with no edits — or "identical",
+    #: byte-identical only, the rule before.
+    merge_kin_exempt: str = "same"
+    #: End the final stage on a sameness fold that changes no consensus
+    #: (`_fold_same_final`): after the rebuild, clusters that are now the
+    #: same are joined into the deepest, its consensus kept. On (2026-11-24).
+    final_fold_same: bool = True
     #: Merge only after rounds >= this (1 = every round).
     merge_from_round: int = 1
     # Round 2+ ranking (A3).
@@ -215,8 +255,9 @@ class EmParams:
     minimizers_per_seq: int | None = 50
     # kmer seeding only — the read-level gate and grouping.
     seed_identity: float = DEFAULT_SEED_IDENTITY
-    seed_max_5p_overhang: int = DEFAULT_SEED_MAX_5P
-    seed_max_3p_overhang: int = DEFAULT_SEED_MAX_3P
+    #: ``None``: the end tolerance (or, with it off, 5' unbounded / 3' 100).
+    seed_max_5p_overhang: int | None = None
+    seed_max_3p_overhang: int | None = None
     seed_grouping: str = "components"
     min_shared: int = 2
     diag_span_max: int = 20
@@ -228,8 +269,41 @@ class EmParams:
     mstep_workers: int = 0
     units_per_worker: int = 16
     mstep: MStepParams = field(default_factory=MStepParams)
+    #: What the M-step keeps beyond its nodes (em/evidence.py). The per-
+    #: template record and disagreement statistics are always written;
+    #: "compact" adds candidate columns, significant covariance edges with
+    #: their 2x2 counts, and per-read margins of split templates. Report-
+    #: only: it changes no node, so it is not a resume commitment.
+    mstep_evidence: Literal["compact", "none"] = "compact"
+    #: The `--split-profile` the M-step's split-evidence fields were resolved
+    #: from (`em.profiles`), for the record. Resume compares the resolved
+    #: fields, never this name.
+    split_profile: str | None = None
 
     def __post_init__(self) -> None:
+        if self.end_tolerance is not None and (
+            isinstance(self.end_tolerance, bool)
+            or not isinstance(self.end_tolerance, int)
+            or self.end_tolerance < 0
+        ):
+            raise ValueError(
+                f"end_tolerance must be an int >= 0 or None, got {self.end_tolerance!r}"
+            )
+        for name, fallback in (
+            ("seed_max_5p_overhang", DEFAULT_SEED_MAX_5P),
+            ("seed_max_3p_overhang", DEFAULT_SEED_MAX_3P),
+        ):
+            if getattr(self, name) is None:
+                object.__setattr__(
+                    self,
+                    name,
+                    int(self.end_tolerance) if self.end_tolerance is not None else fallback,
+                )
+        if self.mstep_evidence not in ("compact", "none"):
+            raise ValueError(
+                f"mstep_evidence must be 'compact' or 'none', got "
+                f"{self.mstep_evidence!r}"
+            )
         if self.estep_aligner not in ("minimap2", "edlib", "native"):
             raise ValueError(f"unknown estep_aligner {self.estep_aligner!r}")
         if self.estep_shortlist_k < 1:
@@ -298,6 +372,26 @@ class EmParams:
                         f"{f.name} has no effect under template_graph='off': "
                         f"there is no graph for it to define `mergeable` on"
                     )
+        # One tolerance: the graph's `equivalent` relation follows the end
+        # tolerance unless its own was set —
+        # resolved before the merge tolerances are checked against it.
+        default_graph = GraphParams()
+        if (
+            self.end_tolerance is not None
+            and self.template_graph != "off"
+            and self.graph.tol_5p == default_graph.tol_5p
+            and self.graph.tol_3p == default_graph.tol_3p
+            and int(self.end_tolerance) != default_graph.tol_5p
+        ):
+            object.__setattr__(
+                self,
+                "graph",
+                dataclasses.replace(
+                    self.graph,
+                    tol_5p=int(self.end_tolerance),
+                    tol_3p=int(self.end_tolerance),
+                ),
+            )
         for name, limit in (
             ("merge_tol_5p", self.graph.tol_5p),
             ("merge_tol_3p", self.graph.tol_3p),
@@ -349,6 +443,47 @@ class EmParams:
                 "graph",
                 dataclasses.replace(self.graph, min_budget=int(self.merge_max_edits)),
             )
+        # What the M-step folds as "the same" is what the merge would treat
+        # as the same: the merge's end tolerances (the graph's unless
+        # narrowed), capped for short templates as the graph caps them.
+        pred = self.merge_predicate()
+        same = {
+            "same_tol_5p": int(pred.tol_5p),
+            "same_tol_3p": int(pred.tol_3p),
+            "same_short_tol_div": int(self.graph.short_tol_div),
+        }
+        if any(getattr(self.mstep, k) != v for k, v in same.items()):
+            object.__setattr__(self, "mstep", dataclasses.replace(self.mstep, **same))
+        if self.split_profile is not None:
+            from constellation.sequencing.transcriptome.cluster.denovo.em.profiles import (
+                SPLIT_PROFILE_NAMES,
+            )
+
+            if self.split_profile not in SPLIT_PROFILE_NAMES:
+                raise ValueError(
+                    f"split_profile must be one of {SPLIT_PROFILE_NAMES}, "
+                    f"got {self.split_profile!r}"
+                )
+        # A split on one site must not be undone by the next E-step. Round 2+
+        # lets a template `support_ratio` times better supported take a read
+        # inside the near-tie window, and a homopolymer site is worth less
+        # than that window. A minor share above 1/(1 + support_ratio) keeps
+        # the major child's support below the ratio, so the escape cannot
+        # fire between the two children (review finding 11).
+        floor = 1.0 / (1.0 + float(self.support_ratio))
+        for name, on in (
+            ("single_site_min_frac", self.mstep.single_site_min_frac > 0),
+            ("sample_split_min_frac", self.mstep.sample_splits),
+        ):
+            frac = float(getattr(self.mstep, name))
+            if on and frac <= floor:
+                raise ValueError(
+                    f"{name} {frac:g} is at or below 1/(1 + support_ratio) = "
+                    f"{floor:.4g}: the E-step's abundance escape (--support-ratio "
+                    f"{self.support_ratio:g}) would hand the minor child's reads "
+                    f"back to the major one, which the next M-step splits "
+                    f"again. Raise the fraction, or raise --support-ratio."
+                )
 
     def round1_rule(self) -> str:
         """The seeder's round-1 ranking rule (`scheduler.ROUND1_RULES`).
@@ -371,6 +506,7 @@ class EmParams:
             ),
             min_reads=int(self.merge_min_reads),
             merge_siblings=bool(self.merge_siblings),
+            kin_exempt=str(self.merge_kin_exempt),
         )
 
     def merges_after(self, r: int) -> bool:
@@ -390,6 +526,9 @@ class RoundResult:
     n_nodes: int
     churn: dict[str, float]
     seconds: dict[str, float]
+    #: What the M-step wrote: ``n_units`` (which of ``mstep/<key>/`` shards
+    #: are this round's — see :mod:`.round_io`) and ``n_membership_rows``.
+    mstep: dict[str, Any] = field(default_factory=dict)
 
 
 def run_em(
@@ -441,6 +580,30 @@ def _loop(corpus, reads, output_dir, demux_dir, params, resume, report, log) -> 
         _check_seed_stamp(output_dir / "seed", params, log)
     _check_estep_stamp(rounds_dir, params, resume)
     _check_merge_state(rounds_dir, params, resume)
+    # A finalize-only resume (--rounds 0) runs no round's M-step: the final
+    # stage runs under the invoking command and records it
+    # (final_params.json), as designed.
+    _check_mstep_state(rounds_dir, params, resume and params.rounds > 0)
+
+    if resume and params.rounds == 0:
+        # Finalize only: every round the run owes is done, the final stage
+        # (graph, merge, rebuild, outputs) is not — it died or raised. Run that
+        # stage from the last finished round exactly as the loop would have
+        # after it. `_resume_point` would instead refine that round into a
+        # successor nobody asked for (and write its lineage), and the empty
+        # loop then wrote no clusters at all.
+        state = _last_round_state(rounds_dir)
+        if state is None:
+            raise ValueError(
+                "--resume --rounds 0 finalizes a run from its last finished "
+                f"round, and {rounds_dir} has none"
+            )
+        history, last, final_nodes, final_assignments, final_membership = state
+        log(f"finalizing from round {last.round_index} (--resume --rounds 0)")
+        return _finish(
+            corpus, reads, output_dir, demux_dir, params, report, log, rounds_dir,
+            history, [last], final_nodes, final_assignments, final_membership,
+        )
 
     # The native E-step's read sketch: once per run, in the parent, before
     # any pool has forked — the sketch is torch and a forked child must
@@ -459,7 +622,7 @@ def _loop(corpus, reads, output_dir, demux_dir, params, resume, report, log) -> 
         )
 
     start, templates_table, prev_assignments, history = _resume_point(
-        rounds_dir, resume, log, params
+        rounds_dir, resume, log, params, reads=reads
     )
 
     if templates_table is None:
@@ -478,9 +641,14 @@ def _loop(corpus, reads, output_dir, demux_dir, params, resume, report, log) -> 
     final_nodes: pa.Table | None = None
     final_assignments: pa.Table | None = None
     final_membership: pa.Table | None = None
+    params_record = _round_params_record(params, _cached_corpus_digest(corpus))
     for r in range(start, start + params.rounds):
         rd = rounds_dir / f"r{r:02d}"
         rd.mkdir(parents=True, exist_ok=True)
+        # Before any work: what this round is about to be produced under,
+        # readable while it runs and after it dies (manifest.json is written
+        # only at the end of a run, and only for the last invocation).
+        _write_json(rd / ROUND_PARAMS, params_record)
         t0 = time.time()
 
         tdir = rd / "templates"
@@ -524,7 +692,7 @@ def _loop(corpus, reads, output_dir, demux_dir, params, resume, report, log) -> 
             # be complete and was not.
             refined = (
                 None if (last_round or converged)
-                else _refine_and_merge(rd, nodes, store, r, params, log)
+                else _refine_and_merge(rd, nodes, store, r, params, log, reads=reads)
             )
             if refined is not None:
                 _write_lineage(rd, refined.lineage)
@@ -548,9 +716,61 @@ def _loop(corpus, reads, output_dir, demux_dir, params, resume, report, log) -> 
         finally:
             store.close()
 
+    return _finish(
+        corpus, reads, output_dir, demux_dir, params, report, log, rounds_dir,
+        history, results, final_nodes, final_assignments, final_membership,
+    )
+
+
+def _last_round_state(rounds_dir: Path):
+    """``(history, last, nodes, assignments, membership)`` of the last round
+    with a ``_SUCCESS``, read back as the loop holds them after that round;
+    ``None`` if no round finished. ``history`` is every earlier round."""
+    if not rounds_dir.exists():
+        return None
+    done = sorted(
+        int(d.name[1:])
+        for d in rounds_dir.glob("r*")
+        if d.name[1:].isdigit() and (d / _SUCCESS).exists()
+    )
+    if not done:
+        return None
+    history = _read_history(rounds_dir, done)
+    if not history or history[-1].round_index != done[-1]:
+        return None
+    rd = rounds_dir / f"r{done[-1]:02d}"
+    return (
+        history[:-1],
+        history[-1],
+        read_round_nodes(rd),
+        _read_assignments(rd / "assignments"),
+        read_round_membership(rd),
+    )
+
+
+def _finish(
+    corpus, reads, output_dir, demux_dir, params, report, log, rounds_dir,
+    history, results, final_nodes, final_assignments, final_membership,
+) -> list[RoundResult]:
+    """The final stage — graph, merge, rebuild, outputs, manifest, report.
+
+    After the loop's last round, or on its own for a run whose rounds all
+    finished but whose final stage did not (``--resume --rounds 0``,
+    :func:`_last_round_state`). ``results[-1]`` is the last round.
+    """
     _write_summary(output_dir, history + results)
     if final_nodes is not None and final_assignments is not None:
         final_rd = rounds_dir / f"r{results[-1].round_index:02d}"
+        # Before any work, as each round's own params.json: what the final
+        # merge and rebuild run under. `--resume --rounds 0` finalizes under
+        # the invoking command's parameters, which need not be the last
+        # round's, and a rebuilt survivor replayed under the round's would
+        # re-create other evidence and still verify (a member cap of 10 at
+        # finalization replayed with all 34 reads).
+        _write_json(
+            final_rd / FINAL_PARAMS,
+            _round_params_record(params, _cached_corpus_digest(corpus)),
+        )
         final_nodes, final_membership, final = _final_graph_and_merge(
             final_rd,
             final_nodes,
@@ -568,6 +788,29 @@ def _loop(corpus, reads, output_dir, demux_dir, params, resume, report, log) -> 
             identity_threshold=params.p_floor,
         )
         paths = write_em_outputs(output_dir, clusters, membership, sample_id)
+        merged_path = final_rd / "merged_final.parquet"
+        paths["cluster_nodes"] = write_cluster_nodes(
+            output_dir,
+            cluster_node_table(
+                final_nodes,
+                round_index=results[-1].round_index,
+                keep_rows=final.get("keep_rows"),
+                rebuilt_rows=final.get("rebuilt_rows"),
+                # Only this run's: a graph that was off or failed writes no
+                # merged_final, and one from an earlier invocation may sit there.
+                merged=(
+                    pq.read_table(merged_path)
+                    if final.get("merge_applied") and merged_path.exists()
+                    else None
+                ),
+                folded=(
+                    pq.read_table(final_rd / FOLDED_FINAL)
+                    if final.get("same_fold") == "ok"
+                    and (final_rd / FOLDED_FINAL).exists()
+                    else None
+                ),
+            ),
+        )
         counts = _cluster_edges(
             output_dir, final, clusters, paths, log, rd=final_rd, params=params
         )
@@ -582,7 +825,9 @@ def _loop(corpus, reads, output_dir, demux_dir, params, resume, report, log) -> 
             stages={
                 "n_input_reads": int(corpus.stats.get("n_input", corpus.n_reads)),
                 "n_reads": int(corpus.n_reads),
-                "n_rounds": len(results),
+                # The run's rounds, not this invocation's: a resumed run
+                # used to report only the rounds it ran itself.
+                "n_rounds": len(history) + len(results),
                 "n_clusters": int(clusters.num_rows),
                 "n_membership_rows": int(membership.num_rows),
                 "converged": bool(
@@ -643,6 +888,7 @@ def _one_round(
             round1_rule=params.round1_rule(),
             near_tie_z=params.near_tie_z,
             error_rate=params.read_error_rate,
+            end_tolerance=params.end_tolerance,
         )
     else:
         estep_stats = run_em_estep(
@@ -662,20 +908,27 @@ def _one_round(
             near_tie_z=params.near_tie_z,
             error_rate=params.read_error_rate,
             round1_rule=params.round1_rule(),
+            end_tolerance=params.end_tolerance,
             progress=log,
             **_estep_aligner_kwargs(params, rd, corpus),
         )
     t_estep = time.time() - t0
     _warn_on_saturation(estep_stats, params, log)
+    # Whether a null runner-up means "no rival" or "never looked": the lazy
+    # round-1 walk stops at its first admitted template.
+    estep_stats["runner_up_measured"] = runner_up_measured(
+        r, estep_aligner=params.estep_aligner, round1_rule=params.round1_rule()
+    )
 
     assignments = _read_assignments(rd / "assignments")
     if prev_assignments is not None:
         estep_stats["n_newly_lost"] = _newly_lost(prev_assignments, assignments)
     t1 = time.time()
-    nodes, node_membership = _run_mstep(
+    nodes, node_membership, mstep_block = _run_mstep(
         r, rd, store, corpus, assignments, params, log
     )
     t_mstep = time.time() - t1
+    mstep_block.update(_read_invariant(assignments, nodes, node_membership, r, log))
 
     churn = (
         rf.measure_churn(
@@ -691,6 +944,7 @@ def _one_round(
         n_nodes=int(nodes.num_rows),
         churn=churn,
         seconds={"estep": round(t_estep, 1), "mstep": round(t_mstep, 1)},
+        mstep=mstep_block,
     )
     (rd / "round.json").write_text(json.dumps(asdict(result), indent=2, default=str))
     return result, assignments, nodes, node_membership
@@ -754,6 +1008,7 @@ def _check_estep_stamp(rounds_dir: Path, params: EmParams, resume: bool) -> None
         "estep_aligner": params.estep_aligner,
         "p_floor_quality_scale": params.p_floor_quality_scale,
         "round1_rule": params.round1_rule(),
+        "end_tolerance": params.end_tolerance,
     }
     if params.estep_aligner in ("edlib", "native"):
         # The shortlist is what the ranking sees; a changed size mid-run
@@ -787,6 +1042,9 @@ def _check_estep_stamp(rounds_dir: Path, params: EmParams, resume: bool) -> None
             "estep_aligner": "minimap2",
             "p_floor_quality_scale": None,
             "round1_rule": "replication",
+            # Before 2026-11-20 nothing compared a read's extent with its
+            # template's.
+            "end_tolerance": None,
             "estep_shortlist_k": 16,
             "estep_shortlist_frac": 0.8,
             "two_pass_rules": 1,
@@ -1106,10 +1364,26 @@ def _write_seed_stage(seed_dir: Path, params: EmParams, stats: dict) -> None:
 
 
 def _run_mstep(r, rd, store, corpus, assignments, params, log):
+    """Run one round's M-step; return ``(nodes, membership, mstep_block)``.
+
+    ``mstep_block`` goes into ``round.json``: ``n_units`` (which shards are
+    the round's, :mod:`.round_io`) and the per-template accounting summed
+    from the ``templates`` table (:mod:`.evidence`).
+
+    ``mstep/`` is cleared first — before the early return too — because
+    ``run_batched`` never clears its output and writes one shard per unit,
+    so an earlier attempt with more units leaves shards a later reader that
+    globs the directory would take for this round's (:mod:`.round_io`).
+    """
     out = rd / "mstep"
+    shutil.rmtree(out, ignore_errors=True)
     srt, starts = sort_assignments_by_template(assignments)
     if srt.num_rows == 0:
-        return REFINED_NODE_TABLE.empty_table(), NODE_MEMBERSHIP_TABLE.empty_table()
+        return (
+            REFINED_NODE_TABLE.empty_table(),
+            NODE_MEMBERSHIP_TABLE.empty_table(),
+            {"n_units": 0, **_template_counters(None)},
+        )
 
     bounds = np.concatenate([starts, [srt.num_rows]])
     tr = srt.column("template_row").to_numpy(zero_copy_only=False)
@@ -1134,13 +1408,14 @@ def _run_mstep(r, rd, store, corpus, assignments, params, log):
         mstep_worker,
         iter_unit_batches(srt, units),
         output_dir=out,
-        output_keys=("nodes", "node_membership"),
+        output_keys=mstep_output_keys(params.mstep_evidence),
         n_workers=max(int(workers), 1),
         worker_kwargs={
             "corpus_path": str(corpus.arrow_path),
             "templates_path": str(rd / "templates" / TEMPLATES_ARROW),
             "round_index": r,
             "params": params.mstep,
+            "evidence": params.mstep_evidence,
         },
         stage_label=f"mstep-r{r}",
         total=len(units),
@@ -1160,7 +1435,75 @@ def _run_mstep(r, rd, store, corpus, assignments, params, log):
         if mem_shards
         else NODE_MEMBERSHIP_TABLE.empty_table()
     )
-    return nodes, membership
+    tmpl_shards = outputs["templates"].shard_paths
+    templates = (
+        pa_ds.dataset(tmpl_shards, schema=MSTEP_TEMPLATE_TABLE).to_table(
+            columns=["status", "n_nodes_emitted"]
+        )
+        if tmpl_shards
+        else None
+    )
+    evidence_bytes = sum(
+        path.stat().st_size
+        for key in mstep_output_keys(params.mstep_evidence)[2:]
+        for path in outputs[key].shard_paths
+    )
+    return nodes, membership, {
+        "n_units": len(units),
+        **_template_counters(templates),
+        # On disk beyond the nodes and membership: what --mstep-evidence
+        # costs, so its default can be judged on real data.
+        "evidence_bytes": int(evidence_bytes),
+    }
+
+
+def _template_counters(templates: pa.Table | None) -> dict[str, int]:
+    """What the round's M-step did, template by template, summed."""
+    out = {
+        "n_templates": 0,
+        "n_split": 0,
+        **{f"n_{status}": 0 for status in STATUSES},
+    }
+    if templates is None or templates.num_rows == 0:
+        out["n_failed"] = 0
+        return out
+    status = templates.column("status").to_numpy(zero_copy_only=False)
+    emitted = templates.column("n_nodes_emitted").to_numpy(zero_copy_only=False)
+    out["n_templates"] = int(templates.num_rows)
+    out["n_split"] = int((emitted > 1).sum())
+    for name in STATUSES:
+        out[f"n_{name}"] = int((status == name).sum())
+    # The kernel raised: whatever the fallback produced, it was not a split.
+    out["n_failed"] = out[f"n_{STATUS_FALLBACK_POOLED}"] + out[
+        f"n_{STATUS_FALLBACK_TEMPLATE}"
+    ]
+    return out
+
+
+def _read_invariant(assignments, nodes, membership, r, log) -> dict[str, int]:
+    """Every assigned read is in exactly one node: the invariant quant reads.
+
+    Recorded every round and warned about loudly when broken, because the
+    way it used to break — a template whose M-step raised emitted nothing —
+    was silent.
+    """
+    tr = assignments.column("template_row").to_numpy(zero_copy_only=False)
+    n_assigned = int((tr >= 0).sum())
+    n_in_nodes = int(
+        nodes.column("n_reads").to_numpy(zero_copy_only=False).sum()
+    ) if nodes.num_rows else 0
+    block = {
+        "n_reads_assigned": n_assigned,
+        "n_reads_in_nodes": n_in_nodes,
+        "n_membership_rows": int(membership.num_rows),
+    }
+    if n_in_nodes != n_assigned or membership.num_rows != n_assigned:
+        log(
+            f"WARNING round {r}: {n_assigned:,} reads were assigned but the "
+            f"M-step's nodes hold {n_in_nodes:,} ({membership.num_rows:,} "
+            f"membership rows) — reads were lost or double-counted"
+        )
+    return block
 
 
 def _read_assignments(directory: Path) -> pa.Table:
@@ -1168,6 +1511,125 @@ def _read_assignments(directory: Path) -> pa.Table:
     if not files:
         return EM_ASSIGNMENT_TABLE.empty_table()
     return pa_ds.dataset(files, schema=EM_ASSIGNMENT_TABLE).to_table()
+
+
+#: Per round, written when the round starts: the parameters it runs under.
+ROUND_PARAMS = "params.json"
+
+#: What :data:`ROUND_PARAMS` holds; bumped when a field changes meaning.
+ROUND_PARAMS_VERSION = 1
+
+#: Libraries whose behaviour a replay depends on. numpy's
+#: ``Generator.choice`` (the M-step's member subsample) is not promised
+#: stable across releases, and the kernels are numpy / edlib throughout.
+_RECORDED_LIBRARIES = ("numpy", "scipy", "pyarrow", "edlib")
+
+
+def _check_mstep_state(rounds_dir: Path, params: EmParams, resume: bool) -> None:
+    """Refuse a resume whose M-step would split templates under other rules.
+
+    Each finished round's ``params.json`` records the M-step it ran. A
+    resume continues that run, so the rules that decided which templates
+    split must be the ones it ran under; otherwise the rounds disagree about
+    what a split needs while the manifest records one of them. Compared per
+    round, on what that round actually used (``MStepParams.semantic``): an
+    annotation floor may change, and a route the round had not switched on
+    yet used none of its settings, so a run copied after round 1 may resume
+    under others. A field a record lacks reads as the code before it did
+    (``mstep_pool.MSTEP_LEGACY_DEFAULTS``, the map replay uses). A round
+    recorded before ``params.json`` existed is not compared. Not called for
+    a finalize-only resume, which runs no round.
+    """
+    if not resume or not rounds_dir.is_dir():
+        return
+    for marker in sorted(rounds_dir.glob(f"r*/{_SUCCESS}")):
+        rd = marker.parent
+        path = rd / ROUND_PARAMS
+        try:
+            r = int(rd.name[1:])
+        except ValueError:
+            continue
+        if not path.exists():
+            continue
+        recorded = json.loads(path.read_text()).get("params", {}).get("mstep")
+        if recorded is None:
+            continue
+        try:
+            have = mstep_params_from_record(recorded).semantic(r)
+        except UnknownMStepFields as exc:
+            raise ValueError(
+                f"--resume would continue {rounds_dir.parent}: round {r}'s "
+                f"M-step record cannot be read by this code ({exc}). Choose "
+                f"another --output-dir."
+            ) from None
+        want = params.mstep.semantic(r)
+        differ = sorted(k for k in set(have) | set(want) if have.get(k) != want.get(k))
+        if differ:
+            shown = ", ".join(
+                f"{k} = {have.get(k)!r} (now {want.get(k)!r})" for k in differ
+            )
+            raise ValueError(
+                f"--resume would continue {rounds_dir.parent}, whose round {r} "
+                f"ran the M-step with {shown}. The rounds would split templates "
+                f"under different rules while the manifest records one. Choose "
+                f"another --output-dir, or restore the original values."
+            )
+
+
+def _round_params_record(params: EmParams, corpus_digest: str) -> dict:
+    """``rNN/params.json``: everything a later replay of one of this round's
+    templates needs to run the M-step exactly as the round did."""
+    from importlib import metadata
+
+    import constellation
+    from constellation.sequencing.transcriptome.cluster.denovo.variants import (
+        ErrorModel,
+    )
+
+    def _version(name: str) -> str | None:
+        try:
+            return metadata.version(name)
+        except metadata.PackageNotFoundError:
+            return None
+
+    return {
+        "version": ROUND_PARAMS_VERSION,
+        "params": asdict(params),
+        # The model every stage of every round uses: the loop never passes
+        # one, so this is ErrorModel()'s defaults. A per-round refit is
+        # wanted and deliberately deferred until clustering quality can be
+        # assessed (the M-step's disagreement statistics are its substrate).
+        "error_model": {"refit": False, **asdict(ErrorModel())},
+        "corpus_digest": corpus_digest,
+        "constellation": constellation.__version__,
+        "libraries": {name: _version(name) for name in _RECORDED_LIBRARIES},
+    }
+
+
+def _cached_corpus_digest(corpus) -> str:
+    """:func:`~.corpus.corpus_digest`, cached beside the corpus.
+
+    One pass over the whole corpus, so it is done once and kept under the
+    file's size and modification time; a corpus rebuilt in place misses the
+    cache and is digested afresh.
+    """
+    from constellation.sequencing.transcriptome.cluster.denovo.em.corpus import (
+        corpus_digest,
+    )
+
+    path = Path(corpus.arrow_path)
+    st = path.stat()
+    key = {"size": st.st_size, "mtime_ns": st.st_mtime_ns}
+    cache = path.parent / "digest.json"
+    try:
+        record = json.loads(cache.read_text())
+        if record.get("key") == key:
+            return str(record["corpus_digest"])
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    digest = corpus_digest(path)
+    _write_json(cache, {"key": key, "corpus_digest": digest})
+    return digest
 
 
 def _write_json(path: Path, payload: dict) -> None:
@@ -1295,7 +1757,7 @@ def _mergeable(graph: _NodeGraph, params: EmParams, *, exact_only: bool) -> dict
     )
 
 
-def _refine_and_merge(rd: Path, nodes, store, r: int, params: EmParams, log):
+def _refine_and_merge(rd: Path, nodes, store, r: int, params: EmParams, log, reads=None):
     """Next templates from this round's nodes; merged, if the run merges.
 
     One path for the live loop and the resume rebuild, so a resumed round
@@ -1331,6 +1793,7 @@ def _refine_and_merge(rd: Path, nodes, store, r: int, params: EmParams, log):
             record["graph_error"] = failure
         if graph is not None:
             record["n_still_mergeable"] = int(graph.stats.get("n_mergeable", 0))
+            record["n_kin_refused_same"] = int(graph.stats.get("n_kin_refused_same", 0))
         if graph is not None and merging:
             pred = params.merge_predicate()
             pairs = _mergeable(graph, params, exact_only=False)
@@ -1350,13 +1813,15 @@ def _refine_and_merge(rd: Path, nodes, store, r: int, params: EmParams, log):
                 **_merge_counts(merged, pairs, graph),
             )
     record["n_merged"] = int(refined.n_merged)
+    refined, reseed = _reseed_unmatched(rd, refined, nodes, reads, r, params, log)
+    record.update(reseed)
     record["n_templates_after"] = int(refined.templates.num_rows)
 
     # Always written, empty or not: a file that is only there when something
     # merged is a file a re-run that merges nothing leaves behind.
     _write_table(rd / "merged.parquet", merged)
     # This round has a successor now, so it is no longer anybody's final one.
-    for stale in ("final.json", "merged_final.parquet"):
+    for stale in ("final.json", "merged_final.parquet", FOLDED_FINAL, FINAL_PARAMS):
         (rd / stale).unlink(missing_ok=True)
     shutil.rmtree(rd / _FINAL_GRAPH, ignore_errors=True)
     _write_json(rd / "refine.json", record)
@@ -1365,14 +1830,143 @@ def _refine_and_merge(rd: Path, nodes, store, r: int, params: EmParams, log):
     return refined
 
 
+def reseed_representative(params: EmParams) -> str:
+    """The representative policy reseeding elects with: the run's own, unless
+    it needs an ORF the kmer seeder never predicts (``most-5p-flank``, an
+    em-orf policy), in which case the kmer default, ``longest-above-quality``.
+    """
+    from constellation.sequencing.transcriptome.cluster.denovo.em.elect import (
+        ORF_DEPENDENT_POLICIES,
+    )
+
+    if params.seed_representative in ORF_DEPENDENT_POLICIES:
+        return "longest-above-quality"
+    return params.seed_representative
+
+
+def _reseed_unmatched(rd: Path, refined, nodes, reads, r: int, params: EmParams, log):
+    """Templates for the reads round ``r`` found no template of their extent
+    for (``unassigned_reason == 'extent'``), added to the next round's.
+
+    The E-step's extent rule refuses a read every template whose ends are
+    not within ``end_tolerance`` of its own, so a 5'-truncated molecule with
+    no template of its length would leave the output for being a different
+    length (PI, 2026-11-20: such a read seeds a template of its own). The
+    reads are grouped by the kmer seeder under the run's own seeding gate —
+    its overhangs follow the tolerance — and one is elected per group, so
+    near-identical molecules share a template instead of each capturing
+    itself. They take rows after the nodes', ids ``(r + 1) << 40 | row``,
+    and a ``seed`` lineage row with no parent. Returns ``(refined, record)``.
+    """
+    import dataclasses as _dc
+
+    import pyarrow.dataset as ds
+
+    record: dict[str, Any] = {"n_reseeded_reads": 0, "n_reseeded_templates": 0}
+    adir = rd / "assignments"
+    if params.end_tolerance is None or reads is None or not adir.exists():
+        return refined, record
+    parts = sorted(adir.glob("part-*.parquet"))
+    if not parts:
+        return refined, record
+    hit = (
+        ds.dataset(parts)
+        .to_table(
+            columns=["read_row"], filter=pc.field("unassigned_reason") == "extent"
+        )
+        .column("read_row")
+        .to_numpy(zero_copy_only=False)
+    )
+    rows = np.unique(hit.astype(np.int64))
+    if rows.size == 0:
+        return refined, record
+    sub = pa.table(
+        {
+            name: chunked_take(reads.table.column(name), rows, reads.chunk_starts)
+            for name in reads.table.column_names
+        }
+    )
+    log(f"round {r}: seeding templates for {rows.size:,} reads of no template's extent")
+    representative = reseed_representative(params)
+    record["reseed_representative"] = representative
+
+    def _seed(grouping: str):
+        return seed_by_kmer_clustering(
+            sub,
+            identity=params.seed_identity,
+            max_5p_overhang=params.seed_max_5p_overhang,
+            max_3p_overhang=params.seed_max_3p_overhang,
+            kmer=params.kmer,
+            window=params.window,
+            minimizers_per_seq=params.minimizers_per_seq,
+            min_shared=params.min_shared,
+            diag_span_max=params.diag_span_max,
+            grouping=grouping,
+            min_seed_reads=1,
+            representative=representative,
+            max_cluster_read_frac=params.max_cluster_read_frac,
+            min_chain_cluster_reads=params.min_chain_cluster_reads,
+            threads=params.threads,
+            progress=None,
+            # The guard's fraction is of the corpus, not of this subset.
+            corpus_reads=int(reads.n_reads),
+        )
+
+    try:
+        result = _seed(params.seed_grouping)
+    except ChainedClusterError as exc:
+        # The reads still need templates: radius-1 greedy grouping cannot
+        # chain, so it is the fallback rather than dropping them.
+        record["reseed_chained"] = str(exc)
+        log(f"round {r}: reseeding chained ({exc}); grouping greedily instead")
+        result = _seed("greedy")
+    t = result.templates
+    if t.num_rows == 0:
+        return refined, record
+    first = int(nodes.num_rows)  # rows after every node's, so ids never collide
+    ids = rf.template_id_for(r + 1, first + np.arange(t.num_rows))
+    local = t.column("seed_read_row").to_numpy(zero_copy_only=False).astype(np.int64)
+    t = t.set_column(
+        t.schema.get_field_index("template_id"), "template_id", pa.array(ids)
+    ).set_column(
+        t.schema.get_field_index("seed_read_row"),
+        "seed_read_row",
+        pa.array(np.where(local >= 0, rows[np.maximum(local, 0)], -1).astype(np.int32)),
+    )
+    size = t.column("orf_replication").to_numpy(zero_copy_only=False).astype(float)
+    lineage = pa.table(
+        {
+            "round": pa.array(np.full(t.num_rows, r + 1, dtype=np.int32)),
+            "child_template_id": pa.array(ids),
+            "parent_template_id": pa.array(np.full(t.num_rows, -1, dtype=np.int64)),
+            "rule": pa.array(["seed"] * t.num_rows, pa.string()),
+            "n_reads": pa.array(size),
+        },
+        schema=rf.LINEAGE_TABLE,
+    )
+    record.update(n_reseeded_reads=int(rows.size), n_reseeded_templates=int(t.num_rows))
+    return (
+        _dc.replace(
+            refined,
+            templates=pa.concat_tables(
+                [refined.templates, t.select(refined.templates.column_names).cast(refined.templates.schema)]
+            ),
+            lineage=pa.concat_tables([refined.lineage, lineage]),
+            n_children=int(refined.n_children) + int(t.num_rows),
+        ),
+        record,
+    )
+
+
 def _merge_counts(merged: pa.Table, pairs: dict, graph: _NodeGraph) -> dict:
     """What a merge pass left behind, and how much of it undid a split.
 
     ``n_still_mergeable``: pairs the predicate accepts whose two templates
     both survived — refused by a group guard, or passed over because a
     neighbour was claimed first. ``n_merged_kin``: absorbed templates that
-    share a split origin with their survivor, which only
-    ``merge_siblings`` (or byte-identity) allows.
+    share a split origin with their survivor, which only ``merge_siblings``
+    or a kin-exempt pair (the same, or byte-identical before 2026-11-24)
+    allows.
     """
     gone = merged.column("absorbed_template_id").to_numpy(zero_copy_only=False)
     kept = merged.column("survivor_template_id").to_numpy(zero_copy_only=False)
@@ -1385,6 +1979,51 @@ def _merge_counts(merged: pa.Table, pairs: dict, graph: _NodeGraph) -> dict:
         "n_still_mergeable": int(still.sum()),
         "n_merged_kin": int(((a >= 0) & (a == b)).sum()),
     }
+
+
+#: Rebuild passes the final merge may make while undoing absorptions whose
+#: reads the rebuilt survivor refused for their extent. Each pass can only
+#: undo; a pass that undoes nothing ends it.
+_MAX_UNDO_PASSES = 4
+
+
+def _absorptions_to_undo(
+    nodes: pa.Table,
+    membership: pa.Table,
+    survivor: np.ndarray,
+    keep: np.ndarray,
+    refused: dict,
+) -> np.ndarray:
+    """The absorbed node rows (of the merge's INPUT) some read of which its
+    survivor's rebuild refused for extent (``refused``: merged-table row ->
+    corpus rows). Ascending."""
+    if not refused or membership is None or membership.num_rows == 0:
+        return np.empty(0, dtype=np.int64)
+    read = np.concatenate([np.asarray(v, dtype=np.int64) for v in refused.values()])
+    by = np.concatenate(
+        [np.full(len(v), int(keep[int(j)]), dtype=np.int64) for j, v in refused.items()]
+    )
+    pid = nodes.column("parent_template_id").to_numpy(zero_copy_only=False)
+    hap = nodes.column("haplotype_id").to_numpy(zero_copy_only=False).astype(np.int64)
+    m_row = membership.column("read_row").to_numpy(zero_copy_only=False).astype(np.int64)
+    pick = np.isin(m_row, read)
+    if not pick.any():
+        return np.empty(0, dtype=np.int64)
+    m_key = rf._pair_key(
+        membership.column("parent_template_id").to_numpy(zero_copy_only=False)[pick],
+        membership.column("haplotype_id").to_numpy(zero_copy_only=False)[pick].astype(np.int64),
+    )
+    n_key = rf._pair_key(pid, hap)
+    order = np.argsort(n_key)
+    at = np.clip(np.searchsorted(n_key[order], m_key), 0, len(order) - 1)
+    found = n_key[order][at] == m_key
+    node_of_read = dict(zip(m_row[pick][found].tolist(), order[at][found].tolist()))
+    undo = set()
+    for row, surv in zip(read.tolist(), by.tolist()):
+        node = node_of_read.get(row)
+        if node is not None and node != surv and int(survivor[node]) == surv:
+            undo.add(node)
+    return np.array(sorted(undo), dtype=np.int64)
 
 
 def _final_graph_and_merge(
@@ -1419,8 +2058,10 @@ def _final_graph_and_merge(
         "n_merged": 0,
         "n_nodes": int(nodes.num_rows),
     }
-    # Whatever an earlier invocation related here, it was not these clusters.
+    # Whatever an earlier invocation related or folded here, it was not
+    # these clusters.
     shutil.rmtree(rd / _FINAL_GRAPH, ignore_errors=True)
+    (rd / FOLDED_FINAL).unlink(missing_ok=True)
     if params.template_graph == "off":
         shutil.rmtree(rd / "graph", ignore_errors=True)
         return nodes, membership, final
@@ -1435,12 +2076,16 @@ def _final_graph_and_merge(
         final.update(graph="failed", graph_error=failure)
         return nodes, membership, final
     final["graph"] = "ok"
+    final["n_kin_refused_same"] = int(graph.stats.get("n_kin_refused_same", 0))
 
     keep = np.arange(nodes.num_rows, dtype=np.int64)
     merged = rf.MERGED_TABLE.empty_table()
     if params.merge:
         pred = params.merge_predicate()
         pairs = _mergeable(graph, params, exact_only=False)
+        # The merge's inputs, kept: an absorption the rebuild undoes is
+        # re-applied from them.
+        pre_nodes, pre_membership = nodes, membership
         nodes, membership, n_merged, survivor = rf.merge_nodes(
             nodes,
             membership,
@@ -1477,19 +2122,68 @@ def _final_graph_and_merge(
             if corpus_path is None:
                 final["rebuild"] = "skipped: no corpus"
             else:
-                nodes, counts = rebuild_survivors(
-                    nodes,
-                    membership,
-                    grew,
-                    str(corpus_path),
-                    params=params.mstep,
-                    identity_floor=params.p_floor,
-                    quality_scale=params.p_floor_quality_scale,
-                    threads=params.threads,
-                    log=log,
-                )
+                n_undone = 0
+                for _pass in range(_MAX_UNDO_PASSES):
+                    refused: dict = {}
+                    rebuilt_nodes, counts, rebuilt_rows = rebuild_survivors(
+                        nodes,
+                        membership,
+                        grew,
+                        str(corpus_path),
+                        params=params.mstep,
+                        identity_floor=params.p_floor,
+                        quality_scale=params.p_floor_quality_scale,
+                        end_tolerance=params.end_tolerance,
+                        threads=params.threads,
+                        log=log,
+                        refused_out=refused,
+                    )
+                    undo = _absorptions_to_undo(
+                        pre_nodes, pre_membership, survivor, keep, refused
+                    )
+                    # The last pass keeps what it rebuilt: undoing after it
+                    # would leave nodes rebuilt for another grouping.
+                    if undo.size == 0 or _pass == _MAX_UNDO_PASSES - 1:
+                        break
+                    # A node some of whose reads the survivor's rebuilt
+                    # consensus refused for their extent was never of the
+                    # survivor's extent: it stays a cluster of its own, with
+                    # its reads and consensus, and the survivor is rebuilt
+                    # from what is left. Whole nodes, so membership, counts
+                    # and the merge record agree.
+                    n_undone += int(undo.size)
+                    survivor = survivor.copy()
+                    survivor[undo] = undo
+                    nodes, membership, n_merged = rf.apply_survivors(
+                        pre_nodes, pre_membership, survivor
+                    )
+                    merged = rf.merged_table(
+                        graph.ids,
+                        survivor,
+                        pairs["src_row"],
+                        pairs["dst_row"],
+                        pairs["off_5p"],
+                        pairs["off_3p"],
+                        graph.n_reads,
+                        round_index=r + 1,
+                    )
+                    keep = np.flatnonzero(survivor == np.arange(survivor.shape[0]))
+                    absorbed_into = np.bincount(survivor, minlength=survivor.shape[0])[keep]
+                    grew = np.flatnonzero(absorbed_into > 1)
+                    final.update(
+                        n_merged=int(n_merged),
+                        n_merged_kin=_merge_counts(merged, pairs, graph)["n_merged_kin"],
+                    )
+                nodes = rebuilt_nodes
+                final["n_merge_undone_extent"] = n_undone
+                if n_undone and log:
+                    log(
+                        f"final output: {n_undone:,} absorbed node(s) kept apart, "
+                        f"their reads refused by the survivor for their extent"
+                    )
                 final["rebuild"] = "ok"
                 final.update(counts)
+                final["rebuilt_rows"] = rebuilt_rows
                 if counts["n_rebuilt"]:
                     # The graph the merge read measured consensus sequences
                     # the rebuild has just replaced. What the export needs
@@ -1503,9 +2197,218 @@ def _final_graph_and_merge(
                         "origin": gr.merged_origins(graph.origin, survivor, keep),
                     }
     _write_table(rd / "merged_final.parquet", merged)
+    if final.get("export_graph") is not None:
+        folded = rf.MERGED_TABLE.empty_table()
+        if params.final_fold_same:
+            nodes, membership, keep, folded = _fold_same_final(
+                rd,
+                nodes,
+                membership,
+                keep,
+                final,
+                params,
+                log or (lambda _m: None),
+                corpus_path=corpus_path,
+                round_index=r + 1,
+            )
+        else:
+            final["same_fold"] = "off"
+        _write_table(rd / FOLDED_FINAL, folded)
     final["edges_path"] = graph.path
     final["keep_rows"] = keep
     return nodes, membership, final
+
+
+#: The final stage's closing fold (`_fold_same_final`): clusters folded into
+#: another because, after the rebuild, the two were the same. A
+#: `MERGED_TABLE`, ids the round's node ids, as `merged_final.parquet`.
+FOLDED_FINAL = "folded_final.parquet"
+
+
+def _select_same_folds(
+    n: int,
+    pairs: dict,
+    n_reads: np.ndarray,
+    seq_len: np.ndarray,
+    *,
+    tol_5p: int,
+    tol_3p: int,
+    origin: np.ndarray | None,
+    refuses,
+) -> tuple[np.ndarray, int]:
+    """The closing fold's groups, with read-level eligibility settled first.
+
+    ``pairs`` are same pairs by row (``mergeable_pairs``); ``refuses(absorbed,
+    into)`` answers, per pair of rows, whether ``into``'s ends refuse some
+    read of ``absorbed``. The pairs are grouped as the merge groups them
+    (deepest first, the group's ends within the tolerance, kin by the
+    predicate's rule); any absorption refused for extent removes its edge
+    and the grouping is made again, until none is refused. Removing a member
+    after the grouping instead would leave the neighbours it had crowded out
+    of the group's end allowance apart for no reason (Codex's review,
+    2026-11-25). Each (absorbed, survivor) pair is checked once; every pass
+    removes an edge, so the loop ends. Returns ``(survivor, n_refused)``.
+    """
+    a = np.asarray(pairs["src_row"], dtype=np.int64)
+    b = np.asarray(pairs["dst_row"], dtype=np.int64)
+    rows = np.arange(n, dtype=np.int64)
+    allowed = np.ones(a.shape[0], dtype=bool)
+    verdict: dict[tuple[int, int], bool] = {}
+    while True:
+        survivor = rf.select_merges(
+            n,
+            a[allowed],
+            b[allowed],
+            np.asarray(pairs["off_5p"], dtype=np.int64)[allowed],
+            np.asarray(pairs["off_3p"], dtype=np.int64)[allowed],
+            n_reads,
+            seq_len,
+            tol_5p=tol_5p,
+            tol_3p=tol_3p,
+            kin_exempt=np.asarray(pairs["kin_exempt"], dtype=bool)[allowed],
+            origin=origin,
+            prefer="support",
+        )
+        joined = [(int(x), int(survivor[x])) for x in np.flatnonzero(survivor != rows)]
+        todo = [p for p in joined if p not in verdict]
+        if todo:
+            got = refuses(
+                np.array([p[0] for p in todo], dtype=np.int64),
+                np.array([p[1] for p in todo], dtype=np.int64),
+            )
+            verdict.update(zip(todo, np.asarray(got, dtype=bool).tolist()))
+        bad = [min(p) * n + max(p) for p in joined if verdict[p]]
+        if not bad:
+            return survivor, int(sum(verdict.values()))
+        allowed &= ~np.isin(
+            np.minimum(a, b) * n + np.maximum(a, b), np.asarray(bad, dtype=np.int64)
+        )
+
+
+def _fold_same_final(
+    rd: Path,
+    nodes: pa.Table,
+    membership: pa.Table,
+    keep: np.ndarray,
+    final: dict,
+    params: EmParams,
+    log,
+    *,
+    corpus_path,
+    round_index: int,
+) -> tuple[pa.Table, pa.Table, np.ndarray, pa.Table]:
+    """The final stage's last step: fold the clusters that are now the same.
+
+    The final merge is one pass, and the rebuild after it re-makes each
+    survivor's consensus from its group's reads, which moves its ends to
+    the pooled reads' medians and can flip a majority base. So clusters can
+    be the same after the rebuild that were not before it, and pairs the one
+    star pass left apart can be byte-identical by then: on Nov2026 em_261120
+    that was 244 of the output's 467 twin pairs. Repeating merge and rebuild
+    would be a third copy of the M-step's consensus step, each pass able to
+    make new same pairs. The last step is instead a sameness check that
+    changes no consensus, so one pass is final.
+
+    The clusters are related as written here (the graph the cluster-edge
+    export needs anyway, built before the outputs rather than after). Their
+    same pairs — ``equivalent``, no edits, within the predicate's
+    tolerances, kin exempt by its rule — are grouped as the merge groups
+    them (the deepest first, the group's ends within the tolerance). An
+    absorbed cluster joins only if the survivor's consensus refuses none of
+    its reads for extent (:func:`~.rebuild.extent_refusals`); otherwise it
+    stays apart, whole. The survivor keeps its consensus, ends and ORF, and
+    holds the absorbed reads. ``folded_final.parquet`` records each fold;
+    ``final.json`` its counts. Returns ``(nodes, membership, keep, folded)``
+    with ``keep`` the merge input's rows that are still clusters.
+    """
+    export = final["export_graph"]
+    try:
+        edges_path = _relate_final_clusters(rd, final, params, log)
+    except Exception as exc:  # noqa: BLE001 — the clusters stand without it
+        final["same_fold"] = f"failed: {type(exc).__name__}: {exc}"[:500]
+        log(f"final output: relating the clusters failed ({final['same_fold']})")
+        return nodes, membership, keep, rf.MERGED_TABLE.empty_table()
+    pred = params.merge_predicate()
+    # Exact and mergeable: the stored verdict is the run's predicate, so this
+    # reads only rows that can fold, not every exact `contained` edge.
+    pairs = gr.mergeable_pairs(
+        pq.read_table(
+            edges_path, filters=[("n_edits", "==", 0), ("mergeable", "==", True)]
+        ),
+        pred,
+        exact_only=True,
+    )
+    n = nodes.num_rows
+    rows = np.arange(n, dtype=np.int64)
+    n_reads = nodes.column("n_reads").to_numpy(zero_copy_only=False).astype(np.int64)
+    seq_len = pc.utf8_length(nodes.column("consensus")).to_numpy(zero_copy_only=False)
+
+    def refuses(absorbed: np.ndarray, into: np.ndarray) -> np.ndarray:
+        return extent_refusals(
+            nodes,
+            membership,
+            absorbed,
+            into,
+            str(corpus_path),
+            identity_floor=params.p_floor,
+            quality_scale=params.p_floor_quality_scale,
+            end_tolerance=params.end_tolerance,
+            threads=params.threads,
+        )
+
+    survivor, n_refused = _select_same_folds(
+        n,
+        pairs,
+        n_reads,
+        seq_len,
+        tol_5p=pred.tol_5p,
+        tol_3p=pred.tol_3p,
+        origin=None if pred.merge_siblings else export["origin"],
+        refuses=refuses,
+    )
+    folded = rf.merged_table(
+        export["ids"],
+        survivor,
+        pairs["src_row"],
+        pairs["dst_row"],
+        pairs["off_5p"],
+        pairs["off_3p"],
+        n_reads,
+        round_index=round_index,
+    )
+    nodes, membership, n_folded = rf.apply_survivors(nodes, membership, survivor)
+    kept = np.flatnonzero(survivor == rows)
+    still = np.isin(pairs["src_row"], kept) & np.isin(pairs["dst_row"], kept)
+    rebuilt = np.asarray(final.get("rebuilt_rows", []), dtype=np.int64)
+    final["rebuilt_rows"] = np.searchsorted(kept, rebuilt[np.isin(rebuilt, kept)])
+    final["export_graph"] = {
+        "sequences": nodes.column("consensus"),
+        "ids": export["ids"][kept],
+        "n_reads": nodes.column("n_reads").to_numpy(zero_copy_only=False).astype(np.int64),
+        "origin": gr.merged_origins(export["origin"], survivor, kept),
+    }
+    # The edges of the clusters as related, and which of their rows are
+    # still clusters: the export reads these instead of relating again.
+    final["final_edges_path"] = edges_path
+    final["final_edge_rows"] = kept
+    final.update(
+        same_fold="ok",
+        n_same_pairs=int(pairs["src_row"].shape[0]),
+        n_same_folded=int(n_folded),
+        n_same_refused_extent=int(n_refused),
+        n_same_remaining=int(still.sum()),
+    )
+    if n_folded:
+        log(
+            f"final output: folded {n_folded:,} cluster(s) into another they "
+            f"had become the same as"
+            + (
+                f" ({int(n_refused):,} pair(s) refused for their reads' extent)"
+                if n_refused
+                else ""
+            )
+        )
+    return nodes, membership, np.asarray(keep, dtype=np.int64)[kept], folded
 
 
 #: Where the final clusters are related again, when the final merge rebuilt
@@ -1583,7 +2486,16 @@ def _cluster_edges(
     try:
         edges_path, keep_rows = final["edges_path"], final["keep_rows"]
         final["cluster_edges_source"] = "round_graph"
-        if final.get("export_graph") is not None:
+        origin = predicate = None
+        if final.get("final_edges_path") is not None:
+            # Related already, before the closing fold; the fold changed
+            # which rows are clusters, what they hold and whose kin they are.
+            final["cluster_edges_source"] = "final_clusters"
+            edges_path = final["final_edges_path"]
+            keep_rows = final["final_edge_rows"]
+            origin = final["export_graph"]["origin"]
+            predicate = params.merge_predicate() if params is not None else None
+        elif final.get("export_graph") is not None:
             if rd is None or params is None:
                 raise ValueError(
                     "the final merge rebuilt consensus sequences, so the "
@@ -1594,7 +2506,12 @@ def _cluster_edges(
             edges_path = _relate_final_clusters(rd, final, params, log)
             keep_rows = np.arange(clusters.num_rows, dtype=np.int64)
         paths["cluster_edges"], counts = write_cluster_edges(
-            output_dir, edges_path, keep_rows, clusters
+            output_dir,
+            edges_path,
+            keep_rows,
+            clusters,
+            cluster_origin=origin if predicate is not None else None,
+            predicate=predicate,
         )
         return counts
     except Exception as exc:  # noqa: BLE001 — a report never sinks a run
@@ -1618,7 +2535,15 @@ def _write_final_record(rd: Path, final: dict, n_clusters: int, counts: dict) ->
     record = {
         k: v
         for k, v in final.items()
-        if k not in ("edges_path", "keep_rows", "export_graph")
+        if k
+        not in (
+            "edges_path",
+            "keep_rows",
+            "export_graph",
+            "rebuilt_rows",
+            "final_edges_path",
+            "final_edge_rows",
+        )
     }
     record["n_clusters"] = int(n_clusters)
     record.update({k: int(v) for k, v in counts.items()})
@@ -1723,13 +2648,35 @@ def _check_merge_state(rounds_dir: Path, params: EmParams, resume: bool) -> None
                     f"its parameters are committed once a round has merged. "
                     f"Restore them or choose another --output-dir."
                 )
-        if have.get("predicate") != asdict(want):
+        recorded = have.get("predicate")
+        if isinstance(recorded, dict) and "kin_exempt" not in recorded:
+            # Written before the field: only byte-identical kin were exempt.
+            recorded = {**recorded, "kin_exempt": gr.KIN_EXEMPT_BEFORE}
+        if recorded != asdict(want):
+            why = (
+                f" Its rounds let kin merge only when "
+                f"{_KIN_EXEMPT_WORDS[recorded['kin_exempt']]}; this run would "
+                f"let them merge when {_KIN_EXEMPT_WORDS[want.kin_exempt]}, "
+                f"and the templates of its later rounds descend from that "
+                f"rule."
+                if isinstance(recorded, dict)
+                and recorded.get("kin_exempt") in _KIN_EXEMPT_WORDS
+                and recorded.get("kin_exempt") != want.kin_exempt
+                else ""
+            )
             raise ValueError(
                 f"--resume would continue {run}, whose round {r} merged "
-                f"under {have.get('predicate')}, with the merge predicate "
-                f"{asdict(want)}. Restore the original merge flags or choose "
-                f"another --output-dir."
+                f"under {recorded}, with the merge predicate "
+                f"{asdict(want)}.{why} Restore the original merge flags or "
+                f"choose another --output-dir."
             )
+
+
+#: How a resume refusal names each `MergePredicate.kin_exempt` rule.
+_KIN_EXEMPT_WORDS = {
+    "same": "they are the same (equivalent, no edits)",
+    "identical": "they are byte-identical",
+}
 
 
 def _write_lineage(rd: Path, lineage: pa.Table) -> Path:
@@ -1753,7 +2700,9 @@ def _read_lineage(rd: Path) -> pa.Table:
     return pq.read_table(path) if path.exists() else rf.LINEAGE_TABLE.empty_table()
 
 
-def _resume_point(rounds_dir: Path, resume: bool, log, params: EmParams | None = None):
+def _resume_point(
+    rounds_dir: Path, resume: bool, log, params: EmParams | None = None, reads=None
+):
     """Start after the last round with a ``_SUCCESS``; rebuild its successor.
 
     Returns ``(start_round, templates, prev_assignments, history)``. The last
@@ -1791,15 +2740,13 @@ def _resume_point(rounds_dir: Path, resume: bool, log, params: EmParams | None =
     if not nodes_dir.exists() or not store_path.exists():
         return 1, None, None, []
     log(f"resuming after round {last} (rebuilding its successor's templates)")
+    # Through round_io, never a glob: shards an earlier attempt with more
+    # units left behind would otherwise become duplicate templates.
+    nodes = read_round_nodes(rd)
     store = TemplateStore.open(store_path)
     try:
-        nodes = in_node_order(
-            pa_ds.dataset(
-                sorted(nodes_dir.glob("part-*.parquet")), schema=REFINED_NODE_TABLE
-            ).to_table()
-        )
         refined = _refine_and_merge(
-            rd, nodes, store, last, params or EmParams(), log
+            rd, nodes, store, last, params or EmParams(), log, reads=reads
         )
         # Persist the rebuilt lineage too: the resumed round's churn needs it
         # to tell a split from a genuine switch, and rebuilding it without
@@ -1859,6 +2806,7 @@ def _read_history(rounds_dir: Path, done: list[int]) -> list[RoundResult]:
                 n_nodes=int(j.get("n_nodes", 0)),
                 churn=j.get("churn", {}),
                 seconds=j.get("seconds", {}),
+                mstep=j.get("mstep", {}),
             )
         )
     return out

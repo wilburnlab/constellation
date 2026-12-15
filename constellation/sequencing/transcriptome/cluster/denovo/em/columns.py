@@ -49,6 +49,7 @@ from constellation.sequencing.transcriptome.cluster.denovo.consensus import (
 from constellation.sequencing.transcriptome.cluster.denovo.variants import (
     ErrorModel,
     benjamini_hochberg,
+    context_eps,
     homopolymer_runs,
     survival,
 )
@@ -80,7 +81,10 @@ class ColumnStats:
     eps: np.ndarray  # float64 — context-conditional null, after the floor
     is_gap: np.ndarray  # bool — either allele is a gap ⇒ length change
     is_hp: np.ndarray  # bool — …and it sits in a homopolymer
-    column_kind: np.ndarray  # int8 — DIAGNOSTICS ONLY, never a gate
+    # int8 — the plan's provenance of each column (consensus.COL_*). Not a
+    # gate here; the M-step derives ``candidate_columns``' ``eligible`` mask
+    # from it (terminal extension columns are not candidates).
+    column_kind: np.ndarray
     boundary: np.ndarray  # bool — a clustered span endpoint sits here
     boundary_mass: np.ndarray  # float64 — weight of spans ending/starting there
     # float64 — endpoint mass a LOCALLY UNIFORM spread would put in the same
@@ -91,6 +95,11 @@ class ColumnStats:
     boundary_expected: np.ndarray
     n_assigned: float
     n_columns: int
+    #: int32 — which *site* each column belongs to (:func:`site_ids`). Two
+    #: columns of one homopolymer run are one site: one change of the run's
+    #: length can be written at either, or at both, and those columns are not
+    #: independent evidence. ``None`` on hand-built stats.
+    site_id: np.ndarray | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -126,6 +135,10 @@ class CandidateSet:
     n_collapsed: int  # columns folded away by run collapse
     n_capped: int  # candidates dropped by max_columns
     n_tested: int  # size of the BH family
+    # Columns either route would have admitted for testing that ``eligible``
+    # ruled out (the M-step: terminal extension columns). Counted, never
+    # silently dropped.
+    n_excluded: int = 0
 
 
 def _local_max(x: np.ndarray, window: int) -> np.ndarray:
@@ -233,6 +246,66 @@ def _context_codes(cres, pwm: np.ndarray) -> np.ndarray:
     return np.where(codes < 4, codes, best_base)
 
 
+def site_ids(pwm: np.ndarray, major: np.ndarray, depth: np.ndarray) -> np.ndarray:
+    """``(F,)`` int32: the site each PWM column belongs to.
+
+    A site is a maximal run of the same MAJOR base over the columns whose
+    majority is a base, so a run is read off the sequence the template's
+    reads agree on. Two rules keep it from being cut or invented:
+
+    * A column whose majority is a gap (a planned insertion, or a deletion
+      most reads carry) is transparent to the runs. It joins the run beside
+      it whose base is the base most voted there — an inserted G in a G5 run
+      is that run — and otherwise is a site of its own: an inserted T inside
+      a G run is a T, and the G run's columns either side of it stay one
+      site.
+    * A column with no base votes at all (depth 0, or gap votes only) is a
+      site of its own. ``argmax`` of nothing is A, and letting it extend an
+      A run would invent one.
+
+    Only the homopolymer rule reads this (`covariance_graph`'s ``site_id``),
+    as a grouping of GAP columns; ``hp_run`` and the error model's context are
+    measured as before.
+    """
+    pwm = np.asarray(pwm, dtype=np.float64)
+    f = pwm.shape[0]
+    out = np.full(f, -1, dtype=np.int64)
+    if f == 0:
+        return out.astype(np.int32)
+    major = np.asarray(major, dtype=np.int64)
+    base_votes = pwm[:, :4].sum(axis=1)
+    on_run = (major < _GAP) & (np.asarray(depth) > 0) & (base_votes > 0)
+    idx = np.flatnonzero(on_run)
+    n_runs = 0
+    if idx.size:
+        b = major[idx]
+        change = np.concatenate([[True], b[1:] != b[:-1]])
+        grp = np.cumsum(change) - 1
+        out[idx] = grp
+        n_runs = int(grp[-1]) + 1
+    rest = np.flatnonzero(~on_run)
+    if rest.size:
+        best = np.argmax(pwm[rest, :4], axis=1)
+        voted = base_votes[rest] > 0
+        joined = np.full(rest.size, -1, dtype=np.int64)
+        if idx.size:
+            # The nearest run column on each side.
+            right = np.searchsorted(idx, rest, side="right")
+            left = right - 1
+            has_l = left >= 0
+            has_r = right < idx.size
+            lcol = idx[np.clip(left, 0, idx.size - 1)]
+            rcol = idx[np.clip(right, 0, idx.size - 1)]
+            take_l = voted & has_l & (major[lcol] == best)
+            take_r = voted & ~take_l & has_r & (major[rcol] == best)
+            joined[take_l] = out[lcol[take_l]]
+            joined[take_r] = out[rcol[take_r]]
+        alone = joined < 0
+        joined[alone] = n_runs + np.arange(int(alone.sum()))
+        out[rest] = joined
+    return out.astype(np.int32)
+
+
 def column_stats(
     cres,
     *,
@@ -289,12 +362,7 @@ def column_stats(
     # pre-planned column space exists to remove, one layer up.
     is_gap = (major == _GAP) | (minor == _GAP)
     is_hp = is_gap & (hp_run >= 2)
-
-    eps = np.full(f, model.eps_sub, dtype=np.float64)
-    eps[is_gap & ~is_hp] = model.eps_indel
-    for i in np.flatnonzero(is_hp):
-        eps[i] = model.epsilon_homopolymer(int(hp_run[i]))
-    np.maximum(eps, float(eps_floor), out=eps)
+    eps = context_eps(major, minor, hp_run, model, eps_floor)
 
     lo, hi = member_spans(cres)
     w = np.array([float(m.weight) for m in cres.members], dtype=np.float64)
@@ -338,6 +406,7 @@ def column_stats(
         boundary_expected=boundary_expected,
         n_assigned=total,
         n_columns=f,
+        site_id=site_ids(pwm, major, depth),
     )
 
 
@@ -384,8 +453,21 @@ def candidate_columns(
     collapse_runs: bool = True,
     max_columns: int | None = 512,
     coverage_route: bool = True,
+    eligible: np.ndarray | None = None,
 ) -> CandidateSet:
     """Admit columns for covariance testing.
+
+    ``eligible`` (``(F,)`` bool, optional) rules columns out on both routes
+    before anything is tested, so the eligible columns ARE the
+    Benjamini–Hochberg family. Excluding a column therefore changes the
+    correction every other column is judged under, and since BH is step-up,
+    a marginal column that passed among strong ineligible ones may not pass
+    without them: on the Nov2026 run, Prm2 ``…4916``'s linked pair (p 0.0043
+    and 0.0054) passed only because eight extension columns at p ≈ 0 ranked
+    ahead of it, and is not a candidate in the eligible family (the PI's
+    choice, 2026-11-25: candidacy should not depend on how ragged a
+    template's ends are). The count of columns either route would have
+    admitted is ``n_excluded``.
 
     **Allelic route** — all three of: ``minor_frac ≥ f_min``,
     ``n_minor ≥ a_min``, and BH significance at ``q_candidate`` under
@@ -442,16 +524,40 @@ def candidate_columns(
     Only *pure*-coverage columns collapse. Two adjacent substitution columns
     may share a covered set and still be different alleles.
 
-    Not gated on here, deliberately, and all four still apply in
+    Not gated on here, deliberately, and all three still apply in
     ``call_variants`` for the components path: ``in_core`` / ``_core_region``,
-    the terminal-column exclusion, the indel FDR bypass, and the 64-column
-    cap.
+    the indel FDR bypass, and the 64-column cap. The fourth, the
+    terminal-column exclusion, is the M-step's too since the extent rule
+    (2026-11-20) made extent the E-step's question: it arrives as
+    ``eligible``.
     """
     depth = stats.depth
     f = stats.n_columns
 
+    if eligible is not None:
+        eligible = np.asarray(eligible, dtype=bool)
+        if eligible.shape != (f,):
+            raise ValueError(
+                f"eligible must have one value per column ({f}), got {eligible.shape}"
+            )
+
     # ── allelic ──
     testable = (stats.minor_frac >= f_min) & (stats.n_minor >= a_min) & (depth > 0)
+    # ── coverage ── (decided here so an exclusion can be counted on both)
+    ufl = stats.uncov_frac_local
+    ufg = stats.uncov_frac
+    if coverage_route:
+        in_local = (ufl >= f_min) & (ufl <= 1.0 - f_min)
+        in_global = (ufg >= f_min) & (ufg <= 1.0 - f_min)
+    else:
+        in_local = in_global = np.zeros(f, dtype=bool)
+    n_excluded = 0
+    if eligible is not None:
+        n_excluded = int(((testable | in_local | in_global) & ~eligible).sum())
+        testable &= eligible
+        in_local &= eligible
+        in_global &= eligible
+
     t_idx = np.flatnonzero(testable)
     p_value = np.ones(f, dtype=np.float64)
     q_cut = -1.0
@@ -464,14 +570,6 @@ def candidate_columns(
         sig, q_cut = benjamini_hochberg(p, q_candidate)
         allelic[t_idx[sig]] = True
 
-    # ── coverage ──
-    ufl = stats.uncov_frac_local
-    ufg = stats.uncov_frac
-    if coverage_route:
-        in_local = (ufl >= f_min) & (ufl <= 1.0 - f_min)
-        in_global = (ufg >= f_min) & (ufg <= 1.0 - f_min)
-    else:
-        in_local = in_global = np.zeros(f, dtype=bool)
     coverage = in_local | in_global
 
     cand = allelic | coverage
@@ -493,6 +591,7 @@ def candidate_columns(
             n_collapsed=0,
             n_capped=0,
             n_tested=int(t_idx.size),
+            n_excluded=n_excluded,
         )
 
     route = (allelic[cols] * ROUTE_ALLELIC + coverage[cols] * ROUTE_COVERAGE).astype(
@@ -574,6 +673,7 @@ def candidate_columns(
         n_collapsed=n_collapsed,
         n_capped=n_capped,
         n_tested=int(t_idx.size),
+        n_excluded=n_excluded,
     )
 
 
@@ -584,4 +684,5 @@ __all__ = [
     "ColumnStats",
     "candidate_columns",
     "column_stats",
+    "site_ids",
 ]

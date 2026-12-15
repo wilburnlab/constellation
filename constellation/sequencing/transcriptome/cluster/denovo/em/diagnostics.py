@@ -60,6 +60,22 @@ def _round_json(d: Path) -> dict:
     return json.loads(path.read_text()) if path.exists() else {}
 
 
+def _round_nodes(d: Path, columns: list[str] | None = None) -> pa.Table | None:
+    """A finished round's M-step nodes, through :mod:`.round_io` — never a
+    glob, which reads shards an earlier attempt with more units left behind.
+    ``None`` when the shards on disk are not the round's; a report never
+    raises over that."""
+    from constellation.sequencing.transcriptome.cluster.denovo.em.round_io import (
+        StaleShardsError,
+        read_round_nodes,
+    )
+
+    try:
+        return read_round_nodes(d, columns=columns)
+    except StaleShardsError:
+        return None
+
+
 def _table(directory: Path, pattern: str = "part-*.parquet") -> pa.Table | None:
     files = sorted(Path(directory).glob(pattern))
     if not files:
@@ -86,22 +102,26 @@ def section_convergence(em_dir: Path) -> ReportSection:
                 churn.get("frac_unsettled"),
                 churn.get("n_gained"),
                 churn.get("n_lost"),
+                est.get("n_extent"),
+                _refine_json(d).get("n_reseeded_reads"),
+                _refine_json(d).get("n_reseeded_templates"),
             )
         )
     if not rows:
         return ReportSection(title="Convergence", body="_no completed rounds_")
 
     lines = [
-        "| round | templates | nodes | assigned | unassigned | churn (lineage) "
-        "| gained | lost | **unsettled** |",
-        "|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+        "| round | templates | nodes | assigned | unassigned | of no extent "
+        "| reseeded (templates) | churn (lineage) | gained | lost | **unsettled** |",
+        "|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
-    for r, nt, nn, na, nu, _ch, chl, uns, gain, lost in rows:
+    for r, nt, nn, na, nu, _ch, chl, uns, gain, lost, ext, rs, rst in rows:
         f = lambda v: "—" if v is None else f"{v:.4f}"  # noqa: E731
         i = lambda v: "—" if v is None else f"{v:,}"  # noqa: E731
+        reseed = "—" if rs is None else f"{rs:,} ({i(rst)})"
         lines.append(
-            f"| {r} | {nt:,} | {nn:,} | {na:,} | {nu:,} | {f(chl)} "
-            f"| {i(gain)} | {i(lost)} | **{f(uns)}** |"
+            f"| {r} | {nt:,} | {nn:,} | {na:,} | {nu:,} | {i(ext)} | {reseed} "
+            f"| {f(chl)} | {i(gain)} | {i(lost)} | **{f(uns)}** |"
         )
 
     last = rows[-1]
@@ -118,9 +138,19 @@ def section_convergence(em_dir: Path) -> ReportSection:
         "gains plus losses, over reads assigned in *either* round. Lineage "
         "churn alone is measured only over reads assigned in **both**, so "
         "losing half the assignments scores zero as long as the survivors keep "
-        "their lineage."
+        "their lineage.\n\n"
+        "**of no extent**: reads refused by every template for their ends "
+        "(`unassigned_reason = 'extent'`, `--end-tolerance`); **reseeded**: "
+        "those grouped into templates of their own for the next round."
     )
     return ReportSection(title="Convergence", body=body, flags=flags)
+
+
+def _refine_json(d: Path) -> dict:
+    try:
+        return json.loads((d / "refine.json").read_text())
+    except (OSError, ValueError):
+        return {}
 
 
 def section_seeding(em_dir: Path) -> ReportSection:
@@ -267,10 +297,48 @@ def section_assignment_rule(em_dir: Path) -> ReportSection:
     delta = assigned.column("logl_delta").to_numpy(zero_copy_only=False)
     overridden = np.nansum(delta > 0) if delta.size else 0
 
+    from constellation.sequencing.transcriptome.cluster.denovo.em.round_io import (
+        round_runner_up_measured,
+    )
+
+    measured = round_runner_up_measured(d)
+    if "runner_up_template_id" in assigned.column_names and not measured:
+        # The lazy round-1 walk stops at its first admitted template, so it
+        # never learns who came second: every runner-up is null, and reading
+        # null as "no rival" reported the whole round uncontested.
+        uncontested = None
+        uncontested_how = (
+            "unknown — this round's rule (round 1's lazy walk under ORF "
+            "seeding, --estep-aligner edlib / native) stops at the first "
+            "admitted template and never measures a runner-up"
+        )
+        contested = None
+    elif "runner_up_template_id" in assigned.column_names:
+        # A read with no other admitted TEMPLATE is uncontested. Counting
+        # admitted hits instead counted a second minimap2 hit on the winner's
+        # own template as a contender.
+        runner = assigned.column("runner_up_template_id")
+        uncontested = runner.null_count / n
+        uncontested_how = "no runner-up template"
+        contested = _contested_fraction(assigned)
+    else:
+        uncontested = float((n_adm == 1).mean())
+        uncontested_how = "`n_admitted == 1`; this round predates the runner-up"
+        contested = None
     body = (
         f"Round {r}, {n:,} assigned reads.\n\n"
-        f"- uncontested (`n_admitted == 1`): **{(n_adm == 1).mean():.2%}**\n"
-        f"- median admitted candidates: **{int(np.median(n_adm))}**\n"
+        + (
+            f"- uncontested ({uncontested_how}): **{uncontested:.2%}**\n"
+            if uncontested is not None
+            else f"- contested / uncontested: **{uncontested_how}**\n"
+        )
+        + (
+            f"- contested — the runner-up's identity within the read's own "
+            f"noise band of the winner's: **{contested:.2%}**\n"
+            if contested is not None
+            else ""
+        )
+        + f"- median admitted candidates: **{int(np.median(n_adm))}**\n"
         f"- p90 admitted candidates: **{int(np.percentile(n_adm, 90))}**\n"
         f"- winner is not the argmax: **{overridden / n:.2%}** "
         "(the abundance escape; every one is inside `--near-tie-delta-logl` "
@@ -285,11 +353,30 @@ def section_assignment_rule(em_dir: Path) -> ReportSection:
     return ReportSection(title="Assignment rule", body=body, flags=flags)
 
 
+def _contested_fraction(
+    assigned: pa.Table, *, z: float = 2.0, error_rate: float = 0.01
+) -> float:
+    """Reads whose runner-up is within the winner's own identity noise band,
+    ``z·sqrt(L·e(1−e))/L`` over the aligned length — the band round 1's
+    identity rule treats as a tie."""
+    ident = assigned.column("identity").to_numpy(zero_copy_only=False).astype(float)
+    rival = assigned.column("runner_up_identity").to_numpy(zero_copy_only=False).astype(
+        float
+    )
+    length = np.maximum(
+        assigned.column("aligned_len").to_numpy(zero_copy_only=False).astype(float), 1.0
+    )
+    width = z * np.sqrt(length * error_rate * (1.0 - error_rate)) / length
+    with np.errstate(invalid="ignore"):
+        close = np.isfinite(rival) & np.isfinite(ident) & (ident - rival <= width)
+    return float(close.mean()) if close.size else 0.0
+
+
 def section_reference_drift(em_dir: Path) -> ReportSection:
     """Reference and ORF length per round — the ledger #42 instrumentation."""
     rows = []
     for r, d in _rounds(em_dir):
-        nodes = _table(d / "mstep" / "nodes")
+        nodes = _round_nodes(d)
         if nodes is None or nodes.num_rows == 0:
             continue
         cons_len = pc.utf8_length(nodes.column("consensus")).to_numpy(
@@ -399,10 +486,10 @@ def _resplit_survivors(rd: Path, next_rd: Path | None) -> int | None:
     survivors = pq.read_table(merged, columns=["survivor_template_id"]).column(0)
     if len(survivors) == 0:
         return 0
-    files = sorted((next_rd / "mstep" / "nodes").glob("part-*.parquet"))
-    if not files:
+    nodes = _round_nodes(next_rd, columns=["parent_template_id"])
+    if nodes is None or nodes.num_rows == 0:
         return None
-    parents = pa_ds.dataset(files).to_table(columns=["parent_template_id"]).column(0)
+    parents = nodes.column(0)
     ids, counts = np.unique(
         parents.to_numpy(zero_copy_only=False), return_counts=True
     )
@@ -483,11 +570,25 @@ def section_template_graph(em_dir: Path) -> ReportSection:
                 f"incomplete"
             )
         kin = int(record.get("n_merged_kin", 0))
-        if kin:
+        predicate = record.get("predicate") or {}
+        # A kin merge under the guard is of a pair that is the same (or
+        # byte-identical, before 2026-11-24): a split that separated nothing.
+        # Only --merge-siblings rejoins kin that differ, which is the cycle.
+        if kin and predicate.get("merge_siblings"):
             flags.append(
                 f"r{r}: {kin:,} of {merged:,} merges rejoined templates an "
                 f"M-step split had separated (--merge-siblings) — the "
                 f"split/merge cycle measured on 2026-09-24"
+            )
+        refused_same = int(record.get("n_kin_refused_same", 0))
+        if refused_same:
+            # Only the byte-identical exemption refuses a same pair.
+            exempt = predicate.get("kin_exempt", "identical")
+            flags.append(
+                f"r{r}: {refused_same:,} pairs that are the same (equivalent, "
+                f"no edits) were kept apart only because one split made them "
+                f"(kin_exempt={exempt!r}: only byte-identical kin merge, the "
+                f"rule before 2026-11-24)"
             )
 
     parts = []
@@ -557,6 +658,25 @@ def section_template_graph(em_dir: Path) -> ReportSection:
                 )
             elif final.get("merge_applied") and final.get("n_merged"):
                 rebuilt = f" Survivors were not rebuilt: {final.get('rebuild')}."
+            if final.get("same_fold") == "ok":
+                rebuilt += (
+                    f" Then {final.get('n_same_folded', 0):,} clusters that had "
+                    f"become the same as another (equivalent, no edits) were "
+                    f"folded into it, its consensus kept"
+                    + (
+                        f"; {final['n_same_refused_extent']:,} proposed folds "
+                        f"were refused because the survivor's ends refuse a read "
+                        f"of the other, and grouped again without them"
+                        if final.get("n_same_refused_extent")
+                        else ""
+                    )
+                    + f"; {final.get('n_same_remaining', 0):,} same pairs remain "
+                    f"apart (the extent rule, or a group guard — the group's "
+                    f"ends, or kin that are not the same as each other — "
+                    f"refuses joining them)."
+                )
+            elif str(final.get("same_fold", "")).startswith("failed"):
+                rebuilt += f" The closing fold did not run: {final['same_fold']}."
             if final.get("cluster_edges_source") == "final_clusters":
                 # The round's row above is the graph the merge READ; these
                 # counts are of the clusters as written.
@@ -611,6 +731,266 @@ def section_template_graph(em_dir: Path) -> ReportSection:
     return ReportSection(title=title, body="\n\n".join(parts), flags=flags)
 
 
+def section_mstep(em_dir: Path) -> ReportSection:
+    """What the M-step did to each template, round by round.
+
+    Reads ``round.json``'s ``mstep`` block and the per-template record
+    (``mstep/templates``). A template whose kernel raised is carried by a
+    fallback node rather than dropped, and is FLAGGED: before the record a
+    failure was silent and its reads left the round. A failure that recurs on
+    the same lineage round after round comes from the data, not from chance.
+    """
+    from constellation.sequencing.transcriptome.cluster.denovo.em.round_io import (
+        StaleShardsError,
+        read_round_templates,
+    )
+
+    rows, flags = [], []
+    prev_failed: set[int] = set()
+    prev_dir: Path | None = None
+    for r, d in _rounds(em_dir):
+        block = _round_json(d).get("mstep") or {}
+        try:
+            t = read_round_templates(d)
+        except StaleShardsError:
+            t = None
+        if not block and t is None:
+            prev_failed, prev_dir = set(), d
+            continue
+        cand = sig = None
+        n_ext = n_fold = None
+        failed_ids: set[int] = set()
+        if t is not None and t.num_rows:
+            n_ext = _counter_sum(t, "n_excluded_extension")
+            n_fold = _counter_sum(t, "n_folded_same")
+            status = t.column("status").to_numpy(zero_copy_only=False)
+            ids = t.column("template_id").to_numpy(zero_copy_only=False)
+            failed_ids = set(
+                ids[
+                    np.isin(status, ["fallback_pooled", "fallback_template"])
+                ].tolist()
+            )
+            nc = t.column("n_candidates").drop_null().to_numpy(zero_copy_only=False)
+            ns = t.column("n_significant_edges").drop_null().to_numpy(
+                zero_copy_only=False
+            )
+            cand = nc[nc > 0]
+            sig = ns[ns > 0]
+        n_failed = int(block.get("n_failed", len(failed_ids)))
+        assigned = block.get("n_reads_assigned")
+        in_nodes = block.get("n_reads_in_nodes")
+        rows.append(
+            (
+                r,
+                block.get("n_templates", t.num_rows if t is not None else 0),
+                block.get("n_split", 0),
+                n_failed,
+                block.get("n_no_members", 0),
+                assigned,
+                in_nodes,
+                _q(cand),
+                _q(sig),
+                n_ext,
+                n_fold,
+            )
+        )
+        if n_failed:
+            flags.append(
+                f"round {r}: the M-step raised on {n_failed:,} template(s); "
+                "each was carried by a fallback node (see mstep/templates "
+                "for the error)"
+            )
+        if assigned is not None and in_nodes is not None and assigned != in_nodes:
+            flags.append(
+                f"round {r}: {assigned:,} reads assigned but {in_nodes:,} in "
+                "the M-step's nodes — reads were lost or double-counted"
+            )
+        if failed_ids and prev_failed and prev_dir is not None:
+            recurring = _failed_again(prev_dir, prev_failed, failed_ids)
+            if recurring:
+                flags.append(
+                    f"round {r}: {recurring:,} failing template(s) descend "
+                    "from one that failed the round before — a failure that "
+                    "comes from the data"
+                )
+        prev_failed, prev_dir = failed_ids, d
+    if not rows:
+        return ReportSection(title="M-step", body="_no M-step record_")
+    lines = [
+        "| round | templates | split | failed | no members | reads assigned "
+        "| in nodes | candidates (p50/p90) | significant edges (p50/p90) "
+        "| end columns excluded | same children folded |",
+        "|---:|---:|---:|---:|---:|---:|---:|---|---|---:|---:|",
+    ]
+    for r, n, split, failed, nomem, assigned, in_nodes, cand, sig, n_ext, n_fold in rows:
+        lines.append(
+            f"| {r} | {_fmt(n)} | {_fmt(split)} | {_fmt(failed)} | {_fmt(nomem)} "
+            f"| {_fmt(assigned)} | {_fmt(in_nodes)} | {cand} | {sig} "
+            f"| {_fmt(n_ext)} | {_fmt(n_fold)} |"
+        )
+    body = "\n".join(lines) + (
+        "\n\nCandidates and edges are over the templates that had any. "
+        "*Failed* templates kept their reads in a fallback node — the pooled "
+        "consensus with no split, or the template itself — rather than "
+        "leaving the round. *End columns excluded*: terminal extension "
+        "columns a route would have admitted, which are not candidates "
+        "(how far reads run past a template's end is extent, not a reason "
+        "to split). *Same children folded*: children of a split that the "
+        "template graph would call the same (equivalent, no edits), emitted "
+        "as one node. Both are blank for rounds recorded before the rules."
+    )
+    evidence, ev_flags = _split_evidence(em_dir)
+    if evidence:
+        body += "\n\n" + evidence
+    return ReportSection(title="M-step", body=body, flags=flags + ev_flags)
+
+
+#: Split-evidence counters, by column of the report's table (2026-11-28).
+_SPLIT_COUNTERS = (
+    ("n_pairs_same_site", "same-site pairs"),
+    ("n_pairs_below_linkage", "weak pairs refused"),
+    ("n_signatures_homopolymer", "length-only signatures"),
+    ("n_folded_homopolymer", "length-only children folded"),
+    ("n_signatures_leftover", "leftover signatures"),
+    ("n_signatures_single_site", "single-site splits"),
+    ("n_signatures_sample", "sample splits"),
+    ("n_sample_sites_tested", "sample sites tested"),
+)
+
+
+def _split_evidence(em_dir: Path) -> tuple[str, list[str]]:
+    """The split-evidence table: what each rule of 2026-11-28 did, per round,
+    with the profile and resolved values it ran under, and the sample route's
+    own dispersion (the median chi-square per df over the sites it tested and
+    did not split, ~1 when its null holds)."""
+    from constellation.sequencing.transcriptome.cluster.denovo.em.round_io import (
+        StaleShardsError,
+        read_round_sample_sites,
+        read_round_templates,
+    )
+
+    rows, flags, last_params = [], [], None
+    for r, d in _rounds(em_dir):
+        try:
+            t = read_round_templates(d)
+            sites = read_round_sample_sites(d)
+        except StaleShardsError:
+            continue
+        if t is None or not t.num_rows:
+            continue
+        sums = [_counter_sum(t, name) for name, _ in _SPLIT_COUNTERS]
+        if all(v is None for v in sums):
+            continue
+        disp = None
+        if sites is not None and sites.num_rows:
+            # Over the sites the route did NOT split: the ones its null is
+            # about. Real sample-structured alleles would inflate it.
+            unsplit = sites.filter(pc.invert(sites.column("split")))
+            per_site = (
+                unsplit.group_by(["template_id", "site"])
+                .aggregate([("chi2_per_df", "max")])
+                .column("chi2_per_df_max")
+                .drop_null()
+                .to_numpy(zero_copy_only=False)
+                if unsplit.num_rows
+                else np.zeros(0)
+            )
+            if per_site.size:
+                disp = float(np.median(per_site))
+                if per_site.size >= 20 and disp > 1.3:
+                    flags.append(
+                        f"round {r}: the sites the sample route tested and did "
+                        f"not split have a median chi-square/df of {disp:.2f} "
+                        f"over {per_site.size:,} sites, above the ~1 its null "
+                        f"expects — reads may not be independent (PCR "
+                        f"duplicates) or libraries differ technically; consider "
+                        f"--sample-split-test beta-binomial or a larger "
+                        f"--sample-split-overdispersion"
+                    )
+        rows.append((r, sums, disp))
+        params_path = d / "params.json"
+        if params_path.exists():
+            try:
+                last_params = json.loads(params_path.read_text()).get("params")
+            except ValueError:
+                pass
+    if not rows:
+        return "", flags
+    head = "| round | " + " | ".join(label for _, label in _SPLIT_COUNTERS)
+    head += " | unsplit sample sites, chi²/df (median) |"
+    sep = "|---:|" + "---:|" * (len(_SPLIT_COUNTERS) + 1)
+    lines = ["**Split evidence**", "", head, sep]
+    for r, sums, disp in rows:
+        cells = " | ".join(_fmt(v) for v in sums)
+        lines.append(f"| {r} | {cells} | {'—' if disp is None else f'{disp:.2f}'} |")
+    if last_params:
+        m = last_params.get("mstep") or {}
+        profile = last_params.get("split_profile") or "default"
+        keys = (
+            "homopolymer_one_site", "min_linkage_phi", "depletion_max_ratio",
+            "homopolymer_splits", "homopolymer_min_run", "single_site_min_frac",
+            "single_site_min_reads", "single_site_indels", "single_site_from_round",
+            "sample_splits", "sample_split_test", "sample_split_alpha",
+            "sample_split_min_effect", "sample_split_overdispersion",
+        )
+        shown = ", ".join(f"{k} {m[k]}" for k in keys if k in m)
+        units = m.get("sample_units")
+        lines += [
+            "",
+            f"Profile *{profile}*: {shown}"
+            + (f"; {len(units)} samples regrouped by --sample-units" if units else "")
+            + ".",
+        ]
+    lines += [
+        "",
+        "*Same-site pairs*: two gap columns of one homopolymer run, never tested "
+        "as a pair. *Weak pairs refused*: significant, but under the linkage "
+        "effect floor. *Length-only signatures* / *children folded*: "
+        "homopolymer run length never separated two nodes. *Leftover "
+        "signatures*: one column whose partners went to other signatures. "
+        "*Single-site* / *sample splits*: lone sites split on a frequent "
+        "minor allele, or on a share that differs between samples (a cluster "
+        "so split is selection-biased for a genotype test; "
+        "`results.split_history`). Blank for rounds recorded before the rules.",
+    ]
+    return "\n".join(lines), flags
+
+
+def _counter_sum(t, name: str) -> int | None:
+    """The sum of a nullable per-template counter; ``None`` when no template
+    of the round recorded it (a round from before the counter existed)."""
+    if name not in t.column_names:
+        return None
+    col = t.column(name)
+    if col.null_count == len(col):
+        return None
+    return int(col.drop_null().to_numpy(zero_copy_only=False).sum())
+
+
+def _fmt(v) -> str:
+    return f"{v:,}" if isinstance(v, (int, np.integer)) else "—"
+
+
+def _q(values: np.ndarray | None) -> str:
+    if values is None or values.size == 0:
+        return "—"
+    return f"{int(np.percentile(values, 50)):,} / {int(np.percentile(values, 90)):,}"
+
+
+def _failed_again(prev_dir: Path, prev_failed: set[int], failed: set[int]) -> int:
+    """How many of ``failed`` descend (by lineage) from ``prev_failed``."""
+    path = prev_dir / "lineage.parquet"
+    if not path.exists():
+        return 0
+    lin = pq.read_table(path, columns=["child_template_id", "parent_template_id"])
+    child = lin.column("child_template_id").to_numpy(zero_copy_only=False)
+    parent = lin.column("parent_template_id").to_numpy(zero_copy_only=False)
+    hit = np.isin(child, np.fromiter(failed, np.int64)) & np.isin(
+        parent, np.fromiter(prev_failed, np.int64)
+    )
+    return int(np.unique(child[hit]).size)
+
+
 def build_em_report(em_dir: Path) -> Path:
     """Assemble the EM diagnostics report under ``diagnostics/report.md``."""
     from constellation.sequencing._render import render_report
@@ -625,6 +1005,7 @@ def build_em_report(em_dir: Path) -> Path:
         section_candidate_pool,
         section_template_graph,
         section_assignment_rule,
+        section_mstep,
         section_reference_drift,
         section_cluster_sizes,
     ):

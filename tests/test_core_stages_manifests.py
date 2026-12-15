@@ -21,6 +21,69 @@ from constellation.core.manifests import (
 # ── stages ─────────────────────────────────────────────────────────────
 
 
+def test_stamped_build_builds_once_and_reuses(tmp_path: Path) -> None:
+    calls = []
+
+    def build(d: Path) -> None:
+        calls.append(d)
+        (d / "out.txt").write_text("x")
+
+    final = tmp_path / "idx"
+    assert stages.stamped_build(final, "k1", build) == final
+    assert (final / "out.txt").read_text() == "x" and stages.is_done(final, "k1")
+    assert stages.stamped_build(final, "k1", build) == final
+    assert len(calls) == 1
+    assert not calls[0].exists()  # the temporary directory was renamed
+    with pytest.raises(stages.StageConflict, match="k2"):
+        stages.stamped_build(final, "k2", build)
+    assert stages.is_done(final, "k1")  # never removed or replaced
+
+
+def test_stamped_build_failure_never_becomes_the_directory(tmp_path: Path) -> None:
+    def broken(d: Path) -> None:
+        (d / "half.txt").write_text("partial")
+        raise RuntimeError("tool died")
+
+    final = tmp_path / "idx"
+    with pytest.raises(RuntimeError, match="tool died"):
+        stages.stamped_build(final, "k", broken)
+    assert not final.exists()
+    left = [p.name for p in tmp_path.iterdir() if p.name.startswith(".idx.building-")]
+    assert len(left) == 1  # left in place, named for what it was
+    stages.stamped_build(final, "k", lambda d: (d / "ok").write_text("1"))
+    assert stages.is_done(final, "k")
+
+
+def test_stamped_build_refuses_an_unmarked_directory(tmp_path: Path) -> None:
+    (tmp_path / "idx").mkdir()
+    with pytest.raises(stages.StageConflict, match="no marker"):
+        stages.stamped_build(tmp_path / "idx", "k", lambda d: None)
+
+
+def test_stamped_build_concurrent_builders_take_turns(tmp_path: Path) -> None:
+    import threading
+    import time
+
+    calls = []
+
+    def slow(d: Path) -> None:
+        calls.append(1)
+        time.sleep(0.05)
+        (d / "out").write_text("1")
+
+    threads = [
+        threading.Thread(
+            target=stages.stamped_build, args=(tmp_path / "idx", "k", slow)
+        )
+        for _ in range(4)
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert len(calls) == 1 and stages.is_done(tmp_path / "idx", "k")
+
+
 def test_stage_key_depends_on_values_not_on_order() -> None:
     a = stages.stage_key(threads=4, inputs=["x", "y"], upstream="abc")
     assert a == stages.stage_key(upstream="abc", inputs=["x", "y"], threads=4)

@@ -7,8 +7,16 @@ and a single resolution cascade:
     1. env var          ($CONSTELLATION_<TOOL>_HOME)
     2. user home cache  (~/.constellation/<tool>/current/ — opt-in per tool)
     3. versioned layout (<repo>/third_party/<tool>/current/)
-    4. $PATH lookup     (shutil.which — for conda/system installs)
-    5. raise            (ToolNotFoundError with install hint)
+    4. interpreter bin  (the running Python's own bin/ — a conda env or
+                         venv's tools, found whether or not it is activated)
+    5. $PATH lookup     (shutil.which — for other system installs)
+    6. raise            (ToolNotFoundError with install hint)
+
+Step 4 exists because ``conda activate`` is what puts an env's ``bin/`` on
+``$PATH``: a script, cron job or IDE that runs the env's interpreter
+directly (``…/envs/constellation/bin/python``) used to find none of the
+bioconda tools installed beside it (minimap2, samtools, bgzip, mmseqs2),
+and ``doctor`` reported them missing.
 
 The home-cache step (2) is only consulted for tools that declare a
 ``user_cache_dir`` — heavy app-dir tools (e.g. EncyclopeDIA's install4j
@@ -26,6 +34,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
@@ -131,7 +140,7 @@ class ToolHandle:
 
     spec: ToolSpec
     path: Path
-    source: str  # "env", "user_cache", "versioned", or "path"
+    source: str  # "env", "user_cache", "versioned", "interpreter" or "path"
     version: str | None = None
 
     def __str__(self) -> str:  # pragma: no cover - trivial
@@ -241,6 +250,17 @@ def _probe_version(spec: ToolSpec, path: Path) -> str | None:
         return None
 
 
+def interpreter_bin() -> Path | None:
+    """The directory of the running interpreter (``sys.executable``'s
+    parent): a conda env's or venv's ``bin/``. ``None`` when Python cannot
+    say (embedded interpreters). A module function so a test that hides
+    tools by narrowing ``$PATH`` can hide this location too."""
+    exe = sys.executable
+    if not exe:
+        return None
+    return Path(exe).parent
+
+
 def find(name: str) -> ToolHandle:
     """Resolve a tool to a concrete path, or raise ToolNotFoundError."""
     if name not in _REGISTRY:
@@ -270,14 +290,25 @@ def find(name: str) -> ToolHandle:
             if artifact.exists():
                 return ToolHandle(spec, artifact, "versioned", _probe_version(spec, artifact))
 
-    # 4. $PATH lookup (conda / system binaries)
+    # 4. the running interpreter's own bin/ (a conda env or venv, activated
+    #    or not)
+    if spec.path_bin:
+        bindir = interpreter_bin()
+        if bindir is not None:
+            candidate = bindir / spec.path_bin
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                return ToolHandle(
+                    spec, candidate, "interpreter", _probe_version(spec, candidate)
+                )
+
+    # 5. $PATH lookup (other system binaries)
     if spec.path_bin:
         resolved = shutil.which(spec.path_bin)
         if resolved:
             path = Path(resolved)
             return ToolHandle(spec, path, "path", _probe_version(spec, path))
 
-    # 5. raise with install hint
+    # 6. raise with install hint
     hint = (
         f"\n  set {spec.env_var} to an existing install, or"
         f"\n  run `bash {spec.install_script}` from the repo root"

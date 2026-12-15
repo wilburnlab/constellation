@@ -272,6 +272,9 @@ def _assignments_for(read_rows, template_id, *, samples=None):
             "identity": pa.nulls(n, pa.float32()),
             "aligned_len": pa.nulls(n, pa.int32()),
             "unassigned_reason": pa.nulls(n, pa.string()),
+            "runner_up_template_id": pa.nulls(n, pa.int64()),
+            "runner_up_identity": pa.nulls(n, pa.float32()),
+            "runner_up_logl_gap": pa.nulls(n, pa.float32()),
         },
         schema=EM_ASSIGNMENT_TABLE,
     )
@@ -439,6 +442,7 @@ def test_a_capped_template_still_reports_all_of_its_reads():
                         "chain_score": pa_.nulls(n, pa_.int32()),
                         "shortlist_truncated": pa_.nulls(n, pa_.bool_()),
                         "dorado_quality": pa_.array(np.full(n, 30.0, np.float32)),
+                        "window_start": pa_.array(np.zeros(n, np.int32)),
                     },
                     schema=_READS_SCHEMA,
                 )
@@ -488,6 +492,9 @@ def test_a_capped_template_still_reports_all_of_its_reads():
             "identity": pa_.nulls(n, pa_.float32()),
             "aligned_len": pa_.nulls(n, pa_.int32()),
             "unassigned_reason": pa_.nulls(n, pa_.string()),
+            "runner_up_template_id": pa_.nulls(n, pa_.int64()),
+            "runner_up_identity": pa_.nulls(n, pa_.float32()),
+            "runner_up_logl_gap": pa_.nulls(n, pa_.float32()),
         },
         schema=EM_ASSIGNMENT_TABLE,
     )
@@ -581,7 +588,7 @@ def _edges(rows):
         "dst_row": np.array([r[1] for r in full], dtype=np.int64),
         "off_5p": np.array([r[2] for r in full], dtype=np.int64),
         "off_3p": np.array([r[3] for r in full], dtype=np.int64),
-        "identical": np.array([r[4] for r in full], dtype=bool),
+        "kin_exempt": np.array([r[4] for r in full], dtype=bool),
     }
 
 
@@ -605,7 +612,7 @@ def _survivors(rows, n_reads, seq_len, **kw):
         e["off_3p"],
         np.asarray(n_reads),
         np.asarray(seq_len),
-        identical=e["identical"],
+        kin_exempt=e["kin_exempt"],
         **{**_TOL, **kw},
     ).tolist()
 
@@ -647,9 +654,12 @@ def test_a_hub_does_not_join_two_split_siblings():
     assert _survivors(rows, reads, length, origin=origin) == [2, 1, 2]
     # --merge-siblings switches the kin guard off by passing no origin.
     assert _survivors(rows, reads, length, origin=None) == [2, 2, 2]
-    # Byte-identical siblings cannot be told apart by reads, so they merge.
-    twins = [(2, 0, 0, 0, True), (2, 1, 0, 0, True)]
+    # Siblings the merge marks kin-exempt (the same: no edits, ends within
+    # the tolerance) were separated by nothing, so they merge — when they are
+    # exempt with each other, not only with the hub.
+    twins = [(2, 0, 0, 0, True), (2, 1, 0, 0, True), (0, 1, 0, 0, True)]
     assert _survivors(twins, reads, length, origin=origin) == [2, 2, 2]
+    assert _survivors(twins[:2], reads, length, origin=origin) == [2, 1, 2]
 
 
 def test_members_on_opposite_sides_of_the_hub_are_too_far_apart():

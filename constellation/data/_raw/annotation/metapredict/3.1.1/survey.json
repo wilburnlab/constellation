@@ -1,0 +1,152 @@
+{
+ "tool": "metapredict",
+ "version": "3.1.1",
+ "torch": "2.15.0",
+ "calls": [
+  "predict_disorder(seq)",
+  "predict_disorder_domains(seq)"
+ ],
+ "threshold": 0.5,
+ "fixture_sha256": "6894b3b50a5919b3d0a5c80fa792cd2f2a65186eea04f67994399b59864b3fb6",
+ "proteins": {
+  "q0": {
+   "header": "uniprot:P01326 INS2_MOUSE signal peptide (insulin-2)",
+   "length": 110,
+   "outcome": "scored",
+   "n_scores": 110,
+   "repeatable": true,
+   "fraction_disordered": 0.1091
+  },
+  "q1": {
+   "header": "uniprot:P07724 ALBU_MOUSE signal peptide and propeptide (albumin)",
+   "length": 608,
+   "outcome": "scored",
+   "n_scores": 608,
+   "repeatable": true,
+   "fraction_disordered": 0.0411
+  },
+  "q2": {
+   "header": "uniprot:P15409 OPSD_MOUSE seven transmembrane helices (rhodopsin)",
+   "length": 348,
+   "outcome": "scored",
+   "n_scores": 348,
+   "repeatable": true,
+   "fraction_disordered": 0.1006
+  },
+  "q3": {
+   "header": "uniprot:P0DP26 CALM1_MOUSE EF-hand domains (calmodulin-1)",
+   "length": 149,
+   "outcome": "scored",
+   "n_scores": 149,
+   "repeatable": true,
+   "fraction_disordered": 0.0
+  },
+  "q4": {
+   "header": "uniprot:Q61411 RASH_MOUSE small GTPase domain (HRas)",
+   "length": 189,
+   "outcome": "scored",
+   "n_scores": 189,
+   "repeatable": true,
+   "fraction_disordered": 0.0
+  },
+  "q5": {
+   "header": "uniprot:P07978 PRM2_MOUSE disordered, arginine-rich (protamine-2)",
+   "length": 107,
+   "outcome": "scored",
+   "n_scores": 107,
+   "repeatable": true,
+   "fraction_disordered": 1.0
+  },
+  "q6": {
+   "header": "uniprot:P02340 P53_MOUSE disordered termini around a DNA-binding domain (p53)",
+   "length": 390,
+   "outcome": "scored",
+   "n_scores": 390,
+   "repeatable": true,
+   "fraction_disordered": 0.4333
+  },
+  "q7": {
+   "header": "uniprot:O55042 SYUA_MOUSE intrinsically disordered (alpha-synuclein)",
+   "length": 140,
+   "outcome": "scored",
+   "n_scores": 140,
+   "repeatable": true,
+   "fraction_disordered": 1.0
+  },
+  "q8": {
+   "header": "uniprot:P11352 GPX1_MOUSE selenocysteine U (glutathione peroxidase 1)",
+   "length": 201,
+   "outcome": "error",
+   "error": {
+    "type": "ValueError",
+    "message": "Invalid amino acid detected: U"
+   }
+  },
+  "q9": {
+   "header": "em_261116:1172 most reads of a cluster with a protein, 50149 reads, 107 aa",
+   "length": 107,
+   "outcome": "scored",
+   "n_scores": 107,
+   "repeatable": true,
+   "fraction_disordered": 1.0
+  },
+  "q10": {
+   "header": "em_261116:200 second most reads of a cluster with a protein, 46685 reads, 305 aa",
+   "length": 305,
+   "outcome": "scored",
+   "n_scores": 305,
+   "repeatable": true,
+   "fraction_disordered": 0.0
+  },
+  "q11": {
+   "header": "em_261116:1529817 longest protein, 4 reads, 2671 aa",
+   "length": 2671,
+   "outcome": "scored",
+   "n_scores": 2671,
+   "repeatable": true,
+   "fraction_disordered": 0.0176
+  },
+  "q12": {
+   "header": "em_261116:535 shortest protein, 1 reads, 30 aa",
+   "length": 30,
+   "outcome": "scored",
+   "n_scores": 30,
+   "repeatable": true,
+   "fraction_disordered": 1.0
+  },
+  "q13": {
+   "header": "edge:x calmodulin-1 with X at position 20",
+   "length": 149,
+   "outcome": "error",
+   "error": {
+    "type": "ValueError",
+    "message": "Invalid amino acid detected: X"
+   }
+  },
+  "q14": {
+   "header": "edge:terminal_stop insulin-2 ending in *",
+   "length": 111,
+   "outcome": "error",
+   "error": {
+    "type": "ValueError",
+    "message": "Invalid amino acid detected: *"
+   }
+  },
+  "q15": {
+   "header": "edge:lowercase HRas in lower case",
+   "length": 189,
+   "outcome": "scored",
+   "n_scores": 189,
+   "repeatable": true,
+   "fraction_disordered": 0.0
+  },
+  "q16": {
+   "header": "edge:length1 a single M",
+   "length": 1,
+   "outcome": "scored",
+   "n_scores": 1,
+   "repeatable": true,
+   "fraction_disordered": 1.0
+  }
+ }
+}

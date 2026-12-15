@@ -8,6 +8,24 @@ immediate signal if someone breaks the import DAG.
 # ruff: noqa: F401
 
 import constellation
+import constellation.annotation
+import constellation.annotation.base
+import constellation.annotation.databases
+import constellation.annotation.disorder
+import constellation.annotation.homology
+import constellation.annotation.keys
+import constellation.annotation.registry
+import constellation.annotation.run
+import constellation.annotation.store
+import constellation.annotation.schemas
+import constellation.sequencing.transcriptome.annotate
+import constellation.sequencing.transcriptome.annotate.base
+import constellation.sequencing.transcriptome.annotate.export
+import constellation.sequencing.transcriptome.annotate.features
+import constellation.sequencing.transcriptome.annotate.layers
+import constellation.sequencing.transcriptome.annotate.orf_features
+import constellation.sequencing.transcriptome.annotate.read_vote
+import constellation.sequencing.transcriptome.annotate.workflow
 import constellation.core
 import constellation.core.chem
 import constellation.core.chem.elements
@@ -22,8 +40,10 @@ import constellation.core.io.fasta
 import constellation.core.io.readers
 import constellation.core.io.schemas
 import constellation.core.io.text
+import constellation.core.ids
 import constellation.core.progress
 import constellation.core.manifests
+import constellation.core.revisions
 import constellation.core.stages
 import constellation.core.nn
 import constellation.core.optim
@@ -74,6 +94,7 @@ import constellation.massspec.rt.pairs
 import constellation.massspec.scans
 import constellation.massspec.bundle
 import constellation.massspec.bundle_summary
+import constellation.massspec.average
 import constellation.massspec.centroiding
 import constellation.massspec.centroiding.apex
 import constellation.massspec.centroiding.driver
@@ -89,9 +110,9 @@ import constellation.core.locks
 import constellation.massspec.cli.quantify
 import constellation.massspec.cli.report
 import constellation.massspec.cli.summarize
-import constellation.massspec.annotation
-import constellation.massspec.annotation.mzpaf
-import constellation.massspec.annotation.usi
+import constellation.massspec.notation
+import constellation.massspec.notation.mzpaf
+import constellation.massspec.notation.usi
 import constellation.massspec.library
 import constellation.massspec.library.decoys
 import constellation.massspec.library.ids
@@ -218,13 +239,9 @@ import constellation.sequencing.assembly.stats
 import constellation.sequencing.alignments
 import constellation.sequencing.alignments.alignments
 import constellation.sequencing.alignments.io
-import constellation.sequencing.annotation
-import constellation.sequencing.annotation.annotation
-import constellation.sequencing.annotation.busco
-import constellation.sequencing.annotation.io
-import constellation.sequencing.annotation.repeats
-import constellation.sequencing.annotation.telomeres
-import constellation.sequencing.annotation.transcripts
+import constellation.sequencing.reference.annotation
+import constellation.sequencing.assembly.busco
+import constellation.sequencing.reference.annotation_io
 import constellation.sequencing.io
 import constellation.sequencing.io.sam_bam
 import constellation.sequencing.readers
@@ -254,6 +271,12 @@ import constellation.sequencing.quant
 import constellation.sequencing.quant.genome_count
 import constellation.sequencing.quant.protein_counts
 import constellation.sequencing.transcriptome
+import constellation.sequencing.transcriptome.atlas
+import constellation.sequencing.transcriptome.atlas.manifest
+import constellation.sequencing.transcriptome.atlas.read
+import constellation.sequencing.transcriptome.atlas.schemas
+import constellation.sequencing.transcriptome.atlas.store
+import constellation.sequencing.transcriptome.atlas.wire
 import constellation.sequencing.transcriptome.align
 import constellation.sequencing.transcriptome.align.diagnostics
 import constellation.sequencing.transcriptome.cluster
@@ -274,6 +297,9 @@ import constellation.sequencing.transcriptome.cluster.denovo.minimizers
 import constellation.sequencing.transcriptome.cluster.denovo.orf
 import constellation.sequencing.transcriptome.cluster.denovo.em
 import constellation.sequencing.transcriptome.cluster.denovo.em.assign
+import constellation.sequencing.transcriptome.cluster.denovo.em.atlas
+import constellation.sequencing.transcriptome.cluster.denovo.em.atlas_build
+import constellation.sequencing.transcriptome.cluster.denovo.em.atlas_evidence
 import constellation.sequencing.transcriptome.cluster.denovo.em.outputs
 import constellation.sequencing.transcriptome.cluster.denovo.em.corpus
 import constellation.sequencing.transcriptome.cluster.denovo.em.diagnostics
@@ -347,6 +373,10 @@ import constellation.viz.tracks
 import constellation.viz.tracks.base
 import constellation.viz.modalities
 import constellation.viz.modalities.genome
+import constellation.viz.modalities.transcriptome
+import constellation.viz.modalities.transcriptome.cache
+import constellation.viz.modalities.transcriptome.requests
+import constellation.viz.modalities.transcriptome.session
 import constellation.viz.modalities.genome.tracks
 import constellation.viz.modalities.genome.tracks.coverage_histogram
 import constellation.viz.modalities.genome.tracks.gene_annotation

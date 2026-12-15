@@ -26,9 +26,7 @@ the fork is one survivor's consensus and its read rows.
 
 from __future__ import annotations
 
-import multiprocessing as mp
-from collections import deque
-from concurrent.futures import ProcessPoolExecutor
+from dataclasses import dataclass
 
 import numpy as np
 import pyarrow as pa
@@ -44,11 +42,13 @@ from constellation.sequencing.transcriptome.cluster.denovo.em.mstep_pool import 
     MStepParams,
     _reads,
 )
+from constellation.sequencing.transcriptome.cluster.denovo.em.pool import imap_fork
 from constellation.sequencing.transcriptome.cluster.denovo.em.realign import (
     align_finalist,
 )
 from constellation.sequencing.transcriptome.cluster.denovo.em.scheduler import (
     MIN_PLACED_FRACTION,
+    extent_ok,
     floor_per_read,
     placed_enough,
 )
@@ -81,13 +81,81 @@ _IN_FLIGHT = 4
 _MIN_PLACED_FRACTION = MIN_PLACED_FRACTION
 
 
-def align_to_survivor(read: str, consensus: str, *, identity_floor: float):
+@dataclass(frozen=True, slots=True)
+class Verdict:
+    """What the final rebuild's admission rules say of one alignment of a
+    read to a consensus: each rule judged on its own, so a caller that keeps
+    a refused read (the atlas) can say which rules refused it."""
+
+    #: ``n_match / aln_len`` under the read's floor.
+    below_floor: bool
+    #: Placed over less than half of the shorter of read and consensus.
+    under_placed: bool
+    #: An end beyond the tolerance; ``None`` when no tolerance was given (a
+    #: run from before the extent rule), so extent was not judged.
+    extent_refused: bool | None
+
+    @property
+    def admitted(self) -> bool:
+        return not (self.below_floor or self.under_placed or self.extent_refused)
+
+
+def judge_placement(
+    hit,
+    read_len: int,
+    cons_len: int,
+    *,
+    identity_floor: float,
+    end_tolerance: int | None,
+) -> Verdict:
+    """:class:`Verdict` of ``hit`` (a :class:`~.realign.Finalist` with
+    ``aln_len > 0``) of a read of ``read_len`` on a consensus of
+    ``cons_len``: the identity floor, the placement guard
+    (``scheduler.placed_enough``) and the E-step's extent rule
+    (``scheduler.extent_ok``)."""
+    return Verdict(
+        below_floor=hit.n_match / hit.aln_len < identity_floor,
+        under_placed=not placed_enough(
+            hit.q_start,
+            hit.q_end,
+            hit.t_start,
+            hit.t_end,
+            read_len,
+            cons_len,
+            fraction=_MIN_PLACED_FRACTION,
+        ),
+        extent_refused=(
+            None
+            if end_tolerance is None
+            else not extent_ok(
+                hit.q_start,
+                hit.q_end,
+                read_len,
+                hit.t_start,
+                hit.t_end,
+                cons_len,
+                tolerance=end_tolerance,
+            )
+        ),
+    )
+
+
+def align_to_survivor(
+    read: str,
+    consensus: str,
+    *,
+    identity_floor: float,
+    end_tolerance: int | None = None,
+    why: list | None = None,
+):
     """``(cigar, t_start, q_start)`` of ``read`` on ``consensus``, or ``None``
     below the floor, placed over less than half of the shorter of the two,
     or not placed at all. The E-step's aligner, run with no chain to guide
     it: the whole read is placed infix, anchor-trimmed, extended at both
     ends and score-trimmed, exactly as a shortlisted read is in a
-    ``--estep-aligner edlib`` round."""
+    ``--estep-aligner edlib`` round. ``why`` (a list) is given ``"extent"``
+    when the read placed within the floor but its ends are not within
+    ``end_tolerance`` of the survivor's."""
     hit = align_finalist(
         read,
         consensus,
@@ -98,17 +166,20 @@ def align_to_survivor(read: str, consensus: str, *, identity_floor: float):
     )
     if hit is None or hit.aln_len <= 0:
         return None
-    if hit.n_match / hit.aln_len < identity_floor:
-        return None
-    if not placed_enough(
-        hit.q_start,
-        hit.q_end,
-        hit.t_start,
-        hit.t_end,
+    verdict = judge_placement(
+        hit,
         len(read),
         len(consensus),
-        fraction=_MIN_PLACED_FRACTION,
-    ):
+        identity_floor=identity_floor,
+        end_tolerance=end_tolerance,
+    )
+    if verdict.below_floor or verdict.under_placed:
+        return None
+    # The E-step's extent rule: a read of another extent was never one of
+    # the survivor's reads (`scheduler.extent_ok`).
+    if verdict.extent_refused:
+        if why is not None:
+            why.append("extent")
         return None
     return hit.cigar, int(hit.t_start), int(hit.q_start)
 
@@ -135,6 +206,8 @@ def rebuild_one(
     params: MStepParams,
     identity_floor: float,
     quality_scale: float | None = None,
+    end_tolerance: int | None = None,
+    refused_out: list | None = None,
 ) -> tuple[int, dict | None, int, float]:
     """One survivor. Returns ``(row, rebuilt or None, n_skipped, fraction)``.
 
@@ -148,6 +221,70 @@ def rebuild_one(
     floor, a low-quality read the eased rule had assigned was dropped from
     the pool here, and a survivor made only of such reads kept the
     consensus the merge was supposed to replace (review of 91e7c69).
+    """
+    members, _rows, n_skipped, fraction = rebuild_members(
+        consensus,
+        read_rows,
+        template_id=template_id,
+        corpus_path=corpus_path,
+        params=params,
+        identity_floor=identity_floor,
+        quality_scale=quality_scale,
+        end_tolerance=end_tolerance,
+        refused_out=refused_out,
+    )
+    node = pooled_node(
+        consensus,
+        members,
+        template_id=int(template_id),
+        min_aa_length=params.min_aa_length,
+        fold_insertions=params.fold_insertions,
+        min_insertion_support=params.min_insertion_support,
+        min_extension_support=params.min_extension_support,
+        node_extent=params.node_extent,
+    )
+    if node is None:
+        return row, None, n_skipped, fraction
+    return (
+        row,
+        {
+            "consensus": node.consensus,
+            "protein": node.protein,
+            "orf_start": int(node.orf_start),
+            "orf_end": int(node.orf_end),
+            "n_inserted_columns": int(node.n_inserted_columns),
+            "n_extended_5p": int(node.n_extended_5p),
+            "n_extended_3p": int(node.n_extended_3p),
+            "n_trimmed_5p": int(node.n_trimmed_5p),
+            "n_trimmed_3p": int(node.n_trimmed_3p),
+            "n_members_used": len(members),
+            "subsample_fraction": float(fraction),
+        },
+        n_skipped,
+        fraction,
+    )
+
+
+def rebuild_members(
+    consensus: str,
+    read_rows: np.ndarray,
+    *,
+    template_id: int,
+    corpus_path: str,
+    params: MStepParams,
+    identity_floor: float,
+    quality_scale: float | None = None,
+    end_tolerance: int | None = None,
+    refused_out: list | None = None,
+) -> tuple[list[MemberSpec], np.ndarray, int, float]:
+    """The pooled reads of a survivor, aligned to its consensus.
+
+    Returns ``(members, sampled_rows, n_skipped, fraction)``: the members
+    that placed, the corpus rows considered (after the member cap — a
+    member's ``member_id`` indexes them), how many did not place, and the
+    sampled fraction. :func:`rebuild_one` and replay share it.
+    ``refused_out`` (a list) is given the corpus rows refused for their
+    extent alone, which the final merge reads to undo an absorption.
     """
     reads = _reads(corpus_path)
     rows = np.asarray(read_rows, dtype=np.int64)
@@ -170,9 +307,18 @@ def rebuild_one(
     members: list[MemberSpec] = []
     n_skipped = 0
     for i, seq in enumerate(reads.take_sequences(rows)):
-        placed = align_to_survivor(seq, consensus, identity_floor=float(floors[i]))
+        why: list = []
+        placed = align_to_survivor(
+            seq,
+            consensus,
+            identity_floor=float(floors[i]),
+            end_tolerance=end_tolerance,
+            why=why,
+        )
         if placed is None:
             n_skipped += 1
+            if why and refused_out is not None:
+                refused_out.append(int(rows[i]))
             continue
         cigar, t_start, q_start = placed
         members.append(
@@ -186,34 +332,7 @@ def rebuild_one(
                 member_id=i,
             )
         )
-    node = pooled_node(
-        consensus,
-        members,
-        template_id=int(template_id),
-        min_aa_length=params.min_aa_length,
-        fold_insertions=params.fold_insertions,
-        min_extension_support=params.min_extension_support,
-    )
-    if node is None:
-        return row, None, n_skipped, fraction
-    return (
-        row,
-        {
-            "consensus": node.consensus,
-            "protein": node.protein,
-            "orf_start": int(node.orf_start),
-            "orf_end": int(node.orf_end),
-            "n_inserted_columns": int(node.n_inserted_columns),
-            "n_extended_5p": int(node.n_extended_5p),
-            "n_extended_3p": int(node.n_extended_3p),
-            "n_trimmed_5p": int(node.n_trimmed_5p),
-            "n_trimmed_3p": int(node.n_trimmed_3p),
-            "n_members_used": len(members),
-            "subsample_fraction": float(fraction),
-        },
-        n_skipped,
-        fraction,
-    )
+    return members, rows, n_skipped, fraction
 
 
 def _pair_key(parent: np.ndarray, hap: np.ndarray) -> np.ndarray:
@@ -244,6 +363,31 @@ def _read_rows_of(
     return [sorted_row[a:b] for a, b in zip(lo.tolist(), hi.tolist())]
 
 
+def _rebuild_one_or_error(row, consensus, read_rows, **kwargs):
+    """:func:`rebuild_one`, with a failure returned rather than raised.
+
+    A rebuild that raises leaves the survivor as one whose reads could not
+    be placed does: its own consensus stands. Raised, it used to take the
+    whole final stage down with it — after every round had finished.
+    Module-level so it pickles by name.
+    """
+    refused: list = []
+    try:
+        return (
+            *rebuild_one(row, consensus, read_rows, refused_out=refused, **kwargs),
+            None,
+            np.asarray(refused, dtype=np.int64),
+        )
+    except Exception as exc:  # noqa: BLE001 — counted, and the survivor kept
+        return row, None, 0, 1.0, f"{type(exc).__name__}: {exc}"[:500], np.empty(0, np.int64)
+
+
+def _imap(fn, calls: list, threads: int):
+    """The fork-pool map the rebuild runs its survivors through
+    (:func:`~.pool.imap_fork`, shared with the atlas builder)."""
+    return imap_fork(fn, calls, threads, in_flight=_IN_FLIGHT)
+
+
 def rebuild_survivors(
     nodes: pa.Table,
     membership: pa.Table,
@@ -253,23 +397,35 @@ def rebuild_survivors(
     params: MStepParams,
     identity_floor: float,
     quality_scale: float | None = None,
+    end_tolerance: int | None = None,
+    refused_out: dict | None = None,
     threads: int = 1,
     log=None,
-) -> tuple[pa.Table, dict]:
+) -> tuple[pa.Table, dict, np.ndarray]:
     """Rebuild the consensus of the nodes at ``rows`` from their membership.
 
     ``nodes`` and ``membership`` are the final merge's outputs — the
     absorbed nodes gone and their membership re-keyed to the survivors — and
     ``rows`` the survivors that absorbed something. Returns the node table
     with those rows rewritten, and counts: ``n_rebuilt``, ``n_rebuild_failed``
-    (no read could be placed; the survivor's own consensus stands) and
-    ``n_rebuild_reads_skipped``. ``identity_floor`` and ``quality_scale``
-    are the run's admission rule, whole — see :func:`rebuild_one`.
+    (no read could be placed, or the rebuild raised; the survivor's own
+    consensus stands), ``n_rebuild_errors`` (the part of the failures that
+    raised) and ``n_rebuild_reads_skipped``. ``identity_floor`` and ``quality_scale``
+    are the run's admission rule, whole — see :func:`rebuild_one`. The third
+    value is the rows actually rebuilt (ascending), what the final clusters'
+    ``rebuilt`` flag records. ``refused_out`` (a dict) is given, per row,
+    the corpus rows its rebuild refused for their extent alone.
     """
     rows = np.asarray(rows, dtype=np.int64)
-    counts = {"n_rebuilt": 0, "n_rebuild_failed": 0, "n_rebuild_reads_skipped": 0}
+    counts = {
+        "n_rebuilt": 0,
+        "n_rebuild_failed": 0,
+        "n_rebuild_errors": 0,
+        "n_rebuild_reads_skipped": 0,
+    }
+    none = np.empty(0, dtype=np.int64)
     if rows.shape[0] == 0 or nodes.num_rows == 0:
-        return nodes, counts
+        return nodes, counts, none
     say = log or (lambda _m: None)
     read_rows = _read_rows_of(nodes, membership, rows)
     template_id = nodes.column("parent_template_id").to_numpy(zero_copy_only=False)
@@ -279,6 +435,7 @@ def rebuild_survivors(
         "params": params,
         "identity_floor": float(identity_floor),
         "quality_scale": quality_scale,
+        "end_tolerance": end_tolerance,
     }
     tasks = [
         (int(r), consensus[int(r)].as_py(), read_rows[i], int(template_id[r]))
@@ -288,41 +445,29 @@ def rebuild_survivors(
     results: dict[int, dict] = {}
 
     def take(outcome) -> None:
-        row, rebuilt, n_skipped, _fraction = outcome
+        row, rebuilt, n_skipped, _fraction, error, refused = outcome
+        if refused_out is not None and refused.size:
+            refused_out[int(row)] = refused
         counts["n_rebuild_reads_skipped"] += int(n_skipped)
+        if error is not None:
+            counts["n_rebuild_errors"] += 1
+            if counts["n_rebuild_errors"] == 1:
+                say(f"final output: rebuilding survivor row {row} raised: {error}")
         if rebuilt is None:
             counts["n_rebuild_failed"] += 1
         else:
             counts["n_rebuilt"] += 1
             results[row] = rebuilt
 
-    workers = max(1, min(int(threads), len(tasks)))
-    if workers == 1:
-        for row, seq, member_rows, tid in tasks:
-            take(rebuild_one(row, seq, member_rows, template_id=tid, **kwargs))
-    else:
-        ctx = mp.get_context("fork")
-        with ProcessPoolExecutor(max_workers=workers, mp_context=ctx) as pool:
-            flying: deque = deque()
-            try:
-                for row, seq, member_rows, tid in tasks:
-                    flying.append(
-                        pool.submit(
-                            rebuild_one,
-                            row,
-                            seq,
-                            member_rows,
-                            template_id=tid,
-                            **kwargs,
-                        )
-                    )
-                    if len(flying) >= workers * _IN_FLIGHT:
-                        take(flying.popleft().result())
-                while flying:
-                    take(flying.popleft().result())
-            finally:
-                for future in flying:
-                    future.cancel()
+    for outcome in _imap(
+        _rebuild_one_or_error,
+        [
+            ((row, seq, member_rows), {"template_id": tid, **kwargs})
+            for row, seq, member_rows, tid in tasks
+        ],
+        threads,
+    ):
+        take(outcome)
     say(
         f"final output: rebuilt {counts['n_rebuilt']:,} merged consensus"
         f"{'es' if counts['n_rebuilt'] != 1 else ''} from pooled reads"
@@ -333,7 +478,7 @@ def rebuild_survivors(
         )
     )
     if not results:
-        return nodes, counts
+        return nodes, counts, none
 
     # Replace by mask rather than through a Python list of every row's
     # value: the table is every final node, and only a few thousand of them
@@ -355,7 +500,110 @@ def rebuild_survivors(
             name,
             pc.replace_with_mask(column, pa.array(mask), values),
         )
-    return out.cast(nodes.schema), counts
+    return out.cast(nodes.schema), counts, rebuilt_rows
 
 
-__all__ = ["REBUILT_COLUMNS", "align_to_survivor", "rebuild_one", "rebuild_survivors"]
+#: Reads fetched from the corpus at a time by the extent check, which stops
+#: at the first refusal and so should not fetch what it will not read.
+_EXTENT_CHUNK = 256
+
+
+def _refuses_for_extent(
+    consensus: str,
+    read_rows: np.ndarray,
+    *,
+    corpus_path: str,
+    identity_floor: float,
+    quality_scale: float | None,
+    end_tolerance: int,
+) -> bool:
+    """Does ``consensus`` refuse any of ``read_rows`` for its extent alone?
+
+    EVERY read, not the rebuild's member sample: the answer decides where all
+    of them belong, and an outlier outside a sample would move with the rest
+    unexamined (Codex's review, 2026-11-25). Reads are fetched a chunk at a
+    time and the walk stops at the first refusal; nothing is built from the
+    alignments. A check that raises answers yes: the caller joins only what
+    it could check. Module-level so it pickles by name.
+    """
+    try:
+        reads = _reads(corpus_path)
+        rows = np.asarray(read_rows, dtype=np.int64)
+        if quality_scale is None:
+            floors = np.full(rows.shape[0], float(identity_floor))
+        else:
+            floors = floor_per_read(
+                _quality(reads, corpus_path)[rows],
+                p_floor=float(identity_floor),
+                quality_scale=float(quality_scale),
+            )
+        for at in range(0, rows.shape[0], _EXTENT_CHUNK):
+            for i, seq in enumerate(reads.take_sequences(rows[at : at + _EXTENT_CHUNK])):
+                why: list = []
+                placed = align_to_survivor(
+                    seq,
+                    consensus,
+                    identity_floor=float(floors[at + i]),
+                    end_tolerance=end_tolerance,
+                    why=why,
+                )
+                if placed is None and why:
+                    return True
+    except Exception:  # noqa: BLE001 — undecided is refused, never joined
+        return True
+    return False
+
+
+def extent_refusals(
+    nodes: pa.Table,
+    membership: pa.Table,
+    absorbed: np.ndarray,
+    survivor: np.ndarray,
+    corpus_path: str,
+    *,
+    identity_floor: float,
+    quality_scale: float | None = None,
+    end_tolerance: int | None = None,
+    threads: int = 1,
+) -> np.ndarray:
+    """Which absorptions the extent rule refuses, building no consensus.
+
+    For each pair ``(absorbed[i], survivor[i])`` of node rows, every read of
+    the absorbed node is aligned to the survivor's consensus with the
+    rebuild's aligner, under the run's floor read by read, until one is
+    refused for its extent (:func:`_refuses_for_extent`). The final stage's
+    closing fold joins clusters that are already the same
+    (:func:`~.rounds._fold_same_final`), so the survivor's consensus stands
+    and only the reads' ends are in question: a node whose reads reach more
+    than the tolerance past the survivor's ends was never of its extent.
+    ``end_tolerance=None`` (no extent rule) refuses nothing.
+    """
+    absorbed = np.asarray(absorbed, dtype=np.int64)
+    survivor = np.asarray(survivor, dtype=np.int64)
+    out = np.zeros(absorbed.shape[0], dtype=bool)
+    if absorbed.shape[0] == 0 or end_tolerance is None:
+        return out
+    read_rows = _read_rows_of(nodes, membership, absorbed)
+    consensus = nodes.column("consensus")
+    kwargs = {
+        "corpus_path": str(corpus_path),
+        "identity_floor": float(identity_floor),
+        "quality_scale": quality_scale,
+        "end_tolerance": int(end_tolerance),
+    }
+    calls = [
+        ((consensus[int(s)].as_py(), read_rows[i]), kwargs)
+        for i, s in enumerate(survivor.tolist())
+    ]
+    for i, refused in enumerate(_imap(_refuses_for_extent, calls, threads)):
+        out[i] = bool(refused)
+    return out
+
+
+__all__ = [
+    "REBUILT_COLUMNS",
+    "align_to_survivor",
+    "extent_refusals",
+    "rebuild_one",
+    "rebuild_survivors",
+]

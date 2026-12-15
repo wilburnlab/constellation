@@ -47,8 +47,8 @@ from pathlib import Path
 from typing import Any
 
 from constellation import __version__ as _CONSTELLATION_VERSION
-from constellation.sequencing.annotation.annotation import Annotation
-from constellation.sequencing.annotation.io import save_annotation
+from constellation.sequencing.reference.annotation import Annotation
+from constellation.sequencing.reference.annotation_io import save_annotation
 from constellation.sequencing.reference import handle as ref_handle
 from constellation.sequencing.reference.handle import (
     Handle,
@@ -1312,7 +1312,7 @@ def _cache_is_complete(release_dir: Path) -> bool:
 
 def _load_from_cache(release_dir: Path) -> tuple[GenomeReference, Annotation]:
     """Load (GenomeReference, Annotation) from a populated cache slot."""
-    from constellation.sequencing.annotation.io import load_annotation
+    from constellation.sequencing.reference.annotation_io import load_annotation
     from constellation.sequencing.reference.io import load_genome_reference
 
     genome = load_genome_reference(release_dir / "genome")
@@ -1367,10 +1367,15 @@ def _write_into_cache(
         save_genome_reference(genome, stage / "genome")
     if annotation is not None:
         save_annotation(annotation, stage / "annotation")
+    sha256_map = dict(sha256_map)
     if protein_fasta_src is not None:
         shutil.copy2(protein_fasta_src, stage / "protein.faa")
+        # The digests above are of the downloads; these are of what is
+        # stored, which is what a later check of the install can verify.
+        sha256_map["stored_protein_faa"] = _sha256_of(stage / "protein.faa")
     if cdna_fasta_src is not None:
         shutil.copy2(cdna_fasta_src, stage / "cdna.fna")
+        sha256_map["stored_cdna_fna"] = _sha256_of(stage / "cdna.fna")
     write_meta_toml(
         stage,
         handle=handle,
@@ -1391,16 +1396,141 @@ def _write_into_cache(
     )
 
     promote_partial(release_dir)
+    _point_organism_at(release_dir, handle, has_genome=genome is not None)
 
-    # Update the organism's `current` pointer.
+
+def _usable_fasta_records(path: Path) -> int:
+    """Records of the FASTA at ``path`` (gzip read through) that have a
+    sequence. Raises ``ValueError`` when the file is not FASTA (its first
+    non-blank line is not a ``>`` header). One streaming pass."""
+    opener = gzip.open if path.suffix == ".gz" else open
+    n = 0
+    in_record = has_sequence = False
+    first = True
+    with opener(path, "rt", encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            text = line.strip()
+            if not text:
+                continue
+            if first and not text.startswith(">"):
+                raise ValueError(f"{path} is not FASTA: its first line is not a '>' header")
+            first = False
+            if text.startswith(">"):
+                n += int(in_record and has_sequence)
+                in_record, has_sequence = True, False
+            else:
+                has_sequence = True
+    return n + int(in_record and has_sequence)
+
+
+def install_local_release(
+    handle: Handle,
+    *,
+    genome: GenomeReference | None = None,
+    annotation: Annotation | None = None,
+    protein_fasta: Path | None = None,
+    cdna_fasta: Path | None = None,
+    urls: dict[str, dict[str, Any]] | None = None,
+) -> Path:
+    """Install local files into the reference cache under ``handle``, the way
+    a fetch installs downloads: under the handle's fetch lock, staged in
+    ``.partial/`` and renamed into place, with ``[contents]`` saying what
+    is there, a sha256 of each stored FASTA, and the organism's ``current``
+    pointer and default updated by the same rule (:func:`_point_organism_at`).
+
+    Any combination of a genome (with an optional annotation on it), a
+    protein FASTA and a cDNA FASTA, but at least one of them — so a de novo
+    proteome or transcriptome can be registered as a reference. Returns the
+    release directory. Raises ``FileExistsError`` if it is already installed.
+    """
+    if genome is None and protein_fasta is None and cdna_fasta is None:
+        raise ValueError("nothing to install: give a genome, a protein FASTA or a cDNA FASTA")
+    if annotation is not None and genome is None:
+        raise ValueError("an annotation needs the genome it annotates")
+    # Checked before anything is staged: a release published from an empty
+    # input becomes an install (and perhaps the organism's default) that a
+    # corrected retry then collides with.
+    if genome is not None and (genome.n_contigs == 0 or genome.total_length == 0):
+        raise ValueError("the genome FASTA holds no sequence")
+    for what, path in (("protein", protein_fasta), ("cDNA", cdna_fasta)):
+        if path is not None and _usable_fasta_records(Path(path)) == 0:
+            raise ValueError(f"the {what} FASTA {path} holds no record with a sequence")
+    if not handle.is_qualified():
+        raise ValueError(f"handle must be fully qualified (<organism>@<source>-<release>): {handle}")
+    release_dir = ref_handle.cache_root() / handle.organism / handle.release_slug()
+    resolved = _ResolvedSpec(
+        handle=handle,
+        fasta_url="",
+        gff_url="",
+        checksums_url=None,
+        checksums_kind=None,
+        assembly_name=None,
+        annotation_release=None,
+        assembly_accession=None,
+    )
+    release_dir.parent.mkdir(parents=True, exist_ok=True)
+    with acquire_fetch_lock(handle), tempfile.TemporaryDirectory(
+        dir=release_dir.parent, prefix=".import-"
+    ) as scratch:
+        if release_dir.exists():
+            raise FileExistsError(f"cache entry already exists: {release_dir}")
+
+        def plain(src: Path | None, name: str) -> Path | None:
+            # The cache stores FASTA uncompressed (protein.faa, cdna.fna).
+            if src is None:
+                return None
+            src = Path(src)
+            if src.suffix == ".gz":
+                out = Path(scratch) / name
+                _gunzip_to(src, out)
+                return out
+            return src
+
+        _write_into_cache(
+            release_dir,
+            genome=genome,
+            annotation=annotation,
+            handle=handle,
+            urls_meta=dict(urls or {}),
+            sha256_map={},
+            source_checksum_verified=False,
+            resolved=resolved,
+            force=False,
+            protein_fasta_src=plain(protein_fasta, "protein.faa"),
+            cdna_fasta_src=plain(cdna_fasta, "cdna.fna"),
+        )
+    return release_dir
+
+
+def _point_organism_at(release_dir: Path, handle: Handle, *, has_genome: bool) -> None:
+    """Update the organism's ``current`` pointer and default after an install.
+
+    A bare organism handle resolves through these, and every consumer of a
+    bare handle but one wants a genome (``transcriptome align`` and the
+    genome browser). So a proteome-only install moves neither while the
+    organism has a genome install: it becomes ``current`` only when no
+    release of the organism has a genome, and the default only when it is
+    the organism's first install. A genome install arriving where the
+    default names a proteome-only release takes the default over.
+    """
     organism_dir = release_dir.parent
-    update_current_pointer(organism_dir, handle.release_slug())
+    slug = handle.release_slug()
+    others = ref_handle._installed_release_slugs(organism_dir) - {slug}
+    others_with_genome = {
+        s for s in others if ref_handle.release_has_genome(organism_dir / s)
+    }
+    if has_genome or not others_with_genome:
+        update_current_pointer(organism_dir, slug)
 
-    # Auto-default when this is the organism's first install.
-    existing = ref_handle._installed_release_slugs(organism_dir)
     defaults_map = ref_handle.read_defaults()
-    if handle.organism not in defaults_map and len(existing) == 1:
-        set_default(handle.organism, handle.release_slug())
+    default = defaults_map.get(handle.organism)
+    if default is None:
+        if not others:
+            set_default(handle.organism, slug)
+    elif has_genome and default != slug and not ref_handle.release_has_genome(
+        organism_dir / default
+    ):
+        set_default(handle.organism, slug)
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -1525,4 +1655,5 @@ def _fetch_proteome_only(
 __all__ = [
     "FetchResult",
     "fetch_reference",
+    "install_local_release",
 ]

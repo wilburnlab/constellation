@@ -135,6 +135,7 @@ def test_tool_not_found_hint(tmp_path: Path, monkeypatch):
     empty.mkdir()
     monkeypatch.setenv("CONSTELLATION_HIFIASM_HOME", str(empty))
     monkeypatch.setenv("PATH", str(empty))
+    monkeypatch.setattr("constellation.thirdparty.registry.interpreter_bin", lambda: None)
     if shutil.which("hifiasm") is not None:  # pragma: no cover
         pytest.skip("hifiasm resolvable despite scrubbed PATH")
     reads = tmp_path / "r.fastq.gz"

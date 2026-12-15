@@ -209,7 +209,7 @@ def _finalize_stage(
 ) -> Assembly:
     """Optionally enrich with BUSCO, persist the bundle, emit a report."""
     if busco_lineage:
-        from constellation.sequencing.annotation.busco import BuscoRunner
+        from constellation.sequencing.assembly.busco import BuscoRunner
 
         busco_row, _features = BuscoRunner(lineage=busco_lineage, threads=threads).run(
             asm, stage_dir / "busco"

@@ -298,6 +298,7 @@ def paf_to_alignment_table(paf: pa.Table, *, acquisition_id: int = 0) -> pa.Tabl
             "read_group": pa.nulls(n, pa.string()),
             "is_secondary": pa.array([t == "S" for t in tp], type=pa.bool_()),
             "is_supplementary": pa.array([t == "I" for t in tp], type=pa.bool_()),
+            "window_start": pa.nulls(n, pa.int32()),
         },
         schema=ALIGNMENT_TABLE,
     )

@@ -332,3 +332,120 @@ def test_run_mmseqs_search_explicit_scratch_kept(
         stream_to_stderr=False,
     )
     assert scratch.is_dir()
+
+
+# ── a stopped parent stops mmseqs ──────────────────────────────────────
+# (Review of PR2, 2026-12-09: started with a plain Popen, an mmseqs
+# outlived a parent stopped by SIGTERM. It now runs in a session of its
+# own under ``thirdparty.process``, as a JVM does.)
+
+_FAKE_MMSEQS_SLOW = """#!/usr/bin/env bash
+if [ "$1" = "version" ]; then echo "15-fake"; exit 0; fi
+# A stubborn mmseqs ignores SIGTERM, and so does its child (inherited).
+if [ -n "$FAKE_MMSEQS_STUBBORN" ]; then trap '' TERM; fi
+sleep 300 &
+echo "$$ $!" > "$FAKE_MMSEQS_PIDFILE"
+wait
+"""
+
+_MMSEQS_WRAPPER = """
+import sys, threading
+from pathlib import Path
+from constellation.thirdparty.mmseqs2_run import run_mmseqs
+from constellation.thirdparty import process
+from constellation.thirdparty.process import cancellation_scope
+
+process._STOP_GRACE_S = float(sys.argv[3])
+
+def search():
+    run_mmseqs(["search"], log_dir=Path(sys.argv[1]), name="search", check=False)
+
+if sys.argv[2] == "main":
+    search()
+else:  # mmseqs in a worker thread, the scope in the main thread
+    with cancellation_scope():
+        worker = threading.Thread(target=search)
+        worker.start()
+        while worker.is_alive():
+            worker.join(0.1)
+"""
+
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    try:  # a zombie is not running
+        return (Path(f"/proc/{pid}/stat").read_text().split()[2]) != "Z"
+    except OSError:
+        return True
+
+
+def _gone_within(pid: int, seconds: float = 15.0) -> bool:
+    import time
+
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if not _alive(pid):
+            return True
+        time.sleep(0.05)
+    return False
+
+
+@pytest.mark.skipif(os.name != "posix", reason="process groups and signals")
+@pytest.mark.parametrize("mode", ["main", "thread"])
+@pytest.mark.parametrize("signame", ["SIGTERM", "SIGHUP"])
+@pytest.mark.parametrize("stubborn", [False, True], ids=["obliging", "stubborn"])
+def test_signalling_the_parent_stops_mmseqs(
+    tmp_path: Path, mode: str, signame: str, stubborn: bool
+) -> None:
+    """A stop signal to the parent stops mmseqs and its child, whether mmseqs
+    runs in the main thread or a worker's; one that ignores SIGTERM is killed
+    after the grace (review of PR3.0, 2026-12-10: a worker thread waited on
+    it for ever, and the parent never exited)."""
+    import signal
+    import subprocess
+    import sys
+    import time
+
+    import constellation
+
+    home = tmp_path / "mmseqs_home"
+    (home / "bin").mkdir(parents=True)
+    exe = home / "bin" / "mmseqs"
+    exe.write_text(_FAKE_MMSEQS_SLOW)
+    exe.chmod(exe.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    pidfile = tmp_path / "pids"
+    signum = getattr(signal, signame)
+    wrapper = subprocess.Popen(
+        [sys.executable, "-c", _MMSEQS_WRAPPER, str(tmp_path / "logs"), mode, "0.5"],
+        env={
+            **os.environ,
+            "CONSTELLATION_MMSEQS2_HOME": str(home),
+            "FAKE_MMSEQS_PIDFILE": str(pidfile),
+            "FAKE_MMSEQS_STUBBORN": "1" if stubborn else "",
+        },
+        cwd=Path(constellation.__file__).parents[1],
+    )
+    mmseqs_pid = child_pid = None
+    try:
+        deadline = time.monotonic() + 30
+        while not (pidfile.is_file() and pidfile.read_text().strip()):
+            assert wrapper.poll() is None, "the wrapper exited before mmseqs started"
+            assert time.monotonic() < deadline, "mmseqs never started"
+            time.sleep(0.05)
+        mmseqs_pid, child_pid = map(int, pidfile.read_text().split())
+        assert _alive(mmseqs_pid) and _alive(child_pid)
+        wrapper.send_signal(signum)  # the wrapper only, not its process group
+        assert wrapper.wait(timeout=30) == 128 + signum
+        assert _gone_within(mmseqs_pid), "mmseqs outlived its stopped parent"
+        assert _gone_within(child_pid), "mmseqs's own child outlived the parent"
+    finally:
+        if wrapper.poll() is None:
+            wrapper.kill()
+        if mmseqs_pid is not None:
+            try:
+                os.killpg(mmseqs_pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass

@@ -896,7 +896,7 @@ def test_read_reference_gene_map_dispatches_to_parquet(tmp_path: Path) -> None:
     """A directory containing ``features.parquet`` + ``manifest.json``
     is read via the Arrow path; the gene map matches what the GFF3
     parser would produce against the same source."""
-    from constellation.sequencing.annotation.io import save_annotation
+    from constellation.sequencing.reference.annotation_io import save_annotation
     from constellation.sequencing.readers.gff import read_gff3
 
     # Hand-built GFF3 with two protein-coding CDS records — one with a

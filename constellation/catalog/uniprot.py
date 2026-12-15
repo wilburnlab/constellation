@@ -266,6 +266,11 @@ def _probe_swissprot_release(*, timeout: int = 60) -> str:
     return m.group(1)
 
 
+def probe_swissprot_release(*, timeout: int = 60) -> str:
+    """The current UniProtKB release (``YYYY_NN``), from ``reldate.txt``."""
+    return _probe_swissprot_release(timeout=timeout)
+
+
 def _sha256_of(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as f:
@@ -365,6 +370,7 @@ __all__ = [
     "fetch_index",
     "fetch_swissprot",
     "parse_index",
+    "probe_swissprot_release",
     "proteomes_index_url",
     "swissprot_fasta_url",
     "swissprot_reldate_url",

@@ -48,8 +48,19 @@ EM_ASSIGNMENT_TABLE: pa.Schema = pa.schema(
         pa.field("template_row", pa.int32(), nullable=False),
         pa.field("round", pa.int32(), nullable=False),
         pa.field("weight", pa.float32(), nullable=False),
+        # The winner's alignment score (minimap2's AS, or the map-ont score
+        # recomputed from the edlib CIGAR under the two-pass aligners).
         pa.field("as_score", pa.int32(), nullable=False),
+        # The winner's SHORTFALL from the best admitted score — 0 whenever
+        # the winner has the best score, which is not a margin to anything:
+        # it is non-zero only when the rule chose on something else
+        # (replication in round 1, the likelihood after). The margin to the
+        # runner-up is the runner_up_* columns.
         pa.field("as_delta", pa.int32(), nullable=False),
+        # Rounds 2+: the winner's log-likelihood over the differing positions,
+        # and its shortfall from the best admitted one — 0 on the argmax,
+        # positive only when the abundance escape chose the winner. Null in
+        # round 1 and for an unassigned read.
         pa.field("logl", pa.float32(), nullable=True),
         pa.field("logl_delta", pa.float32(), nullable=True),
         pa.field("n_hits", pa.int32(), nullable=False),
@@ -90,6 +101,21 @@ EM_ASSIGNMENT_TABLE: pa.Schema = pa.schema(
         pa.field("identity", pa.float32(), nullable=True),
         pa.field("aligned_len", pa.int32(), nullable=True),
         pa.field("unassigned_reason", pa.string(), nullable=True),
+        # Who came second: the template the round's own rule would have
+        # chosen had the winner's template not been a candidate at all (the
+        # same ranker, every hit on the winner masked out; scheduler.
+        # runner_up). Null when the read was unassigned, had no other
+        # admitted template, or the rule never looked further — the edlib /
+        # native lazy round-1 walk stops at its first admitted hit. Under
+        # minimap2's round 2+ the likelihood exists only inside the AS
+        # shortlist; with no rival there, the best other admitted template
+        # by AS is taken and the logl gap is null.
+        pa.field("runner_up_template_id", pa.int64(), nullable=True),
+        pa.field("runner_up_identity", pa.float32(), nullable=True),
+        # logl(winner) - logl(runner-up), nats; rounds 2+ only. Negative
+        # when the abundance escape chose the winner over a better-scoring
+        # rival.
+        pa.field("runner_up_logl_gap", pa.float32(), nullable=True),
     ],
     metadata={b"schema_name": b"EmAssignmentTable"},
 )
@@ -101,12 +127,37 @@ UNASSIGNED_REASONS = (
     "below_floor",
     "no_alignment",
     "short_placement",
+    # Some template was close enough in sequence, none in extent: every
+    # candidate was set aside unaligned by the extent pre-filter, or aligned
+    # within the floor with an end beyond `end_tolerance`. Such a read seeds a
+    # template of its own the next round.
+    "extent",
 )
 
 
 def reason_tallies() -> dict[str, int]:
     """A zeroed ``n_<reason>`` counter per :data:`UNASSIGNED_REASONS`."""
     return {f"n_{reason}": 0 for reason in UNASSIGNED_REASONS}
+
+
+def lazy_round1(round_index: int, round1_rule: str) -> bool:
+    """Whether the two-pass reducer walks this round lazily: round 1 under
+    the replication rule aligns a read's candidates in replication order and
+    stops at the first admitted one."""
+    return int(round_index) <= 1 and round1_rule != "identity_band"
+
+
+def runner_up_measured(round_index: int, *, estep_aligner: str, round1_rule: str) -> bool:
+    """Whether a round's rule learns who came second.
+
+    Not under the lazy round-1 walk of the two-pass aligners (``edlib`` /
+    ``native`` with ORF seeding), which stops at its first admitted template:
+    a null runner-up there is unknown, not "no rival" — reading it as the
+    latter reported every read of such a round uncontested.
+    """
+    return not (
+        estep_aligner in ("edlib", "native") and lazy_round1(round_index, round1_rule)
+    )
 
 
 def _identity_columns(
@@ -117,6 +168,8 @@ def _identity_columns(
     group_ptr: np.ndarray,
     attempted: np.ndarray | None = None,
     placed: np.ndarray | None = None,
+    extent_refused: np.ndarray | None = None,
+    extent_cut: np.ndarray | None = None,
 ) -> tuple[pa.Array, pa.Array, pa.Array]:
     """``(identity, aligned_len, unassigned_reason)`` for one block.
 
@@ -125,6 +178,10 @@ def _identity_columns(
     for a single-pass aligner); ``placed`` marks alignments that cover
     enough of the pair to count (every one, where no guard applies). An
     unassigned read's identity is the best among alignments that COUNTED.
+    ``extent_refused`` marks hits that cleared the floor with an end beyond
+    the tolerance, ``extent_cut`` (one per group) reads some candidate of
+    which the extent pre-filter set aside: either makes an unassigned read's
+    reason ``extent``, ahead of what its other candidates failed on.
     """
     n_groups = group_ptr.size - 1
     sizes = np.diff(group_ptr)
@@ -155,19 +212,50 @@ def _identity_columns(
     )
     win_len = aln_len[slot] if aln_len.size else np.zeros(n_groups, dtype=np.int64)
     len_arr = pa.array(win_len.astype(np.int32), mask=~has)
+    by_extent = np.zeros(n_groups, dtype=bool)
+    if extent_refused is not None and extent_refused.size:
+        n_ext = np.add.reduceat(extent_refused.astype(np.int64), group_ptr[:-1])
+        by_extent |= (sizes > 0) & (n_ext > 0)
+    if extent_cut is not None:
+        by_extent |= np.asarray(extent_cut, dtype=bool)
     # Indices into UNASSIGNED_REASONS.
     reason = np.where(
         has,
         -1,
         np.where(
-            n_counted > 0,
-            1,
-            np.where(n_produced > 0, 3, np.where(n_tried > 0, 2, 0)),
+            by_extent,
+            4,
+            np.where(
+                n_counted > 0,
+                1,
+                np.where(n_produced > 0, 3, np.where(n_tried > 0, 2, 0)),
+            ),
         ),
     )
     lookup = np.array([None, *UNASSIGNED_REASONS], dtype=object)
     reason_arr = pa.array(lookup[reason + 1], pa.string())
     return ident_arr, len_arr, reason_arr
+
+
+def _column_rows(reads, name: str, rows: np.ndarray) -> np.ndarray:
+    """``getattr(reads, name)[rows]``: from a corpus, only those rows'
+    chunks (``ReadStore.take_column``; the property copies the whole
+    column); from a hand-built store, its array."""
+    if getattr(reads, "take_column", None) is not None:
+        return reads.take_column(name, np.asarray(rows, dtype=np.int64))
+    return np.asarray(getattr(reads, name))[rows]
+
+
+def _sample_ids(reads, rows: np.ndarray) -> pa.Array:
+    """The reads' sample ids, or nulls for a store without any."""
+    n = int(np.asarray(rows).shape[0])
+    if getattr(reads, "take_column", None) is not None:
+        has = reads.n_reads > 0
+    else:
+        has = np.asarray(reads.sample_id).size > 0
+    if not has:
+        return pa.nulls(n, pa.int64())
+    return pa.array(_column_rows(reads, "sample_id", rows).astype(np.int64))
 
 
 def _hit_floor(
@@ -186,7 +274,7 @@ def _hit_floor(
     if quality_scale is None:
         return float(p_floor), None
     grp_floor = sched.floor_per_read(
-        np.asarray(reads.dorado_quality, dtype=np.float64)[read_of_group],
+        np.asarray(_column_rows(reads, "dorado_quality", read_of_group), dtype=np.float64),
         p_floor=p_floor,
         quality_scale=quality_scale,
     )
@@ -224,8 +312,12 @@ def assign_block(
     keep_cigars: bool = True,
     p_floor_quality_scale: float | None = None,
     round1_rule: str = "replication",
+    end_tolerance: int | None = None,
 ) -> pa.RecordBatch:
     """Reduce one :class:`HitBlock` to one assignment row per read.
+
+    ``end_tolerance`` admits a hit only when read and template have the
+    same extent (:func:`.scheduler.extent_ok`); ``None`` does not ask.
 
     ``round1_rule`` is the seeder's property: ``"replication"`` (em-orf —
     identity among single-read seeds is self-capture bait) or
@@ -248,15 +340,27 @@ def assign_block(
     admitted, n_admitted = sched.admit_candidates(
         hb.n_match, hb.aln_len, ptr, p_floor=hit_floor
     )
+    extent_refused = None
+    if end_tolerance is not None and len(hb):
+        f = hb.int_fields(np.arange(len(hb)), _WINNER_FIELDS)
+        same = sched.extent_ok(
+            f["q_start"], f["q_end"], f["q_len"], f["t_start"], f["t_end"], f["t_len"],
+            tolerance=end_tolerance,
+        )
+        extent_refused = admitted & ~same
+        admitted = admitted & same
+        n_admitted = np.where(
+            sizes > 0, np.add.reduceat(admitted.astype(np.int64), ptr[:-1]), 0
+        )
 
     logl = np.full(hb.read_row.size, -np.inf, dtype=np.float64)
     logl_delta = np.full(hb.read_row.size, np.inf, dtype=np.float64)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        ident_h = np.where(hb.aln_len > 0, hb.n_match / np.maximum(hb.aln_len, 1), 0.0)
+    # Whether the runner-up was ranked by the likelihood (and so has a gap).
+    by_logl = np.zeros(n_groups, dtype=bool)
 
     if round_index <= 1 and round1_rule == "identity_band":
-        with np.errstate(divide="ignore", invalid="ignore"):
-            ident_h = np.where(
-                hb.aln_len > 0, hb.n_match / np.maximum(hb.aln_len, 1), 0.0
-            )
         # The read's own length, decoded once per read (PAF repeats it on
         # every line). The aligned length is NOT a stand-in for it here:
         # minimap2's hit is local, so a 300-nt hit on a 300-nt template
@@ -264,10 +368,7 @@ def assign_block(
         # template that explains all of it (review of 91e7c69). The two-pass
         # reducer already ranks on the true length.
         read_len_g = hb.int_fields(ptr[:-1], ("q_len",))["q_len"]
-        winner = sched.rank_round1_identity(
-            admitted,
-            hb.template_row,
-            ptr,
+        kw = dict(
             identity=ident_h,
             span=hb.aln_len,
             orf_replication=store.orf_replication,
@@ -277,13 +378,18 @@ def assign_block(
             z=near_tie_z,
             error_rate=error_rate,
         )
+        winner = sched.rank_round1_identity(admitted, hb.template_row, ptr, **kw)
+        runner = sched.runner_up(
+            sched.rank_round1_identity, winner, admitted, hb.template_row, ptr, **kw
+        )
     elif round_index <= 1:
-        winner = sched.rank_round1(
-            admitted,
-            hb.template_row,
-            ptr,
+        kw = dict(
             orf_replication=store.orf_replication,
             seed_read_quality=store.seed_read_quality,
+        )
+        winner = sched.rank_round1(admitted, hb.template_row, ptr, **kw)
+        runner = sched.runner_up(
+            sched.rank_round1, winner, admitted, hb.template_row, ptr, **kw
         )
     else:
         # AS shortlists; the likelihood decides. Confining the CIGAR decode to
@@ -312,10 +418,7 @@ def assign_block(
                 model=error_model,
             )
         read_len_h = hb.aln_len.astype(np.float64)
-        winner, logl_delta = sched.rank_likelihood(
-            short,
-            hb.template_row,
-            ptr,
+        kw = dict(
             logl=logl,
             support=store.node_weight,
             read_len=read_len_h,
@@ -323,9 +426,35 @@ def assign_block(
             delta_logl=delta_logl,
             support_ratio=support_ratio,
         )
+        winner, logl_delta = sched.rank_likelihood(short, hb.template_row, ptr, **kw)
+        runner = sched.runner_up(
+            sched.rank_likelihood, winner, short, hb.template_row, ptr, **kw
+        )
+        # The likelihood exists only inside the AS window: with no rival
+        # there, the best other admitted template by AS, with no logl gap.
+        by_logl = runner != sched.UNASSIGNED
+        by_as = sched.runner_up(
+            sched.rank_by_score,
+            winner,
+            admitted,
+            hb.template_row,
+            ptr,
+            score=hb.as_score,
+        )
+        runner = np.where(by_logl, runner, by_as)
 
     has = winner != sched.UNASSIGNED
     slot = np.where(has, winner, 0)
+    runner_cols = _runner_up_columns(
+        runner,
+        slot=slot,
+        has=has,
+        by_logl=by_logl,
+        template_row=hb.template_row,
+        identity=ident_h,
+        logl=logl,
+        store=store,
+    )
 
     # as_delta against the group's best ADMITTED score, for continuity with
     # the bench diagnostics.
@@ -345,7 +474,12 @@ def assign_block(
     t_id = np.where(has, store.template_id[hb.template_row[slot]], -1).astype(np.int64)
 
     ident_arr, len_arr, reason_arr = _identity_columns(
-        has, slot, np.asarray(hb.n_match), np.asarray(hb.aln_len), ptr
+        has,
+        slot,
+        np.asarray(hb.n_match),
+        np.asarray(hb.aln_len),
+        ptr,
+        extent_refused=extent_refused,
     )
     return pa.RecordBatch.from_arrays(
         [
@@ -362,16 +496,8 @@ def assign_block(
             pa.array(np.where(has, 1.0, 0.0).astype(np.float32)),
             pa.array(np.where(has, hb.as_score[slot], 0).astype(np.int32)),
             pa.array(np.where(has, best_as - hb.as_score[slot], 0).astype(np.int32)),
-            pa.array(
-                np.where(has & np.isfinite(logl[slot]), logl[slot], np.nan).astype(
-                    np.float32
-                )
-            ),
-            pa.array(
-                np.where(
-                    has & np.isfinite(logl_delta[slot]), logl_delta[slot], np.nan
-                ).astype(np.float32)
-            ),
+            _nullable_f32(logl[slot], has),
+            _nullable_f32(logl_delta[slot], has),
             pa.array(sizes.astype(np.int32)),
             pa.array(n_admitted.astype(np.int32)),
             pa.array(sizes >= int(minimap2_n) + 1),
@@ -383,17 +509,55 @@ def assign_block(
             pa.array(np.where(has, fields["t_start"], 0).astype(np.int32)),
             pa.array(np.where(has, fields["t_end"], 0).astype(np.int32)),
             cig,
-            pa.array(reads.sample_id[read_of_group].astype(np.int64))
-            if reads.sample_id.size
-            else pa.nulls(n_groups, pa.int64()),
+            _sample_ids(reads, read_of_group),
             pa.nulls(n_groups, pa.int32()),
             pa.nulls(n_groups, pa.bool_()),
             ident_arr,
             len_arr,
             reason_arr,
+            *runner_cols,
         ],
         schema=EM_ASSIGNMENT_TABLE,
     )
+
+
+def _nullable_f32(values: np.ndarray, valid: np.ndarray) -> pa.Array:
+    """Null, not NaN, where there is no value: a log-likelihood is absent in
+    round 1 and for an unassigned read, which is not a number that failed."""
+    values = np.asarray(values, dtype=np.float64)
+    ok = np.asarray(valid, dtype=bool) & np.isfinite(values)
+    return pa.array(np.where(ok, values, 0.0).astype(np.float32), mask=~ok)
+
+
+def _runner_up_columns(
+    runner: np.ndarray,
+    *,
+    slot: np.ndarray,
+    has: np.ndarray,
+    by_logl: np.ndarray,
+    template_row: np.ndarray,
+    identity: np.ndarray,
+    logl: np.ndarray,
+    store,
+) -> list[pa.Array]:
+    """``runner_up_template_id`` / ``_identity`` / ``_logl_gap`` per read."""
+    ok = (runner != sched.UNASSIGNED) & has
+    r = np.where(ok, runner, 0)
+    if template_row.size:
+        tid = np.asarray(store.template_id, dtype=np.int64)[template_row[r]]
+        ident = np.asarray(identity, dtype=np.float64)[r]
+        gap = np.asarray(logl, dtype=np.float64)[slot] - np.asarray(
+            logl, dtype=np.float64
+        )[r]
+    else:
+        tid = np.zeros(r.size, dtype=np.int64)
+        ident = gap = np.zeros(r.size, dtype=np.float64)
+    gap_ok = ok & np.asarray(by_logl, dtype=bool) & np.isfinite(gap)
+    return [
+        pa.array(np.where(ok, tid, 0).astype(np.int64), mask=~ok),
+        pa.array(np.where(ok, ident, 0.0).astype(np.float32), mask=~ok),
+        pa.array(np.where(gap_ok, gap, 0.0).astype(np.float32), mask=~gap_ok),
+    ]
 
 
 _SHORTLIST_FIELDS = ("q_start", "q_end", "t_start", "t_end")
@@ -421,6 +585,7 @@ def assign_block_edlib(
     round1_rule: str = "replication",
     near_tie_z: float = 2.0,
     error_rate: float = 0.01,
+    end_tolerance: int | None = None,
     min_placed_fraction: float = sched.MIN_PLACED_FRACTION,
     **_ignored,
 ) -> tuple[pa.RecordBatch, int]:
@@ -472,22 +637,58 @@ def assign_block_edlib(
         if hb.chain_score is not None
         else np.zeros(len(hb), dtype=np.int64)
     )
+    read_seqs = reads.take_sequences(read_of_group)
+    # The extent pre-filter: a candidate whose approximate placement already
+    # ends beyond the tolerance cannot be admitted, so it is set aside before
+    # the shortlist, where a family of longer templates would otherwise
+    # crowd out the one that matches.
+    allowed = extent_cut = None
+    if end_tolerance is not None:
+        f = hb.int_fields(np.arange(len(hb)), _SHORTLIST_FIELDS)
+        allowed = sched.extent_plausible(
+            f["q_start"],
+            f["q_end"],
+            _reads_len(read_seqs, np.arange(n_groups))[np.repeat(np.arange(n_groups), sizes)],
+            f["t_start"],
+            f["t_end"],
+            np.asarray(store.lengths(), dtype=np.int64)[hb.template_row],
+            tolerance=end_tolerance,
+        )
+        # Per read: some candidate was set aside for its extent. A read left
+        # unassigned with one is a read of no template's extent, whatever its
+        # other candidates failed on (a plausible one below the floor must
+        # not hide the template it matched at another length) — that is
+        # what reseeding reads.
+        extent_cut = (
+            np.add.reduceat((~allowed).astype(np.int64), ptr[:-1]) > 0
+        )
+        no_plausible = np.add.reduceat(allowed.astype(np.int64), ptr[:-1]) == 0
+        if no_plausible.any():
+            # A read with no plausible candidate keeps its best by chain
+            # score (one alignment, which settles it): every stage after
+            # this one assumes each read keeps a hit, and the reason it
+            # reports is `extent` whatever that alignment finds.
+            grp_h = np.repeat(np.arange(n_groups), sizes)
+            order = np.lexsort((np.arange(len(hb)), -np.asarray(chain, dtype=np.float64), grp_h))
+            first = order[ptr[:-1]]
+            allowed[first[no_plausible]] = True
     keep, chain_rank, n_eligible = sched.shortlist_by_chain(
         chain,
         ptr,
         k=shortlist_k,
         frac=shortlist_frac,
         support=np.asarray(store.node_weight, dtype=np.float64)[hb.template_row],
+        allowed=allowed,
     )
-    lazy_round1 = round_index <= 1 and round1_rule != "identity_band"
-    if lazy_round1:
+    is_lazy = lazy_round1(round_index, round1_rule)
+    if is_lazy:
         # Replication-first round 1 ranks on something the chain score knows
         # nothing about, so a chain-score shortlist would hand the ranking
         # an arbitrary subset (measured on the synthetic panel: 55% of reads
         # cut, 28 surviving templates against minimap2's 13). Every hit
         # stays a candidate; `shortlist_k` bounds the ALIGNMENT ATTEMPTS of
         # the lazy walk instead, which usually stops at the first.
-        keep = np.ones(len(hb), dtype=bool)
+        keep = np.ones(len(hb), dtype=bool) if allowed is None else allowed.copy()
     sel = np.flatnonzero(keep)  # hit order is preserved, so groups stay contiguous
     sub_sizes = np.add.reduceat(keep.astype(np.int64), ptr[:-1])
     sub_ptr = np.concatenate([[0], np.cumsum(sub_sizes)]).astype(np.int64)
@@ -506,7 +707,6 @@ def assign_block_edlib(
     t_end = np.zeros(m, dtype=np.int64)
     cigars: list[str | None] = [None] * m
 
-    read_seqs = reads.take_sequences(read_of_group)
     tmpl_cache: dict[int, str] = {}
     # One len() per READ, gathered per hit: round 1's lazy walk keeps every
     # hit, and a Python call per hit there is tens of millions a block.
@@ -555,16 +755,29 @@ def assign_block_edlib(
             fraction=min_placed_fraction,
         )
 
-    def _admitted() -> np.ndarray:
+    def _same_extent() -> np.ndarray:
+        return sched.extent_ok(
+            q_start, q_end, read_len_h, t_start, t_end, t_len_h, tolerance=end_tolerance
+        )
+
+    def _cleared() -> np.ndarray:
+        """Aligned, placed and within the floor: admitted but for extent."""
         with np.errstate(divide="ignore", invalid="ignore"):
             ident = np.where(aln_len > 0, n_match / np.maximum(aln_len, 1), 0.0)
         return aligned & (aln_len > 0) & _placed() & (ident >= sub_floor)
 
+    def _admitted() -> np.ndarray:
+        return _cleared() & _same_extent()
+
     logl = np.full(m, -np.inf, dtype=np.float64)
     logl_delta = np.full(m, np.inf, dtype=np.float64)
     winner = np.full(n_groups, sched.UNASSIGNED, dtype=np.int64)
+    # The lazy round-1 walk stops at its first admitted hit, so it never
+    # learns who came second: its runner-up stays null.
+    runner = np.full(n_groups, sched.UNASSIGNED, dtype=np.int64)
+    by_logl = np.zeros(n_groups, dtype=bool)
 
-    if lazy_round1:
+    if is_lazy:
         quality = np.asarray(store.seed_read_quality, dtype=np.float64)[t_row]
         rep = np.asarray(store.orf_replication, dtype=np.int64)[t_row]
         order = np.lexsort((t_row, -quality, -rep, sub_grp))
@@ -588,10 +801,7 @@ def assign_block_edlib(
         admitted = _admitted()
         with np.errstate(divide="ignore", invalid="ignore"):
             ident = np.where(aln_len > 0, n_match / np.maximum(aln_len, 1), 0.0)
-        winner = sched.rank_round1_identity(
-            admitted,
-            t_row,
-            sub_ptr,
+        kw = dict(
             identity=ident,
             span=aln_len,
             orf_replication=store.orf_replication,
@@ -600,6 +810,10 @@ def assign_block_edlib(
             template_len=store.lengths().astype(np.float64),
             z=near_tie_z,
             error_rate=error_rate,
+        )
+        winner = sched.rank_round1_identity(admitted, t_row, sub_ptr, **kw)
+        runner = sched.runner_up(
+            sched.rank_round1_identity, winner, admitted, t_row, sub_ptr, **kw
         )
     else:
         for i in range(m):
@@ -617,10 +831,7 @@ def assign_block_edlib(
                 store=store,
                 model=error_model,
             )
-        winner, logl_delta = sched.rank_likelihood(
-            admitted,
-            t_row,
-            sub_ptr,
+        kw = dict(
             logl=logl,
             support=store.node_weight,
             read_len=aln_len.astype(np.float64),
@@ -628,9 +839,26 @@ def assign_block_edlib(
             delta_logl=delta_logl,
             support_ratio=support_ratio,
         )
+        winner, logl_delta = sched.rank_likelihood(admitted, t_row, sub_ptr, **kw)
+        runner = sched.runner_up(
+            sched.rank_likelihood, winner, admitted, t_row, sub_ptr, **kw
+        )
+        by_logl = runner != sched.UNASSIGNED
 
     has = winner != sched.UNASSIGNED
     slot = np.where(has, winner, 0)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        ident_all = np.where(aln_len > 0, n_match / np.maximum(aln_len, 1), 0.0)
+    runner_cols = _runner_up_columns(
+        runner,
+        slot=slot,
+        has=has,
+        by_logl=by_logl,
+        template_row=t_row,
+        identity=ident_all,
+        logl=logl,
+        store=store,
+    )
     n_admitted = (
         np.add.reduceat(admitted.astype(np.int64), sub_ptr[:-1])
         if m
@@ -640,7 +868,7 @@ def assign_block_edlib(
     best_score = np.maximum.reduceat(masked, sub_ptr[:-1]) if m else np.zeros(n_groups)
     best_score = np.where(np.isfinite(best_score), best_score, 0.0)
 
-    if lazy_round1:
+    if is_lazy:
         # The walk gave up after `shortlist_k` attempts with candidates left:
         # an admissible one may have been among them.
         truncated = ~has & (sizes > int(shortlist_k))
@@ -667,7 +895,15 @@ def assign_block_edlib(
         return np.where(has, a[slot] if m else 0, 0)
 
     ident_arr, len_arr, reason_arr = _identity_columns(
-        has, slot, n_match, aln_len, sub_ptr, attempted=aligned, placed=_placed()
+        has,
+        slot,
+        n_match,
+        aln_len,
+        sub_ptr,
+        attempted=aligned,
+        placed=_placed(),
+        extent_refused=_cleared() & ~_same_extent() if end_tolerance is not None else None,
+        extent_cut=extent_cut,
     )
     cap_col = cap_hit if cap_hit is not None else sizes >= int(minimap2_n) + 1
     batch = pa.RecordBatch.from_arrays(
@@ -680,16 +916,8 @@ def assign_block_edlib(
             pa.array(np.where(has, 1.0, 0.0).astype(np.float32)),
             pa.array(_w(score).astype(np.int32)),
             pa.array(np.where(has, best_score - _w(score), 0).astype(np.int32)),
-            pa.array(
-                np.where(has & np.isfinite(_w(logl)), _w(logl), np.nan).astype(
-                    np.float32
-                )
-            ),
-            pa.array(
-                np.where(
-                    has & np.isfinite(_w(logl_delta)), _w(logl_delta), np.nan
-                ).astype(np.float32)
-            ),
+            _nullable_f32(_w(logl), has),
+            _nullable_f32(_w(logl_delta), has),
             pa.array(sizes.astype(np.int32)),
             pa.array(n_admitted.astype(np.int32)),
             pa.array(np.asarray(cap_col, dtype=bool)),
@@ -699,14 +927,13 @@ def assign_block_edlib(
             pa.array(_w(t_start).astype(np.int32)),
             pa.array(_w(t_end).astype(np.int32)),
             pa.array(win_cig, pa.large_string()),
-            pa.array(reads.sample_id[read_of_group].astype(np.int64))
-            if reads.sample_id.size
-            else pa.nulls(n_groups, pa.int64()),
+            _sample_ids(reads, read_of_group),
             pa.array(np.where(has, chain[sel[slot]] if m else 0, 0).astype(np.int32)),
             pa.array(truncated.astype(bool)),
             ident_arr,
             len_arr,
             reason_arr,
+            *runner_cols,
         ],
         schema=EM_ASSIGNMENT_TABLE,
     )
@@ -1155,8 +1382,8 @@ def _unassigned_batch(
             pa.array(np.zeros(n, dtype=np.float32)),
             zero32,
             zero32,
-            pa.array(np.full(n, np.nan, dtype=np.float32)),
-            pa.array(np.full(n, np.nan, dtype=np.float32)),
+            pa.nulls(n, pa.float32()),
+            pa.nulls(n, pa.float32()),
             zero32,
             zero32,
             pa.array(np.zeros(n, dtype=bool)),
@@ -1166,14 +1393,15 @@ def _unassigned_batch(
             zero32,
             zero32,
             pa.nulls(n, pa.large_string()),
-            pa.array(reads.sample_id[rows].astype(np.int64))
-            if reads.sample_id.size
-            else pa.nulls(n, pa.int64()),
+            _sample_ids(reads, rows),
             pa.nulls(n, pa.int32()),
             pa.nulls(n, pa.bool_()),
             pa.nulls(n, pa.float32()),
             pa.nulls(n, pa.int32()),
             pa.array([reason] * n, pa.string()),
+            pa.nulls(n, pa.int64()),
+            pa.nulls(n, pa.float32()),
+            pa.nulls(n, pa.float32()),
         ],
         schema=EM_ASSIGNMENT_TABLE,
     )
@@ -1232,5 +1460,7 @@ __all__ = [
     "assign_block",
     "assign_block_edlib",
     "assign_blocks",
+    "lazy_round1",
     "run_em_estep",
+    "runner_up_measured",
 ]

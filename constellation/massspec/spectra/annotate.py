@@ -104,7 +104,7 @@ def ion_ladder(
     """The peptide's theoretical fragment ions (``ION_LADDER_SCHEMA``),
     sorted by series, number and charge: the channels the sweep would
     trace, from the same generator."""
-    from constellation.massspec.annotation.mzpaf import fragment_row_to_mzpaf
+    from constellation.massspec.notation.mzpaf import fragment_row_to_mzpaf
     from constellation.massspec.peptide.ions import ion_number
 
     channels, peptide = _one_peptide_fragments(modified_sequence, ion_types=ion_types,
@@ -152,7 +152,7 @@ def annotate_spectrum(
     """
     import torch
 
-    from constellation.massspec.annotation.mzpaf import fragment_row_to_mzpaf
+    from constellation.massspec.notation.mzpaf import fragment_row_to_mzpaf
     from constellation.massspec.peptide.ions import ion_number
     from constellation.massspec.peptide.match import match_mz
     from constellation.massspec.peptide.mz import precursor_mz
