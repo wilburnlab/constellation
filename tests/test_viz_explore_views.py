@@ -384,3 +384,57 @@ def test_a_genome_save_without_a_view_still_overwrites(client, home) -> None:
     assert r.status_code == 201 and r.json()["generation"] == 2
     r = client.post("/api/saved-sessions", json={**body, "view": {"version": 1, "durable": {}}})
     assert r.status_code == 400 and "keeps no views" in r.text
+
+
+def test_a_view_keeps_its_open_page(client, atlas, home) -> None:
+    """§3.11: the page instance (frame, members, population) is durable
+    state. Its members are kept in the JSON (a page holds at most 1,000),
+    held again when the view is read, and reopen the same instance."""
+    from constellation.viz.explore.budget import BUDGET
+    from constellation.viz.modalities.transcriptome import pages
+
+    pages.PAGES.clear()
+    sid = _open(client, atlas.atlas_dir)
+    base = _base(sid, atlas.atlas_dir)
+    pop = client.get(f"{base}/columns").json()["population"]
+    up = _upload(client, base, [1, 2, 3, 4], pop)
+    r = client.post(f"{base}/pages", json={"selection": up["selection"], "frame": 3})
+    assert r.status_code == 200, r.text
+    meta = r.json()
+    members = {"name": "page", "digest": meta["members"]["selection"], "population": pop,
+               "count": meta["n_members"], "provenance": meta["members"]["provenance"]}
+    view = _view()
+    view["durable"]["page"] = {"members": members, "frame": 3, "population": pop, "label": "selection s"}
+    saved = _save(client, atlas, view)
+
+    BUDGET.clear()
+    pages.PAGES.clear()
+    got = client.get(f"/api/saved-sessions/{saved['slug']}").json()
+    assert got["damaged"] == []
+    page = got["view"]["durable"]["page"]
+    assert page["frame"] == 3 and page["label"] == "selection s"
+    assert page["members"]["ids"] == [1, 2, 3, 4] and page["members"]["digest"] == members["digest"]
+    again = client.post(f"{base}/pages", json={"selection": page["members"]["digest"], "frame": 3})
+    assert again.status_code == 200, again.text
+    assert again.json()["page"] == meta["page"]
+
+    # a frame outside the members, or members the server does not hold
+    bad = _view()
+    bad["durable"]["page"] = {**view["durable"]["page"], "frame": 9}
+    assert "not among its members" in _save(client, atlas, bad, status=422)["error"]
+    forgotten = _view()
+    forgotten["durable"]["page"] = {**view["durable"]["page"],
+                                    "members": _sel("page", [5, 6], pop)}
+    assert _save(client, atlas, forgotten, status=409)["error"] == "selection_unknown"
+
+    # members whose ids no longer give their handle: the page is dropped, said
+    path = home / f"{saved['slug']}.toml"
+    raw = tomllib.loads(path.read_text())
+    durable = json.loads(raw["view"]["durable"])
+    durable["page"]["members"]["ids"] = [1, 2]
+    text = path.read_text().replace(raw["view"]["durable"].replace("\\", "\\\\").replace('"', '\\"'),
+                                    json.dumps(json.dumps(durable, sort_keys=True))[1:-1])
+    path.write_text(text)
+    got = client.get(f"/api/saved-sessions/{saved['slug']}").json()
+    assert got["view"]["durable"]["page"] is None
+    assert [d["name"] for d in got["damaged"]] == ["page"]

@@ -402,7 +402,7 @@ Codex's P2-9, P2-10, P2-11 and P3-4.
 
   The frame belongs to the instance and is drawn on every window. Coverage and the similarity order describe the instance, and their labels say so.
 - **The domain function.** `atlas.read.align_group(atlas, frame, members) -> GroupTables` is declared in the modality's `DOMAIN_IMPORTS`.
-  - Sequences come through the FASTA index, or from `sequences.parquet` when the revision has no `fasta/`. That fallback is slower (3–7 s for a thousand scattered clusters), so the server warns.
+  - Sequences come through the FASTA index, or from `sequences.parquet` when the revision has no `fasta/`. That fallback is slower, so the server warns (P8 measured 27–55 s for a thousand scattered clusters on em_261116, which touch almost every row group; the 3–7 s first written here was not of scattered ids).
   - Each member is aligned to the frame with `realign.align_finalist` the way `col_map` does: the shorter infix into the longer, anchor-trimmed, ends re-extended.
 - **The event wire.** It is lossless. A decoder given only the frame's sequence and the tables rebuilds each member's consensus exactly. Coordinates are 0-based half-open on the frame, and members are in their own (sense) orientation. Per member:
   - **`span_lo`, `span_hi`:** the frame columns the alignment covers.
@@ -822,6 +822,82 @@ The same run then made two queries. The list shows 282,535 clusters, with the ge
   The viz suite (345) passes, and ruff is clean.
 - Frontend: 484 in 36 files, plus typecheck. New: `explore/view.test.ts` (9: what is saved; exact, same-population and other-population restores; kept older revisions; left-out columns and groupings; damaged and forgotten selections) and seven browser tests (save, overwrite by generation and its conflict, re-upload, restore from the URL, the report, an unreadable view, Explore only).
 - Under other jobs' load, gate 3's timing ceiling (p95 < 60 ms per jump in jsdom) failed once in a full run and passed alone (11.8 ms p95). It is a ceiling, not the measurement, and is left as it is.
+
+### P8's report (2026-12-15)
+
+**The domain** (`sequencing/transcriptome/atlas/group.py`, `atlas.read.align_group`, `core/io/faidx.py`):
+- `align_group(atlas, frame, members, *, check)` aligns each member to the frame on its own, as §3.7 says, and returns `GroupTables`: the frame's sequence, the rows (in similarity order), departures, insertions, where the sequences came from, and warnings. `rebuild_member` rebuilds a member's consensus from them, and the tests rebuild every aligned member exactly.
+- **A placement guard.** An alignment must place at least half the shorter sequence (the E-step's `MIN_PLACED_FRACTION`). Otherwise the member is unaligned, with the reason "placed on less than half the shorter sequence". Without the guard, an unrelated member came back aligned over a few bases.
+- **`realign` moved** from `cluster/denovo/em/realign.py` to `cluster/denovo/realign.py`. The atlas may import nothing of the EM (the atlas review's S6 test), and the page needs `align_finalist`. `em/realign.py` re-exports the same names. No code changed, and the EM's tests pass.
+- **Sequences through `core.io.faidx`.** `FastaIndex` is a new reader of a plain or BGZF FASTA by its `.fai` and `.gzi`: the names in Arrow, the offsets in numpy, a sorted lookup made on first use, and only the blocks a fetch spans decompressed. Each call opens its own file, so one index serves every thread.
+  - pysam's `FastaFile`, used first, opened em_261116's FASTA in 12.5 s and 525 MB, on every request.
+  - The new index opens in 1.0 s and builds its lookup in 1.2 s on first use. After that, 1,000 scattered records take 0.3 s, equal to htslib's on every record.
+  - Two revisions' indexes are kept (`group.FASTA_CACHE_SIZE`).
+  - Each consensus is checked against the index's digest; one that differs is left out and named.
+
+**The server** (`viz/modalities/transcriptome/pages.py`, routes in `endpoints.py`):
+- `POST …/runs/{key}/pages` takes `{selection, frame?, revision?}`; `GET …/pages/{page}/{rows|departures|insertions}` serves the tables as Arrow, with `X-Atlas-Revision`, `X-Page` and `X-Total-Rows`.
+- **The instance.**
+  - Its source is a held selection of the revision's population (409 otherwise). Its frame is the deepest member (ties to the lower id), or the one asked for (422 when it is not in the source).
+  - It holds at most 1,000 members, the deepest, the frame always among them. The rest are counted in `left_out`.
+  - Its id is a BLAKE2b of the revision, population, frame and members. An instance is kept in an LRU of 16; a page let go is a 404 `page_unknown`, and the client opens it again.
+  - Alignment runs on the explore executor, under the request's cancellation (499, nothing cached).
+- **The members are held as a selection** (provenance `page`, with the page and frame) and returned as `members`. So the page's labels and colours come from one query naming that selection: a filter listing 1,000 ids would pass the grammar's 2,000-character limit.
+- **No id check.** A population digest covers the whole index, so a selection of this population names only this revision's clusters. The id check (5.3 s on em_261116) is not run.
+- **Saved views keep the page** (§3.11). `durable.page` holds the members (at most 1,000, kept in the JSON, never a sidecar), the frame, the population and a label.
+  - On save the members are checked and held as a view's selections are. A frame not among them is a 422.
+  - Members whose ids no longer give their handle drop the page, which is listed in `damaged`.
+  - On restore, a page of the same population is opened again by its members and frame, which gives the same instance. A page of other clusters is not opened, and the report says so.
+  - Pinned views are kept in the presentation and pinned again on restore. No control pins a view yet.
+
+**The client** (`engine/matrix`, `page_data.ts`, `PageView.ts`, `TranscriptomeBrowser.ts`, `explore/`):
+- **`engine/matrix` gains end marks** for each row: an overhang (amber) or a clip (grey, half height), as a stub outside the span. At the letters level it shows their lengths, and the length of each insertion. A row whose span is out of view still marks its end at the edge. These are generic, tested with no transcriptome input, and counted in the export's glyph cost.
+- **The page view replaces the support view** in the right pane until it is closed:
+  - a toolbar: what the page is, its order (identity to the frame, start, or the list's colour column), Save SVG and Close;
+  - a sentence saying each row is its own pairwise alignment to the frame;
+  - tracks: the ruler, the frame's ORF and the page's coverage;
+  - labels coloured and labelled as the list is (a click opens that cluster);
+  - the matrix, with 2-D pan and zoom;
+  - a legend, and the members not aligned, with their reasons and lengths.
+  It opens the page again when the server let it go, and uploads a selection the server forgot.
+- **Two ways in.**
+  - *Page* on a selection in the Selections panel.
+  - *Page of its gene* in a cluster's detail, when the atlas has `same_gene`. It snapshots the cluster's `same_gene` component and opens a page of it framed on that cluster.
+
+**On em_261116** (`viz transcriptome` over HTTP, warm OS cache, one process):
+
+| Request | Time |
+|---|---|
+| a snapshot of `n_reads >= 2` (282,535 clusters) | 0.76 s |
+| a page of its 1,000 deepest: the process's first page (2.4 s of it is the FASTA index's first use) | 5.4 s |
+| the same page again (cached instance) | 0.21 s |
+| its tables (rows, 1.66 MB) | 0.02 s |
+| a new 1,000-member instance, the FASTA open (five frames) | 0.93–1.36 s |
+| the gene page of cluster 1172 (Prm2): 480 clusters, 473 aligned | 0.88 s |
+
+- The 1,000 deepest clusters are unrelated, so 999 are unaligned, as they should be.
+- One new instance took 7.5 s, the first request after an idle spell. It did not happen again. P9 measures the p95.
+- `align_group` alone takes 1.2–1.3 s for 1,000 members, most of it the pairwise aligner.
+- A headless Chrome screenshot of the Prm2 page showed the frame, ORF, coverage, labels, rows, legend and the seven members not aligned.
+
+**Defects caught by P8's own tests and probes before commit:**
+- An unrelated member was reported as aligned (now the placement guard).
+- `group.py` imported the EM (now the `realign` move).
+- *Page of its gene* wrote `==`, which the grammar refuses: its equality is `=`. The test server had accepted it.
+- An index that runs into the next record's header could pass the length check. `FastaIndex` refuses a fetched sequence containing `>`.
+- Two costs on real data: pysam's FASTA open, and the id check.
+
+**Tests:**
+- Python:
+  - `test_atlas_group.py` (8): every member rebuilt from the wire, ends and events told apart (an unrelated member unaligned), the order, random round trips, FASTA and parquet alike, a consensus not the index's, an unknown id, the check that stops the work;
+  - `test_core_io_faidx.py` (7): plain and CRLF files, missing names, indexes that disagree with their file, gzip that is not BGZF, BGZF against htslib across blocks, a missing `.gzi`, threads;
+  - `test_viz_explore_pages.py` (9): the instance, its id, a chosen frame, refusals, a large source, eviction, revisions, another population, the parquet warning, cancellation;
+  - one test in `test_viz_explore_views.py`: the page in a saved view, its refusals and damaged members.
+- Frontend: 505 tests in 37 files, plus typecheck.
+  - `engine/matrix` (5 new): end marks and insertion lengths;
+  - `page.test.ts` (10): decoding, orders, coverage, the view;
+  - `view.test.ts` (3 new): the page and pins saved, reopened, not opened on other clusters;
+  - the browser (3 new): the gene page opens and closes, no gene page without the layer, and a view keeps its page.
 
 ## 8. Budgets (em_261116, this workstation; p95 unless stated)
 

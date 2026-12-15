@@ -11,6 +11,8 @@ import { Schema, Table, tableFromArrays, tableFromIPC, tableToIPC } from 'apache
 import type {
   Catalogue,
   Neighbours,
+  PageMeta,
+  PageTableName,
   QueryBody,
   QueryMeta,
   RefreshDiff,
@@ -165,6 +167,24 @@ export class ExploreClient {
     return this.selectionAnswer(
       await this.post('/selections/reconcile', { selection, from_revision: fromRevision, revision: revision ?? undefined }),
     );
+  }
+
+  /** Open a constellation page on a held selection (§3.7): every member
+   *  aligned to the frame (its deepest cluster unless one is named). */
+  async openPage(
+    body: { selection: string; frame?: number | string | null; revision?: string | null },
+    signal?: AbortSignal,
+  ): Promise<PageMeta> {
+    const sent: Record<string, unknown> = { selection: body.selection };
+    if (body.frame !== undefined && body.frame !== null) sent.frame = body.frame;
+    if (body.revision) sent.revision = body.revision;
+    return (await this.post('/pages', sent, signal)).json() as Promise<PageMeta>;
+  }
+
+  /** One table of an opened page; a 404 ``page_unknown`` once let go. */
+  async pageTable(page: string, table: PageTableName, signal?: AbortSignal): Promise<Table> {
+    const response = await this.call(`/pages/${encodeURIComponent(page)}/${table}`, { signal });
+    return tableFromIPC(new Uint8Array(await response.arrayBuffer()));
   }
 
   async neighbours(clusterId: number | string, revision?: string | null, limit = 50, signal?: AbortSignal): Promise<Neighbours> {

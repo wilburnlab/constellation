@@ -456,6 +456,7 @@ def explore_atlas(
     annotation: bool = True,
     twin_of: ExploreAtlas | None = None,
     n: int = N_CLUSTERS,
+    consensus: dict[int, str] | None = None,
 ) -> ExploreAtlas:
     """Write an atlas directory under ``base / 'atlas'`` with one revision;
     with ``twin_of``, a new revision of that atlas whose odd ids name other
@@ -469,7 +470,13 @@ def explore_atlas(
     )
     from constellation.sequencing.transcriptome.atlas.manifest import AtlasManifest
 
-    consensus = consensus_of(seed, n)
+    # ``consensus``: the clusters' sequences, ids 0..n-1 (a page's tests
+    # want a family of related sequences, not random ones).
+    if consensus is not None:
+        n = len(consensus)
+        assert list(consensus) == list(range(n)), "consensus ids must be 0..n-1"
+    else:
+        consensus = consensus_of(seed, n)
     revision = REVISION
     atlas_dir = Path(base) / "atlas"
     if twin_of is not None:

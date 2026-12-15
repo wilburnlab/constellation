@@ -36,6 +36,7 @@ from constellation.viz.modalities.transcriptome.views import prepare_view, prese
 #: ``(module, name)``; see ``tests/test_viz_import_boundary.py``.
 DOMAIN_IMPORTS = (
     ("constellation.sequencing.transcriptome.atlas.read", "AtlasError"),
+    ("constellation.sequencing.transcriptome.atlas.read", "align_group"),
     ("constellation.sequencing.transcriptome.atlas.read", "atlas_cluster"),
     ("constellation.sequencing.transcriptome.annotate.export", "read_feature_columns"),
     ("constellation.sequencing.transcriptome.annotate.export", "read_feature_descriptors"),

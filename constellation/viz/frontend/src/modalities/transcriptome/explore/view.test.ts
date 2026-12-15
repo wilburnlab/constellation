@@ -86,10 +86,59 @@ describe('viewOf', () => {
       widths: { 'index.length': 90 },
       leftWidth: 600,
       encodings: { colour: 'index.length', label: null },
+      pins: [],
     });
+    expect(view.durable.page).toBeNull();
     // a copy: the state moving on does not change what was saved
     state.setQuery({ filter: '' });
     expect(view.durable.query.filter).toBe('index.n_reads >= 5');
+  });
+});
+
+describe('the open page and pins', () => {
+  const members = { selection: 'sel-11-12-13', population: POP, count: 3, provenance: { kind: 'page', page: 'p1', frame: 12 }, revision: REV };
+
+  it('saves the open page by its members and frame, and the pinned views', async () => {
+    const { client } = setup();
+    const cat = await client.catalogue();
+    const state = new ExploreState({ revision: REV, population: POP });
+    state.pin('detail');
+    const view = viewOf(state, { key: 'r' }, cat, { workspace: 'explore' }, { members, frame: 12, label: 'gene Prm2' });
+    expect(view.durable.page).toEqual({
+      members: { name: 'page', digest: 'sel-11-12-13', population: POP, revision: REV, count: 3, provenance: members.provenance },
+      frame: 12,
+      population: POP,
+      label: 'gene Prm2',
+    });
+    expect(view.presentation.pins).toEqual(['detail']);
+  });
+
+  const withPage = (population = POP): SavedView => {
+    const v = saved();
+    v.durable.page = {
+      members: { name: 'page', digest: 'sel-11-12-13', population, revision: REV, count: 3, provenance: {}, ids: [11, 12, 13] },
+      frame: 12,
+      population,
+      label: 'gene Prm2',
+    };
+    v.presentation.pins = ['detail'];
+    return v;
+  };
+
+  it('reopens the page on the clusters it was saved on, and pins again', async () => {
+    const { client } = setup();
+    const r = await restoreView(client, withPage());
+    expect(r.page).toEqual({ selection: 'sel-11-12-13', frame: 12, revision: REV, label: 'gene Prm2' });
+    expect(r.state.pinned('detail')).toBe(true);
+    expect(r.report).toEqual([]);
+  });
+
+  it('does not open a page of other clusters, and says so', async () => {
+    const { server, client } = setup();
+    server.population = 'pop-other';
+    const r = await restoreView(client, withPage());
+    expect(r.page).toBeNull();
+    expect(r.report.join(' ')).toContain('its page is not opened');
   });
 });
 

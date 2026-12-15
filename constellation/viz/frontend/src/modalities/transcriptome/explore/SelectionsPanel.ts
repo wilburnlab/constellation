@@ -18,6 +18,9 @@ export interface SelectionsPanelOptions {
   client: ExploreClient;
   /** Say something in the list's status line. */
   say(text: string): void;
+  /** Open a constellation page on a selection (§3.7); no Page button
+   *  without it. */
+  onPage?(sel: { digest: string; name: string; count: number }): void;
 }
 
 function el<K extends keyof HTMLElementTagNameMap>(tag: K, cls?: string, text?: string): HTMLElementTagNameMap[K] {
@@ -317,6 +320,12 @@ export class SelectionsPanel {
         ref.disabled = sel.provenance.kind !== 'query';
         ref.addEventListener('click', () => void this.refresh(sel));
         row.append(only, ref);
+        if (this.opts.onPage) {
+          const page = el('button', 'tx-btn xp-sel-page', 'Page');
+          page.title = 'align its clusters to its deepest one (at most 1,000)';
+          page.addEventListener('click', () => this.opts.onPage?.({ digest: sel.digest, name: sel.name, count: sel.count }));
+          row.appendChild(page);
+        }
       }
       const rm = el('button', 'tx-btn', '×');
       rm.title = 'forget it';

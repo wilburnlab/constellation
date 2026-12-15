@@ -235,7 +235,72 @@ def build_store_payloads(tmp_path: Path) -> dict[str, bytes]:
     out["store_meta.json"] = (
         json.dumps(plain, indent=1, sort_keys=True) + "\n"
     ).encode()
+    out.update(build_page_payloads(tmp_path / "page"))
     return out
 
 
-__all__ = ["CLUSTER", "REVISION", "TX_FIXTURE_DIR", "build_store_payloads"]
+#: A constellation page's family: a frame (cluster 0) and members of each
+#: shape the wire tells apart.
+def page_family() -> dict[int, str]:
+    import numpy as np
+
+    rng = np.random.default_rng(20261215)
+
+    def rand(n: int) -> str:
+        return "".join("ACGT"[int(i)] for i in rng.integers(0, 4, n))
+
+    f = rand(240)
+    swap = {"A": "C", "C": "G", "G": "T", "T": "A"}
+    return {
+        0: f,  # the frame
+        1: f[:60] + swap[f[60]] + f[61:150] + swap[f[150]] + f[151:],  # two substitutions
+        2: f[:100] + f[104:],  # four frame columns deleted
+        3: f[:120] + "GATTACA" + f[120:],  # seven bases inserted
+        4: rand(12) + f,  # a 5' overhang past the frame
+        5: f[:200] + rand(25),  # a 3' clip beside an internal end
+        6: f[40:],  # 5' short: no end
+        7: rand(230),  # unrelated: not aligned
+        8: f[:80] + "N" + f[81:],  # an ambiguous base
+    }
+
+
+def build_page_payloads(tmp_path: Path) -> dict[str, bytes]:
+    """``page_<table>.arrow`` and ``page_meta.json``: the page of every
+    cluster of :func:`page_family`, as the server sends it (``align_group``
+    and ``pages.page_meta``)."""
+    import numpy as np
+
+    from _explore_fixtures import explore_atlas
+
+    from constellation.sequencing.transcriptome.atlas.read import align_group, open_atlas
+    from constellation.viz.explore.selections import Selection
+    from constellation.viz.modalities.transcriptome.explore.atlas import for_handle
+    from constellation.viz.modalities.transcriptome.pages import Page, choose_instance, page_meta
+
+    fam = page_family()
+    built = explore_atlas(tmp_path, consensus=fam, annotation=False, samples=False)
+    atlas = open_atlas(built.revision_dir)
+    ex = for_handle(atlas)
+    index = atlas.index
+    ids = np.asarray(sorted(fam), dtype=np.int64)
+    depth = index.column("n_reads").to_numpy()[[atlas.row(int(i)) for i in ids]]
+    inst = choose_instance(ids, depth, revision=ex.revision, population=ex.population, frame=0)
+    tables = align_group(atlas, inst.frame, inst.members)
+    row = atlas.row(inst.frame)
+    page = Page(instance=inst, tables=tables)
+    meta = page_meta(page, {c: index.column(c)[row].as_py() for c in ("orf_start", "orf_end")})
+    members = Selection.make(np.asarray(inst.members), ex.population, {"kind": "page", "page": inst.page_id, "frame": inst.frame})
+    meta["members"] = members.describe()
+    out = {f"page_{name}.arrow": _encode(getattr(tables, name)) for name in ("rows", "departures", "insertions")}
+    out["page_meta.json"] = (json.dumps(meta, indent=1, sort_keys=True) + "\n").encode()
+    return out
+
+
+__all__ = [
+    "CLUSTER",
+    "REVISION",
+    "TX_FIXTURE_DIR",
+    "build_page_payloads",
+    "build_store_payloads",
+    "page_family",
+]

@@ -157,6 +157,11 @@ export class ExploreState {
     return this.pins.has(view);
   }
 
+  /** The views pinned, sorted (a saved view keeps them). */
+  pinnedViews(): string[] {
+    return [...this.pins].sort();
+  }
+
   /** Subscribe ``view`` to an event; a pinned view does not hear focus or
    *  selection changes. */
   on<K extends keyof ExploreEvents>(view: string, event: K, handler: (p: ExploreEvents[K]) => void): () => void {

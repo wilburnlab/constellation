@@ -144,3 +144,17 @@
 .tx-browser .tx-ok { color: var(--ok); }
 .tx-browser .tx-bad { color: var(--danger); }
 .tx-browser .tx-warn { color: var(--warn); cursor: help; }
+
+/* A constellation page (docs/plans/explore-v2.md §3.7), in the right pane. */
+.tx-browser .tx-page { display: flex; flex-direction: column; flex: 1; min-height: 0; }
+.tx-browser .tx-page-note { padding: 2px 8px 4px; font-size: 11px; color: var(--fg-dim); line-height: 1.4; }
+.tx-browser .tx-page-body { cursor: default; }
+.tx-browser .tx-page-body .tx-matrix { cursor: grab; }
+.tx-browser .tx-page-label { cursor: pointer; }
+.tx-browser .tx-page-label:hover text { fill: var(--accent-alt); }
+.tx-browser .tx-page-unaligned { max-height: 9em; overflow: auto; padding: 2px 8px; font-size: 11px; }
+.tx-browser .tx-page-unaligned:empty { display: none; }
+.tx-browser .tx-page-unaligned-title { color: var(--fg-dim); margin-bottom: 2px; }
+.tx-browser .tx-page-unaligned-row { display: grid; grid-template-columns: 7em 1fr 6em; gap: 6px; }
+.tx-browser .tx-page-id, .tx-browser .tx-page-len { font-variant-numeric: tabular-nums; }
+.tx-browser .tx-page-len { text-align: right; color: var(--fg-dim); }

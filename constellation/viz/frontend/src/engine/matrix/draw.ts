@@ -8,11 +8,18 @@
 // 10. Otherwise one binned image: each bin grey by how much of it is
 // covered, tinted toward its commonest departing allele by how often the
 // covered cells depart.
+//
+// Cell by cell, a row's insertions are marks at the column boundary they
+// sit before, with their length beside them once letters are drawn; and
+// what lies beyond a span (when the data says: an overhang past the
+// reference's end, or a clip beside an internal end) is a stub outside the
+// span's edge, with its length at the letters level. A viewport may start
+// before column 0 or end after the last to leave room for them.
 
 import { Interval } from '../interval';
 import { MatrixBins, binMatrix } from './bin';
 import { Lod, chooseLod, isCellwise } from './lod';
-import { ALLELE_GAP, ALLELE_N, MatrixIndex, N_ALLELES, lowerBound } from './model';
+import { ALLELE_GAP, ALLELE_N, END_CLIP, END_NONE, MatrixIndex, N_ALLELES, lowerBound } from './model';
 
 export interface MatrixSink {
   rect(x: number, y: number, w: number, h: number, fill: string, alpha: number): void;
@@ -28,6 +35,10 @@ export interface MatrixStyle {
   allele: readonly string[];
   span: string;
   insertion: string;
+  /** Stubs for sequence past the reference's end, and beside an internal
+   *  end. */
+  overhang: string;
+  clip: string;
   /** Letters at matches. */
   match: string;
   matchAlpha: number;
@@ -41,12 +52,30 @@ export const DEFAULT_MATRIX_STYLE: MatrixStyle = {
   allele: ['#3fbf5f', '#4f8fff', '#f0a030', '#ff4f5f', '#e8e6ef', '#8a8893'],
   span: '#3b3a46',
   insertion: '#b77dff',
+  overhang: '#e0b050',
+  clip: '#8a8893',
   match: '#c9c7d1',
   matchAlpha: 0.35,
   densityGain: 4,
 };
 
 const LETTERS = ['A', 'C', 'G', 'T', '-', 'N'];
+
+/** The widest an end stub is drawn, in px (a long end is a label, not a
+ *  bar across the view). */
+export const END_STUB_MAX_PX = 10;
+
+/** Each end of display row `d` beyond its span: `[side, kind, length,
+ *  column]` for the ends the data marks (side -1 = low, +1 = high). */
+function rowEnds(index: MatrixIndex, d: number): Array<[number, number, number, number]> {
+  const { data } = index;
+  const out: Array<[number, number, number, number]> = [];
+  const k5 = data.end5Kind ? data.end5Kind[d] : END_NONE;
+  const k3 = data.end3Kind ? data.end3Kind[d] : END_NONE;
+  if (k5 !== END_NONE) out.push([-1, k5, data.end5Length ? data.end5Length[d] : 0, data.spanLo[d]]);
+  if (k3 !== END_NONE) out.push([1, k3, data.end3Length ? data.end3Length[d] : 0, data.spanHi[d]]);
+  return out;
+}
 
 export interface MatrixViewport {
   /** Columns shown, `[c0, c1)`, fractional. */
@@ -108,7 +137,11 @@ export function matrixGlyphCost(index: MatrixIndex, order: Int32Array, vp: Matri
     }
     const is = index.insStart[d];
     const ie = index.insStart[d + 1];
-    n += lowerBound(index.insBefore, is, ie, b + 1) - lowerBound(index.insBefore, is, ie, a);
+    const nIns = lowerBound(index.insBefore, is, ie, b + 1) - lowerBound(index.insBefore, is, ie, a);
+    n += lod.x === 'letters' && lod.y === 'legible' ? 2 * nIns : nIns;
+    for (const [, , , col] of rowEnds(index, d)) {
+      if (col >= c0 && col <= c1) n += lod.x === 'letters' && lod.y === 'legible' ? 2 : 1;
+    }
   }
   return n;
 }
@@ -153,8 +186,12 @@ function drawCells(
     if (lo < 0) continue;
     const a = Math.max(lo, c0);
     const b = Math.min(data.spanHi[d], c1);
-    if (a >= b) continue;
     const y = (r - vp.rows[0]) * pxPerRow;
+    if (a >= b) {
+      // the span is out of view; an end at the view's edge is not
+      n += drawEnds(sink, index, d, c0, c1, x, y, rowH, pxPerCol, fontPx, letters, style);
+      continue;
+    }
     const s = index.depStart[d];
     const e = index.depStart[d + 1];
     let k = lowerBound(index.depCol, s, e, a);
@@ -197,6 +234,48 @@ function drawCells(
       const before = index.insBefore[j];
       if (before > b) break;
       sink.rect(x(before) - markW / 2, y, markW, rowH, style.insertion, 1);
+      n += 1;
+      if (letters) {
+        // its length, small, at the top of the mark
+        sink.text(x(before), y + Math.min(rowH / 2, fontPx * 0.4), String(index.insLength[j]),
+          style.insertion, 1, Math.max(6, fontPx * 0.7));
+        n += 1;
+      }
+    }
+    n += drawEnds(sink, index, d, c0, c1, x, y, rowH, pxPerCol, fontPx, letters, style);
+  }
+  return n;
+}
+
+function drawEnds(
+  sink: MatrixSink,
+  index: MatrixIndex,
+  d: number,
+  c0: number,
+  c1: number,
+  x: (c: number) => number,
+  y: number,
+  rowH: number,
+  pxPerCol: number,
+  fontPx: number,
+  letters: boolean,
+  style: MatrixStyle,
+): number {
+  let n = 0;
+  for (const [side, kind, length, col] of rowEnds(index, d)) {
+    if (col < c0 || col > c1) continue;
+    const w = Math.max(2, Math.min(END_STUB_MAX_PX, length * pxPerCol));
+    const fill = kind === END_CLIP ? style.clip : style.overhang;
+    const edge = x(col);
+    const sx = side < 0 ? edge - w : edge;
+    const h = Math.max(1, rowH * (kind === END_CLIP ? 0.5 : 1));
+    sink.rect(sx, y + (rowH - h) / 2, w, h, fill, 1);
+    n += 1;
+    if (letters) {
+      const label = String(length);
+      const half = (label.length * fontPx * 0.6) / 2;
+      const tx = side < 0 ? sx - 2 - half : sx + w + 2 + half;
+      sink.text(tx, y + rowH / 2, label, fill, 1, Math.max(6, fontPx * 0.8));
       n += 1;
     }
   }

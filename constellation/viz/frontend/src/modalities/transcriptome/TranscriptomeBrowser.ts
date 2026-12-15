@@ -24,8 +24,9 @@ import { ExploreClient } from './explore/client';
 import { ExploreList, type ListLayout as ExploreListLayout } from './explore/ExploreList';
 import { renderNeighbours } from './explore/neighbours';
 import { ExploreState } from './explore/state';
-import { type SavedView, restoreView, viewOf } from './explore/view';
+import { type OpenPage, type SavedView, restoreView, viewOf } from './explore/view';
 import { RunList } from './RunList';
+import { PageView, type PageSource } from './PageView';
 import { SupportView } from './SupportView';
 import {
   type ClusterDetail,
@@ -177,6 +178,7 @@ export class TranscriptomeBrowser {
   private exploreClient: ExploreClient | null = null;
   private stateUnsub: (() => void) | null = null;
   private support: SupportView | null = null;
+  private page: PageView | null = null;
   private detailGen = 0;
   /** `opts.initial` until the first run is shown: it is of that run only. */
   private pending: TranscriptomeBrowserOptions['initial'];
@@ -429,6 +431,8 @@ export class TranscriptomeBrowser {
     this.exploreState?.dispose();
     this.exploreState = null;
     this.exploreClient = null;
+    this.page?.dispose();
+    this.page = null;
     this.support?.dispose();
     this.detail.innerHTML = '';
     this.roundSel.innerHTML = '';
@@ -533,6 +537,7 @@ export class TranscriptomeBrowser {
       state: this.exploreState!,
       autoFocus: autoOpen,
       layout,
+      onPage: (sel) => void this.openPage({ selection: sel.digest, label: `selection ${sel.name}` }),
       schedule: this.opts.schedule,
       viewportHeight: this.opts.viewportHeight,
     });
@@ -566,8 +571,13 @@ export class TranscriptomeBrowser {
     }
     this.showReport(restored.report, `${this.viewLabel ?? 'The saved view'}: what changed`);
     const focus = restored.state.get().focus;
-    this.mountExplore(focus === null, { widths: p.widths, order: p.order, selectionsOpen: p.selectionsOpen });
+    this.mountExplore(focus === null && restored.page === null, {
+      widths: p.widths,
+      order: p.order,
+      selectionsOpen: p.selectionsOpen,
+    });
     if (focus !== null) void this.selectCluster(focus, restored.state.get().revision);
+    if (restored.page !== null) void this.openPage(restored.page);
   }
 
   /** Save the Explore view: a new saved session when it is none or its
@@ -600,7 +610,7 @@ export class TranscriptomeBrowser {
         widths: layout.widths,
         order: layout.order,
         selectionsOpen: layout.selectionsOpen,
-      }),
+      }, this.openPageToSave()),
       ...(sameView ? { slug: this.viewSlug, generation: this.viewGeneration } : {}),
     });
     const post = () =>
@@ -806,6 +816,101 @@ export class TranscriptomeBrowser {
         );
       });
       box.appendChild(b);
+      const layers = this.explore?.catalogueRead?.capabilities.grouping_layers ?? [];
+      if (layers.includes('same_gene')) {
+        const g = el('button', 'tx-btn tx-gene-page', 'Page of its gene');
+        g.title = 'the clusters of its gene (same_gene) aligned to this one';
+        g.addEventListener('click', () => void this.openGenePage(d.cluster_id, revision));
+        box.appendChild(g);
+      }
+    }
+  }
+
+  /** A constellation page (§3.7) in the right pane, over the support view
+   *  until closed. */
+  async openPage(source: PageSource): Promise<void> {
+    const client = this.exploreClient;
+    if (!client) return;
+    this.closePage();
+    const enc = this.exploreState?.get().encodings;
+    const list = this.explore;
+    if (this.support) this.support.root.hidden = true;
+    this.page = new PageView({
+      host: this.right,
+      client,
+      catalogue: list?.catalogueRead ?? null,
+      colour: enc?.colour ?? null,
+      label: enc?.label ?? null,
+      onClose: () => this.closePage(),
+      onOpenCluster: (id) => {
+        this.closePage();
+        if (this.exploreState) this.exploreState.focus(Number(id));
+        else void this.selectCluster(Number(id));
+      },
+      reupload: list ? (d) => list.reupload(d) : undefined,
+    });
+    await this.page.open(source);
+  }
+
+  /** The page shown, as a saved view keeps it: once it has loaded. */
+  private openPageToSave(): OpenPage | null {
+    const data = this.page?.loaded;
+    if (!data) return null;
+    return { members: data.meta.members, frame: data.meta.frame, label: this.page?.opened?.label };
+  }
+
+  /** Close the page, back to the support view. */
+  closePage(): void {
+    this.page?.dispose();
+    this.page = null;
+    if (this.support) this.support.root.hidden = false;
+  }
+
+  /** The page shown, if any (tests). */
+  get pageView(): PageView | null {
+    return this.page;
+  }
+
+  /** A page of the clusters in ``clusterId``'s gene (the ``same_gene``
+   *  layer's group holding it), snapshotted to a selection first. */
+  async openGenePage(clusterId: number | string, revision?: string | null): Promise<void> {
+    const client = this.exploreClient;
+    if (!client) return;
+    const groupings = { gene: { layers: ['same_gene'] } };
+    const col = 'query.grouping.gene.id';
+    const base = {
+      revision: revision ?? null,
+      groupings,
+      sort: [['index.cluster_id', 'ascending']] as Array<[string, 'ascending' | 'descending']>,
+    };
+    try {
+      const got = await client.query({
+        ...base,
+        columns: ['index.cluster_id', col],
+        filter: `index.cluster_id = ${clusterId}`,
+        window: { offset: 0, limit: 1 },
+      });
+      const key = got.table.numRows ? got.table.getChild(col)?.get(0) : null;
+      if (key === null || key === undefined) {
+        this.message.textContent = `cluster ${clusterId} is in no gene of the same_gene layer`;
+        return;
+      }
+      const snap = await client.fromQuery({
+        ...base,
+        columns: ['index.cluster_id'],
+        filter: '',
+        group_by: col,
+        group_key: typeof key === 'bigint' ? Number(key) : key,
+        window: { offset: 0, limit: 1 },
+      });
+      await this.openPage({
+        selection: snap.info.selection,
+        frame: clusterId,
+        revision: revision ?? null,
+        label: `the gene of cluster ${clusterId}`,
+      });
+    } catch (err) {
+      this.message.textContent = `could not open the gene's page: ${(err as Error).message}`;
     }
   }
 
@@ -819,6 +924,7 @@ export class TranscriptomeBrowser {
     this.disposeLists();
     this.stateUnsub?.();
     this.exploreState?.dispose();
+    this.page?.dispose();
     this.support?.dispose();
     this.root.remove();
   }

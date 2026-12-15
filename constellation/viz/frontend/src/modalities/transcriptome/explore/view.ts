@@ -1,19 +1,21 @@
 // A saved view (docs/plans/explore-v2.md §3.11): the durable query state
-// (run, revision, population, stage keys, query, selections, open cluster)
-// and the presentation (workspace, encodings, column widths, panel), and
+// (run, revision, population, stage keys, query, selections, open cluster,
+// open page) and the presentation (workspace, encodings, column widths,
+// panel, pins), and
 // their restoration by §3.1's rules:
 //
 //   its revision is available       restored exactly, on that revision
 //   another revision, same population   ids kept; the stages that differ named
 //   another population              ids not used: selections listed
-//                                   unreconciled, the open cluster not opened
+//                                   unreconciled, the open cluster and
+//                                   page not opened
 //
 // Whatever happens to the presentation, the report says which durable
 // inputs changed.
 
 import { ExploreError, type ExploreClient } from './client';
 import { DEFAULT_QUERY, ExploreState, type Encodings, type LocalSelection, type QueryState } from './state';
-import type { Catalogue, GroupingDef, SortSpec } from './types';
+import type { Catalogue, GroupingDef, SelectionInfo, SortSpec } from './types';
 
 export const VIEW_VERSION = 1;
 
@@ -37,6 +39,24 @@ export interface Durable {
   query: QueryState;
   selections: SavedSelection[];
   focus: { cluster_id: number; population: string | null } | null;
+  /** The open page instance (§3.7): its members (at most 1,000, so always
+   *  with their ids when read back), its frame among them. */
+  page?: SavedPage | null;
+}
+
+export interface SavedPage {
+  members: SavedSelection;
+  frame: number | string;
+  population: string;
+  /** What the page was opened on, in words. */
+  label?: string;
+}
+
+/** A page to save: what the server answered when it opened. */
+export interface OpenPage {
+  members: SelectionInfo;
+  frame: number | string;
+  label?: string;
 }
 
 export interface Presentation {
@@ -47,6 +67,8 @@ export interface Presentation {
   order?: string[];
   leftWidth?: number;
   selectionsOpen?: boolean;
+  /** Views pinned (§3.10): they hear no focus or selection change. */
+  pins?: string[];
 }
 
 export interface SavedView {
@@ -61,6 +83,7 @@ export function viewOf(
   run: { key: string; label?: string },
   catalogue: Catalogue | null,
   presentation: Omit<Presentation, 'encodings'>,
+  page: OpenPage | null = null,
 ): SavedView {
   const s = state.get();
   return {
@@ -81,8 +104,24 @@ export function viewOf(
         provenance: x.provenance,
       })),
       focus: s.focus === null ? null : { cluster_id: s.focus, population: s.population },
+      page:
+        page === null
+          ? null
+          : {
+              members: {
+                name: 'page',
+                digest: page.members.selection,
+                population: page.members.population,
+                revision: page.members.revision ?? s.revision,
+                count: page.members.count,
+                provenance: page.members.provenance,
+              },
+              frame: page.frame,
+              population: page.members.population,
+              label: page.label,
+            },
     },
-    presentation: { ...presentation, encodings: { ...s.encodings } },
+    presentation: { ...presentation, encodings: { ...s.encodings }, pins: state.pinnedViews() },
   };
 }
 
@@ -93,6 +132,8 @@ export interface Restored {
   presentation: Partial<Presentation>;
   /** Restored on the revision it was saved on. */
   exact: boolean;
+  /** The page to open again: on the clusters it was saved on only. */
+  page: { selection: string; frame: number | string; revision: string | null; label?: string } | null;
 }
 
 const short = (s: string | null | undefined) => (s ? s.slice(0, 8) : '—');
@@ -170,7 +211,8 @@ export async function restoreView(
     report.push(
       `the clusters differ (population ${short(d.population)} → ${short(cat.population)}): ids are not used; ` +
         'its selections are unreconciled (reconcile them under Selections)' +
-        (d.focus ? ', and its open cluster is not opened' : ''),
+        (d.focus ? ', and its open cluster is not opened' : '') +
+        (d.page ? ', and its page is not opened' : ''),
     );
   }
   const fitted = fitQuery(d.query ?? DEFAULT_QUERY, cat);
@@ -215,6 +257,11 @@ export async function restoreView(
     encodings: presentation.encodings ?? { colour: null, label: null },
     focus: samePopulation && d.focus ? d.focus.cluster_id : null,
   });
-  return { state, report, presentation, exact };
+  for (const v of presentation.pins ?? []) if (typeof v === 'string') state.pin(v);
+  const page =
+    samePopulation && d.page && d.page.population === cat.population
+      ? { selection: d.page.members.digest, frame: d.page.frame, revision: cat.revision, label: d.page.label }
+      : null;
+  return { state, report, presentation, exact, page };
 }
 

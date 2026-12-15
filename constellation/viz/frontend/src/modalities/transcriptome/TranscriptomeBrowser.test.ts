@@ -1,5 +1,6 @@
 import { Bool, Int32, Int64, Schema, Table, Uint8, tableToIPC, vectorFromArray } from 'apache-arrow';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { pageMeta, pageTableBytes } from './__fixtures__/page';
 import { STORE_REVISION, storeMeta, storeTables } from './__fixtures__/store';
 import { supportMeta, supportTables } from './__fixtures__/support';
 import { RunList } from './RunList';
@@ -78,10 +79,13 @@ const CATALOGUE_COLUMNS = [
   index('index.protein_length', 'protein_length', 'length', 'aa'),
 ];
 
+/** The layers the catalogue offers (a test of the gene's page sets it). */
+let catalogueLayers: string[] = [];
+
 function catalogue(revision: string) {
   return {
     revision, population: POPULATION, semantics: 1, n_rows: 3,
-    capabilities: { features: false, layers: [], relations: false, samples: true, metadata: false, quantities: false, fasta: true, grouping_layers: [] },
+    capabilities: { features: false, layers: catalogueLayers, relations: false, samples: true, metadata: false, quantities: false, fasta: true, grouping_layers: catalogueLayers },
     columns: CATALOGUE_COLUMNS,
   };
 }
@@ -91,6 +95,8 @@ const ROWS: Record<string, bigint[] | number[]> = {
   'index.n_reads': [6n, 4n, 2n],
   'index.length': [12, 900, 400],
   'index.protein_length': [0, 250, 80],
+  // the same_gene grouping's components (a page of a cluster's gene)
+  'query.grouping.gene.id': [100n, 100n, 200n],
 };
 
 /** A query's answer: the asked columns of the three clusters, its window. */
@@ -122,6 +128,23 @@ function exploreRoute(path: string, base: string, init: RequestInit | undefined,
     const body = JSON.parse(String(init.body)) as Record<string, unknown>;
     bodies?.push(body);
     return queryAnswer(body, (body.revision as string) ?? revision);
+  }
+  if (path === `${base}/selections/query` && init?.method === 'POST') {
+    const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+    bodies?.push({ snapshot: body });
+    const ids = vectorFromArray([42n, 7n], new Int64());
+    const t = new Table({ cluster_id: ids });
+    const meta = { selection: 'sel-gene', population: POPULATION, count: 2, provenance: { kind: 'query' }, revision };
+    const withMeta = new Table(new Schema(t.schema.fields, new Map([['constellation.selection', JSON.stringify(meta)]])), t.batches);
+    return new Response(tableToIPC(withMeta, 'stream') as Uint8Array<ArrayBuffer>, { status: 200 });
+  }
+  if (path === `${base}/pages` && init?.method === 'POST') {
+    bodies?.push({ page: JSON.parse(String(init.body)) });
+    return new Response(JSON.stringify(pageMeta()), { status: 200 });
+  }
+  const pageTable = path.match(/\/pages\/\w+\/(rows|departures|insertions)$/);
+  if (pageTable && path.startsWith(base)) {
+    return new Response(pageTableBytes(pageTable[1] as 'rows') as Uint8Array<ArrayBuffer>, { status: 200 });
   }
   return null;
 }
@@ -185,6 +208,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  catalogueLayers = [];
   browser?.dispose();
   browser = null;
   host.remove();
@@ -508,6 +532,43 @@ describe('Explore and Inspect', () => {
     expect(summary).toContain('not these reads');
     expect(host.querySelector('.tx-foot')!.textContent).toContain('the consensus checked against its digest');
     expect(location.hash).toBe('#run=src-run&cluster=42&ws=explore');
+  });
+
+  it('opens a page of a cluster’s gene over the support view, and closes it', async () => {
+    catalogueLayers = ['same_gene'];
+    server.bodies = [];
+    serve(BOTH);
+    browser = new TranscriptomeBrowser({ ...TEST_OPTS, host, sessionId: SID });
+    await browser.mount();
+    await flush();
+    const gene = host.querySelector('.tx-gene-page') as HTMLButtonElement;
+    expect(gene).not.toBeNull();
+    gene.click();
+    await flush();
+    const bodies = server.bodies as Array<Record<string, any>>;
+    // the cluster's component of same_gene, snapshotted, then the page on it
+    const snap = bodies.find((b) => b.snapshot)!.snapshot;
+    expect(snap.groupings).toEqual({ gene: { layers: ['same_gene'] } });
+    expect(snap.group_by).toBe('query.grouping.gene.id');
+    expect(snap.group_key).toBe(100);
+    expect(bodies.find((b) => b.page)!.page).toEqual({ selection: 'sel-gene', frame: 42, revision: 'rev-current' });
+    const page = browser.pageView!;
+    expect(page.loaded!.rows).toHaveLength(9);
+    expect(host.querySelector('.tx-page')).not.toBeNull();
+    expect((host.querySelector('.tx-support') as HTMLElement).hidden).toBe(true);
+    expect(host.querySelector('.tx-page .tx-title')!.textContent).toContain('the gene of cluster 42');
+    (host.querySelector('.tx-page-close') as HTMLButtonElement).click();
+    expect(browser.pageView).toBeNull();
+    expect(host.querySelector('.tx-page')).toBeNull();
+    expect((host.querySelector('.tx-support') as HTMLElement).hidden).toBe(false);
+  });
+
+  it('offers no gene page without the same_gene layer', async () => {
+    serve(BOTH);
+    browser = new TranscriptomeBrowser({ ...TEST_OPTS, host, sessionId: SID });
+    await browser.mount();
+    await flush();
+    expect(host.querySelector('.tx-gene-page')).toBeNull();
   });
 
   it('Inspect re-reads the cluster by replay, and back', async () => {
@@ -995,6 +1056,53 @@ describe('saved views', () => {
     await save();
     expect('slug' in routes.posts[2]).toBe(false);
     expect(browser.savedView.slug).toBe('my-view-2');
+  });
+
+  it('keeps the open page in the view and opens it again on restore (§3.11)', async () => {
+    const routes = serveViews(STORED);
+    browser = new TranscriptomeBrowser({ ...TEST_OPTS, host, sessionId: SID });
+    await browser.mount();
+    await flush();
+    await browser.openPage({ selection: 'sel-gene', frame: 0, label: 'gene Prm2' });
+    await flush();
+    const meta = browser.pageView!.loaded!.meta;
+    await save('with a page');
+    const view = (routes.posts[0] as { view: SavedView }).view;
+    expect(view.durable.page).toEqual({
+      members: {
+        name: 'page',
+        digest: meta.members.selection,
+        population: meta.members.population,
+        revision: 'rev-current',
+        count: 9,
+        provenance: meta.members.provenance,
+      },
+      frame: 0,
+      population: meta.members.population,
+      label: 'gene Prm2',
+    });
+    browser.dispose();
+
+    // restored: the page posted again on its members and frame
+    host.replaceChildren();
+    const back = savedView(
+      {
+        focus: null,
+        page: { ...view.durable.page!, population: POPULATION, members: { ...view.durable.page!.members, population: POPULATION, ids: [0, 1, 2] } },
+      },
+      { pins: ['detail'] },
+    );
+    const again = serveViews(STORED);
+    again.payload = { slug: 'with-a-page', label: 'with a page', modality: 'transcriptome', generation: 1, view: back, view_problem: null, damaged: [] };
+    browser = new TranscriptomeBrowser({ ...TEST_OPTS, host, sessionId: SID, initial: parseInitial('#view=with-a-page') });
+    await browser.mount();
+    await flush();
+    const posted = (again.bodies as Array<Record<string, any>>).filter((b) => b.page).map((b) => b.page);
+    expect(posted).toEqual([{ selection: meta.members.selection, frame: 0, revision: 'rev-current' }]);
+    expect(browser.pageView?.loaded?.rows).toHaveLength(9);
+    expect(browser.pageView?.opened?.label).toBe('gene Prm2');
+    expect(exploreStateOf(browser).pinned('detail')).toBe(true);
+    expect(browser.viewReport).toEqual([]);
   });
 
   it('gives the server a selection it let go, then saves again', async () => {

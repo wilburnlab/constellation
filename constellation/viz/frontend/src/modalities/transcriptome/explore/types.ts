@@ -164,3 +164,28 @@ export interface Neighbours {
   revision: string;
   layers: Record<string, NeighbourLayer>;
 }
+
+/** An opened constellation page (docs/plans/explore-v2.md §3.7). */
+export interface PageMeta {
+  page: string;
+  frame_kind: 'de_novo';
+  revision: string;
+  population: string;
+  /** Ids above 2^53 come as strings. */
+  frame: number | string;
+  frame_sequence: string;
+  frame_length: number;
+  orf_start: number | null;
+  orf_end: number | null;
+  n_source: number;
+  n_members: number;
+  left_out: number;
+  n_aligned: number;
+  n_unaligned: number;
+  sequence_source: 'fasta' | 'parquet';
+  warnings: string[];
+  /** The instance's members, held as a selection a query can name. */
+  members: SelectionInfo;
+}
+
+export type PageTableName = 'rows' | 'departures' | 'insertions';

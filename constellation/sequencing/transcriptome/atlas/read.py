@@ -928,9 +928,20 @@ def cluster_cigars(
     return out
 
 
+def align_group(atlas: Atlas, frame: int, members, *, check=None):
+    """``members`` aligned one by one to ``frame``'s consensus: a page on a
+    de novo frame (docs/plans/explore-v2.md §3.7). Returns
+    :class:`~constellation.sequencing.transcriptome.atlas.group.GroupTables`,
+    a lossless wire (see that module)."""
+    from constellation.sequencing.transcriptome.atlas.group import align_group as _align
+
+    return _align(atlas, frame, members, check=check)
+
+
 __all__ = [
     "Atlas",
     "AtlasError",
+    "align_group",
     "atlas_cluster",
     "atlas_columns",
     "atlas_index",

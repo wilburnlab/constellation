@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { binMatrix } from './bin';
 import {
   DEFAULT_MATRIX_STYLE,
+  END_STUB_MAX_PX,
   MatrixSink,
   MatrixViewport,
   binColour,
@@ -10,7 +11,7 @@ import {
   matrixLod,
 } from './draw';
 import { chooseLod, isCellwise } from './lod';
-import { ALLELE_N, MatrixData, alleleAt, indexMatrix } from './model';
+import { ALLELE_N, END_CLIP, END_NONE, END_OVERHANG, MatrixData, alleleAt, indexMatrix } from './model';
 import { svgSink } from './sinks';
 
 /** Four rows over ten columns:
@@ -129,11 +130,12 @@ describe('drawing', () => {
     expect(res.lod).toEqual({ x: 'letters', y: 'legible' });
     expect(res.mode).toBe('cells');
     const texts = sink.ops.filter((o) => o.op === 'text');
-    // 10 + 6 + 0 + 5 covered cells, plus one insertion mark (a rect).
-    expect(texts).toHaveLength(21);
+    // 10 + 6 + 0 + 5 covered cells and the insertion's length; its mark
+    // is a rect.
+    expect(texts).toHaveLength(22);
     expect(sink.ops.filter((o) => o.op === 'rect')).toHaveLength(1);
     const strong = texts.filter((o) => o.args[4] === 1).map((o) => o.args[2]);
-    expect(strong.sort()).toEqual(['-', 'A', 'N', 'T', 'T']);
+    expect(strong.sort()).toEqual(['-', '2', 'A', 'N', 'T', 'T']);
     expect(res.glyphs).toBe(matrixGlyphCost(indexMatrix(data()), ORDER, vp(100, 40)));
   });
 
@@ -188,6 +190,102 @@ describe('drawing', () => {
     expect(g.querySelectorAll('rect')).toHaveLength(9);
     const texts = svgSink(g);
     drawMatrix(texts, indexMatrix(data()), ORDER, vp(100, 40));
-    expect(Array.from(g.querySelectorAll('text')).filter((t) => !t.hasAttribute('fill-opacity'))).toHaveLength(5);
+    // five departures and the insertion's length
+    expect(Array.from(g.querySelectorAll('text')).filter((t) => !t.hasAttribute('fill-opacity'))).toHaveLength(6);
+  });
+});
+
+describe('ends and insertion lengths', () => {
+  /** Two rows over ten columns: row 0 [0,10) with an overhang of 12 past
+   *  the low end and a clip of 3 at the high end... which is the
+   *  reference's end, so it is an overhang too; row 1 [3,7) clipped by 4
+   *  at its low end, and an insertion of 7 before column 5. */
+  function ended(): MatrixData {
+    return {
+      nRows: 2,
+      nCols: 10,
+      spanLo: Int32Array.from([0, 3]),
+      spanHi: Int32Array.from([10, 7]),
+      depRow: new Int32Array(0),
+      depCol: new Int32Array(0),
+      depAllele: new Int8Array(0),
+      insRow: Int32Array.from([1]),
+      insBefore: Int32Array.from([5]),
+      insLength: Int32Array.from([7]),
+      refAllele: Int8Array.from([0, 1, 2, 3, 0, 1, 2, 3, 0, 1]),
+      end5Kind: Int8Array.from([END_OVERHANG, END_CLIP]),
+      end5Length: Int32Array.from([12, 4]),
+      end3Kind: Int8Array.from([END_OVERHANG, END_NONE]),
+      end3Length: Int32Array.from([3, 0]),
+    };
+  }
+  const ORDER2 = Int32Array.from([0, 1]);
+  const S = DEFAULT_MATRIX_STYLE;
+
+  it('marks each end outside its span, by kind, with its length at the letters level', () => {
+    const index = indexMatrix(ended());
+    // 10 px a column from column -2 to 12; 2 rows of 20 px: letters
+    const rec = recorder();
+    drawMatrix(rec, index, ORDER2, vp(140, 40, [-2, 12], [0, 2]));
+    const rects = rec.ops.filter((o) => o.op === 'rect');
+    const overhang = rects.filter((o) => o.args[4] === S.overhang);
+    const clip = rects.filter((o) => o.args[4] === S.clip);
+    expect(overhang).toHaveLength(2);
+    expect(clip).toHaveLength(1);
+    // row 0's low overhang ends at column 0 (x 20), at most END_STUB_MAX_PX wide
+    const low = overhang.find((o) => (o.args[0] as number) < 20)!;
+    expect((low.args[0] as number) + (low.args[2] as number)).toBeCloseTo(20);
+    expect(low.args[2]).toBe(END_STUB_MAX_PX);
+    // the high one starts at column 10 (x 120), 3 bases → 10 px, capped
+    const high = overhang.find((o) => (o.args[0] as number) >= 120)!;
+    expect(high.args[0]).toBeCloseTo(120);
+    // row 1's clip ends at its span's low edge (column 3, x 50), half height
+    expect((clip[0].args[0] as number) + (clip[0].args[2] as number)).toBeCloseTo(50);
+    expect(clip[0].args[3] as number).toBeLessThan(19);
+    const labels = rec.ops.filter((o) => o.op === 'text').map((o) => o.args[2]);
+    expect(labels).toEqual(expect.arrayContaining(['12', '3', '4', '7']));
+    // the insertion's length is in its colour
+    const seven = rec.ops.find((o) => o.op === 'text' && o.args[2] === '7')!;
+    expect(seven.args[3]).toBe(S.insertion);
+    expect(matrixGlyphCost(index, ORDER2, vp(140, 40, [-2, 12], [0, 2]))).toBe(
+      rec.ops.length,
+    );
+  });
+
+  it('draws stubs but no lengths below the letters level, and nothing of them as an image', () => {
+    const index = indexMatrix(ended());
+    const rec = recorder();
+    drawMatrix(rec, index, ORDER2, vp(56, 8, [-2, 12], [0, 2])); // 4 px a column, 4 px a row: ticks
+    expect(rec.ops.filter((o) => o.op === 'text')).toHaveLength(0);
+    expect(rec.ops.filter((o) => o.op === 'rect' && (o.args[4] === S.overhang || o.args[4] === S.clip))).toHaveLength(3);
+    const img = recorder();
+    drawMatrix(img, index, ORDER2, vp(5, 1, [0, 10], [0, 2]));
+    expect(img.ops.every((o) => o.op === 'image')).toBe(true);
+  });
+
+  it('leaves out an end whose edge is out of view, and keeps one at the edge of a span out of view', () => {
+    const index = indexMatrix(ended());
+    const rec = recorder();
+    drawMatrix(rec, index, ORDER2, vp(40, 40, [4, 8], [0, 2]));
+    // row 1's clip is at column 3 and row 0's ends at 0 and 10: none shown
+    expect(rec.ops.filter((o) => o.op === 'rect' && (o.args[4] === S.overhang || o.args[4] === S.clip))).toHaveLength(0);
+    const edge = recorder();
+    // columns [7, 10): row 1's span [3,7) is out of view, its high end has no mark
+    drawMatrix(edge, index, ORDER2, vp(30, 40, [7, 10], [0, 2]));
+    expect(edge.ops.filter((o) => o.op === 'rect' && o.args[4] === S.overhang)).toHaveLength(1);
+  });
+
+  it('marks no end when the data does not say', () => {
+    const rec = recorder();
+    drawMatrix(rec, indexMatrix(data()), ORDER, vp(100, 40));
+    expect(rec.ops.some((o) => o.args[4] === S.overhang || o.args[4] === S.clip)).toBe(false);
+  });
+
+  it('writes the same marks through the SVG sink', () => {
+    const g = document.createElementNS('http://www.w3.org/2000/svg', 'g');
+    drawMatrix(svgSink(g), indexMatrix(ended()), ORDER2, vp(140, 40, [-2, 12], [0, 2]));
+    expect(g.querySelectorAll(`rect[fill="${S.overhang}"]`)).toHaveLength(2);
+    expect(g.querySelectorAll(`rect[fill="${S.clip}"]`)).toHaveLength(1);
+    expect([...g.querySelectorAll('text')].map((t) => t.textContent)).toEqual(expect.arrayContaining(['12', '7']));
   });
 });

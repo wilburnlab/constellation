@@ -34,6 +34,9 @@ export interface ExploreListOptions {
   /** A saved view's presentation: column widths and order, the
    *  selections panel open. */
   layout?: ListLayout;
+  /** Open a constellation page on a selection (the selections panel's
+   *  Page button). */
+  onPage?(sel: { digest: string; name: string; count: number }): void;
 }
 
 /** What the list keeps of its presentation (a saved view's part). */
@@ -149,6 +152,7 @@ export class ExploreList {
       state: opts.state,
       client: opts.client,
       say: (t) => this.say(t),
+      onPage: opts.onPage,
     });
     this.selBtn.classList.toggle('active', !this.selHost.hidden);
     this.selBtn.addEventListener('click', () => {

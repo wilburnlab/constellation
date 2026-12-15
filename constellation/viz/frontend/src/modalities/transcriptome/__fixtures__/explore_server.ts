@@ -9,6 +9,8 @@
 import { Int32, Int64, Schema, Table, tableFromIPC, tableToIPC, Utf8, vectorFromArray } from 'apache-arrow';
 import type { CatalogueColumn } from '../explore/types';
 
+import { pageMeta, pageTableBytes } from './page';
+
 export const POP = 'pop1';
 export const REV = 'rev1';
 
@@ -96,6 +98,11 @@ export class ExploreServer {
    *  other is refused, as a superseded revision no longer kept is). */
   kept = new Set<string>();
 
+  /** The next page table asked for answers 404 ``page_unknown`` (let go). */
+  pageForgotten = false;
+  /** Every page opened: the body sent. */
+  readonly pagesOpened: Body[] = [];
+
   constructor(readonly base: string) {}
 
   /** Forget every handle (as an eviction would). */
@@ -146,6 +153,7 @@ export class ExploreServer {
       idx = idx.filter((i) => ids.includes(DATA['index.cluster_id'][i] as number));
     }
     for (const m of filter.matchAll(/(\S+) is not null/g)) idx = idx.filter((i) => DATA[m[1]]?.[i] !== null);
+    for (const m of filter.matchAll(/index\.cluster_id = (\d+)/g)) idx = idx.filter((i) => DATA['index.cluster_id'][i] === Number(m[1]));
     const [sortCol, dir] = ((body.sort ?? [])[0] ?? ['index.n_reads', 'descending']) as [string, string];
     const v = DATA[sortCol];
     if (v) idx.sort((a, b) => ((v[a] as number) - (v[b] as number)) * (dir === 'descending' ? -1 : 1));
@@ -153,7 +161,7 @@ export class ExploreServer {
   }
 
   private groupKey(body: Body, i: number): number | string | null {
-    if (body.group_by === 'query.grouping.g.id') return FAMILY[DATA['index.cluster_id'][i] as number];
+    if (/^query\.grouping\.\w+\.id$/.test(String(body.group_by))) return FAMILY[DATA['index.cluster_id'][i] as number];
     return DATA[body.group_by]?.[i] as number | string | null;
   }
 
@@ -207,7 +215,10 @@ export class ExploreServer {
     if (body.group_by) idx = idx.filter((i) => this.groupKey(body, i) === body.group_key);
     const page = idx.slice(w.offset, w.offset + w.limit);
     const cols: Record<string, unknown[]> = {};
-    for (const id of ['index.cluster_id', ...(body.columns ?? [])]) if (DATA[id]) cols[id] = page.map((i) => DATA[id][i]);
+    for (const id of ['index.cluster_id', ...(body.columns ?? [])]) {
+      if (DATA[id]) cols[id] = page.map((i) => DATA[id][i]);
+      else if (/^query\.grouping\.\w+\.id$/.test(id)) cols[id] = page.map((i) => FAMILY[DATA['index.cluster_id'][i] as number]);
+    }
     return arrow(cols, 'constellation.query', metaOf(body.group_by ? 'members' : 'rows', idx.length), headers(idx.length));
   }
 
@@ -292,6 +303,22 @@ export class ExploreServer {
       if (!old) return refusal(409, { error: 'selection_unknown', handle: body!.selection });
       const here = old.filter((x) => x in FAMILY);
       return this.selection(here, { kind: 'reconcile', from_revision: body!.from_revision }, { n_unmatched: old.length - here.length });
+    }
+    if (path === '/pages' && method === 'POST') {
+      if (!this.held.has(body!.selection)) return refusal(409, { error: 'selection_unknown', handle: body!.selection, field: 'selection' });
+      this.pagesOpened.push(body!);
+      const meta = pageMeta();
+      // the page's members are held, as the server holds them
+      this.held.set(meta.members.selection, Array.from({ length: meta.n_members }, (_, i) => i));
+      return new Response(JSON.stringify(meta), { status: 200 });
+    }
+    const pageTable = path.match(/^\/pages\/(\w+)\/(rows|departures|insertions)$/);
+    if (pageTable) {
+      if (this.pageForgotten) {
+        this.pageForgotten = false;
+        return refusal(404, { error: 'page_unknown', page: pageTable[1] });
+      }
+      return new Response(pageTableBytes(pageTable[2] as 'rows') as Uint8Array<ArrayBuffer>, { status: 200 });
     }
     return new Response('not found', { status: 404 });
   };

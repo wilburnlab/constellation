@@ -469,6 +469,10 @@ def _query_error(exc: Exception) -> HTTPException | None:
         return HTTPException(exc.status, exc.to_json())
     if isinstance(exc, (SelectionError, GroupingError)):
         return HTTPException(getattr(exc, "status", 422), exc.to_json())
+    from constellation.viz.modalities.transcriptome.pages import PageError
+
+    if isinstance(exc, PageError):
+        return HTTPException(422, exc.to_json())
     if isinstance(exc, BudgetExceeded):
         return HTTPException(
             507, {"error": str(exc), "needed": exc.needed, "budget": exc.budget, "held": exc.held}
@@ -905,6 +909,135 @@ async def reconcile_selection(request: Request, session_id: str, key: str):
 
 
 # ── neighbourhoods (§3.5) ────────────────────────────────────────────
+
+
+# ── constellation pages (docs/plans/explore-v2.md §3.7) ──────────────
+
+PAGE_TABLES = ("rows", "departures", "insertions")
+
+
+def _depths(handle, ids):
+    """The read counts of ``ids`` (clusters of the revision)."""
+    import numpy as np
+
+    index = handle.index
+    all_ids = index.column("cluster_id").to_numpy()
+    reads = index.column("n_reads").to_numpy()
+    order = np.argsort(all_ids, kind="stable")
+    pos = np.searchsorted(all_ids[order], ids)
+    return reads[order[np.clip(pos, 0, max(0, len(order) - 1))]]
+
+
+@router.post("/runs/{key}/pages")
+async def open_page(request: Request, session_id: str, key: str):
+    """Open a constellation page: ``{selection: handle, frame?: id,
+    revision?: str}``. The source is a held selection (a grouping's
+    component or a gene's clusters are snapshotted to one first); the frame
+    is its deepest cluster (ties to the lower id) unless a member is named;
+    a source of more than 1,000 clusters opens its deepest, the frame among
+    them, and says how many it left out. Every member is aligned to the
+    frame when the page opens (the domain's ``align_group``). Returns the
+    instance's id and description (JSON); its tables are
+    ``GET …/pages/{page}/{rows|departures|insertions}``."""
+    from constellation.sequencing.transcriptome.atlas.read import align_group
+    from constellation.viz.explore.budget import BUDGET
+    from constellation.viz.explore.selections import Selection, SelectionPopulation, held, hold
+    from constellation.viz.modalities.transcriptome.pages import (
+        PAGES,
+        Page,
+        PageError,
+        choose_instance,
+        page_meta,
+    )
+
+    run = _run(request, session_id, key)
+    _finished(run)
+    body = await _json_body(request)
+    revision = body.get("revision")
+    if revision is not None and not isinstance(revision, str):
+        raise HTTPException(422, {"error": "revision is a string", "field": "revision"})
+    handle = await asyncio.to_thread(_atlas, run, revision)
+    ex = _explore(handle)
+
+    import numpy as np
+
+    def make(cancel):
+        frame = body.get("frame")
+        if frame is not None:
+            try:
+                frame = int(frame)
+            except (TypeError, ValueError):
+                raise PageError(f"frame {frame!r} is no cluster id", "frame") from None
+        with BUDGET.lease() as lease:
+            sel = held(BUDGET, body.get("selection"), lease, field="selection")
+            if sel.population != ex.population:
+                raise SelectionPopulation(
+                    f"selection {sel.digest} is of population {sel.population}; revision "
+                    f"{ex.revision} holds population {ex.population}: reconcile it by consensus",
+                    "selection",
+                )
+            ids = sel.ids
+        # No _check_ids: a population digest covers the whole index, so a
+        # selection of this population names only this revision's clusters
+        # (and the check cost 5 s on 282k clusters).
+        inst = choose_instance(
+            ids, _depths(handle, ids), revision=ex.revision, population=ex.population, frame=frame
+        )
+        cache_key = (session_id, key, inst.page_id)
+        page = PAGES.get(cache_key)
+        if page is None:
+            cancel.check()
+            tables = align_group(handle, inst.frame, inst.members, check=cancel.check)
+            index = handle.index
+            row = handle.row(inst.frame)
+            index_row = {
+                c: index.column(c)[row].as_py() for c in ("orf_start", "orf_end") if c in index.column_names
+            }
+            page = Page(instance=inst, tables=tables)
+            page.meta = page_meta(page, index_row)
+            page = PAGES.put(cache_key, page)
+        # the instance's members as a selection, so a query can read their
+        # catalogue columns (``in set``); held again if it was let go
+        members = hold(
+            BUDGET,
+            Selection.make(
+                np.asarray(inst.members, dtype=np.int64),
+                ex.population,
+                {"kind": "page", "page": inst.page_id, "frame": inst.frame},
+            ),
+        )
+        return page, members
+
+    page, members = await _cancellable(request, make)
+    return _plain({**page.meta, "members": members.describe()})
+
+
+@router.get("/runs/{key}/pages/{page_id}/{table}")
+def page_table(request: Request, session_id: str, key: str, page_id: str, table: str):
+    """One table of an opened page as Arrow (``rows``, ``departures``,
+    ``insertions``; their ``read_idx`` is the row of ``rows``). A page the
+    server no longer holds is a 404 ``page_unknown``: open it again."""
+    from constellation.viz.modalities.transcriptome.pages import PAGES
+
+    _run(request, session_id, key)
+    if table not in PAGE_TABLES:
+        raise HTTPException(404, f"a page has no table {table!r}; it has {', '.join(PAGE_TABLES)}")
+    page = PAGES.get((session_id, key, page_id))
+    if page is None:
+        raise HTTPException(
+            404,
+            {"error": "page_unknown", "page": page_id,
+             "detail": f"page {page_id} is not held here: open it again"},
+        )
+    got = getattr(page.tables, table)
+    return _arrow(
+        got,
+        headers={
+            "X-Atlas-Revision": page.instance.revision,
+            "X-Page": page_id,
+            "X-Total-Rows": str(got.num_rows),
+        },
+    )
 
 
 @router.get("/runs/{key}/clusters/{cluster_id}/neighbours")
