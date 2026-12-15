@@ -367,7 +367,7 @@ def test_distance_suppression_of_25000_candidates_in_a_row_stays_small() -> None
     from pathlib import Path
 
     code = (
-        "import resource, torch\n"
+        "import resource, sys, torch\n"
         "from constellation.core.signal.peaks.detect import select_by_distance\n"
         "m = 25000\n"
         "pos = (torch.arange(m) * 2 + 1).unsqueeze(0)\n"
@@ -375,7 +375,9 @@ def test_distance_suppression_of_25000_candidates_in_a_row_stays_small() -> None
         "before = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss\n"
         "keep = select_by_distance(pos, prio, torch.ones(1, m, dtype=torch.bool), 4)\n"
         "after = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss\n"
-        "print(int(keep.sum()), (after - before) // 1024)\n"
+        # ru_maxrss is KiB on Linux but bytes on macOS
+        "scale = 1024 * 1024 if sys.platform == 'darwin' else 1024\n"
+        "print(int(keep.sum()), (after - before) // scale)\n"
     )
     out = subprocess.run([sys.executable, "-c", code], cwd=Path(__file__).resolve().parents[1], capture_output=True,
                          text=True, timeout=300, check=True)  # fmt: skip

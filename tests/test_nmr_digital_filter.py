@@ -1,0 +1,247 @@
+"""Tests for `constellation.nmr.processing.digital_filter`.
+
+The fixture's default ``GRPDLY = 67.98`` is the value real Bruker
+AVANCE-NEO instruments stamp at the standard ``DECIM=4096``,
+``DSPFVS=20`` configuration — not a placeholder. The fractional
+component is a physical property of the digital decimation filter's
+sub-sample group delay.
+"""
+
+from __future__ import annotations
+
+import math
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+import torch
+
+from constellation.core.io.schemas import unpack_metadata
+from constellation.nmr.io.bruker import BrukerReader
+from constellation.nmr.io.schemas import fid_to_complex
+from constellation.nmr.processing import digital_filter, fourier
+
+
+# ──────────────────────────────────────────────────────────────────────
+# Synthetic Bruker dataset generator (duplicated to keep the test file
+# self-contained; matches the convention used by other NMR test files).
+# ──────────────────────────────────────────────────────────────────────
+
+
+_DEFAULT_ACQUS: dict[str, Any] = {
+    "TD": 2048,
+    "SW_h": 10000.0,
+    "SFO1": 600.0024,
+    "BF1": 600.0,
+    "O1": 2400.0,
+    "GRPDLY": 67.98,
+    "DTYPA": 0,
+    "BYTORDA": 0,
+    "NS": 16,
+    "RG": 256.0,
+    "PULPROG": "zg30",
+    "NUC1": "1H",
+    "TE": 298.0,
+    "SOLVENT": "D2O",
+    "INSTRUM": "AVANCE600",
+}
+
+
+def _write_acqus(path: Path, params: dict[str, Any]) -> None:
+    lines = [
+        "##TITLE= Parameter file, synthetic test fixture",
+        "##JCAMP-DX= 5.00 Bruker JCAMP library",
+        "##DATA TYPE= Parameter Values",
+        "##ORIGIN= constellation tests",
+        "##OWNER= constellation",
+    ]
+    for key, value in params.items():
+        if isinstance(value, str):
+            lines.append(f"##${key}= <{value}>")
+        elif isinstance(value, int):
+            lines.append(f"##${key}= {value}")
+        else:
+            lines.append(f"##${key}= {value:.6f}")
+    lines.append("##END=")
+    path.write_text("\n".join(lines) + "\n", encoding="latin-1")
+
+
+def _write_fid_binary(
+    path: Path, *, real: np.ndarray, imag: np.ndarray, dtypa: int, bytorda: int,
+) -> None:
+    base = "i4" if dtypa == 0 else "f8"
+    order = "<" if bytorda == 0 else ">"
+    np_dtype = np.dtype(f"{order}{base}")
+    interleaved = np.empty(real.size * 2, dtype=np.float64)
+    interleaved[0::2] = real
+    interleaved[1::2] = imag
+    path.write_bytes(interleaved.astype(np_dtype).tobytes())
+
+
+def write_synthetic_bruker_1d(
+    directory: Path,
+    *,
+    n_complex: int = 1024,
+    real: np.ndarray | None = None,
+    imag: np.ndarray | None = None,
+    **acqus_overrides: Any,
+) -> tuple[np.ndarray, np.ndarray]:
+    params = {**_DEFAULT_ACQUS, **acqus_overrides}
+    params["TD"] = 2 * n_complex
+    if real is None:
+        real = (np.arange(n_complex, dtype=np.float64) - n_complex // 2)
+    if imag is None:
+        imag = (np.arange(n_complex, dtype=np.float64) - n_complex // 4) * 2
+    _write_acqus(directory / "acqus", params)
+    _write_fid_binary(
+        directory / "fid", real=real, imag=imag,
+        dtypa=int(params["DTYPA"]), bytorda=int(params["BYTORDA"]),
+    )
+    return real, imag
+
+
+def _read_synthetic(tmp_path: Path, **kwargs):
+    write_synthetic_bruker_1d(tmp_path, **kwargs)
+    return BrukerReader().read(tmp_path)
+
+
+# ──────────────────────────────────────────────────────────────────────
+# Truncation behavior
+# ──────────────────────────────────────────────────────────────────────
+
+
+def test_truncates_ceil_grpdly_samples(tmp_path: Path) -> None:
+    """The first ceil(GRPDLY) samples become zeros at the tail."""
+    n = 256
+    grpdly = 67.98
+    n_discarded = math.ceil(grpdly)  # 68
+    # Distinct non-zero values so the shift is visible at each index.
+    real = np.arange(1, n + 1, dtype=np.float64)
+    imag = np.arange(1, n + 1, dtype=np.float64) * 0.5
+    result = _read_synthetic(
+        tmp_path, n_complex=n, real=real, imag=imag, DTYPA=2, GRPDLY=grpdly
+    )
+    fid_in = fid_to_complex(result.primary)
+
+    out = digital_filter.remove_digital_filter(result.primary)
+    fid_out = fid_to_complex(out)
+
+    # First N - n_discarded samples are the original samples shifted left by n_discarded.
+    assert torch.allclose(fid_out[: n - n_discarded], fid_in[n_discarded:], atol=0.0)
+    # Last n_discarded samples are zero-padding.
+    assert torch.all(fid_out[n - n_discarded:] == 0.0)
+
+
+def test_stamps_digital_filter_removed_flag(tmp_path: Path) -> None:
+    """After successful truncation the metadata records that the filter was removed."""
+    result = _read_synthetic(tmp_path, n_complex=128, DTYPA=2, GRPDLY=67.98)
+    out = digital_filter.remove_digital_filter(result.primary)
+    meta = unpack_metadata(out.schema.metadata)
+    assert meta["x.nmr.digital_filter_removed"] is True
+
+
+def test_preserves_fid_length(tmp_path: Path) -> None:
+    """FID length (and therefore x.nmr.shape) is preserved by the zero-pad."""
+    n = 256
+    result = _read_synthetic(tmp_path, n_complex=n, DTYPA=2, GRPDLY=67.98)
+    meta_in = unpack_metadata(result.primary.schema.metadata)
+
+    out = digital_filter.remove_digital_filter(result.primary)
+    meta_out = unpack_metadata(out.schema.metadata)
+    assert meta_out["x.nmr.shape"] == meta_in["x.nmr.shape"]
+    assert fid_to_complex(out).shape == (n,)
+
+
+def test_grpdly_zero_is_no_op(tmp_path: Path) -> None:
+    """No GRPDLY → no truncation; data passes through unchanged."""
+    result = _read_synthetic(tmp_path, n_complex=128, DTYPA=2, GRPDLY=0.0)
+    fid_in = fid_to_complex(result.primary)
+
+    out = digital_filter.remove_digital_filter(result.primary)
+    fid_out = fid_to_complex(out)
+    assert torch.allclose(fid_out, fid_in, atol=0.0)
+
+
+def test_grpdly_zero_does_not_stamp_filter_removed_flag(tmp_path: Path) -> None:
+    """A no-op must not falsely claim the filter was removed."""
+    result = _read_synthetic(tmp_path, n_complex=128, DTYPA=2, GRPDLY=0.0)
+    out = digital_filter.remove_digital_filter(result.primary)
+    meta = unpack_metadata(out.schema.metadata)
+    assert meta.get("x.nmr.digital_filter_removed", False) is False
+
+
+def test_already_removed_is_no_op(tmp_path: Path) -> None:
+    """Running twice on the same table doesn't truncate twice."""
+    result = _read_synthetic(tmp_path, n_complex=256, DTYPA=2, GRPDLY=67.98)
+    once = digital_filter.remove_digital_filter(result.primary)
+    twice = digital_filter.remove_digital_filter(once)
+    assert torch.allclose(fid_to_complex(once), fid_to_complex(twice), atol=0.0)
+
+
+def test_logs_step(tmp_path: Path) -> None:
+    """The processing-history entry records the actual truncation count and flag."""
+    result = _read_synthetic(tmp_path, n_complex=256, DTYPA=2, GRPDLY=67.98)
+    out = digital_filter.remove_digital_filter(result.primary)
+    history = unpack_metadata(out.schema.metadata).get("x.nmr.processing_history", [])
+    assert len(history) == 1
+    assert history[0]["step"] == "digital_filter.remove_digital_filter"
+    assert history[0]["params"]["n_discarded"] == 68
+    assert history[0]["params"]["no_op"] is False
+
+
+def test_log_records_no_op_when_grpdly_zero(tmp_path: Path) -> None:
+    result = _read_synthetic(tmp_path, n_complex=128, DTYPA=2, GRPDLY=0.0)
+    out = digital_filter.remove_digital_filter(result.primary)
+    history = unpack_metadata(out.schema.metadata).get("x.nmr.processing_history", [])
+    assert history[0]["params"]["no_op"] is True
+    assert history[0]["params"]["n_discarded"] == 0
+
+
+def test_refuses_frequency_domain_input(tmp_path: Path) -> None:
+    """The truncation is only meaningful on a time-domain FID."""
+    result = _read_synthetic(tmp_path, n_complex=128, DTYPA=2, GRPDLY=67.98)
+    spectrum = fourier.fft(result.primary)
+    with pytest.raises(ValueError, match="time-domain"):
+        digital_filter.remove_digital_filter(spectrum)
+
+
+def test_implausibly_large_grpdly_raises(tmp_path: Path) -> None:
+    """GRPDLY ≥ FID length is pathological — fail loud rather than silently empty."""
+    n = 32
+    result = _read_synthetic(tmp_path, n_complex=n, DTYPA=2, GRPDLY=64.0)
+    with pytest.raises(ValueError, match="implausibly large"):
+        digital_filter.remove_digital_filter(result.primary)
+
+
+# ──────────────────────────────────────────────────────────────────────
+# Pipeline composition
+# ──────────────────────────────────────────────────────────────────────
+
+
+def test_full_pipeline_round_trip_without_first_point(tmp_path: Path) -> None:
+    """remove_digital_filter → fft → ifft (no first-point) reproduces the truncated FID."""
+    n = 256
+    result = _read_synthetic(tmp_path, n_complex=n, DTYPA=2, GRPDLY=67.98)
+    cleaned = digital_filter.remove_digital_filter(result.primary)
+    cleaned_fid = fid_to_complex(cleaned)
+
+    spectrum = fourier.fft(cleaned, apply_first_point=False)
+    fid_back = fid_to_complex(fourier.ifft(spectrum, apply_first_point=False))
+    assert torch.allclose(fid_back, cleaned_fid, atol=1e-12)
+
+
+def test_integer_grpdly_keeps_t0_sample(tmp_path: Path) -> None:
+    """GRPDLY = 76 (common on real AVANCE data): index 76 is t=0 and must survive."""
+    result = _read_synthetic(tmp_path, n_complex=256, DTYPA=2, GRPDLY=76)
+    fid_in = fid_to_complex(result.primary)
+    fid_out = fid_to_complex(digital_filter.remove_digital_filter(result.primary))
+    assert torch.equal(fid_out[:180], fid_in[76:])
+    assert torch.all(fid_out[180:] == 0.0)
+
+
+def test_negative_grpdly_is_noop(tmp_path: Path) -> None:
+    """GRPDLY = -1 means "not recorded" in older Bruker files."""
+    result = _read_synthetic(tmp_path, n_complex=128, DTYPA=2, GRPDLY=-1)
+    out = digital_filter.remove_digital_filter(result.primary)
+    assert torch.equal(fid_to_complex(out), fid_to_complex(result.primary))
