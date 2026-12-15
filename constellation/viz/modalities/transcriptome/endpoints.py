@@ -427,14 +427,18 @@ async def list_columns(request: Request, session_id: str, key: str, revision: st
     return _plain(got)
 
 
-def _answer(ex, query, cancel) -> tuple[pa.Table, int, Any, str]:
+def _answer(ex, query, cancel) -> tuple[pa.Table, int, Any, str, dict]:
     """The query on one revision: its table (a window of rows, of groups or
-    of a group's members), the total, the plan and what kind it is."""
+    of a group's members), the total, the plan, what kind it is, and the
+    report of each grouping it read (a grouping only shown in a group
+    table's columns is not computed for it)."""
     from constellation.viz.explore.budget import BUDGET
     from constellation.viz.explore.engine import Run
     from constellation.viz.explore.query import resolve
 
-    plan = resolve(query, ex.catalogue, revision=ex.revision, population=ex.population)
+    plan = resolve(
+        query, ex.catalogue, revision=ex.revision, population=ex.population, layers=ex.layers()
+    )
     with BUDGET.lease() as lease:
         run = Run(ex, lease, cancel)
         run.prefetch(run.needs(plan))
@@ -448,24 +452,74 @@ def _answer(ex, query, cancel) -> tuple[pa.Table, int, Any, str]:
             total = int(len(rows))
             table = run.window(plan, rows)
             kind = "members" if plan.members else "rows"
-    return table, total, plan, kind
+    return table, total, plan, kind, dict(run.reports)
 
 
 def _query_error(exc: Exception) -> HTTPException | None:
     from constellation.viz.explore.budget import BudgetExceeded
     from constellation.viz.explore.grammar import FilterError
+    from constellation.viz.explore.grouping import GroupingError
     from constellation.viz.explore.query import QueryError
+    from constellation.viz.explore.selections import SelectionError
 
     if isinstance(exc, FilterError):
-        return HTTPException(422, {**exc.to_json(), "field": "filter"})
+        return HTTPException(422, {**exc.to_json(), "field": getattr(exc, "field", "filter")})
     if isinstance(exc, QueryError):
         # a request whose population is not the revision's is a conflict (§3.1)
-        return HTTPException(409 if exc.field == "population" else 422, exc.to_json())
+        return HTTPException(exc.status, exc.to_json())
+    if isinstance(exc, (SelectionError, GroupingError)):
+        return HTTPException(getattr(exc, "status", 422), exc.to_json())
     if isinstance(exc, BudgetExceeded):
         return HTTPException(
             507, {"error": str(exc), "needed": exc.needed, "budget": exc.budget, "held": exc.held}
         )
     return _store_errors(exc)
+
+
+async def _cancellable(request: Request, fn, *args):
+    """``fn(*args, cancel)`` in a thread, cancelled when the client goes
+    away (at its next stage boundary); errors mapped to HTTP."""
+    from constellation.viz.explore.budget import Cancel, Cancelled
+
+    cancel = Cancel()
+    task = asyncio.ensure_future(asyncio.to_thread(fn, *args, cancel))
+    try:
+        while not task.done():
+            await asyncio.wait({task}, timeout=0.1)
+            if not task.done() and await request.is_disconnected():
+                cancel.set()
+        return task.result()
+    except asyncio.CancelledError:
+        cancel.set()
+        raise
+    except Cancelled:
+        raise HTTPException(499, "the request was cancelled") from None
+    except HTTPException:
+        raise
+    except Exception as exc:  # noqa: BLE001 - mapped or re-raised
+        mapped = _query_error(exc)
+        if mapped is None:
+            raise
+        raise mapped from None
+
+
+async def _json_body(request: Request) -> dict:
+    try:
+        body = await request.json()
+    except ValueError:
+        raise HTTPException(422, {"error": "the body is not JSON", "field": ""}) from None
+    if not isinstance(body, dict):
+        raise HTTPException(422, {"error": "the body is a JSON object", "field": ""})
+    return body
+
+
+def _parse(body) -> Any:
+    from constellation.viz.explore.query import QueryError, parse_query
+
+    try:
+        return parse_query(body)
+    except QueryError as exc:
+        raise HTTPException(exc.status, exc.to_json()) from None
 
 
 @router.post("/runs/{key}/query")
@@ -474,45 +528,19 @@ async def explore_query(request: Request, session_id: str, key: str):
     atlas: a window of its rows, of its groups (``group_by``), or of one
     group's members (``group_key``), as Arrow. The schema's metadata carries
     ``constellation.query`` (the canonical query, its identity, the
-    normalized filter, the revision and population that answered, the total
-    and the kind); headers carry ``X-Total-Rows``, ``X-Atlas-Revision`` and
-    ``X-Query-Id``. A request whose client goes away is cancelled at its
-    next stage."""
+    normalized filter, the revision and population that answered, the total,
+    the kind, and each grouping's report); headers carry ``X-Total-Rows``,
+    ``X-Atlas-Revision`` and ``X-Query-Id``. A request whose client goes
+    away is cancelled at its next stage. A selection the server no longer
+    holds is a 409 ``selection_unknown`` naming its handle."""
     import json
-
-    from constellation.viz.explore.budget import Cancel, Cancelled
-    from constellation.viz.explore.query import QueryError, parse_query
 
     run = _run(request, session_id, key)
     _finished(run)
-    try:
-        body = await request.json()
-    except ValueError:
-        raise HTTPException(422, {"error": "the body is not JSON", "field": ""}) from None
-    try:
-        query = parse_query(body)
-    except QueryError as exc:
-        raise HTTPException(422, exc.to_json()) from None
+    query = _parse(await _json_body(request))
     handle = await asyncio.to_thread(_atlas, run, query.revision)
     ex = _explore(handle)
-    cancel = Cancel()
-    task = asyncio.ensure_future(asyncio.to_thread(_answer, ex, query, cancel))
-    try:
-        while not task.done():
-            await asyncio.wait({task}, timeout=0.1)
-            if not task.done() and await request.is_disconnected():
-                cancel.set()
-        table, total, plan, kind = task.result()
-    except asyncio.CancelledError:
-        cancel.set()
-        raise
-    except Cancelled:
-        raise HTTPException(499, "the request was cancelled") from None
-    except Exception as exc:  # noqa: BLE001 - mapped or re-raised
-        mapped = _query_error(exc)
-        if mapped is None:
-            raise
-        raise mapped from None
+    table, total, plan, kind, reports = await _cancellable(request, _answer, ex, query)
     meta = {
         "query": plan.canonical(),
         "id": plan.id,
@@ -523,6 +551,7 @@ async def explore_query(request: Request, session_id: str, key: str):
         "population": plan.population,
         "total": total,
         "kind": kind,
+        "groupings": _plain(reports),
     }
     table = table.replace_schema_metadata({"constellation.query": json.dumps(meta)})
     return _arrow(
@@ -533,6 +562,379 @@ async def explore_query(request: Request, session_id: str, key: str):
             "X-Query-Id": plan.id,
         },
     )
+
+
+# ── selections (docs/plans/explore-v2.md §3.6) ───────────────────────
+
+#: An uploaded selection's body, at most (an all-cluster selection of
+#: em_261116 is 13.4 MB of ids).
+MAX_SELECTION_BODY = 256 * 1024 * 1024
+
+
+def _selection_response(sel, extra: dict | None = None):
+    """A selection's ids as Arrow, described (and ``extra``) in its schema's
+    metadata; its handle and count in bounded ASCII headers."""
+    return _arrow(
+        sel.to_arrow(_plain(extra or {})),
+        headers={"X-Selection": sel.digest, "X-Total-Rows": str(sel.count)},
+    )
+
+
+def _consensus_keys(handle) -> tuple[Any, Any]:
+    """Every cluster id of a revision and its consensus digest (as 16-byte
+    numpy strings: compared and sorted in C)."""
+    import numpy as np
+
+    index = handle.index
+    digests = index.column("consensus_digest").combine_chunks()
+    width = digests.type.byte_width
+    keys = np.frombuffer(
+        digests.buffers()[1], dtype=f"S{width}", count=len(digests), offset=digests.offset * width
+    )
+    return index.column("cluster_id").to_numpy(), keys
+
+
+def _keys_of(handle, ids):
+    """The consensus digests of ``ids`` (clusters of the revision)."""
+    import numpy as np
+
+    all_ids, keys = _consensus_keys(handle)
+    order = np.argsort(all_ids, kind="stable")
+    pos = np.searchsorted(all_ids[order], ids)
+    return keys[order[np.clip(pos, 0, max(0, len(order) - 1))]]
+
+
+def _check_ids(ex, ids) -> None:
+    import numpy as np
+
+    from constellation.viz.explore.selections import SelectionError
+
+    known = ex.index.column("cluster_id").to_numpy()
+    missing = np.setdiff1d(ids, known)
+    if missing.size:
+        shown = ", ".join(str(int(i)) for i in missing[:10])
+        raise SelectionError(
+            f"{missing.size} id(s) are no cluster of revision {ex.revision}: {shown}"
+            f"{' ...' if missing.size > 10 else ''}",
+            "ids",
+        )
+
+
+@router.post("/runs/{key}/selections")
+async def upload_selection(request: Request, session_id: str, key: str, revision: str | None = None):
+    """Upload a selection's ids as Arrow IPC (one integer column; the schema
+    metadata's ``constellation.selection`` gives its ``population`` and,
+    optionally, ``provenance``). Returns its handle (the membership digest),
+    count and population. A population that is not the revision's is a 409;
+    ids that are no cluster of it, a 422."""
+    from constellation.viz.explore.budget import BUDGET
+    from constellation.viz.explore.selections import (
+        Selection,
+        SelectionError,
+        SelectionPopulation,
+        from_arrow,
+        hold,
+    )
+
+    run = _run(request, session_id, key)
+    _finished(run)
+    body = bytearray()
+    async for chunk in request.stream():
+        body += chunk
+        if len(body) > MAX_SELECTION_BODY:
+            raise HTTPException(413, {"error": f"a selection's body is at most {MAX_SELECTION_BODY} bytes"})
+    try:
+        table = pa.ipc.open_stream(pa.py_buffer(bytes(body))).read_all()
+    except (pa.ArrowInvalid, OSError):
+        raise HTTPException(422, {"error": "the body is not an Arrow IPC stream", "field": "ids"}) from None
+    handle = await asyncio.to_thread(_atlas, run, revision)
+    ex = _explore(handle)
+
+    def make(cancel):
+        ids, population, prov = from_arrow(table)
+        if population is None:
+            raise SelectionError("an upload names its population (constellation.selection)", "population")
+        if population != ex.population:
+            raise SelectionPopulation(
+                f"the ids are of population {population}; revision {ex.revision} holds "
+                f"population {ex.population}: reconcile them by consensus",
+                "population",
+            )
+        sel = Selection.make(ids, population, prov)
+        _check_ids(ex, sel.ids)
+        return hold(BUDGET, sel)
+
+    sel = await _cancellable(request, make)
+    return _plain({**sel.describe(), "revision": ex.revision})
+
+
+@router.get("/runs/{key}/selections/{digest}")
+async def get_selection(request: Request, session_id: str, key: str, digest: str):
+    """A held selection's ids (Arrow, described in its metadata); 404
+    ``selection_unknown`` when not held."""
+    from constellation.viz.explore.budget import BUDGET
+    from constellation.viz.explore.selections import SelectionError, SelectionUnknown, held
+
+    _run(request, session_id, key)
+    with BUDGET.lease() as lease:
+        try:
+            sel = held(BUDGET, digest, lease)
+        except SelectionUnknown as exc:
+            raise HTTPException(404, exc.to_json()) from None
+        except SelectionError as exc:
+            raise HTTPException(422, exc.to_json()) from None
+        return _selection_response(sel)
+
+
+@router.post("/runs/{key}/selections/query")
+async def selection_from_query(request: Request, session_id: str, key: str):
+    """A snapshot of a query's rows (its filter, groupings and selections;
+    with ``group_by`` and ``group_key``, that group's members) on the
+    revision the query names (or the one published): the ids as Arrow, the
+    selection's handle, count, population and provenance (the canonical
+    query) in the metadata."""
+    from constellation.viz.explore.budget import BUDGET
+    from constellation.viz.explore.engine import Run
+    from constellation.viz.explore.query import resolve
+    from constellation.viz.explore.selections import Selection, hold
+
+    run = _run(request, session_id, key)
+    _finished(run)
+    query = _parse(await _json_body(request))
+    handle = await asyncio.to_thread(_atlas, run, query.revision)
+    ex = _explore(handle)
+
+    def make(cancel):
+        plan = resolve(query, ex.catalogue, revision=ex.revision, population=ex.population, layers=ex.layers())
+        with BUDGET.lease() as lease:
+            r = Run(ex, lease, cancel)
+            r.prefetch(r.needs(plan))
+            ids = r.ids(plan)
+        canon = plan.canonical()
+        canon.pop("window", None)
+        canon.pop("columns", None)
+        prov = {"kind": "query", "query": canon, "rows_id": plan.rows_id}
+        return hold(BUDGET, Selection.make(ids, ex.population, prov))
+
+    sel = await _cancellable(request, make)
+    return _selection_response(sel, {"revision": ex.revision})
+
+
+@router.post("/runs/{key}/selections/combine")
+async def combine_selections(request: Request, session_id: str, key: str):
+    """``{op: union | intersection | difference, operands: [handle, ...]}``:
+    a new snapshot of held selections of one population, naming them."""
+    from constellation.viz.explore.budget import BUDGET
+    from constellation.viz.explore.selections import SelectionError, combine, held, hold
+
+    _run(request, session_id, key)
+    body = await _json_body(request)
+    operands = body.get("operands")
+
+    def make(cancel):
+        if not isinstance(operands, list) or not operands:
+            raise SelectionError("operands is a list of handles", "operands")
+        with BUDGET.lease() as lease:
+            sels = [held(BUDGET, d, lease, field=f"operands[{i}]") for i, d in enumerate(operands)]
+            return hold(BUDGET, combine(body.get("op"), sels))
+
+    sel = await _cancellable(request, make)
+    return _selection_response(sel)
+
+
+def _diff_extra(added, removed, by: str | None, why: str | None = None) -> dict:
+    cap = 5000
+    out: dict = {"by": by}
+    if by is None:
+        out["unavailable"] = why
+        return out
+    out.update(
+        n_added=int(len(added)),
+        n_removed=int(len(removed)),
+        added=[int(i) for i in added[:cap]],
+        removed=[int(i) for i in removed[:cap]],
+        truncated=bool(len(added) > cap or len(removed) > cap),
+    )
+    return out
+
+
+@router.post("/runs/{key}/selections/refresh")
+async def refresh_selection(request: Request, session_id: str, key: str):
+    """Re-run a selection's provenance query (``query``) on the revision
+    ``revision`` names (or the one published), beside the snapshot it would
+    replace (``selection``, a held handle): the new snapshot's ids as Arrow,
+    with its additions and removals in the metadata, by id when the
+    population is the same, by consensus digest when it differs (which needs
+    the old revision, ``from_revision``). Nothing is replaced: the client
+    keeps the new handle only if the user accepts it."""
+    from constellation.viz.explore.budget import BUDGET
+    from constellation.viz.explore.engine import Run
+    from constellation.viz.explore.query import resolve
+    import numpy as np
+
+    from constellation.viz.explore.selections import (
+        Selection,
+        SelectionError,
+        diff,
+        held,
+        hold,
+    )
+
+    run = _run(request, session_id, key)
+    _finished(run)
+    body = await _json_body(request)
+    raw = body.get("query")
+    if not isinstance(raw, dict):
+        raise HTTPException(422, {"error": "query is the provenance query", "field": "query"})
+    raw = {k: v for k, v in raw.items() if k not in ("revision", "population", "window", "columns")}
+    query = _parse(raw)
+    handle = await asyncio.to_thread(_atlas, run, body.get("revision"))
+    ex = _explore(handle)
+    from_rev = body.get("from_revision")
+    old_handle = None
+    if from_rev is not None:
+        try:
+            old_handle = await asyncio.to_thread(_atlas, run, from_rev)
+        except HTTPException:
+            old_handle = None
+
+    def make(cancel):
+        plan = resolve(query, ex.catalogue, revision=ex.revision, population=ex.population, layers=ex.layers())
+        with BUDGET.lease() as lease:
+            digest = body.get("selection")
+            if not isinstance(digest, str):
+                raise SelectionError("selection is the handle of the snapshot to refresh", "selection")
+            old = held(BUDGET, digest, lease, field="selection")
+            r = Run(ex, lease, cancel)
+            r.prefetch(r.needs(plan))
+            ids = r.ids(plan)
+        canon = plan.canonical()
+        canon.pop("window", None)
+        canon.pop("columns", None)
+        new = hold(BUDGET, Selection.make(
+            ids, ex.population, {"kind": "query", "query": canon, "rows_id": plan.rows_id, "refreshed": old.digest},
+        ))
+        if old.population == new.population:
+            extra = _diff_extra(*diff(old.ids, new.ids), "id")
+        elif old_handle is None or _explore(old_handle).population != old.population:
+            extra = _diff_extra(None, None, None, (
+                f"the snapshot is of population {old.population}; name the revision it was made "
+                f"on (from_revision) to compare by consensus digest"
+            ))
+        else:
+            old_keys = _keys_of(old_handle, old.ids)
+            new_keys = _keys_of(handle, new.ids)
+            added = np.sort(new.ids[~np.isin(new_keys, old_keys)])
+            removed = np.sort(old.ids[~np.isin(old_keys, new_keys)])
+            extra = _diff_extra(added, removed, "consensus_digest")
+        return new, {"revision": ex.revision, "previous": old.describe(), "diff": extra}
+
+    new, extra = await _cancellable(request, make)
+    return _selection_response(new, extra)
+
+
+@router.post("/runs/{key}/selections/reconcile")
+async def reconcile_selection(request: Request, session_id: str, key: str):
+    """Map a selection of another population (``selection``, held; made on
+    ``from_revision``) onto the revision ``revision`` names (or the one
+    published) by consensus digest (§3.1, §3.6): a cluster whose consensus
+    is in both is kept (every cluster holding it), the rest listed. A new
+    snapshot whose provenance records the mapping."""
+    from constellation.viz.explore.budget import BUDGET
+    from constellation.viz.explore.selections import (
+        Selection,
+        SelectionError,
+        held,
+        hold,
+        map_by_key,
+    )
+
+    run = _run(request, session_id, key)
+    _finished(run)
+    body = await _json_body(request)
+    from_rev = body.get("from_revision")
+    if not isinstance(from_rev, str):
+        raise HTTPException(422, {"error": "from_revision names the revision the selection was made on",
+                                  "field": "from_revision"})
+    handle = await asyncio.to_thread(_atlas, run, body.get("revision"))
+    old_handle = await asyncio.to_thread(_atlas, run, from_rev)
+    ex, old_ex = _explore(handle), _explore(old_handle)
+
+    def make(cancel):
+        with BUDGET.lease() as lease:
+            digest = body.get("selection")
+            if not isinstance(digest, str):
+                raise SelectionError("selection is the handle to reconcile", "selection")
+            old = held(BUDGET, digest, lease, field="selection")
+        if old.population != old_ex.population:
+            raise SelectionError(
+                f"selection {old.digest} is of population {old.population}, not revision "
+                f"{from_rev}'s ({old_ex.population})",
+                "from_revision",
+            )
+        new_ids, new_keys = _consensus_keys(handle)
+        mapped, unmatched, ambiguous = map_by_key(old.ids, _keys_of(old_handle, old.ids), new_ids, new_keys)
+        prov = {
+            "kind": "reconcile",
+            "from": old.digest,
+            "from_population": old.population,
+            "from_revision": old_ex.revision,
+            "by": "consensus_digest",
+        }
+        sel = hold(BUDGET, Selection.make(mapped, ex.population, prov))
+        cap = 5000
+        extra = {
+            "revision": ex.revision,
+            "kept": int(old.count - unmatched.size),
+            "n_unmatched": int(unmatched.size),
+            "unmatched": [int(i) for i in unmatched[:cap]],
+            "truncated": bool(unmatched.size > cap),
+            "ambiguous": ambiguous,
+        }
+        return sel, extra
+
+    sel, extra = await _cancellable(request, make)
+    return _selection_response(sel, extra)
+
+
+# ── neighbourhoods (§3.5) ────────────────────────────────────────────
+
+
+@router.get("/runs/{key}/clusters/{cluster_id}/neighbours")
+async def cluster_neighbours(
+    request: Request,
+    session_id: str,
+    key: str,
+    cluster_id: int,
+    revision: str | None = None,
+    limit: int = Query(200, ge=1, le=5000),
+):
+    """One cluster's edges in every layer of the run's atlas: for a relation
+    layer its edges (the other cluster, direction, weight, attributes),
+    heaviest first; for an equivalence layer its class and the class's
+    members. At most ``limit`` each, with the total."""
+    from constellation.viz.explore.budget import BUDGET
+    from constellation.viz.explore.engine import Run
+
+    run = _run(request, session_id, key)
+    _finished(run)
+    handle = await asyncio.to_thread(_atlas, run, revision)
+    ex = _explore(handle)
+
+    def make(cancel):
+        known = ex.index.column("cluster_id")
+        if not pc.any(pc.equal(known, cluster_id)).as_py():
+            raise KeyError(f"cluster {cluster_id}")
+        with BUDGET.lease() as lease:
+            return Run(ex, lease, cancel).neighbours(cluster_id, limit=limit)
+
+    layers = await _cancellable(request, make)
+    return _plain({
+        "revision": ex.revision,
+        "population": ex.population,
+        "cluster_id": cluster_id,
+        "layers": layers,
+    })
 
 
 # ── the support view ──────────────────────────────────────────────────

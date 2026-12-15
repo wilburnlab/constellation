@@ -8,7 +8,16 @@ keyed by the source and the part of the query's identity it depends on:
 - a column, by ``(source, "column", id)``, loaded on first use (heavy);
 - a permutation (the rows a list or a group's members show, in order), by
   ``(source, "rows", plan.rows_id)``;
-- a group table, by ``(source, "groups", plan.groups_id)`` (heavy).
+- a group table, by ``(source, "groups", plan.groups_id)`` (heavy);
+- a layer's edges, by ``(source, "layer", name)`` (heavy), and its
+  adjacency for neighbourhoods by ``(source, "adjacency", name)``;
+- a grouping's columns, by ``(source, "grouping", digest)`` (heavy);
+- a selection's rows, by ``(source, "members", digest)``, beside the
+  selection itself (``("selection", digest)``, uploaded or made).
+
+A :class:`Run` answers one plan: it reads the plan's catalogue (the
+revision's columns and those of the query's groupings), and the selections
+the plan references are held by its lease for as long as it runs.
 
 **Sort.** Up to three keys, each ascending or descending, then the row's
 id ascending. Nulls sort last whatever the direction, and a float NaN
@@ -38,8 +47,10 @@ import pyarrow.compute as pc
 
 from constellation.viz.explore import catalogue as K
 from constellation.viz.explore import columns as C
+from constellation.viz.explore import grouping as G
+from constellation.viz.explore import selections as S
 from constellation.viz.explore.budget import BUDGET, NEVER, Cancel, Lease, MemoryBudget
-from constellation.viz.explore.filter import evaluate
+from constellation.viz.explore.filter import evaluate, needed
 from constellation.viz.explore.query import Plan
 
 REDUCERS = ("sum", "max", "min", "mean", "mode")
@@ -59,7 +70,10 @@ class Source(Protocol):
     def load(self, column: K.Column) -> pa.Array: ...
 
     # optional: ``load_many(columns) -> list[pa.Array]``, several at once
-    # (cheaper than one by one where the source reads them from one file)
+    # (cheaper than one by one where the source reads them from one file);
+    # ``layers() -> {name: descriptor}`` and ``load_layer(name) -> pa.Table``
+    # (``src_cluster_id``, ``dst_cluster_id``, ``weight`` and the layer's
+    # attributes), the layers groupings are built from
 
 
 def _held_bytes(source, column: K.Column, arr: pa.Array) -> int:
@@ -84,9 +98,40 @@ class Run:
         self.lease = lease
         self.cancel = cancel
         self.budget = budget
+        self.plan: Plan | None = None
+        #: each grouping computed for this run's plan: its report, by name
+        self.reports: dict[str, dict] = {}
+
+    # ── the plan ─────────────────────────────────────────────────────
+
+    def use(self, plan: Plan) -> Run:
+        """Answer ``plan``: read its catalogue, and hold (by this run's
+        lease) every selection it references, each checked against the
+        revision. Raises ``SelectionUnknown`` for a handle not held."""
+        if self.plan is plan:
+            return self
+        self.plan = plan
+        for name, ref in plan.selections.items():
+            sel = S.held(self.budget, ref.digest, self.lease, field=f"selections.{name}")
+            S.check_ref(ref, sel, plan.population, field=f"selections.{name}")
+        return self
+
+    @property
+    def catalogue(self) -> K.Catalogue:
+        if self.plan is not None and self.plan.catalogue is not None:
+            return self.plan.catalogue
+        return self.source.catalogue
+
+    def _grouping_column(self, col: K.Column) -> tuple[str, str] | None:
+        if col.role == K.GROUPING and col.source[:1] == ("grouping",):
+            return col.source[1], col.source[2]
+        return None
 
     def column(self, cid: str) -> pa.Array:
-        col = self.source.catalogue[cid]
+        col = self.catalogue[cid]
+        gc = self._grouping_column(col)
+        if gc is not None:
+            return self.grouping(self.plan.groupings[gc[0]]).table.column(gc[1]).combine_chunks()
         return self.budget.get(
             (self.source.key, "column", cid),
             lambda: _released(C.single(self.source.load(col))),
@@ -98,9 +143,11 @@ class Run:
         )
 
     def needs(self, plan: Plan) -> list[str]:
-        """Every column answering ``plan`` reads, the state columns gating
-        its feature values included."""
-        cat = self.source.catalogue
+        """Every stored column answering ``plan`` reads, the state columns
+        gating its feature values included, and those the groupings it
+        references read (their scopes, the id and reads)."""
+        self.use(plan)
+        cat = self.catalogue
         ids = [*plan.filter_columns, self.source.id_column]
         if plan.group_by is not None and not plan.members:
             # a group table reads its key and aggregates, not the list's columns
@@ -113,18 +160,31 @@ class Run:
                 ids.append(plan.group_by)
             ids += plan.columns
         out = []
+        groupings = set()
         for cid in ids:
             col = cat[cid]
+            gc = self._grouping_column(col)
+            if gc is not None:
+                groupings.add(gc[0])
+                continue
             if col.role == K.FEATURE_VALUE:
                 out.append(col.state_column)
             out.append(cid)
+        for name in sorted(groupings):
+            g = plan.groupings[name]
+            out += [*needed(g.scope, self.source.catalogue), self.source.id_column]
+            if self.source.reads_column:
+                out.append(self.source.reads_column)
         return list(dict.fromkeys(out))
 
     def prefetch(self, cids: list[str]) -> None:
         """Load the cold ones of ``cids`` together, where the source can
         (one read rather than one per column), then admit each."""
         many = getattr(self.source, "load_many", None)
-        cold = [c for c in dict.fromkeys(cids) if (self.source.key, "column", c) not in self.budget]
+        cold = [
+            c for c in dict.fromkeys(cids)
+            if c in self.source.catalogue and (self.source.key, "column", c) not in self.budget
+        ]
         if many is None or len(cold) < 2:
             return
         cat = self.source.catalogue
@@ -164,19 +224,47 @@ class Run:
 
     # ── rows ─────────────────────────────────────────────────────────
 
-    def mask(self, plan: Plan) -> np.ndarray:
-        cat = self.source.catalogue
-        for cid in plan.filter_columns:  # loaded (and counted) before evaluating
+    def members(self, name: str) -> pa.Array:
+        """Selection ``name`` of the plan as a boolean per row."""
+        ref = self.plan.selections[name]
+        return pa.array(self._members(ref.digest, f"selections.{name}"))
+
+    def _members(self, digest: str, field: str = "") -> np.ndarray:
+        sel = S.held(self.budget, digest, self.lease, field=field)
+        return self.budget.get(
+            (self.source.key, "members", digest),
+            lambda: S.members(
+                sel.ids, self.column(self.source.id_column).to_numpy(zero_copy_only=False)
+            ),
+            lambda a: a.nbytes,
+            self.lease,
+            what=f"the rows of selection {digest}",
+            cancel=self.cancel,
+        )
+
+    def _evaluate(self, node, cat: K.Catalogue, columns) -> np.ndarray:
+        for cid in columns:  # loaded (and counted) before evaluating
             self.column(cid)
             self.cancel.check()
-        out = evaluate(plan.filter, cat, self.column, self.source.n_rows)
-        keep = out.to_numpy(zero_copy_only=False)
+        out = evaluate(node, cat, self.column, self.source.n_rows, members=self.members)
+        return out.to_numpy(zero_copy_only=False)
+
+    def mask(self, plan: Plan) -> np.ndarray:
+        self.use(plan)
+        keep = self._evaluate(plan.filter, self.catalogue, plan.filter_columns)
         if plan.members:
             keep = keep & self._key_mask(plan)
         return keep
 
+    def ids(self, plan: Plan) -> np.ndarray:
+        """The ids of every row ``plan`` keeps (its filter; a group's
+        members when it names one), sorted: what a selection snapshots."""
+        keep = self.mask(plan)
+        ids = self.column(self.source.id_column).to_numpy(zero_copy_only=False)
+        return np.sort(ids[keep])
+
     def _key_mask(self, plan: Plan) -> np.ndarray:
-        col = self.source.catalogue[plan.group_by]
+        col = self.catalogue[plan.group_by]
         arr = C.plain(self.column(col.id))
         hit = self.hit(col)
         valid = arr.is_valid().to_numpy(zero_copy_only=False)
@@ -196,7 +284,7 @@ class Run:
         return valid & eq
 
     def sort_keys(self, cid: str, descending: bool, rows: np.ndarray | None = None) -> list[np.ndarray]:
-        col = self.source.catalogue[cid]
+        col = self.catalogue[cid]
         arr = self.column(cid)
         hit = self.hit(col)
         if rows is not None and len(rows) < len(arr):
@@ -205,6 +293,8 @@ class Run:
         return sort_keys(arr, col, descending, hit)
 
     def permutation(self, plan: Plan) -> np.ndarray:
+        self.use(plan)
+
         def make() -> np.ndarray:
             keep = self.mask(plan)
             self.cancel.check()
@@ -233,7 +323,7 @@ class Run:
         names = [self.source.id_column, *[c for c in plan.columns if c != self.source.id_column]]
         arrays = []
         for cid in names:
-            col = self.source.catalogue[cid]
+            col = self.catalogue[cid]
             arr = C.plain(self.column(cid).take(take))
             hit = self.hit(col)
             if hit is not None:
@@ -245,6 +335,8 @@ class Run:
     # ── groups ───────────────────────────────────────────────────────
 
     def groups(self, plan: Plan) -> pa.Table:
+        self.use(plan)
+
         def make() -> pa.Table:
             return self._groups(plan)
 
@@ -259,7 +351,7 @@ class Run:
         )
 
     def _groups(self, plan: Plan) -> pa.Table:
-        cat = self.source.catalogue
+        cat = self.catalogue
         keep = self.mask(plan)
         every = bool(keep.all())
         rows = np.flatnonzero(keep)
@@ -320,6 +412,186 @@ class Run:
             col = gcol if field == "key" else cat[field] if field in cat else None
             okeys.extend(sort_keys(table.column(field).combine_chunks(), col, d == "descending", None))
         return table.take(pa.array(np.lexsort(okeys)))
+
+
+    # ── layers and groupings ─────────────────────────────────────────
+
+    def layers(self) -> dict:
+        fn = getattr(self.source, "layers", None)
+        return dict(fn()) if fn is not None else {}
+
+    def layer(self, name: str) -> pa.Table:
+        """A layer's edges (every column), loaded once."""
+
+        def make() -> pa.Table:
+            t = self.source.load_layer(name)
+            return t.combine_chunks()
+
+        return self.budget.get(
+            (self.source.key, "layer", name),
+            make,
+            lambda t: t.nbytes,
+            self.lease,
+            what=f"layer {name}",
+            heavy=True,
+            cancel=self.cancel,
+        )
+
+    def grouping(self, g: G.ResolvedGrouping) -> G.Components:
+        """A grouping's columns and report, computed once per definition."""
+
+        def make() -> G.Components:
+            cat = self.source.catalogue
+            scope = (
+                self._evaluate(g.scope, cat, needed(g.scope, cat))
+                if g.scope is not None
+                else np.ones(self.source.n_rows, np.bool_)
+            )
+            ids = self.column(self.source.id_column).to_numpy(zero_copy_only=False)
+            if self.source.reads_column:
+                reads = pc.fill_null(self.column(self.source.reads_column), 0).to_numpy(
+                    zero_copy_only=False
+                )
+            else:
+                reads = np.zeros(ids.size, np.int64)
+            self.cancel.check()
+            return G.components(
+                g, ids=ids, reads=reads, scope=scope, load_layer=self.layer,
+                layer_index=self.layer_index, check=self.cancel.check,
+            )
+
+        got = self.budget.get(
+            (self.source.key, "grouping", g.digest),
+            make,
+            lambda c: c.nbytes,
+            self.lease,
+            what=f"grouping {g.name}",
+            heavy=True,
+            cancel=self.cancel,
+        )
+        self.reports[g.name] = got.report
+        return got
+
+    def layer_index(self, name: str, family: str) -> G.LayerIndex:
+        """A layer prepared for groupings (its edges' rows), made once."""
+
+        def make() -> G.LayerIndex:
+            ids = self.column(self.source.id_column).to_numpy(zero_copy_only=False)
+            return G.index_layer(name, family, self.layer(name), ids)
+
+        return self.budget.get(
+            (self.source.key, "layer-index", name),
+            make,
+            lambda i: i.nbytes,
+            self.lease,
+            what=f"layer {name}'s rows",
+            heavy=True,
+            cancel=self.cancel,
+        )
+
+    def adjacency(self, name: str) -> dict:
+        """A layer's edges indexed by each end (sorted positions), built
+        once: a cluster's edges are two binary searches."""
+
+        def make() -> dict:
+            t = self.layer(name)
+            src = t.column("src_cluster_id").to_numpy()
+            dst = t.column("dst_cluster_id").to_numpy()
+            by_src = np.argsort(src, kind="stable")
+            by_dst = np.argsort(dst, kind="stable")
+            return {
+                "by_src": by_src,
+                "src": src[by_src],
+                "by_dst": by_dst,
+                "dst": dst[by_dst],
+            }
+
+        return self.budget.get(
+            (self.source.key, "adjacency", name),
+            make,
+            lambda a: sum(v.nbytes for v in a.values()),
+            self.lease,
+            what=f"layer {name}'s adjacency",
+            cancel=self.cancel,
+        )
+
+    def neighbours(self, cluster_id: int, *, limit: int = 200) -> list[dict]:
+        """One cluster's edges in every layer (§3.5's neighbourhood): for a
+        relation layer its edges, each with the other end, its direction
+        (``out``, ``in``, or ``both`` for an undirected layer), weight and
+        attributes, heaviest first; for an equivalence layer its class (the
+        representative) and the class's members. At most ``limit`` each."""
+        out = []
+        for name, desc in sorted(self.layers().items()):
+            fam = G.family_of(name, desc)
+            adj = self.adjacency(name)
+            t = self.layer(name)
+            lo, hi = np.searchsorted(adj["src"], [cluster_id, cluster_id + 1])
+            out_rows = adj["by_src"][lo:hi]
+            lo, hi = np.searchsorted(adj["dst"], [cluster_id, cluster_id + 1])
+            in_rows = adj["by_dst"][lo:hi]
+            attrs = [a["name"] for a in desc.get("attrs", []) if a["name"] in t.column_names]
+            entry: dict = {
+                "layer": name,
+                "family": fam,
+                "directed": bool(desc.get("directed", False)),
+            }
+            if fam == "equivalence":
+                if out_rows.size:  # a member: its class is its edge's dst
+                    rep = int(t.column("dst_cluster_id")[int(out_rows[0])].as_py())
+                elif in_rows.size:  # the representative
+                    rep = int(cluster_id)
+                else:
+                    rep = None
+                entry["class"] = rep
+                if rep is None:
+                    entry.update(members=[], total=0, truncated=False)
+                else:
+                    lo, hi = np.searchsorted(adj["dst"], [rep, rep + 1])
+                    rows = adj["by_dst"][lo:hi]
+                    entry.update(_edges(t, rows, "src_cluster_id", "member", attrs, limit, key="members"))
+                    entry["total"] += 1  # the representative itself
+                out.append(entry)
+                continue
+            directed = entry["directed"]
+            got_out = _edges(t, out_rows, "dst_cluster_id", "out" if directed else "both", attrs, None)
+            got_in = _edges(t, in_rows, "src_cluster_id", "in" if directed else "both", attrs, None)
+            edges = sorted(got_out["edges"] + got_in["edges"], key=_heaviest)
+            entry["total"] = len(edges)
+            entry["truncated"] = len(edges) > limit
+            entry["edges"] = edges[:limit]
+            out.append(entry)
+            self.cancel.check()
+        return out
+
+
+def _heaviest(e: dict) -> tuple:
+    """Heaviest first (no weight, or NaN, last), then by the other end."""
+    w = e["weight"]
+    missing = w is None or w != w
+    return (missing, 0.0 if missing else -w, e["cluster_id"])
+
+
+def _edges(t: pa.Table, rows: np.ndarray, other: str, direction: str, attrs: list[str],
+           limit: int | None, *, key: str = "edges") -> dict:
+    sub = t.take(pa.array(rows, pa.int64())) if rows.size else t.slice(0, 0)
+    weight = sub.column("weight").to_pylist()
+    ids = sub.column(other).to_pylist()
+    att = {a: sub.column(a).to_pylist() for a in attrs}
+    edges = [
+        {
+            "cluster_id": int(ids[i]),
+            "direction": direction,
+            "weight": weight[i],
+            "attrs": {a: (v.hex() if isinstance(v, bytes) else v) for a, v in ((a, att[a][i]) for a in attrs)},
+        }
+        for i in range(len(ids))
+    ]
+    edges.sort(key=_heaviest)
+    total = len(edges)
+    if limit is not None:
+        return {key: edges[:limit], "total": total, "truncated": total > limit}
+    return {key: edges, "total": total}
 
 
 def sort_keys(arr: pa.Array, col: K.Column | None, descending: bool, hit: np.ndarray | None) -> list[np.ndarray]:

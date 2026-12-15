@@ -370,7 +370,7 @@ def test_identities():
         ({"group_by": "reads", "group_key": "abc"}, "group_key"),
         ({"group_by": "reads", "group_key": 1.5}, "group_key"),
         ({"population": "other"}, "population"),
-        ({"groupings": {"g": {}}}, "groupings"),
+        ({"groupings": {"g": {}}}, "groupings.g.layers"),
     ],
 )
 def test_refusals_name_the_field(body, field):

@@ -1,0 +1,329 @@
+"""Explore v2's selections, groupings and neighbourhoods over HTTP on the
+synthetic atlas (docs/plans/explore-v2.md §3.5, §3.6, P5)."""
+
+from __future__ import annotations
+
+import io
+import json
+import sys
+from pathlib import Path
+
+import pyarrow as pa
+import pytest
+
+pytest.importorskip("fastapi")
+pytest.importorskip("httpx")
+
+sys.path.insert(0, str(Path(__file__).parent))
+from _explore_fixtures import explore_atlas  # noqa: E402
+from fastapi.testclient import TestClient  # noqa: E402
+
+from constellation.viz.modalities.transcriptome import cache  # noqa: E402
+from constellation.viz.server.app import create_app  # noqa: E402
+from constellation.viz.server.session import derive_source_id  # noqa: E402
+
+
+@pytest.fixture(scope="module")
+def atlas(tmp_path_factory):
+    return explore_atlas(tmp_path_factory.mktemp("explore-sel"))
+
+
+@pytest.fixture
+def client() -> TestClient:
+    from constellation.viz.explore.budget import BUDGET
+
+    cache.clear_all()
+    BUDGET.clear()
+    return TestClient(create_app({}))
+
+
+def _open(client, path: Path) -> str:
+    r = client.post(
+        "/api/sessions/open",
+        json={"modality": "transcriptome", "sources": [{"path": str(path), "kind": "atlas"}]},
+    )
+    assert r.status_code == 201, r.text
+    return r.json()["session_id"]
+
+
+def _base(sid: str, path: Path) -> str:
+    return f"/api/transcriptome/sessions/{sid}/runs/{derive_source_id(path.resolve(), 'atlas')}"
+
+
+def _arrow(r) -> pa.Table:
+    assert r.status_code == 200, r.text
+    return pa.ipc.open_stream(io.BytesIO(r.content)).read_all()
+
+
+def _meta(t: pa.Table, key: str) -> dict:
+    return json.loads(t.schema.metadata[key.encode()])
+
+
+def _query(client, base, body, status=200):
+    r = client.post(f"{base}/query", json=body)
+    if status != 200:
+        assert r.status_code == status, r.text
+        return r.json()["detail"]
+    t = _arrow(r)
+    return t, _meta(t, "constellation.query")
+
+
+def _upload(client, base, ids, population, revision=None, status=200, provenance=None):
+    meta = {"population": population}
+    if provenance is not None:
+        meta["provenance"] = provenance
+    t = pa.table({"cluster_id": pa.array(ids, pa.int64())}).replace_schema_metadata(
+        {"constellation.selection": json.dumps(meta)}
+    )
+    sink = io.BytesIO()
+    with pa.ipc.new_stream(sink, t.schema) as w:
+        w.write_table(t)
+    url = f"{base}/selections" + (f"?revision={revision}" if revision else "")
+    r = client.post(url, content=sink.getvalue(), headers={"content-type": "application/vnd.apache.arrow.stream"})
+    assert r.status_code == status, r.text
+    return r.json() if status == 200 else r.json()["detail"]
+
+
+def _population(client, base) -> str:
+    return client.get(f"{base}/columns").json()["population"]
+
+
+# ── groupings ─────────────────────────────────────────────────────────
+
+
+def test_the_catalogue_offers_the_grouping_layers(client, atlas) -> None:
+    sid = _open(client, atlas.atlas_dir)
+    caps = client.get(f"{_base(sid, atlas.atlas_dir)}/columns").json()["capabilities"]
+    assert caps["grouping_layers"] == [
+        "contained", "equivalent", "protein_homology", "same_gene", "same_protein", "shared_reads",
+    ]
+
+
+def test_a_grouping_over_http(client, atlas) -> None:
+    sid = _open(client, atlas.atlas_dir)
+    base = _base(sid, atlas.atlas_dir)
+    body = {
+        "groupings": {"g": {"layers": ["equivalent", "contained"]}},
+        "columns": ["query.grouping.g.id", "query.grouping.g.size"],
+        "sort": [["cluster_id", "ascending"]],
+        "window": {"limit": 100},
+    }
+    t, meta = _query(client, base, body)
+    got = dict(zip(t.column("index.cluster_id").to_pylist(), t.column("query.grouping.g.size").to_pylist()))
+    # equivalent pairs (0,1)..(8,9); the contained chain 20-21-22 and 30-31
+    assert got[0] == got[1] == 2 and got[20] == got[21] == got[22] == 3 and got[30] == 2
+    assert got[40] == 1
+    rep = meta["groupings"]["g"]
+    assert rep["groups"] == 60 - 5 - 2 - 1
+    assert any("contained is directed" in n for n in rep["notes"])
+    assert meta["query"]["groupings"]["g"]["digest"] == rep["digest"]
+    # grouped by it: one row per component
+    _t, gmeta = _query(client, base, {**body, "group_by": "query.grouping.g.id", "columns": []})
+    assert gmeta["kind"] == "groups" and gmeta["total"] == rep["groups"]
+
+
+def test_same_gene_restricted_to_a_scope(client, atlas) -> None:
+    sid = _open(client, atlas.atlas_dir)
+    base = _base(sid, atlas.atlas_dir)
+    # gene g holds clusters 6g..6g+5; keep only the even ones in scope
+    body = {
+        "groupings": {"g": {"layers": ["same_gene"], "scope": "cluster_id in [0, 2, 4, 6, 8, 10]"}},
+        "columns": ["query.grouping.g.id"],
+        "filter": "query.grouping.g.id is not null",
+        "sort": [["cluster_id", "ascending"]],
+    }
+    t, _meta_ = _query(client, base, body)
+    ids = t.column("index.cluster_id").to_pylist()
+    groups = t.column("query.grouping.g.id").to_pylist()
+    assert ids == [0, 2, 4, 6, 8, 10]
+    assert len(set(groups[:3])) == 1 and len(set(groups[3:])) == 1 and groups[0] != groups[3]
+
+
+def test_grouping_refusals_over_http(client, atlas) -> None:
+    sid = _open(client, atlas.atlas_dir)
+    base = _base(sid, atlas.atlas_dir)
+    got = _query(client, base, {"groupings": {"g": {"layers": ["nope"]}}}, 422)
+    assert got["field"] == "groupings.g.layers[0]" and "same_gene" in got["error"]
+    got = _query(client, base, {"groupings": {
+        "g": {"layers": ["same_gene"]},
+        "h": {"layers": ["same_gene"], "scope": "query.grouping.g.size > 1"},
+    }}, 422)
+    assert got["field"] == "groupings.h.scope" and got["position"] == 0
+    got = _query(client, base, {"groupings": {"g": {"layers": [{"name": "contained", "filter": 'truncation = "mid"'}]}}}, 422)
+    assert got["field"] == "groupings.g.layers[0].filter"
+
+
+def test_a_revision_of_tables_alone_groups_by_its_cluster_edges(client, tmp_path) -> None:
+    bare = explore_atlas(tmp_path, annotation=False)
+    sid = _open(client, bare.atlas_dir)
+    base = _base(sid, bare.atlas_dir)
+    caps = client.get(f"{base}/columns").json()["capabilities"]
+    assert caps["grouping_layers"] == ["contained", "equivalent"]
+    t, _ = _query(client, base, {
+        "groupings": {"g": {"layers": [{"name": "contained", "filter": 'truncation = "5p"'}]}},
+        "columns": ["query.grouping.g.size"],
+        "filter": "cluster_id in [20, 21, 22]",
+        "sort": [["cluster_id", "ascending"]],
+    })
+    assert t.column("query.grouping.g.size").to_pylist() == [2, 2, 1]
+
+
+# ── selections ────────────────────────────────────────────────────────
+
+
+def test_upload_query_and_refusals(client, atlas) -> None:
+    sid = _open(client, atlas.atlas_dir)
+    base = _base(sid, atlas.atlas_dir)
+    pop = _population(client, base)
+    got = _upload(client, base, [3, 1, 2, 2], pop)
+    assert got["count"] == 3 and got["population"] == pop and len(got["selection"]) == 32
+    handle = got["selection"]
+    t, meta = _query(client, base, {
+        "selections": {"s": handle},
+        "filter": "in set s",
+        "sort": [["cluster_id", "ascending"]],
+    })
+    assert t.column("index.cluster_id").to_pylist() == [1, 2, 3]
+    assert meta["query"]["selections"] == {"s": handle}
+    # the ids back
+    back = _arrow(client.get(f"{base}/selections/{handle}"))
+    assert back.column(0).to_pylist() == [1, 2, 3] and _meta(back, "constellation.selection")["count"] == 3
+    # an empty selection is valid
+    empty = _upload(client, base, [], pop)
+    assert empty["count"] == 0 and empty["selection"] != handle
+    t, _ = _query(client, base, {"selections": {"e": empty["selection"]}, "filter": "in set e"})
+    assert t.num_rows == 0
+    # refusals: another population, ids of no cluster, no population, a handle not held
+    assert _upload(client, base, [1], "0" * 32, status=409)["field"] == "population"
+    assert "no cluster" in _upload(client, base, [1, 10**9], pop, status=422)["error"]
+    assert _upload(client, base, [1], None, status=422)["field"] == "population"
+    got = _query(client, base, {"selections": {"s": "f" * 32}, "filter": "in set s"}, 409)
+    assert got["error"] == "selection_unknown" and got["handle"] == "f" * 32
+    assert client.get(f"{base}/selections/{'f' * 32}").status_code == 404
+    got = _query(client, base, {"selections": {"s": {"digest": handle, "count": 9}}, "filter": "in set s"}, 422)
+    assert got["field"] == "selections.s"
+
+
+def test_an_evicted_selection_is_uploaded_again(client, atlas) -> None:
+    from constellation.viz.explore.budget import BUDGET
+
+    sid = _open(client, atlas.atlas_dir)
+    base = _base(sid, atlas.atlas_dir)
+    pop = _population(client, base)
+    handle = _upload(client, base, [5, 6], pop)["selection"]
+    BUDGET.drop(lambda k: k == ("selection", handle))
+    assert _query(client, base, {"selections": {"s": handle}, "filter": "in set s"}, 409)["handle"] == handle
+    assert _upload(client, base, [6, 5], pop)["selection"] == handle
+    t, _ = _query(client, base, {"selections": {"s": handle}, "filter": "in set s"})
+    assert t.num_rows == 2
+
+
+def test_from_query_combine_and_refresh(client, atlas) -> None:
+    sid = _open(client, atlas.atlas_dir)
+    base = _base(sid, atlas.atlas_dir)
+    q = {"filter": "cluster_id < 5"}
+    a = _arrow(client.post(f"{base}/selections/query", json=q))
+    ainfo = _meta(a, "constellation.selection")
+    assert a.column(0).to_pylist() == [0, 1, 2, 3, 4]
+    assert ainfo["provenance"]["kind"] == "query" and ainfo["provenance"]["query"]["filter"] == "index.cluster_id < 5"
+    b = _arrow(client.post(f"{base}/selections/query", json={"filter": "cluster_id >= 3 and cluster_id < 7"}))
+    binfo = _meta(b, "constellation.selection")
+    u = _arrow(client.post(f"{base}/selections/combine",
+                           json={"op": "difference", "operands": [ainfo["selection"], binfo["selection"]]}))
+    assert u.column(0).to_pylist() == [0, 1, 2]
+    assert _meta(u, "constellation.selection")["provenance"]["operands"] == [ainfo["selection"], binfo["selection"]]
+    # a group's members
+    m = _arrow(client.post(f"{base}/selections/query", json={
+        "groupings": {"g": {"layers": ["equivalent"]}},
+        "group_by": "query.grouping.g.id", "group_key": None,
+    }))
+    assert m.num_rows == 0  # every cluster is in the (whole) scope
+    # refresh on the same population: nothing changed, by id
+    r = _arrow(client.post(f"{base}/selections/refresh",
+                           json={"query": ainfo["provenance"]["query"], "selection": ainfo["selection"]}))
+    rinfo = _meta(r, "constellation.selection")
+    assert rinfo["selection"] == ainfo["selection"]
+    assert rinfo["diff"]["by"] == "id" and rinfo["diff"]["n_added"] == rinfo["diff"]["n_removed"] == 0
+    got = client.post(f"{base}/selections/combine", json={"op": "xor", "operands": [ainfo["selection"]]})
+    assert got.status_code == 422
+
+
+def test_reconcile_and_refresh_across_a_refinalized_twin(client, tmp_path) -> None:
+    a = explore_atlas(tmp_path / "a")
+    sid = _open(client, a.atlas_dir)
+    base = _base(sid, a.atlas_dir)
+    first = client.get(f"{base}/columns").json()
+    handle = _upload(client, base, [0, 1, 2, 3, 10, 11], first["population"])["selection"]
+    twin = explore_atlas(tmp_path / "a", twin_of=a)
+    now = client.get(f"{base}/columns").json()
+    assert now["revision"] == twin.revision and now["population"] != first["population"]
+    # ids are not used across populations
+    got = _query(client, base, {"selections": {"s": handle}, "filter": "in set s"}, 409)
+    assert "reconcile" in got["error"]
+    # the first revision still answers it exactly
+    t, _ = _query(client, base, {"revision": first["revision"], "selections": {"s": handle}, "filter": "in set s"})
+    assert t.num_rows == 6
+    # reconciled by consensus: the twin's odd ids name other clusters
+    r = _arrow(client.post(f"{base}/selections/reconcile",
+                           json={"selection": handle, "from_revision": first["revision"]}))
+    info = _meta(r, "constellation.selection")
+    assert r.column(0).to_pylist() == [0, 2, 10]
+    assert info["population"] == now["population"] and info["unmatched"] == [1, 3, 11]
+    assert info["provenance"] == {
+        "kind": "reconcile", "from": handle, "from_population": first["population"],
+        "from_revision": first["revision"], "by": "consensus_digest",
+    }
+    # refreshed across the populations, compared by consensus digest
+    q = {"filter": "cluster_id < 4"}
+    old = _arrow(client.post(f"{base}/selections/query", json={**q, "revision": first["revision"]}))
+    old_h = _meta(old, "constellation.selection")["selection"]
+    fresh = _arrow(client.post(f"{base}/selections/refresh",
+                               json={"query": q, "selection": old_h, "from_revision": first["revision"]}))
+    d = _meta(fresh, "constellation.selection")["diff"]
+    assert d["by"] == "consensus_digest" and d["added"] == [1, 3] and d["removed"] == [1, 3]
+    # without the old revision, the comparison is said to be unavailable
+    fresh = _arrow(client.post(f"{base}/selections/refresh", json={"query": q, "selection": old_h}))
+    assert _meta(fresh, "constellation.selection")["diff"]["by"] is None
+
+
+# ── neighbourhoods ────────────────────────────────────────────────────
+
+
+def test_neighbours_of_a_cluster(client, atlas) -> None:
+    sid = _open(client, atlas.atlas_dir)
+    base = _base(sid, atlas.atlas_dir)
+    got = client.get(f"{base}/clusters/21/neighbours").json()
+    assert got["revision"] == atlas.revision
+    layers = {e["layer"]: e for e in got["layers"]}
+    contained = layers["contained"]
+    assert contained["directed"] and contained["family"] == "relation"
+    assert sorted((e["cluster_id"], e["direction"]) for e in contained["edges"]) == [(20, "in"), (22, "out")]
+    gene = layers["same_gene"]
+    assert gene["family"] == "equivalence" and gene["total"] == 6
+    assert client.get(f"{base}/clusters/999999/neighbours").status_code == 404
+    # an id above 2**53 is a string in JSON
+    big = client.get(f"{base}/clusters/19/neighbours").json()
+    assert isinstance({e["layer"]: e for e in big["layers"]}["same_gene"]["members"][0]["attrs"]["gene_id"], str)
+
+
+def test_a_selection_restores_exactly_on_a_revision_with_the_same_population(client, tmp_path) -> None:
+    from constellation.sequencing.transcriptome.annotate.export import (
+        StageContent,
+        publish_stages,
+    )
+    from constellation.sequencing.transcriptome.atlas.read import open_atlas
+
+    a = explore_atlas(tmp_path / "a")
+    sid = _open(client, a.atlas_dir)
+    base = _base(sid, a.atlas_dir)
+    first = client.get(f"{base}/columns").json()
+    handle = _upload(client, base, [4, 7, 9], first["population"])["selection"]
+    publish_stages(
+        open_atlas(a.atlas_dir),
+        [StageContent("genome", files={}, record={"t": 1}, inputs={"t": 1})],
+    )
+    now = client.get(f"{base}/columns").json()
+    assert now["revision"] != first["revision"] and now["population"] == first["population"]
+    t, meta = _query(client, base, {"selections": {"s": handle}, "filter": "in set s",
+                                    "sort": [["cluster_id", "ascending"]]})
+    assert meta["revision"] == now["revision"] and t.column("index.cluster_id").to_pylist() == [4, 7, 9]

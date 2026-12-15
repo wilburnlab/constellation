@@ -672,6 +672,73 @@ What the gate says about §8:
 
 Earlier runs, before the fixes above: warm uncached p50 / p95 237 / 505 ms and cached 176 / 188 ms (the hit masks), then 46 / 225 and 5 / 8 ms (sort keys and group tables). One run in between was slower throughout on unchanged paths, so the machine was busier; it is not used.
 
+### P5's report (2026-12-14)
+
+Groupings are `viz.explore.grouping` (definitions, layer families, components) and selections `viz.explore.selections` (snapshots, digests, operations, mapping by key). The engine computes both under the memory budget, and the transcriptome modality serves them. `tests/test_viz_explore_grouping.py` compares every grouping with `core.graph.Network.connected_components` over the same undirected edges, in both modes, on random graphs and scopes. `tests/test_viz_explore_selections.py` drives the routes over HTTP on the synthetic atlas and its re-finalized twin.
+
+**What the plan left open, as built:**
+- **Families.** `LayerDescriptor` gains `family` (`relation` or `equivalence`). `same_gene` and `same_protein` declare `equivalence`. A descriptor written before families existed is read by its name.
+- **Equivalence stars.** As the layers store them, a star's edge runs from member (src) to representative (dst).
+  - Each class is one virtual node joined to its members, so excluding the representative never splits its class. This is the plan's star on the deepest in-scope member, done without choosing one.
+  - The representative's own membership row carries its class's attributes and a null weight. An edge filter therefore treats it like any other member.
+  - A layer that is not a star is refused by name.
+  - Class membership does not depend on the scope, so an `equivalence` layer alone gives the same groups in both modes.
+- **Edge filters** name `weight` and the layer's own attribute columns, in §3.4's grammar.
+- **A scope marks; it does not filter.** A cluster outside the scope keeps its row in the list, with null grouping columns. A list is restricted with `query.grouping.<name>.id is not null`. The query's filter may name a grouping's columns; a scope may not.
+- **Identity.** A query's identity carries the digests of the groupings and selections it uses, part by part (`rows_id`, `groups_id`, `id`). A grouping's digest includes the digests of the selections in its scope. A definition the query never uses changes nothing. A query takes at most 8 groupings.
+- **Caching.** Five things are held in the budget, each evictable:
+  - a layer's table;
+  - its rows, resolved once per layer (the first profile spent 0.68 s of a grouping finding them);
+  - its adjacency, for neighbourhoods;
+  - a grouping, by digest;
+  - a set's members.
+- **Older atlases.** A revision without the annotation stage gets `contained` and `equivalent` from `tables/cluster_edges.parquet`, through `relation_layers`.
+- **Neighbourhoods.** `GET …/runs/{key}/clusters/{cid}/neighbours?limit=` returns, for every layer, the cluster's edges, heaviest first.
+  - A relation layer gives each edge's direction (out, in, or both).
+  - An equivalence layer gives the cluster's class and its members; the class total includes the representative.
+  - The cap is `limit` (1–5,000).
+- **Selections over HTTP**, under `…/runs/{key}/selections`:
+  - `POST` with Arrow ids uploads one, and `GET /{digest}` returns its ids.
+  - `POST /query` takes a snapshot of a query, recording its canonical form and `rows_id`.
+  - `POST /combine` takes `{op, operands}`.
+  - `POST /refresh` returns additions and removals, by id, or by consensus digest when the populations differ. It does not replace the selection.
+  - `POST /reconcile` maps a selection from another revision by consensus digest. It reports the clusters kept, the unmatched and the ambiguous, and records the mapping in the provenance.
+  - Lists in a response are capped at 5,000; their counts are not.
+- **Refusals.**
+  - 409 `selection_unknown` (with the handle) and 409 for a foreign population.
+  - 422 for a count that does not match, an id that is not a cluster, and a scope that names a grouping (at that name's position).
+  - 507 when the budget cannot hold a grouping.
+
+**On em_261116** (1,672,894 clusters, in process; ms):
+
+| Grouping | Cold process (layers read) | Layers warm, new definition | Groups | Largest |
+|---|---|---|---|---|
+| `contained` | 2,661 | 1,304 | 1,024,544 | 245,678 |
+| `equivalent` | 997 | 1,603 | 1,445,725 | 705 |
+| `same_gene` | 728 | 1,372 | 1,462,569 | 1,098 |
+| `same_protein` | 867 | 967 | 1,585,914 | 199 |
+| `protein_homology` | 933 | 847 | 1,598,356 | 1,314 |
+| `shared_reads` | 897 | 800 | 1,357,553 | 33,664 |
+| `equivalent` + `contained` | 1,237 | 1,284 | 1,006,082 | 248,875 |
+| `same_gene` + `protein_homology` | 1,648 | 706–916 | 1,448,341 | 73,219 |
+
+The "layers warm" timings ran after every other grouping in this process, with the budget at 1.9–2.6 GB, so they are not faster than the cold column for every layer.
+
+A scope of `n_reads >= 2` (282,535 clusters) takes 0.2–0.35 s, except `contained` under `restrict` at 2.3 s. The two modes differ where they should:
+
+| Layer and scope | `restrict` | `induced` |
+|---|---|---|
+| `contained`, `n_reads >= 2` | 111,056 groups, largest 62,187 | 134,603 groups, largest 24,467 |
+| `protein_homology`, `n_reads >= 5` | 98,952 groups, largest 560 | 100,874 groups, largest 407 |
+
+Other measurements:
+- A cached grouping's table takes 0.02 ms.
+- One cluster's neighbourhood across all six layers takes 857 ms the first time (each layer's adjacency is built) and 7 ms after.
+- An all-cluster selection is 13.4 MB and takes 0.9 s to make. A query filtering by `in` it takes 107 ms.
+- With all of the above held, the budget was at 2.6 GB of 4 and the process at 3.5 GB resident.
+
+Against §8, `same_gene` + `protein_homology` is within 1.5 s once its layers are read (0.71–0.92 s), and 1.65 s in a process that must first read both. The time goes to scipy's `connected_components` (about 1.6 s on 5.7M random edges alone) and to reading the layers. Each grouping's own arithmetic, done with `bincount` and `ufunc.at`, is about 10 ms per pass. P9 measures this budget through the server, with the full workload.
+
 ## 8. Budgets (em_261116, this workstation; p95 unless stated)
 
 | What | Budget |

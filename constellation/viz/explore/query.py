@@ -19,6 +19,11 @@ What the identities cover:
   choice share one permutation;
 - ``groups_id`` (the group table): revision, population, filter, the
   grouping by, the group order and the aggregated columns.
+
+Each also covers what its parts reference, resolved (§3.3): the definition
+digest of every grouping (§3.5) whose columns it reads, and the membership
+digest of every selection (§3.6) its filter or those groupings' scopes
+name. A grouping or selection defined but not referenced changes nothing.
 """
 
 from __future__ import annotations
@@ -30,7 +35,9 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 
 from constellation.viz.explore import catalogue as K
-from constellation.viz.explore.filter import compile_filter, needed
+from constellation.viz.explore import grouping as G
+from constellation.viz.explore import selections as S
+from constellation.viz.explore.filter import compile_filter, needed, selections_used
 from constellation.viz.explore.grammar import Node
 
 MAX_SORT = 3
@@ -42,12 +49,14 @@ DIRECTIONS = ("ascending", "descending")
 
 
 class QueryError(ValueError):
-    """A query that cannot be answered as asked (422), naming the field."""
+    """A query that cannot be answered as asked (422, or ``status``),
+    naming the field."""
 
-    def __init__(self, message: str, field: str = "") -> None:
+    def __init__(self, message: str, field: str = "", status: int = 422) -> None:
         super().__init__(message)
         self.message = message
         self.field = field
+        self.status = status
 
     def to_json(self) -> dict:
         return {"error": self.message, "field": self.field}
@@ -143,6 +152,14 @@ def parse_query(body: Mapping) -> ExploreQuery:
         got = body.get(name) or {}
         if not isinstance(got, Mapping):
             raise QueryError(f"{name} is an object by name", name)
+    if len(body.get("groupings") or {}) > G.MAX_GROUPINGS:
+        raise QueryError(f"at most {G.MAX_GROUPINGS} groupings", "groupings")
+    refs = {}
+    for name, raw in (body.get("selections") or {}).items():
+        try:
+            refs[name] = S.parse_ref(name, raw)
+        except S.SelectionError as exc:
+            raise QueryError(exc.message, exc.field) from None
     extra = {}
     if "group_key" in body:
         extra["group_key"] = body["group_key"]
@@ -158,7 +175,7 @@ def parse_query(body: Mapping) -> ExploreQuery:
         limit=limit,
         semantics=semantics,
         groupings=dict(body.get("groupings") or {}),
-        selections=dict(body.get("selections") or {}),
+        selections=refs,
         **extra,
     )
 
@@ -184,6 +201,14 @@ class Plan:
     id: str
     rows_id: str
     groups_id: str
+    #: the catalogue the plan was resolved against: the revision's, with the
+    #: columns of the query's groupings
+    catalogue: K.Catalogue = field(default=None, compare=False, repr=False)
+    #: the groupings the query references, by name
+    groupings: Mapping[str, G.ResolvedGrouping] = field(default_factory=dict)
+    #: the selections the query references (its filter, those groupings'
+    #: scopes), by name
+    selections: Mapping[str, S.SelectionRef] = field(default_factory=dict)
 
     @property
     def members(self) -> bool:
@@ -201,6 +226,12 @@ class Plan:
             "group_sort": [list(k) for k in self.group_sort],
             "window": {"offset": self.query.offset, "limit": self.query.limit},
         }
+        if self.groupings:
+            out["groupings"] = {
+                n: {**g.canonical(), "digest": g.digest} for n, g in self.groupings.items()
+            }
+        if self.selections:
+            out["selections"] = {n: r.digest for n, r in self.selections.items()}
         if self.members:
             out["group_key"] = _key_json(self.group_key)
         return out
@@ -261,32 +292,46 @@ def _resolve_column(cat: K.Catalogue, name: str, where: str) -> K.Column:
         raise QueryError(str(e), where) from None
 
 
+def _grouping_of(cat: K.Catalogue, cid: str) -> str | None:
+    col = cat[cid]
+    return col.source[1] if col.role == K.GROUPING and col.source[:1] == ("grouping",) else None
+
+
 def resolve(
     query: ExploreQuery,
     catalogue: K.Catalogue,
     *,
     revision: str,
     population: str,
+    layers: Mapping[str, Mapping] | None = None,
 ) -> Plan:
     """The query's plan on a revision (whose name and population the caller
-    gives: the revision answering, its population)."""
+    gives: the revision answering, its population; ``layers``, its layer
+    descriptors by name, which groupings are built from)."""
     if query.population is not None and query.population != population:
         raise QueryError(
             f"the query is of population {query.population}; revision {revision} holds "
             f"population {population}",
             "population",
+            409,
         )
-    if query.groupings:
-        raise QueryError("groupings on request are not served yet", "groupings")
+    sel_digests = {n: r.digest for n, r in query.selections.items()}
+    resolved: dict[str, G.ResolvedGrouping] = {}
+    for name, raw in query.groupings.items():
+        try:
+            resolved[name] = G.resolve_grouping(
+                name, raw, layers=layers or {}, catalogue=catalogue, selections=sel_digests
+            )
+        except G.GroupingError as exc:
+            raise QueryError(exc.message, exc.field or f"groupings.{name}") from None
+    cat = catalogue.with_columns([c for g in resolved.values() for c in g.columns()]) if resolved else catalogue
     columns = tuple(
-        _resolve_column(catalogue, c, f"columns[{i}]").id for i, c in enumerate(query.columns)
+        _resolve_column(cat, c, f"columns[{i}]").id for i, c in enumerate(query.columns)
     )
-    node, text = compile_filter(query.filter, catalogue, selections=set(query.selections))
-    if query.selections:
-        raise QueryError("selections are not served yet", "selections")
+    node, text = compile_filter(query.filter, cat, selections=set(query.selections))
     sort = []
     for i, (name, d) in enumerate(query.sort):
-        col = _resolve_column(catalogue, name, f"sort[{i}]")
+        col = _resolve_column(cat, name, f"sort[{i}]")
         if not col.sortable:
             raise QueryError(f"{col.id} is {col.type}: it does not sort", f"sort[{i}]")
         if any(col.id == s for s, _ in sort):
@@ -297,14 +342,14 @@ def resolve(
     group_sort = []
     key = _UNSET
     if query.group_by is not None:
-        gcol = _resolve_column(catalogue, query.group_by, "group_by")
+        gcol = _resolve_column(cat, query.group_by, "group_by")
         group_by = gcol.id
-        aggregates = tuple(c for c in columns if catalogue[c].reducer and c != group_by)
+        aggregates = tuple(c for c in columns if cat[c].reducer and c != group_by)
         for i, (name, d) in enumerate(query.group_sort):
             if name in GROUP_FIELDS:
                 group_sort.append((name, d))
                 continue
-            col = _resolve_column(catalogue, name, f"group_sort[{i}]")
+            col = _resolve_column(cat, name, f"group_sort[{i}]")
             if col.id not in aggregates:
                 raise QueryError(
                     f"{col.id} is no aggregate of this query's groups: a group sorts by "
@@ -316,6 +361,27 @@ def resolve(
             key = group_key_value(gcol, query.group_key)
     elif query.group_sort or query.members:
         raise QueryError("group_sort and group_key need group_by", "group_by")
+
+    filter_columns = tuple(needed(node, cat))
+    filter_sels = selections_used(node)
+
+    def refs(cids) -> tuple[dict, dict]:
+        """The groupings (name -> digest) and selections (name -> digest)
+        the columns ``cids`` and the filter reference."""
+        gs = {}
+        for cid in cids:
+            g = _grouping_of(cat, cid)
+            if g is not None:
+                gs[g] = resolved[g].digest
+        ss = {s: sel_digests[s] for s in filter_sels}
+        for g in gs:
+            ss.update(resolved[g].selections)
+        return dict(sorted(gs.items())), dict(sorted(ss.items()))
+
+    rows_g, rows_s = refs([*filter_columns, *(c for c, _ in sort), *([group_by] if group_by else [])])
+    groups_g, groups_s = refs([*filter_columns, *([group_by] if group_by else []), *aggregates])
+    all_g, all_s = refs([*filter_columns, *(c for c, _ in sort), *([group_by] if group_by else []),
+                         *aggregates, *columns])
 
     base = {
         "revision": revision,
@@ -329,13 +395,24 @@ def resolve(
         "group_by": group_by,
         "group_key": _key_json(key) if key is not _UNSET else "-",
         "members": key is not _UNSET,
+        "groupings": rows_g,
+        "selections": rows_s,
     }
-    groups_part = {**base, "group_by": group_by, "group_sort": group_sort, "aggregates": aggregates}
+    groups_part = {
+        **base,
+        "group_by": group_by,
+        "group_sort": group_sort,
+        "aggregates": aggregates,
+        "groupings": groups_g,
+        "selections": groups_s,
+    }
     whole = {
         **rows_part,
         "group_sort": group_sort,
         "columns": columns,
         "window": [query.offset, query.limit],
+        "groupings": all_g,
+        "selections": all_s,
     }
     return Plan(
         query=query,
@@ -349,10 +426,13 @@ def resolve(
         group_sort=tuple(group_sort),
         group_key=key,
         aggregates=aggregates,
-        filter_columns=tuple(needed(node, catalogue)),
+        filter_columns=filter_columns,
         id=_digest(whole),
         rows_id=_digest(rows_part),
         groups_id=_digest(groups_part),
+        catalogue=cat,
+        groupings={n: resolved[n] for n in all_g},
+        selections={n: query.selections[n] for n in all_s},
     )
 
 

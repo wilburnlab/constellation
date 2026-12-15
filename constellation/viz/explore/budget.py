@@ -223,6 +223,31 @@ class MemoryBudget:
                 self._entries[key] = _Entry(value, int(size), pinned=True)
             return self._entries[key].value
 
+    def put(self, key: Hashable, value: Any, size: int, *, what: str = "") -> Any:
+        """Admit ``value`` (an upload: evictable like anything made here,
+        never pinned); the value held under ``key`` if one already is."""
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is not None:
+                self._entries.move_to_end(key)
+                return entry.value
+            if not self._evict(int(size)):
+                raise BudgetExceeded(what or str(key), int(size), self.limit, self._held())
+            self._entries[key] = _Entry(value, int(size))
+            return value
+
+    def acquire(self, key: Hashable, lease: Lease) -> Any | None:
+        """The value held under ``key``, held by ``lease`` from now on; None
+        if nothing is (never made, or evicted)."""
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is None:
+                return None
+            entry.leases += 1
+            self._entries.move_to_end(key)
+            lease._add(key)
+            return entry.value
+
     def check(self, what: str, needed: int) -> None:
         """Refuse beforehand a computation estimated at ``needed`` bytes
         that cannot fit beside what is held."""

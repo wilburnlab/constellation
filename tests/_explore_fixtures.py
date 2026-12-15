@@ -222,7 +222,9 @@ def _cluster_edges(n: int) -> pa.Table:
             "n_edits": pa.array([k % 3 for k in range(m)], pa.int32()),
             "delta_5p": zeros,
             "delta_3p": zeros,
+            "identity": pa.array([1.0 - 0.001 * k for k in range(m)], pa.float64()),
             "mergeable": pa.array([p[2] == "equivalent" for p in pairs]),
+            "same_split_origin": pa.array([False] * m),
         }
     )
 
@@ -361,7 +363,8 @@ def _layers(n: int, n_reads: np.ndarray, consensus: dict[int, str]):
         return L.Layer(desc, table, {"edges": len(src)})
 
     out = []
-    # same_gene: a star on each gene's deepest cluster.
+    # same_gene: a star on each gene's deepest cluster (src a member, dst
+    # the representative, as layers.same_gene_layer writes it).
     genes = _genes(n)
     src, dst, gid, gname = [], [], [], []
     by_gene: dict[int, list[int]] = {}
@@ -372,15 +375,15 @@ def _layers(n: int, n_reads: np.ndarray, consensus: dict[int, str]):
         rep = max(members, key=lambda c: (n_reads[c], -c))
         for c in members:
             if c != rep:
-                src.append(rep)
-                dst.append(c)
+                src.append(c)
+                dst.append(rep)
                 gid.append(g)
                 gname.append(genes[c][1])
     out.append(fill(L.SAME_GENE, src, dst, {"gene_id": gid, "gene": gname}))
     # same_protein: clusters 40..43 share a protein, star on the deepest.
     members = [40, 41, 42, 43]
     rep = max(members, key=lambda c: (n_reads[c], -c))
-    out.append(fill(L.SAME_PROTEIN, [rep] * 3, [c for c in members if c != rep]))
+    out.append(fill(L.SAME_PROTEIN, [c for c in members if c != rep], [rep] * 3))
     # protein_homology: 44 - 45 - 46, and 0 - 50.
     out.append(fill(L.PROTEIN_HOMOLOGY, [44, 45, 0], [45, 46, 50]))
     # equivalent and contained, from the EM's relations.

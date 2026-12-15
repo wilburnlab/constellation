@@ -58,6 +58,7 @@ class AtlasExplore:
         self._matrix: Q.QuantMatrix | None = None
         self._samples: Any = None
         self._samples_read = False
+        self._layers: dict | None = None
 
     # ── what it is ────────────────────────────────────────────────────
 
@@ -115,8 +116,60 @@ class AtlasExplore:
                 "metadata": samples is not None and samples.metadata is not None,
                 "quantities": self._fq_path() is not None,
                 "fasta": (self.handle.path / "fasta" / "cluster.fa.gz").is_file(),
+                "grouping_layers": sorted(self.layers()),
             }
         return self._capabilities
+
+    # ── layers (groupings, neighbourhoods) ────────────────────────────
+
+    #: A layer's columns that are the same on every edge (not kept).
+    _CONSTANT = ("layer", "directed", "inferred")
+
+    def layers(self) -> dict[str, dict]:
+        """The layers groupings may use, by name: the annotation stages'
+        (their descriptors, each with its ``family``: one written before
+        families is read by name), else ``equivalent`` / ``contained`` from
+        ``tables/cluster_edges.parquet`` (§3.9: a revision of ``tables/``
+        alone)."""
+        from constellation.sequencing.transcriptome.annotate.export import (
+            read_layer_descriptors,
+        )
+        from constellation.viz.explore.grouping import family_of
+
+        with self._lock:
+            if self._layers is None:
+                out = {}
+                for name, d in read_layer_descriptors(self.handle).items():
+                    out[name] = {**d, "family": family_of(name, d)}
+                edges = self.handle.path / "tables" / "cluster_edges.parquet"
+                if edges.is_file() and not ({"equivalent", "contained"} & set(out)):
+                    from constellation.sequencing.transcriptome.annotate.layers import (
+                        relation_layers,
+                    )
+
+                    for lay in relation_layers(self.handle):  # rare: read once
+                        d = lay.descriptor.to_dict()
+                        out[d["name"]] = {**d, "family": family_of(d["name"], d), "stage": "tables"}
+                self._layers = out
+            return self._layers
+
+    def load_layer(self, name: str) -> pa.Table:
+        """A layer's edges: ``src_cluster_id``, ``dst_cluster_id``,
+        ``weight`` and its attributes, strings dictionary-encoded where that
+        pays."""
+        desc = self.layers().get(name)
+        if desc is None:
+            raise KeyError(f"atlas revision {self.revision} has no layer {name!r}")
+        if desc.get("stage") == "tables":
+            from constellation.sequencing.transcriptome.annotate.layers import relation_layers
+
+            table = next(lay.table for lay in relation_layers(self.handle) if lay.descriptor.name == name)
+        else:
+            from constellation.sequencing.transcriptome.annotate.export import read_layer
+
+            table = read_layer(self.handle, name)
+        keep = [c for c in table.column_names if c not in self._CONSTANT]
+        return pa.table({c: encode(table.column(c)) for c in keep})
 
     # ── the catalogue ─────────────────────────────────────────────────
 
