@@ -492,6 +492,8 @@ class AtlasExplore:
             "n_rows": self.n_rows,
             "capabilities": self.capabilities(),
             "columns": self.catalogue.to_json(),
+            # each stage's key, so a restored view can say which differ (§3.1)
+            "stages": {str(k): str(v) for k, v in dict(getattr(self.handle.manifest, "stages", {}) or {}).items()},
         }
 
 

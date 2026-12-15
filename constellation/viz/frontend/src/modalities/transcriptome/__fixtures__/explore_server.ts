@@ -89,6 +89,12 @@ export class ExploreServer {
   layers = ['family'];
   /** Change the list's identity on its next page (a stale list). */
   bumpList = 0;
+  /** The atlas's population and stage keys (a saved view compares them). */
+  population = POP;
+  stages: Record<string, string> = { annotation: 'k-ann-1', support: 'k-sup-1' };
+  /** Revisions a catalogue may be asked of besides the current one (any
+   *  other is refused, as a superseded revision no longer kept is). */
+  kept = new Set<string>();
 
   constructor(readonly base: string) {}
 
@@ -110,7 +116,8 @@ export class ExploreServer {
   catalogue(): Record<string, unknown> {
     return {
       revision: this.revision,
-      population: POP,
+      population: this.population,
+      stages: { ...this.stages },
       semantics: 1,
       n_rows: 6,
       capabilities: { features: true, layers: this.layers, relations: true, samples: true, metadata: false, quantities: false, fasta: true, grouping_layers: this.layers },
@@ -171,7 +178,7 @@ export class ExploreServer {
       groups_id: this.listId(body, 'groups'),
       filter: String(body.filter ?? ''),
       revision: this.revision,
-      population: POP,
+      population: this.population,
       total,
       kind,
       groupings,
@@ -206,7 +213,7 @@ export class ExploreServer {
 
   private selection(ids: number[], provenance: unknown, extra: Record<string, unknown> = {}): Response {
     const digest = this.keep(ids);
-    const meta = { selection: digest, population: POP, count: ids.length, provenance, revision: this.revision, ...extra };
+    const meta = { selection: digest, population: this.population, count: ids.length, provenance, revision: this.revision, ...extra };
     return arrow({ cluster_id: ids }, 'constellation.selection', meta);
   }
 
@@ -227,7 +234,17 @@ export class ExploreServer {
     let body: Body | null = null;
     if (typeof init?.body === 'string') body = JSON.parse(init.body);
     this.calls.push({ path, method, body });
-    if (path === '/columns') return new Response(JSON.stringify(this.catalogue()), { status: 200 });
+    if (path === '/columns') {
+      const asked = url.searchParams.get('revision');
+      if (asked && asked !== this.revision && !this.kept.has(asked)) return refusal(404, { error: `no revision ${asked}` });
+      return new Response(JSON.stringify({ ...this.catalogue(), revision: asked ?? this.revision }), { status: 200 });
+    }
+    const held = path.match(/^\/selections\/(sel-[\w-]+)$/);
+    if (held && method === 'GET') {
+      const ids = this.held.get(decodeURIComponent(held[1]));
+      if (!ids) return refusal(409, { error: 'selection_unknown', handle: held[1] });
+      return this.selection(ids, { kind: 'held' });
+    }
     if (path === '/query') return this.query(body!);
     if (path === '/selections' && method === 'POST') {
       const t = tableFromIPC(init!.body as Uint8Array);

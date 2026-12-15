@@ -8,6 +8,7 @@ interface SessionSummary {
   session_id: string;
   label: string;
   modality: string;
+  saved_as?: string | null;
 }
 
 async function main(): Promise<void> {
@@ -32,7 +33,9 @@ async function main(): Promise<void> {
   const browser = new TranscriptomeBrowser({
     host: root,
     sessionId: session.session_id,
-    initial: parseInitial(window.location.hash),
+    // The URL first; else the saved session the server was opened on
+    // (`--saved-session`), whose view, if it keeps one, is restored.
+    initial: parseInitial(window.location.hash) ?? (session.saved_as ? { view: session.saved_as } : undefined),
   });
   await browser.mount();
 }

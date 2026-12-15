@@ -5,6 +5,8 @@ import { supportMeta, supportTables } from './__fixtures__/support';
 import { RunList } from './RunList';
 import { TranscriptomeBrowser, parseInitial, parseTemplate } from './TranscriptomeBrowser';
 import { FLAG_COLOURS, type SupportView } from './SupportView';
+import type { ExploreState } from './explore/state';
+import type { SavedView } from './explore/view';
 import type { RunInfo, SupportMeta } from './types';
 
 const SID = 's1';
@@ -855,5 +857,232 @@ describe('RunList', () => {
     expect(urls[0]).toContain('sort=length');
     expect(urls[0]).not.toContain('revision=');
     list.dispose();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Saved views (docs/plans/explore-v2.md §3.11): Save view, and a view
+// restored from the URL with what changed said.
+
+interface SavedRoutes {
+  posts: Array<Record<string, unknown>>;
+  order: string[];
+  /** Answers to the next POSTs to /api/saved-sessions, in turn. */
+  answers: Array<{ status: number; body: unknown }>;
+  /** What GET /api/saved-sessions/{slug} answers. */
+  payload: Record<string, unknown> | null;
+}
+
+function serveViews(run: RunInfo): SavedRoutes & Runs {
+  const runs = serveRuns([run], { revision: 'rev-current' });
+  const inner = globalThis.fetch;
+  const routes: SavedRoutes & Runs = Object.assign(runs, { posts: [], order: [], answers: [], payload: null } as SavedRoutes);
+  vi.stubGlobal('fetch', async (input: string, init?: RequestInit) => {
+    const path = new URL(input, 'http://x').pathname;
+    const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
+    if (path === `/api/sessions/${SID}/manifest`) {
+      return json({ sources: [{ source_id: run.key, path: '/data/em_run', kind: 'em_run', label: 'em_run', demux_dir: null }] });
+    }
+    if (path === '/api/saved-sessions' && init?.method === 'POST') {
+      routes.order.push('save');
+      routes.posts.push(JSON.parse(String(init.body)));
+      const a = routes.answers.shift() ?? { status: 201, body: { slug: 'my-view', generation: 1, label: 'my view' } };
+      return json(a.body, a.status);
+    }
+    if (path.startsWith('/api/saved-sessions/')) {
+      return routes.payload ? json(routes.payload) : json({ detail: 'no such saved session' }, 404);
+    }
+    if (path === `/api/transcriptome/sessions/${SID}/runs/${run.key}/selections` && init?.method === 'POST') {
+      routes.order.push('upload');
+      return json({ selection: 'd-mine', population: POPULATION, count: 2, provenance: {}, revision: 'rev-current' });
+    }
+    return inner(input, init);
+  });
+  return routes;
+}
+
+const STORED: RunInfo = { ...RUN, capabilities: { store: true, replay: true } };
+
+function savedView(over: Partial<SavedView['durable']> = {}, presentation: Partial<SavedView['presentation']> = {}): SavedView {
+  return {
+    version: 1,
+    durable: {
+      semantics: 1,
+      run: { key: KEY, label: 'em_run' },
+      revision: 'rev-current',
+      population: POPULATION,
+      stages: {},
+      query: {
+        columns: ['index.cluster_id', 'index.n_reads'],
+        filter: 'index.n_reads >= 3',
+        sort: [['index.n_reads', 'descending']],
+        groupings: {},
+        group_by: null,
+        group_sort: [],
+      },
+      selections: [
+        { name: 'mine', digest: 'd-mine', population: POPULATION, revision: 'rev-current', count: 2, provenance: {}, ids: [42, 43] },
+      ],
+      focus: { cluster_id: 42, population: POPULATION },
+      ...over,
+    },
+    presentation: {
+      workspace: 'explore',
+      encodings: { colour: null, label: null },
+      widths: { 'index.n_reads': 150 },
+      leftWidth: 700,
+      selectionsOpen: true,
+      ...presentation,
+    },
+  };
+}
+
+function exploreStateOf(b: TranscriptomeBrowser): ExploreState {
+  return (b as unknown as { exploreState: ExploreState }).exploreState;
+}
+
+async function save(name?: string): Promise<void> {
+  const input = host.querySelector('.tx-view-name') as HTMLInputElement;
+  if (name !== undefined) input.value = name;
+  (host.querySelector('.tx-save .tx-btn') as HTMLButtonElement).click();
+  await flush();
+}
+
+describe('saved views', () => {
+  beforeEach(() => history.replaceState(null, '', '/'));
+
+  it('saves the Explore view by handle, then over itself by generation, and never over a newer save', async () => {
+    const routes = serveViews(STORED);
+    browser = new TranscriptomeBrowser({ ...TEST_OPTS, host, sessionId: SID });
+    await browser.mount();
+    await flush();
+    expect((host.querySelector('.tx-save') as HTMLElement).hidden).toBe(false);
+    const state = exploreStateOf(browser);
+    state.setQuery({ filter: 'index.n_reads >= 3' });
+    state.putSelection({
+      name: 'mine', digest: 'd-mine', population: POPULATION, revision: 'rev-current', count: 2,
+      ids: BigInt64Array.from([42n, 43n]), provenance: { kind: 'hand' },
+    });
+    await flush();
+    await save('my view');
+    const first = routes.posts[0] as { view: SavedView } & Record<string, unknown>;
+    expect(first).toMatchObject({
+      modality: 'transcriptome',
+      label: 'my view',
+      sources: [{ path: '/data/em_run', kind: 'em_run', label: 'em_run', demux_dir: null }],
+    });
+    expect('slug' in first).toBe(false);
+    expect('generation' in first).toBe(false);
+    expect(first.view.durable).toMatchObject({ revision: 'rev-current', population: POPULATION, run: { key: KEY } });
+    expect(first.view.durable.query.filter).toBe('index.n_reads >= 3');
+    expect(first.view.durable.selections).toEqual([
+      { name: 'mine', digest: 'd-mine', population: POPULATION, revision: 'rev-current', count: 2, provenance: { kind: 'hand' } },
+    ]);
+    expect(first.view.presentation.workspace).toBe('explore');
+    expect(browser.savedView).toEqual({ slug: 'my-view', generation: 1 });
+    expect(location.hash).toContain('view=my-view');
+
+    // the same name: over itself, naming the generation it wrote
+    routes.answers.push({ status: 409, body: { detail: { error: 'generation', generation: 3, saved_at: '2026-12-15T00:00:00Z' } } });
+    await save();
+    expect(routes.posts[1]).toMatchObject({ slug: 'my-view', generation: 1 });
+    expect(host.querySelector('.tx-message')!.textContent).toContain('was saved again elsewhere (at 2026-12-15T00:00:00Z)');
+    expect(browser.savedView).toEqual({ slug: null, generation: null });
+    expect(location.hash).not.toContain('view=');
+
+    // after the conflict a Save makes a new view of this one
+    routes.answers.push({ status: 201, body: { slug: 'my-view-2', generation: 1, label: 'my view' } });
+    await save();
+    expect('slug' in routes.posts[2]).toBe(false);
+    expect(browser.savedView.slug).toBe('my-view-2');
+  });
+
+  it('gives the server a selection it let go, then saves again', async () => {
+    const routes = serveViews(STORED);
+    browser = new TranscriptomeBrowser({ ...TEST_OPTS, host, sessionId: SID });
+    await browser.mount();
+    await flush();
+    exploreStateOf(browser).putSelection({
+      name: 'mine', digest: 'd-mine', population: POPULATION, revision: 'rev-current', count: 2,
+      ids: BigInt64Array.from([42n, 43n]), provenance: {},
+    });
+    routes.answers.push({ status: 409, body: { detail: { error: 'selection_unknown', handle: 'd-mine', field: 'view' } } });
+    await save('my view');
+    expect(routes.order).toEqual(['save', 'upload', 'save']);
+    expect(browser.savedView.slug).toBe('my-view');
+  });
+
+  it('restores a view from the URL: its query, presentation and open cluster, nothing to report when exact', async () => {
+    const routes = serveViews(STORED);
+    routes.payload = { slug: 'my-view', label: 'my view', modality: 'transcriptome', generation: 4, view: savedView(), view_problem: null, damaged: [] };
+    browser = new TranscriptomeBrowser({ ...TEST_OPTS, host, sessionId: SID, initial: parseInitial('#view=my-view') });
+    await browser.mount();
+    await flush();
+    const body = routes.bodies[0] as Record<string, unknown>;
+    expect(body.filter).toBe('index.n_reads >= 3');
+    expect(body.revision).toBe('rev-current');
+    expect(browser.viewReport).toEqual([]);
+    expect((host.querySelector('.tx-left') as HTMLElement).style.width).toBe('700px');
+    expect((host.querySelector('.xp-selhost') as HTMLElement).hidden).toBe(false);
+    const head = host.querySelector('[data-column="index.n_reads"]') as HTMLElement;
+    expect(head.style.width).toBe('150px');
+    expect(routes.urls.some((u) => /\/clusters\/42(\?|$)/.test(u))).toBe(true);
+    expect([...exploreStateOf(browser).get().selections.get('mine')!.ids]).toEqual([42n, 43n]);
+    expect((host.querySelector('.tx-view-name') as HTMLInputElement).value).toBe('my view');
+    expect(browser.savedView).toEqual({ slug: 'my-view', generation: 4 });
+    expect(location.hash).toContain('view=my-view');
+    expect(location.hash).toContain('cluster=42');
+  });
+
+  it('says what changed when a view opens on another revision, and the report can be dismissed', async () => {
+    const routes = serveViews(STORED);
+    routes.payload = {
+      slug: 'my-view', label: 'my view', modality: 'transcriptome', generation: 1,
+      view: savedView({ revision: 'rev-old', stages: { annotation: 'k-ann-1' } }),
+      view_problem: null,
+      damaged: [{ name: 'big', file: 'x.sel.parquet', error: 'its sidecar is missing' }],
+    };
+    browser = new TranscriptomeBrowser({ ...TEST_OPTS, host, sessionId: SID, initial: { view: 'my-view' } });
+    await browser.mount();
+    await flush();
+    expect(browser.viewReport).toEqual([
+      'stage annotation differs (k-ann-1 → absent)',
+      'selection big was not restored: its sidecar is missing',
+    ]);
+    expect(host.querySelector('.tx-view-report b')!.textContent).toBe('my view: what changed');
+    (host.querySelector('.tx-view-report-close') as HTMLButtonElement).click();
+    expect(browser.viewReport).toEqual([]);
+  });
+
+  it('opens the run as itself when the view cannot be read, and says why', async () => {
+    const routes = serveViews(STORED);
+    routes.payload = {
+      slug: 'old', label: 'old', modality: 'transcriptome', generation: 2, view: null,
+      view_problem: 'a view of version 9: this browser reads version 1', damaged: [],
+    };
+    browser = new TranscriptomeBrowser({ ...TEST_OPTS, host, sessionId: SID, initial: { view: 'old' } });
+    await browser.mount();
+    await flush();
+    expect(browser.viewReport).toEqual(['old: a view of version 9: this browser reads version 1']);
+    expect((routes.bodies[0] as Record<string, unknown>).filter).toBe('index.n_reads >= 2');
+  });
+
+  it('keeps Save view to Explore: Inspect hides it and the URL drops the view', async () => {
+    const routes = serveViews(STORED);
+    routes.payload = { slug: 'my-view', label: 'my view', modality: 'transcriptome', generation: 1, view: savedView(), view_problem: null, damaged: [] };
+    browser = new TranscriptomeBrowser({ ...TEST_OPTS, host, sessionId: SID, initial: { view: 'my-view' } });
+    await browser.mount();
+    await flush();
+    await browser.setWorkspace('inspect');
+    await flush();
+    expect((host.querySelector('.tx-save') as HTMLElement).hidden).toBe(true);
+    expect(location.hash).not.toContain('view=');
+    await browser.setWorkspace('explore');
+    await flush();
+    expect(location.hash).toContain('view=my-view');
+  });
+
+  it('reads view= from the URL ahead of anything else', () => {
+    expect(parseInitial('#view=abc&run=x&cluster=3')).toEqual({ view: 'abc' });
   });
 });

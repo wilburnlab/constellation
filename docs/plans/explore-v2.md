@@ -783,6 +783,46 @@ The same run then made two queries. The list shows 282,535 clusters, with the ge
 - Frontend: 468 in 35 files, plus typecheck. New: `widgets/table/{DataTable,grouped}.test.ts`, `explore/explore.test.ts` over a fake server (`__fixtures__/explore_server.ts`), and the browser's host test rewritten for the new lists.
 - Python: the Explore, transcriptome-viz and boundary tests (222) pass, and ruff is clean.
 
+### P7's report (2026-12-15)
+
+**The server** (`viz/sessions/views.py`, `viz/sessions/cache.py`, `server/endpoints/saved_sessions.py`):
+- A saved session is schema 3. It has a top-level `generation` (1 when made, one more on every rewrite) and, when it keeps one, a `[view]` of three scalars: `version`, and `durable` and `presentation` as JSON strings. Schemas 1 and 2 still open and are rewritten as 3 on their next write.
+- A selection of more than 5,000 ids goes to a sidecar `<slug>.<generation>.<digest16>.sel.parquet`. Its record (file, generation, SHA-256, schema, count) sits in the selection's entry. A sidecar of the previous generation with the same digest is reused, not written again.
+- Publication is §3.11's order, under a lock on the slug (`core.locks`): sidecars written to temporary names, fsynced and renamed; the TOML written to a temporary file, fsynced and renamed over the old one (the commit); then a sweep. The sweep removes the slug's temporary TOMLs, and the sidecars the new TOML does not name, matching only the server's own pattern for that slug. A view of an unknown version keeps every sidecar.
+- An overwrite names the generation it read; a mismatch is a 409 `generation` that names the newer save and its time. The layout PATCH keeps the view and its sidecars as they are. A file of a newer schema is never rewritten (409 `newer_schema`).
+- A view of an unknown version is refused on GET (`view: null`, `view_problem` says why) and kept verbatim on every rewrite. A sidecar whose SHA-256, count or schema is wrong, or which is missing, leaves its selection out and is listed in `damaged`.
+- A modality keeps views through two hooks on its descriptor:
+  - `prepare_view` checks a view on save. The transcriptome's takes a selection's ids inline (checked against its digest) or from the server's held handle; an unknown handle is a 409 `selection_unknown` naming it.
+  - `present_view` holds each selection again under its handle when a view is read, and sends ids inline up to 5,000.
+  A modality without hooks refuses a view (400) rather than dropping it in validation.
+- The catalogue now gives each stage's key (`stages`), so a restored view can say which differ.
+
+**The client** (`explore/view.ts`, `TranscriptomeBrowser.ts`):
+- *Save view* (Explore only) saves the durable state: run, revision, population, stage keys, query, selections by handle, and the open cluster with its population. It also saves the presentation: workspace, encodings, column widths and order, the left pane's width, and whether the selections panel is open.
+- The same name saves over the same view, by generation. A new name saves a new view. After a generation conflict nothing is overwritten, and the next Save makes a new view. A selection the server let go is uploaded again and the save retried once.
+- `#view=SLUG` (or the session's `--saved-session`) restores by §3.1's rules:
+  - **Exactly**, on the saved revision, when it is available.
+  - **On another revision of the same population**, the ids are kept and the stages whose keys differ are named.
+  - **On another population**, no id is used: selections are listed unreconciled (the panel offers Reconcile), the open cluster is not opened, and a filter naming such a selection is cleared.
+  Columns, groupings, sort keys and a group-by this atlas cannot answer are left out. Every loss is said in a report box above the list, which can be dismissed. A restored view keeps its columns as saved: the list no longer adds its default feature columns to them.
+- Pins and the page instance of §3.11 arrive with P8.
+
+**In a real browser** (headless Chrome against `viz transcriptome` on em_261116, saved sessions in a scratch directory): a view saved through the endpoints reopened with its filter, sort, colour, selection (462 clusters, held by handle), open cluster with its detail and support, pane width and open panel. There was no report, since the revision matched. It took one catalogue read and four queries.
+
+**Defects caught by P7's own tests before commit:**
+- A temporary TOML left by a kill before the commit was never removed. The sweep now removes the slug's own.
+- A genome save carrying a view had the view silently dropped by request validation; it is now refused.
+
+**Tests:**
+- Python: `test_viz_explore_views.py` (12) covers the lifecycle over HTTP:
+  - round trip; a forgotten handle; sidecars written, reused and dropped;
+  - compare-and-swap; a layout PATCH; a change to the live session;
+  - an unknown version; a newer schema; damaged and missing sidecars;
+  - kills before the commit and before the sweep; delete; genome unchanged.
+  The viz suite (345) passes, and ruff is clean.
+- Frontend: 484 in 36 files, plus typecheck. New: `explore/view.test.ts` (9: what is saved; exact, same-population and other-population restores; kept older revisions; left-out columns and groupings; damaged and forgotten selections) and seven browser tests (save, overwrite by generation and its conflict, re-upload, restore from the URL, the report, an unreadable view, Explore only).
+- Under other jobs' load, gate 3's timing ceiling (p95 < 60 ms per jump in jsdom) failed once in a full run and passed alone (11.8 ms p95). It is a ceiling, not the measurement, and is left as it is.
+
 ## 8. Budgets (em_261116, this workstation; p95 unless stated)
 
 | What | Budget |

@@ -31,6 +31,16 @@ export interface ExploreListOptions {
   /** Tests: the table's frame scheduler and viewport height. */
   schedule?(fn: () => void): void;
   viewportHeight?(): number;
+  /** A saved view's presentation: column widths and order, the
+   *  selections panel open. */
+  layout?: ListLayout;
+}
+
+/** What the list keeps of its presentation (a saved view's part). */
+export interface ListLayout {
+  widths?: Record<string, number>;
+  order?: string[];
+  selectionsOpen?: boolean;
 }
 
 const VIEW = 'explore-list';
@@ -96,8 +106,13 @@ export class ExploreList {
   private stale = 0;
   /** The current list's failure was already said, in its own words. */
   private errorSaid = false;
+  /** Column widths and order as the user left them. */
+  private widths: Record<string, number>;
+  private order: string[];
 
   constructor(private readonly opts: ExploreListOptions) {
+    this.widths = { ...(opts.layout?.widths ?? {}) };
+    this.order = [...(opts.layout?.order ?? [])];
     this.root = el('div', 'xp-list');
     const top = el('div', 'xp-toolbar');
     const filterHost = el('div', 'xp-filter-host');
@@ -119,7 +134,7 @@ export class ExploreList {
     top.append(filterHost, controls, this.status);
     this.tableHost = el('div', 'xp-table');
     this.selHost = el('div', 'xp-selhost');
-    this.selHost.hidden = true;
+    this.selHost.hidden = !opts.layout?.selectionsOpen;
     this.root.append(top, this.tableHost, this.selHost);
     opts.host.appendChild(this.root);
 
@@ -135,6 +150,7 @@ export class ExploreList {
       client: opts.client,
       say: (t) => this.say(t),
     });
+    this.selBtn.classList.toggle('active', !this.selHost.hidden);
     this.selBtn.addEventListener('click', () => {
       this.selHost.hidden = !this.selHost.hidden;
       this.selBtn.classList.toggle('active', !this.selHost.hidden);
@@ -166,7 +182,8 @@ export class ExploreList {
     this.setCatalogue(cat);
     this.opts.state.setRevision(cat.revision, cat.population);
     const s = this.opts.state.get();
-    if (JSON.stringify(s.query.columns) === JSON.stringify(DEFAULT_QUERY.columns)) {
+    // A restored view (it brings a layout) keeps its columns as saved.
+    if (!this.opts.layout && JSON.stringify(s.query.columns) === JSON.stringify(DEFAULT_QUERY.columns)) {
       const extra = DEFAULT_FEATURES.map((re) => cat.columns.find((c) => c.role === 'feature_value' && re.test(c.id)))
         .filter((c): c is CatalogueColumn => !!c)
         .map((c) => c.id);
@@ -251,7 +268,15 @@ export class ExploreList {
 
   private shownColumns(): string[] {
     const s = this.opts.state.get();
-    const shown = s.query.columns.filter((id) => this.columns.has(id));
+    let shown = s.query.columns.filter((id) => this.columns.has(id));
+    if (this.order.length) {
+      // the order the user dragged them into; columns added since go last
+      const at = (id: string) => {
+        const k = this.order.indexOf(id);
+        return k < 0 ? this.order.length + shown.indexOf(id) : k;
+      };
+      shown = [...shown].sort((a, b) => at(a) - at(b));
+    }
     const label = s.encodings.label;
     if (label && this.columns.has(label)) return [label, ...shown.filter((id) => id !== label)];
     return shown;
@@ -260,7 +285,7 @@ export class ExploreList {
   private specs(ids: string[]): ColumnSpec[] {
     const label = this.opts.state.get().encodings.label;
     return ids.map((id) => {
-      const spec = columnSpec(this.columns.get(id)!, this.catalogue!);
+      const spec = columnSpec(this.columns.get(id)!, this.catalogue!, this.widths[id]);
       if (id === label) spec.label = `▸ ${spec.label}`;
       return spec;
     });
@@ -325,6 +350,10 @@ export class ExploreList {
         viewportHeight: this.opts.viewportHeight,
         empty: 'no cluster matches',
         onSort: (keys) => this.onSort(keys),
+        onColumns: (cols) => {
+          for (const c of cols) this.widths[c.id] = c.width;
+          this.order = cols.map((c) => c.id);
+        },
         onActivate: (row) => this.activate(row),
         onStatus: (st) => {
           if (st.error) {
@@ -488,6 +517,21 @@ export class ExploreList {
   /** The current table (tests). */
   get list(): DataTable | null {
     return this.table;
+  }
+
+  /** The catalogue the list was read with (null before it is). */
+  get catalogueRead(): Catalogue | null {
+    return this.catalogue;
+  }
+
+  /** The presentation to save: widths and order, the panel open. */
+  get layout(): ListLayout {
+    return { widths: { ...this.widths }, order: [...this.order], selectionsOpen: !this.selHost.hidden };
+  }
+
+  /** Give the server a selection's ids again (it evicted them). */
+  reupload(digest: string): Promise<boolean> {
+    return this.selections.reupload(digest);
   }
 
   dispose(): void {

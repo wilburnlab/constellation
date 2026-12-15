@@ -45,6 +45,9 @@ export interface Catalogue {
   n_rows: number;
   capabilities: Capabilities;
   columns: CatalogueColumn[];
+  /** Each stage of the revision and its key (a restored view names those
+   *  that differ). */
+  stages?: Record<string, string>;
 }
 
 export type Direction = 'ascending' | 'descending';

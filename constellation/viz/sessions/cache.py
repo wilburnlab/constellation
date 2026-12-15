@@ -62,6 +62,21 @@ written before modalities existed and is a genome session. The top-level
 ``reference_handle`` and ``[last_viewed_locus]`` are the genome
 modality's keys, kept where they have always been so existing files read
 unchanged; ``reference_handle`` is required only for a genome session.
+
+Schema v3 (docs/plans/explore-v2.md §3.11) adds a top-level ``generation``
+(1 for a new file, one more on every rewrite) and an optional ``[view]``
+(``version``, and ``durable`` and ``presentation`` as JSON strings; see
+:mod:`constellation.viz.sessions.views`), with a large selection in a
+sidecar beside the TOML. Every write is published under a lock on the
+slug: new sidecars first (fsynced, renamed into place), then the TOML (a
+temporary file, fsynced, renamed over the old: the commit), then the
+slug's sidecars the new TOML does not name are removed. A kill at any point
+leaves the previous view or the new one complete.
+
+**The upgrade guard.** A file of a newer schema than this code knows is
+neither read nor rewritten. Installations from before v3 still rewrite a
+v3 file as v2 and drop its ``[view]``: the guard protects later schemas,
+not this one.
 """
 
 from __future__ import annotations
@@ -69,6 +84,7 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import secrets
 import tomllib
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -78,8 +94,8 @@ from typing import Any
 from constellation.viz.modalities import DEFAULT_MODALITY
 
 
-SAVED_SESSION_SCHEMA_VERSION = 2
-_SUPPORTED_SCHEMA_VERSIONS = (1, 2)
+SAVED_SESSION_SCHEMA_VERSION = 3
+_SUPPORTED_SCHEMA_VERSIONS = (1, 2, 3)
 _CACHE_ENV_VAR = "CONSTELLATION_SESSIONS_HOME"
 _XDG_ENV_VAR = "XDG_DATA_HOME"
 _HOME_FALLBACK = ".constellation/sessions"
@@ -130,6 +146,17 @@ class SavedSession:
     #: Registry key of the modality (``constellation.viz.modalities``)
     #: this configuration belongs to.
     modality: str = DEFAULT_MODALITY
+    #: How many times the file has been written (0: before schema 3). An
+    #: overwrite names the generation it read (compare-and-swap).
+    generation: int = 0
+    #: The decoded view (``{version, durable, presentation}``), without the
+    #: ids of its sidecars (``views.load_view`` reads them), or None.
+    view: dict[str, Any] | None = None
+    #: Why a ``[view]`` present in the file is not read (another version,
+    #: JSON that does not parse); the view is kept as written in
+    #: ``view_raw`` and written back unchanged by a rewrite.
+    view_problem: str | None = None
+    view_raw: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -145,7 +172,23 @@ class SavedSession:
                 list(self.track_layout) if self.track_layout else None
             ),
             "options": dict(self.options) if self.options else None,
+            "generation": self.generation,
+            "has_view": self.view_raw is not None,
         }
+
+
+class GenerationConflict(ValueError):
+    """An overwrite that names a generation other than the file's (or, for
+    a file holding a view, none)."""
+
+    def __init__(self, message: str, *, generation: int, saved_at: str) -> None:
+        super().__init__(message)
+        self.generation = generation
+        self.saved_at = saved_at
+
+
+class NewerSchema(ValueError):
+    """A file written by a newer constellation: never rewritten here."""
 
 
 # ----------------------------------------------------------------------
@@ -269,8 +312,20 @@ def write_saved(
     slug: str | None = None,
     root: Path | None = None,
     modality: str = DEFAULT_MODALITY,
+    view: dict[str, Any] | None = None,
+    keep_view: bool = False,
+    expected_generation: int | None = None,
 ) -> SavedSession:
     """Persist a saved-session TOML; return the resulting dataclass.
+
+    ``view``: a view to save (``{version, durable, presentation}``, every
+    selection with its ``ids``); ``keep_view``: keep the file's own
+    ``[view]`` as it is (a layout rewrite), whatever its version. Neither:
+    the file holds no view.
+
+    ``expected_generation``: the generation the caller read; another is a
+    :class:`GenerationConflict`. An overwrite of a file holding a view
+    must name it, unless it keeps the view.
 
     A fresh ``saved_at`` timestamp is generated when not provided. The
     slug defaults to ``derive_slug(label, saved_at)``; pass an explicit
@@ -303,16 +358,114 @@ def write_saved(
 
     normalized_layout = _normalize_track_layout(track_layout)
     normalized_options = _normalize_options(options)
+    if view is not None and keep_view:
+        raise ValueError("give a view, or keep the file's: not both")
+
+    from constellation.core.locks import file_lock
+
+    path = root / f"{final_slug}.toml"
+    with file_lock(root / ".locks" / f"{final_slug}.lock"):
+        return _publish(
+            path=path,
+            root=root,
+            slug=final_slug,
+            label=label,
+            reference_handle=reference_handle,
+            sources=normalized_sources,
+            saved_at=final_saved_at,
+            last_viewed_locus=last_viewed_locus,
+            layout=normalized_layout,
+            options=normalized_options,
+            modality=modality,
+            view=view,
+            keep_view=keep_view,
+            expected_generation=expected_generation,
+        )
+
+
+def _existing(path: Path) -> dict[str, Any] | None:
+    """The file at ``path`` as TOML (None when there is none)."""
+    if not path.exists():
+        return None
+    try:
+        return tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        raise ValueError(f"cannot read {path} to rewrite it: {exc}") from exc
+
+
+def _publish(
+    *,
+    path: Path,
+    root: Path,
+    slug: str,
+    label: str,
+    reference_handle: str,
+    sources: list[dict[str, Any]],
+    saved_at: str,
+    last_viewed_locus: dict[str, Any] | None,
+    layout: list[dict[str, Any]],
+    options: dict[str, Any],
+    modality: str,
+    view: dict[str, Any] | None,
+    keep_view: bool,
+    expected_generation: int | None,
+) -> SavedSession:
+    """The write, under the slug's lock: check, sidecars, commit, sweep."""
+    from constellation.viz.sessions import views as V
+
+    old = _existing(path)
+    old_generation = 0
+    old_view_raw = None
+    if old is not None:
+        old_schema = int(old.get("schema_version", 1))
+        if old_schema > SAVED_SESSION_SCHEMA_VERSION:
+            raise NewerSchema(
+                f"{path} is of saved-session schema {old_schema}, newer than this "
+                f"constellation's {SAVED_SESSION_SCHEMA_VERSION}: it is not rewritten here"
+            )
+        old_generation = int(old.get("generation", 0))
+        old_view_raw = old.get("view") if isinstance(old.get("view"), dict) else None
+        old_saved_at = str(old.get("saved_at") or "")
+        if expected_generation is not None and expected_generation != old_generation:
+            raise GenerationConflict(
+                f"{slug} is at generation {old_generation} (saved {old_saved_at}), "
+                f"not the {expected_generation} this save read",
+                generation=old_generation,
+                saved_at=old_saved_at,
+            )
+        if expected_generation is None and old_view_raw is not None and not keep_view:
+            raise GenerationConflict(
+                f"{slug} holds a view (generation {old_generation}, saved {old_saved_at}): "
+                "an overwrite names the generation it read",
+                generation=old_generation,
+                saved_at=old_saved_at,
+            )
+    generation = old_generation + 1
+
+    # 1. the sidecars (each fsynced and renamed into place)
+    view_keys: dict[str, Any] | None = None
+    named: set[str] | None = set()
+    if view is not None:
+        previous = V.sidecar_records(V.decode_view(old_view_raw)[0]) if old_view_raw else {}
+        view_keys, files = V.encode_view(view, root=root, slug=slug, generation=generation, previous=previous)
+        named = set(files)
+    elif keep_view and old_view_raw is not None:
+        view_keys = dict(old_view_raw)
+        decoded, problem = V.decode_view(old_view_raw)
+        # a view this code cannot read names files it cannot list: nothing
+        # of the slug's is removed then
+        named = None if problem else {r["file"] for r in V.sidecar_records(decoded).values()}
 
     lines: list[str] = [
         f"schema_version = {SAVED_SESSION_SCHEMA_VERSION}",
+        f"generation = {generation}",
         f'modality = "{_toml_escape(modality)}"',
         f'label = "{_toml_escape(label)}"',
     ]
     if reference_handle:
         lines.append(f'reference_handle = "{_toml_escape(reference_handle)}"')
-    lines.append(f'saved_at = "{final_saved_at}"')
-    for src in normalized_sources:
+    lines.append(f'saved_at = "{saved_at}"')
+    for src in sources:
         lines.append("")
         lines.append("[[sources]]")
         lines.append(f'path = "{_toml_escape(src["path"])}"')
@@ -330,12 +483,12 @@ def write_saved(
         lines.append(f'contig = "{_toml_escape(contig)}"')
         lines.append(f"start = {start}")
         lines.append(f"end = {end}")
-    if normalized_options:
+    if options:
         lines.append("")
         lines.append("[options]")
-        for key, value in normalized_options.items():
+        for key, value in options.items():
             lines.append(_format_toml_kv(key, value))
-    for entry in normalized_layout:
+    for entry in layout:
         lines.append("")
         lines.append("[[track_layout]]")
         lines.append(f'source_id = "{_toml_escape(entry["source_id"])}"')
@@ -357,20 +510,62 @@ def write_saved(
             for key, value in flt.items():
                 lines.append(_format_toml_kv(str(key), value))
 
-    path = root / f"{final_slug}.toml"
-    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    if view_keys is not None:
+        lines.append("")
+        lines.append("[view]")
+        for key, value in view_keys.items():
+            lines.append(_format_toml_kv(str(key), value))
+
+    # 2. the commit: a temporary file, fsynced, renamed over the old
+    tmp = root / f".{slug}.toml.tmp-{os.getpid()}-{secrets.token_hex(4)}"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(lines) + "\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, path)
+    V._fsync_dir(root)
+
+    # 3. the slug's sidecars the new file does not name, and temporary
+    # files a killed write of this slug left behind
+    _sweep(root, slug, keep=named)
+
+    decoded, problem = V.decode_view(view_keys) if view_keys is not None else (None, None)
     return SavedSession(
-        slug=final_slug,
+        slug=slug,
         label=label,
         reference_handle=reference_handle,
-        sources=normalized_sources,
-        saved_at=final_saved_at,
+        sources=sources,
+        saved_at=saved_at,
         last_viewed_locus=last_viewed_locus,
-        track_layout=normalized_layout or None,
-        options=normalized_options or None,
+        track_layout=layout or None,
+        options=options or None,
         path=path,
         modality=modality,
+        generation=generation,
+        view=decoded,
+        view_problem=problem,
+        view_raw=dict(view_keys) if view_keys is not None else None,
     )
+
+
+def _sweep(root: Path, slug: str, *, keep: set[str] | None) -> list[str]:
+    """Remove, under the slug's lock, ``slug``'s temporary TOMLs (a killed
+    write's) and its sidecars and their temporary files not in ``keep``
+    (``None``: no sidecar, the file naming some this code cannot list).
+    Only names of the server's own patterns for that slug."""
+    from constellation.viz.sessions.views import sidecar_pattern
+
+    sidecars = sidecar_pattern(slug)
+    tomls = re.compile(rf"\.{re.escape(slug)}\.toml\.tmp-\d+-[0-9a-f]+")
+    removed: list[str] = []
+    for entry in root.iterdir():
+        name = entry.name
+        ours = tomls.fullmatch(name) or (keep is not None and name not in keep and sidecars.fullmatch(name))
+        if not ours or not entry.is_file():
+            continue
+        entry.unlink()
+        removed.append(name)
+    return removed
 
 
 def _format_toml_kv(key: str, value: Any) -> str:
@@ -453,6 +648,12 @@ def read_saved(slug: str, *, root: Path | None = None) -> SavedSession:
         if isinstance(options_raw, dict)
         else {}
     )
+    view = problem = view_raw = None
+    if "view" in raw:
+        from constellation.viz.sessions.views import decode_view
+
+        view_raw = raw["view"] if isinstance(raw["view"], dict) else {"_": raw["view"]}
+        view, problem = decode_view(raw["view"])
     return SavedSession(
         slug=slug,
         label=label,
@@ -464,6 +665,10 @@ def read_saved(slug: str, *, root: Path | None = None) -> SavedSession:
         options=options or None,
         path=path,
         modality=modality,
+        generation=int(raw.get("generation", 0)),
+        view=view,
+        view_problem=problem,
+        view_raw=view_raw,
     )
 
 
@@ -491,11 +696,19 @@ def list_saved(*, root: Path | None = None) -> list[SavedSession]:
 
 
 def delete_saved(slug: str, *, root: Path | None = None) -> bool:
-    """Remove a saved session by slug; return True iff it existed."""
+    """Remove a saved session by slug, then its sidecars; return True iff
+    it existed. A file of a newer schema is removed too (deleting needs no
+    understanding of it), its sidecars by the server's pattern."""
+    from constellation.core.locks import file_lock
+
     if root is None:
         root = cache_root()
     path = root / f"{slug}.toml"
     if not path.exists():
         return False
-    path.unlink()
+    with file_lock(root / ".locks" / f"{slug}.lock"):
+        if not path.exists():
+            return False
+        path.unlink()
+        _sweep(root, slug, keep=set())
     return True

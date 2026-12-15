@@ -30,6 +30,7 @@ from constellation.viz.modalities.transcriptome.session import (
     inspect_source,
     session_from_saved,
 )
+from constellation.viz.modalities.transcriptome.views import prepare_view, present_view
 
 #: Every name this modality imports from a domain module, as
 #: ``(module, name)``; see ``tests/test_viz_import_boundary.py``.
@@ -87,5 +88,7 @@ MODALITY = register_modality(
         session_from_saved=session_from_saved,
         save_request=TranscriptomeSaveRequest,
         routers=_routers,
+        prepare_view=prepare_view,
+        present_view=present_view,
     )
 )

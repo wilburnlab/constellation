@@ -133,6 +133,11 @@ export class ExploreClient {
     return selectionOf(tableFromIPC(new Uint8Array(await response.arrayBuffer())));
   }
 
+  /** A held selection's ids, by its handle. */
+  async selection(digest: string) {
+    return this.selectionAnswer(await this.call(`/selections/${encodeURIComponent(digest)}`));
+  }
+
   /** A snapshot of a query's rows (or, with ``group_key``, a group's). */
   async fromQuery(body: QueryBody) {
     return this.selectionAnswer(await this.post('/selections/query', body));

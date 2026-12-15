@@ -73,6 +73,14 @@
 .tx-browser .tx-picker-table tbody tr.selected { background: var(--accent-soft); }
 .tx-browser .tx-picker-more { margin: 6px; }
 
+.tx-browser .tx-view-name { width: 14em; }
+.tx-browser .tx-view-report {
+  border-bottom: 1px solid var(--border); padding: 6px 8px; font-size: 12px; color: var(--fg-dim);
+  max-height: 30%; overflow: auto; flex: none;
+}
+.tx-browser .tx-view-report-head { display: flex; justify-content: space-between; align-items: center; color: var(--fg); }
+.tx-browser .tx-view-report ul { margin: 4px 0 0; padding-left: 18px; }
+.tx-browser .tx-view-report-close { padding: 0 6px; }
 .tx-browser .tx-detail { border-top: 1px solid var(--border); padding: 8px; max-height: 45%; overflow: auto; }
 .tx-browser .tx-detail-title { font-weight: 600; margin-bottom: 4px; }
 .tx-browser .tx-facts { display: grid; grid-template-columns: auto 1fr; gap: 1px 8px; margin: 0 0 6px; }
