@@ -16,8 +16,15 @@ run) given, and 20 representative queries are sent to ``POST …/query``:
 
 Times are the client's, request to last byte, in milliseconds; p50 and
 p95 are reported per state, with the server's resident memory (VmRSS and
-peak VmHWM). Groupings on request, selections and pages are later phases'
-(P5, P8); the workload adds them when they land.
+peak VmHWM).
+
+Two of the queries group by a grouping on request (§3.5); their uncached
+variants change the grouping's scope too, so the components are made
+again. On the warm server, P9 adds selections and pages (§3.6, §3.7):
+snapshots of a filter; pages of genes (the components of ``same_gene``)
+of several sizes, each opened once, framed on its deepest cluster; and
+1,000-member instances of the deepest clusters, framed each time on
+another, so each is a new instance.
 
     python scripts/bench-explore.py ATLAS_OR_RUN [--repeats 5] [--out FILE]
 """
@@ -102,6 +109,18 @@ QUERIES = {
     ),
     "groups by completeness": _q("", group_by="orf__completeness"),
     "members of a gene": _q("", [("n_reads", D)], group_by="read_vote__leading_gene", group_key="Actb"),
+    "grouping gene + homology": _q(
+        "",
+        groupings={"fam": {"layers": ["same_gene", "protein_homology"], "scope": "n_reads >= 2"}},
+        group_by="query.grouping.fam.id",
+        group_sort=[["reads", D]],
+    ),
+    "grouping same_protein, induced": _q(
+        "",
+        groupings={"prot": {"layers": ["same_protein"], "scope": "n_reads >= 2", "mode": "induced"}},
+        group_by="query.grouping.prot.id",
+        group_sort=[["size", D]],
+    ),
     "strings sorted": _q(
         "length >= 1000", [("homology.swissprot__target", A), ("eggnog.og__cog_category", D), ("n_reads", D)]
     ),
@@ -170,10 +189,98 @@ def _stats(ms: list[float]) -> dict:
 
 
 def _variant(body: dict, k: int) -> dict:
-    """The query with a term that changes its identity and reads nothing new."""
+    """The query with a term that changes its identity and reads nothing new
+    (and so does each grouping's scope, so its components are made again)."""
     f = body["filter"]
     extra = f"index.cluster_id >= -{k}"
-    return {**body, "filter": f"({f}) and {extra}" if f else extra}
+    out = {**body, "filter": f"({f}) and {extra}" if f else extra}
+    if body.get("groupings"):
+        out["groupings"] = {
+            name: {**g, "scope": f"({g['scope']}) and {extra}" if g.get("scope") else extra}
+            for name, g in body["groupings"].items()
+        }
+    return out
+
+
+def _selection_of(raw: bytes) -> dict:
+    import io
+
+    import pyarrow as pa
+
+    meta = pa.ipc.open_stream(io.BytesIO(raw)).read_all().schema.metadata
+    return json.loads(meta[b"constellation.selection"])
+
+
+def _post(s: "Server", path: str, body: dict) -> tuple[float, httpx.Response]:
+    t = time.perf_counter()
+    r = s.client.post(f"{s.base}{path}", json=body)
+    ms = (time.perf_counter() - t) * 1000
+    if r.status_code != 200:
+        raise RuntimeError(f"{path} {r.status_code}: {r.text[:500]}")
+    return ms, r
+
+
+def selections_and_pages(s: "Server", repeats: int, genes: int) -> dict:
+    """§3.6 and §3.7 on the warm server: snapshots; gene pages by size;
+    new 1,000-member instances."""
+    out: dict = {}
+    snaps = []
+    for k in range(repeats):
+        ms, _ = _post(s, "/selections/query", {**_q(f"n_reads >= 2 and index.cluster_id >= -{k + 1}", [("n_reads", D)]),
+                                               "window": {"limit": 1}})
+        snaps.append(ms)
+    out["snapshot of n_reads >= 2"] = _stats(snaps)
+    import io
+
+    import pyarrow as pa
+
+    gene = {"gene": {"layers": ["same_gene"], "scope": "n_reads >= 2"}}
+    keys: list = []
+    sizes: list[int] = []
+    while True:  # every gene of >= 2 clusters in scope, a window at a time
+        _, r = _post(s, "/query", {"columns": ["n_reads"], "filter": "query.grouping.gene.id is not null",
+                                   "groupings": gene, "group_by": "query.grouping.gene.id",
+                                   "group_sort": [["size", D]], "window": {"offset": len(keys), "limit": 5000}})
+        t = pa.ipc.open_stream(io.BytesIO(r.content)).read_all()
+        keys += t.column("key").to_pylist()
+        sizes += t.column("size").to_pylist()
+        if t.num_rows < 5000 or sizes[-1] < 2:
+            break
+    out["genes of >= 2 clusters"] = sum(1 for n in sizes if n >= 2)
+    picked: list[tuple[int, int]] = []
+    for lo, hi in ((2, 5), (5, 20), (20, 100), (100, 300), (300, 1000), (1000, 10**9)):
+        band = [(k, n) for k, n in zip(keys, sizes) if lo <= n < hi]
+        step = max(1, len(band) // max(1, genes))
+        picked += band[::step][:genes]
+    rows = []
+    for key, size in picked:
+        snap_ms, r = _post(s, "/selections/query", {"columns": ["n_reads"], "filter": "", "groupings": gene,
+                                                     "group_by": "query.grouping.gene.id", "group_key": key,
+                                                     "sort": [["n_reads", D]], "window": {"limit": 1}})
+        sel = _selection_of(r.content)["selection"]
+        page_ms, r = _post(s, "/pages", {"selection": sel})
+        meta = r.json()
+        rows.append({"gene": key, "clusters": size, "members": meta["n_members"], "aligned": meta["n_aligned"],
+                     "snapshot_ms": round(snap_ms, 1), "page_ms": round(page_ms, 1)})
+        print(f"{'gene page':28s} {key!s:>12} {size:6d} clusters  {meta['n_aligned']:5d} aligned  "
+              f"{page_ms:9.1f} ms", flush=True)
+    out["gene pages"] = rows
+    for label, lo, hi in (("pages of 100-300 members", 100, 300), ("pages of 300-1,000 members", 300, 1001)):
+        ms = [g["page_ms"] for g in rows if lo <= g["members"] < hi]
+        if ms:
+            out[label] = _stats(ms)
+    _, r = _post(s, "/selections/query", {**_q("n_reads >= 2", [("n_reads", D)]), "window": {"limit": 1}})
+    deep = _selection_of(r.content)["selection"]
+    _, r = _post(s, "/query", {"columns": ["cluster_id"], "filter": "n_reads >= 2", "sort": [["n_reads", D]],
+                               "window": {"offset": 0, "limit": 1000}})
+    frames = pa.ipc.open_stream(io.BytesIO(r.content)).read_all().column(0).to_pylist()  # index.cluster_id
+    big = []
+    for k in range(repeats):
+        ms, r = _post(s, "/pages", {"selection": deep, "frame": frames[(k * 97 + 1) % len(frames)]})
+        big.append(ms)
+        print(f"{'1,000-member instance':28s} frame {r.json()['frame']!s:>10}  {ms:9.1f} ms", flush=True)
+    out["new 1,000-member instance"] = _stats(big)
+    return out
 
 
 def main() -> int:
@@ -183,6 +290,7 @@ def main() -> int:
     ap.add_argument("--budget", default="4G")
     ap.add_argument("--out", type=Path, default=None)
     ap.add_argument("--skip-cold", action="store_true", help="skip states 1 and 2 (a server per query)")
+    ap.add_argument("--genes", type=int, default=4, help="gene pages per size band")
     args = ap.parse_args()
 
     names = list(QUERIES)
@@ -247,6 +355,8 @@ def main() -> int:
             t.join()
         result["states"]["four concurrent clients"] = _stats(concurrent)
         result["memory_mb"] = s.memory()
+        result["selections_and_pages"] = selections_and_pages(s, args.repeats, args.genes)
+        result["memory_mb_after_pages"] = s.memory()
         # §8: every column loaded, beside the queries cached above
         every = [c["id"] for c in s.client.get(f"{s.base}/columns").json()["columns"]]
         for i in range(0, len(every), 200):
@@ -260,8 +370,11 @@ def main() -> int:
     print()
     for state, st in result["states"].items():
         print(f"{state:32s} p50 {st['p50']:8.1f} ms   p95 {st['p95']:8.1f} ms   (n={st['n']})")
-    print(f"server memory: {result['memory_mb']}; with all {result['n_columns']} columns: "
-          f"{result['memory_mb_every_column']}")
+    for name, st in result["selections_and_pages"].items():
+        if isinstance(st, dict):
+            print(f"{name:32s} p50 {st['p50']:8.1f} ms   p95 {st['p95']:8.1f} ms   (n={st['n']})")
+    print(f"server memory: {result['memory_mb']}; after pages {result['memory_mb_after_pages']}; "
+          f"with all {result['n_columns']} columns: {result['memory_mb_every_column']}")
     if args.out:
         args.out.write_text(json.dumps(result, indent=2))
     return 0

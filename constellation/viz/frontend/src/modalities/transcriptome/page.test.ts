@@ -98,9 +98,9 @@ describe('the page’s tables', () => {
     expect(cov[0]).toBe(data.rows.filter((r) => r.aligned && r.spanLo === 0).length);
     expect(cov[239]).toBe(data.rows.filter((r) => r.aligned && r.spanHi === 240).length);
     expect(Math.max(...cov)).toBeLessThanOrEqual(8);
-    expect(describePage(pageMeta())).toBe('9 clusters aligned to cluster 0 · 1 not aligned (listed below)');
+    expect(describePage(pageMeta())).toBe("9 clusters on cluster 0's frame: 8 aligned, 1 not (listed below)");
     expect(describePage({ ...pageMeta(), n_source: 3000, n_members: 1000, left_out: 2000, n_unaligned: 0 })).toBe(
-      '1,000 clusters aligned to cluster 0 · the 1,000 deepest of 3,000 (2,000 left out)',
+      "1,000 clusters on cluster 0's frame: all aligned · the 1,000 deepest of 3,000 (2,000 left out)",
     );
   });
 });
@@ -140,7 +140,7 @@ describe('PageView', () => {
     expect(v.order).toHaveLength(8);
     expect(host.querySelector('.tx-title')!.textContent).toBe('Page · frame cluster 0 · selection s1');
     const note = host.querySelector('.tx-page-note')!.textContent!;
-    expect(note).toContain('9 clusters aligned to cluster 0');
+    expect(note).toContain("9 clusters on cluster 0's frame: 8 aligned, 1 not");
     expect(note).toContain('its own pairwise alignment');
     expect(host.querySelectorAll('.tx-page-unaligned-row')).toHaveLength(1);
     expect(host.querySelector('.tx-page-unaligned-row')!.textContent).toContain('#7');

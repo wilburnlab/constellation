@@ -176,14 +176,18 @@ export function pageCoverage(data: PageData): Int32Array {
 
 /** The page's frame and source, in words. */
 export function describePage(meta: PageMeta): string {
+  const n = meta.n_members;
+  const aligned = n - meta.n_unaligned;
   const parts = [
-    `${meta.n_members.toLocaleString('en-US')} cluster${meta.n_members === 1 ? '' : 's'} aligned to cluster ${meta.frame}`,
+    `${n.toLocaleString('en-US')} cluster${n === 1 ? '' : 's'} on cluster ${meta.frame}'s frame: ` +
+      (meta.n_unaligned > 0
+        ? `${aligned.toLocaleString('en-US')} aligned, ${meta.n_unaligned.toLocaleString('en-US')} not (listed below)`
+        : 'all aligned'),
   ];
   if (meta.left_out > 0) {
     parts.push(
-      `the ${meta.n_members.toLocaleString('en-US')} deepest of ${meta.n_source.toLocaleString('en-US')} (${meta.left_out.toLocaleString('en-US')} left out)`,
+      `the ${n.toLocaleString('en-US')} deepest of ${meta.n_source.toLocaleString('en-US')} (${meta.left_out.toLocaleString('en-US')} left out)`,
     );
   }
-  if (meta.n_unaligned > 0) parts.push(`${meta.n_unaligned} not aligned (listed below)`);
   return parts.join(' · ');
 }

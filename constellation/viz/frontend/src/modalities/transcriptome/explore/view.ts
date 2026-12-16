@@ -249,12 +249,28 @@ export async function restoreView(
     }
   }
   const presentation = view.presentation ?? {};
+  // An encoding by a column this revision does not have is left out too.
+  const here = new Set(cat.columns.map((c) => c.id));
+  for (const name of Object.keys(fitted.query.groupings ?? {})) {
+    for (const p of ['id', 'size', 'reads']) here.add(`query.grouping.${name}.${p}`);
+  }
+  const encodings: Encodings = {
+    colour: presentation.encodings?.colour ?? null,
+    label: presentation.encodings?.label ?? null,
+  };
+  for (const k of ['colour', 'label'] as const) {
+    const c = encodings[k];
+    if (c && !here.has(c)) {
+      report.push(`left out: the ${k} by ${c}`);
+      encodings[k] = null;
+    }
+  }
   const state = new ExploreState({
     revision: cat.revision,
     population: cat.population,
     query: fitted.query,
     selections,
-    encodings: presentation.encodings ?? { colour: null, label: null },
+    encodings,
     focus: samePopulation && d.focus ? d.focus.cluster_id : null,
   });
   for (const v of presentation.pins ?? []) if (typeof v === 'string') state.pin(v);

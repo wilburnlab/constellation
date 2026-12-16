@@ -899,6 +899,126 @@ The same run then made two queries. The list shows 282,535 clusters, with the ge
   - `view.test.ts` (3 new): the page and pins saved, reopened, not opened on other clusters;
   - the browser (3 new): the gene page opens and closes, no gene page without the layer, and a view keeps its page.
 
+### P9's report (2026-12-15)
+
+Everything below is on em_261116 (revision `20261213T041850Z-d92d43ea`, 1,672,894 clusters, 282,535 of at least two reads), on this workstation. The scripts are `scripts/bench-explore.py` (the P0 workload, now with groupings, selections and pages), `scripts/bench-explore-representation.py`, `scripts/survey-explore-groupings.py` and `scripts/survey-explore-pages.py`.
+
+**The budgets of §8** (`bench-explore.py --repeats 5 --genes 4`, a real `viz transcriptome` server over HTTP; ms, p95 unless stated):
+
+| What | Budget | Run 1 | Run 2 | |
+|---|---|---|---|---|
+| a list window, warm columns, uncached | ≤ 400 | 220 | 233 | met (the p95 over every uncached query, groupings included, is 400 and 418) |
+| the same, cached permutation | ≤ 60 | 6 | 8 | met |
+| warm process, cold columns | ≤ 2,000 at 5 cold feature columns | 1,868 | 2,324 | met at the budget's definition; the workload's queries load about 15, as at gate 2 (2,439) |
+| a grouping of `same_gene` + `protein_homology`, uncached | ≤ 1,500 | 400 | 418 | met (`same_protein` induced: 479 and 559) |
+| a page of 100–300 members | ≤ 1,000 at 200 | 318 | 213 | met |
+| a new 1,000-member instance | ≤ 2,500 | 1,486 | 1,647 | met |
+| four concurrent clients, warm, uncached | ≤ 2× one client's p95 | 765 (≤ 799) | 1,045 (≤ 837) | met once, missed once by 25 % |
+| Explore's held objects, every column and the workload's cached queries | ≤ 4 GB | | | met: 4,087 MB of 4,096 (below) |
+| the process beyond them | about 0.8 GB | | | 0.96 GB after the fix below (1.76 GB before) |
+| client-visible latency, a list window | ≤ 600 | | | met: 66–134 ms warm (below) |
+
+The two runs are of the final code, the second after the memory fix, on an idle machine. A run between them, on a busy one (its cold-process p95 7.3 s against 2.5 and 3.1 s), is not used. Other figures of the runs:
+- a cold process: p95 2.5 and 3.1 s (no budget);
+- a snapshot of `n_reads >= 2` (282,535 clusters): p95 122 and 173 ms;
+- pages of 300–1,000 members: p95 900 and 607 ms.
+
+**The concurrent miss.** Four clients' median is 80–99 ms; the tail is the heavy computations (groupings and group tables) queueing for the two heavy slots, and numpy sharing the GIL, as at gate 2 (P4). One run met the budget and one did not, so it sits at its edge. Nothing was changed for it: more heavy slots would trade the tail for memory, the budget's purpose. The budget stands, and the miss is recorded here.
+
+**Memory, and what was done about it.** The budget counts what Explore holds; the process is that plus what it is made of. Measured in-process through the app (the bench's queries, each in 16 variants, a snapshot, a page, then every column):
+
+| Stage | Explore holds | Resident |
+|---|---|---|
+| the session open, nothing read | 0 | 650 MB |
+| the index pinned | 394 MB | 1,192 MB |
+| the 22 queries, then 16 variants of each | 3,354 MB | 4,743 MB |
+| a snapshot and a 1,000-member page | 3,356 MB | 4,953 MB |
+| every column (157) | 4,087 MB (the budget is 4,096) | 5,051 MB |
+
+- **Before the fix the last line was 5,843 MB**, 1.76 GB over what Explore held. Evicted entries had been freed, but glibc kept their pages: numpy's arrays come from its heap, not Arrow's pool, so releasing the pool after a column read (P4) did not cover them. `malloc_trim` gave back 690 MB.
+- **The fix.** The budget gives memory back (`budget.give_back`: Arrow's pool, then glibc's `malloc_trim` where the C library is glibc) when a request ends, once evictions have let go of `TRIM_AFTER` (256 MiB) since the last time. It ran twice in the workload above, 23 ms and 2 ms.
+- **Now the process is 0.96 GB over Explore's objects**, against §8's "about 0.8 GB". 0.65 GB of it is the process before any data is read (the interpreter, PyTorch, Arrow, the server), and about 0.2 GB is the revision's FASTA index, which pages keep outside the budget (`atlas.group`, two revisions). The budget line is met for Explore's objects; the process line is missed by about 0.15 GB, and the FASTA index is why. Counting the index in the budget would need the sequencing module to report to the viz layer, so it is left as it is, and said here.
+
+**The feature table** (`bench-explore-representation.py`):
+- Its 43 string columns take 825 MB plain and 301 MB as held. Held and plain give identical rows on 2,108 checks.
+- Every feature column loaded into a fresh process: 803 MB of features and 356 MB of index, 2,000 MB resident (2,156 MB peak). Four concurrent queries over every cluster take 0.14–0.20 s.
+- So P0's figures stand.
+
+**Groupings** (`survey-explore-groupings.py`, scope `n_reads >= 2`; sizes of the groups of two or more):
+
+| Grouping | Mode | Groups | Of ≥ 2 | Median | p90 | p99 | Largest (its deepest) | ms |
+|---|---|---|---|---|---|---|---|---|
+| `contained` | restrict | 111,056 | 21,615 | 3 | 13 | 44 | 62,187 (1172) | 2,479 |
+| `contained` | induced | 134,603 | 23,884 | 3 | 13 | 46 | 24,467 (1172) | 292 |
+| `equivalent` | restrict | 226,162 | 20,217 | 2 | 6 | 22 | 275 (141411) | 559 |
+| `equivalent` | induced | 228,323 | 20,021 | 2 | 6 | 21 | 275 (141411) | 226 |
+| `same_gene` | either | 72,210 | 16,146 | 7 | 32 | 93 | 1,098 (1857) | 200–262 |
+| `shared_reads` | restrict | 83,249 | 28,564 | 3 | 16 | 58 | 26,631 (1172) | 417 |
+| `shared_reads` | induced | 87,010 | 28,300 | 3 | 15 | 58 | 25,752 (1172) | 309 |
+| `same_protein` | either | 195,555 | 28,318 | 3 | 7 | 24 | 199 (11510) | 225–254 |
+| `protein_homology` | either | 207,997 | 18,882 | 2 | 8 | 36 | 1,314 (1430) | 245–363 |
+| the protein family (`same_gene` + `protein_homology` + `same_protein`) | either | 47,734 | 14,484 | 5 | 27 | 99 | 81,819 (1172) | 217–225 |
+
+- **The modes differ only where a layer reaches below the scope.** `same_gene`, `same_protein` and `protein_homology` were built on clusters of at least two reads, so restricting and inducing give the same groups. `contained`, `equivalent` and `shared_reads` have edges through clusters of one read, which `restrict` follows and `induced` does not: `contained`'s largest group is 62,187 clusters restricted and 24,467 induced.
+- **Three groupings are hairballs** around cluster 1172 (Prm2, 50,149 reads): `contained` (24,467–62,187), `shared_reads` (25,752–26,631) and the protein family (81,819). The family's largest is made by `same_gene`: on their own, the protein layers' largest is 2,124 (PR3a's report). §10 named this risk. A group list shows such a group as one row, and a page of it holds its 1,000 deepest, so nothing breaks; but the grouping says little there. Edge filters or `mergeable` only are the user's tools.
+- Every grouping takes under 0.6 s, except `contained` restricted (2.5 s, 4.8M edges).
+
+**Pages of every gene** (`survey-explore-pages.py`: the 16,146 genes of `same_gene` with at least two clusters in scope, each snapshotted and paged on its deepest cluster):
+
+| Clusters in the gene | Genes | Members | Aligned | p50 / p95 ms |
+|---|---|---|---|---|
+| 2–4 | 5,233 | 14,691 | 84.6 % | 24 / 29 |
+| 5–19 | 7,694 | 76,475 | 79.8 % | 27 / 39 |
+| 20–99 | 3,083 | 113,654 | 83.6 % | 42 / 85 |
+| 100–299 | 130 | 18,237 | 91.4 % | 113 / 234 |
+| 300–1,098 | 6 | 3,316 | 93.5 % | 294 / 1,138 |
+| all | 16,146 | 226,373 | 83.2 % | 26 / 57 |
+
+- 6,884 genes have every member aligned. One gene (1857, *Gm26917*, 1,098 clusters) is past the cap: its page holds 1,000.
+- The members not aligned are 30,054 placed on less than half the shorter sequence and 8,050 with no alignment to the frame. None failed to be read.
+
+**The genes with the most unaligned members, looked at by hand.** Of the 25, each was a gene whose deepest cluster is a short part of a long transcript: *Lpin1*'s frame is 971 nt among members up to 5.4 kb, *Sycp2*'s 1,003 nt, *Nipbl*'s 2.1 kb. Its members from elsewhere in the gene do not overlap it, and the placement guard refuses them, as it should: a pairwise row cannot show where two sequences that do not overlap sit on the gene. Framing the same members another way, by `align_group`:
+
+Across all 16,146 genes (each framed three ways on the same members, at most 1,000):
+
+| Frame | Members aligned | Genes with every member aligned |
+|---|---|---|
+| the deepest (the default) | 188,269 of 226,373 (83.2 %) | 6,884 |
+| the longest | 174,534 (77.1 %) | 6,986 |
+| the longest of at least 10 reads | 188,624 (83.3 %) | 6,964 |
+| the best of the three, gene by gene | 198,965 (87.9 %) | |
+
+So no other default is better. The longest is better in 2,818 genes and worse in 3,183: a long cluster of few reads is often a read-through or a chimera (*Gm26917*'s longest is 14,962 nt, of 3 reads). For a few genes:
+
+| Gene | Members | On its deepest | On its longest | The unaligned, framed on their own deepest |
+|---|---|---|---|---|
+| *Lpin1* | 69 | 6 | 67 | 53 of 63 |
+| *Eif4e* | 184 | 96 | 160 | 77 of 88 |
+| *Sycp2* | 77 | 19 | 62 | 25 of 58 |
+| *Nipbl* | 133 | 63 | 53 | 17 of 70 |
+| *Setx* | 84 | 25 | 38 | 21 of 59 |
+| *Gm26917* | 1,098 | 856 of 1,000 | 755 (a 14,962 nt cluster of 3 reads) | 100 of 159 |
+
+- Where the longest member spans the gene (*Lpin1*, *Eif4e*, *Sycp2*), it frames most of the gene. Where the fragments tile a gene longer than any member (*Nipbl*, *Setx*), no one frame holds them; that is what a genome frame (PR3b) is for.
+- *Eif4e*'s unaligned members fall in two length classes (about 670 and 1,665 nt) that align to each other: another 3′ end, read as another region.
+- The deepest stays the default. The frame is the user's to change: *Page of its gene* frames on the cluster it is opened from, so a page of a long gene is opened from its long member. A control to reframe an open page is a small later step, if wanted.
+
+**The saved view's lifecycle** (on copies of the atlas under a work directory, the original only read; a sessions home of its own):
+1. **Saved:** a filter naming a selection (`index.n_reads >= 5 and in set deep`), the grouping `fam` (`same_gene` + `protein_homology`) with its size as a column, two selections (*tubs*, 2,219 ids in the TOML; *deep*, 282,535 in a sidecar), the open cluster 1172, and the page of its gene (480 members, 473 aligned), with the colour and label encodings.
+2. **Reopened after a server restart:** nothing damaged, both selections held again (the sidecar's 282,535 ids), the query giving its 126,131 rows, the same page instance.
+3. **An annotation-only revision published since** (`derive_atlas` over the copy; the eggNOG sets and the `protein_homology` layer dropped). On the same atlas the view's revision is still there, so it reopens exactly on it, as §3.1 says, with nothing to report.
+4. **On a copy that holds only the new revision**, the restored view in headless Chrome reported: `revision 20261213 is not available: opened on 20261216`, `stage annotation differs (85bed403 → 3a53d2c5)`, `left out: grouping fam (no layer protein_homology here)`, `left out: column feature.annotation.eggnog.name__preferred_name`, `left out: column query.grouping.fam.size`, `left out: the label by feature.annotation.eggnog.name__preferred_name`. The list showed its 126,131 clusters, the selections and the open cluster were kept, and the page opened again on its members.
+
+**Client-visible latency** (headless Chrome over the DevTools protocol, request to first paint of the list's rows): ten filters typed one after the other on a warm server. The first took 888 ms (its columns cold); the next nine 66–134 ms, against the budget of 600. The first list after the page loads, in a cold process, took 3.1 s.
+
+**Defects found by P9 and fixed:**
+- **Memory not given back** after evictions (above).
+- **A restored view kept an encoding by a column the revision lacks.** The page then offered to order by it. Now it is left out and said, with a test.
+- **The page's note said "480 clusters aligned … 7 not aligned"** for 473 of 480. It now reads "480 clusters on cluster 1172's frame: 473 aligned, 7 not".
+- **A stale bundle.** `viz/static/` is built, not tracked, and the bundle there predated P8, so a restored view did not reopen its page until it was rebuilt. Nothing in the code was wrong; the bundle is now rebuilt.
+
+**Tests:** two in `test_viz_explore_budget.py` (memory given back once enough is evicted, and not before; `give_back` runs here), one in `view.test.ts` (an encoding left out), and `page.test.ts`'s wording. Frontend: 506 tests in 37 files.
+
 ## 8. Budgets (em_261116, this workstation; p95 unless stated)
 
 | What | Budget |
@@ -913,7 +1033,7 @@ The same run then made two queries. The list shows 282,535 clusters, with the ge
 | the server's memory with every feature column loaded and 16 cached queries | Explore's held objects within the default budget (4 GB); the process about 0.8 GB more (revised at gate 2, §7) |
 | client-visible latency (request to first paint), list window | ≤ 600 ms |
 
-A budget missed is reported in P9 with what was done about it.
+A budget missed is reported in P9 with what was done about it. Measured: P9's report (§7).
 
 ## 9. P9: what is reported on em_261116
 
@@ -922,6 +1042,8 @@ A budget missed is reported in P9 with what was done about it.
 - Groupings: for each layer and the protein-family union, in both scope modes on one representative scope, the number of groups, the size distribution and the largest.
 - Pages: for the 16,146 genes with ≥ 2 clusters, how many members align to their deepest cluster, the time per instance, and the genes with the most unaligned members, looked at by hand.
 - A saved view of a filter, a grouping, two selections (one in a sidecar) and an open page, reopened after a server restart; then reopened on an annotation-only revision published since.
+
+All reported in P9's report (§7).
 
 ## 10. Risks
 

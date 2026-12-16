@@ -243,6 +243,15 @@ describe('restoreView', () => {
     ]);
   });
 
+  it('leaves out an encoding by a column this atlas does not have, and says so', async () => {
+    const { client } = setup();
+    const view = saved();
+    view.presentation = { ...view.presentation, encodings: { colour: 'feature.gone.score', label: GENE } };
+    const r = await restoreView(client, view);
+    expect(r.state.get().encodings).toEqual({ colour: null, label: GENE });
+    expect(r.report).toEqual(['left out: the colour by feature.gone.score']);
+  });
+
   it('names the selections it could not restore: a damaged sidecar, a handle the server let go', async () => {
     const { client } = setup();
     const view = saved({ query: { ...DEFAULT_QUERY } }, false);

@@ -15,10 +15,16 @@ grouping, a page) is an entry of one byte-bounded LRU, with its size.
   once; others wait for a slot.
 - A computation takes a :class:`Cancel` token and stops at its next stage
   boundary once its request is gone (:class:`Cancelled`).
+- Once evictions have let go of :data:`TRIM_AFTER` bytes, the memory is
+  given back to the system when the next request ends (:func:`give_back`).
+  Otherwise the allocators keep it: on em_261116, 0.7 GB above what the
+  budget held (P9).
 """
 
 from __future__ import annotations
 
+import ctypes
+import ctypes.util
 import threading
 from collections import OrderedDict
 from collections.abc import Callable, Hashable, Iterator
@@ -30,6 +36,28 @@ from typing import Any
 DEFAULT_BYTES = 4 * 1024**3
 #: Heavy computations at once.
 DEFAULT_HEAVY = 2
+#: Bytes evicted after which the memory is given back (:func:`give_back`).
+TRIM_AFTER = 256 * 1024**2
+
+_libc = None
+
+
+def give_back() -> None:
+    """Return freed memory to the system: Arrow's pool, then glibc's heap
+    (numpy's arrays), where the C library is glibc. Neither frees anything
+    still referenced."""
+    global _libc
+    import pyarrow as pa
+
+    pa.default_memory_pool().release_unused()
+    if _libc is None:
+        try:
+            lib = ctypes.CDLL(ctypes.util.find_library("c") or "libc.so.6")
+            _libc = lib if hasattr(lib, "malloc_trim") else False
+        except OSError:
+            _libc = False
+    if _libc:
+        _libc.malloc_trim(0)
 
 
 _UNITS = {"": 1, "B": 1, "K": 1024, "KB": 1024, "M": 1024**2, "MB": 1024**2,
@@ -148,6 +176,10 @@ class MemoryBudget:
         self._inside = threading.local()
         #: computations run, by key, for the tests
         self.computed: dict[Hashable, int] = {}
+        #: bytes evicted since memory was last given back
+        self._evicted = 0
+        #: times memory was given back, for the tests
+        self.given_back = 0
 
     # ── what is held ─────────────────────────────────────────────────
 
@@ -194,7 +226,7 @@ class MemoryBudget:
         superseded), pinned ones included, unless leased."""
         with self._lock:
             for k in [k for k, e in self._entries.items() if predicate(k) and not e.leases]:
-                del self._entries[k]
+                self._evicted += self._entries.pop(k).size
 
     # ── admitting ────────────────────────────────────────────────────
 
@@ -210,6 +242,7 @@ class MemoryBudget:
                 continue
             del self._entries[k]
             total -= e.size
+            self._evicted += e.size
             if total + need <= self.limit:
                 return True
         return total + need <= self.limit
@@ -332,6 +365,12 @@ class MemoryBudget:
                 if e is not None and e.leases > 0:
                     e.leases -= 1
             self._evict(0)
+            trim = self._evicted >= TRIM_AFTER
+            if trim:
+                self._evicted = 0
+                self.given_back += 1
+        if trim:  # outside the lock: the request's own objects are gone by now
+            give_back()
 
     @contextmanager
     def lease(self) -> Iterator[Lease]:

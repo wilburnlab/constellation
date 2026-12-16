@@ -198,3 +198,29 @@ def test_a_heavy_computation_needing_another_holds_one_slot():
     for t in threads:
         t.join(5)
     assert sorted(done) == [0, 1]
+
+
+def test_memory_is_given_back_once_enough_is_evicted(monkeypatch):
+    import constellation.viz.explore.budget as B
+
+    calls = []
+    monkeypatch.setattr(B, "give_back", lambda: calls.append(1))
+    monkeypatch.setattr(B, "TRIM_AFTER", 100)
+    b = MemoryBudget(100)
+    for k in "abc":  # a evicted (60) when b came, b when c came: 120
+        with b.lease() as lease:
+            _get(b, k, 60, lease)
+        if k == "b":
+            assert calls == [] and b.given_back == 0  # 60 evicted: not yet
+    assert calls == [1] and b.given_back == 1
+    b.drop(lambda k: True)  # c, 60: under the threshold again
+    with b.lease():
+        pass
+    assert calls == [1]
+
+
+def test_give_back_runs_here():
+    from constellation.viz.explore.budget import give_back
+
+    give_back()  # Arrow's pool, and glibc's heap where libc is glibc
+    give_back()
