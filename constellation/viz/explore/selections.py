@@ -8,7 +8,12 @@ named by their digests, a reconciliation). It is never re-evaluated by
 itself; refreshing it is an explicit action that makes another snapshot.
 
 The digest is the handle: a selection is uploaded (or made) once and named
-by it in any number of queries. Held selections live in the process's
+by it in any number of queries. The handle names a **membership**, not
+how it was made: two operations giving the same ids (``cluster_id < 5``
+and ``cluster_id <= 4``, a hand selection equal to a query's) share one
+held entry, which keeps no provenance, and each operation's answer carries
+its own; the client keeps it (Codex, 2026-12-17: the second snapshot had
+taken the first's query, and would have refreshed it). Held selections live in the process's
 byte-bounded budget like anything else Explore derives, keyed
 ``("selection", digest)``; one evicted is answered with
 :class:`SelectionUnknown` (409), and the client, which keeps every
@@ -171,12 +176,18 @@ def key(digest: str) -> tuple:
 
 
 def hold(budget: MemoryBudget, sel: Selection) -> Selection:
-    """Keep ``sel`` (evictable); the one already held under its digest."""
-    return budget.put(key(sel.digest), sel, sel.nbytes, what=f"selection {sel.digest}")
+    """Keep ``sel``'s membership (evictable; the ids already held under its
+    digest are reused) and return ``sel`` with its own provenance."""
+    from dataclasses import replace
+
+    bare = replace(sel, provenance={})
+    got = budget.put(key(sel.digest), bare, sel.nbytes, what=f"selection {sel.digest}")
+    return replace(got, provenance=dict(sel.provenance))
 
 
 def held(budget: MemoryBudget, digest: str, lease: Lease, *, field: str = "") -> Selection:
-    """The selection ``digest`` names, held by ``lease``."""
+    """The membership ``digest`` names, held by ``lease`` (no provenance:
+    that is each operation's)."""
     if not isinstance(digest, str) or not DIGEST.fullmatch(digest):
         raise SelectionError(f"{digest!r} is no selection handle (32 hex digits)", field)
     got = budget.acquire(key(digest), lease)

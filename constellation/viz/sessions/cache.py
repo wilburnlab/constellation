@@ -86,6 +86,8 @@ import os
 import re
 import secrets
 import tomllib
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -593,6 +595,24 @@ def _format_toml_value(value: Any) -> str:
         return "[" + ", ".join(_format_toml_value(v) for v in value) + "]"
     # Fallback: stringify and quote — keeps the writer from ever raising.
     return f'"{_toml_escape(str(value))}"'
+
+
+@contextmanager
+def reading(slug: str, *, root: Path | None = None) -> Iterator[None]:
+    """Hold ``slug``'s lock shared while one generation is read whole: its
+    TOML and the sidecars it names. A writer publishes and sweeps under the
+    same lock exclusively, so an overwrite never removes a sidecar a reader
+    is about to open (Codex, 2026-12-17: an intact selection was reported
+    damaged). Nothing is created for a slug with no file."""
+    from constellation.core.locks import file_lock
+
+    if root is None:
+        root = cache_root()
+    if not (root / f"{slug}.toml").exists():
+        yield
+        return
+    with file_lock(root / ".locks" / f"{slug}.lock", shared=True):
+        yield
 
 
 def read_saved(slug: str, *, root: Path | None = None) -> SavedSession:

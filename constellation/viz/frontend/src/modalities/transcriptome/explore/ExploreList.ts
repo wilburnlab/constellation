@@ -217,6 +217,8 @@ export class ExploreList {
     const all = [...cat.columns];
     for (const name of Object.keys(this.opts.state.get().query.groupings)) all.push(...groupingColumns(name));
     this.columns = new Map(all.map((c) => [c.id, c]));
+    const columns = this.columns;
+    this.opts.state.setAggregatable((id) => !!columns.get(id)?.reducer);
     const withQuery: Catalogue = { ...cat, columns: all };
     this.picker.set(withQuery, [...this.opts.state.get().query.columns]);
     const sels = [...this.opts.state.get().selections.keys()];

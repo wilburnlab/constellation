@@ -236,6 +236,7 @@ def build_store_payloads(tmp_path: Path) -> dict[str, bytes]:
         json.dumps(plain, indent=1, sort_keys=True) + "\n"
     ).encode()
     out.update(build_page_payloads(tmp_path / "page"))
+    out.update(build_neighbours_payload(tmp_path / "neighbours"))
     return out
 
 
@@ -296,10 +297,55 @@ def build_page_payloads(tmp_path: Path) -> dict[str, bytes]:
     return out
 
 
+#: The clusters whose neighbourhoods the fixture holds: 21 sits in a
+#: directed chain (an edge in, an edge out) and an equivalence class; 19's
+#: attributes hold an id past 2^53.
+NEIGHBOUR_CLUSTERS = (21, 19)
+
+
+def build_neighbours_payload(tmp_path: Path) -> dict[str, bytes]:
+    """``neighbours.json``: what ``GET …/clusters/{id}/neighbours`` answers
+    on the synthetic atlas for :data:`NEIGHBOUR_CLUSTERS`, through the real
+    route (its revision and population replaced by fixed names)."""
+    from fastapi.testclient import TestClient
+
+    from _explore_fixtures import explore_atlas
+
+    from constellation.viz.explore.budget import BUDGET
+    from constellation.viz.modalities.transcriptome import cache
+    from constellation.viz.server.app import create_app
+    from constellation.viz.server.session import derive_source_id
+
+    built = explore_atlas(tmp_path)
+    cache.clear_all()
+    BUDGET.clear()
+    client = TestClient(create_app({}))
+    r = client.post("/api/sessions/open", json={
+        "modality": "transcriptome", "sources": [{"path": str(built.atlas_dir), "kind": "atlas"}],
+    })
+    r.raise_for_status()
+    sid = r.json()["session_id"]
+    base = (f"/api/transcriptome/sessions/{sid}/runs/"
+            f"{derive_source_id(built.atlas_dir.resolve(), 'atlas')}")
+    out = {}
+    for cid in NEIGHBOUR_CLUSTERS:
+        r = client.get(f"{base}/clusters/{cid}/neighbours")
+        r.raise_for_status()
+        got = r.json()
+        got["revision"] = REVISION
+        got["population"] = "fixture"
+        out[str(cid)] = got
+    BUDGET.clear()
+    cache.clear_all()
+    return {"neighbours.json": (json.dumps(out, indent=1, sort_keys=True) + "\n").encode()}
+
+
 __all__ = [
     "CLUSTER",
     "REVISION",
     "TX_FIXTURE_DIR",
+    "NEIGHBOUR_CLUSTERS",
+    "build_neighbours_payload",
     "build_page_payloads",
     "build_store_payloads",
     "page_family",

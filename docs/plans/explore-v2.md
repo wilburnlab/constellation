@@ -1,6 +1,6 @@
 # PR4: Explore v2
 
-**Status:** detailed plan, revision 2 (2026-12-14), for the PI's approval. On `feat/explore-v2` from `main` at `696c014` (PR3a merged as #126). Revision 1 (2026-12-13) was reviewed by Codex the same day; its seven P1, twelve P2 and six P3 findings are answered here (§12), its code-level claims checked first. PR4 of [transcriptome-atlas.md](transcriptome-atlas.md) §9, which keeps the summary, the decisions and the status. It depends on PR2 (merged). Its genome-frame pages depend on PR3b, which has not started, so they are left out (§2). P0 is a decision gate (§7). Questions for the PI are in §11.
+**Status:** detailed plan, revision 2 (2026-12-14), for the PI's approval. On `feat/explore-v2` from `main` at `696c014` (PR3a merged as #126). Revision 1 (2026-12-13) was reviewed by Codex the same day; its seven P1, twelve P2 and six P3 findings are answered here (§12), its code-level claims checked first. PR4 of [transcriptome-atlas.md](transcriptome-atlas.md) §9, which keeps the summary, the decisions and the status. It depends on PR2 (merged). Its genome-frame pages depend on PR3b, which has not started, so they are left out (§2). P0 is a decision gate (§7). Questions for the PI are in §11. The implementation's review (Codex, 2026-12-17) and its fixes are in §13.
 
 **What it adds:**
 - sample metadata: a typed table in the atlas's sample bundle (D8);
@@ -1106,3 +1106,23 @@ Each finding was checked before it was answered. The code facts are in §1:
 | P3-5. The bus as linking alone | One state owner with versioned snapshots; the bus announces; stale responses dropped by query identity (§3.10) |
 | P3-6. The atlas plan's ordering statements | Reconciled there: PR3a ran before PR3b, PR4 goes before PR3b, and genome-frame pages wait for PR3b; the 2026-12-11 order is marked as superseded where it stands |
 | §4.4. Request-path performance | P0's combined workload in five states, p50 and p95, with the budgets of §8 confirmed there |
+
+## 13. The implementation's review (Codex, 2026-12-17)
+
+A review of the whole branch against `main` (`9656a8b`) found nine defects: five it had found once before and four new. Each was reproduced first. Each is fixed with a test that fails on `9656a8b` and passes on the fix; the failures were run on `9656a8b`'s own modules.
+
+| Finding | Fix | Test |
+|---|---|---|
+| P1. Two heavy computations holding both slots waited on a computation a third request had claimed before it waited for a slot: a deadlock. It extends to light computations that need heavy ones (an adjacency needing its layer) | A request takes its slot before it claims a computation. A thread already making something never waits for a slot, since others may be waiting on what it makes (`budget.py`, §3.3.2) | `test_viz_explore_budget.py`: both orders, under barriers with a deadline; the waiting request claims nothing |
+| P1. A snapshot whose ids equal a held selection's took that selection's provenance, so it would refresh another query | The held entry is the membership, with no provenance. Each operation's answer carries its own (`selections.hold`) | `test_viz_explore_selections.py`: equal ids by `< 5` and `<= 4` in both orders, a hand selection, an operation and refreshes |
+| P2. A snapshot ordered by an aggregate could not be refreshed (422) | A snapshot records only what decides its rows: filter, groupings, selections, and the grouping by with a group's key (`query.membership`). Refresh reads a provenance through the same function, so ones recorded before refresh too | `test_viz_explore_selections.py`: an aggregate-ordered snapshot, and its provenance in the old form |
+| P2. A restored grouping kept a scope naming a selection not restored | Restoration settles its query with the server: a new route, `POST …/query/check`, resolves a query and computes nothing. Whatever part it refuses is left out by the field it names, with what depends on it, and said (`view.settleQuery`) | `view.test.ts`: a damaged selection and one of other clusters |
+| P2. A restored filter could name a grouping or a column the revision lacks | The same settling | `view.test.ts`: a filter on a grouping left out and on a missing feature column. Every restored query is sent to the check route |
+| P2. Taking a column off a grouped list kept a group order by it (422) | The state keeps a group order to the group fields and the columns it aggregates, as the server resolves it (`state.fitGroupSort`), on every change | `explore.test.ts`: the column taken off, the request accepted by the check route |
+| P2. A saved-view read could load the sidecars of a generation an overwrite had just swept | A read holds the slug's lock shared over the TOML and its sidecars (`cache.reading`). The layout PATCH rewrites only the generation it read (409 otherwise) | `test_viz_explore_views.py`: a read paused between the TOML and its sidecars while an overwrite waits; a PATCH racing an overwrite |
+| P2. The neighbours renderer read the route's list of layers as an object by name | One wire: a list of layer records. The client's type and renderer follow it, and the test reads the route's own answer (`__fixtures__/data/neighbours.json`, built through the route and held by the drift test) | `explore.test.ts` on the fixture |
+| P3. One non-ASCII FASTA name made every lookup fail | Names are compared as UTF-8 bytes on both sides (`core.io.faidx`) | `test_core_io_faidx.py`: mixed names, single and batch, missing |
+
+Behind three of them is one pattern: each path that changed a query had its own idea of a valid query. There are now two judges, and nothing else decides:
+- the server's resolver decides what a query may hold (directly, or through `/query/check`);
+- `query.membership` decides what a snapshot records.

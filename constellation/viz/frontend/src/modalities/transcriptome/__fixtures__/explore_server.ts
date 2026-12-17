@@ -222,6 +222,41 @@ export class ExploreServer {
     return arrow(cols, 'constellation.query', metaOf(body.group_by ? 'members' : 'rows', idx.length), headers(idx.length));
   }
 
+  /** `/query/check`: the resolver's refusals the tests need, each naming
+   *  its field as the server does (a name this revision has not, in the
+   *  columns, sorts, grouping by, group order, filter or a grouping). */
+  private check(body: Body): Response {
+    const no = (field: string, error: string) => refusal(422, { error, field });
+    const cols = new Map(COLUMNS.map((c) => [c.id, c]));
+    const known = new Set(cols.keys());
+    const sels = new Set(Object.keys(body.selections ?? {}));
+    const setsIn = (text: string) => [...text.matchAll(/in set (\w+)/g)].map((m) => m[1]);
+    const namesIn = (text: string) => [...text.matchAll(/\b(?:index|feature|query)\.[\w.]+/g)].map((m) => m[0]);
+    for (const [name, def] of Object.entries((body.groupings ?? {}) as Record<string, { layers: Array<string | { name: string }>; scope?: string }>)) {
+      for (const l of def.layers) {
+        const layer = typeof l === 'string' ? l : l.name;
+        if (!this.layers.includes(layer)) return no(`groupings.${name}.layers`, `this revision has no layer '${layer}'`);
+      }
+      for (const s of setsIn(def.scope ?? '')) if (!sels.has(s)) return no(`groupings.${name}.scope`, `no selection ${s}`);
+      for (const n of namesIn(def.scope ?? '')) if (!known.has(n)) return no(`groupings.${name}.scope`, `no column ${n}`);
+      for (const p of ['id', 'size', 'reads']) known.add(`query.grouping.${name}.${p}`);
+    }
+    const columns = (body.columns ?? []) as string[];
+    for (const [i, c] of columns.entries()) if (!known.has(c)) return no(`columns[${i}]`, `no column ${c}`);
+    const filter = String(body.filter ?? '');
+    for (const s of setsIn(filter)) if (!sels.has(s)) return no('filter', `no selection ${s}`);
+    for (const n of namesIn(filter)) if (!known.has(n)) return no('filter', `no column ${n}`);
+    for (const [i, [c]] of ((body.sort ?? []) as string[][]).entries()) if (!known.has(c)) return no(`sort[${i}]`, `no column ${c}`);
+    if (body.group_by && !known.has(body.group_by)) return no('group_by', `no column ${body.group_by}`);
+    for (const [i, [c]] of ((body.group_sort ?? []) as string[][]).entries()) {
+      if (['key', 'size', 'reads'].includes(c)) continue;
+      if (!columns.includes(c) || c === body.group_by || !cols.get(c)?.reducer) {
+        return no(`group_sort[${i}]`, `${c} is no aggregate of this query's groups`);
+      }
+    }
+    return new Response(JSON.stringify({ query: body, revision: this.revision, population: this.population }), { status: 200 });
+  }
+
   private selection(ids: number[], provenance: unknown, extra: Record<string, unknown> = {}): Response {
     const digest = this.keep(ids);
     const meta = { selection: digest, population: this.population, count: ids.length, provenance, revision: this.revision, ...extra };
@@ -257,6 +292,7 @@ export class ExploreServer {
       return this.selection(ids, { kind: 'held' });
     }
     if (path === '/query') return this.query(body!);
+    if (path === '/query/check') return this.check(body!);
     if (path === '/selections' && method === 'POST') {
       const t = tableFromIPC(init!.body as Uint8Array);
       const ids = Array.from({ length: t.numRows }, (_, i) => Number(t.getChild('cluster_id')!.get(i)));

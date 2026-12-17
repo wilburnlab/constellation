@@ -262,6 +262,97 @@ describe('restoreView', () => {
   });
 });
 
+describe('restoreView: what is restored runs (Codex, 2026-12-17)', () => {
+  /** The restored state's query, as the list would send it, resolves. */
+  async function runs(client: ExploreClient, state: ExploreState): Promise<void> {
+    await expect(client.check(state.body({ offset: 0, limit: 10 }))).resolves.toBeTruthy();
+  }
+
+  const withQuery = (query: Partial<SavedView['durable']['query']>, selections?: SavedView['durable']['selections']) =>
+    saved({ query: { ...DEFAULT_QUERY, ...query }, ...(selections ? { selections } : {}) });
+
+  it('leaves out a grouping whose scope names a selection not restored, with what depends on it', async () => {
+    const { client } = setup();
+    const view = withQuery({
+      columns: ['index.cluster_id', 'query.grouping.g.size'],
+      filter: 'query.grouping.g.size >= 2',
+      groupings: { g: { layers: ['family'], scope: 'in set lost', mode: 'restrict' } as never },
+      group_by: 'query.grouping.g.id',
+      group_sort: [['size', 'descending']],
+    }, []);
+    const r = await restoreView(client, view, [{ name: 'lost', error: 'its sidecar fails its SHA-256' }]);
+    const q = r.state.get().query;
+    expect(q.groupings).toEqual({});
+    expect(q.group_by).toBeNull();
+    expect(q.columns).toEqual(['index.cluster_id']);
+    expect(q.filter).toBe('');
+    expect(r.report).toEqual([
+      'selection lost was not restored: its sidecar fails its SHA-256',
+      'left out: grouping g (no selection lost)',
+      'left out: column query.grouping.g.size (its grouping g was left out)',
+      'left out: grouping by query.grouping.g.id (its grouping g was left out)',
+      'left out: the filter “query.grouping.g.size >= 2” (no column query.grouping.g.size): it was cleared',
+    ]);
+    await runs(client, r.state);
+  });
+
+  it('leaves out a grouping whose scope names a selection of other clusters', async () => {
+    const { client } = setup();
+    const view = withQuery({
+      filter: '',
+      groupings: { g: { layers: ['family'], scope: 'in set mine', mode: 'restrict' } as never },
+      group_by: 'query.grouping.g.id',
+    }, [{ name: 'mine', digest: 'sel-11-13', population: 'other', revision: 'old', count: 2, provenance: { kind: 'hand' }, ids: [11, 13] }]);
+    const r = await restoreView(client, view);
+    expect(r.state.get().query.groupings).toEqual({});
+    expect(r.report).toContain('left out: grouping g (no selection mine)');
+    await runs(client, r.state);
+  });
+
+  it('clears a filter on a grouping the revision cannot make', async () => {
+    const { server, client } = setup();
+    server.layers = [];
+    const view = withQuery({
+      filter: 'query.grouping.fam.size >= 2',
+      groupings: { fam: { layers: ['family'], mode: 'restrict' } as never },
+    });
+    const r = await restoreView(client, view);
+    expect(r.state.get().query.filter).toBe('');
+    expect(r.report).toEqual([
+      'left out: grouping fam (no layer family here)',
+      'left out: the filter “query.grouping.fam.size >= 2” (no column query.grouping.fam.size): it was cleared',
+    ]);
+    await runs(client, r.state);
+  });
+
+  it('clears a filter on a feature column the revision does not have', async () => {
+    const { client } = setup();
+    const r = await restoreView(client, withQuery({ filter: 'feature.gone.score > 1' }));
+    expect(r.state.get().query.filter).toBe('');
+    expect(r.report).toEqual(['left out: the filter “feature.gone.score > 1” (no column feature.gone.score): it was cleared']);
+    await runs(client, r.state);
+  });
+
+  it('keeps a group order only by what the groups aggregate', async () => {
+    const { client } = setup();
+    const r = await restoreView(client, withQuery({
+      columns: ['index.cluster_id', 'index.n_reads'],
+      filter: '',
+      group_by: GENE,
+      group_sort: [['index.length', 'descending'], ['index.n_reads', 'ascending'], ['size', 'descending']],
+    }));
+    expect(r.state.get().query.group_sort).toEqual([['index.n_reads', 'ascending'], ['size', 'descending']]);
+    await runs(client, r.state);
+  });
+
+  it('restores everything when everything resolves, with nothing said', async () => {
+    const { client } = setup();
+    const r = await restoreView(client, saved());
+    expect(r.report).toEqual([]);
+    await runs(client, r.state);
+  });
+});
+
 describe('fitQuery', () => {
   it('keeps everything a catalogue can answer, groupings and their columns included', async () => {
     const { client } = setup();

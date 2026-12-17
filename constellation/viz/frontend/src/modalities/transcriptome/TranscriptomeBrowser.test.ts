@@ -129,6 +129,11 @@ function exploreRoute(path: string, base: string, init: RequestInit | undefined,
     bodies?.push(body);
     return queryAnswer(body, (body.revision as string) ?? revision);
   }
+  if (path === `${base}/query/check` && init?.method === 'POST') {
+    // every query here resolves (the checks themselves: explore/view.test.ts)
+    const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+    return new Response(JSON.stringify({ query: body, revision, population: POPULATION }), { status: 200 });
+  }
   if (path === `${base}/selections/query` && init?.method === 'POST') {
     const body = JSON.parse(String(init.body)) as Record<string, unknown>;
     bodies?.push({ snapshot: body });

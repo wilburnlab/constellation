@@ -11,10 +11,14 @@
 //                                   page not opened
 //
 // Whatever happens to the presentation, the report says which durable
-// inputs changed.
+// inputs changed. A restored query is settled with the server
+// (`settleQuery`): whatever part of it this revision cannot resolve (a
+// filter or a grouping's scope naming a column or selection not here, a
+// group order without its aggregate) is left out and said, so what is
+// restored runs (Codex, 2026-12-17).
 
 import { ExploreError, type ExploreClient } from './client';
-import { DEFAULT_QUERY, ExploreState, type Encodings, type LocalSelection, type QueryState } from './state';
+import { DEFAULT_QUERY, ExploreState, fitGroupSort, type Encodings, type LocalSelection, type QueryState } from './state';
 import type { Catalogue, GroupingDef, SelectionInfo, SortSpec } from './types';
 
 export const VIEW_VERSION = 1;
@@ -178,6 +182,83 @@ export function fitQuery(q: QueryState, cat: Catalogue): { query: QueryState; dr
   };
 }
 
+/** At most this many parts of a restored query are left out one by one;
+ *  past it, the default list is shown. */
+const MAX_SETTLE = 32;
+
+const groupingOf = (id: string): string | null => /^query\.grouping\.([^.]+)\./.exec(id)?.[1] ?? null;
+
+/** ``query`` as this revision resolves it: asked of the server
+ *  (`/query/check`, nothing computed) and, while it refuses, the part its
+ *  refusal names left out and said, until it resolves. The selections a
+ *  query may name are ``selections`` of ``cat``'s population. */
+export async function settleQuery(
+  client: ExploreClient,
+  cat: Catalogue,
+  query: QueryState,
+  selections: ReadonlyMap<string, LocalSelection>,
+): Promise<{ query: QueryState; dropped: string[] }> {
+  const dropped: string[] = [];
+  let q: QueryState = { ...query, groupings: { ...query.groupings }, columns: [...query.columns], sort: [...query.sort], group_sort: [...query.group_sort] };
+  const sels = new Map(selections);
+  const withoutGrouping = (name: string) => {
+    delete q.groupings[name];
+    const gone = (id: string) => groupingOf(id) === name;
+    for (const c of q.columns.filter(gone)) dropped.push(`column ${c} (its grouping ${name} was left out)`);
+    q.columns = q.columns.filter((c) => !gone(c));
+    q.sort = q.sort.filter(([c]) => !gone(c));
+    if (q.group_by && gone(q.group_by)) {
+      dropped.push(`grouping by ${q.group_by} (its grouping ${name} was left out)`);
+      q.group_by = null;
+    }
+  };
+  for (let i = 0; i <= MAX_SETTLE; i += 1) {
+    if (!q.columns.length) q.columns = [...DEFAULT_QUERY.columns];
+    q.group_sort = fitGroupSort(q, (id) => !!cat.columns.find((c) => c.id === id)?.reducer);
+    const body = new ExploreState({ revision: cat.revision, population: cat.population, query: q, selections: sels }).body({
+      offset: 0,
+      limit: 0,
+    });
+    try {
+      await client.check(body);
+      return { query: q, dropped };
+    } catch (err) {
+      if (!(err instanceof ExploreError) || err.status !== 422) throw err;
+      const field = err.refusal.field ?? '';
+      const why = err.refusal.error;
+      let m: RegExpExecArray | null;
+      if (i === MAX_SETTLE) break;
+      if (field === 'filter') {
+        dropped.push(`the filter “${q.filter}” (${why}): it was cleared`);
+        q.filter = '';
+      } else if ((m = /^groupings\.([A-Za-z_][A-Za-z0-9_]*)/.exec(field))) {
+        dropped.push(`grouping ${m[1]} (${why})`);
+        withoutGrouping(m[1]);
+      } else if ((m = /^columns\[(\d+)\]$/.exec(field))) {
+        dropped.push(`column ${q.columns[Number(m[1])]} (${why})`);
+        q.columns.splice(Number(m[1]), 1);
+      } else if ((m = /^sort\[(\d+)\]$/.exec(field))) {
+        dropped.push(`the sort by ${q.sort[Number(m[1])]?.[0]} (${why})`);
+        q.sort.splice(Number(m[1]), 1);
+        if (!q.sort.length) q.sort = [...DEFAULT_QUERY.sort];
+      } else if (field === 'group_by') {
+        dropped.push(`grouping by ${q.group_by} (${why})`);
+        q.group_by = null;
+      } else if ((m = /^group_sort\[(\d+)\]$/.exec(field))) {
+        dropped.push(`the group order by ${q.group_sort[Number(m[1])]?.[0]} (${why})`);
+        q.group_sort.splice(Number(m[1]), 1);
+      } else if ((m = /^selections\.([A-Za-z_][A-Za-z0-9_]*)/.exec(field))) {
+        dropped.push(`selection ${m[1]} (${why})`);
+        sels.delete(m[1]);
+      } else {
+        break;
+      }
+    }
+  }
+  dropped.push('the query could not be restored here: the default list is shown');
+  return { query: { ...DEFAULT_QUERY }, dropped };
+}
+
 /** Rebuild the browser's state from a saved view (the server holds its
  *  selections again when it sends it). ``damaged``: selections whose
  *  sidecars failed their checks, as the server listed them. */
@@ -248,6 +329,11 @@ export async function restoreView(
       break;
     }
   }
+  // Whatever else this revision cannot resolve (a scope, a filter naming
+  // what is not here, a group order without its aggregate), the server says.
+  const settled = await settleQuery(client, cat, fitted.query, selections);
+  fitted.query = settled.query;
+  for (const x of settled.dropped) report.push(`left out: ${x}`);
   const presentation = view.presentation ?? {};
   // An encoding by a column this revision does not have is left out too.
   const here = new Set(cat.columns.map((c) => c.id));

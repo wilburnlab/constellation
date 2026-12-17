@@ -111,6 +111,13 @@ export class ExploreClient {
     return { table, meta, total };
   }
 
+  /** Resolve ``body`` on its revision and compute nothing
+   *  (`/query/check`): its canonical form, or the refusal `/query` would
+   *  give (an {@link ExploreError} naming the field). */
+  async check(body: QueryBody, signal?: AbortSignal): Promise<{ query: Record<string, unknown>; revision: string; population: string }> {
+    return (await this.post('/query/check', body, signal)).json();
+  }
+
   /** Upload ids as a selection of ``population``; its handle is the digest. */
   async upload(
     ids: BigInt64Array,

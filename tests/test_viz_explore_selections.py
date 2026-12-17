@@ -266,6 +266,117 @@ def test_a_snapshot_made_under_a_grouping_refreshes(client, atlas) -> None:
     assert rinfo["selection"] == info["selection"] and rinfo["diff"]["n_added"] == 0
 
 
+def _snapshot(client, base, body):
+    t = _arrow(client.post(f"{base}/selections/query", json=body))
+    return t, _meta(t, "constellation.selection")
+
+
+def test_a_snapshot_ordered_by_an_aggregate_refreshes(client, atlas) -> None:
+    # Codex, 2026-12-17: the snapshot kept its group order without the
+    # column it sorted by, and its refresh was a 422.
+    sid = _open(client, atlas.atlas_dir)
+    base = _base(sid, atlas.atlas_dir)
+    q = {
+        "filter": "n_reads >= 2",
+        "group_by": "index.length",
+        "columns": ["index.n_reads"],
+        "group_sort": [["index.n_reads", "descending"]],
+        "sort": [["index.n_reads", "descending"]],
+        "window": {"offset": 5, "limit": 3},
+    }
+    t, info = _snapshot(client, base, q)
+    recorded = info["provenance"]["query"]
+    assert set(recorded) <= {"semantics", "filter", "groupings", "selections", "group_by", "group_key"}
+    assert "group_by" not in recorded  # no group named: the grouping by decides nothing
+    every, _ = _query(client, base, {"filter": "n_reads >= 2", "window": {"limit": 5000}})
+    assert sorted(t.column(0).to_pylist()) == sorted(every.column("index.cluster_id").to_pylist())
+    r = _arrow(client.post(f"{base}/selections/refresh",
+                           json={"query": recorded, "selection": info["selection"]}))
+    assert _meta(r, "constellation.selection")["diff"]["n_added"] == 0
+    # a provenance recorded before (with its order and no column) refreshes too
+    r = _arrow(client.post(f"{base}/selections/refresh", json={
+        "query": {k: v for k, v in q.items() if k != "columns"}, "selection": info["selection"],
+    }))
+    rinfo = _meta(r, "constellation.selection")
+    assert rinfo["selection"] == info["selection"] and rinfo["diff"]["n_removed"] == 0
+
+
+def test_a_group_s_members_record_their_group(client, atlas) -> None:
+    sid = _open(client, atlas.atlas_dir)
+    base = _base(sid, atlas.atlas_dir)
+    groups, _ = _query(client, base, {"group_by": "index.length", "window": {"limit": 1}})
+    k = groups.column("key")[0].as_py()
+    _t, info = _snapshot(client, base, {
+        "group_by": "index.length", "group_key": k, "group_sort": [["size", "descending"]],
+    })
+    assert info["provenance"]["query"]["group_by"] == "index.length"
+    assert info["provenance"]["query"]["group_key"] == str(k)
+    assert "group_sort" not in info["provenance"]["query"]
+
+
+@pytest.mark.parametrize("first", ["lt", "le"])
+def test_equal_members_keep_each_snapshot_s_own_query(client, atlas, first) -> None:
+    # Codex, 2026-12-17: the second snapshot of the same ids took the first
+    # one's query, and would have refreshed it.
+    sid = _open(client, atlas.atlas_dir)
+    base = _base(sid, atlas.atlas_dir)
+    filters = {"lt": "cluster_id < 5", "le": "cluster_id <= 4"}
+    order = [first, *(f for f in filters if f != first)]
+    infos = {}
+    for name in order:
+        _t, infos[name] = _snapshot(client, base, {"filter": filters[name]})
+    assert infos["lt"]["selection"] == infos["le"]["selection"]  # one membership
+    assert infos["lt"]["provenance"]["query"]["filter"] == "index.cluster_id < 5"
+    assert infos["le"]["provenance"]["query"]["filter"] == "index.cluster_id <= 4"
+    # a hand selection of the same ids is a hand selection
+    pop = _population(client, base)
+    hand = _upload(client, base, [4, 3, 2, 1, 0], pop)
+    assert hand["selection"] == infos["lt"]["selection"] and hand["provenance"] == {"kind": "hand"}
+    # and a query after the hand selection is a query
+    _t, again = _snapshot(client, base, {"filter": "cluster_id <= 4"})
+    assert again["provenance"]["kind"] == "query"
+    # an operation equal to its operand is the operation
+    u = _arrow(client.post(f"{base}/selections/combine", json={
+        "op": "union", "operands": [infos["lt"]["selection"], infos["le"]["selection"]],
+    }))
+    assert _meta(u, "constellation.selection")["provenance"]["kind"] == "operation"
+    # each refresh runs its own query: they diverge where the predicates do
+    for name, f in filters.items():
+        r = _arrow(client.post(f"{base}/selections/refresh", json={
+            "query": infos[name]["provenance"]["query"], "selection": infos[name]["selection"],
+        }))
+        assert _meta(r, "constellation.selection")["provenance"]["query"]["filter"] == (
+            "index.cluster_id < 5" if name == "lt" else "index.cluster_id <= 4"
+        )
+
+
+def test_a_query_is_checked_without_being_answered(client, atlas) -> None:
+    # what a client restoring a view asks: the refusal /query would give,
+    # with its field, and nothing computed
+    from constellation.viz.explore.budget import BUDGET
+
+    sid = _open(client, atlas.atlas_dir)
+    base = _base(sid, atlas.atlas_dir)
+    BUDGET.clear()
+    ok = client.post(f"{base}/query/check", json={"filter": "n_reads >= 2", "columns": ["n_reads"]})
+    assert ok.status_code == 200, ok.text
+    assert ok.json()["query"]["filter"] == "index.n_reads >= 2"
+    assert BUDGET.stats()["entries"] == 0  # nothing loaded
+
+    def refused(body):
+        r = client.post(f"{base}/query/check", json=body)
+        assert r.status_code == 422, r.text
+        return r.json()["detail"]["field"]
+
+    assert refused({"filter": "no_such_column > 1"}) == "filter"
+    assert refused({"filter": "in set s1"}) == "filter"
+    assert refused({"groupings": {"g": {"layers": ["equivalent"], "scope": "in set s1"}}}) == "groupings.g.scope"
+    assert refused({"groupings": {"g": {"layers": ["nope"]}}}).startswith("groupings.g")
+    assert refused({"filter": "query.grouping.fam.size >= 2"}) == "filter"
+    assert refused({"group_by": "index.length", "group_sort": [["index.n_reads", "descending"]]}) == "group_sort[0]"
+    assert refused({"columns": ["nope"]}) == "columns[0]"
+
+
 def test_reconcile_and_refresh_across_a_refinalized_twin(client, tmp_path) -> None:
     a = explore_atlas(tmp_path / "a")
     sid = _open(client, a.atlas_dir)

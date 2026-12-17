@@ -150,7 +150,10 @@ export interface NeighbourEdge {
 }
 
 export interface NeighbourLayer {
+  /** The layer's name. */
+  layer: string;
   family: 'relation' | 'equivalence';
+  directed: boolean;
   total: number;
   edges?: NeighbourEdge[];
   truncated?: boolean;
@@ -159,10 +162,14 @@ export interface NeighbourLayer {
   members?: NeighbourEdge[];
 }
 
+/** `GET …/clusters/{id}/neighbours`: one record per layer, by name (the
+ * server's `Run.neighbours`; `__fixtures__/data/neighbours.json` is the
+ * route's own answer, held by a drift test). */
 export interface Neighbours {
   cluster_id: number | string;
   revision: string;
-  layers: Record<string, NeighbourLayer>;
+  population?: string;
+  layers: NeighbourLayer[];
 }
 
 /** An opened constellation page (docs/plans/explore-v2.md §3.7). */

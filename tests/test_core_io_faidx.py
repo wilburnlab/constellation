@@ -34,7 +34,7 @@ def _write_plain(path: Path, records, width: int = 60, eol: str = "\n") -> None:
             for k in range(0, len(seq), width):
                 fh.write(seq[k : k + width].encode() + eol.encode())
             fai.append(f"{name}\t{len(seq)}\t{offset}\t{width}\t{width + len(eol)}\n")
-    Path(str(path) + ".fai").write_text("".join(fai))
+    Path(str(path) + ".fai").write_text("".join(fai), encoding="utf-8")
 
 
 def test_plain_fasta_every_record_and_line_shape(tmp_path):
@@ -63,6 +63,21 @@ def test_missing_names_and_empty_queries(tmp_path):
         fx.fetch("nope")
     with pytest.raises(IndexError):
         fx.fetch_rows([10])
+
+
+def test_names_beyond_ascii(tmp_path):
+    # Codex, 2026-12-17: one non-ASCII name failed every lookup, its own
+    # and every ASCII one's.
+    recs = [("normal", "ACGT"), ("café", "GGCC"), ("zeta", "TTAA"), ("ünï_cødé", "CA"), ("a", "N")]
+    p = tmp_path / "u.fa"
+    _write_plain(p, recs)
+    fx = FastaIndex(p)
+    assert fx.fetch("normal") == "ACGT"
+    assert fx.fetch("café") == "GGCC"
+    assert fx.fetch_many([n for n, _ in recs]) == dict(recs)
+    assert fx.rows(["ünï_cødé", "cafe", "café", "missing", "zeta"]).tolist() == [3, -1, 1, -1, 2]
+    with pytest.raises(KeyError):
+        fx.fetch("cafe")
 
 
 def test_an_index_that_disagrees_with_the_file_is_refused(tmp_path):

@@ -67,6 +67,22 @@ export const DEFAULT_QUERY: QueryState = {
   group_sort: [],
 };
 
+/** Group-level fields a group order may name, beside aggregated columns. */
+export const GROUP_FIELDS = ['key', 'size', 'reads'];
+
+/** A grouped query's group order kept to what its groups have: the group
+ *  fields and the columns it aggregates (shown, with a reducer, not the
+ *  grouping by), as the server resolves it. A column taken off the list
+ *  takes its order with it (Codex, 2026-12-17: the request kept the order
+ *  and was refused). No grouping, no group order. */
+export function fitGroupSort(q: QueryState, aggregatable: (id: string) => boolean = () => true): SortSpec {
+  if (!q.group_by) return [];
+  const shown = new Set(q.columns);
+  return (q.group_sort ?? []).filter(
+    ([c]) => GROUP_FIELDS.includes(c) || (shown.has(c) && c !== q.group_by && aggregatable(c)),
+  );
+}
+
 function freeze<T extends object>(o: T): T {
   return Object.freeze(o);
 }
@@ -75,6 +91,9 @@ export class ExploreState {
   readonly bus = new TypedBus<ExploreEvents>();
   private snap: ExploreSnapshot;
   private readonly pins = new Set<string>();
+  /** Whether a column aggregates over a group (has a reducer); the list
+   *  says, once it has its catalogue. */
+  private aggregatable: (id: string) => boolean = () => true;
 
   constructor(initial: Partial<Omit<ExploreSnapshot, 'version'>> = {}) {
     this.snap = freeze({
@@ -109,8 +128,18 @@ export class ExploreState {
     this.bus.emit('revision:changed', { revision, population });
   }
 
+  /** What aggregates over a group (``reducer`` of the catalogue): the
+   *  group order is kept to it from now on. */
+  setAggregatable(aggregatable: (id: string) => boolean): void {
+    this.aggregatable = aggregatable;
+    const q = this.snap.query;
+    const groupSort = fitGroupSort(q, aggregatable);
+    if (groupSort.length !== q.group_sort.length) this.setQuery({});
+  }
+
   setQuery(patch: Partial<QueryState>): void {
-    const query = freeze({ ...this.snap.query, ...patch });
+    const merged = { ...this.snap.query, ...patch };
+    const query = freeze({ ...merged, group_sort: fitGroupSort(merged, this.aggregatable) });
     if (JSON.stringify(query) === JSON.stringify(this.snap.query)) return;
     this.commit({ query }, ['query']);
   }

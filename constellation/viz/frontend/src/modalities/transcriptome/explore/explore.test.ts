@@ -7,6 +7,7 @@
 import { tableFromArrays } from 'apache-arrow';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ExploreServer, GENE, POP, REV } from '../__fixtures__/explore_server';
+import { neighboursOf } from '../__fixtures__/neighbours';
 import { ExploreClient, type QueryAnswer } from './client';
 import { ExploreList } from './ExploreList';
 import { clause, conjoin, ident, inSet, literal, opsFor, str } from './filter_text';
@@ -15,7 +16,7 @@ import { renderNeighbours } from './neighbours';
 import { describeProvenance } from './SelectionsPanel';
 import { QueryRowSource, StaleList } from './sources';
 import { DEFAULT_QUERY, ExploreState, type LocalSelection } from './state';
-import type { CatalogueColumn, QueryMeta } from './types';
+import type { CatalogueColumn, QueryBody, QueryMeta } from './types';
 
 const BASE = '/api/transcriptome/sessions/s/runs/r';
 
@@ -305,6 +306,31 @@ describe('ExploreList', () => {
     expect(inner.row(1).get('index.cluster_id')).toBe(12n);
   });
 
+  it('takes a group order by a column off with the column (Codex, 2026-12-17)', async () => {
+    await mount();
+    state.setQuery({ group_by: GENE, group_sort: [['index.length', 'descending'], ['size', 'descending']] });
+    await settle();
+    expect(lastQuery().group_sort).toEqual([['index.length', 'descending'], ['size', 'descending']]);
+    (host.querySelector('.xp-controls button') as HTMLButtonElement).click(); // Columns
+    const picker = document.querySelector('.xp-columns') as HTMLElement;
+    const box = picker.querySelector('input[data-column="index.length"]') as HTMLInputElement;
+    box.checked = false;
+    box.dispatchEvent(new Event('change', { bubbles: true }));
+    await settle();
+    expect(state.get().query.group_sort).toEqual([['size', 'descending']]);
+    const q = lastQuery();
+    expect(q.group_sort).toEqual([['size', 'descending']]);
+    // what is sent resolves: the server's own check refuses nothing
+    await expect(new ExploreClient(BASE, server.fetch).check(q as unknown as QueryBody)).resolves.toBeTruthy();
+    // a column that does not aggregate never orders the groups
+    state.setQuery({ group_sort: [['index.protein_length', 'ascending']] });
+    expect(state.get().query.group_sort).toEqual([]);
+    // no grouping, no group order
+    state.setQuery({ group_by: GENE, group_sort: [['size', 'ascending']] });
+    state.setQuery({ group_by: null });
+    expect(state.get().query.group_sort).toEqual([]);
+  });
+
   it('groups by the components of layers, with a scope, and reports them', async () => {
     await mount();
     button(host, 'Group').click();
@@ -441,15 +467,39 @@ describe('ExploreList', () => {
 });
 
 describe('neighbours', () => {
-  it('lists each layer’s neighbours, heaviest first, as links', () => {
+  it('names each layer of the route’s own answer (a list of layer records)', () => {
+    // Codex, 2026-12-17: the renderer read the list as an object by name
+    // and showed 0, 1, … for the layers.
+    const opened: number[] = [];
+    const box = renderNeighbours(neighboursOf(21), (id) => opened.push(id), 3);
+    const layers = Array.from(box.querySelectorAll('.xp-nb-layer')) as HTMLElement[];
+    expect(layers.map((l) => l.dataset.layer)).toEqual([
+      'contained', 'equivalent', 'protein_homology', 'same_gene', 'same_protein', 'shared_reads',
+    ]);
+    expect(layers[0].textContent).toBe('contained (2):←20→22');
+    expect(layers[1].textContent).toBe('equivalent (0):—');
+    expect(layers[3].textContent).toBe('same_gene (6 in its class, by 20):181921… 3 more');
+    const link = layers[0].querySelector('.xp-nb-link') as HTMLElement;
+    expect(link.title.split('\n')).toContain('truncation 5p');
+    link.click();
+    expect(opened).toEqual([20]);
+    // an attribute past 2^53 stays exact
+    const big = renderNeighbours(neighboursOf(19), () => {});
+    const gene = big.querySelector('[data-layer="same_gene"] .xp-nb-link') as HTMLElement;
+    expect(gene.title).toContain('gene_id 9007199254740999');
+  });
+
+  it('lists a relation’s edges heaviest first, as links, and says how many more', () => {
     const opened: number[] = [];
     const box = renderNeighbours(
       {
         cluster_id: 11,
         revision: REV,
-        layers: {
-          sequence: {
+        layers: [
+          {
+            layer: 'sequence',
             family: 'relation',
+            directed: true,
             total: 3,
             edges: [
               { cluster_id: 12, direction: 'out', weight: 0.9, attrs: { relation: 'contained' } },
@@ -457,9 +507,12 @@ describe('neighbours', () => {
               { cluster_id: '9007199254740993', direction: 'both', weight: 0.1 },
             ],
           },
-          same_protein: { family: 'equivalence', total: 2, class: 11, members: [{ cluster_id: 11, direction: 'member' }, { cluster_id: 14, direction: 'member' }] },
-          empty: { family: 'relation', total: 0, edges: [] },
-        },
+          {
+            layer: 'same_protein', family: 'equivalence', directed: false, total: 2, class: 11,
+            members: [{ cluster_id: 11, direction: 'member' }, { cluster_id: 14, direction: 'member' }],
+          },
+          { layer: 'empty', family: 'relation', directed: false, total: 0, edges: [] },
+        ],
       },
       (id) => opened.push(id),
       2,
@@ -473,6 +526,6 @@ describe('neighbours', () => {
     expect(link.title).toBe('weight 0.9\nrelation contained');
     link.click();
     expect(opened).toEqual([12]);
-    expect(renderNeighbours({ cluster_id: 1, revision: REV, layers: {} }, () => {}).textContent).toBe('this revision holds no layers');
+    expect(renderNeighbours({ cluster_id: 1, revision: REV, layers: [] }, () => {}).textContent).toBe('this revision holds no layers');
   });
 });

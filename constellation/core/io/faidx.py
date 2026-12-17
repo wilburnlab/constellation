@@ -105,10 +105,11 @@ class FastaIndex:
         1.67M names; a binary search costs microseconds)."""
         with self._lock:
             if self._sorted is None:
-                order = pc.sort_indices(self.names).to_numpy()
-                keys = np.array(
-                    self.names.take(pa.array(order)).to_numpy(zero_copy_only=False), dtype=np.bytes_
-                )
+                # as UTF-8 bytes, like the names asked (numpy would encode
+                # a str as ASCII, and one non-ASCII name failed every lookup)
+                raw = self.names.cast(pa.binary())
+                order = pc.sort_indices(raw).to_numpy()
+                keys = np.array(raw.take(pa.array(order)).to_numpy(zero_copy_only=False), dtype=np.bytes_)
                 self._sorted = (keys, order.astype(np.int64))
             return self._sorted
 

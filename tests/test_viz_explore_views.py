@@ -295,6 +295,71 @@ def test_a_newer_schema_is_never_rewritten(client, atlas, home) -> None:
     assert path.read_text() == text
 
 
+def test_a_read_and_an_overwrite_never_interleave(client, atlas, home, monkeypatch) -> None:
+    # Codex, 2026-12-17: an overwrite between a read of the TOML and the
+    # load of its sidecars swept the sidecar, and an intact selection was
+    # reported damaged.
+    import threading
+
+    from constellation.viz.server.endpoints import saved_sessions as E
+
+    pop = "r" * 32
+    first = _sel("big", np.arange(6000), pop, inline=True)
+    slug = _save(client, atlas, _view(first))["slug"]
+    read_toml = threading.Event()
+    go_on = threading.Event()
+    real = V.load_view
+
+    def paused(view, root):
+        read_toml.set()  # the TOML is read; its sidecars not yet
+        go_on.wait(10)
+        return real(view, root)
+
+    monkeypatch.setattr(V, "load_view", paused)
+    got = {}
+    reader = threading.Thread(target=lambda: got.update(E.get_saved(slug)), daemon=True)
+    reader.start()
+    assert read_toml.wait(10)
+    second = _sel("big", np.arange(1, 6001), pop, inline=True)
+    writer = threading.Thread(
+        target=lambda: _save(client, atlas, _view(second), slug=slug, generation=1), daemon=True
+    )
+    writer.start()
+    writer.join(1.0)  # an overwrite left free would be done by now
+    go_on.set()
+    reader.join(10)
+    writer.join(10)
+    assert not reader.is_alive() and not writer.is_alive()
+    assert got["damaged"] == [] and got["generation"] == 1
+    assert got["view"]["durable"]["selections"][0]["count"] == 6000
+    monkeypatch.setattr(V, "load_view", real)
+    again = client.get(f"/api/saved-sessions/{slug}").json()
+    assert again["generation"] == 2 and again["damaged"] == []
+
+
+def test_a_layout_patch_never_undoes_an_overwrite(client, atlas, home, monkeypatch) -> None:
+    # the PATCH rewrites what it read; an overwrite in between is a 409
+    import constellation.viz.sessions as S
+    from constellation.viz.sessions import cache as SC
+
+    slug = _save(client, atlas, _view(), label="before")["slug"]
+    real = SC.read_saved
+
+    def read_then_overwritten(s, **kw):
+        out = real(s, **kw)
+        monkeypatch.setattr(SC, "read_saved", real)
+        _save(client, atlas, _view(filter_=""), slug=slug, generation=1, label="after")
+        return out
+
+    monkeypatch.setattr(SC, "read_saved", read_then_overwritten)
+    monkeypatch.setattr(S, "read_saved", read_then_overwritten)
+    r = client.patch(f"/api/saved-sessions/{slug}/layout", json={"track_layout": []})
+    assert r.status_code == 409 and r.json()["detail"]["error"] == "generation"
+    monkeypatch.setattr(S, "read_saved", real)
+    got = client.get(f"/api/saved-sessions/{slug}").json()
+    assert got["label"] == "after" and got["generation"] == 2
+
+
 def test_a_damaged_sidecar_is_named_and_its_selection_left_out(client, atlas, home) -> None:
     pop = "r" * 32
     big = _sel("big", np.arange(7000), pop, inline=True)

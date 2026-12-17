@@ -10,13 +10,15 @@ const ARROW: Record<string, string> = { out: '→', in: '←', both: '↔', memb
 export function renderNeighbours(n: Neighbours, open: (clusterId: number) => void, shown = 8): HTMLDivElement {
   const box = document.createElement('div');
   box.className = 'xp-neighbours';
-  const names = Object.keys(n.layers).sort();
-  if (!names.length) {
+  // the wire is a list of layer records (an object by name was never sent:
+  // Codex, 2026-12-17, the detail showed 0, 1, … for the layers' names)
+  const layers = Array.isArray(n.layers) ? [...n.layers].sort((a, b) => a.layer.localeCompare(b.layer)) : [];
+  if (!layers.length) {
     box.textContent = 'this revision holds no layers';
     return box;
   }
-  for (const name of names) {
-    const layer = n.layers[name];
+  for (const layer of layers) {
+    const name = layer.layer;
     const row = document.createElement('div');
     row.className = 'xp-nb-layer';
     row.dataset.layer = name;

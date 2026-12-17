@@ -526,6 +526,29 @@ def _parse(body) -> Any:
         raise HTTPException(exc.status, exc.to_json()) from None
 
 
+@router.post("/runs/{key}/query/check")
+async def explore_query_check(request: Request, session_id: str, key: str):
+    """Resolve a query against the revision it names (or the one published)
+    and compute nothing: its canonical form, or the refusal ``/query``
+    would give, with the field it names. One judge of what a query may
+    hold, for a client fitting a saved query to another revision (Codex,
+    2026-12-17: a restored view kept a scope or filter naming what the
+    revision had not)."""
+    from constellation.viz.explore.query import resolve
+
+    run = _run(request, session_id, key)
+    _finished(run)
+    query = _parse(await _json_body(request))
+    handle = await asyncio.to_thread(_atlas, run, query.revision)
+    ex = _explore(handle)
+
+    def make(cancel):
+        plan = resolve(query, ex.catalogue, revision=ex.revision, population=ex.population, layers=ex.layers())
+        return {"query": plan.canonical(), "revision": ex.revision, "population": ex.population}
+
+    return _plain(await _cancellable(request, make))
+
+
 @router.post("/runs/{key}/query")
 async def explore_query(request: Request, session_id: str, key: str):
     """Answer an Explore query (docs/plans/explore-v2.md §3.3) on the run's
@@ -699,12 +722,15 @@ async def selection_from_query(request: Request, session_id: str, key: str):
     query) in the metadata."""
     from constellation.viz.explore.budget import BUDGET
     from constellation.viz.explore.engine import Run
-    from constellation.viz.explore.query import resolve
+    from constellation.viz.explore.query import membership, resolve
     from constellation.viz.explore.selections import Selection, hold
 
     run = _run(request, session_id, key)
     _finished(run)
-    query = _parse(await _json_body(request))
+    body = await _json_body(request)
+    _parse(body)  # the whole query's shape is checked
+    # only what decides the rows is resolved and recorded (§3.6)
+    query = _parse({**membership(body), **{k: body[k] for k in ("revision", "population") if k in body}})
     handle = await asyncio.to_thread(_atlas, run, query.revision)
     ex = _explore(handle)
 
@@ -714,10 +740,7 @@ async def selection_from_query(request: Request, session_id: str, key: str):
             r = Run(ex, lease, cancel)
             r.prefetch(r.needs(plan))
             ids = r.ids(plan)
-        canon = plan.canonical()
-        canon.pop("window", None)
-        canon.pop("columns", None)
-        prov = {"kind": "query", "query": canon, "rows_id": plan.rows_id}
+        prov = {"kind": "query", "query": membership(plan.canonical()), "rows_id": plan.rows_id}
         return hold(BUDGET, Selection.make(ids, ex.population, prov))
 
     sel = await _cancellable(request, make)
@@ -773,7 +796,7 @@ async def refresh_selection(request: Request, session_id: str, key: str):
     keeps the new handle only if the user accepts it."""
     from constellation.viz.explore.budget import BUDGET
     from constellation.viz.explore.engine import Run
-    from constellation.viz.explore.query import resolve
+    from constellation.viz.explore.query import membership, resolve
     import numpy as np
 
     from constellation.viz.explore.selections import (
@@ -790,15 +813,11 @@ async def refresh_selection(request: Request, session_id: str, key: str):
     raw = body.get("query")
     if not isinstance(raw, dict):
         raise HTTPException(422, {"error": "query is the provenance query", "field": "query"})
-    raw = {k: v for k, v in raw.items() if k not in ("revision", "population", "window", "columns")}
-    # A provenance records each grouping with its digest; the definition is
+    # Only what decides the rows (§3.6), whatever a provenance recorded
+    # (one made before 2026-12-17 kept its sorts and group order). A
+    # provenance records each grouping with its digest; the definition is
     # the rest, and the digest is computed again from it.
-    if isinstance(raw.get("groupings"), dict):
-        raw["groupings"] = {
-            n: ({k: v for k, v in g.items() if k != "digest"} if isinstance(g, dict) else g)
-            for n, g in raw["groupings"].items()
-        }
-    query = _parse(raw)
+    query = _parse(membership(raw, digests=False))
     handle = await asyncio.to_thread(_atlas, run, body.get("revision"))
     ex = _explore(handle)
     from_rev = body.get("from_revision")
@@ -819,12 +838,10 @@ async def refresh_selection(request: Request, session_id: str, key: str):
             r = Run(ex, lease, cancel)
             r.prefetch(r.needs(plan))
             ids = r.ids(plan)
-        canon = plan.canonical()
-        canon.pop("window", None)
-        canon.pop("columns", None)
-        new = hold(BUDGET, Selection.make(
-            ids, ex.population, {"kind": "query", "query": canon, "rows_id": plan.rows_id, "refreshed": old.digest},
-        ))
+        new = hold(BUDGET, Selection.make(ids, ex.population, {
+            "kind": "query", "query": membership(plan.canonical()), "rows_id": plan.rows_id,
+            "refreshed": old.digest,
+        }))
         if old.population == new.population:
             extra = _diff_extra(*diff(old.ids, new.ids), "id")
         elif old_handle is None or _explore(old_handle).population != old.population:

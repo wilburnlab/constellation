@@ -200,6 +200,174 @@ def test_a_heavy_computation_needing_another_holds_one_slot():
     assert sorted(done) == [0, 1]
 
 
+class _WatchedSlots:
+    """The budget's slots, saying when a thread is waiting for one."""
+
+    def __init__(self, n):
+        self._sem = threading.BoundedSemaphore(n)
+        self.waiting = threading.Event()
+
+    def acquire(self, timeout=None):
+        got = self._sem.acquire(timeout=timeout)
+        if not got:
+            self.waiting.set()
+        return got
+
+    def release(self):
+        self._sem.release()
+
+
+def _run_all(targets, deadline=10.0):
+    """Start ``targets`` (functions of a Cancel) in threads; whether all
+    finished within ``deadline``. Those that did not are cancelled, so a
+    deadlock fails the test rather than hanging it."""
+    cancels = [Cancel() for _ in targets]
+    errors = []
+
+    def wrap(fn, c):
+        try:
+            fn(c)
+        except Cancelled:
+            pass
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [threading.Thread(target=wrap, args=(fn, c), daemon=True) for fn, c in zip(targets, cancels)]
+    return threads, cancels, errors
+
+
+def test_two_heavy_computations_needing_one_another_request_is_making_do_not_deadlock():
+    # Codex, 2026-12-17: two groupings hold both slots; a third request asks
+    # for the layer both need. It must not claim the layer and then wait for
+    # a slot while the two wait for the layer.
+    b = MemoryBudget(10_000, heavy=2)
+    slots = b._heavy = _WatchedSlots(2)
+    both_inside = threading.Barrier(3)
+    go_on = threading.Event()
+
+    def grouping(name):
+        def run(cancel):
+            def make():
+                both_inside.wait(5)
+                go_on.wait(5)
+                with b.lease() as inner:
+                    b.get("layer", lambda: "L", lambda v: 1, inner, heavy=True, cancel=cancel)
+                return name
+            with b.lease() as lease:
+                b.get(name, make, lambda v: 1, lease, heavy=True, cancel=cancel)
+        return run
+
+    def layer(cancel):
+        with b.lease() as lease:
+            b.get("layer", lambda: "L", lambda v: 1, lease, heavy=True, cancel=cancel)
+
+    threads, cancels, errors = _run_all([grouping("g1"), grouping("g2"), layer])
+    threads[0].start()
+    threads[1].start()
+    both_inside.wait(5)  # both groupings hold their slots
+    threads[2].start()
+    assert slots.waiting.wait(5)  # the layer's request is waiting for a slot
+    go_on.set()  # now both groupings ask for the layer
+    for t in threads:
+        t.join(10)
+    stuck = [t for t in threads if t.is_alive()]
+    for c in cancels:
+        c.set()
+    for t in threads:
+        t.join(5)
+    assert not stuck, "deadlocked"
+    assert not errors
+    assert b.computed == {"g1": 1, "g2": 1, "layer": 1}
+
+
+def test_a_light_computation_needing_a_heavy_one_never_waits_for_a_slot():
+    # a request making something light (a layer's adjacency) that needs
+    # something heavy (the layer) while two heavy ones wait on the light one
+    b = MemoryBudget(10_000, heavy=2)
+    b._heavy = _WatchedSlots(2)
+    inside = threading.Barrier(3)
+    light_started = threading.Event()
+    go_on = threading.Event()
+
+    def heavy_needing_light(name):
+        def run(cancel):
+            def make():
+                inside.wait(5)
+                go_on.wait(5)
+                with b.lease() as inner:
+                    b.get("adjacency", light, lambda v: 1, inner, cancel=cancel)
+                return name
+            with b.lease() as lease:
+                b.get(name, make, lambda v: 1, lease, heavy=True, cancel=cancel)
+        return run
+
+    def light():
+        light_started.set()
+        with b.lease() as inner:
+            b.get("layer", lambda: "L", lambda v: 1, inner, heavy=True)
+        return "A"
+
+    def asks_light(cancel):
+        with b.lease() as lease:
+            b.get("adjacency", light, lambda v: 1, lease, cancel=cancel)
+
+    threads, cancels, errors = _run_all(
+        [heavy_needing_light("g1"), heavy_needing_light("g2"), asks_light]
+    )
+    threads[0].start()
+    threads[1].start()
+    inside.wait(5)
+    threads[2].start()
+    assert light_started.wait(5)
+    go_on.set()
+    for t in threads:
+        t.join(10)
+    stuck = [t for t in threads if t.is_alive()]
+    for c in cancels:
+        c.set()
+    for t in threads:
+        t.join(5)
+    assert not stuck, "deadlocked"
+    assert not errors
+    assert b.computed == {"g1": 1, "g2": 1, "adjacency": 1, "layer": 1}
+
+
+def test_a_request_waiting_for_a_slot_claims_nothing():
+    # while both slots are held, a third heavy request takes no flight: a
+    # request that already holds a slot makes the entry itself
+    b = MemoryBudget(10_000, heavy=2)
+    slots = b._heavy = _WatchedSlots(2)
+    hold = threading.Event()
+    inside = threading.Barrier(3)
+
+    def holder(name):
+        def run(cancel):
+            def make():
+                inside.wait(5)
+                hold.wait(5)
+                return name
+            with b.lease() as lease:
+                b.get(name, make, lambda v: 1, lease, heavy=True, cancel=cancel)
+        return run
+
+    def third(cancel):
+        with b.lease() as lease:
+            b.get("x", lambda: "X", lambda v: 1, lease, heavy=True, cancel=cancel)
+
+    threads, cancels, errors = _run_all([holder("a"), holder("b"), third])
+    threads[0].start()
+    threads[1].start()
+    inside.wait(5)
+    threads[2].start()
+    assert slots.waiting.wait(5)
+    assert "x" not in b._flights
+    hold.set()
+    for t in threads:
+        t.join(10)
+    assert not any(t.is_alive() for t in threads)
+    assert not errors and "x" in b
+
+
 def test_memory_is_given_back_once_enough_is_evicted(monkeypatch):
     import constellation.viz.explore.budget as B
 

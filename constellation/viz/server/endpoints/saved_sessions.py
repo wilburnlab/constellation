@@ -99,20 +99,23 @@ def get_saved(slug: str) -> dict[str, Any]:
     """Return one saved session's full payload (used by the form's
     ``Load saved session…`` prefill)."""
     from constellation.viz.sessions import read_saved
+    from constellation.viz.sessions.cache import reading
 
-    try:
-        saved = read_saved(slug)
-    except FileNotFoundError as exc:
-        raise HTTPException(404, str(exc)) from exc
-    except ValueError as exc:
-        raise HTTPException(400, str(exc)) from exc
-    payload = _summarize(saved)
-    payload["sources"] = list(saved.sources)
-    payload["track_layout"] = (
-        list(saved.track_layout) if saved.track_layout else []
-    )
-    payload["options"] = dict(saved.options) if saved.options else {}
-    payload.update(_view_payload(saved))
+    # one generation read whole: the TOML and the sidecars it names
+    with reading(slug):
+        try:
+            saved = read_saved(slug)
+        except FileNotFoundError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        payload = _summarize(saved)
+        payload["sources"] = list(saved.sources)
+        payload["track_layout"] = (
+            list(saved.track_layout) if saved.track_layout else []
+        )
+        payload["options"] = dict(saved.options) if saved.options else {}
+        payload.update(_view_payload(saved))
     return payload
 
 
@@ -208,6 +211,9 @@ def patch_saved_layout(slug: str, body: LayoutPatchRequest) -> dict[str, Any]:
         saved_at=existing.saved_at,
         slug=existing.slug,
         keep_view=True,
+        # what was read is what is rewritten: an overwrite between the two
+        # is a 409, never undone
+        expected_generation=existing.generation,
     )
     return _summarize(saved)
 

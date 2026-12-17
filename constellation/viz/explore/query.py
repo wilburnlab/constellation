@@ -180,6 +180,33 @@ def parse_query(body: Mapping) -> ExploreQuery:
     )
 
 
+#: What decides which rows a query keeps: a snapshot's provenance is its
+#: query in these fields only (§3.6).
+MEMBERSHIP_FIELDS = ("semantics", "filter", "groupings", "selections", "group_by", "group_key")
+
+
+def membership(raw: Mapping, *, digests: bool = True) -> dict:
+    """The part of a query (raw or canonical) that decides which rows it
+    keeps: its filter, groupings and selections, and the grouping by only
+    with a group's key. Its columns, sorts, group order and window are
+    presentation, and a snapshot never records them (Codex, 2026-12-17: a
+    snapshot ordered by an aggregate kept the order without the column it
+    sorted by, and could not be refreshed). Without ``digests``, a
+    grouping's recorded digest is left out, as a definition takes none (a
+    provenance recorded before is read the same way)."""
+    if not isinstance(raw, Mapping):
+        raise QueryError("a query is a JSON object")
+    out = {k: raw[k] for k in MEMBERSHIP_FIELDS if k in raw}
+    if "group_key" not in out:
+        out.pop("group_by", None)
+    if not digests and isinstance(out.get("groupings"), Mapping):
+        out["groupings"] = {
+            n: ({k: v for k, v in g.items() if k != "digest"} if isinstance(g, Mapping) else g)
+            for n, g in out["groupings"].items()
+        }
+    return out
+
+
 @dataclass(frozen=True)
 class Plan:
     """A query resolved against one revision's catalogue."""
@@ -445,7 +472,9 @@ __all__ = [
     "MAX_SORT",
     "Plan",
     "QueryError",
+    "MEMBERSHIP_FIELDS",
     "group_key_value",
+    "membership",
     "parse_query",
     "resolve",
 ]

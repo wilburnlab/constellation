@@ -12,7 +12,11 @@ grouping, a page) is an entry of one byte-bounded LRU, with its size.
   is refused: :class:`BudgetExceeded` says what it would need. So is a
   computation estimated beforehand to need more than the budget.
 - At most ``heavy`` computations (a cold column, a grouping, a page) run at
-  once; others wait for a slot.
+  once; others wait for a slot. A request takes its slot before it claims
+  a computation, and a thread already making something never waits for a
+  slot: a computation another request may be waiting on is never held up
+  behind the slots of those waiting on it (which deadlocked two groupings
+  and the layer both needed).
 - A computation takes a :class:`Cancel` token and stops at its next stage
   boundary once its request is gone (:class:`Cancelled`).
 - Once evictions have let go of :data:`TRIM_AFTER` bytes, the memory is
@@ -170,9 +174,8 @@ class MemoryBudget:
         self._lock = threading.Lock()
         self._heavy = threading.BoundedSemaphore(heavy)
         self.heavy_slots = heavy
-        #: how many heavy computations this thread is inside: a heavy one
-        #: (a grouping) that needs another (a cold column) already holds its
-        #: slot, so two of them cannot each wait for the other's
+        #: per thread: how many computations it is making (``owned``) and
+        #: whether it holds a heavy slot (``slot``)
         self._inside = threading.local()
         #: computations run, by key, for the tests
         self.computed: dict[Hashable, int] = {}
@@ -302,61 +305,90 @@ class MemoryBudget:
     ) -> Any:
         """The entry for ``key``, made by ``make`` if missing (once, however
         many ask together), held by ``lease`` until it is released."""
-        while True:
-            with self._lock:
-                entry = self._entries.get(key)
-                if entry is not None:
-                    entry.leases += 1
-                    self._entries.move_to_end(key)
-                    lease._add(key)
-                    return entry.value
-                flight = self._flights.get(key)
-                mine = flight is None
-                if mine:
-                    flight = self._flights[key] = _Flight()
-            if not mine:
-                while not flight.done.wait(0.05):
+        tl = self._inside
+        slot = False  # a heavy slot taken here, before claiming the computation
+        try:
+            while True:
+                with self._lock:
+                    entry = self._entries.get(key)
+                    if entry is not None:
+                        entry.leases += 1
+                        self._entries.move_to_end(key)
+                        lease._add(key)
+                        return entry.value
+                    flight = self._flights.get(key)
+                    mine = flight is None
+                    if mine and heavy and not slot and not self._busy():
+                        mine = None  # take a slot first, then look again
+                    elif mine:
+                        flight = self._flights[key] = _Flight()
+                if mine is None:
+                    self._take_slot(cancel)
+                    slot = True
+                    continue
+                if not mine:
+                    if slot:  # someone else is making it: no slot needed to wait
+                        self._give_slot()
+                        slot = False
+                    while not flight.done.wait(0.05):
+                        cancel.check()
+                    if flight.error is not None and not isinstance(flight.error, Cancelled):
+                        raise flight.error
+                    continue  # made (or its maker gave up): look again
+                tl.owned = getattr(tl, "owned", 0) + 1
+                if slot:
+                    tl.slot = True
+                try:
                     cancel.check()
-                if flight.error is not None and not isinstance(flight.error, Cancelled):
-                    raise flight.error
-                continue  # made (or its maker gave up): look again
-            try:
-                value = self._make(make, heavy, cancel)
-                size = int(size_of(value))
-                with self._lock:
-                    if not self._evict(size):
-                        raise BudgetExceeded(what or str(key), size, self.limit, self._held())
-                    self._entries[key] = _Entry(value, size, leases=1)
-                    lease._add(key)
-                    self.computed[key] = self.computed.get(key, 0) + 1
-                return value
-            except BaseException as exc:
-                flight.error = exc
-                raise
-            finally:
-                with self._lock:
-                    self._flights.pop(key, None)
-                flight.done.set()
+                    value = make()
+                    size = int(size_of(value))
+                    with self._lock:
+                        if not self._evict(size):
+                            raise BudgetExceeded(what or str(key), size, self.limit, self._held())
+                        self._entries[key] = _Entry(value, size, leases=1)
+                        lease._add(key)
+                        self.computed[key] = self.computed.get(key, 0) + 1
+                    return value
+                except BaseException as exc:
+                    flight.error = exc
+                    raise
+                finally:
+                    tl.owned -= 1
+                    with self._lock:
+                        self._flights.pop(key, None)
+                    flight.done.set()
+        finally:
+            if slot:
+                tl.slot = False
+                self._give_slot()
 
     def heavy(self, make: Callable[[], Any], cancel: Cancel = NEVER) -> Any:
         """Run ``make`` in a heavy slot (not cached: a batch whose parts the
         caller admits one by one)."""
-        return self._make(make, True, cancel)
-
-    def _make(self, make, heavy: bool, cancel: Cancel):
         cancel.check()
-        depth = getattr(self._inside, "depth", 0)
-        if not heavy or depth:
+        if self._busy():
             return make()
-        while not self._heavy.acquire(timeout=0.05):
-            cancel.check()
-        self._inside.depth = 1
+        self._take_slot(cancel)
+        self._inside.slot = True
         try:
             cancel.check()
             return make()
         finally:
-            self._inside.depth = 0
-            self._heavy.release()
+            self._inside.slot = False
+            self._give_slot()
+
+    def _busy(self) -> bool:
+        """This thread holds a slot or is making something (which others may
+        be waiting on): what it needs next runs without waiting for a slot."""
+        tl = self._inside
+        return bool(getattr(tl, "slot", False) or getattr(tl, "owned", 0))
+
+    def _take_slot(self, cancel: Cancel) -> None:
+        while not self._heavy.acquire(timeout=0.05):
+            cancel.check()
+
+    def _give_slot(self) -> None:
+        self._heavy.release()
 
     def _release(self, keys: list[Hashable]) -> None:
         with self._lock:
