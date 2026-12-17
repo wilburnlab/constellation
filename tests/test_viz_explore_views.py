@@ -360,6 +360,50 @@ def test_a_layout_patch_never_undoes_an_overwrite(client, atlas, home, monkeypat
     assert got["label"] == "after" and got["generation"] == 2
 
 
+def test_a_stale_save_never_makes_a_deleted_view_again(client, atlas, home) -> None:
+    # Codex, 2026-12-17: the generation was checked only when the file was
+    # there, so an overwrite naming generation 1 after a delete made it again
+    slug = _save(client, atlas, _view(), label="first")["slug"]
+    assert client.delete(f"/api/saved-sessions/{slug}").status_code == 204
+    got = _save(client, atlas, _view(filter_=""), slug=slug, generation=1, status=409)
+    assert got["error"] == "generation" and got["generation"] == 1
+    assert client.get(f"/api/saved-sessions/{slug}").status_code == 404
+
+
+def test_a_slug_saved_again_after_a_delete_never_reuses_a_generation(client, atlas, home) -> None:
+    # a client that read generation 1 of the deleted file must not overwrite
+    # the new file, also at its first generation
+    slug = _save(client, atlas, _view(), label="first")["slug"]
+    assert client.delete(f"/api/saved-sessions/{slug}").status_code == 204
+    again = _save(client, atlas, _view(), slug=slug, label="second")
+    assert again["generation"] == 2
+    got = _save(client, atlas, _view(filter_=""), slug=slug, generation=1, status=409)
+    assert got["generation"] == 2
+    assert client.get(f"/api/saved-sessions/{slug}").json()["label"] == "second"
+    # deleted and saved again: on from 2, not from 1
+    assert client.delete(f"/api/saved-sessions/{slug}").status_code == 204
+    assert _save(client, atlas, _view(), slug=slug, label="third")["generation"] == 3
+
+
+def test_a_layout_patch_never_makes_a_deleted_view_again(client, atlas, home, monkeypatch) -> None:
+    import constellation.viz.sessions as S
+    from constellation.viz.sessions import cache as SC
+
+    slug = _save(client, atlas, _view(), label="before")["slug"]
+    real = SC.read_saved
+
+    def read_then_deleted(s, **kw):
+        out = real(s, **kw)
+        monkeypatch.setattr(S, "read_saved", real)
+        assert client.delete(f"/api/saved-sessions/{slug}").status_code == 204
+        return out
+
+    monkeypatch.setattr(S, "read_saved", read_then_deleted)
+    r = client.patch(f"/api/saved-sessions/{slug}/layout", json={"track_layout": []})
+    assert r.status_code == 409 and r.json()["detail"]["error"] == "generation"
+    assert client.get(f"/api/saved-sessions/{slug}").status_code == 404
+
+
 def test_a_damaged_sidecar_is_named_and_its_selection_left_out(client, atlas, home) -> None:
     pop = "r" * 32
     big = _sel("big", np.arange(7000), pop, inline=True)

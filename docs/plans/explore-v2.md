@@ -1,6 +1,6 @@
 # PR4: Explore v2
 
-**Status:** detailed plan, revision 2 (2026-12-14), for the PI's approval. On `feat/explore-v2` from `main` at `696c014` (PR3a merged as #126). Revision 1 (2026-12-13) was reviewed by Codex the same day; its seven P1, twelve P2 and six P3 findings are answered here (§12), its code-level claims checked first. PR4 of [transcriptome-atlas.md](transcriptome-atlas.md) §9, which keeps the summary, the decisions and the status. It depends on PR2 (merged). Its genome-frame pages depend on PR3b, which has not started, so they are left out (§2). P0 is a decision gate (§7). Questions for the PI are in §11. The implementation's review (Codex, 2026-12-17) and its fixes are in §13.
+**Status:** detailed plan, revision 2 (2026-12-14), for the PI's approval. On `feat/explore-v2` from `main` at `696c014` (PR3a merged as #126). Revision 1 (2026-12-13) was reviewed by Codex the same day; its seven P1, twelve P2 and six P3 findings are answered here (§12), its code-level claims checked first. PR4 of [transcriptome-atlas.md](transcriptome-atlas.md) §9, which keeps the summary, the decisions and the status. It depends on PR2 (merged). Its genome-frame pages depend on PR3b, which has not started, so they are left out (§2). P0 is a decision gate (§7). Questions for the PI are in §11. The implementation's review (Codex, 2026-12-17) and its fixes are in §13, its re-review in §14.
 
 **What it adds:**
 - sample metadata: a typed table in the atlas's sample bundle (D8);
@@ -227,11 +227,11 @@ ExploreQuery
 - **Column ids** are built from structured parts, never from user text:
   - `index.<name>` and `feature.<stage>.<column>`;
   - `quant.sample.<sample_id>.<measure>` for a sample;
-  - `quant.level.<metadata column>.<level index>.<measure>` for a level of a metadata column;
+  - `quant.level.<metadata column>.<level>.<measure>` for a level of a metadata column, the level written from its typed value (`true` / `false`; `v-<value>` for text of letters, digits, `_` and `-`, at most 48; `h-<BLAKE2b-64 of its UTF-8>` otherwise), never from its place among the levels (§14);
   - `query.grouping.<name>.<field>` for a grouping of this query;
   - `stage.grouping-<name>.<column>` for a published grouping.
 
-  Sample names and metadata levels appear only in labels, so punctuation in them never reaches an id or the grammar. Grouping names follow `[A-Za-z_][A-Za-z0-9_]{0,31}`.
+  Sample names appear only in labels, and a level only as its token, so punctuation in either never reaches an id or the grammar. Grouping names follow `[A-Za-z_][A-Za-z0-9_]{0,31}`.
 - **Exact values on the wire.** int64 columns are sent as Arrow int64 (the client reads them as BigInt) and written in JSON as strings, as the modality does now for ids ≥ 2^53. Binary digests are lowercase hex in JSON and in filter literals (`x"…"`).
 
 #### 3.3.2 Columns, memory and representation
@@ -249,7 +249,8 @@ ExploreQuery
   - The atlas index of an open handle is pinned and counted.
   - An object in use by a running request is referenced by it, so eviction never removes it from under the request.
   - A request needing more than the budget is refused with what it would need.
-  - At most two heavy computations (grouping, page, cold column) run at once; others wait. A request whose client has gone is cancelled at its next stage boundary.
+  - At most two heavy computations (grouping, page, cold column, the quantity matrix) run at once; others wait. A slot belongs to a thread; a thread waiting on a computation another is making gives its slot back while it waits (§14). A request whose client has gone is cancelled at its next stage boundary.
+  - Only an open handle's index is pinned. Everything derived, the quantity matrix included, is admitted within the budget or refused beforehand by its estimate (§14).
 
 #### 3.3.3 The list
 
@@ -650,7 +651,7 @@ The query model is `viz.explore.query` (parsing, resolution, identities), `viz.e
 - A sort key is a value with a flag that outranks it, so nulls (and no hit) come last and NaN after every number, whatever the direction. Rows sharing a flag fall through to the next key. A column with levels sorts in their order.
 - `max` and `min` skip NaN, and a group of NaN only is NaN. Arrow alone gives `-inf`. `sum` and `mean` propagate NaN.
 - `-0.0` and `0.0` are one group key and one value, although Arrow's hashing keeps them apart.
-- A heavy computation that needs another heavy one (a grouping loading a cold column) keeps its single slot. Otherwise two cold groupings would each wait for the other's slot.
+- A heavy computation that needs another heavy one (a grouping loading a cold column) keeps its single slot. Otherwise two cold groupings would each wait for the other's slot. (Since §14, a thread waiting on another's computation gives its slot back while it waits.)
 - A query's cold columns are read eight at a time, and the allocator's unused memory is released after each read. Reading them one by one costs about 4× as much (13 columns: 0.54 s singly, 0.14 s together). Reading all of them in one batch held 5.8 GB resident.
 - The hit mask of each state column is made once and kept in the budget. Before that, a 200-row window spent 135 ms of its 170 recomputing it.
 
@@ -840,7 +841,7 @@ The same run then made two queries. The list shows 282,535 clusters, with the ge
 - **The instance.**
   - Its source is a held selection of the revision's population (409 otherwise). Its frame is the deepest member (ties to the lower id), or the one asked for (422 when it is not in the source).
   - It holds at most 1,000 members, the deepest, the frame always among them. The rest are counted in `left_out`.
-  - Its id is a BLAKE2b of the revision, population, frame and members. An instance is kept in an LRU of 16; a page let go is a 404 `page_unknown`, and the client opens it again.
+  - Its id is a BLAKE2b of the revision, population, frame and members. Its tables are an entry of the budget (a heavy computation, single flight, counted by size), and which pages were opened is kept in an LRU of 16; a page let go by either is a 404 `page_unknown`, and the client opens it again. What a page says of its source (its size, how many were left out) is the request's, never the instance's (§14).
   - Alignment runs on the explore executor, under the request's cancellation (499, nothing cached).
 - **The members are held as a selection** (provenance `page`, with the page and frame) and returned as `members`. So the page's labels and colours come from one query naming that selection: a filter listing 1,000 ids would pass the grammar's 2,000-character limit.
 - **No id check.** A population digest covers the whole index, so a selection of this population names only this revision's clusters. The id check (5.3 s on em_261116) is not run.
@@ -1126,3 +1127,25 @@ A review of the whole branch against `main` (`9656a8b`) found nine defects: five
 Behind three of them is one pattern: each path that changed a query had its own idea of a valid query. There are now two judges, and nothing else decides:
 - the server's resolver decides what a query may hold (directly, or through `/query/check`);
 - `query.membership` decides what a snapshot records.
+
+## 14. The re-review (Codex, 2026-12-17)
+
+Codex reviewed the branch again at `9aaf4e9`, the §13 fixes included. It confirmed all nine as fixed, and found ten defects: three P1 and seven P2. Four of them it had posted on the PR against `579b635`. Each is fixed with a test that fails on `9aaf4e9` and passes on the fix; the failures were run on `9aaf4e9`'s own modules.
+
+| Finding | Fix | Test |
+|---|---|---|
+| P1. A metadata level's column id was its place in the TSV's first-appearance order, so `…genotype.0.fraction` was WT's fraction in one file and KO's in the same assignments reordered: a saved filter, sort or snapshot kept its id and changed its meaning | A level's id part is its typed value (`quant.level_token`: `true`/`false`, `v-<value>`, or `h-<BLAKE2b-64>`), its place only the catalogue's display order. A positional id of before names no column and is refused, so a restored view leaves it out and says so; none was ever published | `test_viz_explore.py`: the same assignments with the TSV's rows reversed give identical ids and values; a level added and one removed leave the others' ids; a positional id is a 422; the tokens |
+| P1. The quantity matrix was pinned, which admits past the budget: one quantity column left no room for any other query until the source closed | The matrix is an entry like any derived object: made under the request's lease (single flight, a heavy slot), refused beforehand by its estimate (the matrix and the table read to build it), evicted when nothing holds it. CPM is computed for the columns asked, not as a copy of the matrix | `test_viz_explore.py`: a matrix past the budget is refused and an unrelated cold column then loads; a matrix that fits is let go when unheld and made again |
+| P1. The deadlock fix let any thread making something run heavy work without a slot, so three light adjacencies loaded three cold layers at once with two slots | Only a thread holding a slot runs heavy work without waiting for one. A thread that waits on another's computation gives its slot back meanwhile and takes one again after, which keeps both the ceiling and the absence of deadlock (§3.3.2) | `test_viz_explore_budget.py`: three light computations each needing a heavy one, directly and through `Run.adjacency`, finish with at most two inside at once; the earlier deadlock tests assert the ceiling too; a heavy computation waiting on a light one that needs the only slot |
+| P2. A snapshot whose canonical filter passed 2,000 characters (ids for aliases, every parenthesis) could not be refreshed | A filter is parsed up to the canonical bound (8,000) and accepted past 2,000 only when it is its own canonical form; the same for a grouping's scope and edge filters (`filter.compile_filter`) | `test_viz_explore_selections.py`: a 100-predicate filter, a long scope and edge filter, each recorded past 2,000 and refreshed; a written filter past 2,000 still refused |
+| P2. "No groups" or a column after a layer grouping dropped the grouping a filter used, and the next query was refused | What the list is grouped by is apart from the definitions the query holds: one the filter, a column or the sort uses is kept, a new one never takes the name of one in use, one used by nothing is dropped (`state.applyGrouping`) | `explore.test.ts`: no groups, another definition, a column and back, each sent and accepted by the check route |
+| P2. A page opened from a selection named no revision, so it opened the latest | The selection's page carries the list's revision, as the gene's page and a restored one do | `TranscriptomeBrowser.test.ts`: the page request names the list's revision |
+| P2. A cached page answered with the first source's size and omissions: its id does not record its source | The tables are shared by the instance; its description is made for each request from that request's instance (`pages.page_meta`) | `test_viz_explore_pages.py`: 40 clusters then the 10 kept, then the 40 again |
+| P2. A stale save after a delete made the view again, and a slug saved again reused the deleted file's generations | An overwrite naming a generation of a file not there is a 409; a delete records the slug's generation (`.generations/<slug>`) and a slug saved again goes on from it. The layout PATCH is covered by the same check | `test_viz_explore_views.py`: a stale save after a delete, generations across a delete and a recreate, a PATCH racing a delete |
+| P2. Restoration cleared a filter whose string literal read like a selection (`contains "in set s1"`) | The regular-expression scan is gone: the server's check, which parses, is the only judge; selections of other clusters are not sent, so a filter on one is refused and cleared, and said | `view.test.ts`: such a filter restored intact; a filter on a selection of other clusters cleared by the check |
+| P2. A page's alignment ran outside the budget: every cold request aligned at once, the same page as often as asked, in a cache bounded by count | The alignment is a heavy budget computation keyed by the page (single flight, the slots, cancellation, counted by size); the table route reads it under a lease, a page the budget let go a 404 `page_unknown` | `test_viz_explore_pages.py`: four requests for two pages with one slot align twice, one at a time; a page the budget let go opens again |
+
+One pattern runs through several of them, as Codex put it: computational identity mixed with what a request means. The fixes keep them apart, as §13 did for selections:
+- a page's tables are its instance's, and what it says of its source is the request's;
+- a level is its value, not its place;
+- a grouping's definition is not what the list is grouped by.

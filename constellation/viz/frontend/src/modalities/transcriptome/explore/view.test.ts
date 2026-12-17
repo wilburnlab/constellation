@@ -209,7 +209,7 @@ describe('restoreView', () => {
     expect(r.report).toContain(
       'the clusters differ (population pop1 → pop9): ids are not used; its selections are unreconciled (reconcile them under Selections), and its open cluster is not opened',
     );
-    expect(r.report).toContain('the filter names selection mine, which is not of these clusters: it was cleared');
+    expect(r.report).toContain('left out: the filter “index.n_reads >= 2 and index.cluster_id in set mine” (no selection mine): it was cleared');
     // stages are not compared across populations: everything differs
     expect(r.report.some((l) => l.startsWith('stage '))).toBe(false);
   });
@@ -342,6 +342,15 @@ describe('restoreView: what is restored runs (Codex, 2026-12-17)', () => {
       group_sort: [['index.length', 'descending'], ['index.n_reads', 'ascending'], ['size', 'descending']],
     }));
     expect(r.state.get().query.group_sort).toEqual([['index.n_reads', 'ascending'], ['size', 'descending']]);
+    await runs(client, r.state);
+  });
+
+  it('keeps a filter whose string merely reads like a selection (Codex, 2026-12-17)', async () => {
+    const { client } = setup();
+    const filter = `${GENE} contains "in set lost"`;
+    const r = await restoreView(client, withQuery({ filter }));
+    expect(r.state.get().query.filter).toBe(filter);
+    expect(r.report).toEqual([]);
     await runs(client, r.state);
   });
 

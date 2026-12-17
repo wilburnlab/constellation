@@ -964,6 +964,7 @@ async def open_page(request: Request, session_id: str, key: str):
         Page,
         PageError,
         choose_instance,
+        page_bytes,
         page_meta,
     )
 
@@ -1000,19 +1001,31 @@ async def open_page(request: Request, session_id: str, key: str):
         inst = choose_instance(
             ids, _depths(handle, ids), revision=ex.revision, population=ex.population, frame=frame
         )
-        cache_key = (session_id, key, inst.page_id)
-        page = PAGES.get(cache_key)
-        if page is None:
+        # The alignment is the budget's like any heavy computation: one at a
+        # time per page however many ask (single flight), within the heavy
+        # slots, cancelled with its request, counted by its size and let go
+        # under pressure (Codex, 2026-12-17: it ran beside the budget, in a
+        # cache bounded by count). The tables are shared by every request
+        # for the instance; what is said of them is this request's, since an
+        # instance does not record its source's size.
+        budget_key = (ex.key, "page", inst.page_id)
+
+        def align():
             cancel.check()
-            tables = align_group(handle, inst.frame, inst.members, check=cancel.check)
+            return align_group(handle, inst.frame, inst.members, check=cancel.check)
+
+        with BUDGET.lease() as lease:
+            tables = BUDGET.get(
+                budget_key, align, page_bytes, lease,
+                what=f"page {inst.page_id}", heavy=True, cancel=cancel,
+            )
             index = handle.index
             row = handle.row(inst.frame)
             index_row = {
                 c: index.column(c)[row].as_py() for c in ("orf_start", "orf_end") if c in index.column_names
             }
-            page = Page(instance=inst, tables=tables)
-            page.meta = page_meta(page, index_row)
-            page = PAGES.put(cache_key, page)
+            meta = page_meta(Page(instance=inst, tables=tables), index_row)
+        PAGES.put((session_id, key, inst.page_id), Page(instance=inst, tables=None, key=budget_key))
         # the instance's members as a selection, so a query can read their
         # catalogue columns (``in set``); held again if it was let go
         members = hold(
@@ -1023,10 +1036,10 @@ async def open_page(request: Request, session_id: str, key: str):
                 {"kind": "page", "page": inst.page_id, "frame": inst.frame},
             ),
         )
-        return page, members
+        return meta, members
 
-    page, members = await _cancellable(request, make)
-    return _plain({**page.meta, "members": members.describe()})
+    meta, members = await _cancellable(request, make)
+    return _plain({**meta, "members": members.describe()})
 
 
 @router.get("/runs/{key}/pages/{page_id}/{table}")
@@ -1039,22 +1052,26 @@ def page_table(request: Request, session_id: str, key: str, page_id: str, table:
     _run(request, session_id, key)
     if table not in PAGE_TABLES:
         raise HTTPException(404, f"a page has no table {table!r}; it has {', '.join(PAGE_TABLES)}")
+    from constellation.viz.explore.budget import BUDGET
+
     page = PAGES.get((session_id, key, page_id))
-    if page is None:
-        raise HTTPException(
-            404,
-            {"error": "page_unknown", "page": page_id,
-             "detail": f"page {page_id} is not held here: open it again"},
+    with BUDGET.lease() as lease:
+        tables = BUDGET.acquire(page.key, lease) if page is not None else None
+        if tables is None:  # never opened here, or let go (by count or by the budget)
+            raise HTTPException(
+                404,
+                {"error": "page_unknown", "page": page_id,
+                 "detail": f"page {page_id} is not held here: open it again"},
+            )
+        got = getattr(tables, table)
+        return _arrow(
+            got,
+            headers={
+                "X-Atlas-Revision": page.instance.revision,
+                "X-Page": page_id,
+                "X-Total-Rows": str(got.num_rows),
+            },
         )
-    got = getattr(page.tables, table)
-    return _arrow(
-        got,
-        headers={
-            "X-Atlas-Revision": page.instance.revision,
-            "X-Page": page_id,
-            "X-Total-Rows": str(got.num_rows),
-        },
-    )
 
 
 @router.get("/runs/{key}/clusters/{cluster_id}/neighbours")

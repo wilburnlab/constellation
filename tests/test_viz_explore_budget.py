@@ -278,11 +278,13 @@ def test_two_heavy_computations_needing_one_another_request_is_making_do_not_dea
     assert not stuck, "deadlocked"
     assert not errors
     assert b.computed == {"g1": 1, "g2": 1, "layer": 1}
+    assert b.max_running_heavy <= 2
 
 
-def test_a_light_computation_needing_a_heavy_one_never_waits_for_a_slot():
+def test_a_light_computation_needing_a_heavy_one_while_both_slots_wait_on_it():
     # a request making something light (a layer's adjacency) that needs
-    # something heavy (the layer) while two heavy ones wait on the light one
+    # something heavy (the layer) while two heavy ones wait on the light one:
+    # they give their slots back while they wait, so the layer gets one
     b = MemoryBudget(10_000, heavy=2)
     b._heavy = _WatchedSlots(2)
     inside = threading.Barrier(3)
@@ -330,6 +332,7 @@ def test_a_light_computation_needing_a_heavy_one_never_waits_for_a_slot():
     assert not stuck, "deadlocked"
     assert not errors
     assert b.computed == {"g1": 1, "g2": 1, "adjacency": 1, "layer": 1}
+    assert b.max_running_heavy <= 2
 
 
 def test_a_request_waiting_for_a_slot_claims_nothing():
@@ -366,6 +369,153 @@ def test_a_request_waiting_for_a_slot_claims_nothing():
         t.join(10)
     assert not any(t.is_alive() for t in threads)
     assert not errors and "x" in b
+
+
+class _Concurrency:
+    """How many callers are inside at once, and the most there were."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self.now = 0
+        self.most = 0
+
+    def __enter__(self):
+        with self._lock:
+            self.now += 1
+            self.most = max(self.most, self.now)
+
+    def __exit__(self, *exc):
+        with self._lock:
+            self.now -= 1
+
+
+def test_light_computations_needing_heavy_ones_stay_within_the_slots():
+    # Codex, 2026-12-17: a thread making anything ran heavy work without a
+    # slot, so three cold layers each under a light adjacency loaded at once
+    # with two slots. Each must finish, and never more than two at once.
+    b = MemoryBudget(10**6, heavy=2)
+    inside = _Concurrency()
+
+    def load(name):
+        with inside:
+            time.sleep(0.3)  # long enough for all three to be inside at once
+        return name
+
+    def adjacency(name):
+        def run(cancel):
+            def make():
+                with b.lease() as inner:
+                    return b.get(("layer", name), lambda: load(name), lambda v: 1, inner,
+                                 heavy=True, cancel=cancel)
+            with b.lease() as lease:
+                b.get(("adjacency", name), make, lambda v: 1, lease, cancel=cancel)
+        return run
+
+    threads, cancels, errors = _run_all([adjacency(n) for n in "abc"])
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(10)
+    stuck = [t for t in threads if t.is_alive()]
+    for c in cancels:
+        c.set()
+    assert not stuck and not errors
+    assert inside.most == 2
+    assert b.max_running_heavy == 2
+    assert sorted(k for k in b.computed if k[0] == "layer") == [("layer", n) for n in "abc"]
+
+
+def test_run_adjacency_over_cold_layers_stays_within_the_slots():
+    # the same through the engine: Run.adjacency (light) loading a cold
+    # layer (heavy), three layers asked for at once
+    import pyarrow as pa
+
+    from constellation.viz.explore import catalogue as K
+    from constellation.viz.explore.engine import Run
+
+    b = MemoryBudget(10**8, heavy=2)
+    inside = _Concurrency()
+
+    class Source:
+        key = "src"
+        catalogue = K.Catalogue([])
+        n_rows = 0
+        id_column = "index.cluster_id"
+        reads_column = None
+
+        def load(self, column):
+            raise KeyError(column.id)
+
+        def layers(self):
+            return {n: {"family": "relation"} for n in "abc"}
+
+        def load_layer(self, name):
+            with inside:
+                time.sleep(0.3)
+            return pa.table({"src_cluster_id": pa.array([1], pa.int64()),
+                             "dst_cluster_id": pa.array([2], pa.int64())})
+
+    src = Source()
+
+    def ask(name):
+        def run(cancel):
+            with b.lease() as lease:
+                Run(src, lease, cancel, budget=b).adjacency(name)
+        return run
+
+    threads, cancels, errors = _run_all([ask(n) for n in "abc"])
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(10)
+    stuck = [t for t in threads if t.is_alive()]
+    for c in cancels:
+        c.set()
+    assert not stuck and not errors
+    assert inside.most == 2
+    assert b.max_running_heavy == 2
+
+
+def test_a_heavy_computation_waiting_on_one_that_needs_a_slot_lends_its_own():
+    # one slot: A (heavy) needs X (light), which another request is making
+    # and which needs Y (heavy). A gives its slot back while it waits.
+    b = MemoryBudget(10**6, heavy=1)
+    x_started = threading.Event()
+    a_waiting = threading.Event()
+
+    def x_make():
+        x_started.set()
+        a_waiting.wait(5)
+        with b.lease() as inner:
+            b.get("Y", lambda: "y", lambda v: 1, inner, heavy=True)
+        return "x"
+
+    def asks_x(cancel):
+        with b.lease() as lease:
+            b.get("X", x_make, lambda v: 1, lease, cancel=cancel)
+
+    def asks_a(cancel):
+        def a_make():
+            a_waiting.set()
+            with b.lease() as inner:
+                b.get("X", x_make, lambda v: 1, inner, cancel=cancel)
+            return "a"
+        with b.lease() as lease:
+            b.get("A", a_make, lambda v: 1, lease, heavy=True, cancel=cancel)
+
+    threads, cancels, errors = _run_all([asks_x, asks_a])
+    threads[0].start()
+    assert x_started.wait(5)
+    threads[1].start()
+    for t in threads:
+        t.join(10)
+    stuck = [t for t in threads if t.is_alive()]
+    for c in cancels:
+        c.set()
+    assert not stuck, "deadlocked"
+    assert not errors
+    assert b.computed == {"X": 1, "Y": 1, "A": 1}
+    assert b.max_running_heavy == 1
 
 
 def test_memory_is_given_back_once_enough_is_evicted(monkeypatch):

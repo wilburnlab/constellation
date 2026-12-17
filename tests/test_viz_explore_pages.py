@@ -312,3 +312,114 @@ def test_a_page_whose_client_goes_away_is_cancelled(family) -> None:
         R.align_group = original
     assert err.value.status_code == 499
     assert seen == [] and len(pages.PAGES._pages) == 0
+
+
+def test_what_a_page_says_of_its_source_is_the_requests(client, plain, monkeypatch) -> None:
+    # Codex, 2026-12-17: the instance's id does not record its source's
+    # size, and a cached page answered with the first source's counts.
+    monkeypatch.setattr(pages, "MAX_PAGE_MEMBERS", 10)
+    sid = _open(client, plain.atlas_dir)
+    base = _base(sid, plain.atlas_dir)
+    pop = _population(client, base)
+    first = _page(client, base, {"selection": _upload(client, base, list(range(40)), pop)})
+    assert (first["n_source"], first["n_members"], first["left_out"]) == (40, 10, 30)
+    rows = _arrow(client.get(f"{base}/pages/{first['page']}/rows"))
+    kept = sorted(rows.column("cluster_id").to_pylist())
+    again = _page(client, base, {"selection": _upload(client, base, kept, pop)})
+    assert again["page"] == first["page"]  # the same instance, its tables shared
+    assert (again["n_source"], again["n_members"], again["left_out"]) == (10, 10, 0)
+    # and the first source asked again says its own counts again
+    third = _page(client, base, {"selection": _upload(client, base, list(range(40)), pop)})
+    assert (third["n_source"], third["left_out"]) == (40, 30)
+
+
+class _Request:
+    """What ``open_page`` reads of a request, from a client that stays."""
+
+    def __init__(self, app, body: dict) -> None:
+        self.body = json.dumps(body).encode()
+        self.app = app
+        self.state = app.state
+
+    async def json(self):
+        return json.loads(self.body)
+
+    async def is_disconnected(self):
+        return False
+
+
+def test_pages_are_aligned_within_the_heavy_slots_and_once_each(family, monkeypatch) -> None:
+    # Codex, 2026-12-17: a page's alignment ran beside the budget: every
+    # cold request aligned at once, the same page as often as it was asked.
+    import threading
+    import time
+
+    import constellation.sequencing.transcriptome.atlas.read as R
+    from constellation.viz.explore import budget as B
+    from constellation.viz.explore.selections import Selection, hold
+    from constellation.viz.modalities.transcriptome import endpoints as E
+
+    one = B.MemoryBudget(B.DEFAULT_BYTES, heavy=1)
+    monkeypatch.setattr(B, "BUDGET", one)
+    cache.clear_all()
+    pages.PAGES.clear()
+    app = create_app({})
+    client = TestClient(app)
+    sid = _open(client, family.atlas_dir)
+    base = _base(sid, family.atlas_dir)
+    key = base.rsplit("/", 1)[1]
+    pop = _population(client, base)
+    sources = [[0, 1], [2, 3], [0, 1], [0, 1]]  # two pages, one asked thrice
+    handles = [hold(one, Selection.make(np.array(ids), pop, {})).digest for ids in sources]
+
+    lock = threading.Lock()
+    inside = {"now": 0, "most": 0, "calls": 0}
+    original = R.align_group
+
+    def slow_align(atlas, frame, members, *, check=None):
+        with lock:
+            inside["now"] += 1
+            inside["calls"] += 1
+            inside["most"] = max(inside["most"], inside["now"])
+        try:
+            time.sleep(0.3)
+            return original(atlas, frame, members, check=check)
+        finally:
+            with lock:
+                inside["now"] -= 1
+
+    monkeypatch.setattr(R, "align_group", slow_align)
+    got, errors = [], []
+
+    def ask(handle):
+        try:
+            got.append(asyncio.run(E.open_page(_Request(app, {"selection": handle}), sid, key)))
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [threading.Thread(target=ask, args=(h,)) for h in handles]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(30)
+    assert not errors and len(got) == 4
+    assert inside["calls"] == 2  # one alignment per page
+    assert inside["most"] == 1  # one heavy slot
+    assert len({r["page"] for r in got}) == 2
+
+
+def test_a_page_the_budget_let_go_is_unknown_and_opens_again(client, family) -> None:
+    from constellation.viz.explore.budget import BUDGET
+
+    sid = _open(client, family.atlas_dir)
+    base = _base(sid, family.atlas_dir)
+    pop = _population(client, base)
+    handle = _upload(client, base, [0, 1, 2], pop)
+    meta = _page(client, base, {"selection": handle})
+    assert any(k[1:2] == ("page",) for k in list(BUDGET._entries) if isinstance(k, tuple))
+    BUDGET.drop(lambda k: isinstance(k, tuple) and k[1:2] == ("page",))
+    r = client.get(f"{base}/pages/{meta['page']}/rows")
+    assert r.status_code == 404 and r.json()["detail"]["error"] == "page_unknown"
+    again = _page(client, base, {"selection": handle})
+    assert again["page"] == meta["page"]
+    assert client.get(f"{base}/pages/{meta['page']}/rows").status_code == 200

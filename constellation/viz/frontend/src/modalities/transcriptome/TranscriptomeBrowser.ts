@@ -537,7 +537,14 @@ export class TranscriptomeBrowser {
       state: this.exploreState!,
       autoFocus: autoOpen,
       layout,
-      onPage: (sel) => void this.openPage({ selection: sel.digest, label: `selection ${sel.name}` }),
+      // on the revision the list shows (a page without one opened the latest;
+      // Codex, 2026-12-17), as the gene's page and a restored one are
+      onPage: (sel) =>
+        void this.openPage({
+          selection: sel.digest,
+          label: `selection ${sel.name}`,
+          revision: this.exploreState?.get().revision ?? null,
+        }),
       schedule: this.opts.schedule,
       viewportHeight: this.opts.viewportHeight,
     });

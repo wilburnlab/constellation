@@ -1110,6 +1110,24 @@ describe('saved views', () => {
     expect(browser.viewReport).toEqual([]);
   });
 
+  it('opens the page of a selection on the revision the list shows (Codex, 2026-12-17)', async () => {
+    const routes = serveViews(STORED);
+    browser = new TranscriptomeBrowser({ ...TEST_OPTS, host, sessionId: SID });
+    await browser.mount();
+    await flush();
+    const state = exploreStateOf(browser);
+    expect(state.get().revision).toBe('rev-current');
+    state.putSelection({
+      name: 'mine', digest: 'd-mine', population: POPULATION, revision: 'rev-current', count: 2,
+      ids: BigInt64Array.from([0n, 1n]), provenance: { kind: 'hand' },
+    });
+    await flush();
+    (host.querySelector('.xp-sel-page') as HTMLButtonElement).click();
+    await flush();
+    const posted = (routes.bodies as Array<Record<string, any>>).filter((b) => b.page).map((b) => b.page);
+    expect(posted).toEqual([{ selection: 'd-mine', revision: 'rev-current' }]);
+  });
+
   it('gives the server a selection it let go, then saves again', async () => {
     const routes = serveViews(STORED);
     browser = new TranscriptomeBrowser({ ...TEST_OPTS, host, sessionId: SID });

@@ -50,6 +50,7 @@ from constellation.viz.explore.filter import (
     selections_used,
 )
 from constellation.viz.explore.grammar import (
+    MAX_CANONICAL,
     And,
     Compare,
     FilterError,
@@ -289,7 +290,9 @@ def resolve_grouping(
     if not isinstance(scope_raw, str):
         raise GroupingError("a scope is filter text", f"{where}.scope")
     try:
-        for n in _names_in(parse(scope_raw)):
+        # bounded as compile_filter bounds it (a canonical scope may be longer
+        # than one written), which refuses what is past it just after
+        for n in _names_in(parse(scope_raw, max_length=MAX_CANONICAL)):
             if n.text.startswith(GROUPING_PREFIX):
                 raise FilterError(
                     "a grouping's scope may not name a grouping (only stored columns and selections)",

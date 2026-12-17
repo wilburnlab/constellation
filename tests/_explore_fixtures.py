@@ -421,11 +421,15 @@ def _files(root: Path, under: Path) -> dict[str, str]:
 
 
 def write_samples_bundle(
-    directory: Path, names: dict[int, str] = SAMPLES, *, genotype: dict | None = GENOTYPE
+    directory: Path,
+    names: dict[int, str] = SAMPLES,
+    *,
+    genotype: dict | None = GENOTYPE,
+    reverse_rows: bool = False,
 ) -> Path:
     """A demultiplexing's ``samples/`` bundle (``Samples`` as a ParquetDir),
     with metadata (``genotype:category``, ``batch:int``) unless ``genotype``
-    is None."""
+    is None; ``reverse_rows``: its TSV's rows in the other order."""
     from constellation.sequencing.samples import Samples, read_sample_metadata, save_samples
 
     ids = sorted(names)
@@ -437,7 +441,7 @@ def write_samples_bundle(
         directory.mkdir(parents=True, exist_ok=True)
         tsv = directory.parent / f".{directory.name}-metadata.tsv"
         rows = ["sample_name\tgenotype:category\tbatch:int"]
-        for i in ids:
+        for i in (reversed(ids) if reverse_rows else ids):
             g = genotype.get(i)
             rows.append(f"{names[i]}\t{'' if g is None else g}\t{i % 2}")
         tsv.write_text("\n".join(rows) + "\n", encoding="utf-8")
@@ -457,6 +461,8 @@ def explore_atlas(
     twin_of: ExploreAtlas | None = None,
     n: int = N_CLUSTERS,
     consensus: dict[int, str] | None = None,
+    genotype: dict | None = GENOTYPE,
+    reverse_metadata: bool = False,
 ) -> ExploreAtlas:
     """Write an atlas directory under ``base / 'atlas'`` with one revision;
     with ``twin_of``, a new revision of that atlas whose odd ids name other
@@ -509,7 +515,9 @@ def explore_atlas(
     keys["tables"] = tkey
     R.write_stage_record(building, "tables", key=tkey, paths=["tables"], depends={})
     if samples:
-        write_samples_bundle(building / "samples")
+        write_samples_bundle(
+            building / "samples", genotype=genotype, reverse_rows=reverse_metadata
+        )
         inputs = {"files": _files(building / "samples", building / "samples"), "version": 1}
         skey = stage_key(**inputs)
         keys["samples"] = skey

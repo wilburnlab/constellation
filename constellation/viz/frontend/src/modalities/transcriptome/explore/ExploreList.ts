@@ -12,10 +12,10 @@ import { ColumnPicker } from './ColumnPicker';
 import { ExploreError, type ExploreClient } from './client';
 import { FilterBar } from './FilterBar';
 import { ident } from './filter_text';
-import { GroupPicker, GROUPING, GROUPING_ID } from './GroupPicker';
+import { GroupPicker } from './GroupPicker';
 import { SelectionsPanel } from './SelectionsPanel';
 import { groupedSource, keyJson, QueryRowSource } from './sources';
-import { DEFAULT_QUERY, type ExploreState } from './state';
+import { applyGrouping, DEFAULT_QUERY, displayGrouping, type ExploreState } from './state';
 import type { Catalogue, CatalogueColumn, GroupingReport, QueryMeta, SortSpec } from './types';
 import './explore.css';
 
@@ -144,7 +144,7 @@ export class ExploreList {
     this.picker = new ColumnPicker({ anchor: this.columnsBtn, onChange: (ids) => opts.state.setQuery({ columns: ids }) });
     this.grouper = new GroupPicker({
       anchor: this.groupBtn,
-      onApply: (c) => opts.state.setQuery({ group_by: c.group_by, groupings: c.groupings, group_sort: [] }),
+      onApply: (c) => opts.state.setQuery(applyGrouping(opts.state.get().query, c)),
     });
     this.groupBtn.addEventListener('click', () => this.fillGrouper());
     this.selections = new SelectionsPanel({
@@ -302,7 +302,7 @@ export class ExploreList {
   private groupSpecs(groupBy: string, shown: string[]): ColumnSpec[] {
     const key = this.columns.get(groupBy);
     const keySpec: ColumnSpec = key
-      ? { ...columnSpec(key, this.catalogue!), id: 'key', label: groupBy === GROUPING_ID ? 'group (deepest cluster)' : headerLabel(key), width: 160 }
+      ? { ...columnSpec(key, this.catalogue!), id: 'key', label: displayGrouping(groupBy) ? 'group (deepest cluster)' : headerLabel(key), width: 160 }
       : { id: 'key', label: 'group', width: 160 };
     const out: ColumnSpec[] = [
       keySpec,
@@ -423,9 +423,10 @@ export class ExploreList {
     this.filterBar.showError(null);
     const n = total.toLocaleString('en-US');
     if (meta.kind === 'groups') {
-      const report: GroupingReport | undefined = meta.groupings?.[GROUPING];
+      const shown = displayGrouping(s.query.group_by);
+      const report: GroupingReport | undefined = shown ? meta.groupings?.[shown] : undefined;
       let text = `${n} group${total === 1 ? '' : 's'}`;
-      if (report && s.query.group_by === GROUPING_ID) {
+      if (report) {
         text += ` · ${report.in_scope.toLocaleString('en-US')} clusters in scope`;
         const big = report.largest?.[0];
         if (big) text += ` · largest ${Number(big.size).toLocaleString('en-US')}`;

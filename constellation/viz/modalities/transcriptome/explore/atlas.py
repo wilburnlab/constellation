@@ -55,7 +55,6 @@ class AtlasExplore:
         self._lock = threading.RLock()
         self._catalogue: K.Catalogue | None = None
         self._capabilities: dict | None = None
-        self._matrix: Q.QuantMatrix | None = None
         self._samples: Any = None
         self._samples_read = False
         self._layers: dict | None = None
@@ -363,7 +362,8 @@ class AtlasExplore:
             return out
         levels = Q.metadata_levels(md.types, md.levels, md.table)
         for col, values in levels.items():
-            for i, value in enumerate(values):
+            for value in values:
+                token = Q.level_token(value)
                 shown = str(value).lower() if isinstance(value, bool) else str(value)
                 extra = {"metadata_column": col, "level": value}
                 for measure, typ, kind, desc in (
@@ -373,7 +373,7 @@ class AtlasExplore:
                 ):
                     out.append(
                         K.Column(
-                            id=K.column_id("quant", "level", col, i, measure),
+                            id=K.column_id("quant", "level", col, token, measure),
                             label=f"{col} = {shown} · {measure.replace('_', ' ')}",
                             role=K.QUANTITY,
                             owner="quant",
@@ -383,7 +383,7 @@ class AtlasExplore:
                             reducer="sum" if measure == "count" else None,
                             provenance=f"{prov} and the samples' metadata",
                             description=desc,
-                            source=("quant", "level", col, i, measure),
+                            source=("quant", "level", col, value, measure),
                             extra=extra,
                         )
                     )
@@ -405,24 +405,45 @@ class AtlasExplore:
 
     # ── values ───────────────────────────────────────────────────────
 
-    def matrix(self) -> Q.QuantMatrix:
+    def matrix(self, lease) -> Q.QuantMatrix:
+        """The counts as a dense matrix, held by ``lease``: an entry of the
+        budget like any derived object, made once however many ask together
+        (a heavy computation), evicted when nothing holds it and refused
+        beforehand when its estimate cannot fit beside what is held. It was
+        pinned, which admits past the budget: one quantity column could
+        leave no room for any other query until the source closed (Codex,
+        2026-12-17)."""
         import pyarrow.parquet as pq
 
-        with self._lock:
-            if self._matrix is None:
-                fq = self._fq_path()
-                if fq is None:
-                    raise KeyError("this revision holds no feature_quant")
-                ids, _names = self.quant_samples()
-                self._matrix = Q.build_matrix(
-                    self.index.column("cluster_id").to_numpy(),
-                    pq.read_table(fq, columns=["feature_id", "sample_id", "count"]),
-                    ids,
-                )
-                from constellation.viz.explore.budget import BUDGET
+        from constellation.viz.explore.budget import BUDGET
 
-                BUDGET.pin((self.key, "matrix"), self._matrix, self._matrix.nbytes)
-            return self._matrix
+        fq = self._fq_path()
+        if fq is None:
+            raise KeyError("this revision holds no feature_quant")
+
+        def make() -> Q.QuantMatrix:
+            ids, _names = self.quant_samples()
+            BUDGET.check("the quantity matrix", self.matrix_estimate(len(ids)))
+            return Q.build_matrix(
+                self.index.column("cluster_id").to_numpy(),
+                pq.read_table(fq, columns=["feature_id", "sample_id", "count"]),
+                ids,
+            )
+
+        return BUDGET.get(
+            (self.key, "matrix"), make, lambda m: m.nbytes, lease,
+            what="the quantity matrix", heavy=True,
+        )
+
+    def matrix_estimate(self, n_samples: int) -> int:
+        """Bytes building the matrix takes at most: the matrix (int64 counts
+        and unassigned) and, while it is built, the table read and its
+        arrays (three int64 columns, each read and made into numpy, and the
+        row and column positions)."""
+        import pyarrow.parquet as pq
+
+        rows = pq.ParquetFile(self._fq_path()).metadata.num_rows
+        return 8 * self.n_rows * (n_samples + 1) + 8 * rows * 8
 
     def read(self, column: K.Column) -> pa.Array:
         """The column's values, one per cluster in index order, as Explore
@@ -455,7 +476,12 @@ class AtlasExplore:
         ]
 
     def _quant(self, src: tuple) -> pa.Array:
-        m = self.matrix()
+        from constellation.viz.explore.budget import BUDGET
+
+        with BUDGET.lease() as lease:
+            return self._quant_of(self.matrix(lease), src)
+
+    def _quant_of(self, m: Q.QuantMatrix, src: tuple) -> pa.Array:
         if src[1] == "unassigned":
             return Q.unassigned_count(m)
         if src[1] == "sample":
@@ -464,8 +490,7 @@ class AtlasExplore:
         md = self.samples().metadata
         if src[1] == "missing":
             return Q.missing_fraction(m, Q.without_value(md.table, src[2]))
-        col, i, measure = src[2], int(src[3]), src[4]
-        value = Q.metadata_levels(md.types, md.levels, md.table)[col][i]
+        col, value, measure = src[2], src[3], src[4]
         members = Q.level_members(md.table, col, value)
         if measure == "count":
             return Q.level_count(m, members)

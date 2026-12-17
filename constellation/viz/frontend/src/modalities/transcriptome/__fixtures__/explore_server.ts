@@ -230,8 +230,10 @@ export class ExploreServer {
     const cols = new Map(COLUMNS.map((c) => [c.id, c]));
     const known = new Set(cols.keys());
     const sels = new Set(Object.keys(body.selections ?? {}));
-    const setsIn = (text: string) => [...text.matchAll(/in set (\w+)/g)].map((m) => m[1]);
-    const namesIn = (text: string) => [...text.matchAll(/\b(?:index|feature|query)\.[\w.]+/g)].map((m) => m[0]);
+    // what a filter names, outside its string literals (as the grammar reads it)
+    const code = (text: string) => text.replace(/"(?:[^"\\]|\\.)*"/g, '""');
+    const setsIn = (text: string) => [...code(text).matchAll(/in set (\w+)/g)].map((m) => m[1]);
+    const namesIn = (text: string) => [...code(text).matchAll(/\b(?:index|feature|query)\.[\w.]+/g)].map((m) => m[0]);
     for (const [name, def] of Object.entries((body.groupings ?? {}) as Record<string, { layers: Array<string | { name: string }>; scope?: string }>)) {
       for (const l of def.layers) {
         const layer = typeof l === 'string' ? l : l.name;

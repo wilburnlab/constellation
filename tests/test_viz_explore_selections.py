@@ -377,6 +377,63 @@ def test_a_query_is_checked_without_being_answered(client, atlas) -> None:
     assert refused({"columns": ["nope"]}) == "columns[0]"
 
 
+def test_every_snapshot_a_filter_makes_refreshes(client, atlas) -> None:
+    # Codex, 2026-12-17: a written filter is at most 2,000 characters, and a
+    # canonical one (ids for aliases, every parenthesis) may be longer: a
+    # 1,686-character filter recorded 2,488 and its refresh was a 422.
+    from constellation.viz.explore.grammar import MAX_LENGTH
+
+    sid = _open(client, atlas.atlas_dir)
+    base = _base(sid, atlas.atlas_dir)
+    text = " or ".join(f"cluster_id = {i}" for i in range(100))
+    assert len(text) <= MAX_LENGTH
+    t, info = _snapshot(client, base, {"filter": text, "columns": ["index.cluster_id"]})
+    recorded = info["provenance"]["query"]
+    assert len(recorded["filter"]) > MAX_LENGTH
+    r = _arrow(client.post(f"{base}/selections/refresh",
+                           json={"query": recorded, "selection": info["selection"]}))
+    assert sorted(r.column(0).to_pylist()) == sorted(t.column(0).to_pylist())
+    # a grouping's scope and edge filter the same way
+    scope = " or ".join(f"cluster_id = {i}" for i in range(0, 200, 2))
+    # an edge filter has no aliases: its canonical form grows by parentheses
+    edge = " or ".join(f"weight = {i} and weight >= 0" for i in range(64))
+    assert len(scope) <= MAX_LENGTH and len(edge) <= MAX_LENGTH
+    q = {
+        "groupings": {"g": {"layers": [{"name": "contained", "filter": edge}], "scope": scope}},
+        "columns": ["index.cluster_id", "query.grouping.g.id"],
+        "group_by": "query.grouping.g.id",
+        "group_key": 0,
+    }
+    t, info = _snapshot(client, base, q)
+    recorded = info["provenance"]["query"]
+    g = recorded["groupings"]["g"]
+    assert len(g["scope"]) > MAX_LENGTH and len(g["layers"][0]["filter"]) > MAX_LENGTH
+    r = _arrow(client.post(f"{base}/selections/refresh",
+                           json={"query": recorded, "selection": info["selection"]}))
+    assert sorted(r.column(0).to_pylist()) == sorted(t.column(0).to_pylist())
+
+
+def test_a_long_filter_is_accepted_only_as_its_own_canonical_form(client, atlas) -> None:
+    from constellation.viz.explore.grammar import MAX_LENGTH
+
+    sid = _open(client, atlas.atlas_dir)
+    base = _base(sid, atlas.atlas_dir)
+    # written, past the limit: refused, as before
+    text = " or ".join(f"cluster_id = {i}" for i in range(130))
+    assert len(text) > MAX_LENGTH
+    r = client.post(f"{base}/query/check", json={"filter": text})
+    assert r.status_code == 422 and "at most 2000 characters" in r.json()["detail"]["error"]
+    # the same canonical: accepted
+    short = " or ".join(f"cluster_id = {i}" for i in range(90))
+    canon = client.post(f"{base}/query/check", json={"filter": short}).json()["query"]["filter"]
+    assert len(canon) > MAX_LENGTH
+    r = client.post(f"{base}/query/check", json={"filter": canon})
+    assert r.status_code == 200 and r.json()["query"]["filter"] == canon
+    # canonical text with one space more is not its own canonical form
+    r = client.post(f"{base}/query/check", json={"filter": canon.replace(" or ", "  or ", 1)})
+    assert r.status_code == 422
+
+
 def test_reconcile_and_refresh_across_a_refinalized_twin(client, tmp_path) -> None:
     a = explore_atlas(tmp_path / "a")
     sid = _open(client, a.atlas_dir)

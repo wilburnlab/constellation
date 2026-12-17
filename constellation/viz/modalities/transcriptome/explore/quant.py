@@ -26,6 +26,7 @@ cluster's assigned reads). No ratio, fold change or test.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 
 import numpy as np
@@ -103,20 +104,21 @@ def sample_count(m: QuantMatrix, sample_id: int) -> pa.Array:
     return pa.array(m.counts[:, m.sample(sample_id)], pa.int64())
 
 
-def _cpm(m: QuantMatrix) -> tuple[np.ndarray, np.ndarray]:
-    """CPM of every cluster in every sample, and which samples have a
-    denominator."""
-    assigned = m.assigned
+def _cpm(m: QuantMatrix, cols: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """CPM of every cluster in the samples at ``cols`` (matrix columns), and
+    which of them have a denominator. Only those columns: the whole matrix
+    as floats would be a copy as large as the matrix."""
+    assigned = m.counts[:, cols].sum(axis=0, dtype=np.int64)
     has = assigned > 0
     with np.errstate(divide="ignore", invalid="ignore"):
-        cpm = m.counts * 1e6 / np.where(has, assigned, 1)
+        cpm = m.counts[:, cols] * 1e6 / np.where(has, assigned, 1)
     return cpm, has
 
 
 def sample_cpm(m: QuantMatrix, sample_id: int) -> pa.Array:
-    j = m.sample(sample_id)
-    cpm, has = _cpm(m)
-    return _nullable(cpm[:, j], bool(has[j]))
+    j = np.array([m.sample(sample_id)], np.int64)
+    cpm, has = _cpm(m, j)
+    return _nullable(cpm[:, 0], bool(has[0]))
 
 
 def _cols(m: QuantMatrix, sample_ids) -> np.ndarray:
@@ -130,11 +132,12 @@ def level_count(m: QuantMatrix, members) -> pa.Array:
 
 def level_mean_cpm(m: QuantMatrix, members) -> pa.Array:
     j = _cols(m, members)
-    cpm, has = _cpm(m)
-    j = j[has[j]] if j.size else j
     if j.size == 0:
         return pa.nulls(m.counts.shape[0], pa.float64())
-    return pa.array(cpm[:, j].mean(axis=1))
+    cpm, has = _cpm(m, j)
+    if not has.any():
+        return pa.nulls(m.counts.shape[0], pa.float64())
+    return pa.array(cpm[:, has].mean(axis=1))
 
 
 def level_fraction(m: QuantMatrix, members, with_value) -> pa.Array:
@@ -155,6 +158,33 @@ def missing_fraction(m: QuantMatrix, null_samples) -> pa.Array:
 
 def unassigned_count(m: QuantMatrix) -> pa.Array:
     return pa.array(m.unassigned, pa.int64())
+
+
+#: A level value written as itself in a column id: letters, digits, ``_``
+#: and ``-`` (no ``.``, the ids' separator), at most 48.
+_READABLE_LEVEL = re.compile(r"[A-Za-z0-9_\-]{1,48}")
+
+
+def level_token(value) -> str:
+    """A level's part of a column id, from its typed value, never from its
+    place among the levels (Codex, 2026-12-17: levels were numbered in the
+    order the metadata TSV first gave them, so ``…genotype.0.fraction``
+    meant WT in one file and KO in the same samples' rows reordered).
+
+    ``true`` / ``false`` for a bool; ``v-<value>`` for text that can be
+    written so; otherwise ``h-<BLAKE2b-64 of its UTF-8>`` (the standard
+    library's, as for viz source ids). The prefixes keep the
+    three forms apart, and none is a bare number, so a positional id of
+    before (``.0.``) names no column now and is refused, never read as
+    another level."""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    text = str(value)
+    if _READABLE_LEVEL.fullmatch(text):
+        return f"v-{text}"
+    import hashlib
+
+    return f"h-{hashlib.blake2b(text.encode('utf-8'), digest_size=8).hexdigest()}"
 
 
 def metadata_levels(types: dict[str, str], declared: dict[str, list], table: pa.Table) -> dict[str, list]:
@@ -197,6 +227,7 @@ __all__ = [
     "level_fraction",
     "level_mean_cpm",
     "level_members",
+    "level_token",
     "metadata_levels",
     "missing_fraction",
     "sample_count",

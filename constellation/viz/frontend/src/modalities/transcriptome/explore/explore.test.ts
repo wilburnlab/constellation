@@ -355,6 +355,62 @@ describe('ExploreList', () => {
     expect(pop.querySelector('.xp-group-msg')!.textContent).toBe('groupings.g.layers: no layer nope');
   });
 
+  it('keeps a grouping the query uses when the list is grouped otherwise (Codex, 2026-12-17)', async () => {
+    await mount();
+    const check = (q: unknown) => new ExploreClient(BASE, server.fetch).check(q as QueryBody);
+    const pick = (mode: string, setup?: (pop: HTMLElement) => void) => {
+      button(host, 'Group').click();
+      const pop = document.querySelector('.xp-group') as HTMLElement;
+      setup?.(pop);
+      const radio = pop.querySelector(`input[type=radio][value="${mode}"]`) as HTMLInputElement;
+      radio.checked = true;
+      button(pop, 'Apply').click();
+    };
+    const layer = (pop: HTMLElement, scope: string) => {
+      (pop.querySelector('input[data-layer="family"]') as HTMLInputElement).checked = true;
+      (pop.querySelector('.xp-group-scope') as HTMLInputElement).value = scope;
+    };
+    const family = { layers: ['family'], mode: 'restrict' };
+    pick('layers', (pop) => layer(pop, ''));
+    await settle();
+    state.setQuery({ filter: 'query.grouping.g.size >= 2' });
+    await settle();
+    // no groups: g stays, since the filter is on it
+    pick('none');
+    await settle();
+    let q = lastQuery();
+    expect(q.group_by).toBeUndefined();
+    expect(q.groupings).toEqual({ g: family });
+    await expect(check(q)).resolves.toBeTruthy();
+    // another definition does not take g's name, whose filter means g as it was
+    pick('layers', (pop) => layer(pop, 'index.n_reads >= 3'));
+    await settle();
+    q = lastQuery();
+    expect(q.group_by).toBe('query.grouping.g2.id');
+    expect(q.groupings).toEqual({ g: family, g2: { ...family, scope: 'index.n_reads >= 3' } });
+    expect(q.filter).toBe('query.grouping.g.size >= 2');
+    await expect(check(q)).resolves.toBeTruthy();
+    // by a column: g2 used by nothing now goes, g stays
+    pick('column', (pop) => ((pop.querySelector('select') as HTMLSelectElement).value = GENE));
+    await settle();
+    q = lastQuery();
+    expect(q.group_by).toBe(GENE);
+    expect(q.groupings).toEqual({ g: family });
+    await expect(check(q)).resolves.toBeTruthy();
+    // the filter cleared: nothing uses g, and no groups drops it
+    state.setQuery({ filter: '' });
+    pick('none');
+    await settle();
+    expect(lastQuery().groupings).toBeUndefined();
+    // the same definition as one held is that one, not a copy
+    state.setQuery({ filter: 'query.grouping.g.size >= 1', groupings: { g: family } as never });
+    await settle();
+    pick('layers', (pop) => layer(pop, ''));
+    await settle();
+    expect(lastQuery().group_by).toBe('query.grouping.g.id');
+    expect(lastQuery().groupings).toEqual({ g: family });
+  });
+
   it('colours rows by a count over the range of the list', async () => {
     await mount();
     const colour = host.querySelector('.xp-colour') as HTMLSelectElement;

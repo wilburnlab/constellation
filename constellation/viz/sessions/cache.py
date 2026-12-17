@@ -416,8 +416,20 @@ def _publish(
     from constellation.viz.sessions import views as V
 
     old = _existing(path)
-    old_generation = 0
+    # a slug deleted before goes on from its last generation, so a client
+    # that read a generation of the deleted file never matches the new one
+    old_generation = _deleted_generation(root, slug) if old is None else 0
     old_view_raw = None
+    if old is None and expected_generation is not None:
+        # an overwrite of what is no longer there is not a create (Codex,
+        # 2026-12-17: a stale save after a delete made the file again)
+        raise GenerationConflict(
+            f"{slug} is not saved now"
+            + (f" (deleted at generation {old_generation})" if old_generation else "")
+            + f": the generation {expected_generation} this save read is gone",
+            generation=old_generation,
+            saved_at="",
+        )
     if old is not None:
         old_schema = int(old.get("schema_version", 1))
         if old_schema > SAVED_SESSION_SCHEMA_VERSION:
@@ -715,10 +727,27 @@ def list_saved(*, root: Path | None = None) -> list[SavedSession]:
     return out
 
 
+def _generations_file(root: Path, slug: str) -> Path:
+    return root / ".generations" / slug
+
+
+def _deleted_generation(root: Path, slug: str) -> int:
+    """The generation ``slug`` was at when it was last deleted (0: never)."""
+    try:
+        return int(_generations_file(root, slug).read_text(encoding="utf-8").strip() or 0)
+    except (OSError, ValueError):
+        return 0
+
+
 def delete_saved(slug: str, *, root: Path | None = None) -> bool:
     """Remove a saved session by slug, then its sidecars; return True iff
     it existed. A file of a newer schema is removed too (deleting needs no
-    understanding of it), its sidecars by the server's pattern."""
+    understanding of it), its sidecars by the server's pattern.
+
+    Its generation is kept (``.generations/<slug>``), so a slug saved again
+    goes on from it: generations are never reused across a delete, and an
+    overwrite naming one of the deleted file's is refused rather than taken
+    for the new file's."""
     from constellation.core.locks import file_lock
 
     if root is None:
@@ -729,6 +758,20 @@ def delete_saved(slug: str, *, root: Path | None = None) -> bool:
     with file_lock(root / ".locks" / f"{slug}.lock"):
         if not path.exists():
             return False
+        try:
+            raw = tomllib.loads(path.read_text(encoding="utf-8"))
+            generation = int(raw.get("generation", 0))
+        except (OSError, tomllib.TOMLDecodeError, TypeError, ValueError):
+            generation = 0
+        generation = max(generation, _deleted_generation(root, slug))
+        record = _generations_file(root, slug)
+        record.parent.mkdir(parents=True, exist_ok=True)
+        tmp = record.with_name(f".{slug}.tmp-{os.getpid()}-{secrets.token_hex(4)}")
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(f"{generation}\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, record)  # recorded before the file goes
         path.unlink()
         _sweep(root, slug, keep=set())
     return True

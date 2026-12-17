@@ -5,8 +5,12 @@ A page *instance* is fixed when it is opened: the revision and its
 population, the frame cluster and the member list. Its id is a digest of
 those, so the same source and frame open the same instance, and nothing
 re-chooses it later. The instance's tables are made once, by the domain's
-``align_group``, and kept in a small LRU; an evicted instance is a 404
-``page_unknown`` and the client opens it again.
+``align_group``, as an entry of Explore's budget (a heavy computation:
+single flight, within the slots, counted by size); this module keeps which
+pages were opened where, in a small LRU. A page let go by either is a 404
+``page_unknown`` and the client opens it again. What a page's description
+says of its source (its size, how many were left out) is the request's,
+never the cached instance's: two sources may keep the same members.
 """
 
 from __future__ import annotations
@@ -14,7 +18,7 @@ from __future__ import annotations
 import hashlib
 import threading
 from collections import OrderedDict
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
@@ -102,11 +106,20 @@ def choose_instance(
 
 @dataclass
 class Page:
-    """An opened instance and its tables (an ``atlas.group.GroupTables``)."""
+    """An opened instance and its tables (an ``atlas.group.GroupTables``),
+    or, as :data:`PAGES` keeps it, the budget key they are held under."""
 
     instance: Instance
-    tables: Any
-    meta: dict = field(default_factory=dict)
+    tables: Any = None
+    key: tuple | None = None
+
+
+def page_bytes(tables) -> int:
+    """What a page's tables hold (the budget's size of the entry)."""
+    return int(
+        tables.rows.nbytes + tables.departures.nbytes + tables.insertions.nbytes
+        + len(tables.frame_sequence)
+    )
 
 
 class PageCache:
@@ -175,5 +188,6 @@ __all__ = [
     "PageCache",
     "PageError",
     "choose_instance",
+    "page_bytes",
     "page_meta",
 ]

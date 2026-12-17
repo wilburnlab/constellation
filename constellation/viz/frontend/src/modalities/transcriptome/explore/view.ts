@@ -320,17 +320,13 @@ export async function restoreView(
       provenance: s.provenance ?? {},
     });
   }
-  // A filter naming a selection of other clusters cannot run here.
-  for (const m of fitted.query.filter.matchAll(/\bin\s+set\s+`?([A-Za-z_][A-Za-z0-9_]*)`?/g)) {
-    const sel = selections.get(m[1]);
-    if (!sel || sel.population !== cat.population) {
-      report.push(`the filter names selection ${m[1]}, which is not of these clusters: it was cleared`);
-      fitted.query.filter = '';
-      break;
-    }
-  }
-  // Whatever else this revision cannot resolve (a scope, a filter naming
-  // what is not here, a group order without its aggregate), the server says.
+  // Whatever this revision cannot resolve (a filter or a scope naming a
+  // selection of other clusters or what is not here, a group order without
+  // its aggregate), the server says: only its grammar knows what a filter
+  // names (a scan of the text took `contains "in set s1"` for a selection,
+  // and cleared a filter that runs; Codex, 2026-12-17). Selections of other
+  // clusters are not sent (`ExploreState.selectionRefs`), so a filter on
+  // one is refused and cleared, and said.
   const settled = await settleQuery(client, cat, fitted.query, selections);
   fitted.query = settled.query;
   for (const x of settled.dropped) report.push(`left out: ${x}`);

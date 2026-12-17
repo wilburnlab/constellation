@@ -4,13 +4,18 @@
 
 import { Anchored } from './popover';
 import { headerLabel } from './cells';
+import { displayGrouping, type GroupChoice } from './state';
 import type { CatalogueColumn, GroupingDef } from './types';
 
-/** The grouping the picker defines, by this name. */
+/** The name the picker gives a grouping it defines, unless one in use has
+ *  it (``state.applyGrouping``). */
 export const GROUPING = 'g';
 export const GROUPING_ID = `query.grouping.${GROUPING}.id`;
 
-export interface GroupChoice {
+export type { GroupChoice };
+
+/** What the list groups by now, and the definitions its query holds. */
+export interface GroupCurrent {
   group_by: string | null;
   groupings: Record<string, GroupingDef>;
 }
@@ -90,14 +95,15 @@ export class GroupPicker {
   }
 
   /** The columns and layers on offer, and what is chosen now. */
-  set(columns: CatalogueColumn[], layers: string[], current: GroupChoice): void {
+  set(columns: CatalogueColumn[], layers: string[], current: GroupCurrent): void {
     this.column.innerHTML = '';
     for (const c of columns.filter(groupable)) {
       const o = el('option', undefined, headerLabel(c));
       o.value = c.id;
       this.column.appendChild(o);
     }
-    const def = current.groupings[GROUPING];
+    const shown = displayGrouping(current.group_by);
+    const def = shown ? current.groupings[shown] : undefined;
     const used = new Map<string, string>();
     for (const l of def?.layers ?? []) {
       if (typeof l === 'string') used.set(l, '');
@@ -123,7 +129,7 @@ export class GroupPicker {
     this.modeLayers.disabled = !layers.length;
     this.scope.value = def?.scope ?? '';
     this.scopeMode.value = def?.mode ?? 'restrict';
-    if (current.group_by === GROUPING_ID && def) this.modeLayers.checked = true;
+    if (shown && def) this.modeLayers.checked = true;
     else if (current.group_by) {
       this.modeColumn.checked = true;
       this.column.value = current.group_by;
@@ -136,12 +142,12 @@ export class GroupPicker {
 
   private apply(): void {
     if (this.modeNone.checked) {
-      this.opts.onApply({ group_by: null, groupings: {} });
+      this.opts.onApply({ group_by: null, define: null });
       this.pop.close();
       return;
     }
     if (this.modeColumn.checked) {
-      this.opts.onApply({ group_by: this.column.value || null, groupings: {} });
+      this.opts.onApply({ group_by: this.column.value || null, define: null });
       this.pop.close();
       return;
     }
@@ -159,7 +165,7 @@ export class GroupPicker {
     const def: GroupingDef = { layers, mode: this.scopeMode.value as 'restrict' | 'induced' };
     if (this.scope.value.trim()) def.scope = this.scope.value.trim();
     this.showMessage('');
-    this.opts.onApply({ group_by: GROUPING_ID, groupings: { [GROUPING]: def } });
+    this.opts.onApply({ group_by: null, define: def });
     this.pop.close();
   }
 

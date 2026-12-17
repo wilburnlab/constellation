@@ -83,6 +83,66 @@ export function fitGroupSort(q: QueryState, aggregatable: (id: string) => boolea
   );
 }
 
+const GROUPING_REF = /^query\.grouping\.([A-Za-z_][A-Za-z0-9_]*)\./;
+
+/** The grouping whose components ``groupBy`` groups by
+ *  (``query.grouping.<name>.id``), if it does. */
+export function displayGrouping(groupBy: string | null | undefined): string | null {
+  const m = groupBy ? /^query\.grouping\.([A-Za-z_][A-Za-z0-9_]*)\.id$/.exec(groupBy) : null;
+  return m ? m[1] : null;
+}
+
+/** The groupings ``q`` uses other than to group by: those its filter, its
+ *  columns, its sort or its group order name. A name in the filter's text
+ *  is counted wherever it stands (a string literal included): keeping a
+ *  definition nothing uses costs nothing, dropping one a filter uses made
+ *  the query fail. */
+export function groupingsUsed(q: QueryState): Set<string> {
+  const out = new Set<string>();
+  const take = (id: string) => {
+    const m = GROUPING_REF.exec(id);
+    if (m) out.add(m[1]);
+  };
+  for (const c of q.columns) take(c);
+  for (const [c] of q.sort) take(c);
+  for (const [c] of q.group_sort) take(c);
+  for (const m of q.filter.matchAll(/query\.grouping\.([A-Za-z_][A-Za-z0-9_]*)\./g)) out.add(m[1]);
+  return out;
+}
+
+/** What the group picker chose: group by nothing, by a column, or by the
+ *  components of a grouping it ``define``s. */
+export interface GroupChoice {
+  group_by: string | null;
+  define: GroupingDef | null;
+}
+
+/** ``q``'s grouping fields after ``choice``. Which grouping the list is
+ *  grouped by is apart from the definitions the query holds: a definition
+ *  the filter, a column or the sort uses is kept whatever the list is
+ *  grouped by, and a new definition never replaces one in use, whose
+ *  meaning the expressions on it would silently take (it gets a name of
+ *  its own). A definition used by nothing is dropped. (Codex, 2026-12-17:
+ *  "no groups" dropped a grouping the filter used, and the next query was
+ *  refused.) The group order goes with any change of grouping. */
+export function applyGrouping(q: QueryState, choice: GroupChoice, base = 'g'): Pick<QueryState, 'group_by' | 'groupings' | 'group_sort'> {
+  const used = groupingsUsed({ ...q, group_sort: [] });
+  const groupings: Record<string, GroupingDef> = {};
+  for (const n of used) if (q.groupings[n]) groupings[n] = q.groupings[n];
+  let groupBy = choice.group_by;
+  if (choice.define) {
+    const want = JSON.stringify(choice.define);
+    let name = Object.keys(q.groupings).find((n) => JSON.stringify(q.groupings[n]) === want);
+    if (!name) {
+      name = base;
+      for (let i = 2; groupings[name]; i += 1) name = `${base}${i}`;
+    }
+    groupings[name] = choice.define;
+    groupBy = `query.grouping.${name}.id`;
+  }
+  return { group_by: groupBy, groupings, group_sort: [] };
+}
+
 function freeze<T extends object>(o: T): T {
   return Object.freeze(o);
 }

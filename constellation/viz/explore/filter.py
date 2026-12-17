@@ -40,6 +40,7 @@ from constellation.viz.explore.grammar import (
     Compare,
     FilterError,
     MAX_CANONICAL,
+    MAX_LENGTH,
     InList,
     Member,
     Name,
@@ -159,9 +160,20 @@ def check(
 def compile_filter(
     text: str | None, catalogue: K.Catalogue, *, selections: Container[str] | None = None
 ) -> tuple[Node | None, str]:
-    """Parse and check ``text``: the resolved tree and its canonical text."""
-    node = check(parse(text or ""), catalogue, selections=selections)
+    """Parse and check ``text``: the resolved tree and its canonical text.
+
+    What is written is at most :data:`MAX_LENGTH` characters; a canonical
+    text (what a snapshot records and a view saves, ids for aliases and
+    every parenthesis) may be up to :data:`MAX_CANONICAL`, and is accepted
+    back at that length only when it is its own canonical form. Every
+    filter this accepts records a text it accepts again (Codex,
+    2026-12-17: a 1,686-character filter recorded 2,488 characters, and
+    the snapshot could not be refreshed)."""
+    text = text or ""
+    node = check(parse(text, max_length=MAX_CANONICAL), catalogue, selections=selections)
     out = canonical(node)
+    if len(text) > MAX_LENGTH and text != out:
+        raise FilterError(f"a filter is at most {MAX_LENGTH} characters ({len(text)})", MAX_LENGTH)
     if len(out) > MAX_CANONICAL:
         raise FilterError(
             f"the filter's canonical form is {len(out)} characters, past {MAX_CANONICAL}: use a selection",
