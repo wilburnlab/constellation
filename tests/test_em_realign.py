@@ -162,7 +162,7 @@ def _align_finalist_reference(read, template, *, q_start, q_end, t_start, t_end,
     """`align_finalist` as it was before 2026-11-20: the list functions,
     composed in full (merge everywhere, score trim, then statistics)."""
     from constellation.sequencing.align.pairwise import pairwise_align
-    from constellation.sequencing.transcriptome.cluster.denovo.em import realign as R
+    from constellation.sequencing.transcriptome.cluster.denovo import realign as R
 
     q_len, t_len = len(read), len(template)
     if q_len == 0 or t_len == 0:
