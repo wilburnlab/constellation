@@ -982,6 +982,18 @@ def _build_transcriptome_parser(subs) -> None:
         ),
     )
     p_dem.add_argument(
+        "--sample-metadata",
+        default=None,
+        metavar="TSV",
+        help=(
+            "typed columns per sample (a genotype, an age), kept in "
+            "<output-dir>/samples/ and carried into the atlas. First column "
+            "sample_name, one row per sample; every other column is name or "
+            "name:type with type string, int, float, bool or category (an "
+            "undeclared column is a string). Empty cells are null."
+        ),
+    )
+    p_dem.add_argument(
         "--library-design",
         default="cdna_wilburn_v1",
         help="LibraryDesign name (see designs.available_designs())",
@@ -2349,6 +2361,25 @@ def _build_transcriptome_parser(subs) -> None:
             "the one the run's manifest names, when it is there)"
         ),
     )
+    meta = p_atlas.add_mutually_exclusive_group()
+    meta.add_argument(
+        "--sample-metadata",
+        default=None,
+        metavar="TSV",
+        help=(
+            "attach typed columns per sample to the atlas's samples (replacing "
+            "any it has): first column sample_name, one row per sample, every "
+            "other column name or name:type (string, int, float, bool, "
+            "category). Without it a rebuild keeps the current revision's "
+            "metadata while the samples are the ones it was attached to, and "
+            "stops if they changed"
+        ),
+    )
+    meta.add_argument(
+        "--no-sample-metadata",
+        action="store_true",
+        help="build without sample metadata (the current revision's is not kept)",
+    )
     p_atlas.add_argument("--threads", type=int, default=1, help="alignment workers")
     p_atlas.add_argument(
         "--resume",
@@ -2748,6 +2779,20 @@ def _cmd_transcriptome_demultiplex(args: argparse.Namespace) -> int:
         default_acquisition_id=args.acquisition_id,
     )
     samples = Samples.from_records(samples=sample_rows, edges=edge_rows)
+    if args.sample_metadata:
+        from constellation.sequencing.samples import (
+            SampleMetadataError,
+            read_sample_metadata,
+        )
+
+        # Read before any work, so a bad sheet costs nothing.
+        try:
+            samples = samples.with_metadata(
+                read_sample_metadata(Path(args.sample_metadata).expanduser(), samples)
+            )
+        except SampleMetadataError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
 
     # Build (file, acquisition_id) input list for the pipeline.
     if len(input_files) == 1 and len(file_to_acq) <= 1:
@@ -4952,6 +4997,13 @@ def _cmd_transcriptome_atlas(args: argparse.Namespace) -> int:
             run,
             out,
             demux_dir=Path(args.demux_dir).expanduser() if args.demux_dir else None,
+            sample_metadata=(
+                False
+                if args.no_sample_metadata
+                else Path(args.sample_metadata).expanduser()
+                if args.sample_metadata
+                else None
+            ),
             threads=args.threads,
             resume=args.resume,
             fasta=not args.no_fasta,

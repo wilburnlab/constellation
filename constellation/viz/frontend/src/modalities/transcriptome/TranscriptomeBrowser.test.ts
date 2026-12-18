@@ -1,10 +1,13 @@
-import { Bool, Int32, Int64, Table, Uint8, tableToIPC, vectorFromArray } from 'apache-arrow';
+import { Bool, Int32, Int64, Schema, Table, Uint8, tableToIPC, vectorFromArray } from 'apache-arrow';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { pageMeta, pageTableBytes } from './__fixtures__/page';
 import { STORE_REVISION, storeMeta, storeTables } from './__fixtures__/store';
 import { supportMeta, supportTables } from './__fixtures__/support';
-import { NodePicker } from './NodePicker';
+import { RunList } from './RunList';
 import { TranscriptomeBrowser, parseInitial, parseTemplate } from './TranscriptomeBrowser';
 import { FLAG_COLOURS, type SupportView } from './SupportView';
+import type { ExploreState } from './explore/state';
+import type { SavedView } from './explore/view';
 import type { RunInfo, SupportMeta } from './types';
 
 const SID = 's1';
@@ -61,16 +64,112 @@ const DETAIL = {
   ],
 };
 
+// ── Explore's routes (docs/plans/explore-v2.md), as a fake server answers them
+
+const POPULATION = 'e5426c7e9e9338a929b6ccac62c309a0';
+const index = (id: string, label: string, kind: string, units: string | null = null) => ({
+  id, label, role: 'index', owner: 'index', provenance: 'the index', licence: 'constellation', type: 'int', kind,
+  levels: null, units, description: label, feature_set: null, state_column: null,
+  reducer: kind === 'count' ? 'sum' : null, filterable: true, sortable: true,
+});
+const CATALOGUE_COLUMNS = [
+  index('index.cluster_id', 'cluster_id', 'id'),
+  index('index.n_reads', 'n_reads', 'count', 'reads'),
+  index('index.length', 'length', 'length', 'nt'),
+  index('index.protein_length', 'protein_length', 'length', 'aa'),
+];
+
+/** The layers the catalogue offers (a test of the gene's page sets it). */
+let catalogueLayers: string[] = [];
+
+function catalogue(revision: string) {
+  return {
+    revision, population: POPULATION, semantics: 1, n_rows: 3,
+    capabilities: { features: false, layers: catalogueLayers, relations: false, samples: true, metadata: false, quantities: false, fasta: true, grouping_layers: catalogueLayers },
+    columns: CATALOGUE_COLUMNS,
+  };
+}
+
+const ROWS: Record<string, bigint[] | number[]> = {
+  'index.cluster_id': [42n, 7n, 3n],
+  'index.n_reads': [6n, 4n, 2n],
+  'index.length': [12, 900, 400],
+  'index.protein_length': [0, 250, 80],
+  // the same_gene grouping's components (a page of a cluster's gene)
+  'query.grouping.gene.id': [100n, 100n, 200n],
+};
+
+/** A query's answer: the asked columns of the three clusters, its window. */
+function queryAnswer(body: Record<string, unknown>, revision: string): Response {
+  const w = (body.window ?? { offset: 0, limit: 200 }) as { offset: number; limit: number };
+  const cols: Record<string, unknown> = {};
+  for (const id of ['index.cluster_id', ...((body.columns as string[]) ?? [])]) {
+    const v = ROWS[id];
+    if (!v || id in cols) continue;
+    const slice = v.slice(w.offset, w.offset + w.limit);
+    cols[id] = typeof slice[0] === 'bigint' || id === 'index.cluster_id' ? vectorFromArray(slice as bigint[], new Int64()) : vectorFromArray(slice as number[], new Int32());
+  }
+  const meta = {
+    query: { ...body, revision }, id: 'q1', rows_id: 'rows1', groups_id: 'groups1', filter: String(body.filter ?? ''),
+    revision, population: POPULATION, total: 3, kind: 'rows', groupings: {},
+  };
+  const t = new Table(cols as never);
+  const withMeta = new Table(new Schema(t.schema.fields, new Map([['constellation.query', JSON.stringify(meta)]])), t.batches);
+  return new Response(tableToIPC(withMeta, 'stream') as Uint8Array<ArrayBuffer>, {
+    status: 200,
+    headers: { 'X-Total-Rows': '3', 'X-Atlas-Revision': revision, 'X-Query-Id': 'q1' },
+  });
+}
+
+/** Explore's routes of the run at ``base``, or null. */
+function exploreRoute(path: string, base: string, init: RequestInit | undefined, revision: string, bodies?: unknown[]): Response | null {
+  if (path === `${base}/columns`) return new Response(JSON.stringify(catalogue(revision)), { status: 200 });
+  if (path === `${base}/query` && init?.method === 'POST') {
+    const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+    bodies?.push(body);
+    return queryAnswer(body, (body.revision as string) ?? revision);
+  }
+  if (path === `${base}/query/check` && init?.method === 'POST') {
+    // every query here resolves (the checks themselves: explore/view.test.ts)
+    const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+    return new Response(JSON.stringify({ query: body, revision, population: POPULATION }), { status: 200 });
+  }
+  if (path === `${base}/selections/query` && init?.method === 'POST') {
+    const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+    bodies?.push({ snapshot: body });
+    const ids = vectorFromArray([42n, 7n], new Int64());
+    const t = new Table({ cluster_id: ids });
+    const meta = { selection: 'sel-gene', population: POPULATION, count: 2, provenance: { kind: 'query' }, revision };
+    const withMeta = new Table(new Schema(t.schema.fields, new Map([['constellation.selection', JSON.stringify(meta)]])), t.batches);
+    return new Response(tableToIPC(withMeta, 'stream') as Uint8Array<ArrayBuffer>, { status: 200 });
+  }
+  if (path === `${base}/pages` && init?.method === 'POST') {
+    bodies?.push({ page: JSON.parse(String(init.body)) });
+    return new Response(JSON.stringify(pageMeta()), { status: 200 });
+  }
+  const pageTable = path.match(/\/pages\/\w+\/(rows|departures|insertions)$/);
+  if (pageTable && path.startsWith(base)) {
+    return new Response(pageTableBytes(pageTable[1] as 'rows') as Uint8Array<ArrayBuffer>, { status: 200 });
+  }
+  return null;
+}
+
+/** The browser as the tests make it: lists drawn on microtasks. */
+const TEST_OPTS = { schedule: (fn: () => void) => queueMicrotask(fn) };
+
 interface Server {
   urls: string[];
   meta: (url: URL) => SupportMeta;
+  bodies?: unknown[];
 }
 
 function install(server: Server): void {
-  vi.stubGlobal('fetch', async (input: string) => {
+  vi.stubGlobal('fetch', async (input: string, init?: RequestInit) => {
     server.urls.push(input);
     const url = new URL(input, 'http://x');
     const path = url.pathname;
+    const explore = exploreRoute(path, BASE, init, 'rev-current', server.bodies);
+    if (explore) return explore;
     const json = (body: unknown) => new Response(JSON.stringify(body), { status: 200 });
     const arrow = (t: Table, headers: Record<string, string> = {}) =>
       new Response(tableToIPC(t, 'stream') as Uint8Array<ArrayBuffer>, { status: 200, headers });
@@ -114,6 +213,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  catalogueLayers = [];
   browser?.dispose();
   browser = null;
   host.remove();
@@ -123,17 +223,17 @@ afterEach(() => {
 
 /** Mount, and pick the first cluster. */
 async function open(): Promise<SupportView> {
-  browser = new TranscriptomeBrowser({ host, sessionId: SID });
+  browser = new TranscriptomeBrowser({ ...TEST_OPTS, host, sessionId: SID });
   await browser.mount();
   await flush();
-  (host.querySelector('.tx-picker-table tbody tr') as HTMLTableRowElement).click();
+  (host.querySelector('.tx-runlist .ct-row[data-index="0"] .ct-cell') as HTMLElement).click();
   await flush();
   return (browser as unknown as { support: SupportView }).support;
 }
 
 describe('TranscriptomeBrowser', () => {
   it('opens nothing until a cluster is picked (the largest can take a minute)', async () => {
-    browser = new TranscriptomeBrowser({ host, sessionId: SID });
+    browser = new TranscriptomeBrowser({ ...TEST_OPTS, host, sessionId: SID });
     await browser.mount();
     await flush();
     expect(server.urls.some((u) => u.includes('/support'))).toBe(false);
@@ -145,7 +245,7 @@ describe('TranscriptomeBrowser', () => {
     expect(parseInitial('#template=12:13194139969773')).toEqual({ template: { round: 12, templateId: 13194139969773 } });
     expect(parseInitial('#template=12:#1234')).toEqual({ template: { round: 12, templateId: 12 * 2 ** 40 + 1234 } });
     expect(parseInitial('#nothing')).toBeUndefined();
-    browser = new TranscriptomeBrowser({ host, sessionId: SID, initial: { template: { round: 1, templateId: 7 } } });
+    browser = new TranscriptomeBrowser({ ...TEST_OPTS, host, sessionId: SID, initial: { template: { round: 1, templateId: 7 } } });
     await browser.mount();
     await flush();
     expect(server.urls.filter((u) => u.includes('/rounds/1/templates/7/support'))).toHaveLength(7);
@@ -162,9 +262,11 @@ describe('TranscriptomeBrowser', () => {
       offset: '0',
       limit: '200',
     });
-    expect(host.querySelectorAll('.tx-picker-table tbody tr')).toHaveLength(3);
+    expect(host.querySelectorAll('.tx-runlist .ct-spacer > .ct-row')).toHaveLength(3);
     expect(host.querySelector('.tx-picker-status')!.textContent).toBe('3 clusters');
-    expect(host.querySelector('tr.selected')!.getAttribute('data-cluster')).toBe('42');
+    const selected = host.querySelector('.tx-runlist .ct-row.selected') as HTMLElement;
+    expect(selected.dataset.index).toBe('0');
+    expect(selected.children[0].textContent).toBe('42');
     // One summary and the six tables, all for this cluster's own node.
     const support = server.urls.filter((u) => u.includes('/clusters/42/support'));
     expect(support).toHaveLength(7);
@@ -333,10 +435,10 @@ describe('TranscriptomeBrowser', () => {
       if (path === `${BASE}/clusters/42`) return late;
       return real(input.replace('src-other', KEY));
     });
-    browser = new TranscriptomeBrowser({ host, sessionId: SID });
+    browser = new TranscriptomeBrowser({ ...TEST_OPTS, host, sessionId: SID });
     await browser.mount();
     await flush();
-    (host.querySelector('.tx-picker-table tbody tr') as HTMLTableRowElement).click();
+    (host.querySelector('.tx-runlist .ct-row[data-index="0"] .ct-cell') as HTMLElement).click();
     await flush();
     const runSel = host.querySelector('.tx-top select') as HTMLSelectElement;
     runSel.value = 'src-other';
@@ -348,7 +450,7 @@ describe('TranscriptomeBrowser', () => {
   });
 
   it('dispose removes the widget and drops late replies', async () => {
-    browser = new TranscriptomeBrowser({ host, sessionId: SID });
+    browser = new TranscriptomeBrowser({ ...TEST_OPTS, host, sessionId: SID });
     const mounting = browser.mount();
     browser.dispose();
     await mounting;
@@ -391,12 +493,12 @@ function serve(run: RunInfo): void {
           evidence: EVIDENCE,
         })
       : replayMeta(url);
-  vi.stubGlobal('fetch', async (input: string) => {
+  vi.stubGlobal('fetch', async (input: string, init?: RequestInit) => {
     if (new URL(input, 'http://x').pathname === `/api/transcriptome/sessions/${SID}/runs`) {
       server.urls.push(input);
       return new Response(JSON.stringify([run]), { status: 200 });
     }
-    return inner(input);
+    return inner(input, init);
   });
 }
 
@@ -409,7 +511,7 @@ function wsButton(name: 'Explore' | 'Inspect'): HTMLButtonElement {
 describe('Explore and Inspect', () => {
   it('a run with an atlas opens in Explore, its first cluster read from the store', async () => {
     serve(BOTH);
-    browser = new TranscriptomeBrowser({ host, sessionId: SID });
+    browser = new TranscriptomeBrowser({ ...TEST_OPTS, host, sessionId: SID });
     await browser.mount();
     await flush();
     expect(browser.currentWorkspace).toBe('explore');
@@ -421,7 +523,8 @@ describe('Explore and Inspect', () => {
     const tables = support.filter((u) => /\/support\/\w+\?/.test(u));
     expect(tables).toHaveLength(6);
     for (const u of tables) expect(u).toContain('revision=20261203T000000Z-abcdef12');
-    expect(support.filter((u) => !/\/support\/\w+\?/.test(u))[0]).not.toContain('revision=');
+    // The summary is of the revision the list is of (its catalogue's).
+    expect(support.filter((u) => !/\/support\/\w+\?/.test(u))[0]).toContain('revision=rev-current');
     // One node, one space, nothing to compare; no template to open here.
     const selects = host.querySelectorAll('.tx-support select');
     expect((selects[0] as HTMLSelectElement).hidden).toBe(true);
@@ -436,9 +539,46 @@ describe('Explore and Inspect', () => {
     expect(location.hash).toBe('#run=src-run&cluster=42&ws=explore');
   });
 
+  it('opens a page of a cluster’s gene over the support view, and closes it', async () => {
+    catalogueLayers = ['same_gene'];
+    server.bodies = [];
+    serve(BOTH);
+    browser = new TranscriptomeBrowser({ ...TEST_OPTS, host, sessionId: SID });
+    await browser.mount();
+    await flush();
+    const gene = host.querySelector('.tx-gene-page') as HTMLButtonElement;
+    expect(gene).not.toBeNull();
+    gene.click();
+    await flush();
+    const bodies = server.bodies as Array<Record<string, any>>;
+    // the cluster's component of same_gene, snapshotted, then the page on it
+    const snap = bodies.find((b) => b.snapshot)!.snapshot;
+    expect(snap.groupings).toEqual({ gene: { layers: ['same_gene'] } });
+    expect(snap.group_by).toBe('query.grouping.gene.id');
+    expect(snap.group_key).toBe(100);
+    expect(bodies.find((b) => b.page)!.page).toEqual({ selection: 'sel-gene', frame: 42, revision: 'rev-current' });
+    const page = browser.pageView!;
+    expect(page.loaded!.rows).toHaveLength(9);
+    expect(host.querySelector('.tx-page')).not.toBeNull();
+    expect((host.querySelector('.tx-support') as HTMLElement).hidden).toBe(true);
+    expect(host.querySelector('.tx-page .tx-title')!.textContent).toContain('the gene of cluster 42');
+    (host.querySelector('.tx-page-close') as HTMLButtonElement).click();
+    expect(browser.pageView).toBeNull();
+    expect(host.querySelector('.tx-page')).toBeNull();
+    expect((host.querySelector('.tx-support') as HTMLElement).hidden).toBe(false);
+  });
+
+  it('offers no gene page without the same_gene layer', async () => {
+    serve(BOTH);
+    browser = new TranscriptomeBrowser({ ...TEST_OPTS, host, sessionId: SID });
+    await browser.mount();
+    await flush();
+    expect(host.querySelector('.tx-gene-page')).toBeNull();
+  });
+
   it('Inspect re-reads the cluster by replay, and back', async () => {
     serve(BOTH);
-    browser = new TranscriptomeBrowser({ host, sessionId: SID });
+    browser = new TranscriptomeBrowser({ ...TEST_OPTS, host, sessionId: SID });
     await browser.mount();
     await flush();
     server.urls.length = 0;
@@ -457,7 +597,7 @@ describe('Explore and Inspect', () => {
 
   it('opening a template from Explore replays the template, not the cluster first', async () => {
     serve(BOTH);
-    browser = new TranscriptomeBrowser({ host, sessionId: SID });
+    browser = new TranscriptomeBrowser({ ...TEST_OPTS, host, sessionId: SID });
     await browser.mount();
     await flush();
     server.urls.length = 0;
@@ -470,7 +610,7 @@ describe('Explore and Inspect', () => {
 
   it('a workspace the run cannot serve is offered disabled, with why', async () => {
     serve({ ...RUN, capabilities: { store: true, replay: false } });
-    browser = new TranscriptomeBrowser({ host, sessionId: SID });
+    browser = new TranscriptomeBrowser({ ...TEST_OPTS, host, sessionId: SID });
     await browser.mount();
     await flush();
     expect(wsButton('Inspect').disabled).toBe(true);
@@ -480,7 +620,7 @@ describe('Explore and Inspect', () => {
     browser = null;
     host.innerHTML = '';
     serve(RUN); // a server from before the atlas: replay only
-    browser = new TranscriptomeBrowser({ host, sessionId: SID });
+    browser = new TranscriptomeBrowser({ ...TEST_OPTS, host, sessionId: SID });
     await browser.mount();
     await flush();
     expect(browser.currentWorkspace).toBe('inspect');
@@ -493,7 +633,7 @@ describe('Explore and Inspect', () => {
     expect(parseInitial('#ws=inspect')).toEqual({ workspace: 'inspect' });
     expect(parseInitial('#cluster=42&ws=other')).toEqual({ cluster: 42 });
     serve(BOTH);
-    browser = new TranscriptomeBrowser({ host, sessionId: SID, initial: { cluster: 42, workspace: 'inspect' } });
+    browser = new TranscriptomeBrowser({ ...TEST_OPTS, host, sessionId: SID, initial: { cluster: 42, workspace: 'inspect' } });
     await browser.mount();
     await flush();
     expect(browser.currentWorkspace).toBe('inspect');
@@ -510,6 +650,7 @@ const RUN_B: RunInfo = { ...RUN, key: 'run-b', label: 'B', capabilities: { store
 
 interface Runs {
   urls: string[];
+  bodies: unknown[];
   /** A response to use instead, by URL substring. */
   fail: Record<string, { status: number; detail: string }>;
 }
@@ -518,8 +659,8 @@ interface Runs {
  *  fixture (the reader's own output), a replay with the template's; a list
  *  of a run with an atlas says its revision. */
 function serveRuns(runs: RunInfo[], opts: { revision?: string; total?: number } = {}): Runs {
-  const state: Runs = { urls: [], fail: {} };
-  vi.stubGlobal('fetch', async (input: string) => {
+  const state: Runs = { urls: [], bodies: [], fail: {} };
+  vi.stubGlobal('fetch', async (input: string, init?: RequestInit) => {
     state.urls.push(input);
     for (const [part, f] of Object.entries(state.fail)) {
       if (input.includes(part)) return new Response(JSON.stringify({ detail: f.detail }), { status: f.status });
@@ -534,6 +675,8 @@ function serveRuns(runs: RunInfo[], opts: { revision?: string; total?: number } 
     if (!m) return new Response('not found', { status: 404 });
     const run = runs.find((r) => r.key === m[1])!;
     const rest = m[2];
+    const explore = exploreRoute(path, `/api/transcriptome/sessions/${SID}/runs/${run.key}`, init, opts.revision ?? 'rev-current', state.bodies);
+    if (explore) return explore;
     const store = url.searchParams.get('source') === 'store';
     if (rest === 'clusters') {
       const headers: Record<string, string> = { 'X-Total-Rows': String(opts.total ?? 3) };
@@ -565,7 +708,7 @@ function chooseRun(key: string): void {
 describe('review of the atlas: the browser', () => {
   it('a run switch starts clean, and the URL names the run (V2)', async () => {
     const runs = serveRuns([RUN_B, RUN_A]);
-    browser = new TranscriptomeBrowser({ host, sessionId: SID, initial: { cluster: 42, workspace: 'inspect' } });
+    browser = new TranscriptomeBrowser({ ...TEST_OPTS, host, sessionId: SID, initial: { cluster: 42, workspace: 'inspect' } });
     await browser.mount();
     await flush();
     expect(location.hash).toBe('#run=run-b&cluster=42&ws=inspect');
@@ -590,44 +733,34 @@ describe('review of the atlas: the browser', () => {
     expect(parseInitial('#run=run-a')).toEqual({ run: 'run-a' });
     expect(parseInitial('#run=run-a&template=1:7')).toEqual({ run: 'run-a', template: { round: 1, templateId: 2 ** 40 + 7 } });
     const runs = serveRuns([RUN_B, RUN_A]);
-    browser = new TranscriptomeBrowser({ host, sessionId: SID, initial: { run: 'run-a', cluster: 42 } });
+    browser = new TranscriptomeBrowser({ ...TEST_OPTS, host, sessionId: SID, initial: { run: 'run-a', cluster: 42 } });
     await browser.mount();
     await flush();
     expect((host.querySelector('.tx-top select.tx-select') as HTMLSelectElement).value).toBe('run-a');
     expect(runs.urls.some((u) => u.includes('/runs/run-a/clusters/42/support?') && u.includes('source=store'))).toBe(true);
     browser.dispose();
     host.innerHTML = '';
-    browser = new TranscriptomeBrowser({ host, sessionId: SID, initial: { run: 'gone', cluster: 42 } });
+    browser = new TranscriptomeBrowser({ ...TEST_OPTS, host, sessionId: SID, initial: { run: 'gone', cluster: 42 } });
     await browser.mount();
     await flush();
     expect((host.querySelector('.tx-top select.tx-select') as HTMLSelectElement).value).toBe('run-b');
   });
 
-  it('pages, the detail and Explore\'s support are of the list\'s revision (V5)', async () => {
+  it('the list, the detail and Explore\'s support are of the catalogue\'s revision (V5)', async () => {
     const runs = serveRuns([RUN_A], { revision: 'rev1', total: 10 });
-    browser = new TranscriptomeBrowser({ host, sessionId: SID });
+    browser = new TranscriptomeBrowser({ ...TEST_OPTS, host, sessionId: SID });
     await browser.mount();
     await flush();
-    const first = runs.urls.find((u) => u.includes('/clusters?'))!;
-    expect(first).not.toContain('revision=');
+    // The catalogue is read for the revision published; every query names it.
+    expect(runs.urls.find((u) => u.includes('/columns'))).not.toContain('revision=');
+    expect(runs.bodies.length).toBeGreaterThan(0);
+    for (const b of runs.bodies) expect((b as { revision: string }).revision).toBe('rev1');
     expect(runs.urls).toContain(`/api/transcriptome/sessions/${SID}/runs/run-a/clusters/42?revision=rev1`);
     const summary = runs.urls.find((u) => /\/clusters\/42\/support\?/.test(u))!;
     expect(summary).toContain('source=store');
     expect(summary).toContain('revision=rev1');
-    runs.urls.length = 0;
-    (host.querySelector('.tx-picker-more') as HTMLButtonElement).click();
-    await flush();
-    const more = runs.urls.find((u) => u.includes('/clusters?'))!;
-    expect(more).toContain('offset=3');
-    expect(more).toContain('revision=rev1');
-    // A new listing takes the revision published now.
-    runs.urls.length = 0;
-    const sort = host.querySelector('.tx-picker-controls select') as HTMLSelectElement;
-    sort.value = 'length';
-    sort.dispatchEvent(new Event('change'));
-    await flush();
-    expect(runs.urls.find((u) => u.includes('/clusters?'))).not.toContain('revision=');
-    // A replay is of the run: Inspect sends no revision.
+    // A replay is of the run: Inspect sends no revision, and lists the run's
+    // own index.
     runs.urls.length = 0;
     wsButton('Inspect').click();
     await flush();
@@ -635,11 +768,14 @@ describe('review of the atlas: the browser', () => {
       expect(u).toContain('source=replay');
       expect(u).not.toContain('revision=');
     }
+    expect(runs.urls.some((u) => u.includes('/run-a/clusters?'))).toBe(true);
+    expect(host.querySelector('.tx-runlist')).not.toBeNull();
+    expect(host.querySelector('.xp-list')).toBeNull();
   });
 
   it('draws, counts and legends the store\'s flags; the identity names its source (V4)', async () => {
     serveRuns([RUN_A]);
-    browser = new TranscriptomeBrowser({ host, sessionId: SID });
+    browser = new TranscriptomeBrowser({ ...TEST_OPTS, host, sessionId: SID });
     await browser.mount();
     await flush();
     const summary = host.querySelector('.tx-summary')!.textContent!;
@@ -659,8 +795,8 @@ describe('review of the atlas: the browser', () => {
   it('says so when no read\'s extent was judged (a run from before the rule)', async () => {
     serveRuns([RUN_A]);
     const real = globalThis.fetch;
-    vi.stubGlobal('fetch', async (input: string) => {
-      const response = await real(input);
+    vi.stubGlobal('fetch', async (input: string, init?: RequestInit) => {
+      const response = await real(input, init);
       if (!/\/support\/reads\?/.test(input) || !input.includes('source=store')) return response;
       // Every placed read unjudged, nothing refused: em_261116's case.
       const t = storeTables().reads;
@@ -669,7 +805,7 @@ describe('review of the atlas: the browser', () => {
       for (const f of t.schema.fields) cols[f.name] = f.name === 'placement' ? vectorFromArray(placement, new Uint8()) : t.getChild(f.name)!;
       return new Response(tableToIPC(new Table(cols as never), 'stream') as Uint8Array<ArrayBuffer>, { status: 200 });
     });
-    browser = new TranscriptomeBrowser({ host, sessionId: SID });
+    browser = new TranscriptomeBrowser({ ...TEST_OPTS, host, sessionId: SID });
     await browser.mount();
     await flush();
     const summary = host.querySelector('.tx-summary')!.textContent!;
@@ -679,7 +815,7 @@ describe('review of the atlas: the browser', () => {
 
   it('an export says what made it and whose the arcs are (C6)', async () => {
     serveRuns([RUN_A]);
-    browser = new TranscriptomeBrowser({ host, sessionId: SID });
+    browser = new TranscriptomeBrowser({ ...TEST_OPTS, host, sessionId: SID });
     await browser.mount();
     await flush();
     const support = (browser as unknown as { support: SupportView }).support;
@@ -700,7 +836,7 @@ describe('review of the atlas: the browser', () => {
       detail: 'the run was finalized again after atlas revision r1 was made from it',
     };
     runs.fail['/clusters/42?'] = { status: 404, detail: 'atlas r1: no cluster 42' };
-    browser = new TranscriptomeBrowser({ host, sessionId: SID });
+    browser = new TranscriptomeBrowser({ ...TEST_OPTS, host, sessionId: SID });
     await browser.mount();
     await flush();
     expect(host.querySelector('.tx-loading')!.textContent).toContain('the run was finalized again');
@@ -712,8 +848,11 @@ describe('review of the atlas: the browser', () => {
   });
 });
 
-describe('NodePicker', () => {
-  it('aborts the page it superseded, and drops a late reply (V6)', async () => {
+describe('RunList', () => {
+  const q: Array<() => void> = [];
+  const schedule = (fn: () => void) => queueMicrotask(fn);
+
+  it('aborts the page it superseded, and a disposed list stops its fetch (V6)', async () => {
     const signals: AbortSignal[] = [];
     vi.stubGlobal('fetch', (_input: string, init?: RequestInit) => {
       signals.push(init!.signal!);
@@ -721,29 +860,360 @@ describe('NodePicker', () => {
         init!.signal!.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')));
       });
     });
-    const picker = new NodePicker({ host, base: BASE, onSelect: () => {} });
-    void picker.load(true);
-    void picker.load(true);
+    const list = new RunList({ host, base: BASE, onSelect: () => {}, schedule });
+    list.load();
+    await flush();
+    list.load();
     await flush();
     expect(signals).toHaveLength(2);
     expect(signals[0].aborted).toBe(true);
     expect(signals[1].aborted).toBe(false);
-    picker.dispose();
+    list.dispose();
     expect(signals[1].aborted).toBe(true);
+    expect(q).toHaveLength(0);
   });
 
-  it('offers the atlas\'s sorts only from an atlas, worst first (V6)', () => {
-    const options = (p: NodePicker) => Array.from(p.root.querySelectorAll('option')).map((o) => o.value);
-    const plain = new NodePicker({ host, base: BASE, onSelect: () => {} });
-    expect(options(plain)).not.toContain('median_aln_identity');
+  it('offers the atlas\'s sorts only from an atlas, worst first (V6)', async () => {
+    const urls: string[] = [];
+    vi.stubGlobal('fetch', async (input: string) => {
+      urls.push(input);
+      return new Response(tableToIPC(clusterPage(), 'stream') as Uint8Array<ArrayBuffer>, { status: 200, headers: { 'X-Total-Rows': '3' } });
+    });
+    const header = (l: RunList, id: string) => l.root.querySelector(`.ct-hcell[data-column="${id}"]`) as HTMLElement | null;
+    const plain = new RunList({ host, base: BASE, onSelect: () => {}, schedule });
+    expect(header(plain, 'median_aln_identity')).toBeNull();
     plain.dispose();
-    const atlas = new NodePicker({ host, base: BASE, onSelect: () => {}, atlas: true });
-    expect(options(atlas)).toEqual(expect.arrayContaining(['median_aln_identity', 'n_unplaced', 'n_below_floor']));
-    const sort = atlas.root.querySelector('select') as HTMLSelectElement;
-    sort.value = 'median_aln_identity';
-    expect(atlas.pageUrl(0)).toContain('descending=false');
-    sort.value = 'n_unplaced';
-    expect(atlas.pageUrl(0)).toContain('descending=true');
+    const atlas = new RunList({ host, base: BASE, onSelect: () => {}, atlas: true, schedule });
+    atlas.load();
+    await flush();
+    urls.length = 0;
+    header(atlas, 'median_aln_identity')!.click();
+    await flush();
+    expect(urls.at(-1)).toContain('sort=median_aln_identity');
+    expect(urls.at(-1)).toContain('descending=false');
+    header(atlas, 'n_unplaced')!.click();
+    await flush();
+    expect(urls.at(-1)).toContain('sort=n_unplaced');
+    expect(urls.at(-1)).toContain('descending=true');
     atlas.dispose();
+  });
+
+  it('later pages ask for the revision of the first; a new listing does not (V5)', async () => {
+    const urls: string[] = [];
+    vi.stubGlobal('fetch', async (input: string) => {
+      urls.push(input);
+      return new Response(tableToIPC(clusterPage(), 'stream') as Uint8Array<ArrayBuffer>, {
+        status: 200,
+        headers: { 'X-Total-Rows': '1000', 'X-Atlas-Revision': 'rev1' },
+      });
+    });
+    const list = new RunList({ host, base: BASE, onSelect: () => {}, atlas: true, schedule, viewportHeight: () => 220 });
+    list.load();
+    await flush();
+    expect(urls[0]).not.toContain('revision=');
+    expect(list.listRevision).toBe('rev1');
+    list.list.scrollTop = 500 * 22;
+    await flush();
+    const later = urls.filter((u) => /offset=[1-9]/.test(u));
+    expect(later.length).toBeGreaterThan(0);
+    for (const u of later) expect(u).toContain('revision=rev1');
+    urls.length = 0;
+    (list.root.querySelector('.ct-hcell[data-column="length"]') as HTMLElement).click();
+    await flush();
+    expect(urls[0]).toContain('sort=length');
+    expect(urls[0]).not.toContain('revision=');
+    list.dispose();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Saved views (docs/plans/explore-v2.md §3.11): Save view, and a view
+// restored from the URL with what changed said.
+
+interface SavedRoutes {
+  posts: Array<Record<string, unknown>>;
+  order: string[];
+  /** Answers to the next POSTs to /api/saved-sessions, in turn. */
+  answers: Array<{ status: number; body: unknown }>;
+  /** What GET /api/saved-sessions/{slug} answers. */
+  payload: Record<string, unknown> | null;
+}
+
+function serveViews(run: RunInfo): SavedRoutes & Runs {
+  const runs = serveRuns([run], { revision: 'rev-current' });
+  const inner = globalThis.fetch;
+  const routes: SavedRoutes & Runs = Object.assign(runs, { posts: [], order: [], answers: [], payload: null } as SavedRoutes);
+  vi.stubGlobal('fetch', async (input: string, init?: RequestInit) => {
+    const path = new URL(input, 'http://x').pathname;
+    const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
+    if (path === `/api/sessions/${SID}/manifest`) {
+      return json({ sources: [{ source_id: run.key, path: '/data/em_run', kind: 'em_run', label: 'em_run', demux_dir: null }] });
+    }
+    if (path === '/api/saved-sessions' && init?.method === 'POST') {
+      routes.order.push('save');
+      routes.posts.push(JSON.parse(String(init.body)));
+      const a = routes.answers.shift() ?? { status: 201, body: { slug: 'my-view', generation: 1, label: 'my view' } };
+      return json(a.body, a.status);
+    }
+    if (path.startsWith('/api/saved-sessions/')) {
+      return routes.payload ? json(routes.payload) : json({ detail: 'no such saved session' }, 404);
+    }
+    if (path === `/api/transcriptome/sessions/${SID}/runs/${run.key}/selections` && init?.method === 'POST') {
+      routes.order.push('upload');
+      return json({ selection: 'd-mine', population: POPULATION, count: 2, provenance: {}, revision: 'rev-current' });
+    }
+    return inner(input, init);
+  });
+  return routes;
+}
+
+const STORED: RunInfo = { ...RUN, capabilities: { store: true, replay: true } };
+
+function savedView(over: Partial<SavedView['durable']> = {}, presentation: Partial<SavedView['presentation']> = {}): SavedView {
+  return {
+    version: 1,
+    durable: {
+      semantics: 1,
+      run: { key: KEY, label: 'em_run' },
+      revision: 'rev-current',
+      population: POPULATION,
+      stages: {},
+      query: {
+        columns: ['index.cluster_id', 'index.n_reads'],
+        filter: 'index.n_reads >= 3',
+        sort: [['index.n_reads', 'descending']],
+        groupings: {},
+        group_by: null,
+        group_sort: [],
+      },
+      selections: [
+        { name: 'mine', digest: 'd-mine', population: POPULATION, revision: 'rev-current', count: 2, provenance: {}, ids: [42, 43] },
+      ],
+      focus: { cluster_id: 42, population: POPULATION },
+      ...over,
+    },
+    presentation: {
+      workspace: 'explore',
+      encodings: { colour: null, label: null },
+      widths: { 'index.n_reads': 150 },
+      leftWidth: 700,
+      selectionsOpen: true,
+      ...presentation,
+    },
+  };
+}
+
+function exploreStateOf(b: TranscriptomeBrowser): ExploreState {
+  return (b as unknown as { exploreState: ExploreState }).exploreState;
+}
+
+async function save(name?: string): Promise<void> {
+  const input = host.querySelector('.tx-view-name') as HTMLInputElement;
+  if (name !== undefined) input.value = name;
+  (host.querySelector('.tx-save .tx-btn') as HTMLButtonElement).click();
+  await flush();
+}
+
+describe('saved views', () => {
+  beforeEach(() => history.replaceState(null, '', '/'));
+
+  it('saves the Explore view by handle, then over itself by generation, and never over a newer save', async () => {
+    const routes = serveViews(STORED);
+    browser = new TranscriptomeBrowser({ ...TEST_OPTS, host, sessionId: SID });
+    await browser.mount();
+    await flush();
+    expect((host.querySelector('.tx-save') as HTMLElement).hidden).toBe(false);
+    const state = exploreStateOf(browser);
+    state.setQuery({ filter: 'index.n_reads >= 3' });
+    state.putSelection({
+      name: 'mine', digest: 'd-mine', population: POPULATION, revision: 'rev-current', count: 2,
+      ids: BigInt64Array.from([42n, 43n]), provenance: { kind: 'hand' },
+    });
+    await flush();
+    await save('my view');
+    const first = routes.posts[0] as { view: SavedView } & Record<string, unknown>;
+    expect(first).toMatchObject({
+      modality: 'transcriptome',
+      label: 'my view',
+      sources: [{ path: '/data/em_run', kind: 'em_run', label: 'em_run', demux_dir: null }],
+    });
+    expect('slug' in first).toBe(false);
+    expect('generation' in first).toBe(false);
+    expect(first.view.durable).toMatchObject({ revision: 'rev-current', population: POPULATION, run: { key: KEY } });
+    expect(first.view.durable.query.filter).toBe('index.n_reads >= 3');
+    expect(first.view.durable.selections).toEqual([
+      { name: 'mine', digest: 'd-mine', population: POPULATION, revision: 'rev-current', count: 2, provenance: { kind: 'hand' } },
+    ]);
+    expect(first.view.presentation.workspace).toBe('explore');
+    expect(browser.savedView).toEqual({ slug: 'my-view', generation: 1 });
+    expect(location.hash).toContain('view=my-view');
+
+    // the same name: over itself, naming the generation it wrote
+    routes.answers.push({ status: 409, body: { detail: { error: 'generation', generation: 3, saved_at: '2026-12-15T00:00:00Z' } } });
+    await save();
+    expect(routes.posts[1]).toMatchObject({ slug: 'my-view', generation: 1 });
+    expect(host.querySelector('.tx-message')!.textContent).toContain('was saved again elsewhere (at 2026-12-15T00:00:00Z)');
+    expect(browser.savedView).toEqual({ slug: null, generation: null });
+    expect(location.hash).not.toContain('view=');
+
+    // after the conflict a Save makes a new view of this one
+    routes.answers.push({ status: 201, body: { slug: 'my-view-2', generation: 1, label: 'my view' } });
+    await save();
+    expect('slug' in routes.posts[2]).toBe(false);
+    expect(browser.savedView.slug).toBe('my-view-2');
+  });
+
+  it('keeps the open page in the view and opens it again on restore (§3.11)', async () => {
+    const routes = serveViews(STORED);
+    browser = new TranscriptomeBrowser({ ...TEST_OPTS, host, sessionId: SID });
+    await browser.mount();
+    await flush();
+    await browser.openPage({ selection: 'sel-gene', frame: 0, label: 'gene Prm2' });
+    await flush();
+    const meta = browser.pageView!.loaded!.meta;
+    await save('with a page');
+    const view = (routes.posts[0] as { view: SavedView }).view;
+    expect(view.durable.page).toEqual({
+      members: {
+        name: 'page',
+        digest: meta.members.selection,
+        population: meta.members.population,
+        revision: 'rev-current',
+        count: 9,
+        provenance: meta.members.provenance,
+      },
+      frame: 0,
+      population: meta.members.population,
+      label: 'gene Prm2',
+    });
+    browser.dispose();
+
+    // restored: the page posted again on its members and frame
+    host.replaceChildren();
+    const back = savedView(
+      {
+        focus: null,
+        page: { ...view.durable.page!, population: POPULATION, members: { ...view.durable.page!.members, population: POPULATION, ids: [0, 1, 2] } },
+      },
+      { pins: ['detail'] },
+    );
+    const again = serveViews(STORED);
+    again.payload = { slug: 'with-a-page', label: 'with a page', modality: 'transcriptome', generation: 1, view: back, view_problem: null, damaged: [] };
+    browser = new TranscriptomeBrowser({ ...TEST_OPTS, host, sessionId: SID, initial: parseInitial('#view=with-a-page') });
+    await browser.mount();
+    await flush();
+    const posted = (again.bodies as Array<Record<string, any>>).filter((b) => b.page).map((b) => b.page);
+    expect(posted).toEqual([{ selection: meta.members.selection, frame: 0, revision: 'rev-current' }]);
+    expect(browser.pageView?.loaded?.rows).toHaveLength(9);
+    expect(browser.pageView?.opened?.label).toBe('gene Prm2');
+    expect(exploreStateOf(browser).pinned('detail')).toBe(true);
+    expect(browser.viewReport).toEqual([]);
+  });
+
+  it('opens the page of a selection on the revision the list shows (Codex, 2026-12-17)', async () => {
+    const routes = serveViews(STORED);
+    browser = new TranscriptomeBrowser({ ...TEST_OPTS, host, sessionId: SID });
+    await browser.mount();
+    await flush();
+    const state = exploreStateOf(browser);
+    expect(state.get().revision).toBe('rev-current');
+    state.putSelection({
+      name: 'mine', digest: 'd-mine', population: POPULATION, revision: 'rev-current', count: 2,
+      ids: BigInt64Array.from([0n, 1n]), provenance: { kind: 'hand' },
+    });
+    await flush();
+    (host.querySelector('.xp-sel-page') as HTMLButtonElement).click();
+    await flush();
+    const posted = (routes.bodies as Array<Record<string, any>>).filter((b) => b.page).map((b) => b.page);
+    expect(posted).toEqual([{ selection: 'd-mine', revision: 'rev-current' }]);
+  });
+
+  it('gives the server a selection it let go, then saves again', async () => {
+    const routes = serveViews(STORED);
+    browser = new TranscriptomeBrowser({ ...TEST_OPTS, host, sessionId: SID });
+    await browser.mount();
+    await flush();
+    exploreStateOf(browser).putSelection({
+      name: 'mine', digest: 'd-mine', population: POPULATION, revision: 'rev-current', count: 2,
+      ids: BigInt64Array.from([42n, 43n]), provenance: {},
+    });
+    routes.answers.push({ status: 409, body: { detail: { error: 'selection_unknown', handle: 'd-mine', field: 'view' } } });
+    await save('my view');
+    expect(routes.order).toEqual(['save', 'upload', 'save']);
+    expect(browser.savedView.slug).toBe('my-view');
+  });
+
+  it('restores a view from the URL: its query, presentation and open cluster, nothing to report when exact', async () => {
+    const routes = serveViews(STORED);
+    routes.payload = { slug: 'my-view', label: 'my view', modality: 'transcriptome', generation: 4, view: savedView(), view_problem: null, damaged: [] };
+    browser = new TranscriptomeBrowser({ ...TEST_OPTS, host, sessionId: SID, initial: parseInitial('#view=my-view') });
+    await browser.mount();
+    await flush();
+    const body = routes.bodies[0] as Record<string, unknown>;
+    expect(body.filter).toBe('index.n_reads >= 3');
+    expect(body.revision).toBe('rev-current');
+    expect(browser.viewReport).toEqual([]);
+    expect((host.querySelector('.tx-left') as HTMLElement).style.width).toBe('700px');
+    expect((host.querySelector('.xp-selhost') as HTMLElement).hidden).toBe(false);
+    const head = host.querySelector('[data-column="index.n_reads"]') as HTMLElement;
+    expect(head.style.width).toBe('150px');
+    expect(routes.urls.some((u) => /\/clusters\/42(\?|$)/.test(u))).toBe(true);
+    expect([...exploreStateOf(browser).get().selections.get('mine')!.ids]).toEqual([42n, 43n]);
+    expect((host.querySelector('.tx-view-name') as HTMLInputElement).value).toBe('my view');
+    expect(browser.savedView).toEqual({ slug: 'my-view', generation: 4 });
+    expect(location.hash).toContain('view=my-view');
+    expect(location.hash).toContain('cluster=42');
+  });
+
+  it('says what changed when a view opens on another revision, and the report can be dismissed', async () => {
+    const routes = serveViews(STORED);
+    routes.payload = {
+      slug: 'my-view', label: 'my view', modality: 'transcriptome', generation: 1,
+      view: savedView({ revision: 'rev-old', stages: { annotation: 'k-ann-1' } }),
+      view_problem: null,
+      damaged: [{ name: 'big', file: 'x.sel.parquet', error: 'its sidecar is missing' }],
+    };
+    browser = new TranscriptomeBrowser({ ...TEST_OPTS, host, sessionId: SID, initial: { view: 'my-view' } });
+    await browser.mount();
+    await flush();
+    expect(browser.viewReport).toEqual([
+      'stage annotation differs (k-ann-1 → absent)',
+      'selection big was not restored: its sidecar is missing',
+    ]);
+    expect(host.querySelector('.tx-view-report b')!.textContent).toBe('my view: what changed');
+    (host.querySelector('.tx-view-report-close') as HTMLButtonElement).click();
+    expect(browser.viewReport).toEqual([]);
+  });
+
+  it('opens the run as itself when the view cannot be read, and says why', async () => {
+    const routes = serveViews(STORED);
+    routes.payload = {
+      slug: 'old', label: 'old', modality: 'transcriptome', generation: 2, view: null,
+      view_problem: 'a view of version 9: this browser reads version 1', damaged: [],
+    };
+    browser = new TranscriptomeBrowser({ ...TEST_OPTS, host, sessionId: SID, initial: { view: 'old' } });
+    await browser.mount();
+    await flush();
+    expect(browser.viewReport).toEqual(['old: a view of version 9: this browser reads version 1']);
+    expect((routes.bodies[0] as Record<string, unknown>).filter).toBe('index.n_reads >= 2');
+  });
+
+  it('keeps Save view to Explore: Inspect hides it and the URL drops the view', async () => {
+    const routes = serveViews(STORED);
+    routes.payload = { slug: 'my-view', label: 'my view', modality: 'transcriptome', generation: 1, view: savedView(), view_problem: null, damaged: [] };
+    browser = new TranscriptomeBrowser({ ...TEST_OPTS, host, sessionId: SID, initial: { view: 'my-view' } });
+    await browser.mount();
+    await flush();
+    await browser.setWorkspace('inspect');
+    await flush();
+    expect((host.querySelector('.tx-save') as HTMLElement).hidden).toBe(true);
+    expect(location.hash).not.toContain('view=');
+    await browser.setWorkspace('explore');
+    await flush();
+    expect(location.hash).toContain('view=my-view');
+  });
+
+  it('reads view= from the URL ahead of anything else', () => {
+    expect(parseInitial('#view=abc&run=x&cluster=3')).toEqual({ view: 'abc' });
   });
 });

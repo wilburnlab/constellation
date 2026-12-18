@@ -23,14 +23,27 @@ A ParquetDir Reader/Writer pair (``save_samples`` / ``load_samples``)
 persists the container as a sibling artifact in the demux output dir
 so downstream stages (``transcriptome align``, ``transcriptome
 cluster``) read the resolved samples back without re-parsing the TSV.
+
+**Sample metadata** (docs/plans/explore-v2.md §3.2, D8 of the atlas plan):
+typed columns per sample (a genotype, an age), read from a TSV whose header
+declares each column's type (:func:`read_sample_metadata`) and kept in the
+bundle as ``metadata.parquet`` (``sample_id`` and the columns) beside
+``metadata.json`` (the types, a category's levels, the TSV's path and
+SHA-256, and the digest of the samples it was checked against,
+:func:`samples_digest`). A bundle whose metadata names other samples than
+its own is refused on load.
 """
 
 from __future__ import annotations
 
+import csv
+import hashlib
 import json
+import math
+import re
 from collections import Counter
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -94,6 +107,8 @@ class Samples:
 
     samples: pa.Table
     edges: pa.Table
+    #: Typed columns per sample, when given (:func:`read_sample_metadata`).
+    metadata: SampleMetadata | None = None
 
     def __post_init__(self) -> None:
         samples_cast = cast_to_schema(self.samples, SAMPLE_TABLE)
@@ -140,6 +155,18 @@ class Samples:
                 f"edges reference unknown sample_ids: "
                 f"{sample}{'...' if len(unknown) > 5 else ''}"
             )
+        if self.metadata is not None:
+            digest = samples_digest(self)
+            if self.metadata.base_digest != digest:
+                raise SampleMetadataError(
+                    f"the sample metadata was checked against other samples "
+                    f"(digest {self.metadata.base_digest[:12]}, these are "
+                    f"{digest[:12]})"
+                )
+
+    def with_metadata(self, metadata: SampleMetadata | None) -> Samples:
+        """These samples with ``metadata`` (None: without)."""
+        return Samples(self.samples, self.edges, metadata)
 
     @classmethod
     def empty(cls) -> Samples:
@@ -199,6 +226,233 @@ class Samples:
 
 
 # ──────────────────────────────────────────────────────────────────────
+# Sample metadata
+# ──────────────────────────────────────────────────────────────────────
+
+#: The types a metadata column may declare, and how each is held.
+METADATA_TYPES: dict[str, pa.DataType] = {
+    "string": pa.string(),
+    "int": pa.int64(),
+    "float": pa.float64(),
+    "bool": pa.bool_(),
+    "category": pa.string(),
+}
+METADATA_VERSION = 1
+MAX_METADATA_COLUMNS = 64
+_COLUMN_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
+_RESERVED = frozenset({"sample_id", "sample_name"})
+_TRUE = frozenset({"true", "yes", "1", "t", "y"})
+_FALSE = frozenset({"false", "no", "0", "f", "n"})
+
+
+class SampleMetadataError(ValueError):
+    """A sample-metadata TSV (or bundle) that cannot be used as it is."""
+
+
+@dataclass(frozen=True)
+class SampleMetadata:
+    """``table`` (``sample_id`` then one column per declared column, in the
+    TSV's order and in ``sample_id`` order) and what it was made from."""
+
+    table: pa.Table
+    #: column -> declared type (a key of :data:`METADATA_TYPES`)
+    types: dict[str, str]
+    #: a category column's levels, in the order of first appearance
+    levels: dict[str, list[str]] = field(default_factory=dict)
+    #: where it was read: ``{"path", "sha256"}``
+    source: dict = field(default_factory=dict)
+    #: :func:`samples_digest` of the samples it was checked against
+    base_digest: str = ""
+
+    def record(self) -> dict:
+        return {
+            "version": METADATA_VERSION,
+            "columns": [
+                {"name": c, "type": t, **({"levels": self.levels[c]} if c in self.levels else {})}
+                for c, t in self.types.items()
+            ],
+            "source": dict(self.source),
+            "base_digest": self.base_digest,
+        }
+
+    @classmethod
+    def from_record(cls, table: pa.Table, record: dict) -> SampleMetadata:
+        if int(record.get("version", -1)) != METADATA_VERSION:
+            raise SampleMetadataError(
+                f"sample metadata of version {record.get('version')!r}; this "
+                f"Constellation reads version {METADATA_VERSION}"
+            )
+        cols = record.get("columns") or []
+        types = {str(c["name"]): str(c["type"]) for c in cols}
+        levels = {str(c["name"]): list(c["levels"]) for c in cols if "levels" in c}
+        if table.column_names != ["sample_id", *types]:
+            raise SampleMetadataError(
+                f"metadata.parquet holds {table.column_names}, its record names "
+                f"{['sample_id', *types]}"
+            )
+        return cls(
+            table=table,
+            types=types,
+            levels=levels,
+            source=dict(record.get("source") or {}),
+            base_digest=str(record.get("base_digest") or ""),
+        )
+
+
+def samples_digest(samples: Samples) -> str:
+    """SHA-256 of what the samples are: each sample's id and name, and every
+    edge, in sorted order (not the files' bytes, which a writer may change).
+    Metadata attached to samples records it, so a rebuild can tell whether
+    the samples are still the ones it was attached to (§3.2)."""
+    rows = sorted(
+        zip(
+            samples.samples.column("sample_id").to_pylist(),
+            samples.samples.column("sample_name").to_pylist(),
+        )
+    )
+    edges = sorted(
+        zip(
+            samples.edges.column("sample_id").to_pylist(),
+            samples.edges.column("acquisition_id").to_pylist(),
+            samples.edges.column("barcode_id").to_pylist(),
+        ),
+        key=lambda e: (e[0], e[1], -1 if e[2] is None else e[2]),
+    )
+    payload = json.dumps({"samples": rows, "edges": edges}, separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _parse_value(text: str, typ: str, where: str):
+    if typ in ("string", "category"):
+        return text
+    if typ == "int":
+        try:
+            return int(text)
+        except ValueError:
+            raise SampleMetadataError(f"{where}: {text!r} is not an int") from None
+    if typ == "float":
+        try:
+            value = float(text)
+        except ValueError:
+            raise SampleMetadataError(f"{where}: {text!r} is not a float") from None
+        if not math.isfinite(value):
+            raise SampleMetadataError(f"{where}: {text!r} is not a finite float")
+        return value
+    low = text.strip().lower()
+    if low in _TRUE:
+        return True
+    if low in _FALSE:
+        return False
+    raise SampleMetadataError(
+        f"{where}: {text!r} is not a bool (true / false, yes / no, 1 / 0)"
+    )
+
+
+def read_sample_metadata(path: str | Path, samples: Samples) -> SampleMetadata:
+    """Read a sample-metadata TSV against ``samples``.
+
+    The first column is ``sample_name``; every other column is ``name`` or
+    ``name:type`` with a type of :data:`METADATA_TYPES` (an undeclared
+    column is a string, never guessed from its values). One row per sample,
+    every sample present; an empty cell is null. Refused, naming the row and
+    column: a value that does not parse as its type, a name not among the
+    samples or given twice, a sample missing, a reserved or malformed column
+    name, more than :data:`MAX_METADATA_COLUMNS` columns.
+    """
+    path = Path(path)
+    try:
+        raw = path.read_bytes()
+    except OSError as exc:
+        raise SampleMetadataError(f"cannot read {path}: {exc}") from None
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise SampleMetadataError(f"{path} is not UTF-8 ({exc})") from None
+    rows = [r for r in csv.reader(text.splitlines(), delimiter="\t") if any(c.strip() for c in r)]
+    if not rows:
+        raise SampleMetadataError(f"{path} is empty")
+    header = [h.strip() for h in rows[0]]
+    if not header or header[0] != "sample_name":
+        raise SampleMetadataError(
+            f"{path}: the first column must be sample_name (found {header[0] if header else ''!r})"
+        )
+    columns: list[tuple[str, str]] = []
+    for h in header[1:]:
+        name, _, typ = h.partition(":")
+        name, typ = name.strip(), (typ.strip().lower() or "string")
+        if name in _RESERVED:
+            raise SampleMetadataError(f"{path}: {name!r} is reserved")
+        if not _COLUMN_NAME.fullmatch(name):
+            raise SampleMetadataError(
+                f"{path}: column {name!r}: names are letters, digits and _ "
+                f"(not starting with a digit), at most 64"
+            )
+        if typ not in METADATA_TYPES:
+            raise SampleMetadataError(
+                f"{path}: column {name!r}: type {typ!r} is not one of {sorted(METADATA_TYPES)}"
+            )
+        if name in dict(columns):
+            raise SampleMetadataError(f"{path}: column {name!r} is given twice")
+        columns.append((name, typ))
+    if len(columns) > MAX_METADATA_COLUMNS:
+        raise SampleMetadataError(
+            f"{path}: {len(columns)} columns; at most {MAX_METADATA_COLUMNS}"
+        )
+    by_name = dict(
+        zip(
+            samples.samples.column("sample_name").to_pylist(),
+            samples.samples.column("sample_id").to_pylist(),
+        )
+    )
+    values: dict[int, list] = {}
+    levels: dict[str, list[str]] = {c: [] for c, t in columns if t == "category"}
+    for n, row in enumerate(rows[1:], start=2):
+        if len(row) > len(header):
+            raise SampleMetadataError(f"{path} row {n}: {len(row)} cells, the header has {len(header)}")
+        row = row + [""] * (len(header) - len(row))
+        name = row[0].strip()
+        if name not in by_name:
+            raise SampleMetadataError(f"{path} row {n}: {name!r} is not a sample")
+        sid = int(by_name[name])
+        if sid in values:
+            raise SampleMetadataError(f"{path} row {n}: {name!r} is given twice")
+        got = []
+        for (col, typ), cell in zip(columns, row[1:]):
+            cell = cell.strip()
+            if cell == "":
+                got.append(None)
+                continue
+            v = _parse_value(cell, typ, f"{path} row {n}, column {col!r}")
+            if typ == "category" and v not in levels[col]:
+                levels[col].append(v)
+            got.append(v)
+        values[sid] = got
+    missing = sorted(set(by_name) - {n for n, i in by_name.items() if int(i) in values})
+    if missing:
+        raise SampleMetadataError(
+            f"{path}: no row for {len(missing)} sample(s): {missing[:5]}"
+            f"{'...' if len(missing) > 5 else ''}"
+        )
+    ids = sorted(values)
+    table = pa.table(
+        {
+            "sample_id": pa.array(ids, pa.int64()),
+            **{
+                col: pa.array([values[i][k] for i in ids], METADATA_TYPES[typ])
+                for k, (col, typ) in enumerate(columns)
+            },
+        }
+    )
+    return SampleMetadata(
+        table=table,
+        types=dict(columns),
+        levels=levels,
+        source={"path": str(path.resolve()), "sha256": hashlib.sha256(raw).hexdigest()},
+        base_digest=samples_digest(samples),
+    )
+
+
+# ──────────────────────────────────────────────────────────────────────
 # ParquetDir persistence
 # ──────────────────────────────────────────────────────────────────────
 #
@@ -223,13 +477,45 @@ def save_samples(samples: Samples, path: str | Path, **opts: Any) -> None:
     p.mkdir(parents=True, exist_ok=True)
     pq.write_table(samples.samples, p / "samples.parquet")
     pq.write_table(samples.edges, p / "edges.parquet")
+    tables = ["samples", "edges"]
+    if samples.metadata is not None:
+        save_metadata(samples.metadata, p)
+        tables.append("metadata")
+    else:
+        for name in (METADATA_FILE, METADATA_RECORD):
+            (p / name).unlink(missing_ok=True)
     manifest = {
         "format": _SAMPLES_FORMAT_NAME,
-        "tables": ["samples", "edges"],
+        "tables": tables,
         "container": "Samples",
         "schema_version": _SAMPLES_SCHEMA_VERSION,
     }
     (p / "manifest.json").write_text(json.dumps(manifest, indent=2))
+
+
+METADATA_FILE = "metadata.parquet"
+METADATA_RECORD = "metadata.json"
+
+
+def save_metadata(metadata: SampleMetadata, path: str | Path) -> None:
+    """``metadata.parquet`` and ``metadata.json`` in the bundle at ``path``."""
+    p = Path(path)
+    pq.write_table(metadata.table, p / METADATA_FILE)
+    (p / METADATA_RECORD).write_text(
+        json.dumps(metadata.record(), indent=1, sort_keys=True) + "\n"
+    )
+
+
+def load_metadata(path: str | Path) -> SampleMetadata | None:
+    """The bundle's metadata, or None where it has none."""
+    p = Path(path)
+    if not (p / METADATA_RECORD).is_file():
+        return None
+    try:
+        record = json.loads((p / METADATA_RECORD).read_text())
+    except (OSError, ValueError) as exc:
+        raise SampleMetadataError(f"{p / METADATA_RECORD}: unreadable ({exc})") from None
+    return SampleMetadata.from_record(pq.read_table(p / METADATA_FILE), record)
 
 
 def load_samples(path: str | Path, **opts: Any) -> Samples:
@@ -238,13 +524,22 @@ def load_samples(path: str | Path, **opts: Any) -> Samples:
     p = Path(path)
     samples_table = pq.read_table(p / "samples.parquet")
     edges_table = pq.read_table(p / "edges.parquet")
-    return Samples(samples=samples_table, edges=edges_table)
+    return Samples(samples=samples_table, edges=edges_table, metadata=load_metadata(p))
 
 
 __all__ = [
+    "METADATA_FILE",
+    "METADATA_RECORD",
+    "METADATA_TYPES",
     "SAMPLE_TABLE",
     "SAMPLE_ACQUISITION_EDGE",
+    "SampleMetadata",
+    "SampleMetadataError",
     "Samples",
+    "load_metadata",
+    "read_sample_metadata",
+    "samples_digest",
+    "save_metadata",
     "save_samples",
     "load_samples",
 ]

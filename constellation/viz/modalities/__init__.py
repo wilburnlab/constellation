@@ -76,6 +76,17 @@ class Modality:
     #: without fastapi installed.
     routers: Callable[[], Sequence[Any]] = _no_routers
 
+    #: A saved view (docs/plans/explore-v2.md §3.11), on its way to disk:
+    #: gives every selection its ids (from what the server holds) and
+    #: checks them; raises ``ValueError`` for a view it cannot keep. None:
+    #: this browser saves no views, and a save that gives one is refused.
+    prepare_view: Callable[[dict], dict] | None = None
+
+    #: A saved view read back (``views.load_view``'s, with ids), on its way
+    #: to a client: what it should be sent (the server holding what the
+    #: client will name). Required with ``prepare_view``.
+    present_view: Callable[[dict, list], dict] | None = None
+
 
 _REGISTRY: dict[str, Modality] = {}
 

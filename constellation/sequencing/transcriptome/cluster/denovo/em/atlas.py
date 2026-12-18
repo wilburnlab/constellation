@@ -25,7 +25,9 @@ dropped by name, with a note, when one does not.
 
 from __future__ import annotations
 
+import json
 import shutil
+import tempfile
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -563,6 +565,119 @@ def find_samples(run_dir: Path, demux_dir: Path | None) -> Path | None:
     return None
 
 
+_BUNDLE_FILES = ("samples.parquet", "edges.parquet")
+
+
+def _write_bundle(base_dir: Path, out: Path, metadata_from: Path | None, metadata=None) -> Path:
+    """A ``Samples`` bundle at ``out``: ``base_dir``'s samples and edges
+    (their bytes), and metadata copied from ``metadata_from`` or written from
+    ``metadata``, or none; its manifest written as ``save_samples`` writes
+    one."""
+    from constellation.sequencing.samples import (
+        METADATA_FILE,
+        METADATA_RECORD,
+        save_metadata,
+    )
+
+    out.mkdir(parents=True)
+    for name in _BUNDLE_FILES:
+        shutil.copyfile(base_dir / name, out / name)
+    tables = ["samples", "edges"]
+    if metadata_from is not None:
+        for name in (METADATA_FILE, METADATA_RECORD):
+            shutil.copyfile(metadata_from / name, out / name)
+        tables.append("metadata")
+    elif metadata is not None:
+        save_metadata(metadata, out)
+        tables.append("metadata")
+    (out / "manifest.json").write_text(
+        json.dumps(
+            {
+                "format": "parquet_dir",
+                "tables": tables,
+                "container": "Samples",
+                "schema_version": 1,
+            },
+            indent=2,
+        )
+    )
+    return out
+
+
+def stage_samples(
+    found: Path | None,
+    current: Path | None,
+    sample_metadata: Path | bool | None,
+    scratch: Path,
+) -> Path | None:
+    """The ``samples/`` bundle a build stages (docs/plans/explore-v2.md
+    §3.2), or None to carry the current revision's (as before, when the
+    demultiplexing's is not found and nothing is asked).
+
+    ``found`` is the demultiplexing's bundle; ``current`` this run's current
+    revision. ``sample_metadata``:
+
+    - a path: a TSV read against the samples (``found``'s, else the current
+      revision's), attached in place of any metadata they had;
+    - ``False``: the samples without metadata;
+    - ``None``: a bundle that carries metadata is used as it is; otherwise
+      the current revision's metadata is kept while the samples are the
+      ones it was attached to (its ``base_digest``), and a build whose
+      samples changed stops, naming the change, rather than drop the
+      metadata or attach it to other samples.
+
+    A bundle the rule changes is written under ``scratch``."""
+    from constellation.sequencing.samples import (
+        METADATA_RECORD,
+        SampleMetadataError,
+        load_metadata,
+        load_samples,
+        read_sample_metadata,
+        samples_digest,
+    )
+
+    held_dir = None
+    if current is not None and (current / "samples" / "samples.parquet").is_file():
+        held_dir = current / "samples"
+    base_dir = found if found is not None else held_dir
+    try:
+        if sample_metadata is None:
+            # Read only where metadata is in play: a bundle is otherwise
+            # staged as it is, whatever it holds.
+            if found is None or held_dir is None or (found / METADATA_RECORD).is_file():
+                return found
+            held = load_metadata(held_dir)
+            if held is None:
+                return found
+            base = load_samples(found)
+            digest = samples_digest(base)
+            if held.base_digest != digest:
+                raise AtlasBuildError(
+                    f"the samples at {found} are not the ones the current revision's "
+                    f"sample metadata was attached to (digest {digest[:12]}, the "
+                    f"metadata's {held.base_digest[:12]}): give --sample-metadata TSV "
+                    f"to attach metadata to these samples, or --no-sample-metadata "
+                    f"to build without"
+                )
+            return _write_bundle(found, scratch / "samples", held_dir)
+        if base_dir is None:
+            if sample_metadata is False:
+                return None
+            raise AtlasBuildError(
+                "--sample-metadata: no samples to attach it to (the demultiplexing's "
+                "samples/ was not found and the current revision has none; give --demux-dir)"
+            )
+        base = load_samples(base_dir).with_metadata(None)
+        if sample_metadata is False:
+            if load_metadata(base_dir) is None and base_dir == found:
+                return found
+            return _write_bundle(base_dir, scratch / "samples", None)
+        metadata = read_sample_metadata(Path(sample_metadata), base)
+        return _write_bundle(base_dir, scratch / "samples", None, metadata)
+    except SampleMetadataError as exc:
+        raise AtlasBuildError(f"sample metadata: {exc}") from None
+
+
 def samples_inputs(samples: Path | None) -> dict:
     files = {}
     if samples is not None:
@@ -810,6 +925,7 @@ def build_atlas(
     atlas_dir: Path | None = None,
     *,
     demux_dir: Path | None = None,
+    sample_metadata: Path | bool | None = None,
     threads: int = 1,
     resume: bool = False,
     fasta: bool = True,
@@ -848,6 +964,11 @@ def build_atlas(
     is carried while the stages it depends on keep their keys, and dropped
     by name otherwise (``report["notes"]``, the manifest's ``notes``).
 
+    ``sample_metadata``: a TSV of typed columns per sample to attach,
+    ``False`` to build without, or ``None`` to keep the current revision's
+    while the samples are the ones it was attached to
+    (:func:`stage_samples`).
+
     ``atlas_dir`` must be new, empty or an atlas, and an atlas made from
     another run is refused unless ``force`` (its revisions are then kept,
     and never pruned with this run's). ``prune``: afterwards, under the same
@@ -871,12 +992,16 @@ def build_atlas(
     except R.RevisionError as exc:
         raise AtlasBuildError(str(exc)) from None
     atlas_dir.mkdir(parents=True, exist_ok=True)
-    with file_lock(atlas_dir / R.LOCK, wait=False):
+    with file_lock(atlas_dir / R.LOCK, wait=False), tempfile.TemporaryDirectory(
+        prefix="constellation-atlas-samples-"
+    ) as scratch:
         try:
             build = _build_locked(
                 run_dir,
                 atlas_dir,
                 demux_dir=demux_dir,
+                sample_metadata=sample_metadata,
+                scratch=Path(scratch),
                 threads=threads,
                 resume=resume,
                 fasta=fasta,
@@ -933,6 +1058,8 @@ def _build_locked(
     atlas_dir,
     *,
     demux_dir,
+    sample_metadata,
+    scratch,
     threads,
     resume,
     fasta,
@@ -957,7 +1084,7 @@ def _build_locked(
     identity = run_identity(run_dir)
     r = last_round(run_dir)
     rules = run_rules(run_dir, r)
-    samples = find_samples(run_dir, demux_dir)
+    found = find_samples(run_dir, demux_dir)
     generation = run_generation(run_dir)
 
     current = R.resolve_current(atlas_dir)
@@ -977,6 +1104,9 @@ def _build_locked(
                 f"atlas its own --output-dir, or --force to build it here (the other "
                 f"run's revisions are kept)."
             )
+    samples = stage_samples(
+        found, current if other is None else None, sample_metadata, scratch
+    )
     plan = plan_stages(
         run_dir,
         r,
@@ -1163,7 +1293,11 @@ def _build_locked(
 
         def make_samples() -> dict:
             shutil.copytree(samples, building / "samples")
-            return {"from": str(samples)}
+            out = {"from": str(found) if found is not None else None}
+            meta = building / "samples" / "metadata.json"
+            if meta.is_file():
+                out["metadata"] = json.loads(meta.read_text()).get("source")
+            return out
 
         report["samples"] = stage("samples", make_samples)
     for name, record in sorted(carried.items()):
@@ -1190,8 +1324,8 @@ def _build_locked(
         # The store was linked, not built: the check asked for is made on it.
         check(building)
         verified = {**report["verify"], "of": "linked store"}
-    if samples is not None:
-        demux_record = str(samples.parent)
+    if found is not None:
+        demux_record = str(found.parent)
     elif "samples" in keys and was is not None:
         demux_record = was.demux_dir
     else:
@@ -1266,6 +1400,7 @@ __all__ = [
     "estep_record",
     "fasta_inputs",
     "find_samples",
+    "stage_samples",
     "plan_stages",
     "run_identity",
 ]

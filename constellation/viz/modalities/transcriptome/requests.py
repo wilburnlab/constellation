@@ -40,6 +40,12 @@ class TranscriptomeSaveRequest:
     track_layout: list[dict[str, Any]] | None = None
     options: dict[str, Any] | None = None
     slug: str | None = None
+    #: The view (docs/plans/explore-v2.md §3.11): ``{version, durable,
+    #: presentation}``; a selection in ``durable`` gives its handle and,
+    #: optionally, its ids.
+    view: dict[str, Any] | None = None
+    #: The generation an overwrite read (compare-and-swap).
+    generation: int | None = None
 
 
 __all__ = ["SourceEntry", "TranscriptomeOpenRequest", "TranscriptomeSaveRequest"]

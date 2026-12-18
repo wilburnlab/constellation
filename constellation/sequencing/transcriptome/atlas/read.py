@@ -235,6 +235,96 @@ def atlas_samples(atlas: Atlas) -> dict[int, str]:
     return atlas._samples
 
 
+#: The population digest's recipe; a change of it is a new version.
+POPULATION_VERSION = 1
+
+
+def population_digest(cluster_ids, consensus_digests, n_reads) -> str:
+    """xxh3-128 (hex) over every cluster in the order given: its id (8 bytes,
+    little-endian), its consensus digest (16 bytes) and its read count (8
+    bytes, little-endian), then the count of clusters (8 bytes).
+
+    Two revisions with the same digest hold the same clusters under the same
+    ids (docs/plans/explore-v2.md §3.1); a cluster id names a cluster only
+    within one population, since a run finalized again numbers its clusters
+    afresh. ``n_reads`` is in it so that one consensus with another
+    membership is another cluster for counts."""
+    import xxhash
+
+    ids = np.asarray(cluster_ids, dtype="<i8")
+    reads = np.asarray(n_reads, dtype="<i8")
+    digests = consensus_digests
+    if isinstance(digests, (pa.Array, pa.ChunkedArray)):
+        if isinstance(digests, pa.ChunkedArray):
+            digests = digests.combine_chunks()
+        if digests.null_count:
+            raise AtlasError("a cluster without a consensus digest")
+        offset = digests.offset * 16
+        raw = np.frombuffer(digests.buffers()[1], np.uint8)[offset : offset + 16 * len(digests)]
+    else:
+        raw = np.frombuffer(b"".join(digests), np.uint8)
+    n = ids.size
+    if raw.size != 16 * n or reads.size != n:
+        raise AtlasError("population digest: columns of different lengths")
+    rows = np.empty((n, 32), np.uint8)
+    rows[:, :8] = ids.view(np.uint8).reshape(n, 8)
+    rows[:, 8:24] = raw.reshape(n, 16)
+    rows[:, 24:] = reads.view(np.uint8).reshape(n, 8)
+    h = xxhash.xxh3_128()
+    h.update(rows.tobytes())
+    h.update(np.int64(n).astype("<i8").tobytes())
+    return h.hexdigest()
+
+
+def atlas_population(atlas: Atlas) -> str:
+    """The revision's population digest (:func:`population_digest` over its
+    index), computed once per handle."""
+    got = getattr(atlas, "_population", None)
+    if got is None:
+        index = atlas.index
+        got = population_digest(
+            index.column("cluster_id").to_numpy(),
+            index.column("consensus_digest"),
+            index.column("n_reads").to_numpy(),
+        )
+        atlas._population = got
+    return got
+
+
+def atlas_sample_bundle(atlas: Atlas):
+    """The revision's ``samples/`` bundle as a ``sequencing.samples.Samples``
+    (its ``metadata`` the typed columns per sample, or None), or None where
+    the revision has no samples (docs/plans/explore-v2.md §3.2). A bundle
+    whose metadata names other samples is an ``AtlasError``."""
+    from constellation.sequencing.samples import SampleMetadataError, load_samples
+
+    path = atlas.path / "samples"
+    if not (path / "samples.parquet").is_file():
+        return None
+    got = getattr(atlas, "_sample_bundle", None)
+    if got is None:
+        try:
+            got = load_samples(path)
+        except (SampleMetadataError, ValueError) as exc:
+            raise AtlasError(f"atlas {atlas.revision}: its samples/ is damaged: {exc}") from None
+        atlas._sample_bundle = got
+    return got
+
+
+def atlas_index_descriptors() -> dict[str, dict]:
+    """What each column of an atlas's index is (``schemas.ATLAS_INDEX_DESCRIPTORS``),
+    with its Arrow type: a copy, by column."""
+    from constellation.sequencing.transcriptome.atlas.schemas import (
+        ATLAS_INDEX_DESCRIPTORS,
+        ATLAS_INDEX_TABLE,
+    )
+
+    return {
+        f.name: {**ATLAS_INDEX_DESCRIPTORS.get(f.name, {}), "dtype": str(f.type)}
+        for f in ATLAS_INDEX_TABLE
+    }
+
+
 def atlas_index(atlas: Atlas, columns: list[str] | None = None) -> pa.Table:
     """One narrow row per cluster (``ATLAS_INDEX_TABLE``), sorted by id."""
     t = atlas.index
@@ -838,15 +928,29 @@ def cluster_cigars(
     return out
 
 
+def align_group(atlas: Atlas, frame: int, members, *, check=None):
+    """``members`` aligned one by one to ``frame``'s consensus: a page on a
+    de novo frame (docs/plans/explore-v2.md §3.7). Returns
+    :class:`~constellation.sequencing.transcriptome.atlas.group.GroupTables`,
+    a lossless wire (see that module)."""
+    from constellation.sequencing.transcriptome.atlas.group import align_group as _align
+
+    return _align(atlas, frame, members, check=check)
+
+
 __all__ = [
     "Atlas",
     "AtlasError",
+    "align_group",
     "atlas_cluster",
     "atlas_columns",
     "atlas_index",
+    "atlas_index_descriptors",
     "atlas_info",
+    "atlas_population",
     "atlas_reads",
     "atlas_run_mismatch",
+    "atlas_sample_bundle",
     "atlas_samples",
     "atlas_sequences",
     "atlas_support",
@@ -855,5 +959,6 @@ __all__ = [
     "export_bam",
     "find_in_atlas",
     "open_atlas",
+    "population_digest",
     "reads_by_id",
 ]
