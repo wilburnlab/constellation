@@ -1,139 +1,204 @@
 # PR3b: the genome frame
 
-**Status:** detailed plan, revision 1 (2026-12-17), for a Codex review and the PI's approval. Nothing is built yet. Branch `feat/genome-frame` from `main` at `49b4e7d` (PR4 merged). This is PR3b of [transcriptome-atlas.md](transcriptome-atlas.md) §8, which keeps the summary, the decisions and the status. It also covers the genome-frame constellation pages that [explore-v2.md](explore-v2.md) §2 and §3.7 deferred to after PR3b, and the link from a cluster to its locus.
+**Status:** detailed plan, revision 2 (2026-12-17), for the PI's approval.
+- Revision 1 was reviewed by Codex the same day. Its five P1 findings, nine P2 findings and five planning gaps are answered here, each in the section it changes, and listed in §12.
+- Nothing is built yet.
+- Branch `feat/genome-frame` from `main` at `49b4e7d` (PR4 merged).
+- This is PR3b of [transcriptome-atlas.md](transcriptome-atlas.md) §8, which keeps the summary, the decisions and the status.
+- It also covers:
+  - the genome-frame constellation pages that [explore-v2.md](explore-v2.md) §2 and §3.7 deferred to after PR3b;
+  - the links between a cluster and its locus.
 
 **What it adds:**
-- a `derived/` directory in each reference install, for indexes built from it, and `reference import --install DIR` to copy an install into the cache;
-- the atlas's `genome` stage: every consensus mapped to the genome, with its blocks and introns;
-- the `genome_features` stage: SQANTI-style categories implemented natively, internal priming, and the `same_locus` layer;
-- the `relations` layer: the template graph's other relations, re-measured over the atlas's consensus sequences;
-- the genome browser's `atlas` source kind, a track of consensus alignments coloured by category, and a URL locus;
-- genome-frame constellation pages: a locus's clusters drawn against the genome's exons, introns as breaks;
-- from Explore, a link from a cluster to its locus in the genome browser.
+- **References:**
+  - a `derived/` directory in each reference install, for what is built from it;
+  - a release-level lock;
+  - `reference import --install DIR`, to copy an install into the cache.
+- **The `genome` stage:** every consensus mapped to the genome with one whole-reference index, with its blocks and introns.
+- **The `genome_features` stage:**
+  - SQANTI-style categories, implemented natively from a versioned decision table;
+  - internal priming;
+  - each cluster's locus membership;
+  - the `same_locus` layer.
+- **The `relations` stage:** the template graph's other relations, measured over the atlas's consensus sequences.
+- **The genome browser:**
+  - an `atlas` source pinned to a revision;
+  - a track of consensus alignments coloured by category;
+  - a URL locus.
+- **Genome-frame constellation pages:** a locus's clusters against the genome's exons, with introns as breaks.
+- **Links in both directions** between a cluster in Explore and its locus in the genome browser. A link carries the atlas revision, the population and the reference's content.
 
-**What it changes from §8 of the atlas plan** (each a question for the PI in §9):
-- `relations` gets a stage of its own, since it reads no genome (§2.6).
-- Groupings are not written as stages. Explore v2 already computes them on request, so the grouping scores move into P6's report (§2.7).
-- The `genome` stage keeps the short `cs` tag, not the long one. The long form is derivable from the consensus and the genome (§2.2).
+**What it changes from §8 of the atlas plan** (each a question for the PI in §9; Codex approved each, some with conditions now met here):
+- **`relations` gets a stage of its own**, since it reads no genome (§2.7).
+- **Groupings are not written as stages.** Explore v2 already computes them on request, so their scores move into P8's report (§2.8).
+- **The `genome` stage keeps the short `cs` tag**, not the long one, under a guarantee: anything that needs the genome's bases checks the reference's content digest first (§2.1, §2.2).
+- **A split index is not allowed in PR3b** (§2.3). §8 allowed one behind a gate, and the review showed the gate could not make it correct.
+- **`same_locus` is defined by exon overlap alone** (§2.6). A shared intron always implies an exon overlap under the block definition used here, so this changes no locus.
 
 ## 1. What the code and this machine hold (2026-12-17, `main` at `49b4e7d`)
 
 **Reference installs** (`sequencing/reference/`):
-- The layout is `<root>/<organism>/<source>-<release>/{genome/, annotation/, protein.faa, cdna.fna, meta.toml}`.
+- **Layout:** `<root>/<organism>/<source>-<release>/{genome/, annotation/, protein.faa, cdna.fna, meta.toml}`.
   - `<root>` is `$CONSTELLATION_REFERENCES_HOME`, then `$XDG_DATA_HOME/constellation/references`, then `~/.constellation/references`.
   - The genome is stored as parquet (`genome/{contigs,sequences}.parquet`, `manifest.json`), never as FASTA.
-- `meta.toml`'s `[sha256]` holds digests of the downloads, and of the stored `protein.faa` and `cdna.fna`. **No digest of the genome's content exists.** The mouse install's `fasta` digest is the downloaded `.gz`'s.
-- **`reference import` takes files only** (`--fasta`, `--gff3`, `--protein`, `--cdna`). It parses them and calls `install_local_release`, which stages into `.partial/`, renames into place, and moves `current` and the default. It writes `assembly_accession` as null. It cannot take an existing install.
-- **The mouse install** is `~/data/Nov2026/reference/mus_musculus/refseq-GCF_000001635.27/`. It has `handle = "mus_musculus@refseq-GCF_000001635.27"` and GRCm39. Sizes: `genome/` 1.3 GB, `annotation/features.parquet` 97 MB, `cdna.fna` 563 MB, `protein.faa` 72 MB. It holds no FASTA or GFF3, so `reference import` cannot take it as it stands.
-- `~/.constellation/references/` does not exist.
+- **Digests.** `meta.toml`'s `[sha256]` holds the downloads' digests and those of the stored `protein.faa` and `cdna.fna`. **No digest of the genome's content exists.** The mouse install's `fasta` digest is the downloaded `.gz`'s.
+- **`reference import` takes files only** (`--fasta`, `--gff3`, `--protein`, `--cdna`) and calls `install_local_release`. That function stages into `.partial/`, renames into place, and moves `current` and the default. It writes `assembly_accession` as null.
+- **Locks.**
+  - `acquire_fetch_lock` serialises installs per organism.
+  - `core.locks.file_lock(path, shared=True)` gives a reader's lock, but no reference code takes one. A release can be removed while something reads it.
+- **The mouse install** is `~/data/Nov2026/reference/mus_musculus/refseq-GCF_000001635.27/`: handle `mus_musculus@refseq-GCF_000001635.27`, GRCm39.
+  - `genome/` 1.3 GB; `annotation/features.parquet` 97 MB; `cdna.fna` 563 MB; `protein.faa` 72 MB.
+  - It holds no FASTA or GFF3, so `reference import` cannot take it.
+  - `~/.constellation/references/` does not exist.
 - **Nothing knows a `derived/` directory.**
-  - `remove_release` deletes the whole release directory, so it would already take `derived/` with it.
-  - `validate` and `summary` know only the four components: genome, annotation, proteome, cdna.
+  - `remove_release` deletes the whole release directory.
+  - `validate` and `summary` know only genome, annotation, proteome and cdna.
   - `list_installed` sizes every file under a release.
-- **Existing near-equivalents:**
   - `materialise_genome_fasta` writes a FASTA keyed by a BLAKE2b of names, lengths and sequences.
-  - `minimap2_build_index` skips a rebuild when the `.mmi` is newer than the FASTA (by mtime, no key) and builds without `-I`.
+  - `minimap2_build_index` skips a rebuild when the `.mmi` is newer than the FASTA (mtime, no key).
 
-**The annotation** (`features.parquet`, `FEATURE_TABLE`; 0-based half-open):
-- 3,110,422 rows.
-- Rows by type: exon 1,584,265; CDS 1,204,385; mRNA 97,339; gene 40,402; lnc_RNA 23,635; transcript 11,595; pseudogene 10,364.
-- Every exon has a parent:
-  - mRNA 1,322,910; transcript 163,740; lnc_RNA 86,216; pseudogene 4,069;
-  - small RNAs, and V, J and C gene segments.
-- Gene ids are in `attributes_json` (`Dbxref` `GeneID:…`, `gene`, `transcript_id`). A transcript's gene is its `parent_id`.
-- **No intron-chain representation exists.** `TranscriptReference.from_annotation` walks transcripts to exons; `quant/junctions.py` builds per-contig donor and acceptor sets, not per-transcript chains.
+**The annotation** (`features.parquet`, `FEATURE_TABLE`, 0-based half-open):
+- **Size:** 3,110,422 rows.
+- **Rows by type:** exon 1,584,265; CDS 1,204,385; mRNA 97,339; gene 40,402; lnc_RNA 23,635; transcript 11,595; pseudogene 10,364.
+- **Every exon has a parent.**
+  - Most parents are transcripts: mRNA 1,322,910; transcript 163,740; lnc_RNA 86,216.
+  - Others are gene-like features: pseudogene 4,069; small RNAs; V, J and C gene segments.
+- **Ids.** Gene ids are in `attributes_json` (`Dbxref` `GeneID:…`). A transcript's gene is its `parent_id`.
+- **No intron-chain representation exists.**
 
 **Alignment** (`sequencing/align/`):
-- **`map_to_genome` takes a demux directory only**, streaming FASTQ into minimap2. Its defaults are `-ax splice -uf --cs=long --secondary=no -y`. It writes `genome.fa` and `genome.mmi` into each output directory.
+- **`map_to_genome` takes a demux directory and a `GenomeReference` object, not a handle.**
+  - The object may come from an install, from a FASTA, or from memory.
+  - Defaults: `-ax splice -uf --cs=long --secondary=no -y`.
+  - It writes `genome.fa` and `genome.mmi` into each output directory.
 - **Reusable as they are:**
   - `minimap2_run` / `minimap2_stream`;
-  - the schemas `ALIGNMENT_TABLE`, `ALIGNMENT_BLOCK_TABLE` and `INTRON_TABLE`;
-  - `parse_cigar_blocks`, `parse_cs_long_blocks`, `blocks_to_junctions`;
-  - `read_bam_alignments`.
-- **`_motif_at` is strand-naive:** an intron on − reads `CT-AC`. It also decodes a whole chromosome per call.
-- The atlas's `fasta/cluster.fa.gz` (bgzip, `.fai`, records `cluster_<id>`) can be given to minimap2 as it is.
-- `thirdparty/minimap2.py` is a stub pinned at 2.28 with a version probe. The env holds 2.31 (`2.31-r1302`), and CI installs minimap2 and samtools.
+  - the alignment, block and intron schemas;
+  - `parse_cigar_blocks`, `parse_cs_long_blocks`, `blocks_to_junctions`.
+- **`_motif_at` is strand-naive:** an intron on − reads `CT-AC`.
+- **minimap2.** The env holds 2.31 (`2.31-r1302`), and CI installs minimap2 and samtools. `thirdparty/minimap2.py` is a stub pinned at 2.28.
+- **A multi-part index changes which alignments are primary** (Codex's finding, reproduced here, §2.3).
+  - The setup: a 2,000-nt query that matches two identical contigs equally well.
+  - Mapped against a one-part `.mmi`, minimap2 gives a primary and a secondary, both at MAPQ 0.
+  - Mapped against a `.mmi` built with `-I` so that each contig is its own part, it gives **two primaries at MAPQ 60**.
+  - `--split-prefix`, minimap2's remedy, refuses `--cs`: `--cs or --MD doesn't work with --split-prefix`.
 
 **The atlas and its stages** (`transcriptome/annotate/export.py`):
-- `OWNERS` already names `genome` (depends on `tables`) and `genome_features` (depends on `genome` and `tables`).
-- `publish_stages` keys a stage by its version, its dependencies' keys, its files' SHA-256s and its declared inputs.
-- `tests/_annotation_stage_fixtures.py` makes stand-in `genome` and `genome_features` stages for PR3.0's four ownership tests.
-- `transcriptome annotate` is one flat parser. **`--grouping` and `map-atlas` do not exist.**
-- **A layer's family is read from its descriptor first** (`viz/explore/grouping.py::family_of`); a name list is the fallback for descriptors from before families. A `same_locus` layer written with `family="equivalence"` is grouped as a class, with nothing in Explore changed.
-- `AtlasManifest` records no reference.
+- **Ownership.** `OWNERS` names `genome` (depends on `tables`) and `genome_features` (depends on `genome` and `tables`).
+- **Stage keys.** `publish_stages` keys a stage by its version, its dependencies' keys, its files' SHA-256s and its declared inputs. Those are known only after the work.
+- **What exists and what doesn't.**
+  - `tests/_annotation_stage_fixtures.py` makes stand-in `genome` / `genome_features` stages.
+  - `--grouping` and `map-atlas` do not exist.
+- **Layer families.** A layer's family is read from its descriptor first (`viz/explore/grouping.py::family_of`).
+- **Groupings.** Explore's groupings make every in-scope cluster without an edge a group of one.
+- **The reference.** `AtlasManifest` records none.
+- **`equivalent` and `contained`** are annotation-owned layers (`layers.py`), from the EM's final cluster edges. Publication refuses a layer name owned by two stages.
 
-**The template graph** (`em/graph.py`):
-- `PRODUCED_RELATIONS = (EQUIVALENT, CONTAINED)` is read at **two** code sites, not the three §8 counted:
-  - `_relate_task` (`:1572`), which runs below a fork and reads the module global `_KERNEL_STATE`;
-  - `build_graph`'s `dropped` statistics (`:2141`).
-- Its value is pinned by `tests/test_em_graph.py:207` and `test_em_graph_build.py`. The EM's outputs are pinned by golden digests in `tests/test_em_evidence.py`.
-- **No SQANTI-like code exists:** no FSM, ISM, NIC, NNC, internal priming or intron chain anywhere.
+**The template graph** (`em/graph.py`). Three paths produce edges, not the two revision 1 counted:
+- `_relate_task` reads `PRODUCED_RELATIONS` (`:1572`), below a fork, through the module global `_KERNEL_STATE`;
+- `build_graph`'s `dropped` statistics read it (`:2141`);
+- **`_twin_edges`** (`:1636`, called at `:2105`) emits `equivalent` edges between byte-identical sequences without either.
 
-**The browser:**
-- The genome modality's source kinds are `Literal["align","cluster"]`. An `atlas` kind touches `_load_source`, `inspect_source`, `viz/cli.py`, each kernel's `discover`, `DOMAIN_IMPORTS`, and the frontend's hard-coded kind lists:
-  - `types.ts:12`;
-  - `DatasetManagerPopover.ts:16`;
-  - `GenomeBrowser.ts:96`;
-  - `GenomeBrowserForm.ts:33` and `:384`;
-  - `fake_server.ts`;
-  - `descriptors.test.ts`, which counts six kinds.
-- **The genome browser keeps no locus in its URL.** It always opens at the first contig, and `parseLocus` is private.
-- **A page instance** (`pages.py::Instance`) has no frame kind. `page_id` hashes the literal `de_novo`, and `page_meta` writes `frame_kind: "de_novo"`.
-- `engine/matrix`'s model is one span per row, with sparse departures and end marks.
-- Explore's cluster detail has "Page of its gene" (`TranscriptomeBrowser.ts` `renderDetail`) and no locus data.
+The tuple is pinned by `tests/test_em_graph.py:207`, and the EM's outputs by golden digests in `tests/test_em_evidence.py`.
 
-**The data:** em_261116, revision `20261213T041850Z-d92d43ea`:
-- 1,672,894 clusters, 282,535 of them with ≥ 2 reads;
-- the layers of [explore-v2.md](explore-v2.md) §1;
-- the `same_gene` layer covers 19,766 genes.
+**No SQANTI-like code exists:** no FSM, ISM, NIC, NNC, internal priming or intron chain anywhere.
+
+**The browsers:**
+- **Genome modality source kinds** are `Literal["align","cluster"]`. An `atlas` kind touches:
+  - `_load_source`, `inspect_source`, `viz/cli.py` and the kernels' `discover`;
+  - `DOMAIN_IMPORTS`;
+  - six hard-coded frontend lists: `types.ts:12`, `DatasetManagerPopover.ts:16`, `GenomeBrowser.ts:96`, `GenomeBrowserForm.ts:33`/`:384`, `fake_server.ts`, and `descriptors.test.ts`, which counts six kinds.
+- **The genome SPA keeps no locus in its URL**, and `parseLocus` is private.
+- **The transcriptome SPA ignores which session a URL names, and falls back silently.**
+  - It takes the first transcriptome session (`main_transcriptome.ts:26`).
+  - It falls back to the first run when the URL's run is not found (`TranscriptomeBrowser.ts:286`).
+  - Its URL takes no revision.
+- **Pages.**
+  - `pages.py::Instance` has no frame kind, and `page_id` hashes the literal `de_novo|`.
+  - A saved view's page is read with `frame = int(page.get("frame"))` (`views.py:101`).
+  - `engine/matrix` draws one span per row.
+
+**The data:** em_261116, revision `20261213T041850Z-d92d43ea`, holds 1,672,894 clusters, 282,535 of them with ≥ 2 reads. Its layers are listed in [explore-v2.md](explore-v2.md) §1.
 
 **This machine:**
-- 10 cores and 19 GB RAM; 816 GB free on `/`.
-- At the time of writing, a 14 GB-heap EncyclopeDIA job that is not this work's holds about 10 GB, leaving about 1 GB available.
-- **P0's memory measurement waits until that job is done.** This work never stops it.
+- **Resources:** 10 cores, 19 GB RAM, 816 GB free on `/`.
+- **At the time of writing:** a 14 GB-heap EncyclopeDIA job that is not this work's holds about 10 GB, leaving about 1 GB.
+- **P0b's measurements wait until it is done.** This work never stops it.
 
 ## 2. The atlas side
 
-### 2.1 Reference installs: `derived/` and an import of an install
+### 2.1 References: `derived/`, a release lock, content identity
+
+**The content digest.**
+- **Definition.** SHA-256 over each contig's name, length and sequence, in stored order. It identifies the sequence, not a file's formatting: a re-write with other row groups keeps it.
+- **Computed once, at import or fetch,** and written to `meta.toml` (`[sha256] genome_content`).
+- **Checked against a fast identity.** `derived/genome_fasta-*/record.json` keeps it beside the `input_identity` (path, size, mtime) of `genome/{contigs,sequences}.parquet`.
+  - A reader compares that identity before it trusts the digest.
+  - A changed identity means the content is hashed again, under the release lock (below).
 
 **`derived/`.**
 - An install gains `<release>/derived/<name>-<key16>/`, each entry built by `core.stages.stamped_build`.
-- The key is in the directory name because `stamped_build` refuses a different key at the same path (`StageConflict`). A changed parameter therefore makes a new entry beside the old one and removes nothing.
-- **Entries in PR3b:**
+- The key is in the name, since `stamped_build` refuses another key at the same path. A changed parameter makes a new entry beside the old one and removes nothing.
 
-  | Entry | Holds | Key |
-  |---|---|---|
-  | `genome_fasta-<key>` | `genome.fa` (+ `.fai`), written from `genome/` | the genome's content digest (below) and the writer's version |
-  | `minimap2-<key>` | `genome.mmi` | the FASTA entry's key, minimap2's version and SHA-256, the preset and every indexing flag, the part count |
+| Entry | Holds | Key |
+|---|---|---|
+| `genome_fasta-<key>` | `genome.fa`, `.fai` | the content digest, the writer's version |
+| `minimap2-<key>` | `genome.mmi` | the FASTA entry's key, minimap2's version and SHA-256, the preset and every indexing flag (`-I` set above the genome's length, §2.3) |
+| `intron_chains-<key>` | the annotation's transcripts as exon and intron chains (§2.5) | the annotation's SHA-256, the builder's version |
 
-- **The genome's content digest.** SHA-256 over each contig's name, length and sequence in stored order, computed once.
-  - It is recorded in the FASTA entry's `record.json` with the `input_identity` (path, size, mtime) of `genome/sequences.parquet` and `contigs.parquet`.
-  - It is recomputed only when those change.
-  - This is the "genome FASTA's stored SHA-256" of §8's stage table: it identifies the sequence, not a file's formatting.
-- **What changes:**
-  - `validate` checks each entry's `_SUCCESS` against its `record.json`, and lists an unfinished build (`.building-*`) without removing it.
-  - `summary` and `list_installed` report `derived/` separately from the four components.
-  - `remove` is unchanged: the release directory goes whole, as now. A test checks that it removes `derived/` and nothing outside the release.
-- **`map_to_genome` reuses the reference's index** when its flags match an entry's, instead of writing `genome.fa` and `genome.mmi` into each align output. Its default flags are unchanged. A changed flag builds a new entry.
+**The release lock.**
+- `<organism>/.<release>.release.lock`, taken through `core.locks.file_lock`.
+  - **Shared** by every operation that reads the release's files: a derived build, a mapping, a page's FASTA read, the intron-chain build.
+  - **Exclusive** for `remove` and an import's replace.
+- **Lifetime.** A shared holder keeps the lock for the whole operation, so a release cannot be removed or replaced under a mapping or a build.
+- **Browser reads** take it per request, never across requests. Each request checks the content digest (above), so a release replaced between two requests is noticed by the second.
+- **Order.** The fetch lock is taken before the release lock, never the reverse.
+
+**What reuses `derived/`.**
+- Only an installed reference reached by handle reuses it.
+- `map_to_genome` given a `GenomeReference` from an install, with flags equal to an entry's, reuses that entry.
+- Given anything else (a FASTA, an object in memory, a read-only root), it keeps today's output-local `genome.fa` / `genome.mmi`. A read-only root is detected by a failed lock or write and reported, not an error.
+- `map-atlas` takes only an installed reference.
+
+**`validate`, `summary`, `list_installed`.**
+- They report `derived/` apart from the four components.
+- `validate` checks each entry's `_SUCCESS` against its `record.json`, and lists unfinished builds (`.building-*`) without removing them.
+- `remove` is unchanged in what it deletes (the release directory, whole), and now takes the release lock exclusive.
 
 **`reference import --install DIR`.**
-- It copies an existing install into the cache, keeping its handle, `assembly_accession` and `annotation_release` from `meta.toml`.
-  - The copy goes through the same lock, `.partial/` stage and rename as `install_local_release`.
-  - Each copied file's SHA-256 is checked against the source's before the rename, and against `meta.toml`'s stored digests where it has them (protein, cDNA).
-  - `meta.toml` gains `imported_from` (the source path) and the genome's content digest.
-- **The source is only read.** If the release already exists, the import refuses unless `--replace` is given. A replace is a covered action under the data-safety procedure, and P0 does not use it.
-- P0 imports the mouse install this way: about 2 GB written into a new directory under `~/.constellation/references/`, with nothing modified in `~/data`.
+- **What it does.** It copies an existing install into the cache, under the fetch lock, through `.partial/` and a rename, keeping its handle, `assembly_accession` and `annotation_release`.
+- **Checks.**
+  - Each copied file's SHA-256 is checked against the source's.
+  - Where `meta.toml` stores digests (protein, cDNA), the files are checked against those too.
+  - The content digest is computed and written.
+- **`derived/` is not copied:** it is rebuilt where it is used.
+- **The source is only read.** An existing release is refused. `--replace` is a covered action under the data-safety procedure; it takes the release lock exclusive, and P0b does not use it.
 
 ### 2.2 The `genome` stage
 
 **Mapping.**
-- `minimap2 -ax splice -uf --secondary=yes -N 5 --cs -t N genome.mmi cluster.fa.gz`, the consensus being in transcript sense (§8).
-- **The output is SAM**, because PAF cannot tell a supplementary alignment from a primary one.
-  - It is parsed as it streams, in batches, into Arrow. No BAM is written.
-  - Supplementary alignments are kept, for fusion calls.
-- **The short `cs` tag.** `--cs=long` repeats every matched base. The short form with the consensus and the genome rebuilds the long form exactly, and both are in the atlas or the reference. A test rebuilds the long form from the short one on the fixtures.
-- **Scope.** Every cluster with a consensus.
-- **Restartable by part.** Clusters are mapped in parts of the index's row order, each part written to a stage-private directory under the work area. A rerun skips parts already written under the same key.
+- **The command:** `minimap2 -ax splice -uf --secondary=yes -N 5 --cs -t N <derived index> cluster.fa.gz`. The consensus is in transcript sense.
+- **SAM, parsed as it streams**, because PAF cannot tell supplementary from primary. Supplementary alignments are kept, for fusions.
+- **One primary per mapped cluster is an invariant of the parser.** A second primary for one query, or a secondary or supplementary with no primary, stops the mapping and publishes nothing (§2.3).
+- **Short `cs`.** The short tag plus the consensus and the genome's bases rebuild the long form exactly.
+  - Every use that needs bases checks the reference's content digest against the stage's (below).
+  - The track's mismatch marks need no bases: a short `cs` substitution carries both of its bases.
+- **Scope:** every cluster with a consensus.
+
+**Work identity and restart** (Codex's gap 3.3).
+- A run has a **work key**, fixed before any work. It covers:
+  - the atlas's `tables` stage key and the FASTA's digest (the consensus input and its order);
+  - the reference's content digest;
+  - minimap2's version, SHA-256 and full argument list;
+  - the parser's and schema's versions;
+  - the part size;
+  - the thread count, recorded but not in the key: it does not change minimap2's output for a given index.
+- **Where the work goes.** `<atlas>/work/map-atlas-<workkey16>/`.
+  - A part is a contiguous range of the index's rows.
+  - Each part writes `part-NNNNN.parquet` and then `part-NNNNN.json`, holding its first and last cluster ids, its row count, its file's SHA-256 and `complete: true`.
+  - A part is used on restart only if its JSON exists, matches its file's hash, and covers exactly its range.
+- **Other work directories.** Another key's directory is never read, and never deleted. The verb lists it, with its key and size, as a candidate for the user to remove.
+- **Publication** concatenates the parts in order, writes the stage, and keys it as `publish_stages` does. The stage's record carries the work key.
 
 **`alignments.parquet`**, one row per alignment, sorted by `(cluster_id, rank)`:
 
@@ -141,392 +206,586 @@
 |---|---|---|
 | `cluster_id` | int64 | |
 | `rank` | int16 | 0 the primary; then supplementary, then secondary, each in minimap2's order |
-| `kind` | dictionary string | `primary`, `secondary`, `supplementary` |
-| `contig` | dictionary string | the reference's contig name |
-| `strand` | string | `+` / `-`: the consensus's sense on the genome |
+| `kind` | dictionary string | `primary`, `supplementary`, `secondary` |
+| `contig` | dictionary string | |
+| `strand` | string | the consensus's sense on the genome |
 | `ref_start`, `ref_end` | int64 | 0-based half-open |
-| `query_start`, `query_end` | int32 | on the consensus, in its own sense |
-| `query_length` | int32 | |
+| `query_start`, `query_end`, `query_length` | int32 | on the consensus, in its own sense |
 | `cigar` | string | |
 | `cs` | string | short form |
-| `mapq` | int16, nullable | null under a split index |
+| `mapq` | int16 | |
 | `n_match`, `n_mismatch`, `n_insert`, `n_delete` | int32 | from `cs`; introns are not deletions |
 | `identity` | float32 | `n_match / (n_match + n_mismatch + n_insert + n_delete)` |
 | `aligned_fraction` | float32 | `(query_end − query_start) / query_length` |
 | `alignment_score` | int32 | `AS` |
 | `n_blocks` | int16 | |
 
-A cluster with no alignment has no row. Its absence is the `no_hit` of the categories (§2.4).
+**`blocks.parquet`**, one row per exon block or intron, sorted by `(cluster_id, rank, index)`:
+- **Columns:** `kind` (`exon` / `intron`); `ref_start` / `ref_end`; `query_start` / `query_end` (equal for an intron); `motif`.
+- **An intron is an `N` operation, and only that.** A block is the reference interval between two introns, or between an end and an intron, deletions included. A block always begins and ends with a matched base, as minimap2 writes them. A test pins both.
+- **The motif** is read in the consensus's sense (on −, the reverse complement, so a canonical intron is `GT-AG` either way). It is null within 2 nt of a contig's end.
 
-**`blocks.parquet`**, one row per block or intron of each alignment, sorted by `(cluster_id, rank, index)`:
-- `kind` is `exon` or `intron`.
-- **Coordinates:** `ref_start`, `ref_end` on the genome; `query_start`, `query_end` on the consensus (equal for an intron).
-- **Motif.** An intron's donor and acceptor dinucleotides are read **in the consensus's sense**: on −, the reverse complement, so a canonical intron is `GT-AG` on either strand. The motif is null when the intron is within 2 nt of a contig's end.
-- **What counts as an intron:** an `N` operation. A deletion of 25 nt or more not written as `N` stays a deletion, since minimap2's `-uf` splice mode writes introns as `N`. A test pins this.
-- `_motif_at`'s strand-naive reading is left as it is for the align path, with a note. Its callers' outputs are not this stage's.
+**`by_locus/`**, a second copy for window reads:
+- Partitioned by contig and sorted by `(strand, ref_start)`, one row per alignment, with its blocks inline (`list<struct>`).
+- Row groups of at most 16,384 rows, so each group's statistics on `ref_start` (min) and `ref_end` (max) are tight enough to prune (§3.1).
 
 **The stage's record** names:
-- the reference handle, `assembly_accession` and the genome's content digest;
-- minimap2's version and SHA-256, the flags, and the index's part count;
-- the clusters mapped, with and without a primary.
+- the reference handle, `assembly_accession` and content digest;
+- minimap2's version and SHA-256, the flags, and the index entry's key (one part);
+- the work key;
+- the clusters mapped, those with no alignment, and those whose primary was refused (§2.4).
 
-The genome browser reads the reference from this record (§3.1).
+**The stage key** adds the content digest, minimap2's identity, the flags and the work key's parts.
 
-**The stage key** adds the genome's content digest, minimap2's version and SHA-256, the flags and the part count, as §8 tabled it.
+**Reference integrity in use** (Codex's P1.2). Each operation that needs a reference says which kind it needs:
 
-### 2.3 The split-index gate
+| Needs | Operations | When the installed reference's content digest differs from the stage's |
+|---|---|---|
+| exact bases | a genome page's frame sequence; rebuilding a long `cs`; internal priming at build | refused, naming both digests. Another installed release whose digest matches is used instead, and its handle is reported. |
+| coordinates only | the genome browser's track drawn over a session's reference | drawn with a warning, provided every contig the atlas names has the same name and length; refused otherwise |
+| the annotation | categories at build; a page's reference transcripts | the annotation's SHA-256 must equal `genome_features`' recorded one: refused at build; for a page, `with_reference` is refused and the page may be opened without it |
 
-- The single index is the default.
-- minimap2's `-I` default (8 Gb of target per part) is larger than the mouse genome (2.7 Gb), so the default build is one part. **What is not known is its peak RSS while mapping with the splice preset (`-k15 -w5`) on this 19 GB machine.** P0 measures it with nothing else running.
-- **If it does not fit,** a multi-part index is allowed only after §8's gate:
-  - a fixed, seeded sample of 20,000 clusters (the seed and the sample's ids recorded);
-  - mapped with the multi-part index;
-  - and compared with a single-index mapping made where it fits, one chromosome set at a time;
-  - primary placements (contig, strand, and a reciprocal overlap ≥ 0.5) must agree for ≥ 99.5 %.
-  - The gate's result is recorded in the stage's record.
-- **Under a multi-part index:**
-  - MAPQ is written null and the part count recorded;
-  - nothing downstream reads MAPQ: the multi-mapper rule (§2.5) uses `n_match`;
-  - a test asserts that no `genome_features` code reads the column.
+When no installed release has the digest, the refusal says which reference to install (handle and digest). The atlas's own consensus sequences need no reference and are always available.
+
+### 2.3 One whole-reference index; no split index in PR3b
+
+- **The finding.** A multi-part index gives each part its own primary (§1), so it breaks:
+  - one primary per cluster;
+  - multi-mapper detection through secondaries;
+  - every rule downstream of them.
+
+  The remedy, `--split-prefix`, refuses `--cs`.
+- **Why §8's gate cannot help.** It compared against single-index mappings made one chromosome set at a time, and those lack competition between chromosome sets themselves. A gate of that kind cannot establish that a global primary is right.
+- **So PR3b publishes only from a one-part index of the whole reference.**
+  - The index entry is built with `-I` set above the genome's total length, and records one part.
+  - The mapper refuses an index entry recording more than one.
+  - The parser's one-primary invariant (§2.2) is the second guard.
+- **If the index does not fit here.** P0b measures the peak RSS of building it and of mapping with it, with nothing else running. If the peak does not fit, PR3b stops at P0b and the PI chooses:
+  - **(a)** map on a larger machine (OSC) with the same verb, and bring the atlas revision back;
+  - **(b)** a later PR that specifies a global reconciliation of per-part results and validates it on cases built for it: identical placements on two parts; a primary and a supplementary on two parts; paralogs and repeats, stratified.
+
+  Neither is built in PR3b.
+- **Tests:**
+  - a two-part index of the two-identical-contigs fixture is refused;
+  - a SAM stream with two primaries for one query stops the parse.
 
 ### 2.4 Categories
 
 **SQANTI's categories, implemented natively; SQANTI3 is not installed or run** (PI, 2026-12-09).
-- **Each rule cites the SQANTI3 definition it implements.** The sources are:
-  - the SQANTI3 paper (Pardo-Palacios et al., *Nature Methods*, 2024);
-  - the original SQANTI paper (Tardaguila et al., *Genome Research*, 2018);
-  - the SQANTI3 documentation's page on isoform classification (its wiki, at a recorded commit).
-- **P0 writes the rules in full, before code**, each with its citation (paper section or documentation heading, quoted). A deliberate deviation is listed with its reason. Each category and each boundary between two categories gets a hand-built case whose expected answer is written by hand.
-- The outline below is §8's. P0 may refine it only where the cited definition says otherwise, and says so.
+- **Sources.** Every rule cites the SQANTI3 definition it implements: the SQANTI3 paper (Pardo-Palacios et al., *Nature Methods*, 2024), the original SQANTI paper (Tardaguila et al., *Genome Research*, 2018), and the SQANTI3 documentation's isoform-classification page at a recorded commit.
+- **Where they are silent**, the table states a decision and marks it as one.
 
-**Inputs.**
-- Each cluster's primary alignment.
-- A primary with `identity` below 0.90 or `aligned_fraction` below 0.5 makes the cluster `refused`, with the reason. Both thresholds are in the descriptor.
-- No alignment makes it `no_hit`.
+**A decision table, versioned, approved before code** (Codex's P1.5).
+- **P0a writes it** as `constellation/data/isoform_categories.toml`:
+  - an ordered list of rules, each with its applicability, inputs, output category and subcategory, citation (quoted text), and fallback;
+  - the hand-built cases, each with its expected answer.
+- **Identity.** The classifier's identity is the table's SHA-256 with the code's version. It is in `genome_features`' stage key, so a changed table rebuilds the stage.
+- **The table's approval by the PI is gate G1, before P3.**
 
-**The reference transcripts** come from `features.parquet`.
-- **Exons by parent**, for every parent type with exons:
-  - mRNA, transcript, lnc_RNA, and the small-RNA types;
-  - pseudogene transcripts and V/J/C segments, kept and marked by type.
-- **Intron chains** are built once per annotation and cached as a `derived/` entry keyed by the annotation's SHA-256 and the builder's version: one row per transcript, with its exons and introns.
-- A transcript's gene is its parent gene's `GeneID`. A transcript whose parent is not a gene (a V/J/C segment's chain) takes the nearest gene ancestor.
+**The procedure the table fills in.** It is fixed here, so the table cannot leave an order unstated.
+1. **Admission.** No alignment: `no_hit`. A primary with `identity` < 0.90 or `aligned_fraction` < 0.5: `refused`, with the reason. The thresholds are in the descriptor; their final values wait for P0b's distributions (§9 question 8).
+2. **Fusion first, as a property of the cluster.** It reads the primary and its supplementary segments. The table must decide every case Codex listed:
+   - mono-exon partners;
+   - two genes reached by one contiguous alignment;
+   - segments overlapping on the consensus;
+   - a short supplementary segment (a minimum length in the table);
+   - a supplementary segment in a repeat (one with a near-equal secondary of its own is not a partner).
 
-**The rules:**
-- **Matching.**
-  - A reference transcript matches when it is on the same strand and overlaps the alignment by at least one exonic base.
-  - The cluster is `antisense` when it overlaps a reference exon only on the opposite strand.
-- **Multi-exon clusters** (by intron chain):
-  - **FSM:** an equal intron chain.
-  - **ISM:** a consecutive sub-chain. It is typed `5prime` / `3prime` / `internal` by which reference junctions are missing, and `intron_retention` where an exon spans a reference intron.
-  - **NIC:** only known donors and acceptors, in a new combination, or retaining an intron.
-  - **NNC:** at least one novel donor or acceptor.
-- **Mono-exon clusters** (by exon overlap):
-  - **mono-exon FSM:** overlaps a mono-exon reference transcript;
-  - **mono-exon ISM:** lies within one exon of a multi-exon reference transcript;
-  - **genic intron:** lies wholly within a reference intron;
-  - **genic genomic:** overlaps both exon and intron;
-  - **intergenic:** overlaps no gene on either strand.
-- **Fusion.** The primary and supplementary segments of one cluster whose junctions match two or more genes that do not overlap each other.
-- **Precedence.** SQANTI3's documented order, with fusion first.
-- **Ties among matching transcripts:** most matched junctions, then the smallest sum of end distances, then transcript id.
-- **Subcategories.** FSM's `reference_match` / `alternative_3end` / `alternative_5end` / `alternative_3end5end` use SQANTI3's end tolerance, which P0 cites (50 nt in the paper, to be confirmed there).
+   A fusion's coordinates and end distances are its primary's.
+3. **Candidates.** The primary's matching reference transcripts: same strand, at least one exonic base shared.
+4. **Each candidate gives one category.** The candidate's own category is computed against that candidate alone, by the table's multi-exon or mono-exon rules.
+5. **The cluster's category** is the best category among the candidates, by SQANTI3's documented precedence. The cluster's matched transcript is the winning category's best candidate, by:
+   - most matched junctions;
+   - then the smallest sum of end distances;
+   - then transcript id.
 
-**Columns** (feature set `genome`, its columns named as the feature table names them):
+   Precedence comes before the tie-break.
+6. **No candidate.** Then, in order: `antisense` (an opposite-strand exon overlap); `genic_intron` (wholly within a reference intron of a gene on either strand); `intergenic` (no gene on either strand).
+   - A multi-exon cluster takes these as a mono-exon one would.
+   - A cluster overlapping both strands' genes, with a same-strand candidate, is decided at step 5. Sense wins over antisense.
+7. **Every admitted primary gets exactly one category or a named refusal** (`unclassifiable`, with the rule that failed). There is no default branch.
+   - The classifier's last line raises if reached.
+   - A test feeds generated inputs (random chains against random annotations) and asserts one row each, none from a fallthrough.
+
+**What the table must settle**, with a case each:
+- **Intron retention** appears in SQANTI3 under both ISM and NIC. The table states the boundary: a retention in a consecutive sub-chain is ISM; otherwise NIC.
+- **Known splice sites from two genes:**
+  - when the genes overlap: NIC against the candidate that wins;
+  - when they do not: fusion, if the segments warrant it; otherwise NNC against the winner, with the second gene named.
+- **A cluster spanning overlapping genes** gives a candidate from each, and step 5 decides.
+- **Missing or partial annotation:**
+  - **Gene-like parents.** An exon whose parent is gene-like (gene, pseudogene, V/J/C segment, small-RNA gene) is a transcript of its own, and that parent is its gene.
+  - **No ancestor.** An exon with no gene-like ancestor gives `gene_id` null and `gene_status = unresolved`; it is still classified.
+  - **A gene with no `GeneID`** takes its feature id, marked.
+- **Subcategories:** FSM's `reference_match` / `alternative_3end` / `alternative_5end` / `alternative_3end5end`, under SQANTI3's end tolerance, cited (50 nt in the paper, to be confirmed there).
+
+**Columns** (feature set `genome`):
 
 | Column | Meaning |
 |---|---|
 | `category`, `subcategory` | dictionary strings |
-| `gene_id`, `gene`, `transcript_id` | the best match's |
+| `gene_id`, `gene`, `gene_status`, `transcript_id` | the matched transcript's |
 | `n_junctions`, `n_known_junctions`, `n_novel_donors`, `n_novel_acceptors` | |
-| `diff_to_tss`, `diff_to_tts` | signed, in transcript sense, against the matched transcript |
-| `n_canonical`, `n_noncanonical` | introns by motif (`GT-AG`, `GC-AG`, `AT-AC` canonical, as SQANTI3 counts them) |
-| `contig`, `strand`, `start`, `end` | the primary's, for the locus link |
-| `fusion_genes` | null unless `category = fusion` |
-| `n_secondary_near` | secondaries with `n_match` ≥ 0.98 of the primary's |
+| `diff_to_tss`, `diff_to_tts` | signed, in transcript sense |
+| `n_canonical`, `n_noncanonical` | introns by motif, counted as SQANTI3 counts them |
+| `contig`, `strand`, `start`, `end` | the primary's |
+| `fusion_genes` | null unless fusion |
+| `n_candidates` | candidates considered at step 3 |
 | `__state`, `__reason` | as every feature set's |
 
-**The check on real data is internal.** For each FSM or ISM call, the reference gene is compared against the read vote's gene, which is independent of the genome. P6 reports it.
+**Validation** (Codex's gap 3.5) is in three separate parts:
+- **Mapping:**
+  - the known-answer set below;
+  - simulated consensus sequences with errors, from known transcripts.
+- **Gene assignment:** the matched gene against the read vote's gene, which is independent of the genome.
+- **Category:**
+  - **Hand-built cases**, including pairs differing in exactly one property: one donor shifted; one exon removed; strand flipped; an end moved across the tolerance.
+  - **Strand symmetry.** The whole fixture reverse-complemented, contigs, features and consensus alike, gives the same categories.
+  - **Input-order invariance.** Features and alignments permuted give identical output.
+  - **A known-answer set from the reference itself**, on em_261116's reference in P8:
+    - a seeded sample of 5,000 RefSeq transcripts from `cdna.fna`, mapped and classified: each should be FSM `reference_match` against itself or a transcript with the same chain;
+    - each with its first or last exon removed: ISM `5prime_fragment` / `3prime_fragment`;
+    - each with an internal exon skipped: NIC where the skip joins known sites.
 
-### 2.5 Internal priming and `same_locus`
+    The confusion matrix is reported.
+  - **Hand review.** A seeded sample of 10 clusters per category and subcategory goes on a sheet (alignment, matched transcript, call, and a genome-browser link) for the PI, or someone they name, to review. Agreement is reported.
+- **The report** lists disagreements and refusals with their reasons.
 
-**Internal priming** (§8, unchanged):
-- **The window** is the 20 nt of genome immediately past the alignment's 3′ end in transcript sense: `[end, end+20)` on +, and the reverse complement of `[start−20, start)` on −.
+### 2.5 Internal priming
+
+As §8 has it:
+- **The window** is the 20 nt past the alignment's 3′ end in transcript sense: `[end, end+20)` on +, and the reverse complement of `[start−20, start)` on −.
 - **Columns:**
   - `a_fraction_downstream`;
   - `downstream_window`, under 20 where the contig ends;
-  - `internal_priming`, a flag whose threshold is in the descriptor (0.6, SQANTI3's documented default, to be cited in P0).
-- A cluster whose consensus ends in a poly-A tail is not exempt. The column says what the genome holds, not what the read did.
+  - `internal_priming`, a flag whose threshold is in the descriptor (0.6, SQANTI3's documented default, cited in the table).
+- **It reads the genome's bases**, so it needs the exact reference (§2.2's table).
 
-**`same_locus`** (§8, unchanged):
-- **Edges.** Two clusters' primary alignments on one contig and strand that share an intron (the same donor and acceptor) or overlap in exon by at least 1 nt.
-- **Multi-mappers.** A cluster with a secondary alignment whose `n_match` is at least 0.98 of its primary's enters no locus.
-  - The excluded clusters are counted in the descriptor.
-  - MAPQ is not read, so the rule is the same under a split index.
-- **A locus is a connected component** of those edges.
-  - Bridges are reported: the descriptor counts pairs in one locus with no edge between them, and gives the largest locus's span and member count.
-  - Built by a sweep over each (contig, strand)'s exon blocks sorted by start, with a union-find. A shared intron is a hash join on (contig, strand, donor, acceptor). Neither is all-against-all.
-- **Stored as a star on each locus's deepest cluster** (ties to the lower id), with `family="equivalence"` and attributes `locus_id` (the representative's id), `contig`, `strand`, `start` and `end` (the locus's span).
-- **Fixtures:**
-  - A–B–C, where A and C are disjoint: one locus with one bridged pair;
-  - a multi-mapper excluded;
-  - opposite strands kept apart.
+### 2.6 Loci: membership columns and `same_locus`
 
-### 2.6 `relations`, in a stage of its own
+**Per-cluster membership is explicit** (Codex's P1.4). Three columns in the feature set `genome`:
 
-**What it is.** The template graph re-measured over the atlas's consensus sequences, with `relations=` naming the set produced (§8).
+| Column | Values |
+|---|---|
+| `locus_status` | `assigned`; `ambiguous` (a secondary with `n_match` ≥ 0.98 of its primary's); `refused` (primary below admission); `no_hit` |
+| `locus_id` | the locus's representative cluster id for `assigned`; null otherwise. A singleton is its own representative. |
+| `locus_size` | members of its locus, for `assigned` |
 
-**Proposed change: a `relations` stage depending on `tables` alone.**
-- §8 put the layer in `genome_features`. That would make a genome remap or an annotation change drop a layer that reads neither.
-- The change is one row of `OWNERS`, with a test that a remap keeps `relations`.
+- **Only `assigned` clusters are in a locus.**
+- **The `same_locus` layer stays**, as a star on each locus's representative, with `family="equivalence"` and attributes `locus_id`, `contig`, `strand`, `start` and `end`. A singleton has no edge there, and its column says it is a locus all the same.
+- **In Explore**, the columns are ordinary feature columns. A grouping over `same_locus` scoped to `feature.genome.locus_status = 'assigned'` gives exactly the loci, and P8's scoring script reads `locus_id` directly (§2.8).
+- **"Page of its locus"** is offered only for `assigned`.
 
-**`PRODUCED_RELATIONS` becomes a parameter.**
-- `build_graph(..., relations=PRODUCED_RELATIONS)` carries the set into `_KERNEL_STATE` beside the params, so the forked workers read it from there and not from the module global.
-- Both code sites read the parameter.
-- The default is the current tuple. The EM never passes it, so its outputs and golden digests do not move, and a test runs the golden fixture through both paths.
+**Edges, and so loci.** Two `assigned` clusters' primaries are joined when they are on one contig and strand and their exon blocks overlap by at least 1 nt.
+- **The shared-intron rule of §8 is dropped:** it adds no edge. Two alignments sharing an intron `[d, a)` both have a block ending at `d`, and every block holds at least one base, so both hold `d − 1` (Codex's P2.7). The atlas plan's definition is kept in substance.
+- **The boundary fixture:** blocks `[x, y)` and `[y, z)` touch and do not overlap, so there is no edge; a 1-nt overlap gives one.
+- **A locus is a connected component.**
+  - Built by a sweep over each (contig, strand)'s blocks sorted by start, with union-find. It is never all-against-all.
+  - Multi-mappers are `ambiguous` and in no locus. MAPQ is not read.
 
-**Measured first (P0).**
-- The candidate join's recall per relation, on a synthetic panel of pairs at known stagger, divergent end and internal variant.
-- A relation recalled below 0.9 is held back: not produced, and named in the descriptor with its recall.
-- The descriptor records each produced relation's recall.
+**Bridges, counted exactly within a bound** (Codex's P2.6).
+- For a locus of `n` members, the bridged pairs are `n(n−1)/2` minus the distinct directly joined pairs.
+- Direct pairs are enumerated and deduplicated as `(min, max)` keys, which is exact whatever the number of overlap events between two clusters.
+- **This is done for loci with `n` ≤ 2,000** (at most about 2M pairs each). A larger locus has its bridged count left null and is listed with `n` and its span.
+- **The descriptor gives:**
+  - the bridged-pair total over counted loci;
+  - the number of loci left uncounted;
+  - the largest locus's span and size.
+- **A dense fixture** (one locus of 50 clusters with repeated overlaps and several shared junctions per pair) checks the count against a brute-force oracle, and the build's time.
 
-**Scope and cost.**
-- Clusters with ≥ 2 reads by default (282,535 on em_261116), and every cluster on request.
-- P0 measures the cost on a sample and projects it.
-- **Imports.** The builder lives in `transcriptome/annotate/`, which may import `em`. Only the atlas reader may not.
+### 2.7 `relations`, in a stage of its own
 
-### 2.7 Groupings
+- **A `relations` stage, depending on `tables` alone** (one new row of `OWNERS`). A remap or an annotation change keeps it, and a test checks that.
+- **The layer `relations` holds only relations the atlas does not already have.**
+  - Its candidates are `staggered`, `divergent_5p`, `divergent_3p` and `internal_variant`, each with a `relation` attribute.
+  - **`equivalent` and `contained` stay where they are:** annotation-owned, from the EM's own final graph, and authoritative. The `relations` layer never holds them, so no name is owned twice.
+- **`build_graph(..., relations=PRODUCED_RELATIONS)`** (Codex's P2.1):
+  - The set goes into `_KERNEL_STATE` beside the params, so the forked workers read it from there.
+  - All three paths obey it: `_relate_task`, the statistics, and `_twin_edges`. Twin edges are `equivalent`, so a set without `equivalent` emits none of them.
+  - The statistics count the rows actually written, by relation, beside those measured and dropped.
+  - Byte-identical sequences are one class when measured. P4 checks how the builder gives a class's relations to its members, and the test below covers it.
+- **The default is today's tuple.** The EM never passes the argument, so its golden digests do not move.
+- **Tests:**
+  - the golden fixture through the default and through an explicit `relations=PRODUCED_RELATIONS`, giving identical digests;
+  - a forked worker seeing a non-default set;
+  - **byte-identical inputs with `equivalent` excluded**, giving no `equivalent` edge;
+  - statistics equal to the rows written.
+- **Measured first (P0a):** the candidate join's recall per relation, on a synthetic panel at known stagger, divergent end and internal variant.
+  - A relation recalled below 0.9 is held back: not produced, and named in the descriptor with its recall.
+  - Each produced relation's recall is recorded.
+- **Scope:** clusters with ≥ 2 reads by default (282,535), every cluster on request. P0b measures the cost on a sample.
+- **The verb:** `transcriptome annotate --relations [--relations-scope …]`. It publishes the `relations` stage alone and reruns nothing else (`publish_stages` with one stage; the others are carried).
 
-**Proposed: no `grouping-<name>` stage in PR3b.**
-- §8 wrote one per `--grouping NAME=LAYER,…`. Explore v2 (PR4, merged since) computes a grouping on request from any layers with edge filters and scope modes, caches it under the memory budget, and never writes it ([explore-v2.md](explore-v2.md) §3.5).
-- A written grouping would be a second implementation of the same definition, and its components could disagree with what the browser shows for the same layers.
-- **What §8 wanted from groupings is their scores.** Those move into a script that P6 runs, `scripts/score-grouping.py`:
-  - it takes a `GroupingDef` (Explore's own, so the components are computed by the same code);
-  - it scores against the read vote's genes and the genome's loci with the 2026-11-29 review's measures (purity, contiguity, ARI);
-  - a label source that built the grouping is reported as **agreement**, not validation;
-  - every score gives its coverage.
-- `export.grouping_stage()` stays, unused, for a grouping that must be published later.
+### 2.8 Groupings
 
-## 3. The browser
+- **No `grouping-<name>` stage in PR3b.** Explore v2 computes a grouping on request from any layers, edge filters and scope ([explore-v2.md](explore-v2.md) §3.5). A written grouping would be a second implementation that could disagree with it.
+- **The scores move into `scripts/score-grouping.py`**, which P8 runs.
+  - It takes a `GroupingDef` and computes the components with Explore's own code.
+  - It records the definition's digest, the atlas revision and the stage keys of every layer and label column it reads, so a score can be reproduced.
+  - **Label sources:** the read vote's genes, and the loci from `locus_id` restricted to `locus_status = 'assigned'`.
+  - Measures: purity, contiguity and ARI.
+  - A label source that built the grouping is reported as **agreement**, not validation.
+  - Every score gives its coverage: clusters with both a group and a label, against those in scope, with the `ambiguous`, `refused` and `no_hit` clusters counted separately.
+- `export.grouping_stage()` stays unused.
+
+## 3. The browsers
 
 ### 3.1 An `atlas` source in the genome browser
 
 **The source.**
-- `GenomeSource.kind` gains `atlas`. The source is the atlas directory or its run; its handle follows `CURRENT`.
-- **Loading** reads the `genome` stage's record for the reference handle and assembly.
-  - An atlas with no `genome` stage is refused at open, with a message naming `transcriptome map-atlas`.
-  - A mismatch with the session's reference is a warning, as for align and cluster sources.
-- **`DOMAIN_IMPORTS`** gains the reader names used inside functions: `atlas.read.open_atlas`, `AtlasError`, and a new pure function `atlas.read.genome_alignments(atlas, contig, start, end, *, kinds) -> pa.Table`.
-  - The function filters `alignments.parquet` and `blocks.parquet` by row-group statistics on `(contig, ref_start)`. The stage writes both sorted by `(contig, strand, ref_start)` in a second, locus-ordered copy, `by_locus/`, so a window reads a few row groups.
-  - The `cluster_id`-ordered files stay for per-cluster lookups.
-  - It joins the categories from `genome_features`.
+- `GenomeSource.kind` gains `atlas`. Its entry is the atlas directory and **a revision**.
+  - Opened from a link, the source has the link's revision.
+  - Opened directly, it has the revision `CURRENT` names at that moment.
+  - The source keeps that revision for its life. A newer published revision is a warning in the Datasets popover, and switching is an explicit re-add.
+  - A revision no longer on disk is refused at open, `revision_unavailable`, and the client offers to open `CURRENT` instead, saying it is another revision.
+- **Loading reads the `genome` stage's record** for the reference handle and content digest.
+  - An atlas without the stage is refused, naming `transcriptome map-atlas`.
+  - The session's reference is checked by §2.2's table: coordinates only for this track.
+- **`DOMAIN_IMPORTS`** gains, used inside functions: `atlas.read.open_atlas`, `AtlasError`, and a new pure function `atlas.read.genome_window(atlas, contig, start, end, *, kinds) -> pa.Table`.
+
+**Window reads** (Codex's P2.5):
+- **Overlap is half-open on both ends:** a row is in the window when `ref_start < end` and `ref_end > start`. A row ending exactly at `start` is not in it.
+- **Pruning.** `genome_window` reads `by_locus/<contig>` and skips a row group only when its `min(ref_start)` ≥ `end` or its `max(ref_end)` ≤ `start`. That is conservative and correct whatever the alignments' lengths, and the row filter then applies the exact test.
+- **An alignment comes whole, with all its blocks**, so a window inside one of its introns draws the line joining the two flanking blocks.
+- **Fixtures:**
+  - a long intron spanning the window;
+  - an alignment starting before the first selected row group;
+  - boundary-touching rows on each side.
+
+  The test asserts the rows and the number of row groups read.
 
 **A kernel, `atlas_alignments`.**
-- **Its query** is `GenomeQuery`, plus `kinds` (primary by default) and `min_reads`.
-- **Its vector schema** follows the members view of `cluster_pileup` (`_alignment_view`): `alignment_id` (`cluster_id << 8 | rank`), blocks, mismatch positions from `cs`. It adds:
-  - `cluster_id`, `n_reads`, `kind`;
-  - `category`, `subcategory`, `gene`;
-  - `identity`.
-- **Hybrid** above its glyph limit, as the pile-ups are.
+- **Its query** is `GenomeQuery` plus `kinds` (primary by default) and `min_reads`.
+- **Its vector schema** follows `cluster_pileup`'s members view (`_alignment_view`):
+  - `alignment_id` (`cluster_id << 8 | rank`);
+  - blocks;
+  - mismatch positions from `cs`;
+  - `cluster_id`, `n_reads`, `kind`, `category`, `subcategory`, `gene`, `identity` and `locus_status`.
 
-**Its renderer** colours by category by default: a palette over the categories, validated against the dark surface, with every category named in the legend.
-- `_alignment_view.ts`'s colour key is numeric; it is widened to take a string column.
-- A gear control picks the colouring: category, subcategory, depth or identity.
-- A click on an alignment opens the cluster in the transcriptome browser (§3.3).
+  It is hybrid above its glyph limit.
+- **The renderer:**
+  - colours by category by default, with a palette validated against the dark surface and every category in the legend;
+  - `_alignment_view.ts`'s colour key is widened from numbers to strings;
+  - a gear control picks category, subcategory, depth, identity or locus status.
+- **Kind lists and fixtures:**
+  - the six lists gain the kind, and `descriptors.test.ts` counts seven;
+  - `tests/_viz_frontend_fixtures.py` adds an atlas source at index 2 and one `_VECTOR_CASES` tuple, so only the new Arrow file and `metadata.json` change;
+  - the three genome fixtures this branch carries modified, with identical contents, are left as they are.
 
-**Kind lists.** The six hard-coded lists of §1 gain the kind. `descriptors.test.ts` counts seven.
+### 3.2 A locus in the genome browser's URL
 
-**Fixtures.** `tests/_viz_frontend_fixtures.py` adds an atlas source at index 2 and one `_VECTOR_CASES` tuple. Only the new Arrow file and `metadata.json` change. The three genome fixtures this branch carries modified, with identical contents, are left as they are.
-
-### 3.2 A locus in the URL
-
-- The genome SPA reads `#locus=CONTIG:START-END` (1-based inclusive, as typed in its Go-to box), with `#session=ID` naming an open session.
+- **The URL.** The genome SPA reads `#session=ID&locus=CONTIG:START-END`, 1-based inclusive, as typed in its Go-to box.
   - `parseLocus` moves to `modalities/genome/locus.ts`, exported and tested.
-  - An unknown contig or a window off its end is clamped and reported in the status line, never an error page.
-- **The `GenomeBrowser` widget takes `initialLocus`.** Its locus is written back to the hash as it moves, debounced, with `replaceState`, so a reload keeps the view.
+  - An unknown contig, or a window off its end, is clamped and reported in the status line.
+  - An unknown session is an error that says so. It never opens another session.
+- **`GenomeBrowser` takes `initialLocus`** and writes its locus back to the hash, debounced, with `replaceState`.
 
-### 3.3 From a cluster to its locus, and back
+### 3.3 Links that keep identity (Codex's P1.3)
 
-**Explore's cluster detail gains a Locus line.**
-- It shows the primary's `contig:start-end (strand)`, the category, and its gene.
-- Two actions:
-  - **Genome browser.** Opens a genome session through the generic `POST /api/sessions/open` (`modality: "genome"`, the atlas's reference handle, the atlas as an `atlas` source). It then opens `/static/genome/…#session=ID&locus=…` in a new tab, the locus padded by 10 % on each side.
-    - The transcriptome client builds a URL and calls a generic route. It imports no genome code, so `boundary.test.ts` holds.
-    - One session per (reference, atlas revision) is reused while the server runs.
-  - **Page of its locus** (§4).
-- **The detail's server route** adds the `genome_features` columns when the atlas has them. Nothing is computed per request.
+**A link names what it points at.**
 
-**Back.** The genome browser's atlas track opens `/static/transcriptome/…#run=KEY&cluster=ID&ws=explore`, the URL the transcriptome browser already reads, in a new tab.
+| Part | Why |
+|---|---|
+| the session id, or a source to open one from | two sessions can hold overlapping cluster ids |
+| the atlas path and revision | a revision published between clicks must not change what is shown |
+| the population digest | for the explicit fallback below |
+| the cluster id | |
+| the reference's content digest | the genome side checks it (§2.2) |
 
-**The dashboard.** Both directions open browser tabs, the same as standalone. Opening a sibling task panel inside the dock is deferred: it needs a `viz:open` event the dashboard does not have.
+**Explore → genome browser.**
+- The cluster detail gains a **Locus** line: the primary's `contig:start-end (strand)`, category, gene and locus status. Its server route adds the `genome` feature columns of the revision the client is pinned to.
+- **Genome browser** opens a genome session through the generic `POST /api/sessions/open`:
+  - `modality: "genome"`;
+  - the reference by handle, with the content digest to check;
+  - an `atlas` source with **the revision Explore is pinned to**.
+
+  It then opens `/static/genome/…#session=SID&locus=…` in a new tab, the locus padded by 10 % a side.
+  - One session per (reference digest, atlas path, revision) is reused while the server runs.
+  - The transcriptome client builds a URL and calls a generic route, and imports no genome code.
+
+**Genome browser → Explore.**
+- A click on an alignment opens `/static/transcriptome/…#session=SID&run=KEY&revision=REV&population=POP&cluster=ID&ws=explore`.
+- **Where SID comes from:**
+  - an atlas source opened from a link keeps the originating transcriptome session and run;
+  - one opened directly has the client open a transcriptome session for the atlas through `POST /api/sessions/open` first.
+
+**The transcriptome SPA honours the URL, and never falls back silently.**
+- **The session.** `#session=` picks it. An unknown one is an error page that offers the server's transcriptome sessions by name.
+- **The run.** An unknown run is an error that offers the session's runs. It no longer falls back to the first run when the URL named one.
+- **The revision.** `#revision=` pins it; it is passed to the list, detail and support routes as now. A revision no longer on disk is reported, and the user may open `CURRENT`:
+  - **with the cluster** only when `CURRENT`'s population digest equals the link's `population`, so the id still names the same cluster, with a note;
+  - **without it** otherwise, with a note saying the ids are of another population.
+
+**The dashboard.** Both directions open browser tabs, as standalone does. A dock panel needs a `viz:open` event the dashboard lacks (§9 question 7).
+
+**Tests:**
+- two transcriptome sessions with overlapping cluster ids;
+- a revision published between opening a cluster and clicking its locus, where the genome side shows the pinned revision;
+- a pruned revision, with the explicit `CURRENT` offer, for both an equal and a different population;
+- an unknown session or run, which gives an error, not another one;
+- a reference replaced under the same handle between two clicks, where the page is refused and the track warns.
 
 ## 4. Genome-frame constellation pages
 
-**A page whose frame is the genome.** A page of kind `genome` shows a set of clusters against one (contig, strand)'s genomic exons, with introns as breaks in the ruler. Each member is placed by its own genome alignment, so no member is aligned to another. That is what a de novo page cannot do for two isoforms that share no exon.
+**What it is.**
+- A page of kind `genome` shows a set of clusters against one (contig, strand)'s genomic exons, with introns as breaks in the ruler.
+- Each member is placed by its own genome alignment, and no member is aligned to another.
+- A page needs the exact reference (§2.2).
 
-**The instance.** `Instance` gains `frame_kind` (`de_novo` or `genome`).
-- **For `genome`:**
-  - the frame is a **frame description**: the contig, the strand, and the frame's intervals (below);
-  - the members, at most 1,000, the deepest first, as now;
-  - the revision and population, as now.
-- **`page_id`.** A de novo page's id is unchanged: its hash already begins with the literal `de_novo|`. A genome page's hashes `genome|`, the revision, the population, the contig, the strand, the frame's intervals and the members.
-- **A saved view** keeps a page by its selection and its frame (`view.ts`: `frame: number | string`). A genome page saves its frame as the string `genome:<contig>:<strand>`, with `with_reference`, and its intervals are recomputed on restore, since they follow from the members.
-  - Code from before PR3b reads that string as a frame cluster. Its server refuses the frame, and the view is restored without its page, which the restore report says.
-  - The view's version is therefore not bumped, so an older reader keeps the rest of the view. Both directions are tested.
-- **A source** is a selection, a `same_locus` component (from "Page of its locus"), or a gene's clusters through `same_gene`.
-  - Members with no primary are listed unaligned with reason `no_hit`.
-  - So are members on another contig or strand than the frame's, with reason `other_locus`.
-  - The frame's (contig, strand) is the one holding most of the source's reads.
+**The instance, chosen deterministically** (Codex's P2.9). Counts are recorded at every step and shown on the page:
+1. **The source's members are sorted by `locus_status`:**
+   - `assigned` are eligible;
+   - `ambiguous` are eligible for drawing, marked, but never choose the frame;
+   - `refused` and `no_hit` are listed, unaligned, with their status as the reason.
+2. **The frame's (contig, strand)** is chosen over the whole source before any truncation. It is the one whose `assigned` members hold the most reads; ties go to more members, then the reference's contig order, then `+`.
+   - With no `assigned` member, the page is refused, with the counts.
+3. **On the frame:** eligible members on the frame's contig and strand. Eligible members elsewhere are listed as `other_locus`, and do not count against the limit.
+4. **Truncation:** the 1,000 deepest members on the frame, ties to the lower id. Those left out are counted.
+5. **The frame's columns:**
+   - **Members:** the union of the retained members' exon blocks (for `ambiguous`, their primary's), merged where they overlap or touch.
+   - **Reference exons** (`with_reference`, on by default): the exons of the reference transcripts those members matched, merged in, so an exon no member has is drawn.
+   - **The width limit:** at most 200,000 columns, checked after the reference exons. Past it, with `with_reference` the page is refused with both widths, and the client offers it without them. Without them, the page is refused with its width.
+6. **Orientation and sequence.** Columns run in transcript sense: on −, the intervals are reversed and the sequence reverse-complemented. The frame's sequence is read from the derived FASTA after the digest check.
 
-**The frame's columns.**
-- The union of the members' primary exon blocks on the frame's (contig, strand), merged where they overlap or touch.
-- Also, on request (`with_reference`, on by default), the exons of the reference transcripts the members' categories matched, so an exon no member has is still drawn.
-- **Columns run in transcript sense:** on −, the intervals are reversed and the sequence reverse-complemented, so 5′ is on the left for either strand.
-- **The frame's sequence** is the genome's bases over those intervals, read through the reference's `derived/` FASTA and its `.fai`.
-- **A column map** gives each frame column its genomic position. The ruler shows genomic coordinates and a break mark between intervals, labelled with the omitted intron's length.
-- **The limit:** at most 200,000 frame columns. A wider frame (a bridged locus of many genes) is refused, with its width and a suggestion to page a selection instead. P8 measures em_261116's loci against this.
+**Identities, kept apart** (Codex's P2.2):
 
-**The wire.** It extends §3.7 of the Explore plan and stays lossless: a decoder given only the frame's sequence and the tables rebuilds each member's consensus exactly.
-- **Rows:**
-  - `span_lo` and `span_hi` stay;
-  - a new `blocks` column (`list<struct<lo, hi>>`) gives the frame columns the member covers. A column between two of its blocks is **skipped** (an intron of the member's, or an exon it lacks), not deleted;
-  - `end5` / `end3` keep their kinds. A soft clip is `clip` unless the block reaches that end of the frame.
-- **Departures and insertions** are as for de novo, from the alignment's `cs`, mapped through the column map.
-- **A de novo page** writes `blocks` as its one span, so one decoder serves both. The de novo fixture's decoding test is run again unchanged.
+| Identity | Covers | Used for |
+|---|---|---|
+| the page id | kind; revision; population; member ids; frame (contig, strand); `with_reference` | the instance |
+| the tables' key | the page id; the `genome` and `genome_features` stage keys; the reference's content digest; the annotation's SHA-256; the frame builder's version | the budget's cache of the aligned tables |
+| the reference track | the annotation's SHA-256, `with_reference` | the matched transcripts drawn |
+| the request's own | labels, colours, catalogue columns | built per request, never cached with the tables |
 
-**`engine/matrix`** gains blocks within a row: a row is drawn as its blocks, joined by a thin line across skipped columns, as a genome browser draws a spliced read. This is a generic change, tested with no transcriptome input. A row of one block draws exactly as today, with the snapshot unchanged.
+- **A de novo page's id is unchanged:** its hash begins with the literal `de_novo|` as now.
+- **A test toggles `with_reference`** where the reference adds no column, and checks the two pages differ.
 
-**Tracks above the members:**
-- the ruler with breaks;
-- the reference transcripts the members matched, drawn in frame columns;
+**The wire** extends [explore-v2.md](explore-v2.md) §3.7 and stays lossless: a decoder given only the frame's sequence and the tables rebuilds each member's consensus exactly.
+- **Rows** gain `blocks` (`list<struct<lo, hi>>`), the frame columns covered. A column between two of a member's blocks is **skipped** (its intron, or an exon it lacks), never deleted.
+- **Ends.** `end5` / `end3` keep their kinds. A soft clip is `clip` unless its block reaches that end of the frame.
+- **Departures and insertions** come from the alignment's `cs`, mapped through the column map.
+- **A de novo page** writes `blocks` as its one span, so one decoder serves both. The de novo decoding test runs again unchanged.
+
+**Memory** (Codex's gap 3.4). The largest page is 1,000 × 200,000 positions; no structure that size is ever built.
+- The server holds spans, blocks, departures and insertions.
+- The client holds the same, decoded.
+- The matrix draws only the viewport's rows and columns, at its level of detail.
+- An acceptance test opens a synthetic page at the limits and checks the server's tables and the client's decoded data against §8's budget.
+
+**`engine/matrix`** gains blocks within a row: blocks joined by a thin line across skipped columns. It is generic and tested without transcriptome input. A one-block row draws exactly as today, with the snapshot unchanged.
+
+**Tracks:**
+- the ruler, with breaks labelled with the omitted intron's length;
+- the matched reference transcripts in frame columns;
 - the instance's coverage;
-- the members' catalogue columns, coloured and labelled as the list is (category by default).
+- the members' catalogue columns, by category by default.
 
-**Order.** By category, then by the first frame column, then by depth. Any catalogue column is offered, as for de novo.
+**Order:** by category, then first column, then depth. Any catalogue column is also offered.
 
-**Not here:** a multiple alignment of the members against each other. Two members' insertions at one frame column are not aligned to each other, and the page says so, as the de novo page does.
+**Not here:** a multiple alignment of the members; the page says so.
+
+**Saved views** (Codex's P2.3, P2.4).
+- **A genome page is saved as a typed subdocument:**
+  - `frame_kind: "genome"`;
+  - the members (as now);
+  - `contig`, `strand`, `with_reference`;
+  - the `genome` and `genome_features` stage keys, the reference's content digest, the annotation's SHA-256 and the frame builder's version.
+- **Where it goes is decided by an experiment against `49b4e7d`'s code** (P7), before it is fixed:
+  - **(a)** in `page`, with no `frame`; or
+  - **(b)** a sibling key, `genome_page`, with `page` null.
+- **The experiment runs `49b4e7d`'s `views.py` and `view.ts`** on a view holding each form. It records whether the old reader:
+  - restores the rest of the view;
+  - reports the page as not restored;
+  - keeps the subdocument when it rewrites the view.
+
+  The form chosen is the one under which the old reader restores the rest of the view and reports the page. The view's version is bumped only if neither form does.
+  - **A known limit:** an old client that saves a view writes its own state, which has no genome page. That is what a save by that client means. It is said in the release notes, not worked around.
+- **Restore:**
+  - **Exact** when every recorded key and digest equals the revision's.
+  - **A new frame** when the population matches but a stage key, the annotation or the builder differs. The frame is recomputed and the restore report says "a newly computed frame", naming what changed.
+  - **Refused** when the reference's digest is not installed, with the reference to install named.
 
 ## 5. Phases
 
 | Phase | What | Done when |
 |---|---|---|
-| P0 | **Measure and write down.** <ul><li>**Import:** the mouse install imported with `reference import --install` (§2.1), checked by hash.</li><li>**Index:** the single splice index built, its size, its peak RSS while building and while mapping a seeded 20,000-cluster sample, and its throughput, measured with nothing else running. The split-index gate is run if the index does not fit.</li><li>**Categories:** the rules written out against SQANTI3's documentation, each with its citation and quoted text, the deviations listed, and the hand-built cases with their expected answers, in this document's §10.</li><li>**Relations:** the candidate join's recall per relation, and their cost on a sample.</li><li>**Loci:** em_261116's locus widths from the sample, against §4's limit.</li></ul> | Every number in a P0 report in this document; the PI has seen the rules |
-| P1 | **References:** `derived/` and its two entries, the genome's content digest, `import --install`, `validate` / `summary` / `list_installed`, `map_to_genome` reusing the index, the minimap2 `ToolSpec` made real (version and SHA-256) | Tests below pass; the mouse index is in `derived/` |
-| P2 | **The `genome` stage** and `transcriptome map-atlas --atlas DIR [--reference HANDLE] [--threads N] [--parts-dir DIR]` (the reference defaults to the one the atlas's EM run was made against, when it names one); SAM parsed as it streams; restart by part; `by_locus/`; the record | A fixture atlas mapped to a synthetic genome; a kill and rerun gives identical files |
-| P3 | **`genome_features`:** reference intron chains (a `derived/` entry), categories against every hand-built case, internal priming (both strands, a clipped window), `same_locus` (the bridge, a multi-mapper, opposite strands); built by `map-atlas` in the same revision | Every hand-built case passes; PR3.0's ownership tests pass on real stages, not stand-ins |
-| P4 | **`relations`:** `PRODUCED_RELATIONS` a parameter, the `relations` stage, the held-back relations; `transcriptome annotate --relations` (or a `map-atlas`-like verb of its own, §9 question 4) | The EM's golden digests unchanged; recall recorded |
-| P5 | **The genome browser:** the `atlas` source kind and `atlas_alignments` kernel, the renderer and fixtures, `#locus=` / `#session=`, `initialLocus` | Python and frontend tests; a headless screenshot of the track on the fixture |
-| P6 | **The links:** Explore's Locus line, the genome session opened from it, and the track's click back | A black-box test of each direction against the fake servers |
-| P7 | **Genome-frame pages:** `frame_kind`, the frame's columns and map, the wire's `blocks`, the matrix's blocks, the tracks, "Page of its locus" | The lossless decoder test on both kinds; the matrix snapshot of one-block rows unchanged |
-| P8 | **em_261116, every cluster mapped,** plus docs (CLAUDE.md, `viz/CLAUDE.md`, the sequencing and atlas plans) and the report of §7 | The report in this document and in the atlas plan's §10 |
+| P0a | **Written down; synthetic.** <ul><li>The decision table (§2.4), its citations, decisions and cases.</li><li>The candidate join's recall per relation on the synthetic panel.</li><li>The multi-part index behaviour pinned in a fixture.</li><li>The page compatibility experiment's design.</li></ul> | The table and recall in this document (§10) |
+| **G1** | **The PI approves the decision table.** | P3 starts after this |
+| P1 | **References:** <ul><li>the content digest;</li><li>`derived/` and its three entries;</li><li>the release lock;</li><li>`import --install`;</li><li>`validate` / `summary` / `list_installed`;</li><li>`map_to_genome` reusing an installed reference's index;</li><li>the minimap2 `ToolSpec` made real.</li></ul> | Tests below |
+| P0b | **Measured on the real reference**, once the machine is free: <ul><li>the mouse install imported (`import --install`);</li><li>the one-part index's size, and peak RSS building and mapping;</li><li>a seeded 20,000-cluster sample mapped, with throughput, disk per alignment and multi-mapper rate;</li><li>refusal distributions for §2.4's thresholds;</li><li>locus widths and sizes against §2.6 and §4;</li><li>`relations`' cost on a sample.</li></ul> | Numbers in this document. If the index does not fit, stop for the PI (§2.3). |
+| P2 | **The `genome` stage** and `transcriptome map-atlas --atlas DIR [--reference HANDLE] [--threads N]`: <ul><li>the work key, parts and restart;</li><li>SAM parsing with the one-primary invariant;</li><li>`by_locus/`;</li><li>the record;</li><li>the integrity checks.</li></ul> | The fixture atlas mapped; restart tests; the multi-part index refused |
+| P3 | **`genome_features`:** <ul><li>intron chains;</li><li>categories from the approved table;</li><li>internal priming;</li><li>locus membership and `same_locus`;</li></ul>built by `map-atlas` in the same revision. | Every case in the table; PR3.0's ownership tests on real stages |
+| P4 | **`relations`:** the stage, the parameter on all three paths, held-back relations, `annotate --relations` | Golden digests unchanged; recall recorded |
+| P5 | **The genome browser:** <ul><li>the `atlas` source pinned to a revision;</li><li>`atlas_alignments`, the window reads and the renderer;</li><li>`#session=` / `#locus=`.</li></ul> | Python and frontend tests; a headless screenshot on the fixture |
+| P6 | **The links:** <ul><li>the Locus line;</li><li>both directions;</li><li>the transcriptome SPA's URL handling.</li></ul> | §3.3's tests |
+| P7 | **Genome-frame pages:** <ul><li>the instance algorithm;</li><li>identities;</li><li>the wire's `blocks`;</li><li>the matrix's blocks;</li><li>tracks;</li><li>the compatibility experiment, then saved pages.</li></ul> | §4's tests, including the old-reader experiment's |
+| P8 | **em_261116, every cluster mapped;** docs; the report (§7) | The report here and in the atlas plan's §10 |
 
-P5–P7 depend on P2's stage but not on P3's categories, beyond the colouring. They can start on the fixture once P2 is in.
+**Dependencies** (Codex's gap 3.2):
+- P5–P7 build on P2's fixture stage. Their unit tests can start once P2 is in.
+- **Integration acceptance of P6 and P7 waits for P3:** locus membership, matched transcripts, categories and the ambiguous-placement policy.
 
 ## 6. Tests
 
+Beyond those written in §§2–4.
+
 **References (P1):**
-- An entry built once and reused; a changed flag makes a second entry beside the first.
-- A killed build leaves `.building-*`, which `validate` lists and a rerun ignores.
-- `remove` takes `derived/` and nothing outside the release.
+- An entry is built once and reused; a changed flag makes a second beside it; a killed build leaves `.building-*`, which `validate` lists.
+- `remove` takes `derived/` and nothing outside the release, and waits for a shared holder.
 - `import --install`:
   - copies and checks every file;
   - refuses an existing release;
   - leaves the source's bytes and mtimes unchanged;
-  - keeps the handle and accession.
-- The content digest is unchanged by a re-write of the parquet with other row groups.
+  - keeps the handle and accession;
+  - copies no `derived/`.
+- The content digest survives a re-write with other row groups.
+- **A replace while a derived build holds the lock** waits; **a replace between two browser requests** is noticed by the second.
+- **The same handle with different genome content** refuses a page and rebuilding a long `cs`, warns on the track, and reports another release with a matching digest when one is installed.
+- **An annotation-only replacement** keeps `genome`, rebuilds `genome_features` at its next `map-atlas`, and refuses a page's `with_reference` until then.
 
-**The `genome` stage (P2):** on a synthetic genome of three contigs with genes on both strands, and an atlas whose consensus sequences are cut from it (`_explore_fixtures.explore_atlas(consensus=…)`). The fixture includes:
-- a spliced cluster on each strand;
-- a mono-exon cluster;
-- a fusion (two segments on two contigs);
-- a multi-mapper (a duplicated gene);
+**The `genome` stage (P2).** The fixture is a synthetic genome of three contigs with genes on both strands, and an atlas whose consensus sequences are cut from it. It includes:
+- a spliced cluster on each strand, and a mono-exon cluster;
+- a fusion;
+- a multi-mapper;
 - a cluster with no hit;
 - a cluster near a contig's end.
 
 What is checked:
-- **Alignments:** rows and ranks as minimap2 writes them; the long `cs` rebuilt from the short one; `n_match` / `identity` from `cs`.
-- **Blocks:** exon blocks; introns from `N` only; motifs in transcript sense (`GT-AG` on −); a null motif at a contig's end.
-- **Restart:** a kill after one part, then a rerun, gives identical files.
-- **Split index:** forced on the fixture writes null MAPQ and the part count, and nothing in `genome_features` reads MAPQ (an AST check).
+- **Alignments:** rows and ranks; the long `cs` rebuilt from the short one; identities from `cs`.
+- **Blocks:** introns from `N` only, and motifs in transcript sense.
+- **Restart:**
+  - a kill after one part, then a rerun, gives identical files;
+  - **a truncated part** (a file without its JSON, or with a mismatched hash) is redone;
+  - **a changed part size** gives a new work directory;
+  - **a missing part** is redone;
+  - **a stale work directory** of another key is listed and untouched;
+  - **changed input order with completed parts present** gives a new work key.
 - **Ownership:** a remap drops `genome_features` and keeps `annotation` and `relations`.
 
 **Categories (P3):**
-- Every hand-built case of §10, one test per case, each naming its citation.
-- One test per boundary between two categories (FSM / ISM; ISM / NIC on intron retention; NIC / NNC by one shifted donor; genic intron / genic genomic by 1 nt; antisense / intergenic; fusion before everything else).
-- Ties broken as written.
-- A mono-exon cluster against a mono-exon and a multi-exon transcript.
+- every case of the table, one test each, naming its citation;
+- **competing transcripts giving different candidate categories**, where precedence decides;
+- **mono-exon and partially annotated fusion partners**;
+- strand symmetry and input-order invariance;
+- the generated-input fallthrough test.
 
-**Internal priming:** an A-rich window on +, the same on −, and a window clipped at a contig's end.
-
-**`same_locus`:**
+**Loci:**
+- **a singleton, an excluded multi-mapper and an unmapped cluster together**, giving three different `locus_status` values, of which only the singleton is a locus;
 - the A–B–C bridge;
-- a shared intron without exon overlap;
-- the multi-mapper excluded and counted;
-- opposite strands apart;
-- the star's representative.
+- the boundary-touching fixture;
+- the dense locus against brute force.
 
-**`relations` (P4):**
-- The golden EM fixture gives identical digests through the default and an explicit `relations=PRODUCED_RELATIONS`.
-- A forked worker sees a non-default set.
-- A held-back relation is named in the descriptor.
-
-**The browser (P5–P7):**
-- **Sessions:** an atlas source opens; an atlas without `genome` is refused with the verb named; the boundary test accepts the new `DOMAIN_IMPORTS` and rejects an undeclared one.
-- **Kernel:** windows read by row-group statistics (row groups read, counted); vector and hybrid.
-- **Renderers:** the renderer snapshot, the settings snapshot, and `descriptors.test.ts` with no dead control.
-- **The SPA:** `#locus=` parsing, clamping and write-back.
-- **Links:** both directions against the fake servers. The transcriptome client posts the generic open and builds the URL; the genome track's click builds the transcriptome URL.
-- **Pages:**
-  - the lossless decoder on a genome page and a de novo page;
-  - a member skipping an exon is drawn as a skip, not a deletion;
-  - `other_locus` and `no_hit` members listed;
-  - the frame's width limit refused with its width;
-  - a de novo page's id unchanged from `49b4e7d`'s; a saved genome page restored, and refused cleanly by `49b4e7d`'s restore;
-  - − strand columns in transcript sense;
-  - the matrix snapshot of one-block rows unchanged.
+**Pages:**
+- the lossless decoder on both kinds;
+- **no `assigned` member** (refused) and **tied frame candidates** (the stated order);
+- `with_reference` pushing past the width limit;
+- `with_reference` toggled with identical geometry;
+- **the same population with a different mapping stage**, restored as a new frame, said;
+- − strand columns in transcript sense;
+- a de novo page's id equal to `49b4e7d`'s;
+- the old-reader experiment's outcome pinned.
 
 ## 7. P8: what is reported on em_261116
 
-- **Mapping:** time, peak memory and rate, and clusters with and without a primary, by read depth.
-- **Categories by read depth.** For FSM and ISM calls, the reference gene against the read vote's gene, where both exist.
+- **Mapping:** time, peak memory and rate; clusters with and without a primary, and refused, by read depth; the multi-mapper rate.
+- **Categories by read depth.**
+- **Validation, in its three parts** (§2.4):
+  - the known-answer set's confusion matrix;
+  - the matched gene against the read vote's;
+  - the hand-review sheet and its agreement;
+  - disagreements and refusals with their reasons.
 - **The 15 genes PR2 P6 left untraced**, looked for here.
-- **`same_locus` against `same_gene`.** They are independent label sources for each other: purity both ways, with coverage.
-- **`relations`:** each relation's count, and the held-back relations' counts.
-- **Groupings** (by `scripts/score-grouping.py`, §2.7): `same_locus ∪ contained`, scored against the vote's genes (validation) and the loci (agreement), with coverage.
-- **Shared consensus sequences.** How many consensus sequences em_261116 and em_261120 share, which decides whether a nucleotide-keyed alignment cache is worth building (§8, "Moved out of PR3").
-- **Pages:** locus widths against the 200,000-column limit, and the time to open a page of a large locus.
+- **`same_locus` against `same_gene`** (independent label sources for each other): purity both ways, with coverage and the excluded counts.
+- **`relations`:** each produced relation's count, and the held-back relations' counts.
+- **Groupings** (`scripts/score-grouping.py`): `same_locus ∪ contained`, scored against the vote's genes (validation) and the loci (agreement), with coverage and the inputs' identities.
+- **Shared consensus sequences** between em_261116 and em_261120, for the nucleotide-keyed alignment cache §8 deferred.
+- **Pages:** locus widths and sizes against the limits; time to open a page of the largest locus within them.
 
 ## 8. Budgets
 
+P0b sets the numbers marked *measured*. A budget missed in P8 is reported with what was done about it.
+
 | What | Budget |
 |---|---|
-| Mapping em_261116 (1.67M consensus sequences) | P0 projects it from the 20,000 sample. Expected to be hours, not days, on 8 threads. |
-| The `genome` stage's size on disk | under 1.5 GB, with short `cs` |
-| An atlas track's window (one gene, primary only) | p95 under 300 ms uncached |
-| A genome page of 1,000 members | ≤ 2.5 s to open, the de novo page's budget ([explore-v2.md](explore-v2.md) §8) |
+| Mapping em_261116 | *measured* in P0b from the sample; expected to be hours on 8 threads |
+| minimap2's peak RSS | must fit beside the parser's, below, on this machine with nothing else running (§2.3) |
+| `map-atlas`' own peak RSS (parsing, parts, writing both orderings), minimap2 aside | ≤ 3 GB. `by_locus/` is written per contig from the parts, never from the whole table in memory. |
+| Building `genome_features` (intron chains, categories, loci) | ≤ 4 GB |
+| The intron-chain cache | ≤ 1 GB on disk, ≤ 1.5 GB in memory |
+| The `genome` stage on disk, both orderings, with metadata | *measured* per alignment on the sample, including multi-mappers and supplementaries; ≤ 2 GB projected, or the PI is told |
+| Temporary disk during a run | ≤ 2× the stage's size, in the work directory |
+| An atlas track's window (one gene, primary only) | p95 ≤ 300 ms uncached |
+| A genome page of 1,000 members | ≤ 2.5 s to open (the de novo budget, [explore-v2.md](explore-v2.md) §8); its tables under Explore's memory budget, built in its heavy slots |
+| The page at its limits (1,000 × 200,000) | server tables ≤ 200 MB; client decoded data ≤ 200 MB; no dense array anywhere |
+| A page build and track requests at once | track p95 ≤ 2× its single-request figure while a page builds |
 
 ## 9. For the PI
 
-1. **The mouse reference.** Import it into `~/.constellation/references/` by copying the install in `~/data` with a new `reference import --install` (proposed), or point `$CONSTELLATION_REFERENCES_HOME` at `~/data/Nov2026/reference`? The second writes `derived/` into `~/data`.
-2. **`relations` in its own stage** (§2.6), depending on `tables` alone, rather than in `genome_features`? *Proposed: yes.*
-3. **No written grouping stage** (§2.7). Explore computes groupings, and P8 scores them with a script. *Proposed: yes; the `--grouping` flag is not built.*
-4. **How `relations` is built:** `transcriptome annotate --relations`, or a verb of its own? *Proposed: a flag on `annotate`, since it publishes one stage from the atlas alone.*
-5. **Short `cs`** in the `genome` stage (§2.2)? *Proposed: yes.*
-6. **The genome page's frame:** the members' exons only, or with the matched reference transcripts' exons too? *Proposed: with them, on by default.*
-7. **The locus link in the dashboard:** a new browser tab, as standalone (proposed for PR3b), or a dock panel, which needs a `viz:open` event?
-8. **The `refused` thresholds** for categories: identity 0.90, aligned fraction 0.5? *Proposed: yes, in the descriptor.*
+Codex's assessment of each question is given with it.
 
-## 10. P0's rules and cases
+1. **The mouse reference.** Import it by copying the install with `reference import --install`, or point `$CONSTELLATION_REFERENCES_HOME` at `~/data/Nov2026/reference`, which writes `derived/` into `~/data`?
+   - *Proposed:* the copy.
+   - *Codex:* approve, with the source preserved and the release's lifetime guaranteed (§2.1).
+2. **`relations` in a stage of its own**, holding only relations the atlas lacks (§2.7)?
+   - *Proposed:* yes.
+   - *Codex:* approve, with ownership explicit and filtering complete (§2.7).
+3. **No written grouping stage** (§2.8)?
+   - *Proposed:* yes.
+   - *Codex:* approve, with explicit locus membership and reproducible scoring inputs (§2.6, §2.8).
+4. **`transcriptome annotate --relations`** for the `relations` stage?
+   - *Proposed:* yes.
+   - *Codex:* approve, provided it publishes without rerunning other work (§2.7).
+5. **Short `cs`?**
+   - *Proposed:* yes.
+   - *Codex:* approve, with digest enforcement (§2.2) and a split-index policy (§2.3: none).
+6. **The matched reference transcripts' exons in a genome page by default?**
+   - *Proposed:* yes.
+   - *Codex:* approve, with frame identity, width and restore specified (§4).
+7. **Links open new tabs**, in the dashboard too?
+   - *Proposed:* yes.
+   - *Codex:* approve, once identity survives navigation (§3.3).
+8. **The `refused` thresholds** (identity 0.90, aligned fraction 0.5)? *Deferred, as Codex advises,* until P0b reports their distributions and boundary cases.
+9. **New:** if the one-part index does not fit here, which of §2.3's (a) and (b)? *Proposed:* (a), mapping on OSC, if it comes to it.
+10. **New:** G1, the decision table's approval, as a gate before P3? *Proposed:* yes.
 
-To be written in P0 (§5), before any category code: each rule with its citation and quoted text, the deviations, and the hand-built cases with their expected answers.
+## 10. P0a's decision table and recall
+
+To be written in P0a (§5), before any category code.
 
 ## 11. Risks
 
-- **Memory.**
-  - The splice index of a 2.7 Gb genome may not fit beside other work on 19 GB. P0 measures it alone, and the gate guards a split.
-  - The measurement waits for the machine to be free.
-- **Native categories can drift from SQANTI3's definitions**, with no SQANTI3 run to catch it.
-  - Each rule cites its definition, and each boundary has a hand-built case.
-  - The read-vote check catches gross errors, but not a misplaced boundary between two categories.
-- **Fusions and multi-mappers** depend on `-N 5` and the supplementary alignments minimap2 reports. A paralog family with more than five near-equal copies is still caught (any near-equal secondary excludes), but its secondaries are incomplete. The descriptor says so.
-- **Bridged loci.** Connected components can chain genes into very wide loci. They are reported, and §4's limit refuses a page wider than 200,000 columns rather than drawing it badly.
-- **The genome page's skip versus deletion** is decided by the alignment's `N` against `D`. A short intron minimap2 writes as a deletion would draw as one. P0 counts such cases on the sample.
+- **Memory.** The one-part splice index of a 2.7 Gb genome may not fit on 19 GB. PR3b then stops for the PI rather than split (§2.3).
+- **Native categories can drift from SQANTI3's definitions.**
+  - The safeguards are G1, the table's citations, a case per boundary, the known-answer set from the reference, and hand review.
+  - None of them is a SQANTI3 run.
+- **Fusions and multi-mappers** depend on `-N 5` and the supplementary alignments minimap2 reports.
+  - A family with more than five near-equal copies is still `ambiguous`, since one near-equal secondary is enough, but its secondaries are incomplete.
+  - The descriptor says so.
+- **Bridged loci.** Components can chain genes into wide loci. They are reported, bridged pairs are counted where bounded, and pages refuse what exceeds the width limit.
+- **Skip versus deletion** in a page follows minimap2's `N` against `D`. A short intron written as a deletion would draw as one. P0b counts such cases on the sample.
+- **Old clients and saved genome pages.** An old client that saves a view drops a genome page (§4). This is said, not hidden.
+
+## 12. Revision 1's review (Codex, 2026-12-17)
+
+Codex recommended revising before approval. It reviewed revision 1 against `49b4e7d` and reproduced the split-index behaviour with minimap2 2.31; this revision reproduced it too (§1).
+
+| Finding | Answer |
+|---|---|
+| **P1.1** A split index changes primaries; `--split-prefix` refuses `--cs`; the gate lacks global competition | No split index in PR3b; one-part index enforced at build and by the parser's one-primary invariant; a stop for the PI if it does not fit (§2.3) |
+| **P1.2** Reference identity too weak for short `cs` | A content digest; a table of what each operation needs; refusals by digest; a replaced-handle test (§2.1, §2.2, §6) |
+| **P1.3** Navigation loses the revision and the session | The atlas source is pinned to a revision; links carry session, revision, population, cluster and digest; the transcriptome SPA honours them and never falls back silently (§3.1, §3.3) |
+| **P1.4** `same_locus` cannot tell singletons from excluded clusters | `locus_status`, `locus_id`, `locus_size` per cluster, beside the star layer; scoring and pages read them (§2.6, §2.8, §4) |
+| **P1.5** The rules are not a complete function | A fixed procedure (precedence before the tie-break); a versioned table with every listed case; no default branch; gate G1 (§2.4) |
+| **P2.1** `_twin_edges` is a third path; ownership of `equivalent` / `contained` | All three paths obey the set; the layer holds only new relations; the annotation layers stay authoritative; a twin test (§2.7) |
+| **P2.2** The page id omits `with_reference` | Four identities kept apart; a toggle test (§4) |
+| **P2.3** Old readers take the frame as an integer | A typed subdocument whose place is decided by an experiment on `49b4e7d`'s code; old clients' saves stated (§4) |
+| **P2.4** A saved frame is not reproducible across a remap | Stage keys and digests saved; restore exact, as a new frame said, or refused (§4) |
+| **P2.5** Start-only window filters miss overlaps | Half-open overlap on both ends; pruning by min start and max end; alignments whole; fixtures (§3.1) |
+| **P2.6** Exact bridged pairs are not union-find | Deduplicated pairs, exact for loci of ≤ 2,000; null and listed above; a brute-force oracle (§2.6) |
+| **P2.7** A shared intron without exon overlap cannot occur | Agreed; the rule adds no edge and is dropped; a realizable boundary fixture (§2.6) |
+| **P2.8** No release lifetime contract | A release lock, shared and exclusive; `derived/` only for installed references; output-local fallback kept; import does not copy `derived/` (§2.1) |
+| **P2.9** Frame selection order unspecified | A numbered algorithm, counts at each step (§4) |
+| **Gap 3.1** P0 needs P1's import | P0a (synthetic), P1, P0b (real) (§5) |
+| **Gap 3.2** P5–P7 depend on P3 | Unit work after P2; integration after P3 (§5) |
+| **Gap 3.3** Restart lacks a work identity | A work key fixed before work; parts with ranges, hashes and completion; five failure tests (§2.2, §6) |
+| **Gap 3.4** Budgets lack memory and concurrency | Memory, disk, page-at-the-limit and concurrency budgets; sparse storage required (§4, §8) |
+| **Gap 3.5** Gene agreement does not validate categories | Mapping, gene and category validated apart; a known-answer set from the reference; symmetry, invariance and paired cases; hand review (§2.4, §7) |

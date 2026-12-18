@@ -535,7 +535,7 @@ Taken out (PI, 2026-12-11): SignalP 6, DeepTMHMM and IUPred3. §7's licensed-too
 
 ### PR3b Genome frame
 
-The detailed plan is [genome-frame.md](genome-frame.md) (revision 1, 2026-12-17, for the PI's approval). It also covers the genome-frame constellation pages and the link from a cluster to its locus, and proposes three changes to what follows, each a question for the PI there: `relations` in a stage of its own, no written grouping stage (Explore v2 computes groupings, and P8 scores them), and the short `cs` tag.
+The detailed plan is [genome-frame.md](genome-frame.md) (revision 2, 2026-12-17, after Codex's review of revision 1; for the PI's approval). It also covers the genome-frame constellation pages and the links between a cluster and its locus. It changes what follows in five places, each a question for the PI there: `relations` in a stage of its own; no written grouping stage (Explore v2 computes groupings, and P8 scores them); the short `cs` tag under a content-digest guarantee; **no split index** (a multi-part index changes which alignments are primary, so the gate below is withdrawn); and `same_locus` by exon overlap alone (a shared intron implies one), with each cluster's locus membership written as columns.
 
 **The `genome` stage: consensus → genome.**
 - **Alignment.** minimap2 `-ax splice -uf --cs=long --secondary=yes -N 5` (the consensus is in transcript sense). Supplementary alignments are kept, for fusion calls.
