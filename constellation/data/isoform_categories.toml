@@ -1,0 +1,797 @@
+# Isoform categories: the decision table (PR3b P0a; docs/plans/genome-frame.md §2.4, §10).
+#
+# SQANTI's structural categories, implemented natively. SQANTI3 is never installed or run
+# (PI, 2026-12-09). This table is the classifier's specification: the classifier's
+# identity is this file's SHA-256 with the code's version, so a change here rebuilds the
+# atlas's `genome_features` stage. Its approval by the PI is gate G1, before any category
+# code is written.
+#
+# Sources, each read at a recorded commit:
+#   docs  SQANTI3 documentation, `docs/SQANTI3_isoform_classification.md`,
+#         `docs/Understanding-the-output-of-SQANTI3-QC.md`, `docs/Running-SQANTI3-filter.md`
+#         in github.com/ConesaLab/SQANTI3 at 589dfd41e84b6e73ef27cf20d7a823131e02465f
+#         (the same text as the project wiki at b541877bbb63851df9b4dde305d48e3e5f9609fa).
+#   impl  SQANTI3's implementation at the same commit: `src/classification_classifiers.py`,
+#         `src/classification_utils.py`, `src/classification_steps.py`, `src/parsers.py`,
+#         `src/utilities/cupcake/tofu/compare_junctions.py`,
+#         `src/utilities/filter/SQANTI3_MLfilter.R`. Read for its behaviour only; nothing
+#         is copied. Its behaviour is described here in this table's own words.
+#   paper Pardo-Palacios et al., Nature Methods 21, 793-797 (2024); Tardaguila et al.,
+#         Genome Research 28, 396-411 (2018). Background; no rule rests on them alone.
+#
+# Policy. The documentation names the categories, but it does not define them completely,
+# and the implementation is the only complete definition. So:
+#   - Where the documentation speaks, it is quoted.
+#   - Where it is silent, the table follows the implementation when its result is a
+#     deterministic function of the query and the annotation.
+#   - It departs only where (a) the result depends on iteration order, (b) the code
+#     contradicts its own stated intent, or (c) Constellation's input differs from
+#     SQANTI3's. Each departure is listed under [[departure]] with SQANTI3's answer.
+#   - Two choices are left open for the PI at G1 ([[open]]).
+#
+# Coordinates: 0-based, half-open, on the genome's + strand. A query is the primary
+# alignment's exon blocks (genome-frame.md §2.2): an intron is an N operation and
+# nothing else. For a query or transcript with blocks b0 < b1 < ... the junctions are
+# (b_i.end, b_{i+1}.start); "left" and "right" mean genomic order, never 5'/3'.
+
+version = 1
+vocabulary = "sqanti3-structural_category"
+
+[source]
+sqanti3_commit = "589dfd41e84b6e73ef27cf20d7a823131e02465f"
+sqanti3_wiki_commit = "b541877bbb63851df9b4dde305d48e3e5f9609fa"
+read_on = "2026-12-17"
+
+# ─── Outputs ────────────────────────────────────────────────────────────────────────────
+
+[output]
+# SQANTI3's own output values (docs, Understanding-the-output: "structural_category: one
+# of the categories [full-splice_match, incomplete-splice_match, novel_in_catalog,
+# novel_not_in_catalog, genic, antisense, fusion, intergenic, genic_intron]"), plus
+# Constellation's admission states.
+categories = [
+  "full-splice_match", "incomplete-splice_match", "novel_in_catalog",
+  "novel_not_in_catalog", "genic", "antisense", "fusion", "intergenic", "genic_intron",
+]
+admission = ["no_hit", "refused", "unclassifiable"]
+subcategories = [
+  "reference_match", "alternative_3end", "alternative_5end", "alternative_3end5end",
+  "5prime_fragment", "3prime_fragment", "internal_fragment", "intron_retention",
+  "combination_of_known_junctions", "combination_of_known_splicesites",
+  "at_least_one_novel_splicesite", "mono-exon_by_intron_retention",
+  "mono-exon", "multi-exon",
+]
+
+# ─── The reference ──────────────────────────────────────────────────────────────────────
+
+[[rule]]
+id = "REF1"
+applies = "the reference transcripts"
+text = """
+A reference transcript is every annotation feature that is the parent of exon features. Its
+exons, sorted by start, are its blocks. It is mono-exon with one block and multi-exon with
+more. Its gene is its nearest gene-like ancestor (gene, pseudogene, V/J/C gene segment,
+ncRNA gene), or itself when it is gene-like. With no such ancestor, its gene is unresolved:
+`gene_id` is null and `gene_status = unresolved`, and it still takes part as a gene of its
+own. A gene without a GeneID takes its feature id, marked `gene_status = feature_id`.
+"""
+source = "decision; impl parsers.reference_parser reads a GTF through gtfToGenePred, one transcript per transcript_id with exons, its gene the gene_id"
+departure = "D8"
+
+[[rule]]
+id = "REF2"
+applies = "known splicing"
+text = """
+From multi-exon reference transcripts only, per contig: the known left sites (each
+junction's left coordinate), the known right sites (each right coordinate), and the known
+junctions per strand and per gene. Left and right sites are pooled over both strands, as
+SQANTI3 pools them; junctions are kept per strand.
+"""
+source = "impl parsers.reference_parser: 'donors' / 'acceptors' sets per chromosome, 'da_pairs' per strand, junctions per gene, all from multi-exon transcripts only"
+
+[[rule]]
+id = "REF3"
+applies = "candidates"
+text = """
+A query's candidates are the reference transcripts on its contig whose span [first
+block start, last block end) overlaps the query's span by at least one base, on either
+strand.
+"""
+source = "impl classifiers.transcriptsKnownSpliceSites: interval-tree find over transcript spans"
+
+# ─── Admission (Constellation's; SQANTI3 classifies isoforms already mapped) ───────────
+
+[[rule]]
+id = "ADM1"
+applies = "every cluster"
+text = """
+No alignment: `no_hit`. A primary with identity below `min_identity` or aligned fraction
+below `min_aligned_fraction`: `refused`, with the failing threshold as the reason. Only an
+admitted primary is classified. The thresholds wait for P0b (genome-frame.md §9 question 8).
+"""
+source = "decision"
+min_identity = "pending P0b (proposed 0.90)"
+min_aligned_fraction = "pending P0b (proposed 0.5)"
+
+# ─── The junction comparison ────────────────────────────────────────────────────────────
+
+[[rule]]
+id = "CMP1"
+applies = "a multi-exon query against a multi-exon candidate on its strand"
+text = """
+The comparison gives one of exact, subset, partial or nomatch (the implementation also names
+super and concordant, which act as partial everywhere here). Ends are free: transcript
+starts and ends may differ by any amount. Internal boundaries must be equal (no fuzz).
+  1. Find the anchor: the first candidate block that the query's leftmost block overlaps;
+     failing that, the first query block that the candidate's leftmost block overlaps.
+     With neither, the answer is nomatch.
+  2. From the anchor, walk right. While both have a next block, the current blocks'
+     right ends and the next blocks' left starts must be equal; otherwise partial.
+  3. exact: the anchor is both leftmost blocks and both run out together, which is the
+     same intron chain.
+     subset: the anchor is the query's leftmost block and the query runs out first, or
+     the anchor is the query's leftmost block, a later candidate block, and both run out
+     together. That is, the query's junctions are a consecutive run of the candidate's,
+     anchored at the query's leftmost block.
+     partial: anything else that has an anchor.
+"""
+source = "impl compare_junctions(internal_fuzzy_max_dist=0, max_5_diff=999999, max_3_diff=999999), as called by classifiers.transcriptsKnownSpliceSites"
+note = """
+The anchor is taken from the left in genomic order on both strands. So a query whose
+leftmost block runs across a candidate intron is partial, while one whose rightmost block
+does is subset. This is open choice A.
+"""
+
+[[rule]]
+id = "CMP2"
+applies = "measures between a query and a candidate"
+text = """
+splice-site agreement: the number of the candidate's block boundaries (every block's start and
+end, transcript ends included) found among the query's block boundaries. Exon overlap:
+bases shared by query and candidate blocks. Span overlap, used only to rank genes:
+min(ends) - max(starts) + 1, floored at 0, which counts touching spans as overlapping by one.
+"""
+source = "impl classification_utils.calc_splicesite_agreement, calc_exon_overlap, calc_overlap"
+
+[[rule]]
+id = "CMP3"
+applies = "end distances"
+text = """
+diff_to_TSS and diff_to_TTS are signed in transcript sense: positive when the query extends
+past the reference, negative when it falls short. The genomic difference sets the sign. The
+magnitude is measured along exonic bases between the two coordinates: the query's blocks
+when the query extends, and the reference's when it falls short. On +, TSS compares starts
+and TTS compares ends; on -, the reverse.
+"""
+source = "docs Understanding-the-output: 'diff_to_TSS: distance of query isoform 5' start to reference transcript start end. Negative value means query starts downstream of the reference TSS'; impl classification_utils.get_diff_tss_tts"
+
+# ─── Multi-exon queries ─────────────────────────────────────────────────────────────────
+
+[[rule]]
+id = "MX1"
+applies = "a multi-exon query: a level per candidate"
+text = """
+Each candidate gets a level:
+  - same strand, multi-exon: by CMP1. exact is FSM (5), subset is ISM (4), partial is
+    known-junction (3). For nomatch: known-site (2) if the splice-site agreement is above
+    0, else gene-overlap (1) if the exon overlap is above 0, else none (0).
+  - same strand, mono-exon: gene-overlap (1) if the exon overlap is above 0, else none.
+  - opposite strand: antisense (0.5), whatever the overlap.
+"""
+source = "impl classifiers.transcriptsKnownSpliceSites: cat_ranking full-splice_match 5, incomplete-splice_match 4, anyKnownJunction 3, anyKnownSpliceSite 2, geneOverlap 1, antisense 0.5"
+
+[[rule]]
+id = "MX2"
+applies = "a multi-exon query: the best candidate of each gene"
+text = """
+Within a gene the highest level wins. Ties within a level:
+  - FSM, ISM: the smallest |diff_to_TSS| + |diff_to_TTS|;
+  - known-junction: the most splice-site agreement, then the most exon overlap, then the
+    smallest difference in block count;
+  - known-site, gene-overlap: as known-junction;
+  - then, at every level, the lowest transcript id.
+A gene whose candidates are all on the other strand is an antisense gene.
+"""
+source = "impl classifiers.transcriptsKnownSpliceSites (FSM and ISM by total end difference; anyKnownJunction by splice-site hits, exon overlap, exon-count difference)"
+departure = ["D1", "D3"]
+
+[[rule]]
+id = "MX3"
+applies = "a multi-exon query: the best gene, and genes added to it"
+text = """
+Genes with a level above 0 are ranked by level, then by splice-site agreement + exon
+overlap / query exonic length + span overlap / reference span - |block-count difference|,
+then by gene id. The first is the best gene. Each later gene with a level above 0 is added
+when its best candidate's span does not overlap the span accumulated so far (CMP2's span
+overlap) and is on the best's strand; the accumulated span then grows to cover it.
+"""
+source = "impl classifiers.transcriptsKnownSpliceSites: sort of best_by_gene and the 'add extra genes if they don't overlap' loop"
+departure = "D1"
+
+[[rule]]
+id = "MX4"
+applies = "a multi-exon query: the category"
+text = """
+By the best gene's level:
+  - FSM (5): full-splice_match, the best candidate as the matched transcript. The
+    subcategory comes from FSM-S.
+  - ISM (4): incomplete-splice_match, the best candidate as the matched transcript. The
+    subcategory comes from ISM-S.
+  - known-junction (3) or known-site (2): NOVEL. The matched transcript is none.
+  - gene-overlap (1), antisense (0.5), or no gene above 0: ASSOC.
+Added genes are reported as `other_genes` whatever the category.
+"""
+source = "impl classification_steps.classify_isoform"
+
+[[rule]]
+id = "NOVEL"
+applies = "multi-exon queries at known-junction or known-site"
+text = """
+With one gene (the best, no added genes):
+  - every query junction has its left coordinate among the known left sites and its right
+    coordinate among the known right sites (REF2): novel_in_catalog.
+      * combination_of_known_junctions when every query junction is a known junction of
+        that gene;
+      * combination_of_known_splicesites otherwise.
+  - otherwise: novel_not_in_catalog, at_least_one_novel_splicesite.
+With two or more genes: fusion, subcategory multi-exon.
+Then, in every case, the subcategory becomes intron_retention when some query block
+contains a known junction of the query's strand from end to end (block.start <= left < right
+< block.end).
+"""
+source = "docs: 'NIC: the query isoform does not have a FSM or ISM match, but is using a combination of known donor/acceptor sites'; 'NNC: ... has at least one donor or acceptor site that is not annotated'; docs NIC/NNC subcategories; impl classifiers.novelIsoformsKnownGenes"
+departure = "D4"
+note = """
+SQANTI3 refuses fusion when one query junction belongs to two of the genes (a label,
+moreJunctions). In the implementation that check counts nothing, so two or more genes
+always give fusion. Since the genes are chosen not to overlap, no junction can lie in
+two of them anyway. The table writes fusion, as SQANTI3 does.
+"""
+
+[[rule]]
+id = "ASSOC"
+applies = "queries matched only by overlap, antisense or nothing"
+text = """
+  - Some gene on the query's strand has exon overlap (and no antisense gene outranks it):
+    genic.
+  - Else, antisense genes are present: antisense, naming them.
+  - Else, the query's span lies within a known junction of either strand
+    (left <= start and end <= right): genic_intron.
+  - Else: intergenic.
+The subcategory is mono-exon or multi-exon, by the query's block count.
+"""
+source = "docs: 'Antisense: the query isoform does not overlap a same-strand reference gene but is anti-sense to an annotated gene'; 'Genic Intron: the query isoform is completely contained within an annotated intron'; 'Genic Genomic: the query isoform overlaps with introns and exons'; 'Intergenic: the query isoform is in the intergenic region'; impl classifiers.associationOverlapping"
+
+# ─── Mono-exon queries ──────────────────────────────────────────────────────────────────
+
+[[rule]]
+id = "M1"
+applies = "a mono-exon query"
+text = """
+In order; the first that applies decides:
+  1. Same-strand mono-exon candidates (span overlap): full-splice_match, subcategory
+     mono-exon, against the one with the smallest |diff_to_TSS| + |diff_to_TTS|, then the
+     lowest transcript id.
+  2. Same-strand multi-exon candidates with exon overlap, where the query lies within one
+     of their blocks: incomplete-splice_match, subcategory mono-exon. The candidate is
+     chosen as in 1.
+  3. Same-strand multi-exon candidates with exon overlap having a junction strictly
+     inside the query (start < left < right < end): novel_in_catalog,
+     mono-exon_by_intron_retention, against the gene of the one with the most exon
+     overlap, then the lowest transcript id.
+  4. Otherwise ASSOC. The genes on the query's strand are those of multi-exon candidates
+     with exon overlap. The antisense genes are those of opposite-strand mono-exon
+     candidates, and of opposite-strand multi-exon candidates with exon overlap. When
+     both exist, antisense applies only if the largest opposite-strand exon overlap
+     exceeds the largest same-strand one.
+"""
+source = "impl classifiers.transcriptsKnownSpliceSites, its UNSPLICED TRANSCRIPTS branch (mono-exon FSM, then 'if it overlaps with a ref exon and is contained in an exon, we call it ISM', then 'if it spans one or more introns, we call it NIC by intron retention')"
+departure = ["D1", "D2", "D5", "D6"]
+
+# ─── Subcategories ──────────────────────────────────────────────────────────────────────
+
+[[rule]]
+id = "FSM-S"
+applies = "multi-exon full-splice_match"
+text = """
+reference_match when |diff_to_TSS| <= 50 and |diff_to_TTS| <= 50; alternative_3end when only
+the TTS is beyond 50; alternative_5end when only the TSS is; alternative_3end5end when both
+are.
+"""
+source = "impl classification_utils.categorize_full_matches; docs Running-SQANTI3-filter: 'RM are an FSM subcategory in which the TSS and TTS of the isoform are within +/-50bp'"
+
+[[rule]]
+id = "ISM-S"
+applies = "multi-exon incomplete-splice_match"
+text = """
+intron_retention when some query block overlaps two or more blocks of the matched
+transcript. Otherwise, with the query's and the transcript's leftmost and rightmost
+junctions compared:
+  - only the leftmost agrees: 5prime_fragment on +, 3prime_fragment on -;
+  - only the rightmost agrees: 3prime_fragment on +, 5prime_fragment on -;
+  - neither: internal_fragment.
+A fragment is named by the end of the reference it keeps.
+"""
+source = "impl classification_utils.categorize_incomplete_matches (its docstring describes 5prime_fragment as having 'less 5' exons', which contradicts its code; the code is what SQANTI3 writes)"
+note = "Both agreeing would make the chain exact, so it cannot reach here."
+
+# ─── Internal priming ───────────────────────────────────────────────────────────────────
+
+[[rule]]
+id = "IP1"
+applies = "every admitted primary"
+text = """
+The window is the 20 genomic bases immediately past the query's 3' end in transcript sense:
+[end, end+20) on +, and the reverse complement of [start-20, start) on -. Clipped at the
+contig. `a_fraction_downstream` is A count / window length, and `downstream_window` is the
+window length. `internal_priming` is true when the window is 20 and A count / 20 > 0.6. It is
+null when the window is clipped. SQANTI3's filter applies the flag to every category but
+multi-exon full-splice_match. The descriptor says so, and the column is computed for all.
+"""
+source = "impl classifiers.transcriptsKnownSpliceSites (perc_A_downstream_TTS over window=20); impl filter/SQANTI3_MLfilter.R: intra_priming = perc_A_downstream_TTS > 60, except multi-exon FSM; docs Running-SQANTI3-filter: 'By default, transcripts containing more than 60% A's ... flagged'"
+departure = "D7"
+note = "The filter documentation also says '12 or more adenines' (60 %), which contradicts its code's strict '> 60'. The code is followed: 13 or more."
+
+[[rule]]
+id = "END"
+applies = "every admitted primary"
+text = """
+Every admitted primary gets exactly one category from these rules. A case no rule decides
+is `unclassifiable`, with the rule that failed. The classifier's last line raises if reached,
+and there is no default branch.
+"""
+source = "decision (genome-frame.md §2.4 step 7)"
+
+# ─── Departures ─────────────────────────────────────────────────────────────────────────
+
+[[departure]]
+id = "D1"
+kind = "iteration order"
+text = "Every tie SQANTI3 leaves to the order in which candidates are found is broken by a stated key: the rule's own measure, then the lowest transcript id (candidates) or gene id (genes)."
+sqanti3 = "the first candidate found in interval-tree order keeps its place"
+
+[[departure]]
+id = "D2"
+kind = "iteration order"
+text = "A mono-exon full-splice_match keeps its matched transcript's gene. A later opposite-strand candidate does not replace it."
+sqanti3 = "an opposite-strand mono-exon candidate found after the match overwrites the hit's genes"
+
+[[departure]]
+id = "D3"
+kind = "iteration order"
+text = "Within one gene id, an opposite-strand candidate never lowers a same-strand candidate's level."
+sqanti3 = "an opposite-strand candidate sets the gene's hit to antisense unconditionally, whatever was found before (only for gene ids with transcripts on both strands)"
+
+[[departure]]
+id = "D4"
+kind = "stated intent"
+text = "The intron_retention test for novel and fusion queries checks every known junction of the query's strand against every block."
+sqanti3 = "checks, per block, only the one junction at the block's sorted position (bisect), so a retained intron beside another junction can be missed; its docstring says 'if there are any junctions that indicate intron retention'"
+
+[[departure]]
+id = "D5"
+kind = "iteration order"
+text = "A mono-exon query with both same-strand and opposite-strand exon overlap is antisense only when the largest opposite-strand overlap exceeds the largest same-strand one."
+sqanti3 = "compares each candidate's overlap with a running value in the order found"
+
+[[departure]]
+id = "D6"
+kind = "iteration order"
+text = "A mono-exon incomplete-splice_match or mono-exon_by_intron_retention is matched by a stated key among all candidates."
+sqanti3 = "returns the first mono-exon ISM found; for NIC by intron retention, the last found"
+
+[[departure]]
+id = "D7"
+kind = "input"
+text = "Internal priming at a contig's end: the A fraction is over the clipped window's real length, and the flag is null."
+sqanti3 = "divides the A count by 20 whatever the window's length"
+
+[[departure]]
+id = "D8"
+kind = "input"
+text = "References come from the reference's annotation table (GFF3-derived), not a GTF: a transcript is every parent of exons, and its gene is its nearest gene-like ancestor."
+sqanti3 = "reads a GTF through gtfToGenePred; a transcript is a transcript_id with exons, and its gene is gene_id"
+
+# ─── Open choices for the PI (G1) ───────────────────────────────────────────────────────
+
+[[open]]
+id = "A"
+question = "Terminal intron retention depends on genomic side (CMP1). Keep SQANTI3's behaviour, or make it symmetric?"
+faithful = "A query whose rightmost block runs across a reference intron is incomplete-splice_match intron_retention. One whose leftmost block does is novel_in_catalog intron_retention. So on a + gene a 3'-terminal retention is ISM and a 5'-terminal one NIC, and on a - gene the reverse."
+symmetric = "Both are incomplete-splice_match intron_retention, when the remaining junctions are a consecutive run of the transcript's."
+proposed = "faithful, so the categories are SQANTI3's; the asymmetry is pinned by cases C11 and C12 and excluded from the strand-symmetry test"
+
+[[open]]
+id = "B"
+question = "Chimeric alignments (supplementary segments). The atlas plan's §8 made them fusion; SQANTI3's classification has no such rule."
+faithful = "fusion only as SQANTI3 defines it: one alignment reaching two or more non-overlapping genes (NOVEL). Supplementary segments are reported in their own columns (`n_supplementary`, `supplementary_genes`: genes whose exons a supplementary segment overlaps on its own strand) and change no category."
+plan_s8 = "fusion also when primary and supplementary segments match two or more non-overlapping genes"
+proposed = "faithful, with the columns. The atlas plan's §8 rule is withdrawn. SQANTI3 handles chimeric fusions in a separate mode (--is_fusion) on pre-called fusion components."
+
+# ─── The hand-built reference (contig c1, 20,000 nt) ────────────────────────────────────
+
+[[reference.transcript]]
+id = "T1a"
+gene = "G1"
+strand = "+"
+exons = [[1000, 1200], [1500, 1700], [2000, 2200], [2500, 2700]]
+
+[[reference.transcript]]
+id = "T1b"
+gene = "G1"
+strand = "+"
+exons = [[1000, 1200], [2000, 2200], [2500, 2700]]
+
+[[reference.transcript]]
+id = "T1c"
+gene = "G1"
+strand = "+"
+exons = [[1000, 1200], [1550, 1700], [2000, 2200], [2500, 2700]]
+
+[[reference.transcript]]
+id = "T1e"
+gene = "G1"
+strand = "+"
+exons = [[1000, 1200], [1500, 1700], [2500, 2700]]
+
+[[reference.transcript]]
+id = "T2"
+gene = "G2"
+strand = "+"
+exons = [[4000, 4500]]
+
+[[reference.transcript]]
+id = "T3"
+gene = "G3"
+strand = "-"
+exons = [[6000, 6200], [6600, 7000]]
+
+[[reference.transcript]]
+id = "T4"
+gene = "G4"
+strand = "+"
+exons = [[9000, 9200], [9500, 9700]]
+
+[[reference.transcript]]
+id = "T5"
+gene = "G5"
+strand = "+"
+exons = [[9800, 10000], [10300, 10500]]
+
+[[reference.transcript]]
+id = "T6"
+gene = "G6"
+strand = "-"
+exons = [[13000, 13400]]
+
+[[reference.transcript]]
+id = "T7a"
+gene = "G7"
+strand = "+"
+exons = [[15000, 15200], [15500, 15700]]
+
+[[reference.transcript]]
+id = "T7b"
+gene = "G7"
+strand = "+"
+exons = [[14900, 15200], [15500, 15800]]
+
+[[reference.transcript]]
+id = "T8"
+gene = "G8"
+strand = "-"
+exons = [[17000, 17200], [17500, 17700], [18000, 18200]]
+
+# ─── Cases: expected answers written by hand ───────────────────────────────────────────
+# TOML has no null: `transcript = ""` means none (SQANTI3 writes "novel"), and `flag = "null"`
+# means a null flag. `transcript` is the matched transcript; `genes` the
+# best gene and any added ones; `antisense` the antisense genes. `sqanti3` gives SQANTI3's
+# answer where a departure changes it.
+
+[[case]]
+id = "C01"
+title = "FSM, ends within 50: reference_match"
+query = { strand = "+", blocks = [[1010, 1200], [1500, 1700], [2000, 2200], [2500, 2690]] }
+expect = { category = "full-splice_match", subcategory = "reference_match", transcript = "T1a", genes = ["G1"], diff_to_tss = -10, diff_to_tts = -10 }
+rules = ["CMP1", "MX1", "MX2", "MX4", "FSM-S"]
+
+[[case]]
+id = "C02"
+title = "FSM, 3' end 100 beyond: alternative_3end"
+query = { strand = "+", blocks = [[1000, 1200], [1500, 1700], [2000, 2200], [2500, 2800]] }
+expect = { category = "full-splice_match", subcategory = "alternative_3end", transcript = "T1a", genes = ["G1"], diff_to_tss = 0, diff_to_tts = 100 }
+rules = ["FSM-S", "CMP3"]
+
+[[case]]
+id = "C03"
+title = "FSM, 5' end 60 beyond: alternative_5end"
+query = { strand = "+", blocks = [[940, 1200], [1500, 1700], [2000, 2200], [2500, 2700]] }
+expect = { category = "full-splice_match", subcategory = "alternative_5end", transcript = "T1a", genes = ["G1"], diff_to_tss = 60, diff_to_tts = 0 }
+rules = ["FSM-S", "CMP3"]
+
+[[case]]
+id = "C04"
+title = "FSM boundary: 5' end exactly 50 beyond is still reference_match"
+query = { strand = "+", blocks = [[950, 1200], [1500, 1700], [2000, 2200], [2500, 2700]] }
+expect = { category = "full-splice_match", subcategory = "reference_match", transcript = "T1a", genes = ["G1"], diff_to_tss = 50, diff_to_tts = 0 }
+rules = ["FSM-S"]
+
+[[case]]
+id = "C05"
+title = "FSM, both ends 100 beyond: alternative_3end5end"
+query = { strand = "+", blocks = [[900, 1200], [1500, 1700], [2000, 2200], [2500, 2800]] }
+expect = { category = "full-splice_match", subcategory = "alternative_3end5end", transcript = "T1a", genes = ["G1"], diff_to_tss = 100, diff_to_tts = 100 }
+rules = ["FSM-S"]
+
+[[case]]
+id = "C06"
+title = "FSM against two transcripts of one chain: the smaller end difference wins"
+query = { strand = "+", blocks = [[14950, 15200], [15500, 15700]] }
+expect = { category = "full-splice_match", subcategory = "reference_match", transcript = "T7a", genes = ["G7"], diff_to_tss = 50, diff_to_tts = 0 }
+rules = ["MX2"]
+note = "T7a: |+50| + |0| = 50; T7b: |-50| + |-100| = 150."
+
+[[case]]
+id = "C07"
+title = "FSM tie on end difference: the lower transcript id"
+query = { strand = "+", blocks = [[14950, 15200], [15500, 15750]] }
+expect = { category = "full-splice_match", subcategory = "reference_match", transcript = "T7a", genes = ["G7"], diff_to_tss = 50, diff_to_tts = 50 }
+rules = ["MX2"]
+departures = ["D1"]
+sqanti3 = { transcript = "T7a or T7b, whichever its interval tree yields first" }
+note = "T7a: +50, +50; T7b: -50, -50; both sum to 100."
+
+[[case]]
+id = "C08"
+title = "ISM on +, missing 5' exons: 3prime_fragment"
+query = { strand = "+", blocks = [[2050, 2200], [2500, 2700]] }
+expect = { category = "incomplete-splice_match", subcategory = "3prime_fragment", transcript = "T1b", genes = ["G1"], diff_to_tss = -250, diff_to_tts = 0 }
+rules = ["CMP1", "MX2", "ISM-S"]
+note = "Subset of T1a, T1b, T1c; end differences 450, 250, 400 (along each reference's exons)."
+
+[[case]]
+id = "C09"
+title = "ISM on +, missing 3' exons: 5prime_fragment"
+query = { strand = "+", blocks = [[1000, 1200], [1500, 1650]] }
+expect = { category = "incomplete-splice_match", subcategory = "5prime_fragment", transcript = "T1e", genes = ["G1"], diff_to_tss = 0, diff_to_tts = -250 }
+rules = ["CMP1", "MX2", "ISM-S"]
+note = "Subset of T1a (450) and T1e (250); T1b and T1c are partial."
+
+[[case]]
+id = "C10"
+title = "ISM, missing both ends: internal_fragment"
+query = { strand = "+", blocks = [[1600, 1700], [2000, 2100]] }
+expect = { category = "incomplete-splice_match", subcategory = "internal_fragment", transcript = "T1c", genes = ["G1"], diff_to_tss = -250, diff_to_tts = -300 }
+rules = ["CMP1", "MX2", "ISM-S"]
+note = "Subset of T1a (600) and T1c (550); T1e partial; T1b nomatch."
+
+[[case]]
+id = "C11"
+title = "Rightmost block across a reference intron: ISM intron_retention"
+query = { strand = "+", blocks = [[1000, 1200], [1500, 1700], [2000, 2700]] }
+expect = { category = "incomplete-splice_match", subcategory = "intron_retention", transcript = "T1a", genes = ["G1"] }
+rules = ["CMP1", "ISM-S"]
+open = "A"
+
+[[case]]
+id = "C12"
+title = "Leftmost block across a reference intron: NIC intron_retention (faithful)"
+query = { strand = "+", blocks = [[1000, 1700], [2000, 2200], [2500, 2700]] }
+expect = { category = "novel_in_catalog", subcategory = "intron_retention", transcript = "", genes = ["G1"] }
+rules = ["CMP1", "MX1", "NOVEL"]
+open = "A"
+note = "Partial against every G1 transcript (the anchor is the leftmost block, whose end differs). Junctions (1700,2000) and (2200,2500) are known junctions of G1, so combination_of_known_junctions, then intron_retention, since block [1000,1700) contains (1200,1500). Under the symmetric choice: incomplete-splice_match intron_retention against T1a."
+
+[[case]]
+id = "C13"
+title = "NIC: every junction a known junction of the gene, no transcript has them together"
+query = { strand = "+", blocks = [[1000, 1200], [1550, 1700], [2500, 2700]] }
+expect = { category = "novel_in_catalog", subcategory = "combination_of_known_junctions", transcript = "", genes = ["G1"] }
+rules = ["NOVEL"]
+note = "(1200,1550) from T1c, (1700,2500) from T1e."
+
+[[case]]
+id = "C14"
+title = "NIC: known sites, an unknown pairing"
+query = { strand = "+", blocks = [[1000, 1200], [2500, 2700]] }
+expect = { category = "novel_in_catalog", subcategory = "combination_of_known_splicesites", transcript = "", genes = ["G1"] }
+rules = ["NOVEL"]
+
+[[case]]
+id = "C15"
+title = "NNC: one acceptor moved (2000 to 2100)"
+query = { strand = "+", blocks = [[1000, 1200], [1500, 1700], [2100, 2200], [2500, 2700]] }
+expect = { category = "novel_not_in_catalog", subcategory = "at_least_one_novel_splicesite", transcript = "", genes = ["G1"] }
+rules = ["NOVEL"]
+note = "One property from C01's chain."
+
+[[case]]
+id = "C16"
+title = "NIC/NNC boundary: C14 with the right site 10 nt off"
+query = { strand = "+", blocks = [[1000, 1200], [2510, 2700]] }
+expect = { category = "novel_not_in_catalog", subcategory = "at_least_one_novel_splicesite", transcript = "", genes = ["G1"] }
+rules = ["NOVEL"]
+
+[[case]]
+id = "C17"
+title = "Spliced, no shared site, leftmost block on a reference exon: NNC"
+query = { strand = "+", blocks = [[1100, 1250], [1600, 1650]] }
+expect = { category = "novel_not_in_catalog", subcategory = "at_least_one_novel_splicesite", transcript = "", genes = ["G1"] }
+rules = ["CMP1", "MX1", "NOVEL"]
+note = "Partial against T1a (the anchor's end, 1250, differs from 1200): known-junction level."
+
+[[case]]
+id = "C18"
+title = "Spliced, no shared site, leftmost block in an intron: genic"
+query = { strand = "+", blocks = [[1300, 1400], [1600, 1650]] }
+expect = { category = "genic", subcategory = "multi-exon", transcript = "", genes = ["G1"] }
+rules = ["CMP1", "CMP2", "MX1", "ASSOC"]
+note = "Nomatch against every G1 transcript, no shared boundary, 50 bases of exon overlap: gene-overlap. The boundary with C17 is where the leftmost block lies."
+
+[[case]]
+id = "C19"
+title = "Spliced, wholly inside a same-strand intron: genic_intron"
+query = { strand = "+", blocks = [[1250, 1300], [1350, 1450]] }
+expect = { category = "genic_intron", subcategory = "multi-exon", transcript = "", genes = [] }
+rules = ["MX1", "ASSOC"]
+
+[[case]]
+id = "C20"
+title = "Spliced, on the other strand of a gene's exons: antisense"
+query = { strand = "+", blocks = [[6100, 6150], [6700, 6800]] }
+expect = { category = "antisense", subcategory = "multi-exon", transcript = "", genes = [], antisense = ["G3"] }
+rules = ["MX1", "ASSOC"]
+
+[[case]]
+id = "C21"
+title = "Spliced, inside an opposite-strand gene's intron: antisense (span overlap is enough)"
+query = { strand = "+", blocks = [[6300, 6350], [6400, 6500]] }
+expect = { category = "antisense", subcategory = "multi-exon", transcript = "", genes = [], antisense = ["G3"] }
+rules = ["MX1", "ASSOC"]
+note = "A multi-exon query is antisense to any opposite-strand transcript whose span it overlaps; contrast C29."
+
+[[case]]
+id = "C22"
+title = "One alignment across two non-overlapping genes: fusion"
+query = { strand = "+", blocks = [[9000, 9200], [9500, 9700], [9800, 10000], [10300, 10400]] }
+expect = { category = "fusion", subcategory = "multi-exon", transcript = "", genes = ["G4", "G5"] }
+rules = ["CMP1", "MX3", "NOVEL"]
+note = "Both genes at known-junction (each comparison is partial). By MX3, G4 scores 4 + 400/700 + 701/700 - 2 = 3.57 and G5 3 + 300/700 + 601/700 - 2 = 2.29; G5's span does not overlap G4's, so it is added."
+
+[[case]]
+id = "C23"
+title = "Mono-exon on a mono-exon transcript: FSM mono-exon"
+query = { strand = "+", blocks = [[4100, 4400]] }
+expect = { category = "full-splice_match", subcategory = "mono-exon", transcript = "T2", genes = ["G2"], diff_to_tss = -100, diff_to_tts = -100 }
+rules = ["M1"]
+
+[[case]]
+id = "C24"
+title = "Mono-exon within an exon of two transcripts: ISM mono-exon, by end difference"
+query = { strand = "+", blocks = [[1520, 1680]] }
+expect = { category = "incomplete-splice_match", subcategory = "mono-exon", transcript = "T1e", genes = ["G1"] }
+rules = ["M1"]
+departures = ["D6"]
+sqanti3 = { transcript = "T1a or T1e, the first found" }
+note = "Within T1a's and T1e's [1500,1700); end differences 640 and 440. T1c's [1550,1700) does not contain it."
+
+[[case]]
+id = "C25"
+title = "Mono-exon across a whole intron: NIC mono-exon_by_intron_retention"
+query = { strand = "+", blocks = [[1150, 1550]] }
+expect = { category = "novel_in_catalog", subcategory = "mono-exon_by_intron_retention", transcript = "", genes = ["G1"] }
+rules = ["M1"]
+note = "(1200,1500) lies strictly inside; (1200,1550) does not (1550 is not < 1550)."
+
+[[case]]
+id = "C26"
+title = "Mono-exon over an exon edge, no whole intron: genic"
+query = { strand = "+", blocks = [[1150, 1300]] }
+expect = { category = "genic", subcategory = "mono-exon", transcript = "", genes = ["G1"] }
+rules = ["M1", "ASSOC"]
+note = "The boundary with C25 is whether an intron lies wholly inside."
+
+[[case]]
+id = "C27"
+title = "Mono-exon wholly in a same-strand intron: genic_intron"
+query = { strand = "+", blocks = [[1250, 1450]] }
+expect = { category = "genic_intron", subcategory = "mono-exon", transcript = "", genes = [] }
+rules = ["M1", "ASSOC"]
+
+[[case]]
+id = "C28"
+title = "Mono-exon touching nothing: intergenic"
+query = { strand = "+", blocks = [[12000, 12500]] }
+expect = { category = "intergenic", subcategory = "mono-exon", transcript = "", genes = [] }
+rules = ["ASSOC"]
+
+[[case]]
+id = "C29"
+title = "Mono-exon inside an opposite-strand intron: genic_intron (contrast C21)"
+query = { strand = "+", blocks = [[6300, 6500]] }
+expect = { category = "genic_intron", subcategory = "mono-exon", transcript = "", genes = [] }
+rules = ["M1", "ASSOC"]
+note = "A mono-exon query needs exon overlap with an opposite-strand multi-exon transcript to be antisense."
+
+[[case]]
+id = "C30"
+title = "Mono-exon on the other strand of a mono-exon transcript: antisense"
+query = { strand = "+", blocks = [[13100, 13300]] }
+expect = { category = "antisense", subcategory = "mono-exon", transcript = "", genes = [], antisense = ["G6"] }
+rules = ["M1", "ASSOC"]
+
+[[case]]
+id = "C31"
+title = "Mono-exon on the other strand of a multi-exon transcript's exon: antisense"
+query = { strand = "+", blocks = [[6050, 6150]] }
+expect = { category = "antisense", subcategory = "mono-exon", transcript = "", genes = [], antisense = ["G3"] }
+rules = ["M1", "ASSOC"]
+
+[[case]]
+id = "C32"
+title = "FSM on -: the 5' end is the genomic right"
+query = { strand = "-", blocks = [[17020, 17200], [17500, 17700], [18000, 18140]] }
+expect = { category = "full-splice_match", subcategory = "alternative_5end", transcript = "T8", genes = ["G8"], diff_to_tss = -60, diff_to_tts = -20 }
+rules = ["CMP3", "FSM-S"]
+
+[[case]]
+id = "C33"
+title = "ISM on -, missing the genomic-left (3') exons: 5prime_fragment"
+query = { strand = "-", blocks = [[17550, 17700], [18000, 18200]] }
+expect = { category = "incomplete-splice_match", subcategory = "5prime_fragment", transcript = "T8", genes = ["G8"] }
+rules = ["CMP1", "ISM-S"]
+note = "Only the rightmost junction agrees; on - that is the 5' end kept. Contrast C08."
+
+[[case]]
+id = "C34"
+title = "Spliced over a mono-exon transcript only: genic"
+query = { strand = "+", blocks = [[4100, 4200], [4300, 4400]] }
+expect = { category = "genic", subcategory = "multi-exon", transcript = "", genes = ["G2"] }
+rules = ["MX1", "ASSOC"]
+
+[[case]]
+id = "A01"
+title = "No alignment"
+query = { strand = "", blocks = [] }
+expect = { category = "no_hit" }
+rules = ["ADM1"]
+
+[[case]]
+id = "A02"
+title = "Primary below the identity threshold"
+query = { strand = "+", blocks = [[1000, 1200], [1500, 1700]], identity = 0.80 }
+expect = { category = "refused", reason = "identity" }
+note = "0.80 is below the proposed 0.90; the threshold itself waits for P0b."
+rules = ["ADM1"]
+
+# Internal priming: `downstream` is the window as read in transcript sense (genome-frame.md §2.5).
+
+[[priming]]
+id = "P01"
+title = "13 A of 20: flagged"
+strand = "+"
+downstream = "AAAAAAAAAAAAACGTCGTC"
+expect = { a_fraction = 0.65, window = 20, flag = true }
+
+[[priming]]
+id = "P02"
+title = "12 A of 20: not flagged (the code's strict > 60 %, not the docs' '12 or more')"
+strand = "+"
+downstream = "AAAAAAAAAAAACGTCGTCG"
+expect = { a_fraction = 0.60, window = 20, flag = false }
+
+[[priming]]
+id = "P03"
+title = "On -: the window is the reverse complement of the 20 nt before the start"
+strand = "-"
+genome_before_start = "CGACGACGTTTTTTTTTTTTT"
+expect = { a_fraction = 0.65, window = 20, flag = true }
+note = "The last 20 nt are GACGACGTTTTTTTTTTTTT (13 T); reverse-complemented, 13 A."
+
+[[priming]]
+id = "P04"
+title = "Clipped at the contig's end: 15 nt, no flag"
+strand = "+"
+downstream = "AAAAAAAAAAAAACG"
+expect = { a_fraction = 0.866667, window = 15, flag = "null" }
+departures = ["D7"]

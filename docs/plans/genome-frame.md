@@ -1,6 +1,6 @@
 # PR3b: the genome frame
 
-**Status:** detailed plan, revision 2 (2026-12-17), for the PI's approval.
+**Status:** detailed plan, revision 2 (2026-12-17), **approved by the PI as proposed the same day** (§9: questions 1–7, 9 and 10 as proposed; 8 deferred to P0b). **P0a done** (§10): the decision table, the relations' recall, the multi-part index pinned, and the page experiment designed. **G1, the PI's approval of the table and its two open choices, is next.**
 - Revision 1 was reviewed by Codex the same day. Its five P1 findings, nine P2 findings and five planning gaps are answered here, each in the section it changes, and listed in §12.
 - Nothing is built yet.
 - Branch `feat/genome-frame` from `main` at `49b4e7d` (PR4 merged).
@@ -275,7 +275,7 @@ When no installed release has the digest, the refusal says which reference to in
 - **Sources.** Every rule cites the SQANTI3 definition it implements: the SQANTI3 paper (Pardo-Palacios et al., *Nature Methods*, 2024), the original SQANTI paper (Tardaguila et al., *Genome Research*, 2018), and the SQANTI3 documentation's isoform-classification page at a recorded commit.
 - **Where they are silent**, the table states a decision and marks it as one.
 
-**A decision table, versioned, approved before code** (Codex's P1.5).
+**A decision table, versioned, approved before code** (Codex's P1.5). *Written in P0a (§10.1); where it differs from the outline below, the table holds, and §10.1 lists the corrections.*
 - **P0a writes it** as `constellation/data/isoform_categories.toml`:
   - an ordered list of rules, each with its applicability, inputs, output category and subcategory, citation (quoted text), and fallback;
   - the hand-built cases, each with its expected answer.
@@ -410,7 +410,7 @@ As §8 has it:
   - a forked worker seeing a non-default set;
   - **byte-identical inputs with `equivalent` excluded**, giving no `equivalent` edge;
   - statistics equal to the rows written.
-- **Measured first (P0a):** the candidate join's recall per relation, on a synthetic panel at known stagger, divergent end and internal variant.
+- **Measured first (P0a; §10.2: the join's recall is 1.000 for all four, and their reach is bounded by the edit budget):** the candidate join's recall per relation, on a synthetic panel at known stagger, divergent end and internal variant.
   - A relation recalled below 0.9 is held back: not produced, and named in the descriptor with its recall.
   - Each produced relation's recall is recorded.
 - **Scope:** clusters with ≥ 2 reads by default (282,535), every cluster on request. P0b measures the cost on a sample.
@@ -747,9 +747,120 @@ Codex's assessment of each question is given with it.
 9. **New:** if the one-part index does not fit here, which of §2.3's (a) and (b)? *Proposed:* (a), mapping on OSC, if it comes to it.
 10. **New:** G1, the decision table's approval, as a gate before P3? *Proposed:* yes.
 
+### Decisions (PI, 2026-12-17)
+
+Revision 2 approved as proposed: the copy of the mouse install (1); `relations` in its own stage (2), built by `annotate --relations` (4); no written grouping stage (3); short `cs` under the digest guarantee (5); the matched transcripts' exons in a page by default (6); links as new tabs (7); mapping on OSC if the one-part index does not fit here (9); G1 before P3 (10). The `refused` thresholds (8) wait for P0b.
+
 ## 10. P0a's decision table and recall
 
-To be written in P0a (§5), before any category code.
+P0a's results (2026-12-17). The decision table and the relation recall go to the PI at G1; P3 starts after it.
+
+### 10.1 The decision table
+
+**`constellation/data/isoform_categories.toml`**: 18 rules, 8 departures, 2 open choices, a hand-built reference of 12 transcripts in 8 genes, 36 cases (every category, every subcategory, both admission states) and 4 internal-priming windows. `tests/test_isoform_categories_table.py` holds it to its own structure. The classifier's tests in P3 are generated from its cases.
+
+**What SQANTI3 defines, and where.**
+- **The documentation** (SQANTI3 at `589dfd4`, the same text as its wiki at `b541877`) names the categories in a sentence each. It gives the FSM and ISM subcategories only as figures, and the NIC/NNC ones in a paragraph. It says nothing of how a reference is chosen, how genes are combined, or what fusion means in the classification.
+- **The implementation** is therefore the only complete definition. The table was written from it, reading its behaviour (`classification_classifiers.py`, `classification_utils.py`, cDNA Cupcake's `compare_junctions`, the filter's R code). It describes that behaviour in its own words and copies no code.
+- **Policy.** The table quotes the documentation where it speaks and follows the implementation where it is a deterministic function of the query and the annotation. It departs only for:
+  - iteration order;
+  - the code contradicting its own stated intent;
+  - Constellation's input differing from SQANTI3's.
+
+**Corrections to §2.4's outline, which the table supersedes:**
+
+| §2.4 said | SQANTI3 does, and the table follows |
+|---|---|
+| fusion first, from the primary and its supplementary segments | Fusion is one alignment reaching two or more non-overlapping genes on its strand. It is reached only after FSM and ISM fail, and supplementary segments play no part (open choice B). |
+| candidates overlap the alignment by an exonic base | Candidates overlap the alignment's span, on either strand; exon overlap is judged per level. |
+| antisense: an opposite-strand exon overlap | A multi-exon query is antisense to any opposite-strand transcript whose span it overlaps, even from inside its intron. A mono-exon query needs exon overlap with a multi-exon transcript (C21 against C29). |
+| NNC: at least one novel site | NNC also needs the query to reach the "known junction" or "known site" level. A spliced query sharing no splice site, whose leftmost block lies in an intron, is `genic` (C17 against C18). |
+| the matched-transcript tie: most junctions, then end distance, then id | Within FSM and ISM: the smallest total end distance. Among other levels: splice-site agreement, exon overlap, block-count difference. Then the lowest id, where SQANTI3 takes the first found (D1). |
+| intron retention under ISM or NIC, a boundary to state | ISM `intron_retention` when a query block overlaps two blocks of the matched transcript. NIC/NNC/fusion take it when a block contains a known junction of the strand. Which applies depends on the genomic side of the retention (open choice A). |
+
+**Departures** (each with SQANTI3's answer, in the table):
+- **Iteration order:** D1 (ties), D2 (a mono-exon FSM's gene), D3 (antisense within one gene id), D5 (mono-exon antisense against sense), D6 (mono-exon ISM and NIC choice).
+- **Stated intent:** D4. Intron retention for novel queries checks every junction; SQANTI3 checks one per block.
+- **Input:**
+  - D7: a clipped priming window gives no flag.
+  - D8: references from the GFF3-derived annotation table, not a GTF.
+
+**Two things in SQANTI3's own sources disagree, and the table follows the code in both:**
+- **Internal priming.** The filter's documentation says both "12 or more adenines" and "more than 60 %"; its code flags `> 60`, so 13 of 20 (cases P01, P02).
+- **ISM fragment names.** `categorize_incomplete_matches`' docstring calls a query "with less 5' exons" a 5′ fragment; its code names a fragment by the end of the reference it keeps (C08, C09, C33).
+
+**Open choices for the PI at G1:**
+- **A. Terminal intron retention depends on genomic side.** The junction comparison anchors at the leftmost block on both strands.
+  - A query whose rightmost block runs across a reference intron is ISM `intron_retention`; one whose leftmost block does is NIC `intron_retention` (C11, C12). So on a + gene a 3′-terminal retention is ISM and a 5′-terminal one NIC, and on a − gene the reverse.
+  - *Proposed:* keep SQANTI3's behaviour, so the categories are SQANTI3's. The two cases pin it, and the strand-symmetry test excludes it.
+- **B. Chimeric alignments.** The atlas plan's §8 made primary plus supplementary segments a fusion; SQANTI3's classification has no such rule. It handles chimeric fusions in a separate mode, on fusion components called beforehand.
+  - *Proposed:* `fusion` only as SQANTI3 defines it. Supplementary segments go in their own columns (`n_supplementary`, `supplementary_genes`) and change no category, and §8's rule is withdrawn.
+
+**What the table does not decide:** the `refused` thresholds (ADM1), which wait for P0b, as approved.
+
+### 10.2 The relations' recall
+
+**The measurement.** `scripts/measure-relation-recall.py`, run on the graph's default `GraphParams`, one thread, seeds 20261217 and 7.
+- **The panel:** 1,836 planted pairs over 3,672 independent sequences (500–3,500 nt; 20 % carrying a tandem repeat; half with one substitution).
+- **Every relation written**, by setting the module's `PRODUCED_RELATIONS` to every relation for the run; P4 makes this a parameter.
+- **Each planted pair also related directly by `relate_pair`** on its true diagonal (the "oracle").
+- **Cost:** 48 s and 1.45 GB peak.
+
+**The candidate join proposed every planted pair: recall 1.000 for every relation, in every bin and both seeds.** §2.7's gate, the join's recall ≥ 0.9, is met for all four candidate relations.
+
+**What the join's recall does not show** is how many pairs of each relation end up as that relation. Every edge the join produced carried the oracle's relation, so all the loss is in the classifier's definitions:
+
+| Planted | n | Edge = planted relation | Misses go to | Within reach |
+|---|---|---|---|---|
+| equivalent, contained (controls) | 548 | 1.000 | — | everywhere |
+| staggered | 432 | 0.690 (seed 7: 0.681) | `no_placement` | the shorter sequence's overhang ≤ about budget + 60 nt: 35–50 nt always, 70 nt from 2 kb, 100 nt or more never |
+| divergent 5′ / 3′ | 200 each | 0.465 / 0.475 | `below_floor` | different ends costing no more edits than the budget (1 % of length, at least 3): unrelated ends of 35–60 nt only at ≥ 2–3.5 kb, ends differing every 10 nt up to 80–120 nt |
+| internal variant | 336 | 0.318 (0.336) | `below_floor` | a length change from 9 nt (`internal_indel_min`) up to the budget: 9 nt from 1 kb, 9–15 nt at 2 kb, 9–30 nt at 3.5 kb |
+
+- **No false edge of any of the four relations** was made between unrelated pairs.
+- The 1,875 false edges were all `no_placement`, between repeat-carrying sequences; that relation is not produced.
+
+**What follows:**
+- All four relations pass the join gate and are produced.
+- **The reach goes into each relation's descriptor:**
+  - the table above;
+  - the parameters;
+  - a statement that a pair beyond the budget is not that relation in the layer but `no_placement` / `below_floor`, which are not produced.
+
+  A reader can then not take the layer for a census of staggered or divergent pairs. The layer's relations are the graph's, within its edit budget.
+- Widening the reach, a budget for these relations apart from `equivalent`'s, would change the graph's definitions. It is not proposed in PR3b.
+
+**Limits of the measurement:**
+- Independent pairs only, so the join's caps (bucket and candidate limits) were never exercised. Families are measured on em_261116 in P0b.
+- No sequence under 450 nt.
+- No related-but-not-substituted divergent ends (paralogous exons).
+
+### 10.3 The multi-part index, pinned
+
+`tests/test_minimap2_index_parts.py` builds §1's case: two contigs holding the same 20 kb, and a query from inside it. On minimap2 2.31 it checks three things:
+- a one-part index gives one primary and one secondary at MAPQ 0;
+- an index built with `-I 10k` gives two primaries at MAPQ 60;
+- `--split-prefix` refuses `--cs`.
+
+A minimap2 release that changes any of these fails the test.
+
+### 10.4 The page compatibility experiment (run in P7)
+
+**What `49b4e7d` does with a saved page:**
+- **Saving** (`views.prepare_view`) takes the frame as an integer among the members, and refuses the whole view otherwise.
+- **Restoring** (`view.ts`) passes `frame` to the page route and reports "its page is not opened" when the page cannot be opened.
+
+**The experiment:**
+1. Write two views on a fixture atlas, each holding the same selections, groupings and columns, plus a genome page:
+   - **(a)** in `page` with `frame_kind: "genome"`, no `frame`, and the genome subdocument;
+   - **(b)** in a sibling key `genome_page`, with `page` null.
+2. Restore each through `49b4e7d`'s server (`views.present_view` over the saved-session route) and its client (`view.ts`, under vitest, against a fake server answering as `49b4e7d`'s page route does).
+3. **Record for each:**
+   - whether the rest of the view is restored;
+   - whether the report says a page was not opened;
+   - whether a re-save by `49b4e7d`'s server keeps the subdocument, or refuses the view.
+4. **Choose** a form under which the rest is restored and the report names the page. If neither does, bump the view's version.
+5. **Pin** the outcome in a test that checks out `49b4e7d`'s files into a scratch tree, as the review fixes' "fails before" checks did.
 
 ## 11. Risks
 
