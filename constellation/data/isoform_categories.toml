@@ -78,8 +78,8 @@ applies = "the reference transcripts"
 text = """
 A reference transcript is every annotation feature that is the parent of exon features. Its
 exons, sorted by start, are its blocks. It is mono-exon with one block and multi-exon with
-more. Its gene is its nearest gene-like ancestor (gene, pseudogene, V/J/C gene segment,
-ncRNA gene), or itself when it is gene-like. With no such ancestor, its gene is unresolved:
+more. Its gene is itself when it is gene-like (gene, pseudogene, V/D/J/C gene segment, ncRNA
+gene), else its nearest gene-like ancestor. With no such ancestor, its gene is unresolved:
 `gene_id` is null and `gene_status = unresolved`, and it still takes part as a gene of its
 own. A gene without a GeneID takes its feature id, marked `gene_status = feature_id`.
 """

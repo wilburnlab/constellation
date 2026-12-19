@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import gzip
 import hashlib
+import os
 import re
 import shutil
 import sys
@@ -1368,6 +1369,14 @@ def _write_into_cache(
     if annotation is not None:
         save_annotation(annotation, stage / "annotation")
     sha256_map = dict(sha256_map)
+    genome_content = None
+    if genome is not None:
+        # The genome's content digest (genome-frame.md §2.1): what derived
+        # files and a mapping's records name the genome by.
+        from constellation.sequencing.reference import derived
+
+        genome_content = derived.genome_content_digest(stage / "genome")
+        sha256_map[derived.GENOME_CONTENT_KEY] = genome_content
     if protein_fasta_src is not None:
         shutil.copy2(protein_fasta_src, stage / "protein.faa")
         # The digests above are of the downloads; these are of what is
@@ -1394,6 +1403,10 @@ def _write_into_cache(
         has_proteome=has_proteome,
         has_cdna=has_cdna,
     )
+    if genome_content is not None:
+        from constellation.sequencing.reference import derived
+
+        derived.seed_identities(stage, genome_content=genome_content)
 
     promote_partial(release_dir)
     _point_organism_at(release_dir, handle, has_genome=genome is not None)
@@ -1500,6 +1513,143 @@ def install_local_release(
             cdna_fasta_src=plain(cdna_fasta, "cdna.fna"),
         )
     return release_dir
+
+
+#: What ``install_release_copy`` leaves behind: what is built from an install
+#: is rebuilt where it is used, and lock and scratch files belong to the source.
+_COPY_SKIPPED_TOP = ("derived",)
+
+
+def _copy_verified(src: Path, dst: Path) -> str:
+    """Copy ``src`` to ``dst`` (mode and times kept, as ``copy2`` does),
+    hashing the source as it is read, then hash ``dst`` from disk; return the
+    digest, or raise when the two differ. The source is only read."""
+    import hashlib
+
+    h = hashlib.sha256()
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    with open(src, "rb") as fin, open(dst, "xb") as fout:
+        for block in iter(lambda: fin.read(1 << 22), b""):
+            h.update(block)
+            fout.write(block)
+        fout.flush()
+        os.fsync(fout.fileno())
+    shutil.copystat(src, dst)
+    want = h.hexdigest()
+    if _sha256_of(dst) != want:
+        raise OSError(f"copy of {src} to {dst} does not match its source")
+    return want
+
+
+def install_release_copy(source_dir: Path) -> tuple[Path, dict[str, Any]]:
+    """Copy an existing install into the reference cache, under its own handle.
+
+    ``source_dir`` is a release directory (its ``meta.toml`` names the
+    handle, accession and annotation release, which are kept). Under the
+    handle's fetch lock, every file but ``derived/`` is copied into
+    ``.partial/`` and checked: each copy's SHA-256 against its source's,
+    and the stored FASTAs against the digests ``meta.toml`` records. The
+    genome's content digest is computed from the copy and recorded in the
+    copy's ``meta.toml`` (the one file that then differs from its source);
+    a digest the source already records must match. Then the copy is renamed
+    into place and the organism's ``current`` / default move by the install
+    rule. The source is only read. An installed release of that handle is
+    refused (``FileExistsError``).
+
+    Returns ``(release_dir, report)``, the report counting files and bytes.
+    """
+    from constellation.sequencing.reference import derived
+
+    source_dir = Path(source_dir).expanduser().resolve()
+    meta = ref_handle.read_meta_toml(source_dir)
+    if meta is None or not meta.get("handle"):
+        raise ValueError(f"{source_dir} is not a reference install (no meta.toml with a handle)")
+    handle = ref_handle.parse_handle(str(meta["handle"]))
+    if not handle.is_qualified():
+        raise ValueError(f"{source_dir}/meta.toml names an unqualified handle {meta['handle']!r}")
+    if source_dir.name != handle.release_slug():
+        raise ValueError(
+            f"{source_dir} is named {source_dir.name!r} but its meta.toml names release "
+            f"{handle.release_slug()!r}"
+        )
+    release_dir = ref_handle.cache_root() / handle.organism / handle.release_slug()
+    if release_dir.resolve() == source_dir:
+        raise ValueError(f"{source_dir} is already the cache's install of {handle}")
+    release_dir.parent.mkdir(parents=True, exist_ok=True)
+    report: dict[str, Any] = {"handle": str(handle), "n_files": 0, "n_bytes": 0, "skipped": []}
+    with acquire_fetch_lock(handle):
+        if release_dir.exists():
+            raise FileExistsError(f"cache entry already exists: {release_dir}")
+        clean_partial(release_dir)
+        stage = partial_dir(release_dir)
+        stage.mkdir(parents=True)
+        try:
+            copied: dict[str, str] = {}
+            for src in sorted(source_dir.rglob("*")):
+                rel = src.relative_to(source_dir)
+                if rel.parts[0] in _COPY_SKIPPED_TOP:
+                    if len(rel.parts) == 1:
+                        report["skipped"].append(rel.as_posix())
+                    continue
+                if src.is_symlink():
+                    raise ValueError(f"{src}: the install holds a link, which is not copied")
+                if src.is_dir():
+                    (stage / rel).mkdir(parents=True, exist_ok=True)
+                    continue
+                copied[rel.as_posix()] = _copy_verified(src, stage / rel)
+                report["n_files"] += 1
+                report["n_bytes"] += src.stat().st_size
+            recorded = meta.get("sha256") or {}
+            for name, key in (("protein.faa", "stored_protein_faa"), ("cdna.fna", "stored_cdna_fna")):
+                if name in copied and recorded.get(key) and copied[name] != recorded[key]:
+                    raise ValueError(
+                        f"{source_dir / name} does not match the digest its meta.toml records ({key})"
+                    )
+            genome_content = None
+            if (stage / "genome" / "contigs.parquet").is_file():
+                genome_content = derived.genome_content_digest(stage / "genome")
+                had = recorded.get(derived.GENOME_CONTENT_KEY)
+                if had is not None and had != genome_content:
+                    raise derived.GenomeContentMismatch(
+                        f"{source_dir}: its genome's content digest is {genome_content}, but its "
+                        f"meta.toml records {had}"
+                    )
+                if had is None:
+                    _add_sha256_entry(stage / "meta.toml", derived.GENOME_CONTENT_KEY, genome_content)
+                derived.seed_identities(stage, genome_content=genome_content)
+            report["genome_content"] = genome_content
+            promote_partial(release_dir)
+        except BaseException:
+            # Only the staging directory this call made is removed.
+            shutil.rmtree(stage, ignore_errors=True)
+            raise
+        contents = (ref_handle.read_meta_toml(release_dir) or {}).get("contents") or {}
+        _point_organism_at(release_dir, handle, has_genome=bool(contents.get("has_genome", True)))
+    return release_dir, report
+
+
+def _add_sha256_entry(meta_path: Path, key: str, value: str) -> None:
+    """Add ``key = "value"`` to a ``meta.toml``'s ``[sha256]`` table (made if
+    missing), as text, so nothing else in the file changes; checked by parsing
+    the result."""
+    import tomllib
+
+    text = meta_path.read_text(encoding="utf-8")
+    line = f'{key} = "{value}"\n'
+    lines = text.splitlines(keepends=True)
+    try:
+        at = next(i for i, ln in enumerate(lines) if ln.strip() == "[sha256]")
+    except StopIteration:
+        new = text.rstrip("\n") + "\n\n[sha256]\n" + line
+    else:
+        lines.insert(at + 1, line)
+        new = "".join(lines)
+    parsed = tomllib.loads(new)
+    if parsed.get("sha256", {}).get(key) != value:
+        raise ValueError(f"could not record {key} in {meta_path}")
+    tmp = meta_path.with_name(meta_path.name + ".tmp")
+    tmp.write_text(new, encoding="utf-8")
+    os.replace(tmp, meta_path)
 
 
 def _point_organism_at(release_dir: Path, handle: Handle, *, has_genome: bool) -> None:

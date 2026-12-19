@@ -1,6 +1,6 @@
 # PR3b: the genome frame
 
-**Status:** detailed plan, revision 2 (2026-12-17), **approved by the PI as proposed the same day** (§9: questions 1–7, 9 and 10 as proposed; 8 deferred to P0b). **P0a done** (§10): the decision table, the relations' recall, the multi-part index pinned, and the page experiment designed. **G1 passed (2026-12-19):** the table approved, both open choices decided as SQANTI3 has them, and the categories' purpose stated (§2.4, §9). **P1 is next.**
+**Status:** detailed plan, revision 2 (2026-12-17), **approved by the PI as proposed the same day** (§9: questions 1–7, 9 and 10 as proposed; 8 deferred to P0b). **P0a done** (§10): the decision table, the relations' recall, the multi-part index pinned, and the page experiment designed. **G1 passed (2026-12-19):** the table approved, both open choices decided as SQANTI3 has them, and the categories' purpose stated (§2.4, §9). **P1 done (2026-12-19, §10.5):** the content digest, `derived/` and its three entries, the release lock, `import --install`. **P0b is next**, once the machine is free.
 - Revision 1 was reviewed by Codex the same day. Its five P1 findings, nine P2 findings and five planning gaps are answered here, each in the section it changes, and listed in §12.
 - Nothing is built yet.
 - Branch `feat/genome-frame` from `main` at `49b4e7d` (PR4 merged).
@@ -875,6 +875,41 @@ A minimap2 release that changes any of these fails the test.
    - whether a re-save by `49b4e7d`'s server keeps the subdocument, or refuses the view.
 4. **Choose** a form under which the rest is restored and the report names the page. If neither does, bump the view's version.
 5. **Pin** the outcome in a test that checks out `49b4e7d`'s files into a scratch tree, as the review fixes' "fails before" checks did.
+
+### 10.5 P1: references (2026-12-19)
+
+**What is in:**
+- **`sequencing/reference/derived.py`:**
+  - the content digest (`genome_content_digest`);
+  - the three entries, `genome_fasta`, `minimap2_index` and `intron_chains`, each built by `stamped_build` under its key;
+  - `list_derived` / `validate_derived`.
+- **In `handle.py`:**
+  - `release_lock`, at `<organism>/.<release>.release.lock`;
+  - `remove_release` takes the fetch lock, then the release lock exclusive. With `wait=False` it raises `LockHeld`, and the CLI then says the release is in use and waits.
+- **`fetch.install_release_copy`** (`reference import --install DIR`). Every install of a genome records `[sha256] genome_content`.
+- **`map_to_genome(reference=...)`:** reuses the installed index under the release lock, held shared for the whole mapping. `transcriptome align --reference HANDLE` passes it.
+- **`thirdparty.minimap2`:** a minimum version (2.28; 2.31 tested) and `minimap2_identity()` (version and SHA-256 of the binary).
+- **`reference list / summary / validate`** report `derived/` apart from the install's own files.
+- **Tests:** `tests/test_reference_derived.py` (19).
+
+**Where it differs from §2.1:**
+- **The fast identity is kept in `derived/identities.json`, not in the FASTA entry's `record.json`.**
+  - The entry's name is derived from the digest, so the digest has to be known before the entry can be found.
+  - The identity is each file's path relative to the release, its size and its mtime, so it survives the rename of a staged install into place.
+  - An install seeds it, so nothing is hashed on first use.
+  - An install from before the digest gets one computed once and kept there; its `meta.toml` is never rewritten.
+- **`import --install` has no `--replace`.** §2.1 made replacing a covered action, and nothing in PR3b needs it. Removing and then importing does the same, each step under the data-safety procedure.
+- **The intron chains' gene-like types include D gene segments.** The mouse annotation has 24 of them as exon parents. REF1 now reads "V/D/J/C" and states that a transcript's own gene-likeness comes first.
+
+**On the mouse install, read in place and nothing written:**
+
+| | |
+|---|---|
+| The content digest of GRCm39 (2.7 Gb) | `3f7275017e0b…`, 18 s |
+| Transcripts | 141,898, built in 3.8 s at 1.7 GB peak RSS (attributes read only for features that are not exons or CDSs) |
+| Multi-exon transcripts | 130,569 |
+| Genes resolved by GeneID | every transcript |
+| Orphan exons, mixed contigs or strands, overlapping exons | none |
 
 ## 11. Risks
 

@@ -400,6 +400,7 @@ def map_to_genome(
     minimap2_args: tuple[str, ...] | None = None,
     extra_minimap2_args: tuple[str, ...] = (),
     progress_cb: ProgressCallback | None = None,
+    reference=None,
 ) -> Path:
     """Splice-aware full-length cDNA → genome alignment via minimap2.
 
@@ -420,9 +421,14 @@ def map_to_genome(
     sort`` consumes minimap2's SAM stdout and writes a coordinate-
     sorted BAM in one pass; ``samtools index`` follows.
 
-    Materialises ``genome`` to a cached FASTA at ``output_dir/genome.fa``
-    and a ``.mmi`` index at ``output_dir/genome.mmi``; both reuse on
-    subsequent calls (cache-busted by contig count).
+    The index: given ``reference``, the installed reference ``genome`` was
+    loaded from (``sequencing.reference.Reference``), its ``derived/`` FASTA
+    and one-part ``splice`` index are built once and reused by every mapping
+    against it, and its release lock is held shared for the whole mapping, so
+    the release cannot be removed under it (genome-frame.md §2.1). Without
+    one, or where the install cannot be written (a read-only root, reported),
+    ``genome`` is written to ``output_dir/genome.fa`` with a ``.mmi`` beside
+    it, reused on later calls while the genome's content is unchanged.
 
     Parameters
     ----------
@@ -443,12 +449,44 @@ def map_to_genome(
 
     Returns the final sorted, indexed BAM path.
     """
-    demux_dir = Path(demux_dir)
-    output_dir = Path(output_dir)
-    output_dir.mkdir(parents=True, exist_ok=True)
-    bam_dir = output_dir / "bam"
-    bam_dir.mkdir(parents=True, exist_ok=True)
+    import contextlib
 
+    with contextlib.ExitStack() as held:
+        mmi = _genome_index(genome, reference, output_dir=Path(output_dir), threads=threads, held=held)
+        return _map_streaming(
+            demux_dir,
+            mmi,
+            output_dir=output_dir,
+            threads=threads,
+            only_complete=only_complete,
+            minimap2_args=minimap2_args,
+            extra_minimap2_args=extra_minimap2_args,
+            progress_cb=progress_cb,
+        )
+
+
+def _genome_index(genome, reference, *, output_dir: Path, threads: int, held) -> Path:
+    """The ``.mmi`` to map against: the install's derived one, with its
+    release lock entered into ``held`` (shared), or an output-local one."""
+    import sys
+
+    if reference is not None:
+        from constellation.sequencing.reference import derived
+        from constellation.sequencing.reference.handle import release_lock
+
+        try:
+            held.enter_context(release_lock(reference.release_dir, shared=True))
+            return derived.minimap2_index(reference, preset="splice", threads=threads)
+        except OSError as exc:
+            if not (isinstance(exc, derived.ReadOnlyReference) or derived._read_only(exc)):
+                raise
+            print(
+                f"note: {reference.release_dir} cannot be written ({exc}); building the index "
+                f"in {output_dir} instead",
+                file=sys.stderr,
+                flush=True,
+            )
+    output_dir.mkdir(parents=True, exist_ok=True)
     fasta = _materialise_genome_fasta(
         genome,
         output_dir / "genome.fa",
@@ -457,9 +495,27 @@ def map_to_genome(
     # Build the index with the same preset the aligner uses below
     # (_GENOME_MODE_ARGS -> -ax splice) so minimap2's -k/-w match and it
     # doesn't fall back to a coarser default index at alignment time.
-    mmi = minimap2_build_index(
+    return minimap2_build_index(
         fasta, output_dir / "genome.mmi", preset="splice", threads=threads
     )
+
+
+def _map_streaming(
+    demux_dir: Path,
+    mmi: Path,
+    *,
+    output_dir: Path,
+    threads: int,
+    only_complete: bool,
+    minimap2_args: tuple[str, ...] | None,
+    extra_minimap2_args: tuple[str, ...],
+    progress_cb: ProgressCallback | None,
+) -> Path:
+    demux_dir = Path(demux_dir)
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    bam_dir = output_dir / "bam"
+    bam_dir.mkdir(parents=True, exist_ok=True)
 
     minimap2_bin = _resolve_minimap2()
     samtools_bin = _resolve_samtools()
