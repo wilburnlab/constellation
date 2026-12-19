@@ -425,7 +425,9 @@ def map_to_genome(
     loaded from (``sequencing.reference.Reference``), its ``derived/`` FASTA
     and one-part ``splice`` index are built once and reused by every mapping
     against it, and its release lock is held shared for the whole mapping, so
-    the release cannot be removed under it (genome-frame.md §2.1). Without
+    the release cannot be removed under it (genome-frame.md §2.1). ``genome``
+    must be that install's genome (its content digest is checked under the
+    lock; another is refused with ``GenomeContentMismatch``). Without
     one, or where the install cannot be written (a read-only root, reported),
     ``genome`` is written to ``output_dir/genome.fa`` with a ``.mmi`` beside
     it, reused on later calls while the genome's content is unchanged.
@@ -467,7 +469,15 @@ def map_to_genome(
 
 def _genome_index(genome, reference, *, output_dir: Path, threads: int, held) -> Path:
     """The ``.mmi`` to map against: the install's derived one, with its
-    release lock entered into ``held`` (shared), or an output-local one."""
+    release lock entered into ``held`` (shared) for the whole mapping, or an
+    output-local one built from ``genome``.
+
+    The install's index is used only for the genome it was given: ``genome``'s
+    content digest must be the install's (:func:`derived.genome_reference_digest`
+    against :func:`derived.content_digest_locked`), checked under the lock, so
+    a genome loaded from another install, or from this one before it was
+    replaced, is refused (:class:`derived.GenomeContentMismatch`) rather than
+    mapped against an index of other bases."""
     import sys
 
     if reference is not None:
@@ -476,7 +486,15 @@ def _genome_index(genome, reference, *, output_dir: Path, threads: int, held) ->
 
         try:
             held.enter_context(release_lock(reference.release_dir, shared=True))
-            return derived.minimap2_index(reference, preset="splice", threads=threads)
+            installed = derived.content_digest_locked(reference.release_dir)
+            given = derived.genome_reference_digest(genome)
+            if given != installed:
+                raise derived.GenomeContentMismatch(
+                    f"the genome given to map against (content {given[:16]}…) is not the genome of "
+                    f"{reference.release_dir} (content {installed[:16]}…); load the genome from the "
+                    "install while holding its release lock, or map without the install"
+                )
+            return derived.minimap2_index_locked(reference.release_dir, preset="splice", threads=threads)
         except OSError as exc:
             if not (isinstance(exc, derived.ReadOnlyReference) or derived._read_only(exc)):
                 raise

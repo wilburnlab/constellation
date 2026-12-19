@@ -268,9 +268,8 @@ def test_no_cache_without_output_dir_errors(isolated_cache, stub_network):
 def test_crash_during_write_leaves_partial_that_next_fetch_cleans(
     isolated_cache, stub_network, monkeypatch
 ):
-    """Simulate a crash mid-write; next fetch must clean the .partial."""
-    # First call: stub the very last "promote_partial" to raise so a
-    # .partial/ scratch dir is left behind.
+    """A failure before the atomic rename removes the fetch's own stage; a
+    process killed there leaves one, which the next fetch removes."""
     real_promote = ref_handle.promote_partial
     calls = {"n": 0}
 
@@ -286,11 +285,13 @@ def test_crash_during_write_leaves_partial_that_next_fetch_cleans(
 
     organism_dir = isolated_cache / "homo_sapiens"
     partial = organism_dir / "ensembl-111.partial"
-    assert partial.is_dir()
+    assert not partial.exists()
     assert not (organism_dir / "ensembl-111").exists()
 
-    # Second call (no crash this time) must remove the stale partial
-    # and complete the install.
+    # A killed process leaves its stage behind; the next fetch removes it
+    # (it holds the fetch lock, so the stage is no running fetch's).
+    partial.mkdir(parents=True)
+    (partial / "junk").write_text("x")
     result = fetch_reference("ensembl:human")
     assert result.cache_path is not None
     assert (organism_dir / "ensembl-111" / "meta.toml").exists()

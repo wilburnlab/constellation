@@ -10,7 +10,6 @@ cases.
 
 from __future__ import annotations
 
-import hashlib
 import tomllib
 from importlib import resources
 
@@ -108,7 +107,8 @@ def test_every_category_and_boundary_has_a_case(table):
 
 
 def test_priming_windows_match_their_expectations(table):
-    """The window strings and the expected fractions agree (the arithmetic only)."""
+    """The window strings and the expected fractions agree (the arithmetic only).
+    An empty window (a query ending at the contig's end) has no fraction."""
     comp = str.maketrans("ACGT", "TGCA")
     for p in table["priming"]:
         if p["strand"] == "+":
@@ -117,12 +117,54 @@ def test_priming_windows_match_their_expectations(table):
             window = p["genome_before_start"][-20:].translate(comp)[::-1]
         exp = p["expect"]
         assert len(window) == exp["window"], p["id"]
+        if len(window) == 0:
+            assert exp["a_fraction"] == "null" and exp["flag"] == "null", p["id"]
+            continue
         assert window.count("A") / len(window) == pytest.approx(
             exp["a_fraction"], abs=1e-6
         )
+        if len(window) < 20:
+            assert exp["flag"] == "null", p["id"]
+        else:
+            assert exp["flag"] == (window.count("A") / 20 > 0.6), p["id"]
 
 
-def test_the_table_has_an_identity():
-    """The classifier's identity is the table's SHA-256 (genome-frame.md §2.4)."""
-    digest = hashlib.sha256(TABLE.read_bytes()).hexdigest()
-    assert len(digest) == 64
+def test_the_priming_boundaries_have_cases(table):
+    windows = {p["expect"]["window"] for p in table["priming"]}
+    assert {0, 20} <= windows and any(0 < w < 20 for w in windows)
+
+
+def _admission_cases(table) -> list[dict]:
+    return [c for c in table["case"] if "ADM1" in c.get("rules", [])]
+
+
+def test_a_set_admission_threshold_has_its_boundary_cases(table):
+    """ADM1's gate before P3: a threshold still pending P0b says so; once it
+    is a number the table holds a case at exactly it (admitted), one just
+    below (refused, naming it) and one failing both thresholds."""
+    (adm,) = [r for r in table["rule"] if r["id"] == "ADM1"]
+    cases = _admission_cases(table)
+    field = {"min_identity": "identity", "min_aligned_fraction": "aligned_fraction"}
+    set_ = {}
+    for key, name in field.items():
+        value = adm[key]
+        if isinstance(value, str):
+            assert value.startswith("pending P0b"), key
+            continue
+        set_[name] = float(value)
+        at = [c for c in cases if c["query"].get(name) == value]
+        assert any(c["expect"]["category"] != "refused" for c in at), f"no admitted case at {key}"
+        below = [
+            c for c in cases
+            if isinstance(c["query"].get(name), (int, float)) and c["query"][name] < value
+            and c["expect"]["category"] == "refused"
+        ]
+        assert any(name in c["expect"]["reason"].split(",") for c in below), f"no refused case below {key}"
+    if len(set_) == 2:
+        assert any(
+            c["expect"].get("reason") == "identity,aligned_fraction" for c in cases
+        ), "no case failing both thresholds"
+    for c in cases:
+        if c["expect"]["category"] == "refused":
+            reasons = c["expect"]["reason"].split(",")
+            assert reasons == [r for r in ("identity", "aligned_fraction") if r in reasons], c["id"]

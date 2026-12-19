@@ -42,7 +42,7 @@
 # nothing else. For a query or transcript with blocks b0 < b1 < ... the junctions are
 # (b_i.end, b_{i+1}.start); "left" and "right" mean genomic order, never 5'/3'.
 
-version = 1
+version = 2
 vocabulary = "sqanti3-structural_category"
 
 [source]
@@ -114,8 +114,11 @@ id = "ADM1"
 applies = "every cluster"
 text = """
 No alignment: `no_hit`. A primary with identity below `min_identity` or aligned fraction
-below `min_aligned_fraction`: `refused`, with the failing threshold as the reason. Only an
-admitted primary is classified. The thresholds wait for P0b (genome-frame.md §9 question 8).
+below `min_aligned_fraction`: `refused`. A value equal to its threshold is admitted. The
+reason names every threshold that fails, in the order `identity`, `aligned_fraction`,
+joined by a comma. Only an admitted primary is classified. The thresholds wait for P0b
+(genome-frame.md §9 question 8); once one is set, the table must hold a case at exactly
+it (admitted), one just below (refused) and one failing both, before P3 is built.
 """
 source = "decision"
 min_identity = "pending P0b (proposed 0.90)"
@@ -332,8 +335,9 @@ text = """
 The window is the 20 genomic bases immediately past the query's 3' end in transcript sense:
 [end, end+20) on +, and the reverse complement of [start-20, start) on -. Clipped at the
 contig. `a_fraction_downstream` is A count / window length, and `downstream_window` is the
-window length. `internal_priming` is true when the window is 20 and A count / 20 > 0.6. It is
-null when the window is clipped. SQANTI3's filter applies the flag to every category but
+window length. A query ending exactly at the contig's end has a window of length 0: its
+`a_fraction_downstream` is null. `internal_priming` is true when the window is 20 and A
+count / 20 > 0.6. It is null when the window is clipped (length 0 included). SQANTI3's filter applies the flag to every category but
 multi-exon full-splice_match. The descriptor says so, and the column is computed for all.
 """
 source = "impl classifiers.transcriptsKnownSpliceSites (perc_A_downstream_TTS over window=20); impl filter/SQANTI3_MLfilter.R: intra_priming = perc_A_downstream_TTS > 60, except multi-exon FSM; docs Running-SQANTI3-filter: 'By default, transcripts containing more than 60% A's ... flagged'"
@@ -355,7 +359,7 @@ source = "decision (genome-frame.md §2.4 step 7)"
 [[departure]]
 id = "D1"
 kind = "iteration order"
-text = "Every tie SQANTI3 leaves to the order in which candidates are found is broken by a stated key: the rule's own measure, then the lowest transcript id (candidates) or gene id (genes)."
+text = "Every tie SQANTI3 leaves to the order in which candidates are found is broken by a stated key: the rule's own measure, then the lowest transcript id, then the lowest transcript feature id (candidates: a transcript id can repeat, a feature id cannot); for genes the lowest gene id, then the lowest gene key (genes without a gene id sort after those with one; the gene key is the gene's feature id, or an unresolved transcript's own, and is never missing). Ids are compared as strings, feature ids and gene keys as integers."
 sqanti3 = "the first candidate found in interval-tree order keeps its place"
 
 [[departure]]
@@ -391,7 +395,7 @@ sqanti3 = "returns the first mono-exon ISM found; for NIC by intron retention, t
 [[departure]]
 id = "D7"
 kind = "input"
-text = "Internal priming at a contig's end: the A fraction is over the clipped window's real length, and the flag is null."
+text = "Internal priming at a contig's end: the A fraction is over the clipped window's real length (null when that length is 0), and the flag is null."
 sqanti3 = "divides the A count by 20 whatever the window's length"
 
 [[departure]]
@@ -804,4 +808,12 @@ title = "Clipped at the contig's end: 15 nt, no flag"
 strand = "+"
 downstream = "AAAAAAAAAAAAACG"
 expect = { a_fraction = 0.866667, window = 15, flag = "null" }
+departures = ["D7"]
+
+[[priming]]
+id = "P05"
+title = "Ending exactly at the contig's end: no window, no fraction, no flag"
+strand = "+"
+downstream = ""
+expect = { a_fraction = "null", window = 0, flag = "null" }
 departures = ["D7"]

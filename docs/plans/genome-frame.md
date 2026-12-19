@@ -1,8 +1,8 @@
 # PR3b: the genome frame
 
-**Status:** detailed plan, revision 2 (2026-12-17), **approved by the PI as proposed the same day** (§9: questions 1–7, 9 and 10 as proposed; 8 deferred to P0b). **P0a done** (§10): the decision table, the relations' recall, the multi-part index pinned, and the page experiment designed. **G1 passed (2026-12-19):** the table approved, both open choices decided as SQANTI3 has them, and the categories' purpose stated (§2.4, §9). **P1 done (2026-12-19, §10.5):** the content digest, `derived/` and its three entries, the release lock, `import --install`. **P0b is next, on OSC** (PI, 2026-12-19: this machine is busy). **PR3b is split** (PI, 2026-12-19): the first PR holds P0a, G1 and P1 (this plan, the decision table, the references); later PRs hold P2–P3 (the `genome` and `genome_features` stages), then P4–P8.
+**Status:** detailed plan, revision 2 (2026-12-17), **approved by the PI as proposed the same day** (§9: questions 1–7, 9 and 10 as proposed; 8 deferred to P0b). **P0a done** (§10): the decision table, the relations' recall, the multi-part index pinned, and the page experiment designed. **G1 passed (2026-12-19):** the table approved, both open choices decided as SQANTI3 has them, and the categories' purpose stated (§2.4, §9). **P1 done (2026-12-19, §10.5):** the content digest, `derived/` and its three entries, the release lock, `import --install`. **Its review (Codex, 2026-12-19, PR #129) found five P1 and six P2 defects, all fixed (§10.6).** **P0b is next, on OSC** (PI, 2026-12-19: this machine is busy). **PR3b is split** (PI, 2026-12-19): the first PR holds P0a, G1 and P1 (this plan, the decision table, the references); later PRs hold P2–P3 (the `genome` and `genome_features` stages), then P4–P8.
 - Revision 1 was reviewed by Codex the same day. Its five P1 findings, nine P2 findings and five planning gaps are answered here, each in the section it changes, and listed in §12.
-- Nothing is built yet.
+- Built: P0a and P1 (§10, §10.5, §10.6). Not built: P2–P8.
 - Branch `feat/genome-frame` from `main` at `49b4e7d` (PR4 merged).
 - This is PR3b of [transcriptome-atlas.md](transcriptome-atlas.md) §8, which keeps the summary, the decisions and the status.
 - It also covers:
@@ -132,13 +132,18 @@ The tuple is pinned by `tests/test_em_graph.py:207`, and the EM's outputs by gol
 **The content digest.**
 - **Definition.** SHA-256 over each contig's name, length and sequence, in stored order. It identifies the sequence, not a file's formatting: a re-write with other row groups keeps it.
 - **Computed once, at import or fetch,** and written to `meta.toml` (`[sha256] genome_content`).
-- **Checked against a fast identity.** `derived/genome_fasta-*/record.json` keeps it beside the `input_identity` (path, size, mtime) of `genome/{contigs,sequences}.parquet`.
+- **Checked against a fast identity.** `derived/identities.json` keeps it beside the identity (path, size, mtime) of `genome/{contigs,sequences}.parquet` (§10.5).
   - A reader compares that identity before it trusts the digest.
   - A changed identity means the content is hashed again, under the release lock (below).
 
 **`derived/`.**
 - An install gains `<release>/derived/<name>-<key16>/`, each entry built by `core.stages.stamped_build`.
 - The key is in the name, since `stamped_build` refuses another key at the same path. A changed parameter makes a new entry beside the old one and removes nothing.
+- **An entry's files are recorded** (§10.6). Its `record.json` lists each file it was published with: SHA-256, size and mtime.
+  - Reuse checks size and mtime, and hashes a file in full when its identity changed.
+  - A missing, unexpected or altered file makes the entry damaged. It is refused, never reused, and never rebuilt in place.
+  - The FASTA is published only when the content digest computed from the written file, read through its `.fai`, is the genome's.
+  - The index is published only when minimap2 reports one part. The count is recorded, and an entry recording anything else is refused.
 
 | Entry | Holds | Key |
 |---|---|---|
@@ -147,22 +152,28 @@ The tuple is pinned by `tests/test_em_graph.py:207`, and the EM's outputs by gol
 | `intron_chains-<key>` | the annotation's transcripts as exon and intron chains (§2.5) | the annotation's SHA-256, the builder's version |
 
 **The release lock.**
-- `<organism>/.<release>.release.lock`, taken through `core.locks.file_lock`.
+- `<root>/.locks/<organism>/<release>.release.lock`, taken through `core.locks.file_lock` (§10.6). It lives outside the release and its organism's directory and is never removed, so a waiter and the next holder always share one lock.
   - **Shared** by every operation that reads the release's files: a derived build, a mapping, a page's FASTA read, the intron-chain build.
-  - **Exclusive** for `remove` and an import's replace.
+  - **Exclusive** for `remove` and a forced refresh's swap.
+  - **Once, at the operation's boundary.** What runs under it uses `derived`'s `*_locked` forms, which take nothing.
+- **The fetch lock** (`<root>/.locks/<organism>/<release>.fetch.lock`) and **the organism lock** (`<root>/.locks/<organism>.organism.lock`):
+  - every installer holds the organism lock shared;
+  - removing an organism whole takes it exclusive and lists the organism's releases only after that.
+- **A forced refresh** stages the new install and checks it whole first. Then, under the release lock exclusive, it renames the old install aside to `.<release>.retired-*`, renames the new one into place, and renames the old one back on failure. It removes the retired one after publication.
+- **Across processes** the guarantee is `fcntl`'s (Linux, WSL, macOS). Without `fcntl`, the lock is a readers–writer lock between the threads of one process and excludes no other process (`core.locks.CROSS_PROCESS`).
 - **Lifetime.** A shared holder keeps the lock for the whole operation, so a release cannot be removed or replaced under a mapping or a build.
 - **Browser reads** take it per request, never across requests. Each request checks the content digest (above), so a release replaced between two requests is noticed by the second.
-- **Order.** The fetch lock is taken before the release lock, never the reverse.
+- **Order.** Organism lock, then fetch lock, then release lock, never the reverse.
 
 **What reuses `derived/`.**
 - Only an installed reference reached by handle reuses it.
-- `map_to_genome` given a `GenomeReference` from an install, with flags equal to an entry's, reuses that entry.
+- `map_to_genome` given a `GenomeReference` from an install, with flags equal to an entry's, reuses that entry. The genome's content digest must be the install's, checked under the lock. `transcriptome align` takes the lock before it loads the genome and annotation and holds it until it returns, so all three come from one snapshot (§10.6).
 - Given anything else (a FASTA, an object in memory, a read-only root), it keeps today's output-local `genome.fa` / `genome.mmi`. A read-only root is detected by a failed lock or write and reported, not an error.
 - `map-atlas` takes only an installed reference.
 
 **`validate`, `summary`, `list_installed`.**
 - They report `derived/` apart from the four components.
-- `validate` checks each entry's `_SUCCESS` against its `record.json`, and lists unfinished builds (`.building-*`) without removing them.
+- `validate` checks each entry's `_SUCCESS` against its `record.json` and hashes every file it records. It lists unfinished builds (`.building-*`) without removing them.
 - `remove` is unchanged in what it deletes (the release directory, whole), and now takes the release lock exclusive.
 
 **`reference import --install DIR`.**
@@ -170,9 +181,14 @@ The tuple is pinned by `tests/test_em_graph.py:207`, and the EM's outputs by gol
 - **Checks.**
   - Each copied file's SHA-256 is checked against the source's.
   - Where `meta.toml` stores digests (protein, cDNA), the files are checked against those too.
+  - The copy must be whole before it is published (`reference.validate.validate_release`, deep, the same check as `reference validate`). That means:
+    - every component `[contents]` declares, with every file it needs;
+    - the genome loading, and the annotation's keys closing into it;
+    - no component declared absent present, or with a stored digest;
+    - more than metadata.
   - The content digest is computed and written.
 - **`derived/` is not copied:** it is rebuilt where it is used.
-- **The source is only read.** An existing release is refused. `--replace` is a covered action under the data-safety procedure; it takes the release lock exclusive, and P0b does not use it.
+- **The source is only read.** An existing release is refused. There is no `--replace` (§10.5): removing and then importing does the same, each step under the data-safety procedure.
 
 ### 2.2 The `genome` stage
 
@@ -290,20 +306,15 @@ When no installed release has the digest, the refusal says which reference to in
 
 **The procedure the table fills in.** It is fixed here, so the table cannot leave an order unstated.
 1. **Admission.** No alignment: `no_hit`. A primary with `identity` < 0.90 or `aligned_fraction` < 0.5: `refused`, with the reason. The thresholds are in the descriptor; their final values wait for P0b's distributions (§9 question 8).
-2. **Fusion first, as a property of the cluster.** It reads the primary and its supplementary segments. The table must decide every case Codex listed:
-   - mono-exon partners;
-   - two genes reached by one contiguous alignment;
-   - segments overlapping on the consensus;
-   - a short supplementary segment (a minimum length in the table);
-   - a supplementary segment in a repeat (one with a near-equal secondary of its own is not a partner).
-
-   A fusion's coordinates and end distances are its primary's.
+2. **Fusion, as SQANTI3 defines it** (open choice B, decided at G1, §9): one alignment reaching two or more non-overlapping genes (the table's NOVEL rules). It is reached only after FSM and ISM fail.
+   - Supplementary segments play no part in any category. They are reported in `n_supplementary` and `supplementary_genes`.
+   - *Superseded:* revision 2's outline here made fusion a property of the primary and its supplementary segments, and listed the cases that would need. The G1 decision withdrew it.
 3. **Candidates.** The primary's matching reference transcripts: same strand, at least one exonic base shared.
 4. **Each candidate gives one category.** The candidate's own category is computed against that candidate alone, by the table's multi-exon or mono-exon rules.
 5. **The cluster's category** is the best category among the candidates, by SQANTI3's documented precedence. The cluster's matched transcript is the winning category's best candidate, by:
    - most matched junctions;
    - then the smallest sum of end distances;
-   - then transcript id.
+   - then transcript id, then transcript feature id (the table's D1: a transcript id can repeat, a feature id cannot).
 
    Precedence comes before the tie-break.
 6. **No candidate.** Then, in order: `antisense` (an opposite-strand exon overlap); `genic_intron` (wholly within a reference intron of a gene on either strand); `intergenic` (no gene on either strand).
@@ -317,12 +328,13 @@ When no installed release has the digest, the refusal says which reference to in
 - **Intron retention** appears in SQANTI3 under both ISM and NIC. The table states the boundary: a retention in a consecutive sub-chain is ISM; otherwise NIC.
 - **Known splice sites from two genes:**
   - when the genes overlap: NIC against the candidate that wins;
-  - when they do not: fusion, if the segments warrant it; otherwise NNC against the winner, with the second gene named.
+  - when they do not: fusion, if one alignment reaches both (open choice B); otherwise NNC against the winner, with the second gene named.
 - **A cluster spanning overlapping genes** gives a candidate from each, and step 5 decides.
 - **Missing or partial annotation:**
-  - **Gene-like parents.** An exon whose parent is gene-like (gene, pseudogene, V/J/C segment, small-RNA gene) is a transcript of its own, and that parent is its gene.
-  - **No ancestor.** An exon with no gene-like ancestor gives `gene_id` null and `gene_status = unresolved`; it is still classified.
-  - **A gene with no `GeneID`** takes its feature id, marked.
+  - **Gene-like parents.** An exon whose parent is gene-like (gene, pseudogene, V/D/J/C segment, small-RNA gene) is a transcript of its own, and that parent is its gene.
+  - **No ancestor.** An exon with no gene-like ancestor gives `gene_id` null and `gene_status = unresolved`; it is still classified, as a gene of its own (`gene_key` is its feature id).
+  - **A gene with no `GeneID`** has `gene_id` null and `gene_status = feature_id`. It is grouped by `gene_key`, its feature id, an integer kept apart from any source id (§10.6).
+  - **Chains that are not one chain** are never candidates. These are exons on several contigs or strands, exons on another contig or strand than their transcript, a block or an intron of no length, and overlapping exons. `chain_status` names which, and only `ok` chains are classified against.
 - **Subcategories:** FSM's `reference_match` / `alternative_3end` / `alternative_5end` / `alternative_3end5end`, under SQANTI3's end tolerance, cited (50 nt in the paper, to be confirmed there).
 
 **Columns** (feature set `genome`):
@@ -347,14 +359,26 @@ When no installed release has the digest, the refusal says which reference to in
 - **Gene assignment:** the matched gene against the read vote's gene, which is independent of the genome.
 - **Category:**
   - **Hand-built cases**, including pairs differing in exactly one property: one donor shifted; one exon removed; strand flipped; an end moved across the tolerance.
-  - **Strand symmetry.** The whole fixture reverse-complemented, contigs, features and consensus alike, gives the same categories.
+  - **Strand symmetry.** The whole fixture reverse-complemented, contigs, features and consensus alike, gives the same categories, except where decision A keeps SQANTI3's dependence on genomic side. Terminal intron retention is ISM on one side and NIC on the other (cases C11 and C12). Those cases are expected to swap, and the test says so.
   - **Input-order invariance.** Features and alignments permuted give identical output.
-  - **A known-answer set from the reference itself**, on em_261116's reference in P8:
-    - a seeded sample of 5,000 RefSeq transcripts from `cdna.fna`, mapped and classified: each should be FSM `reference_match` against itself or a transcript with the same chain;
-    - each with its first or last exon removed: ISM `5prime_fragment` / `3prime_fragment`;
-    - each with an internal exon skipped: NIC where the skip joins known sites.
+  - **A known-answer set from the reference itself**, on em_261116's reference in P8. Its samples:
+    - a seeded sample of 5,000 RefSeq transcripts from `cdna.fna`, unmodified;
+    - each with its first or last exon removed;
+    - each with an internal exon skipped.
 
-    The confusion matrix is reported.
+    **The expected answer is computed against the whole annotation, not assumed from the edit.**
+    - A modified chain that equals another isoform's chain is FSM against that isoform. One that is a consecutive part of another isoform is ISM against it.
+    - A transcript of two exons with one removed is mono-exon, and follows the mono-exon rules.
+    - A skip is NIC only where the new junction joins sites known in the annotation; otherwise NNC.
+
+    The expected answers come from the table's rules applied to the edited chain, and are made independently of the classifier: the chain is known, so no alignment is involved.
+
+    **The report keeps three things apart:**
+    - **mapper failures:** the modified sequence's primary is not on its source locus, or does not reproduce the edited chain within the junction tolerance;
+    - **annotation ambiguity:** the expected answer is not unique (several isoforms tie on the rule's measure), counted and set aside;
+    - **classifier disagreement:** the mapping reproduced the chain, the answer was unique, and the classifier gave another.
+
+    The confusion matrix is of the last kind only.
   - **Hand review.** A seeded sample of 10 clusters per category and subcategory goes on a sheet (alignment, matched transcript, call, and a genome-browser link) for the PI, or someone they name, to review. Agreement is reported.
 - **The report** lists disagreements and refusals with their reasons.
 
@@ -884,13 +908,13 @@ A minimap2 release that changes any of these fails the test.
   - the three entries, `genome_fasta`, `minimap2_index` and `intron_chains`, each built by `stamped_build` under its key;
   - `list_derived` / `validate_derived`.
 - **In `handle.py`:**
-  - `release_lock`, at `<organism>/.<release>.release.lock`;
+  - `release_lock`, at `<organism>/.<release>.release.lock` (moved to `<root>/.locks/` by §10.6);
   - `remove_release` takes the fetch lock, then the release lock exclusive. With `wait=False` it raises `LockHeld`, and the CLI then says the release is in use and waits.
 - **`fetch.install_release_copy`** (`reference import --install DIR`). Every install of a genome records `[sha256] genome_content`.
 - **`map_to_genome(reference=...)`:** reuses the installed index under the release lock, held shared for the whole mapping. `transcriptome align --reference HANDLE` passes it.
 - **`thirdparty.minimap2`:** a minimum version (2.28; 2.31 tested) and `minimap2_identity()` (version and SHA-256 of the binary).
 - **`reference list / summary / validate`** report `derived/` apart from the install's own files.
-- **Tests:** `tests/test_reference_derived.py` (19).
+- **Tests:** `tests/test_reference_derived.py` (19); `tests/test_reference_lifetime.py` from the review (§10.6).
 
 **Where it differs from §2.1:**
 - **The fast identity is kept in `derived/identities.json`, not in the FASTA entry's `record.json`.**
@@ -910,6 +934,33 @@ A minimap2 release that changes any of these fails the test.
 | Multi-exon transcripts | 130,569 |
 | Genes resolved by GeneID | every transcript |
 | Orphan exons, mixed contigs or strands, overlapping exons | none |
+
+### 10.6 The review of P1 (Codex, 2026-12-19, PR #129)
+
+Codex's adversarial review of the PR found five P1 and six P2 defects in what P1 built. Each is fixed here, and each has a test in `tests/test_reference_lifetime.py` (or the table's tests) that fails on the reviewed head (`27737dd`) and passes on the fix. The check was run on a worktree of that commit.
+
+| Finding | Fix |
+|---|---|
+| **P1** A forced refresh removed the release under the fetch lock alone, before its replacement was staged | Stage, then check the stage whole (shallow), then swap under the release lock exclusive: the old install renamed aside, the new one in, the old one back on failure, the retired one removed after publication (`fetch.publish_release`). A failure while staging removes only the stage. |
+| **P1** Nested shared release locks deadlocked on the lock without `fcntl` | The lock is taken once, at each operation's boundary; `derived`'s `*_locked` forms take nothing. The fallback is a readers–writer lock with `flock`'s rules, so a nested shared take is safe on both. The guarantee across processes is stated: `fcntl`'s, or none (`core.locks.CROSS_PROCESS`). The fetch lock's fallback, a sentinel file, is gone; it uses the same lock. |
+| **P1** A damaged derived file was reused, and seeded an index under the genome's identity | `record.json` lists every file with SHA-256, size and mtime. Reuse checks size and mtime and hashes a changed file in full. A confirmed new identity is remembered in `identities.json`. A damaged entry is refused (`DerivedEntryDamaged`). `validate` hashes every file. The FASTA's digest is computed from the written file through its `.fai`. |
+| **P1** An import could publish an incomplete install | `reference.validate.validate_release`, one library check for `reference validate`, an import (deep) and a fetch's stage (shallow). A failed import publishes nothing and moves no pointer. |
+| **P1** A mapping could pair an in-memory genome with another install's index | `map_to_genome` checks the genome's digest (`derived.genome_reference_digest`, the same encoding) against the install's under the lock. `transcriptome align` takes the lock before loading genome and annotation and holds it to the end, and maps against the directory it loaded from. |
+| **P2** Removal deleted lock files a waiter might hold, and whole-organism removal listed releases before locking | Locks live in `<root>/.locks/` and are never removed. An organism lock is held shared by installers and exclusive by whole-organism removal, which lists the releases only once it holds it. A shared reader that waited out a removal gets `ReferenceNotInstalledError`. |
+| **P2** Intron chains took exon coordinates against their parent's contig and strand, and accepted touching exons | `chain_status` gains `parent_mismatch`, `empty_exon` and `touching_exons`, decided in a stated order. Only `ok` chains are classified against. |
+| **P2** Attributes were read by regex over JSON, and a transcript without `transcript_id` took its display name | Attributes are decoded as JSON. `transcript_id` comes from the attribute, else an `ID` a reader kept, else `feature:<id>`. `transcript_id_source` and `transcript_name` are kept apart. `gene_id` is a source id only (GeneID, or `gene_id`), never a feature id as text. `gene_key` (int64, never null) is the gene's feature id, or an unresolved transcript's own. `INTRON_CHAINS_VERSION` is 2. |
+| **P2** The one-part index was not recorded or enforced on reuse | minimap2's log is read for its parts at build (`minimap2_index_parts`). One is required and recorded, and the record is checked on reuse. A substituted two-part index is refused by its hash. |
+| **P2** The table's boundaries | IP1 / D7: a window of length 0 has no fraction (case P05). ADM1: a value equal to its threshold is admitted, and a refusal names every threshold that fails. A test now requires the boundary cases once P0b sets a threshold, the gate before P3. D1 ends on the transcript feature id and the gene key. The table is version 2. The SHA-256-length test is gone. |
+| **P2** The known-answer experiment assumed its answers | §2.4. The answers come from the table's rules applied to the edited chain against the whole annotation. Mapper failures, annotation ambiguity and classifier disagreement are reported apart. Strand symmetry excludes decision A's cases. |
+
+On the mouse install, read in place and nothing written, the chain builder after the fix:
+- 141,898 transcripts, every chain `ok`, in 7.4 s at 2.0 GB peak RSS (from 1.7 GB: JSON is decoded per transcript and gene);
+- 136,225 ids from `transcript_id` and 5,673 from the feature (pseudogenes, gene segments and others without one);
+- 2 `transcript_id`s that occur twice, which D1's feature-id tie-break now settles.
+
+Deliberately not done:
+- **The GFF reader still drops `ID` from `attributes_json`.** Keeping it would change every new install's feature table, and `write_gff3` writes the attributes back out. Without it, a transcript with no `transcript_id` is `feature:<id>`, which is unique within an install and says where it came from.
+- **A damaged entry is refused, not rebuilt.** Rebuilding would mean removing a directory that a reader under the same shared lock might hold open. The message names the directory to remove.
 
 ## 11. Risks
 

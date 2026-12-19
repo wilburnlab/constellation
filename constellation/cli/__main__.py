@@ -828,7 +828,8 @@ def _cache_integrity_warnings(root) -> list[str]:
 
     warnings: list[str] = []
     for organism_dir in sorted(root.iterdir()):
-        if not organism_dir.is_dir():
+        # ``.locks/`` holds the cache's locks, never an organism.
+        if not organism_dir.is_dir() or organism_dir.name.startswith("."):
             continue
         # Dangling current symlink?
         sym = organism_dir / CURRENT_SYMLINK
@@ -847,7 +848,10 @@ def _cache_integrity_warnings(root) -> list[str]:
             if name.endswith(".partial"):
                 warnings.append(f"leftover partial fetch: {entry}")
                 continue
-            if name.endswith(".lock"):
+            if name.startswith(".") and ".retired-" in name:
+                warnings.append(f"a replaced release not yet removed: {entry}")
+                continue
+            if name.endswith(".lock") or name.startswith("."):
                 continue
             if entry.is_dir() and not entry.is_symlink():
                 if not (entry / META_FILENAME).exists():
@@ -2890,6 +2894,16 @@ def _cmd_transcriptome_demultiplex(args: argparse.Namespace) -> int:
 
 
 def _cmd_transcriptome_align(args: argparse.Namespace) -> int:
+    """Mode A — align demuxed reads to a reference + count reads per gene
+    (:func:`_cmd_transcriptome_align_held`), with whatever it holds (an
+    installed reference's release lock) released when it returns."""
+    import contextlib
+
+    with contextlib.ExitStack() as held:
+        return _cmd_transcriptome_align_held(args, held)
+
+
+def _cmd_transcriptome_align_held(args: argparse.Namespace, held) -> int:
     """Mode A — align demuxed reads to a reference + count reads per gene.
 
     Three stages: align (minimap2 → sorted indexed BAM), decode_filter_overlap
@@ -3019,6 +3033,25 @@ def _cmd_transcriptome_align(args: argparse.Namespace) -> int:
 
     cb = StreamProgress() if args.progress else NullProgress()
 
+    # One snapshot of an installed reference: its release lock is taken
+    # (shared) before the genome and annotation are read and held until the
+    # command returns, so the install cannot be replaced or removed between
+    # loading them and mapping against its index (genome-frame.md §2.1).
+    if reference_handle is not None:
+        from constellation.sequencing.reference import derived as _derived
+        from constellation.sequencing.reference.handle import release_lock
+
+        try:
+            held.enter_context(release_lock(Path(reference), shared=True))
+        except OSError as exc:
+            if not _derived._read_only(exc):
+                raise
+            print(
+                f"note: cannot lock {reference} ({exc}); reading it unlocked",
+                file=sys.stderr,
+                flush=True,
+            )
+
     genome = load_genome_reference(genome_dir)
     annotation = load_annotation(annotation_dir)
     annotation.validate_against(genome)
@@ -3071,10 +3104,16 @@ def _cmd_transcriptome_align(args: argparse.Namespace) -> int:
         installed = None
         if reference_handle is not None:
             # An installed reference keeps its index in derived/, built once
-            # and reused by every mapping against it.
+            # and reused by every mapping against it: the install the genome
+            # was read from, by its directory, not resolved again.
+            from constellation.sequencing.reference.handle import parse_handle, read_meta_toml
             from constellation.sequencing.reference.installed import Reference
 
-            installed = Reference.open(reference_handle)
+            installed = Reference(
+                handle=parse_handle(reference_handle),
+                release_dir=Path(reference),
+                _meta=read_meta_toml(Path(reference)) or {},
+            )
         cb_path = map_to_genome(
             demux_dir,
             genome,
@@ -7565,129 +7604,32 @@ _REFERENCE_COMPONENTS = (
 
 
 def _declared_contents(root: "Path") -> "dict[str, bool] | None":
-    """The install's own ``[contents]`` block, or ``None`` when it has none
-    (a bare bundle directory, or a ``meta.toml`` from before the block,
-    whose contents ``read_meta_toml`` would only infer from the disk)."""
-    import tomllib
+    """The install's own ``[contents]`` block, or ``None`` when it has none."""
+    from constellation.sequencing.reference.validate import declared_contents
 
-    meta_path = root / "meta.toml"
-    if not meta_path.is_file():
-        return None
-    try:
-        raw = tomllib.loads(meta_path.read_text(encoding="utf-8"))
-    except (OSError, tomllib.TOMLDecodeError):
-        return None
-    contents = raw.get("contents")
-    return {k: bool(v) for k, v in contents.items()} if isinstance(contents, dict) else None
+    return declared_contents(root)
 
 
 def _cmd_reference_validate(args: argparse.Namespace) -> int:
-    """Check a reference bundle against what it says it holds.
-
-    An install's ``[contents]`` is the authority: a component declared there
-    must be present and sound — the genome loads and passes its invariants,
-    the annotation's foreign keys close into the genome, each stored FASTA
-    holds records and matches the sha256 recorded when it was installed — and
-    a component it declares absent must not be there. A declared component
-    that is missing or unreadable is a damaged install, not an absent one.
-    Without a ``[contents]`` block (a bare bundle directory, an install from
-    before the block) what is on disk is checked.
+    """Check a reference bundle against what it says it holds
+    (:func:`sequencing.reference.validate.validate_release`, deep): the
+    install's ``[contents]`` is the authority, every declared component must
+    be present and sound, none declared absent may be there, the genome's
+    content digest must be the recorded one, and every ``derived/`` entry's
+    files must be the ones it recorded.
     """
-    import hashlib
     import sys
     from pathlib import Path
 
-    from constellation.sequencing.reference.annotation_io import load_annotation
-    from constellation.sequencing.reference.handle import read_meta_toml
-    from constellation.sequencing.reference.io import load_genome_reference
+    from constellation.sequencing.reference.validate import validate_release
 
     root, _ = _resolve_reference_argument(args.ref_dir)
-    root = Path(root)
-    declared = _declared_contents(root)
-    recorded = (read_meta_toml(root) or {}).get("sha256", {})
-    failures: list[str] = []
-
-    def located(name: str, where: str) -> "Path | None":
-        if name == "genome":
-            if (root / "genome").is_dir():
-                return root / "genome"
-            return root if (root / "contigs.parquet").exists() else None
-        path = root / where
-        return path if path.exists() else None
-
-    genome = None
-    for name, key, where, digest_key in _REFERENCE_COMPONENTS:
-        path = located(name, where)
-        wanted = declared.get(key, False) if declared is not None else path is not None
-        if not wanted:
-            if path is not None:
-                failures.append(
-                    f"{name}: {path} is present but [contents] {key} = false"
-                )
-            else:
-                print(f"  {name}: not part of this install")
-            continue
-        if path is None:
-            failures.append(f"{name}: declared in [contents] but {root / where} is missing")
-            continue
-        try:
-            if name == "genome":
-                genome = load_genome_reference(path)
-                print(f"  genome: {genome.n_contigs} contigs ok")
-            elif name == "annotation":
-                annotation = load_annotation(path)
-                if genome is None:
-                    failures.append("annotation: no genome to check its foreign keys against")
-                    continue
-                annotation.validate_against(genome)
-                print(f"  annotation: {annotation.n_features} features, FK closure ok")
-            else:
-                n = _count_fasta_records(path)
-                if n == 0:
-                    failures.append(f"{name}: {path.name} holds no FASTA records")
-                    continue
-                want = recorded.get(digest_key)
-                if want is None:
-                    print(f"  {name}: {n:,} records (no stored digest to check; installed before 2026-12-01)")
-                    continue
-                h = hashlib.sha256()
-                with path.open("rb") as fh:
-                    for block in iter(lambda: fh.read(1 << 20), b""):
-                        h.update(block)
-                if h.hexdigest() != want:
-                    failures.append(f"{name}: {path.name} sha256 differs from the one recorded at install")
-                else:
-                    print(f"  {name}: {n:,} records, sha256 ok")
-        except Exception as exc:  # noqa: BLE001 — any load failure is damage, reported
-            failures.append(f"{name}: cannot be read ({type(exc).__name__}: {exc})")
-
-    if declared is None and genome is None and not any(
-        located(n, w) for n, _k, w, _d in _REFERENCE_COMPONENTS
-    ):
-        failures.append(f"nothing to validate at {root}")
-
-    # The genome's content digest and what is built from the install.
-    from constellation.sequencing.reference import derived
-
-    want_content = derived.recorded_genome_content(root)
-    if genome is not None and (root / "genome" / "contigs.parquet").is_file():
-        have = derived.genome_content_digest(root / "genome")
-        if want_content is None:
-            print("  genome content: no digest recorded (installed before 2026-12-19)")
-        elif have != want_content:
-            failures.append("genome: its content digest differs from the one recorded at install")
-        else:
-            print("  genome content digest ok")
-    d_failures, d_notes = derived.validate_derived(root)
-    failures.extend(d_failures)
-    for note in d_notes:
-        print(f"  {note}")
-    n_entries = sum(1 for e in derived.list_derived(root) if e.finished)
-    if n_entries:
-        print(f"  derived: {n_entries} entr{'y' if n_entries == 1 else 'ies'} ok")
-    for failure in failures:
+    check = validate_release(Path(root), deep=True)
+    for line in check.lines:
+        print(f"  {line}")
+    for failure in check.failures:
         print(f"  FAILED: {failure}", file=sys.stderr)
-    if failures:
+    if check.failures:
         return 1
     print("validation passed", flush=True)
     return 0

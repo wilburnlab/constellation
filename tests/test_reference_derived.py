@@ -184,7 +184,7 @@ def test_a_killed_build_is_listed_by_validate_and_left_in_place(cache, tmp_path,
         raise KeyboardInterrupt
 
     monkeypatch.setattr(derived, "_iter_contig_bytes", lambda *_a, **_k: dies())
-    monkeypatch.setattr(derived, "_content_digest_locked", lambda _r: "0" * 64)
+    monkeypatch.setattr(derived, "content_digest_locked", lambda _r: "0" * 64)
     with pytest.raises(KeyboardInterrupt):
         derived.genome_fasta(release)
     monkeypatch.undo()
@@ -263,7 +263,7 @@ def test_a_read_only_install_maps_with_an_output_local_index(cache, tmp_path, mo
     def refuses(*_a, **_k):
         raise derived.ReadOnlyReference(30, "read-only file system")
 
-    monkeypatch.setattr(derived, "minimap2_index", refuses)
+    monkeypatch.setattr(derived, "minimap2_index_locked", refuses)
     monkeypatch.setattr(align_map, "_map_streaming", lambda _d, mmi, **_k: mmi)
     mmi = align_map.map_to_genome(tmp_path, ref.load_genome(), output_dir=tmp_path / "o", threads=1, reference=ref)
     assert mmi == tmp_path / "o" / "genome.mmi"
@@ -275,8 +275,11 @@ def test_a_read_only_install_maps_with_an_output_local_index(cache, tmp_path, mo
 def test_intron_chains_follow_ref1(cache, tmp_path):
     _install(tmp_path)
     path = derived.intron_chains(Reference.open(HANDLE))
-    rows = {r["transcript_id"]: r for r in pq.read_table(path).to_pylist()}
+    table = pq.read_table(path)
+    rows = {r["transcript_id"]: r for r in table.to_pylist()}
+    by_name = {r["transcript_name"]: r for r in table.to_pylist()}
     a1 = rows["NM_1.1"]
+    assert a1["transcript_id_source"] == "transcript_id" and a1["transcript_name"] is not None
     assert (a1["exon_starts"], a1["exon_ends"]) == ([100, 1000, 1800], [300, 1200, 2000])
     assert (a1["start"], a1["end"], a1["n_exons"], a1["strand"]) == (100, 2000, 3, "+")
     assert (a1["gene_id"], a1["gene"], a1["gene_status"]) == ("11", "A", "gene_id")
@@ -285,16 +288,23 @@ def test_intron_chains_follow_ref1(cache, tmp_path):
     # Two levels up: miRNA -> primary_transcript -> gene; and the primary
     # transcript, a parent of exons too, is a transcript of its own.
     assert rows["MIR_1"]["gene_id"] == "22" and rows["MIR_1"]["strand"] == "-"
-    assert rows["rna-Bp"]["gene_id"] == "22"
+    assert by_name["rna-Bp"]["gene_id"] == "22"
+    # No transcript_id: an id from its feature, never its display name.
+    p = by_name["P"]
+    assert p["transcript_id"] == f"feature:{p['transcript_feature_id']}"
+    assert p["transcript_id_source"] == "feature_id"
     # A gene-like parent is a transcript and its own gene.
-    p = rows["P"]  # no transcript_id: its Name
     assert p["transcript_type"] == "pseudogene" and p["gene_feature_id"] == p["transcript_feature_id"]
-    # No GeneID: the gene's feature id, marked.
-    n = rows["rna-N"]
-    assert n["gene_status"] == "feature_id" and n["gene_id"] == str(n["gene_feature_id"])
-    # No gene-like ancestor: unresolved, still a transcript.
-    m = rows["rna-M"]
+    assert p["gene_key"] == p["transcript_feature_id"]
+    # No GeneID: no gene_id (a feature id is not one), grouped by its feature.
+    n = by_name["rna-N"]
+    assert n["gene_status"] == "feature_id" and n["gene_id"] is None
+    assert n["gene_key"] == n["gene_feature_id"]
+    # No gene-like ancestor: unresolved, still a transcript, a gene of its own.
+    m = by_name["rna-M"]
     assert m["gene_status"] == "unresolved" and m["gene_id"] is None and m["gene_feature_id"] is None
+    assert m["gene_key"] == m["transcript_feature_id"]
+    assert set(table["chain_status"].to_pylist()) == {"ok"}
     stats = stages.read_json(path.parent / "stats.json")
     assert stats["n_orphan_exons"] == 1 and stats["n_transcripts"] == 7
     # Rows are in genomic order.
