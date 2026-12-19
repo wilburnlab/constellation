@@ -1,6 +1,6 @@
 # PR3b: the genome frame
 
-**Status:** detailed plan, revision 2 (2026-12-17), **approved by the PI as proposed the same day** (§9: questions 1–7, 9 and 10 as proposed; 8 deferred to P0b). **P0a done** (§10): the decision table, the relations' recall, the multi-part index pinned, and the page experiment designed. **G1, the PI's approval of the table and its two open choices, is next.**
+**Status:** detailed plan, revision 2 (2026-12-17), **approved by the PI as proposed the same day** (§9: questions 1–7, 9 and 10 as proposed; 8 deferred to P0b). **P0a done** (§10): the decision table, the relations' recall, the multi-part index pinned, and the page experiment designed. **G1 passed (2026-12-19):** the table approved, both open choices decided as SQANTI3 has them, and the categories' purpose stated (§2.4, §9). **P1 is next.**
 - Revision 1 was reviewed by Codex the same day. Its five P1 findings, nine P2 findings and five planning gaps are answered here, each in the section it changes, and listed in §12.
 - Nothing is built yet.
 - Branch `feat/genome-frame` from `main` at `49b4e7d` (PR4 merged).
@@ -16,7 +16,7 @@
   - `reference import --install DIR`, to copy an install into the cache.
 - **The `genome` stage:** every consensus mapped to the genome with one whole-reference index, with its blocks and introns.
 - **The `genome_features` stage:**
-  - SQANTI-style categories, implemented natively from a versioned decision table;
+  - SQANTI3's structural categories, reproduced natively from a versioned decision table. They are a reproduction for compatibility, not Constellation's own classification of transcript structure (§2.4);
   - internal priming;
   - each cluster's locus membership;
   - the `same_locus` layer.
@@ -272,6 +272,12 @@ When no installed release has the digest, the refusal says which reference to in
 ### 2.4 Categories
 
 **SQANTI's categories, implemented natively; SQANTI3 is not installed or run** (PI, 2026-12-09).
+
+**What these categories are, and are not** (PI, 2026-12-19).
+- **The goal is to reproduce SQANTI3's classification.** A cluster gets the category SQANTI3 would give it, including where SQANTI3's rule is not what a biologically motivated rule would give (§10.1, open choice A). The labels then mean what they mean in the literature that uses them.
+- **They are not Constellation's own classification of transcript structure.** That is a separate design, not begun and not part of PR3b. It would have its own table and its own columns, and would not edit this one.
+- **The names say so.** The columns are `sqanti3_category` and `sqanti3_subcategory`, and the descriptor names the vocabulary (`sqanti3-structural_category`) and the table's SQANTI3 commit, so a later classification can take a name of its own without a rename.
+- **Departures stay few.** The table departs from SQANTI3 only where SQANTI3's answer depends on the order it finds candidates, where its code contradicts its own stated intent, or where Constellation's input differs (§10.1). Each departure records SQANTI3's answer.
 - **Sources.** Every rule cites the SQANTI3 definition it implements: the SQANTI3 paper (Pardo-Palacios et al., *Nature Methods*, 2024), the original SQANTI paper (Tardaguila et al., *Genome Research*, 2018), and the SQANTI3 documentation's isoform-classification page at a recorded commit.
 - **Where they are silent**, the table states a decision and marks it as one.
 
@@ -323,13 +329,14 @@ When no installed release has the digest, the refusal says which reference to in
 
 | Column | Meaning |
 |---|---|
-| `category`, `subcategory` | dictionary strings |
+| `sqanti3_category`, `sqanti3_subcategory` | dictionary strings, SQANTI3's values (`[output]` in the table) |
 | `gene_id`, `gene`, `gene_status`, `transcript_id` | the matched transcript's |
 | `n_junctions`, `n_known_junctions`, `n_novel_donors`, `n_novel_acceptors` | |
 | `diff_to_tss`, `diff_to_tts` | signed, in transcript sense |
 | `n_canonical`, `n_noncanonical` | introns by motif, counted as SQANTI3 counts them |
 | `contig`, `strand`, `start`, `end` | the primary's |
-| `fusion_genes` | null unless fusion |
+| `fusion_genes` | null unless `fusion` (one alignment across non-overlapping genes) |
+| `n_supplementary`, `supplementary_genes` | the primary's supplementary segments, and the genes whose exons they overlap on their own strand. They change no category (§10.1, open choice B) |
 | `n_candidates` | candidates considered at step 3 |
 | `__state`, `__reason` | as every feature set's |
 
@@ -460,7 +467,7 @@ As §8 has it:
   - `alignment_id` (`cluster_id << 8 | rank`);
   - blocks;
   - mismatch positions from `cs`;
-  - `cluster_id`, `n_reads`, `kind`, `category`, `subcategory`, `gene`, `identity` and `locus_status`.
+  - `cluster_id`, `n_reads`, `kind`, `sqanti3_category`, `sqanti3_subcategory`, `gene`, `identity` and `locus_status`.
 
   It is hybrid above its glyph limit.
 - **The renderer:**
@@ -751,6 +758,13 @@ Codex's assessment of each question is given with it.
 
 Revision 2 approved as proposed: the copy of the mouse install (1); `relations` in its own stage (2), built by `annotate --relations` (4); no written grouping stage (3); short `cs` under the digest guarantee (5); the matched transcripts' exons in a page by default (6); links as new tabs (7); mapping on OSC if the one-part index does not fit here (9); G1 before P3 (10). The `refused` thresholds (8) wait for P0b.
 
+### G1 (PI, 2026-12-19)
+
+- **The categories' purpose.** They reproduce SQANTI3's classification; they are not Constellation's own classification of transcript structure, which is a separate design for later (§2.4). The columns carry the `sqanti3_` prefix to keep the two apart.
+- **The decision table** (`constellation/data/isoform_categories.toml`) is approved, with its eight departures.
+- **Open choice A:** SQANTI3's behaviour. Terminal intron retention is ISM or NIC by genomic side (cases C11, C12, excluded from the strand-symmetry test).
+- **Open choice B:** SQANTI3's behaviour. `fusion` is one alignment across non-overlapping genes; supplementary segments are reported in `n_supplementary` and `supplementary_genes` and change no category. The atlas plan's §8 rule (fusion from supplementary segments) is withdrawn.
+
 ## 10. P0a's decision table and recall
 
 P0a's results (2026-12-17). The decision table and the relation recall go to the PI at G1; P3 starts after it.
@@ -789,7 +803,7 @@ P0a's results (2026-12-17). The decision table and the relation recall go to the
 - **Internal priming.** The filter's documentation says both "12 or more adenines" and "more than 60 %"; its code flags `> 60`, so 13 of 20 (cases P01, P02).
 - **ISM fragment names.** `categorize_incomplete_matches`' docstring calls a query "with less 5' exons" a 5′ fragment; its code names a fragment by the end of the reference it keeps (C08, C09, C33).
 
-**Open choices for the PI at G1:**
+**Open choices, decided at G1 (§9): both as SQANTI3 has them.**
 - **A. Terminal intron retention depends on genomic side.** The junction comparison anchors at the leftmost block on both strands.
   - A query whose rightmost block runs across a reference intron is ISM `intron_retention`; one whose leftmost block does is NIC `intron_retention` (C11, C12). So on a + gene a 3′-terminal retention is ISM and a 5′-terminal one NIC, and on a − gene the reverse.
   - *Proposed:* keep SQANTI3's behaviour, so the categories are SQANTI3's. The two cases pin it, and the strand-symmetry test excludes it.

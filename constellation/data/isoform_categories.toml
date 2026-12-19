@@ -1,10 +1,18 @@
 # Isoform categories: the decision table (PR3b P0a; docs/plans/genome-frame.md §2.4, §10).
 #
-# SQANTI's structural categories, implemented natively. SQANTI3 is never installed or run
+# SQANTI3's structural categories, implemented natively. SQANTI3 is never installed or run
 # (PI, 2026-12-09). This table is the classifier's specification: the classifier's
 # identity is this file's SHA-256 with the code's version, so a change here rebuilds the
-# atlas's `genome_features` stage. Its approval by the PI is gate G1, before any category
-# code is written.
+# atlas's `genome_features` stage. The PI approved it at gate G1 (2026-12-19).
+#
+# What this is, and is not (PI, 2026-12-19). The goal of this table is to reproduce
+# SQANTI3's classification: a cluster gets the category SQANTI3 would give it, quirks
+# included, so the labels mean what they mean in the literature. It is NOT Constellation's
+# own classification of transcript structure. Where SQANTI3's behaviour is not what a
+# biologically motivated rule would give (open choice A is one example), the table still
+# follows SQANTI3. A classification of Constellation's own is a separate design, not yet
+# begun; it would be a separate table and separately named columns, and would not edit
+# this one.
 #
 # Sources, each read at a recorded commit:
 #   docs  SQANTI3 documentation, `docs/SQANTI3_isoform_classification.md`,
@@ -27,7 +35,7 @@
 #   - It departs only where (a) the result depends on iteration order, (b) the code
 #     contradicts its own stated intent, or (c) Constellation's input differs from
 #     SQANTI3's. Each departure is listed under [[departure]] with SQANTI3's answer.
-#   - Two choices are left open for the PI at G1 ([[open]]).
+#   - Two choices were left open for the PI; both were decided at G1 ([[open]], `decided`).
 #
 # Coordinates: 0-based, half-open, on the genome's + strand. A query is the primary
 # alignment's exon blocks (genome-frame.md §2.2): an intron is an N operation and
@@ -392,7 +400,7 @@ kind = "input"
 text = "References come from the reference's annotation table (GFF3-derived), not a GTF: a transcript is every parent of exons, and its gene is its nearest gene-like ancestor."
 sqanti3 = "reads a GTF through gtfToGenePred; a transcript is a transcript_id with exons, and its gene is gene_id"
 
-# ─── Open choices for the PI (G1) ───────────────────────────────────────────────────────
+# ─── Open choices, decided at G1 ────────────────────────────────────────────────────────
 
 [[open]]
 id = "A"
@@ -400,6 +408,7 @@ question = "Terminal intron retention depends on genomic side (CMP1). Keep SQANT
 faithful = "A query whose rightmost block runs across a reference intron is incomplete-splice_match intron_retention. One whose leftmost block does is novel_in_catalog intron_retention. So on a + gene a 3'-terminal retention is ISM and a 5'-terminal one NIC, and on a - gene the reverse."
 symmetric = "Both are incomplete-splice_match intron_retention, when the remaining junctions are a consecutive run of the transcript's."
 proposed = "faithful, so the categories are SQANTI3's; the asymmetry is pinned by cases C11 and C12 and excluded from the strand-symmetry test"
+decided = "faithful (PI, 2026-12-19), since the goal is SQANTI3's categories"
 
 [[open]]
 id = "B"
@@ -407,6 +416,7 @@ question = "Chimeric alignments (supplementary segments). The atlas plan's §8 m
 faithful = "fusion only as SQANTI3 defines it: one alignment reaching two or more non-overlapping genes (NOVEL). Supplementary segments are reported in their own columns (`n_supplementary`, `supplementary_genes`: genes whose exons a supplementary segment overlaps on its own strand) and change no category."
 plan_s8 = "fusion also when primary and supplementary segments match two or more non-overlapping genes"
 proposed = "faithful, with the columns. The atlas plan's §8 rule is withdrawn. SQANTI3 handles chimeric fusions in a separate mode (--is_fusion) on pre-called fusion components."
+decided = "faithful, with the columns (PI, 2026-12-19); the atlas plan's §8 rule is withdrawn"
 
 # ─── The hand-built reference (contig c1, 20,000 nt) ────────────────────────────────────
 
