@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import gzip
 import hashlib
+import os
 import re
 import shutil
 import sys
@@ -1336,7 +1337,11 @@ def _write_into_cache(
     has_proteome: bool | None = None,
     has_cdna: bool | None = None,
 ) -> None:
-    """Atomic cache write: stage into ``.partial/`` then rename.
+    """Atomic cache write: stage into ``.partial/``, check the stage whole
+    (:func:`validate.validate_release`, shallow), then rename it into place
+    (:func:`publish_release`: with ``force``, swapped for the install there
+    under its release lock, the old one kept until the new one is published).
+    A failure removes only the stage; an install being replaced is untouched.
 
     When ``protein_fasta_src`` / ``cdna_fasta_src`` are provided
     (gunzipped files in scratch), copies them into the staged cache as
@@ -1352,22 +1357,106 @@ def _write_into_cache(
     if has_cdna is None:
         has_cdna = cdna_fasta_src is not None
 
-    # Force overwrite: remove the live dir first; the .partial atomic
-    # rename below replaces it cleanly.
-    if force and release_dir.exists():
-        shutil.rmtree(release_dir)
-
-    # Defensive: clean any leftover .partial from a prior crash.
+    if release_dir.exists() and not force:
+        raise FileExistsError(f"cache entry already exists: {release_dir}")
+    # Defensive: clean any leftover .partial from a prior crash (we hold the
+    # fetch lock, so it is no running fetch's).
     clean_partial(release_dir)
 
     stage = partial_dir(release_dir)
     stage.mkdir(parents=True, exist_ok=False)
+    try:
+        _stage_release(
+            stage,
+            genome=genome,
+            annotation=annotation,
+            handle=handle,
+            urls_meta=urls_meta,
+            sha256_map=sha256_map,
+            source_checksum_verified=source_checksum_verified,
+            resolved=resolved,
+            protein_fasta_src=protein_fasta_src,
+            cdna_fasta_src=cdna_fasta_src,
+            has_proteome=has_proteome,
+            has_cdna=has_cdna,
+        )
+        # The staged install must be whole before anything is replaced.
+        from constellation.sequencing.reference.validate import validate_release
 
+        check = validate_release(stage, deep=False, require_contents=True, check_derived=False)
+        if check.failures:
+            raise ValueError(
+                f"the staged install of {handle} is incomplete: " + "; ".join(check.failures)
+            )
+        publish_release(release_dir, replace=force)
+    except BaseException:
+        # Only the staging directory this call made is removed; an install
+        # being replaced is untouched until publish_release swaps it.
+        shutil.rmtree(stage, ignore_errors=True)
+        raise
+    _point_organism_at(release_dir, handle, has_genome=genome is not None)
+
+
+def publish_release(release_dir: Path, *, replace: bool) -> None:
+    """Rename the staged ``<release>.partial/`` into place.
+
+    With ``replace`` and an install already there, the swap happens under the
+    release lock held exclusive (the caller holds the fetch lock, which comes
+    first), so no reader (a derived build, a mapping, a page) has the old
+    install's files open across it: the old install is renamed aside to a
+    hidden ``.<release>.retired-<random>``, the stage renamed into place, and
+    the retired one removed only after the new one is published and the lock
+    released. A failure in between renames the old install back. Nothing is
+    replaced without ``replace`` (``FileExistsError``)."""
+    if not release_dir.exists():
+        promote_partial(release_dir)
+        return
+    if not replace:
+        raise FileExistsError(f"cache entry already exists: {release_dir}")
+    from constellation.sequencing.reference.handle import release_lock
+
+    retired = release_dir.with_name(f".{release_dir.name}.retired-{os.urandom(4).hex()}")
+    with release_lock(release_dir, shared=False):
+        os.rename(release_dir, retired)
+        try:
+            promote_partial(release_dir)
+        except BaseException:
+            os.rename(retired, release_dir)
+            raise
+    # Nothing names the retired install now: readers resolve the release by
+    # its own name, and any that held it held the lock we waited for.
+    shutil.rmtree(retired, ignore_errors=True)
+
+
+def _stage_release(
+    stage: Path,
+    *,
+    genome: GenomeReference | None,
+    annotation: Annotation | None,
+    handle: Handle,
+    urls_meta: dict[str, dict[str, Any]],
+    sha256_map: dict[str, str],
+    source_checksum_verified: bool,
+    resolved: _ResolvedSpec,
+    protein_fasta_src: Path | None,
+    cdna_fasta_src: Path | None,
+    has_proteome: bool,
+    has_cdna: bool,
+) -> None:
+    """Write an install's files and ``meta.toml`` into ``stage``."""
     if genome is not None:
         save_genome_reference(genome, stage / "genome")
     if annotation is not None:
         save_annotation(annotation, stage / "annotation")
     sha256_map = dict(sha256_map)
+    genome_content = None
+    if genome is not None:
+        # The genome's content digest (genome-frame.md §2.1): what derived
+        # files and a mapping's records name the genome by.
+        from constellation.sequencing.reference import derived
+
+        genome_content = derived.genome_content_digest(stage / "genome")
+        sha256_map[derived.GENOME_CONTENT_KEY] = genome_content
     if protein_fasta_src is not None:
         shutil.copy2(protein_fasta_src, stage / "protein.faa")
         # The digests above are of the downloads; these are of what is
@@ -1394,9 +1483,10 @@ def _write_into_cache(
         has_proteome=has_proteome,
         has_cdna=has_cdna,
     )
+    if genome_content is not None:
+        from constellation.sequencing.reference import derived
 
-    promote_partial(release_dir)
-    _point_organism_at(release_dir, handle, has_genome=genome is not None)
+        derived.seed_identities(stage, genome_content=genome_content)
 
 
 def _usable_fasta_records(path: Path) -> int:
@@ -1500,6 +1590,156 @@ def install_local_release(
             cdna_fasta_src=plain(cdna_fasta, "cdna.fna"),
         )
     return release_dir
+
+
+#: What ``install_release_copy`` leaves behind: what is built from an install
+#: is rebuilt where it is used, and lock and scratch files belong to the source.
+_COPY_SKIPPED_TOP = ("derived",)
+
+
+def _copy_verified(src: Path, dst: Path) -> str:
+    """Copy ``src`` to ``dst`` (mode and times kept, as ``copy2`` does),
+    hashing the source as it is read, then hash ``dst`` from disk; return the
+    digest, or raise when the two differ. The source is only read."""
+    import hashlib
+
+    h = hashlib.sha256()
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    with open(src, "rb") as fin, open(dst, "xb") as fout:
+        for block in iter(lambda: fin.read(1 << 22), b""):
+            h.update(block)
+            fout.write(block)
+        fout.flush()
+        os.fsync(fout.fileno())
+    shutil.copystat(src, dst)
+    want = h.hexdigest()
+    if _sha256_of(dst) != want:
+        raise OSError(f"copy of {src} to {dst} does not match its source")
+    return want
+
+
+def install_release_copy(source_dir: Path) -> tuple[Path, dict[str, Any]]:
+    """Copy an existing install into the reference cache, under its own handle.
+
+    ``source_dir`` is a release directory (its ``meta.toml`` names the
+    handle, accession and annotation release, which are kept). Under the
+    handle's fetch lock, every file but ``derived/`` is copied into
+    ``.partial/`` and checked: each copy's SHA-256 against its source's,
+    and the stored FASTAs against the digests ``meta.toml`` records. The
+    copy must then be a whole install (:func:`validate.validate_release`,
+    deep): every component its ``[contents]`` declares, with every file it
+    needs, the genome loading and the annotation closing into it, nothing
+    declared absent present, and more than metadata; otherwise nothing is
+    published and no pointer moves. The genome's content digest is computed
+    from the copy and recorded in the copy's ``meta.toml`` (the one file that
+    then differs from its source); a digest the source already records must
+    match. Then the copy is renamed
+    into place and the organism's ``current`` / default move by the install
+    rule. The source is only read. An installed release of that handle is
+    refused (``FileExistsError``).
+
+    Returns ``(release_dir, report)``, the report counting files and bytes.
+    """
+    from constellation.sequencing.reference import derived
+
+    source_dir = Path(source_dir).expanduser().resolve()
+    meta = ref_handle.read_meta_toml(source_dir)
+    if meta is None or not meta.get("handle"):
+        raise ValueError(f"{source_dir} is not a reference install (no meta.toml with a handle)")
+    handle = ref_handle.parse_handle(str(meta["handle"]))
+    if not handle.is_qualified():
+        raise ValueError(f"{source_dir}/meta.toml names an unqualified handle {meta['handle']!r}")
+    if source_dir.name != handle.release_slug():
+        raise ValueError(
+            f"{source_dir} is named {source_dir.name!r} but its meta.toml names release "
+            f"{handle.release_slug()!r}"
+        )
+    release_dir = ref_handle.cache_root() / handle.organism / handle.release_slug()
+    if release_dir.resolve() == source_dir:
+        raise ValueError(f"{source_dir} is already the cache's install of {handle}")
+    release_dir.parent.mkdir(parents=True, exist_ok=True)
+    report: dict[str, Any] = {"handle": str(handle), "n_files": 0, "n_bytes": 0, "skipped": []}
+    with acquire_fetch_lock(handle):
+        if release_dir.exists():
+            raise FileExistsError(f"cache entry already exists: {release_dir}")
+        clean_partial(release_dir)
+        stage = partial_dir(release_dir)
+        stage.mkdir(parents=True)
+        try:
+            copied: dict[str, str] = {}
+            for src in sorted(source_dir.rglob("*")):
+                rel = src.relative_to(source_dir)
+                if rel.parts[0] in _COPY_SKIPPED_TOP:
+                    if len(rel.parts) == 1:
+                        report["skipped"].append(rel.as_posix())
+                    continue
+                if src.is_symlink():
+                    raise ValueError(f"{src}: the install holds a link, which is not copied")
+                if src.is_dir():
+                    (stage / rel).mkdir(parents=True, exist_ok=True)
+                    continue
+                copied[rel.as_posix()] = _copy_verified(src, stage / rel)
+                report["n_files"] += 1
+                report["n_bytes"] += src.stat().st_size
+            recorded = meta.get("sha256") or {}
+            for name, key in (("protein.faa", "stored_protein_faa"), ("cdna.fna", "stored_cdna_fna")):
+                if name in copied and recorded.get(key) and copied[name] != recorded[key]:
+                    raise ValueError(
+                        f"{source_dir / name} does not match the digest its meta.toml records ({key})"
+                    )
+            # The copy must be a whole install: every component [contents]
+            # declares present and sound (the genome loads, the annotation's
+            # keys close into it, each stored FASTA holds records and matches
+            # its recorded digest), none it declares absent there, and not
+            # metadata alone. Checked deep, before anything is published.
+            from constellation.sequencing.reference.validate import validate_release
+
+            check = validate_release(stage, deep=True, require_contents=True, check_derived=False)
+            # A digest the source does not record is not a failure here: it
+            # is recorded below, from the copy.
+            if check.failures:
+                raise ValueError(
+                    f"{source_dir} is not a whole install of {handle}: " + "; ".join(check.failures)
+                )
+            genome_content = check.genome_content
+            if genome_content is not None:
+                had = recorded.get(derived.GENOME_CONTENT_KEY)
+                if had is None:
+                    _add_sha256_entry(stage / "meta.toml", derived.GENOME_CONTENT_KEY, genome_content)
+                derived.seed_identities(stage, genome_content=genome_content)
+            report["genome_content"] = genome_content
+            promote_partial(release_dir)
+        except BaseException:
+            # Only the staging directory this call made is removed.
+            shutil.rmtree(stage, ignore_errors=True)
+            raise
+        contents = (ref_handle.read_meta_toml(release_dir) or {}).get("contents") or {}
+        _point_organism_at(release_dir, handle, has_genome=bool(contents.get("has_genome", True)))
+    return release_dir, report
+
+
+def _add_sha256_entry(meta_path: Path, key: str, value: str) -> None:
+    """Add ``key = "value"`` to a ``meta.toml``'s ``[sha256]`` table (made if
+    missing), as text, so nothing else in the file changes; checked by parsing
+    the result."""
+    import tomllib
+
+    text = meta_path.read_text(encoding="utf-8")
+    line = f'{key} = "{value}"\n'
+    lines = text.splitlines(keepends=True)
+    try:
+        at = next(i for i, ln in enumerate(lines) if ln.strip() == "[sha256]")
+    except StopIteration:
+        new = text.rstrip("\n") + "\n\n[sha256]\n" + line
+    else:
+        lines.insert(at + 1, line)
+        new = "".join(lines)
+    parsed = tomllib.loads(new)
+    if parsed.get("sha256", {}).get(key) != value:
+        raise ValueError(f"could not record {key} in {meta_path}")
+    tmp = meta_path.with_name(meta_path.name + ".tmp")
+    tmp.write_text(new, encoding="utf-8")
+    os.replace(tmp, meta_path)
 
 
 def _point_organism_at(release_dir: Path, handle: Handle, *, has_genome: bool) -> None:
