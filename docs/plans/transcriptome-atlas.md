@@ -535,8 +535,10 @@ Taken out (PI, 2026-12-11): SignalP 6, DeepTMHMM and IUPred3. §7's licensed-too
 
 ### PR3b Genome frame
 
+The detailed plan is [genome-frame.md](genome-frame.md) (revision 2, 2026-12-17, after Codex's review of revision 1; for the PI's approval). It also covers the genome-frame constellation pages and the links between a cluster and its locus. It changes what follows in five places, each a question for the PI there: `relations` in a stage of its own; no written grouping stage (Explore v2 computes groupings, and P8 scores them); the short `cs` tag under a content-digest guarantee; **no split index** (a multi-part index changes which alignments are primary, so the gate below is withdrawn); and `same_locus` by exon overlap alone (a shared intron implies one), with each cluster's locus membership written as columns.
+
 **The `genome` stage: consensus → genome.**
-- **Alignment.** minimap2 `-ax splice -uf --cs=long --secondary=yes -N 5` (the consensus is in transcript sense). Supplementary alignments are kept, for fusion calls.
+- **Alignment.** minimap2 `-ax splice -uf --cs=long --secondary=yes -N 5` (the consensus is in transcript sense). Supplementary alignments are kept, for fusion calls. *Superseded by genome-frame.md: short `cs`; supplementary segments are reported in columns and make no fusion call (G1, PI, 2026-12-19).*
 - **Index.** Built once per reference, minimap2 version and parameters, under the reference install's `derived/` through `stamped_build`.
 - **Contents.**
   - `alignments.parquet`: cluster, rank, contig, strand, start, end, CIGAR, `cs`, MAPQ, `n_match`, identity, primary or secondary or supplementary.
@@ -548,7 +550,7 @@ Taken out (PI, 2026-12-11): SignalP 6, DeepTMHMM and IUPred3. §7's licensed-too
   - Under a multi-part index MAPQ is written null, the stage records its part count, and nothing downstream reads MAPQ.
 
 **The `genome_features` stage:**
-- **Categories: SQANTI's, implemented natively; SQANTI3 is not installed or run (PI, 2026-12-09).** Each rule below cites the SQANTI3 definition it implements, from its published documentation and paper. A deliberate deviation is listed with its reason. Each category and each boundary between two categories has a hand-built case with the expected answer written by hand. On real data the check is internal: a FSM or ISM call's reference gene against the read vote's gene, which is independent of the genome.
+- **Categories: SQANTI's, implemented natively; SQANTI3 is not installed or run (PI, 2026-12-09).** *They reproduce SQANTI3's classification and are not Constellation's own classification of transcript structure, which is a later, separate design (PI, 2026-12-19; genome-frame.md §2.4). Where the rules below differ from genome-frame.md's decision table, the table holds.* Each rule below cites the SQANTI3 definition it implements, from its published documentation and paper. A deliberate deviation is listed with its reason. Each category and each boundary between two categories has a hand-built case with the expected answer written by hand. On real data the check is internal: a FSM or ISM call's reference gene against the read vote's gene, which is independent of the genome.
 - **The rules, written out in P0 before code:**
   - **Inputs.** The primary alignment. A cluster without one is `no_hit`, and one whose primary is below a stated identity is `refused`.
   - **Matching.** Reference transcripts on the same strand overlapping the alignment by at least one exon base. Antisense is an opposite-strand overlap with no same-strand one.

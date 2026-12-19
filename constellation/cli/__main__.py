@@ -3068,6 +3068,13 @@ def _cmd_transcriptome_align(args: argparse.Namespace) -> int:
     if args.resume and bam_success.exists() and aligned_bam.exists():
         cb_path = aligned_bam
     else:
+        installed = None
+        if reference_handle is not None:
+            # An installed reference keeps its index in derived/, built once
+            # and reused by every mapping against it.
+            from constellation.sequencing.reference.installed import Reference
+
+            installed = Reference.open(reference_handle)
         cb_path = map_to_genome(
             demux_dir,
             genome,
@@ -3075,6 +3082,7 @@ def _cmd_transcriptome_align(args: argparse.Namespace) -> int:
             threads=args.threads,
             minimap2_args=minimap2_resolved_args,
             progress_cb=cb,
+            reference=installed,
         )
         bam_success.parent.mkdir(parents=True, exist_ok=True)
         bam_success.write_bytes(b"")
@@ -5424,6 +5432,19 @@ def _build_reference_parser(subs) -> None:
             "'pichia_pastoris@local_import-20260516'"
         ),
     )
+    p_imp.add_argument(
+        "--install",
+        default=None,
+        metavar="DIR",
+        help=(
+            "copy an existing install (a release directory with its meta.toml, "
+            "e.g. one under another reference root) into the cache under its own "
+            "handle: every file is checked against its source, the genome's "
+            "content digest is recorded, derived/ is not copied, and the source "
+            "is only read. Refused when that release is already installed. Not "
+            "combined with the file options."
+        ),
+    )
     p_imp.set_defaults(func=_cmd_reference_import)
 
     p_fetch = ref_subs.add_parser(
@@ -6354,6 +6375,8 @@ def _cmd_reference_import(args: argparse.Namespace) -> int:
     from constellation.sequencing.reference.handle import parse_handle
     from constellation.sequencing.reference.io import save_genome_reference
 
+    if getattr(args, "install", None):
+        return _reference_import_install(args)
     if not args.to_cache and not args.output_dir:
         print(
             "error: reference import requires either --output-dir or --to-cache",
@@ -6461,6 +6484,48 @@ def _cmd_reference_import(args: argparse.Namespace) -> int:
     if handle is not None:
         destinations.append(f"cache:{handle}")
     print(f"imported {', '.join(parts)} → {', '.join(destinations)}", flush=True)
+    return 0
+
+
+def _reference_import_install(args: argparse.Namespace) -> int:
+    """``reference import --install DIR``: copy an install into the cache."""
+    import sys
+    from pathlib import Path
+
+    from constellation.sequencing.reference.fetch import install_release_copy
+    from constellation.sequencing.reference.handle import format_size
+
+    others = [flag for flag, value in (
+        ("--fasta", args.fasta), ("--gff3", args.gff3), ("--protein", args.protein),
+        ("--cdna", args.cdna), ("--output-dir", args.output_dir), ("--handle", args.handle),
+    ) if value]
+    if others:
+        print(
+            f"error: --install copies an install as it is; it takes none of {', '.join(others)}",
+            file=sys.stderr,
+        )
+        return 2
+    source = Path(args.install).expanduser()
+    if not source.is_dir():
+        print(f"error: --install {source}: no such directory", file=sys.stderr)
+        return 2
+    try:
+        release_dir, report = install_release_copy(source)
+    except FileExistsError as exc:
+        print(f"error: {exc}; nothing was copied", file=sys.stderr)
+        return 1
+    except ValueError as exc:
+        print(f"error: {exc}; nothing was installed", file=sys.stderr)
+        return 2
+    print(
+        f"installed {report['handle']} from {source.resolve()} → {release_dir}: "
+        f"{report['n_files']} files, {format_size(report['n_bytes'])}, each checked against its source",
+        flush=True,
+    )
+    if report.get("genome_content"):
+        print(f"  genome content digest {report['genome_content']}")
+    if report["skipped"]:
+        print(f"  not copied: {', '.join(report['skipped'])} (rebuilt where it is used)")
     return 0
 
 
@@ -6931,6 +6996,8 @@ def _cmd_reference_list(_args: argparse.Namespace) -> int:
         marker = "*" if entry.is_default(defaults) else " "
         fetched = (entry.fetched_at or "")[:10]
         size = format_size(entry.size_bytes or 0)
+        if entry.derived_bytes:
+            size += f" (+{format_size(entry.derived_bytes)} derived)"
         rows.append(
             (
                 entry.handle,
@@ -7343,8 +7410,20 @@ def _cmd_reference_remove(args: argparse.Namespace) -> int:
             print(f"would remove organism dir {handle.organism} (last release)")
         return 0
 
+    from constellation.core.locks import LockHeld
+
     try:
-        removed = remove_release(handle)
+        try:
+            removed = remove_release(handle, wait=False)
+        except LockHeld:
+            # Something reads the release (a mapping, an index build, a
+            # browser request): wait for it rather than remove under it.
+            print(
+                f"{handle} is in use by another process; waiting for it to finish",
+                file=sys.stderr,
+                flush=True,
+            )
+            removed = remove_release(handle)
     except ReferenceNotInstalledError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
@@ -7454,7 +7533,25 @@ def _cmd_reference_summary(args: argparse.Namespace) -> int:
             print("  → TranscriptReference.from_annotation is viable")
     elif genome_declared:
         print("Annotation: (none — only genome was imported/fetched)")
+    _print_derived_summary(root)
     return 1 if damaged else 0
+
+
+def _print_derived_summary(root: "Path") -> None:
+    """``derived/``, reported apart from the install's own components."""
+    from constellation.sequencing.reference import derived
+    from constellation.sequencing.reference.handle import format_size
+
+    recorded = derived.recorded_genome_content(root)
+    if recorded:
+        print(f"genome content digest: {recorded}")
+    entries = derived.list_derived(root)
+    if not entries:
+        return
+    print(f"derived/ ({format_size(derived.derived_bytes(root))}, built from the install):")
+    for entry in entries:
+        state = "ok" if entry.finished else (entry.problem or "unfinished build")
+        print(f"  {entry.path.name}: {format_size(entry.size_bytes)}, {state}")
 
 
 #: What an install can hold: its ``[contents]`` key, where it lives, and
@@ -7568,6 +7665,26 @@ def _cmd_reference_validate(args: argparse.Namespace) -> int:
         located(n, w) for n, _k, w, _d in _REFERENCE_COMPONENTS
     ):
         failures.append(f"nothing to validate at {root}")
+
+    # The genome's content digest and what is built from the install.
+    from constellation.sequencing.reference import derived
+
+    want_content = derived.recorded_genome_content(root)
+    if genome is not None and (root / "genome" / "contigs.parquet").is_file():
+        have = derived.genome_content_digest(root / "genome")
+        if want_content is None:
+            print("  genome content: no digest recorded (installed before 2026-12-19)")
+        elif have != want_content:
+            failures.append("genome: its content digest differs from the one recorded at install")
+        else:
+            print("  genome content digest ok")
+    d_failures, d_notes = derived.validate_derived(root)
+    failures.extend(d_failures)
+    for note in d_notes:
+        print(f"  {note}")
+    n_entries = sum(1 for e in derived.list_derived(root) if e.finished)
+    if n_entries:
+        print(f"  derived: {n_entries} entr{'y' if n_entries == 1 else 'ies'} ok")
     for failure in failures:
         print(f"  FAILED: {failure}", file=sys.stderr)
     if failures:
