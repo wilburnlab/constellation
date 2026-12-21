@@ -159,10 +159,20 @@ def snip(
 def _weights(y: torch.Tensor, valid: torch.Tensor | None, weights: torch.Tensor | None) -> tuple[torch.Tensor, torch.Tensor]:
     """``(ok, w)``: validity and float64 weights, zero where a sample is invalid."""
     ok = _ok(y, valid)
-    w = torch.ones(y.shape, dtype=torch.float64) if weights is None else weights.to(torch.float64).expand(y.shape)
+    if weights is None:
+        w = torch.ones(y.shape, dtype=torch.float64, device=y.device)
+    else:
+        w = weights.to(dtype=torch.float64, device=y.device).expand(y.shape)
     if bool((w < 0).any()):
         raise ValueError("weights must be non-negative")
     return ok, torch.where(ok, w, torch.zeros_like(w))
+
+
+def _as_output(base: torch.Tensor, ok: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    """NaN where a sample is invalid, on ``y``'s device, in its float dtype."""
+    base = base.to(ok.device)
+    out = torch.where(ok, base, torch.full_like(base, float("nan")))
+    return out.to(y.dtype if y.is_floating_point() else torch.float64)
 
 
 def polynomial(
@@ -177,22 +187,23 @@ def polynomial(
     over its valid samples. ``weights`` (default 1; a ``baseline_anchors``
     mask for a region-based baseline) weigh the samples. NaN where a sample
     is invalid and for a row with no more weighted samples than
-    coefficients."""
+    coefficients. (Not exported at ``core.signal``'s top, where the name
+    would read as something other than a baseline.)"""
     if degree < 0:
         raise ValueError(f"degree must be non-negative, not {degree}")
     shape = tuple(y.shape)
     n = shape[-1]
     ok, w = _weights(y, valid, weights)
-    yy = torch.where(ok, y.to(torch.float64), torch.zeros(shape, dtype=torch.float64)).reshape(-1, n)
+    yy = torch.where(ok, y.to(torch.float64), torch.zeros_like(w)).reshape(-1, n)
     w = w.reshape(-1, n)
-    u = torch.linspace(-1.0, 1.0, n, dtype=torch.float64)
-    vander = u.unsqueeze(-1) ** torch.arange(degree + 1, dtype=torch.float64)  # [N, P]
+    u = torch.linspace(-1.0, 1.0, n, dtype=torch.float64, device=y.device)
+    vander = u.unsqueeze(-1) ** torch.arange(degree + 1, dtype=torch.float64, device=y.device)  # [N, P]
     sw = w.sqrt()
     coef = torch.linalg.lstsq(sw.unsqueeze(-1) * vander, (sw * yy).unsqueeze(-1)).solution  # [R, P, 1]
     base = (vander @ coef).squeeze(-1)
     enough = ((w > 0).sum(-1) > degree + 1).unsqueeze(-1)
-    base = torch.where(enough, base, torch.full_like(base, float("nan"))).reshape(shape)
-    return torch.where(ok, base, torch.full_like(base, float("nan"))).to(y.dtype if y.is_floating_point() else torch.float64)
+    base = torch.where(enough, base, torch.full_like(base, float("nan")))
+    return _as_output(base.reshape(shape), ok, y)
 
 
 def _dtd_bands(n: int) -> torch.Tensor:
@@ -210,18 +221,19 @@ def _dtd_bands(n: int) -> torch.Tensor:
     return bands
 
 
-def _penalized_solve(lam_bands, w, y):
-    """``z`` solving ``(diag(w) + λ DᵀD) z = w·y`` for one row (numpy in and
-    out, the LAPACK boundary); None where the system is singular (fewer
-    than two weighted samples)."""
-    from scipy.linalg import LinAlgError, solveh_banded
+def _penalized_solve(lam_bands: torch.Tensor, w: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    """``z [N]`` solving ``(diag(w) + λ DᵀD) z = w·y`` for one row on the CPU.
 
-    ab = lam_bands.copy()
+    Torch has no banded solver, so this is the one crossing to numpy, for
+    LAPACK's banded Cholesky (``scipy.linalg.solveh_banded``). The caller
+    makes sure at least two samples are weighted, which makes the system
+    positive definite."""
+    from scipy.linalg import solveh_banded
+
+    ab = lam_bands.clone()
     ab[0] += w
-    try:
-        return solveh_banded(ab, w * y, lower=True, check_finite=False)
-    except (LinAlgError, ValueError):
-        return None
+    z = solveh_banded(ab.numpy(), (w * y).numpy(), lower=True, check_finite=False)
+    return torch.from_numpy(z)
 
 
 def whittaker(
@@ -239,23 +251,23 @@ def whittaker(
     ``z`` running through the regions' gaps as a discrete natural cubic
     spline and averaging the noise inside them (a larger ``lam``, a
     stiffer curve). NaN where a sample is invalid, and for a row of under
-    three samples or under two weighted ones."""
+    three samples or under two weighted ones (where a straight line through
+    them is not determined). Solved on the CPU (``_penalized_solve``) and
+    returned on ``y``'s device."""
     if not lam > 0:
         raise ValueError(f"lam must be positive, not {lam}")
     shape = tuple(y.shape)
     n = shape[-1]
     ok, w = _weights(y, valid, weights)
-    out = torch.full(shape, float("nan"), dtype=torch.float64).reshape(-1, n)
+    yy = torch.where(ok, y.to(torch.float64), torch.zeros_like(w)).reshape(-1, n).cpu()
+    ww = w.reshape(-1, n).cpu()
+    out = torch.full(yy.shape, float("nan"), dtype=torch.float64)
     if n >= 3:
-        yy = torch.where(ok, y.to(torch.float64), torch.zeros(shape, dtype=torch.float64)).reshape(-1, n).numpy()
-        ww = w.reshape(-1, n).numpy()
-        lam_bands = (lam * _dtd_bands(n)).numpy()
+        lam_bands = lam * _dtd_bands(n)
         for r in range(out.shape[0]):
-            z = _penalized_solve(lam_bands, ww[r], yy[r])
-            if z is not None:
-                out[r] = torch.from_numpy(z)
-    out = out.reshape(shape)
-    return torch.where(ok, out, torch.full_like(out, float("nan"))).to(y.dtype if y.is_floating_point() else torch.float64)
+            if int((ww[r] > 0).sum()) >= 2:
+                out[r] = _penalized_solve(lam_bands, ww[r], yy[r])
+    return _as_output(out.reshape(shape), ok, y)
 
 
 def arpls(
@@ -263,7 +275,7 @@ def arpls(
     lam: float = 1e5,
     *,
     valid: torch.Tensor | None = None,
-    tol: float = 0.05,
+    tol: float = 1e-3,
     max_iter: int = 50,
 ) -> torch.Tensor:
     """``[..., N]``: each row's arPLS baseline (Baek et al. 2015).
@@ -273,55 +285,59 @@ def arpls(
     are replaced by the logistic ``w = 1 / (1 + exp(2 (d − (2s − m)) / s))``
     of it, ``m`` and ``s`` the mean and standard deviation of the row's
     negative residuals (which are baseline noise): a point well above the
-    curve (a peak) loses its weight, noise about it keeps it. The fit
-    stops when the weights change by under ``tol`` (relative L2), when a
-    row has fewer than two negative residuals, or after ``max_iter``
-    fits, and gives the last ``z`` (Baek's Algorithm 1).
+    curve (a peak) loses its weight, noise about it keeps it. The fit is
+    repeated until the weights change by under ``tol`` (relative L2),
+    a row has fewer than two negative residuals, or ``max_iter`` fits, and
+    the last ``z`` is returned (Baek's Algorithm 1).
+
+    The first fit, with every weight 1, is never the answer: in a sparse
+    spectrum the first reweighting changes few weights, and a loose ``tol``
+    used to stop there, returning a smooth of the whole spectrum that
+    absorbed most of each peak. At least one reweighted fit is made, and
+    ``tol`` defaults to 1e-3 (pybaselines' default; 0.05, this function's
+    first default, stopped early on sparse NMR spectra).
 
     ``lam`` sets the stiffness: the curve bends over about ``lam ** 0.25``
     samples, so it should be several times a line's width there. Too soft
     a curve rides up the Lorentzian tails of a tall line; for NMR spectra of
     4–64k points ``lam`` of 1e5–1e10 is typical. NaN where a sample is
-    invalid, and for a row of under three valid samples."""
-    import numpy as np
-
+    invalid, and for a row of under three valid samples. Solved on the CPU
+    and returned on ``y``'s device."""
     if not lam > 0:
         raise ValueError(f"lam must be positive, not {lam}")
     shape = tuple(y.shape)
     n = shape[-1]
     ok = _ok(y, valid)
-    out = torch.full(shape, float("nan"), dtype=torch.float64).reshape(-1, n)
+    yy = torch.where(ok, y.to(torch.float64), torch.zeros(shape, dtype=torch.float64, device=y.device))
+    yy = yy.reshape(-1, n).cpu()
+    oks = ok.reshape(-1, n).cpu()
+    out = torch.full(yy.shape, float("nan"), dtype=torch.float64)
     if n >= 3:
-        yy = torch.where(ok, y.to(torch.float64), torch.zeros(shape, dtype=torch.float64)).reshape(-1, n).numpy()
-        oks = ok.reshape(-1, n).numpy()
-        lam_bands = (lam * _dtd_bands(n)).numpy()
+        lam_bands = lam * _dtd_bands(n)
         for r in range(out.shape[0]):
             yr, okr = yy[r], oks[r]
-            if okr.sum() < 3:
+            if int(okr.sum()) < 3:
                 continue
-            w = okr.astype(np.float64)
-            z = None
-            for _ in range(max_iter):
+            w = okr.to(torch.float64)
+            for it in range(max_iter):
                 z = _penalized_solve(lam_bands, w, yr)
-                if z is None:
-                    break
                 d = yr - z
                 neg = d[okr & (d < 0)]
-                if neg.size < 2:
+                if neg.numel() < 2:
                     break
-                m, s = neg.mean(), neg.std(ddof=1)
+                m, s = neg.mean(), neg.std()
                 if not s > 0:
                     break
-                arg = np.clip(2.0 * (d - (2.0 * s - m)) / s, -500.0, 500.0)
-                w_new = np.where(okr, 1.0 / (1.0 + np.exp(arg)), 0.0)
-                change = np.linalg.norm(w_new - w) / np.linalg.norm(w)
+                arg = torch.clamp(2.0 * (d - (2.0 * s - m)) / s, -500.0, 500.0)
+                w_new = torch.where(okr, torch.sigmoid(-arg), torch.zeros_like(d))
+                change = torch.linalg.norm(w_new - w) / torch.linalg.norm(w)
                 w = w_new
-                if change < tol:
+                if it >= 1 and change < tol:
                     break
-            if z is not None:
-                out[r] = torch.from_numpy(z)
-    out = out.reshape(shape)
-    return torch.where(ok, out, torch.full_like(out, float("nan"))).to(y.dtype if y.is_floating_point() else torch.float64)
+                if int((w > 0).sum()) < 2:
+                    break
+            out[r] = z
+    return _as_output(out.reshape(shape), ok, y)
 
 
 def baseline_anchors(

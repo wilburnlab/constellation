@@ -225,7 +225,7 @@ class ArPLS(Stage):
     stiffness ``lam``."""
 
     lam: float = 1e5
-    tol: float = 0.05
+    tol: float = 1e-3
     max_iter: int = 50
     kind: ClassVar[str] = "baseline"
     name: ClassVar[str] = "arpls"

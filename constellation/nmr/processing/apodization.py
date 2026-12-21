@@ -1,6 +1,8 @@
 """NMR-conventional apodization wrappers.
 
-Each function takes an ``NMR_FID_TABLE`` in the time domain and returns
+Each function takes an ``NMR_FID_TABLE`` in the time domain, its digital
+filter delay removed (``digital_filter.remove_digital_filter``; a window
+applied before would land ``GRPDLY`` samples out of place), and returns
 one, the FID multiplied by a window along the direct dimension
 (:func:`constellation.core.signal.apodize`). The sine bell is
 :func:`constellation.core.signal.windows.sine_bell`; ``em`` and
@@ -41,6 +43,7 @@ from constellation.nmr.io.schemas import (
     replace_fid_data,
     require_domain,
 )
+from constellation.nmr.processing.digital_filter import require_filter_removed
 
 
 def _time_axis_seconds(table: pa.Table) -> torch.Tensor:
@@ -84,6 +87,7 @@ def em(table: pa.Table, lb: float) -> pa.Table:
         Apodized FID, same schema and metadata (shape unchanged).
     """
     require_domain(table, "time", "apodization.em")
+    require_filter_removed(table, "apodization.em")
     t = _time_axis_seconds(table)
     window = torch.exp(-torch.pi * lb * t)
     fid = fid_to_complex(table)
@@ -137,6 +141,7 @@ def gaussian(table: pa.Table, lb: float, gb: float) -> pa.Table:
     if gb <= 0.0:
         raise ValueError(f"`gb` must be positive (got {gb}).")
     require_domain(table, "time", "apodization.gaussian")
+    require_filter_removed(table, "apodization.gaussian")
     t = _time_axis_seconds(table)
     exp_term = torch.exp(-torch.pi * lb * t)
     # Gaussian: exp(-(π·gb·t)² / (4·ln 2)) = exp(-t² / (2·σ_t²))
@@ -185,6 +190,7 @@ def sine_bell(
         Apodized FID, same schema and metadata.
     """
     require_domain(table, "time", "apodization.sine_bell")
+    require_filter_removed(table, "apodization.sine_bell")
     n_direct = fid_shape(table)[-1]
     window = _sine_bell_window(n_direct, off=off, end=end, power=power)
     fid = fid_to_complex(table)

@@ -10,7 +10,7 @@ This file extends the project-wide rules in [../../CLAUDE.md](../../CLAUDE.md) a
 |---|---|
 | `nmr.io.schemas` | `NMR_FID_TABLE` (two rows, `real` / `imag`, each the whole FID flat in row-major order; the shape in `x.nmr.shape`, direct dimension last). `fid_to_complex` / `fid_table` / `replace_fid_data` cross to torch and back through one numpy buffer; `fid_shape`, `require_domain`, `log_step` |
 | `nmr.io.bruker` | `BrukerReader` for a TopSpin experiment directory (`acqus` + `fid`); refuses odd TD and 2D+ (`ser`, which it does not read). Not in the suffix registry: an experiment is a directory, not an extension |
-| `nmr.processing.digital_filter` | `remove_digital_filter`: discards `ceil(GRPDLY)` samples and pads the end; refuses filtered data whose delay is not recorded (DSPFVS < 20, `GRPDLY = -1`) unless given `grpdly=` |
+| `nmr.processing.digital_filter` | `remove_digital_filter`: discards `ceil(GRPDLY)` samples and pads the end; refuses filtered data whose delay is not recorded (DSPFVS < 20, `GRPDLY = -1`) unless given `grpdly=`; DIGMOD = 0 (analogue) is never filtered, whatever GRPDLY says. `require_filter_removed` is the guard the FID steps (`apodization`, `zerofill`, `fourier.fft`) call; `fft(check_filter=False)` transforms an FID as it is |
 | `nmr.processing.apodization` | `em` (lb = added FWHM in Hz), `gaussian` (NMRPipe's GM with centre 0, not TopSpin's GM), `sine_bell` |
 | `nmr.processing.zerofill` | `to_size`, `double`, `to_next_power_of_two` |
 | `nmr.processing.fourier` | `fft` / `ifft` with the first-point factor (0.5 for unfiltered data, 1.0 after `remove_digital_filter`), recorded as `x.nmr.first_point_scale` |

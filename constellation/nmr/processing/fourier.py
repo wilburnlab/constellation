@@ -44,7 +44,7 @@ import torch
 
 from constellation.core.io.schemas import unpack_metadata, with_metadata
 from constellation.nmr.io.schemas import fid_to_complex, log_step, replace_fid_data, require_domain
-from constellation.nmr.processing.digital_filter import digital_filter_pending
+from constellation.nmr.processing.digital_filter import require_filter_removed
 
 
 def fft(table: pa.Table, apply_first_point: bool | None = None, *, check_filter: bool = True) -> pa.Table:
@@ -69,11 +69,8 @@ def fft(table: pa.Table, apply_first_point: bool | None = None, *, check_filter:
         applied to the first sample (0.5 or 1.0).
     """
     require_domain(table, "time", "fourier.fft")
-    if check_filter and digital_filter_pending(table):
-        raise ValueError(
-            "This FID still carries the digital filter's group delay; run "
-            "digital_filter.remove_digital_filter first (or pass check_filter=False)."
-        )
+    if check_filter:
+        require_filter_removed(table, "fourier.fft (check_filter=False transforms it as it is)")
     meta = unpack_metadata(table.schema.metadata)
     if apply_first_point is None:
         apply_first_point = not bool(meta.get("x.nmr.digital_filter_removed", False))

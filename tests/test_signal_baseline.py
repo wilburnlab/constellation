@@ -8,8 +8,6 @@ The filters (`rolling_quantile`, `opening`, `snip`) are covered in
 
 from __future__ import annotations
 
-import math
-
 import pytest
 import torch
 
@@ -38,14 +36,15 @@ def _curved(n: int = 512, noise: float = 0.02, seed: int = 0) -> tuple[torch.Ten
     return base + _peaks(n, (n // 3, 2 * n // 3)) + noise * torch.randn(n, dtype=F64, generator=g), base
 
 
-def _dense_arpls(y: torch.Tensor, lam: float, tol: float = 0.05, max_iter: int = 50) -> torch.Tensor:
-    """Baek et al. (2015), Algorithm 1, with a dense solve: the reference."""
+def _dense_arpls(y: torch.Tensor, lam: float, tol: float = 1e-3, max_iter: int = 50) -> torch.Tensor:
+    """Baek et al. (2015), Algorithm 1, with a dense solve: the reference
+    (stopping no earlier than the first reweighted fit)."""
     n = y.numel()
     d2 = torch.diff(torch.eye(n, dtype=F64), 2, dim=0)
     h = lam * d2.T @ d2
     w = torch.ones(n, dtype=F64)
     z = y
-    for _ in range(max_iter):
+    for it in range(max_iter):
         z = torch.linalg.solve(torch.diag(w) + h, w * y)
         d = y - z
         neg = d[d < 0]
@@ -53,7 +52,7 @@ def _dense_arpls(y: torch.Tensor, lam: float, tol: float = 0.05, max_iter: int =
         w_new = 1.0 / (1.0 + torch.exp(torch.clamp(2.0 * (d - (2.0 * s - m)) / s, -500, 500)))
         change = torch.linalg.norm(w_new - w) / torch.linalg.norm(w)
         w = w_new
-        if change < tol:
+        if it >= 1 and change < tol:
             break
     return z
 
@@ -95,10 +94,13 @@ def test_whittaker_through_anchors_recovers_a_curved_baseline_in_the_gaps() -> N
     assert float((base - true)[gap].abs().max()) < 0.05
 
 
-def test_whittaker_needs_two_weighted_samples_and_three_in_all() -> None:
-    w = torch.zeros(10, dtype=F64)
-    w[4] = 1.0
-    assert torch.isnan(whittaker(torch.ones(10, dtype=F64), weights=w)).all()
+@pytest.mark.parametrize("at, lam", [(4, 1e5), (100, 1e10), (0, 1.0), (5, 1.0)])
+def test_whittaker_needs_two_weighted_samples_and_three_in_all(at: int, lam: float) -> None:
+    # One weighted sample leaves the system singular; whether LAPACK noticed
+    # depended on round-off, so it is counted instead.
+    w = torch.zeros(200, dtype=F64)
+    w[at] = 1.0
+    assert torch.isnan(whittaker(torch.ones(200, dtype=F64), lam, weights=w)).all()
     assert torch.isnan(whittaker(torch.ones(2, dtype=F64))).all()
 
 
@@ -124,6 +126,20 @@ def test_polynomial_with_too_few_weighted_samples_is_nan() -> None:
 def test_arpls_matches_a_dense_solve_of_baeks_algorithm() -> None:
     y, _ = _curved(n=300)
     assert torch.allclose(arpls(y, 1e4), _dense_arpls(y, 1e4), atol=1e-8)
+
+
+def test_arpls_does_not_absorb_the_lines_of_a_sparse_spectrum() -> None:
+    """With a few narrow lines on 32k points the first reweighting changes
+    few weights; the old default (tol 0.05) stopped there and returned a
+    smooth of the whole spectrum, taking 3321 of a line's 3674 area."""
+    n = 32768
+    x = torch.arange(n, dtype=F64)
+    lines = sum(h * w**2 / ((x - c) ** 2 + w**2) for c, w, h in ((8000, 4, 300), (16000, 3, 500), (25000, 5, 200)))
+    roll = 5.0 + 3.0 * torch.linspace(-1.0, 1.0, n, dtype=F64) ** 2
+    g = torch.Generator().manual_seed(0)
+    base = arpls(lines + roll + 0.05 * torch.randn(n, dtype=F64, generator=g), 1e7)
+    near = (x > 7900) & (x < 8100)
+    assert float((base - roll)[near].sum()) < 0.05 * float(lines[near].sum())
 
 
 def test_arpls_recovers_a_curved_baseline_without_regions() -> None:
@@ -197,9 +213,18 @@ def test_anchors_are_false_where_invalid() -> None:
 def test_fitted_baselines_are_registered_stages(name: str) -> None:
     assert name in BASELINES
     stage = make_stage("baseline", name)
-    y, true = _curved(n=1024)
+    g = torch.Generator().manual_seed(3)
+    y, _ = _curved(n=1024, noise=0.0)
+    y = y + 0.02 * torch.randn(1024, dtype=F64, generator=g)
     rows = torch.stack([y, y + 3.0])
-    base = stage(rows, torch.ones_like(rows, dtype=torch.bool))
-    assert base.shape == rows.shape
-    assert math.isfinite(float(base.sum()))
-    assert stage.identity()["kind"] == "baseline"
+    ok = torch.ones_like(rows, dtype=torch.bool)
+    base = stage(rows, ok)
+    if name == "arpls":
+        direct = arpls(rows, stage.lam, tol=stage.tol, max_iter=stage.max_iter)
+    else:
+        anchors = baseline_anchors(rows, window=stage.window, k=stage.k, min_width=stage.min_width)
+        direct = (whittaker(rows, stage.lam, weights=anchors) if name == "whittaker"
+                  else polynomial(rows, stage.degree, weights=anchors))  # fmt: skip
+    assert torch.equal(base, direct)
+    assert torch.allclose(base[1], base[0] + 3.0, atol=1e-6)
+    assert make_stage("baseline", name, **stage.identity()["parameters"]) == stage

@@ -27,6 +27,7 @@ import pyarrow as pa
 import torch
 
 from constellation.nmr.io.schemas import fid_shape, fid_to_complex, log_step, replace_fid_data, require_domain
+from constellation.nmr.processing.digital_filter import require_filter_removed
 
 
 def to_size(table: pa.Table, target_size: int) -> pa.Table:
@@ -57,6 +58,7 @@ def to_size(table: pa.Table, target_size: int) -> pa.Table:
         If ``target_size`` is smaller than the current direct-dimension size.
     """
     require_domain(table, "time", "zerofill")
+    require_filter_removed(table, "zerofill")
     fid = fid_to_complex(table)
     current = int(fid.shape[-1])
     if target_size < current:

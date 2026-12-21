@@ -18,7 +18,7 @@ The review of PR #127 (2026-12-20) found three defects in the math and several p
 - **Apodization** builds `em` and `gaussian` directly; `core.stats` distributions are not used for windows.
 - **Digital filter:** removal is its own step (`digital_filter.remove_digital_filter`), and the first sample it keeps is already about half the t = 0 value, so `fourier.fft` does not halve it again after removal (`x.nmr.first_point_scale`). Filtered data from DSPFVS < 20 firmware (`GRPDLY = -1`) are refused unless the delay is given; the DECIM/DSPFVS table is not implemented.
 - **The reader** returns a `ReadResult` whose primary table is `NMR_FID_TABLE` (two rows, real and imaginary, the shape in metadata), not a `Bundle` of `Trace1D`, and is not in the suffix registry (an experiment is a directory, which suffix dispatch cannot name).
-- **Every step refuses data in the wrong domain** (`x.nmr.axis_domain`).
+- **Every step but `phase_correct` refuses data in the wrong domain** (`x.nmr.axis_domain`; a phase applies to either), and the steps on an FID (`apodization`, `zerofill`, `fourier.fft`) refuse one whose digital filter has not been removed.
 - **Not done:** a real-data regression fixture (and with it a check of spectrum orientation and `ph1` sign against TopSpin), the explainers (`docs/explainers/nmr/`), the example pipeline script.
 
 ## Context

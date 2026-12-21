@@ -1,10 +1,11 @@
 """Tests for `constellation.nmr.processing.digital_filter`.
 
-The fixture's default ``GRPDLY = 67.98`` is the value real Bruker
-AVANCE-NEO instruments stamp at the standard ``DECIM=4096``,
-``DSPFVS=20`` configuration — not a placeholder. The fractional
-component is a physical property of the digital decimation filter's
-sub-sample group delay.
+The tests that remove a delay pass ``GRPDLY = 67.98``, the value real
+Bruker AVANCE-NEO instruments stamp at the standard ``DECIM=4096``,
+``DSPFVS=20`` configuration (the shared fixture's default is 0, no
+filter, so that the other NMR tests can transform their FIDs). The
+fractional component is a physical property of the digital decimation
+filter's sub-sample group delay.
 """
 
 from __future__ import annotations
@@ -178,6 +179,22 @@ def test_filtered_data_without_a_recorded_delay_is_refused(tmp_path: Path) -> No
     out = digital_filter.remove_digital_filter(result.primary, grpdly=71.625)
     assert torch.equal(fid_to_complex(out)[:-72], fid_to_complex(result.primary)[72:])
     assert unpack_metadata(out.schema.metadata)["x.nmr.digital_filter_removed"] is True
+
+
+def test_analogue_mode_wins_over_a_recorded_delay(tmp_path: Path) -> None:
+    """DIGMOD = 0 says no digital filter ran, whatever GRPDLY holds."""
+    result = read_synthetic(tmp_path, n_complex=128, DTYPA=2, GRPDLY=67.98, DIGMOD=0)
+    out = digital_filter.remove_digital_filter(result.primary)
+    assert torch.equal(fid_to_complex(out), fid_to_complex(result.primary))
+    assert not digital_filter.digital_filter_pending(out)
+
+
+def test_decimation_without_digmod_or_delay_is_refused(tmp_path: Path) -> None:
+    """No DIGMOD, GRPDLY = -1, DECIM > 1: a filter ran and its delay is unknown."""
+    result = read_synthetic(tmp_path, n_complex=128, DTYPA=2, GRPDLY=-1, DECIM=16)
+    assert digital_filter.digital_filter_pending(result.primary)
+    with pytest.raises(ValueError, match="grpdly="):
+        digital_filter.remove_digital_filter(result.primary)
 
 
 def test_filtered_fid_keeps_the_trapezoid_baseline_through_fft(tmp_path: Path) -> None:

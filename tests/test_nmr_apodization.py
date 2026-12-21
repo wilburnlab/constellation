@@ -209,3 +209,33 @@ def test_apodization_refuses_a_spectrum(tmp_path: Path, step: str) -> None:
     args = {"em": (1.0,), "gaussian": (-1.0, 2.0), "sine_bell": ()}[step]
     with pytest.raises(ValueError, match="time domain"):
         getattr(apodization, step)(spectrum, *args)
+
+
+@pytest.mark.parametrize("step", ["em", "gaussian", "sine_bell"])
+def test_apodization_refuses_a_fid_with_its_filter_in_place(tmp_path: Path, step: str) -> None:
+    fid = read_synthetic(tmp_path, n_complex=128, DTYPA=2, GRPDLY=67.98).primary
+    args = {"em": (1.0,), "gaussian": (-1.0, 2.0), "sine_bell": ()}[step]
+    with pytest.raises(ValueError, match="remove_digital_filter"):
+        getattr(apodization, step)(fid, *args)
+
+
+@pytest.mark.parametrize("gb", [2.0, 5.0])
+def test_gaussian_gb_is_the_full_width_at_half_maximum_in_frequency(
+    tmp_path: Path, gb: float
+) -> None:
+    """With ``lb = 0`` an undamped line becomes a Gaussian of FWHM ``gb`` Hz
+    (measured on the spectrum, not restated from the formula)."""
+    from constellation.nmr.processing import fourier
+
+    n, sw, f0 = 32768, 2000.0, 100.0
+    t = np.arange(n) / sw
+    line = np.exp(2j * np.pi * f0 * t)
+    fid = read_synthetic(
+        tmp_path, n_complex=n, real=line.real, imag=line.imag, DTYPA=2, SW_h=sw
+    ).primary
+    spectrum = fid_to_complex(
+        fourier.fft(apodization.gaussian(fid, lb=0.0, gb=gb))
+    ).real.numpy()
+    above = np.nonzero(spectrum >= spectrum.max() / 2)[0]
+    fwhm = (above[-1] - above[0] + 1) * sw / n
+    assert fwhm == pytest.approx(gb, abs=2 * sw / n)

@@ -154,7 +154,7 @@ def test_hz_axis_endpoints_and_center(tmp_path: Path) -> None:
 
 
 def test_set_ppm_scale_finds_peak_and_stamps_metadata(tmp_path: Path) -> None:
-    """Single Lorentzian peak at known Hz → set_ppm_scale finds it within one bin."""
+    """Single Lorentzian peak at known Hz → set_ppm_scale finds it to under a Hz."""
     peak_hz = -2400.0  # synthetic TMS position (carrier 2400 Hz above TMS)
     spectrum = _spectrum_with_lorentzian_peak(
         tmp_path, peak_hz=peak_hz, n_complex=2048
@@ -168,9 +168,9 @@ def test_set_ppm_scale_finds_peak_and_stamps_metadata(tmp_path: Path) -> None:
     )
 
     meta = unpack_metadata(out.schema.metadata)
-    # ref_hz should be ≈ peak_hz, within a few Hz bins (sw / N ≈ 4.88 Hz).
+    # The parabolic refinement lands well inside one bin (sw / N ≈ 4.88 Hz).
     assert "x.nmr.ref_hz" in meta
-    assert abs(float(meta["x.nmr.ref_hz"]) - peak_hz) < 10.0
+    assert abs(float(meta["x.nmr.ref_hz"]) - peak_hz) < 1.0
     assert meta["x.nmr.ref_ppm"] == 0.00
     assert meta["x.nmr.reference_compound"] == "TMS"
 

@@ -96,3 +96,9 @@ def test_zerofill_refuses_a_spectrum(tmp_path: Path) -> None:
     spectrum = fourier.fft(read_synthetic(tmp_path, n_complex=64).primary)
     with pytest.raises(ValueError, match="time domain"):
         zerofill.double(spectrum)
+
+
+def test_zerofill_refuses_a_fid_with_its_filter_in_place(tmp_path: Path) -> None:
+    fid = read_synthetic(tmp_path, n_complex=64, GRPDLY=67.98).primary
+    with pytest.raises(ValueError, match="remove_digital_filter"):
+        zerofill.double(fid)

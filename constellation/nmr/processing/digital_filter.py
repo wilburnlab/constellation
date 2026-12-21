@@ -23,13 +23,19 @@ halve it again when ``x.nmr.digital_filter_removed`` is set.
 Where the delay comes from:
 
 - ``GRPDLY > 0`` (DSPFVS ≥ 20 firmware): that value.
-- ``GRPDLY`` of 0 or -1 with a digital filter recorded (``DIGMOD`` not 0,
-  ``DECIM`` > 1): firmware older than DSPFVS 20, whose delay is read from a
-  table indexed by ``DSPFVS`` and ``DECIM``. That table is not implemented
-  here, so such data are refused rather than passed on with the filter in
-  place; give the delay as ``grpdly=``.
-- No filter recorded (analogue data, ``DECIM`` 1, or a non-Bruker table
-  without these keys): nothing to remove; the call is a logged no-op.
+- ``GRPDLY`` of 0 or -1 with a digital filter recorded (``DECIM`` > 1):
+  firmware older than DSPFVS 20, whose delay is read from a table indexed
+  by ``DSPFVS`` and ``DECIM``. That table is not implemented here, so such
+  data are refused rather than passed on with the filter in place; give
+  the delay as ``grpdly=``.
+- ``DIGMOD = 0`` (analogue acquisition): no filter, whatever ``GRPDLY``
+  holds; likewise ``DECIM`` 1 or a non-Bruker table without these keys.
+  Nothing to remove; the call is a logged no-op.
+
+The time-domain steps (apodization, zero-fill, ``fourier.fft``) refuse an
+FID whose filter delay is still in place (:func:`require_filter_removed`),
+since a window applied before the delay is removed lands ``GRPDLY``
+samples out of place.
 
 Inverting the filter to recover the true t = 0 sample, instead of
 discarding the settling samples, needs the filter's coefficients and is
@@ -47,13 +53,24 @@ from constellation.core.io.schemas import unpack_metadata, with_metadata
 from constellation.nmr.io.schemas import fid_to_complex, log_step, replace_fid_data, require_domain
 
 
-def _filter_recorded(meta: dict) -> bool:
-    """Whether the acquisition parameters say a digital filter was applied."""
+def _filter_state(meta: dict, grpdly: float | None = None) -> tuple[bool, float | None]:
+    """``(applies, delay)``: whether a digital filter's delay is in the FID,
+    and the delay in points (None where one applies but is not recorded).
+
+    The one rule every step uses: an explicit ``grpdly`` is taken as given;
+    otherwise ``DIGMOD = 0`` (analogue) means no filter, whatever ``GRPDLY``
+    says; otherwise ``GRPDLY > 0`` is the delay; otherwise ``DECIM > 1``
+    means a filter whose delay is not recorded (DSPFVS < 20 firmware)."""
+    if grpdly is not None:
+        return (grpdly > 0.0), (float(grpdly) if grpdly > 0.0 else None)
     digmod = meta.get("x.nmr.digmod")
-    decim = meta.get("x.nmr.decim")
     if digmod is not None and float(digmod) == 0.0:
-        return False
-    return decim is not None and float(decim) > 1.0
+        return False, None
+    delay = float(meta.get("x.nmr.grpdly", 0.0))
+    if delay > 0.0:
+        return True, delay
+    decim = meta.get("x.nmr.decim")
+    return (decim is not None and float(decim) > 1.0), None
 
 
 def remove_digital_filter(table: pa.Table, *, grpdly: float | None = None) -> pa.Table:
@@ -81,19 +98,18 @@ def remove_digital_filter(table: pa.Table, *, grpdly: float | None = None) -> pa
     """
     require_domain(table, "time", "remove_digital_filter")
     meta = unpack_metadata(table.schema.metadata)
-    delay = float(meta.get("x.nmr.grpdly", 0.0)) if grpdly is None else float(grpdly)
+    applies, delay = _filter_state(meta, grpdly)
+    recorded = float(meta.get("x.nmr.grpdly", 0.0)) if grpdly is None else float(grpdly)
 
-    if bool(meta.get("x.nmr.digital_filter_removed", False)):
-        return log_step(table, "digital_filter.remove_digital_filter", grpdly=delay, n_discarded=0, no_op=True)
-    if delay <= 0.0:
-        if _filter_recorded(meta):
-            raise ValueError(
-                f"A digital filter is recorded (DECIM = {meta.get('x.nmr.decim')}, DSPFVS = "
-                f"{meta.get('x.nmr.dspfvs')}) but its group delay is not (GRPDLY = "
-                f"{meta.get('x.nmr.grpdly')}): firmware before DSPFVS 20 takes it from a table "
-                "this module does not implement. Pass the delay in points as grpdly=."
-            )
-        return log_step(table, "digital_filter.remove_digital_filter", grpdly=delay, n_discarded=0, no_op=True)
+    if bool(meta.get("x.nmr.digital_filter_removed", False)) or not applies:
+        return log_step(table, "digital_filter.remove_digital_filter", grpdly=recorded, n_discarded=0, no_op=True)
+    if delay is None:
+        raise ValueError(
+            f"A digital filter is recorded (DECIM = {meta.get('x.nmr.decim')}, DSPFVS = "
+            f"{meta.get('x.nmr.dspfvs')}) but its group delay is not (GRPDLY = "
+            f"{meta.get('x.nmr.grpdly')}): firmware before DSPFVS 20 takes it from a table "
+            "this module does not implement. Pass the delay in points as grpdly=."
+        )
 
     # Keep the first sample at or after t = 0: index 68 for GRPDLY = 67.98,
     # index 76 for GRPDLY = 76 (both occur on AVANCE data). For an integer
@@ -115,13 +131,24 @@ def remove_digital_filter(table: pa.Table, *, grpdly: float | None = None) -> pa
 
 
 def digital_filter_pending(table: pa.Table) -> bool:
-    """Whether the FID still carries a digital filter's group delay: one is
-    recorded (``GRPDLY > 0``, or ``DIGMOD``/``DECIM`` say so) and
-    :func:`remove_digital_filter` has not run."""
+    """Whether the FID still carries a digital filter's group delay
+    (``_filter_state``) that :func:`remove_digital_filter` has not removed."""
     meta = unpack_metadata(table.schema.metadata)
     if bool(meta.get("x.nmr.digital_filter_removed", False)):
         return False
-    return float(meta.get("x.nmr.grpdly", 0.0)) > 0.0 or _filter_recorded(meta)
+    return _filter_state(meta)[0]
 
 
-__all__ = ["digital_filter_pending", "remove_digital_filter"]
+def require_filter_removed(table: pa.Table, operation: str) -> None:
+    """Refuse ``operation`` on an FID still carrying its filter delay: a
+    window or zero-fill applied before the delay is removed lands
+    ``GRPDLY`` samples out of place, and an FFT of it turns the delay into
+    a first-order phase of hundreds of turns."""
+    if digital_filter_pending(table):
+        raise ValueError(
+            f"{operation}: this FID still carries the digital filter's group delay; "
+            "run digital_filter.remove_digital_filter first."
+        )
+
+
+__all__ = ["digital_filter_pending", "remove_digital_filter", "require_filter_removed"]
