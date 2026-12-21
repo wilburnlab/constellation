@@ -66,24 +66,29 @@ def apply_polynomial_phase(
     Raises
     ------
     ValueError
-        If `coefficients` is empty.
+        If `coefficients` is empty, or `spectrum` is not complex (a real
+        tensor cannot hold the rotated signal: a 90° phase would leave
+        only cos(90°)·y ≈ 0).
     """
     if len(coefficients) == 0:
         raise ValueError("`coefficients` must have at least one element.")
+    if not spectrum.is_complex():
+        raise ValueError(f"apply_polynomial_phase needs a complex spectrum, not {spectrum.dtype}")
 
     n = int(spectrum.shape[-1])
     if pivot is None:
         pivot = n // 2
 
     f64 = torch.float64
-    coeffs = torch.as_tensor(coefficients, dtype=f64)
+    dev = spectrum.device
+    coeffs = torch.as_tensor(coefficients, dtype=f64).to(dev)
 
-    k = torch.arange(n, dtype=f64)
+    k = torch.arange(n, dtype=f64, device=dev)
     u = (k - pivot) / n  # pivot-centred normalised index
 
     # angle[k] = sum_p coeffs[p] * u[k]^p
     # u.unsqueeze(-1) has shape (N, 1); the power axis broadcasts.
-    p_idx = torch.arange(coeffs.shape[-1], dtype=f64)
+    p_idx = torch.arange(coeffs.shape[-1], dtype=f64, device=dev)
     powers = u.unsqueeze(-1) ** p_idx  # shape (N, P)
     angle = (powers * coeffs).sum(dim=-1)
 

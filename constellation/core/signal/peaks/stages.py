@@ -48,6 +48,9 @@ __all__ = [
     "RollingQuantile",
     "Opening",
     "Snip",
+    "ArPLS",
+    "WhittakerBaseline",
+    "PolynomialBaseline",
     "DiffMad",
     "ResidualMad",
     "RollingMad",
@@ -213,6 +216,58 @@ class Snip(Stage):
 
     def __call__(self, y: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
         return _baseline.snip(y, self.iterations, valid=valid, transform=self.transform)
+
+
+@register
+@dataclass(frozen=True)
+class ArPLS(Stage):
+    """Asymmetrically reweighted penalized least squares (Baek et al. 2015),
+    stiffness ``lam``."""
+
+    lam: float = 1e5
+    tol: float = 0.05
+    max_iter: int = 50
+    kind: ClassVar[str] = "baseline"
+    name: ClassVar[str] = "arpls"
+
+    def __call__(self, y: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
+        return _baseline.arpls(y, self.lam, valid=valid, tol=self.tol, max_iter=self.max_iter)
+
+
+@register
+@dataclass(frozen=True)
+class WhittakerBaseline(Stage):
+    """The Whittaker smoother, stiffness ``lam``, through the samples
+    ``baseline_anchors`` finds (``window``, ``k``, ``min_width``)."""
+
+    lam: float = 1e5
+    window: int = 33
+    k: float = 3.0
+    min_width: int = 10
+    kind: ClassVar[str] = "baseline"
+    name: ClassVar[str] = "whittaker"
+
+    def __call__(self, y: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
+        anchors = _baseline.baseline_anchors(y, valid=valid, window=self.window, k=self.k, min_width=self.min_width)
+        return _baseline.whittaker(y, self.lam, valid=valid, weights=anchors)
+
+
+@register
+@dataclass(frozen=True)
+class PolynomialBaseline(Stage):
+    """A least-squares polynomial of ``degree`` through the samples
+    ``baseline_anchors`` finds (``window``, ``k``, ``min_width``)."""
+
+    degree: int = 4
+    window: int = 33
+    k: float = 3.0
+    min_width: int = 10
+    kind: ClassVar[str] = "baseline"
+    name: ClassVar[str] = "polynomial"
+
+    def __call__(self, y: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
+        anchors = _baseline.baseline_anchors(y, valid=valid, window=self.window, k=self.k, min_width=self.min_width)
+        return _baseline.polynomial(y, self.degree, valid=valid, weights=anchors)
 
 
 # ── preprocessing: noise ──────────────────────────────────────────────

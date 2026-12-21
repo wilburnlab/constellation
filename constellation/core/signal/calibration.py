@@ -1,25 +1,20 @@
-"""Linear axis calibration via a known reference point.
+"""The apex of the tallest peak in a window of a trace: where a calibrant is.
 
-Two generic primitives:
-
-    find_peak_in_window     argmax over a windowed slice of a 1D trace
-    linear_axis_calibration affine x-axis transform pinned by one
-                            known calibrant: (axis - observed) / scale
-                            + target
-
-Together they implement the "I have one known reference and a multiplicative
-scale factor; align my x-axis to it" calibration pattern. NMR uses this for
-Hz-to-ppm referencing (the scale factor is the spectrometer Larmor frequency);
-HPLC for retention-time alignment against an internal standard; MS for
-lock-mass calibration; CE for size-ladder calibration.
-
-The modality-specific name and conventions live in the corresponding domain
-wrapper — e.g. ``constellation.nmr.processing.reference.set_ppm_scale``.
+One-point calibration finds a known compound in a trace (an NMR reference
+peak, an HPLC internal standard, a lock mass) near where it is expected and
+reads its position. :func:`find_peak_in_window` is that reading: the
+tallest valid sample in ``expected ± half_width``, refined to the vertex of
+the parabola through it and its neighbours (``peaks.refine.Parabolic``).
+The map from the observed position to the calibrated axis is the caller's
+(for NMR ppm, ``core.stats.monotone.LinearMap``); for a calibration from
+many points see ``core.signal.alignment``.
 """
 
 from __future__ import annotations
 
 import torch
+
+__all__ = ["find_peak_in_window"]
 
 
 def find_peak_in_window(
@@ -27,90 +22,39 @@ def find_peak_in_window(
     axis: torch.Tensor,
     expected_position: float,
     search_half_width: float,
+    *,
+    refine: bool = True,
 ) -> float:
-    """Locate the tallest point of a 1D trace within a search window.
+    """The axis position of the tallest point of ``trace [N]`` with
+    ``|axis − expected_position| ≤ search_half_width``.
 
-    Builds a mask of `|axis - expected_position| <= search_half_width`,
-    finds the argmax of `trace` within that mask, and returns the
-    corresponding `axis` value.
+    With ``refine`` (default) it is the vertex of the parabola through that
+    sample and its two neighbours, kept within half a sample of it; at the
+    window's edge, or where the three are not concave, the sample's own
+    position. ``axis`` may be ascending or descending. Raises
+    ``ValueError`` when the window holds no finite sample."""
+    from constellation.core.signal.peaks._types import Trace
+    from constellation.core.signal.peaks.refine import Parabolic
 
-    Parameters
-    ----------
-    trace : torch.Tensor
-        Real-valued 1D tensor (e.g. absorption-mode spectrum, chromatogram).
-    axis : torch.Tensor
-        x-axis values, same length as `trace` (Hz / time / m/z / etc.).
-    expected_position : float
-        Approximate position of the calibrant on `axis`.
-    search_half_width : float
-        Half-width of the search window in the same units as `axis`.
-
-    Returns
-    -------
-    float
-        The `axis` value at the position of maximum `trace` inside the window.
-
-    Raises
-    ------
-    ValueError
-        If the search window contains no points (`expected_position` or
-        `search_half_width` mis-specified relative to `axis`).
-    """
-    lo = expected_position - search_half_width
-    hi = expected_position + search_half_width
-    mask = (axis >= lo) & (axis <= hi)
-
-    if not bool(mask.any()):
+    trace = trace.to(torch.float64)
+    axis = axis.to(torch.float64)
+    if trace.shape != axis.shape or trace.dim() != 1:
+        raise ValueError(f"trace and axis must be 1-D of one length, got {tuple(trace.shape)} and {tuple(axis.shape)}")
+    lo, hi = expected_position - search_half_width, expected_position + search_half_width
+    inside = (axis >= lo) & (axis <= hi) & torch.isfinite(trace)
+    if not bool(inside.any()):
         raise ValueError(
-            f"Search window [{lo:.6g}, {hi:.6g}] contains no axis points. "
-            f"Check `expected_position` and `search_half_width` against the "
-            f"axis range [{float(axis.min()):.6g}, {float(axis.max()):.6g}]."
+            f"Search window [{lo:.6g}, {hi:.6g}] contains no finite trace points; "
+            f"the axis spans [{float(axis.min()):.6g}, {float(axis.max()):.6g}]."
         )
-
-    masked_axis = axis[mask]
-    masked_trace = trace[mask]
-    local_idx = int(torch.argmax(masked_trace))
-    return float(masked_axis[local_idx])
-
-
-def linear_axis_calibration(
-    axis: torch.Tensor,
-    observed_position: float,
-    target_position: float,
-    scale: float,
-) -> torch.Tensor:
-    """Affine x-axis transform pinned by one known calibrant.
-
-    Returns ``(axis - observed_position) / scale + target_position``.
-
-    Interpretation: the calibrant is observed at position `observed_position`
-    on the current axis, and is known to live at `target_position` on the
-    desired axis. The transform rescales by `scale` (a unit-conversion or
-    instrument-frequency factor) and shifts so the calibrant lands at the
-    target.
-
-    NMR special case (Hz → ppm referencing): `scale` is the spectrometer
-    Larmor frequency in MHz, `observed_position` is the Hz position of the
-    reference compound peak, `target_position` is its known ppm value
-    (0.00 for TMS / DSS; 7.26 for CDCl₃; etc.).
-
-    Parameters
-    ----------
-    axis : torch.Tensor
-        Current 1D x-axis values.
-    observed_position : float
-        Position of the calibrant on the current axis (same units as `axis`).
-    target_position : float
-        Known position of the calibrant on the desired (output) axis.
-    scale : float
-        Multiplicative factor that converts axis units to the desired
-        output units. For NMR Hz→ppm, this is the carrier frequency in MHz.
-
-    Returns
-    -------
-    torch.Tensor
-        Calibrated axis, same shape and dtype as `axis`.
-    """
-    if scale == 0.0:
-        raise ValueError("`scale` must be non-zero.")
-    return (axis - observed_position) / scale + target_position
+    idx = torch.nonzero(inside).squeeze(-1)
+    order = torch.argsort(axis[idx])
+    x, y = axis[idx][order], trace[idx][order]
+    apex = int(torch.argmax(y))
+    if not refine:
+        return float(x[apex])
+    window = Trace(y=y.unsqueeze(0), x=x.unsqueeze(0), valid=torch.ones(1, y.numel(), dtype=torch.bool),
+                   count=torch.tensor([y.numel()]))  # fmt: skip
+    a = torch.tensor([[apex]])
+    vertex, _ = Parabolic()(window, a, a, a, window.valid)
+    return float(vertex[0, 0])

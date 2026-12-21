@@ -2,19 +2,12 @@
 
 from __future__ import annotations
 
-import math
 
 import pytest
 import torch
 
 from constellation.core.signal import apodize
-from constellation.core.signal.windows import (
-    blackman,
-    hamming,
-    hann,
-    sine_bell,
-    tukey,
-)
+from constellation.core.signal.windows import sine_bell, tukey
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -22,7 +15,7 @@ from constellation.core.signal.windows import (
 # ──────────────────────────────────────────────────────────────────────
 
 
-@pytest.mark.parametrize("fn", [sine_bell, hann, hamming, blackman, tukey])
+@pytest.mark.parametrize("fn", [sine_bell, tukey])
 @pytest.mark.parametrize("n", [4, 17, 256])
 def test_window_returns_expected_length(fn, n) -> None:
     out = fn(n)
@@ -62,35 +55,6 @@ def test_sine_bell_squared_matches_sine_bell_squared_value() -> None:
 
 
 # ──────────────────────────────────────────────────────────────────────
-# hann / hamming / blackman
-# ──────────────────────────────────────────────────────────────────────
-
-
-def test_hann_endpoints_and_peak() -> None:
-    w = hann(64)
-    assert float(w[0]) == pytest.approx(0.0, abs=1e-12)
-    assert float(w[-1]) == pytest.approx(0.0, abs=1e-12)
-    centre = float(w[32])
-    # Hann peaks at 1.0 at the middle for odd lengths and is near 1.0 for even.
-    assert centre > 0.99
-
-
-def test_hamming_endpoints_nonzero() -> None:
-    w = hamming(64)
-    assert float(w[0]) == pytest.approx(0.08, abs=1e-9)
-    assert float(w[-1]) == pytest.approx(0.08, abs=1e-9)
-
-
-def test_blackman_zero_at_endpoints_and_symmetric() -> None:
-    n = 65
-    w = blackman(n)
-    assert float(w[0]) == pytest.approx(0.0, abs=1e-12)
-    assert float(w[-1]) == pytest.approx(0.0, abs=1e-12)
-    # Symmetry
-    assert torch.allclose(w, w.flip(0), atol=1e-12)
-
-
-# ──────────────────────────────────────────────────────────────────────
 # tukey
 # ──────────────────────────────────────────────────────────────────────
 
@@ -102,7 +66,21 @@ def test_tukey_alpha_zero_is_rectangular() -> None:
 
 def test_tukey_alpha_one_matches_hann() -> None:
     n = 64
-    assert torch.allclose(tukey(n, alpha=1.0), hann(n), atol=1e-12)
+    assert torch.allclose(tukey(n, alpha=1.0), torch.signal.windows.hann(n, sym=True, dtype=torch.float64), atol=1e-12)
+
+
+@pytest.mark.parametrize("alpha", [0.25, 0.5, 0.75])
+def test_tukey_matches_scipy(alpha: float) -> None:
+    scipy_windows = pytest.importorskip("scipy.signal.windows")
+    for n in (2, 7, 64, 101):
+        ref = torch.from_numpy(scipy_windows.tukey(n, alpha, sym=True))
+        assert torch.allclose(tukey(n, alpha), ref, atol=1e-12)
+
+
+def test_one_sample_windows_are_not_zero() -> None:
+    # A one-sample trace windowed to zero loses its value; scipy gives 1.
+    assert float(tukey(1)[0]) == 1.0
+    assert float(sine_bell(1, off=0.5)[0]) == pytest.approx(1.0)
 
 
 def test_tukey_flat_middle_at_moderate_alpha() -> None:
@@ -137,6 +115,11 @@ def test_apodize_complex_trace_real_window_preserves_complex_dtype() -> None:
         [1.0 + 1.0j, 1.0 + 0.0j, 0.0 + 0.75j, 0.0 + 0.0j], dtype=torch.complex128
     )
     assert torch.allclose(out, expected)
+
+
+def test_apodize_refuses_a_window_of_another_length() -> None:
+    with pytest.raises(ValueError, match="samples"):
+        apodize(torch.ones(8), torch.ones(7))
 
 
 def test_apodize_preserves_trace_shape() -> None:

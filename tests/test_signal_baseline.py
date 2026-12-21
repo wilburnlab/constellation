@@ -1,198 +1,205 @@
-"""Tests for `constellation.core.signal.baseline`.
+"""Tests for the fitted baselines of `constellation.core.signal.baseline`:
+`polynomial`, `whittaker`, `arpls` and `baseline_anchors` (batched,
+masked, returning the baseline), and their peak-picker stages.
 
-Covers the four entry points:
-    - detect_baseline_regions
-    - polynomial
-    - spline
-    - arpls
-
-Plus the regression test that motivated this port: arPLS recovers a
-curved baseline accurately when only outer anchor regions are available,
-where spline (the previous nmrwelder default) overshoots in the middle.
+The filters (`rolling_quantile`, `opening`, `snip`) are covered in
+`test_core_signal_peaks.py`.
 """
 
 from __future__ import annotations
 
+import math
+
+import pytest
 import torch
 
 from constellation.core.signal.baseline import (
+    _dtd_bands,
     arpls,
-    detect_baseline_regions,
+    baseline_anchors,
     polynomial,
-    spline,
+    whittaker,
 )
+from constellation.core.signal.peaks import BASELINES, make_stage
+
+F64 = torch.float64
 
 
-# ──────────────────────────────────────────────────────────────────────
-# Synthetic fixtures
-# ──────────────────────────────────────────────────────────────────────
+def _peaks(n: int, centers: tuple[int, ...], height: float = 5.0, sigma: float = 10.0) -> torch.Tensor:
+    idx = torch.arange(n, dtype=F64)
+    return sum(height * torch.exp(-((idx - c) ** 2) / (2.0 * sigma**2)) for c in centers)
 
 
-def _two_gaussian_peaks(n: int, centers: tuple[int, int], height: float, sigma: float) -> torch.Tensor:
-    """Two Gaussian peaks at given indices."""
-    idx = torch.arange(n, dtype=torch.float64)
-    peaks = torch.zeros(n, dtype=torch.float64)
-    for c in centers:
-        peaks = peaks + height * torch.exp(-((idx - c) ** 2) / (2.0 * sigma**2))
-    return peaks
+def _curved(n: int = 512, noise: float = 0.02, seed: int = 0) -> tuple[torch.Tensor, torch.Tensor]:
+    """Two peaks on a parabolic baseline (0 at the edges, 1 at the centre)."""
+    g = torch.Generator().manual_seed(seed)
+    x = (torch.arange(n, dtype=F64) - n / 2.0) / (n / 2.0)
+    base = 1.0 - x**2
+    return base + _peaks(n, (n // 3, 2 * n // 3)) + noise * torch.randn(n, dtype=F64, generator=g), base
 
 
-def _flat_spectrum(n: int = 512, seed: int = 0) -> torch.Tensor:
-    """Two peaks on a flat zero baseline plus small noise."""
-    torch.manual_seed(seed)
-    peaks = _two_gaussian_peaks(n, centers=(n // 3, 2 * n // 3), height=5.0, sigma=10.0)
-    noise = 0.02 * torch.randn(n, dtype=torch.float64)
-    return peaks + noise
+def _dense_arpls(y: torch.Tensor, lam: float, tol: float = 0.05, max_iter: int = 50) -> torch.Tensor:
+    """Baek et al. (2015), Algorithm 1, with a dense solve: the reference."""
+    n = y.numel()
+    d2 = torch.diff(torch.eye(n, dtype=F64), 2, dim=0)
+    h = lam * d2.T @ d2
+    w = torch.ones(n, dtype=F64)
+    z = y
+    for _ in range(max_iter):
+        z = torch.linalg.solve(torch.diag(w) + h, w * y)
+        d = y - z
+        neg = d[d < 0]
+        m, s = neg.mean(), neg.std()
+        w_new = 1.0 / (1.0 + torch.exp(torch.clamp(2.0 * (d - (2.0 * s - m)) / s, -500, 500)))
+        change = torch.linalg.norm(w_new - w) / torch.linalg.norm(w)
+        w = w_new
+        if change < tol:
+            break
+    return z
 
 
-def _curved_spectrum(n: int = 512, seed: int = 0) -> tuple[torch.Tensor, torch.Tensor]:
-    """Two peaks + a parabolic baseline + noise.
-
-    Returns `(spectrum, true_baseline)`. Baseline has a positive maximum
-    at the centre and falls to zero at the edges.
-    """
-    torch.manual_seed(seed)
-    x = (torch.arange(n, dtype=torch.float64) - n / 2.0) / (n / 2.0)
-    true_baseline = 1.0 - x**2  # 0 at edges, 1 at centre
-    peaks = _two_gaussian_peaks(n, centers=(n // 3, 2 * n // 3), height=5.0, sigma=10.0)
-    noise = 0.02 * torch.randn(n, dtype=torch.float64)
-    return true_baseline + peaks + noise, true_baseline
+# ── the penalty ───────────────────────────────────────────────────────
 
 
-# ──────────────────────────────────────────────────────────────────────
-# detect_baseline_regions
-# ──────────────────────────────────────────────────────────────────────
+@pytest.mark.parametrize("n", [3, 4, 5, 6, 11])
+def test_dtd_bands_equal_the_dense_product(n: int) -> None:
+    # Until the review, n = 3 gave a main diagonal of [1, 5, 1] for [1, 4, 1].
+    d2 = torch.diff(torch.eye(n, dtype=F64), 2, dim=0)
+    dense = d2.T @ d2
+    bands = _dtd_bands(n)
+    for k in range(3):
+        assert torch.allclose(bands[k, : n - k], torch.diagonal(dense, -k))
 
 
-def test_detect_baseline_regions_returns_outer_intervals() -> None:
-    spec = _flat_spectrum(n=512, seed=0)
-    # Inject one tall peak in the middle to ensure the region detector
-    # excludes it.
-    spec = spec.clone()
-    spec[256] = 10.0
-    regions = detect_baseline_regions(spec, noise_factor=3.0, min_region_width=20)
-    assert regions, "expected at least one baseline region for a flat-with-peak spectrum"
-    # No region should contain the peak index 256.
-    assert all(not (start <= 256 < end) for start, end in regions)
+# ── whittaker ─────────────────────────────────────────────────────────
 
 
-def test_detect_baseline_regions_min_width_excludes_short_runs() -> None:
-    n = 256
-    spec = torch.zeros(n, dtype=torch.float64)
-    # Single point of noise above threshold — should not create a region of width 1.
-    regions = detect_baseline_regions(spec, noise_factor=3.0, min_region_width=10)
-    assert all((end - start) >= 10 for start, end in regions)
+def test_whittaker_averages_noise_across_a_gap_instead_of_following_it() -> None:
+    # The interpolating spline this replaced put a knot at every noisy
+    # anchor sample: on pure noise (σ = 1) it swung to |632| in the gap.
+    g = torch.Generator().manual_seed(0)
+    y = torch.randn(4000, dtype=F64, generator=g)
+    w = torch.zeros(4000, dtype=F64)
+    w[:1000] = 1.0
+    w[3000:] = 1.0
+    base = whittaker(y, 1e7, weights=w)
+    assert float(base[1000:3000].abs().max()) < 1.0
+    assert float((y - base)[:1000].std()) > 0.9  # the noise is left in the corrected trace
 
 
-# ──────────────────────────────────────────────────────────────────────
-# polynomial baseline
-# ──────────────────────────────────────────────────────────────────────
+def test_whittaker_through_anchors_recovers_a_curved_baseline_in_the_gaps() -> None:
+    y, true = _curved(noise=0.0)
+    anchors = _peaks(512, (512 // 3, 2 * 512 // 3)) < 1e-3
+    base = whittaker(y, 1e4, weights=anchors.to(F64))
+    gap = ~anchors
+    assert float((base - true)[gap].abs().max()) < 0.05
 
 
-def test_polynomial_on_flat_baseline_returns_near_zero_off_peaks() -> None:
-    spec = _flat_spectrum(n=512, seed=0)
-    corrected = polynomial(spec, regions=[(0, 100), (400, 512)], degree=2)
-    # Off-peak regions should be close to zero post-correction.
-    off_peak = torch.cat([corrected[:80], corrected[420:]])
-    assert float(off_peak.abs().mean()) < 0.1
+def test_whittaker_needs_two_weighted_samples_and_three_in_all() -> None:
+    w = torch.zeros(10, dtype=F64)
+    w[4] = 1.0
+    assert torch.isnan(whittaker(torch.ones(10, dtype=F64), weights=w)).all()
+    assert torch.isnan(whittaker(torch.ones(2, dtype=F64))).all()
 
 
-def test_polynomial_recovers_curved_baseline() -> None:
-    n = 512
-    spec, true_baseline = _curved_spectrum(n=n, seed=0)
-    corrected = polynomial(spec, regions=[(0, 80), (n - 80, n)], degree=2)
-    recovered_baseline = spec - corrected
-    # In the off-peak outer regions, recovered baseline should match true.
-    off_idx = torch.cat([torch.arange(80), torch.arange(n - 80, n)])
-    err = float(
-        torch.mean((recovered_baseline[off_idx] - true_baseline[off_idx]) ** 2)
-    )
-    assert err < 1e-2
+# ── polynomial ────────────────────────────────────────────────────────
 
 
-# ──────────────────────────────────────────────────────────────────────
-# spline baseline
-# ──────────────────────────────────────────────────────────────────────
+def test_polynomial_through_anchors_recovers_a_curved_baseline_in_the_gaps() -> None:
+    y, true = _curved(noise=0.02)
+    anchors = _peaks(512, (512 // 3, 2 * 512 // 3)) < 1e-3
+    base = polynomial(y, 2, weights=anchors.to(F64))
+    assert float((base - true)[~anchors].abs().max()) < 0.03  # measured where it had no data
 
 
-def test_spline_on_flat_baseline_returns_near_zero_off_peaks() -> None:
-    spec = _flat_spectrum(n=512, seed=0)
-    corrected = spline(spec, regions=[(0, 100), (400, 512)])
-    off_peak = torch.cat([corrected[:80], corrected[420:]])
-    assert float(off_peak.abs().mean()) < 0.1
+def test_polynomial_with_too_few_weighted_samples_is_nan() -> None:
+    w = torch.zeros(50, dtype=F64)
+    w[:3] = 1.0
+    assert torch.isnan(polynomial(torch.ones(50, dtype=F64), 4, weights=w)).all()
 
 
-def test_spline_preserves_shape_and_dtype() -> None:
-    spec = _flat_spectrum(n=256, seed=1)
-    corrected = spline(spec, regions=[(0, 50), (200, 256)])
-    assert corrected.shape == spec.shape
-    assert corrected.dtype == spec.dtype
+# ── arpls ─────────────────────────────────────────────────────────────
 
 
-# ──────────────────────────────────────────────────────────────────────
-# arpls baseline
-# ──────────────────────────────────────────────────────────────────────
+def test_arpls_matches_a_dense_solve_of_baeks_algorithm() -> None:
+    y, _ = _curved(n=300)
+    assert torch.allclose(arpls(y, 1e4), _dense_arpls(y, 1e4), atol=1e-8)
 
 
-def test_arpls_on_flat_baseline_returns_near_zero_off_peaks() -> None:
-    spec = _flat_spectrum(n=512, seed=0)
-    corrected = arpls(spec, lam=1e4)
-    off_peak = torch.cat([corrected[:80], corrected[420:]])
-    assert float(off_peak.abs().mean()) < 0.1
+def test_arpls_recovers_a_curved_baseline_without_regions() -> None:
+    y, true = _curved(n=2048)
+    base = arpls(y, 1e6)
+    assert float((base - true).abs().max()) < 0.1
 
 
-def test_arpls_recovers_curved_baseline_without_regions() -> None:
-    n = 1024
-    spec, true_baseline = _curved_spectrum(n=n, seed=2)
-    corrected = arpls(spec, lam=1e5)
-    recovered_baseline = spec - corrected
-    err = float(torch.mean((recovered_baseline - true_baseline) ** 2))
-    # arPLS without regions should recover the curved baseline to high accuracy.
-    assert err < 5e-2
+def test_arpls_rows_are_independent_and_follow_an_offset() -> None:
+    y, _ = _curved(n=1024)
+    rows = torch.stack([y, y + 5.0, y.flip(0)])
+    base = arpls(rows, 1e5)
+    assert torch.allclose(base[0], arpls(y, 1e5), atol=1e-9)
+    assert torch.allclose(base[1], base[0] + 5.0, atol=1e-6)
+    assert torch.allclose(base[2], arpls(y.flip(0), 1e5), atol=1e-9)
 
 
-def test_arpls_preserves_shape_and_dtype() -> None:
-    spec = _flat_spectrum(n=256, seed=3)
-    corrected = arpls(spec, lam=1e4)
-    assert corrected.shape == spec.shape
-    assert corrected.dtype == spec.dtype
+def test_arpls_ignores_invalid_samples_and_marks_them_nan() -> None:
+    y, _ = _curved(n=600)
+    valid = torch.ones(600, dtype=torch.bool)
+    valid[100:110] = False
+    spoiled = y.clone()
+    spoiled[100:110] = 1e6
+    base = arpls(spoiled, 1e5, valid=valid)
+    assert torch.isnan(base[100:110]).all()
+    assert torch.isfinite(base[valid]).all()
+    clean = arpls(y, 1e5, valid=valid)
+    assert torch.allclose(base[valid], clean[valid])
 
 
-# ──────────────────────────────────────────────────────────────────────
-# Regression: arPLS beats spline on outer-anchor curved-baseline case
-# ──────────────────────────────────────────────────────────────────────
+def test_arpls_of_too_short_a_row_is_nan_not_an_error() -> None:
+    assert torch.isnan(arpls(torch.tensor([1.0, 2.0], dtype=F64))).all()
+    out = arpls(torch.tensor([0.0, 0.0, 0.0, 0.0, 1.0], dtype=F64))
+    assert torch.isfinite(out).all()
 
 
-def test_arpls_beats_spline_on_outer_anchor_curved_baseline() -> None:
-    """The NH-region overshoot regression motivating this port.
+# ── baseline_anchors ──────────────────────────────────────────────────
 
-    With only outer-anchor regions available and a curved (parabolic)
-    baseline plus dense peaks in the middle, the natural cubic spline's
-    boundary conditions force zero second derivative at the endpoints,
-    so the cubic interpolating the middle gap can't match the true
-    curvature. arPLS, which uses no regions, recovers the curved baseline
-    accurately. This test asserts arPLS beats spline by a large margin
-    in mean-squared error over the dense middle region.
-    """
-    n = 1024
-    spec, true_baseline = _curved_spectrum(n=n, seed=4)
 
-    outer_regions = [(0, n // 8), (n - n // 8, n)]
-    spline_corrected = spline(spec, regions=outer_regions)
-    arpls_corrected = arpls(spec, lam=1e5)
+def test_anchors_find_a_baseline_far_from_zero() -> None:
+    # Thresholding |y| (the function this replaced) found nothing here and
+    # the region-based fits raised.
+    g = torch.Generator().manual_seed(1)
+    y = 5.0 + torch.randn(4000, dtype=F64, generator=g) + _peaks(4000, (2000,), height=50.0, sigma=5.0)
+    anchors = baseline_anchors(y)
+    assert float(anchors.float().mean()) > 0.9
+    assert not bool(anchors[1985:2016].any())
 
-    spline_baseline = spec - spline_corrected
-    arpls_baseline = spec - arpls_corrected
 
-    mid_slice = slice(n // 4, 3 * n // 4)
-    spline_err = float(
-        torch.mean((spline_baseline[mid_slice] - true_baseline[mid_slice]) ** 2)
-    )
-    arpls_err = float(
-        torch.mean((arpls_baseline[mid_slice] - true_baseline[mid_slice]) ** 2)
-    )
+def test_anchors_drop_runs_shorter_than_min_width() -> None:
+    g = torch.Generator().manual_seed(2)
+    y = torch.randn(600, dtype=F64, generator=g) + _peaks(600, (200, 230), height=40.0, sigma=3.0)
+    wide = baseline_anchors(y, window=9, min_width=1)
+    narrow = baseline_anchors(y, window=9, min_width=40)
+    assert bool(wide[208:223].any())  # the short run between the peaks
+    assert not bool(narrow[208:223].any())
+    assert bool(narrow[:150].all()) and bool((narrow <= wide).all())
 
-    assert arpls_err < spline_err / 3.0, (
-        f"arpls should clearly beat spline on this fixture. "
-        f"spline MSE={spline_err:.4f}, arpls MSE={arpls_err:.4f}"
-    )
+
+def test_anchors_are_false_where_invalid() -> None:
+    y = torch.zeros(200, dtype=F64) + 0.01 * torch.randn(200, dtype=F64)
+    valid = torch.ones(200, dtype=torch.bool)
+    valid[50:60] = False
+    assert not bool(baseline_anchors(y, valid=valid)[50:60].any())
+
+
+# ── stages ────────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("name", ["arpls", "whittaker", "polynomial"])
+def test_fitted_baselines_are_registered_stages(name: str) -> None:
+    assert name in BASELINES
+    stage = make_stage("baseline", name)
+    y, true = _curved(n=1024)
+    rows = torch.stack([y, y + 3.0])
+    base = stage(rows, torch.ones_like(rows, dtype=torch.bool))
+    assert base.shape == rows.shape
+    assert math.isfinite(float(base.sum()))
+    assert stage.identity()["kind"] == "baseline"

@@ -127,3 +127,17 @@ def test_preserves_shape_and_dtype() -> None:
     out = apply_polynomial_phase(spec, coefficients=[0.1, 0.2])
     assert out.shape == spec.shape
     assert out.dtype == spec.dtype
+
+
+def test_real_input_is_refused() -> None:
+    # A real tensor cannot hold the rotation: 90° left cos(90°)·y ≈ 0.
+    with pytest.raises(ValueError, match="complex"):
+        apply_polynomial_phase(torch.ones(16, dtype=torch.float64), [math.pi / 2])
+
+
+def test_batched_rows_share_the_phase_profile() -> None:
+    rows = torch.ones(3, 32, dtype=torch.complex128)
+    out = apply_polynomial_phase(rows, [0.3, 1.2])
+    assert out.shape == rows.shape
+    assert torch.allclose(out[0], out[2])
+    assert torch.allclose(out[1], apply_polynomial_phase(rows[1], [0.3, 1.2]))
