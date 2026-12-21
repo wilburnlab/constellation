@@ -1,10 +1,25 @@
 # nmrwelder → constellation: Port Plan
 
+Status: 1D shipped (PR #127, 2026-12-20), with the departures from this plan listed under *As shipped*; the plan below is the design as written on 2026-05-08. 2D is the next plan. The module's current state is in [constellation/nmr/CLAUDE.md](../../constellation/nmr/CLAUDE.md).
+
 **Scope.** Greenfield rewrite of `nmrwelder`'s 1D NMR processing pipeline into `constellation.nmr` (NMR-specific code) and `constellation.core.signal` (generic 1D-trace primitives). nmrwelder is reference reading material, not source. The standalone nmrwelder repo is not maintained going forward.
 
 This plan is also a teaching artifact — the work doubles as practice in Python package construction (Damien is aware of and supports this framing). Sections that introduce a packaging idiom call it out and explain *why* it is idiomatic here, alongside the alternatives considered.
 
 ---
+
+## As shipped (2026-12-20)
+
+The review of PR #127 (2026-12-20) found three defects in the math and several places where the port re-implemented what `core` already had; the PR was revised before merging. Where the shipped code departs from the plan below:
+
+- **Baselines** are batched and masked like the rest of `core.signal.baseline` (`[..., N]`, `valid=`, returning the baseline): `polynomial`, `whittaker` (the plan's Whittaker; it replaces the interpolating spline, which put a knot at every noisy anchor sample and swung by hundreds of σ across a gap — the real cause of the "NH-region overshoot") and `arpls`, solved row by row by LAPACK's banded Cholesky (`scipy.linalg.solveh_banded`, the fallback `docs/plans/peak-detection.md` names; ~500× faster than the hand-written Cholesky it replaced). Baseline regions come from `baseline_anchors` (local spread against a robust noise sigma), not from thresholding `|y|`, which failed on any offset baseline. `arpls`, `whittaker` and `polynomial` are registered `BASELINES` stages, and `nmr.processing.baseline.subtract_baseline` applies any of them to a table.
+- **Windows:** only `sine_bell` and `tukey` are in `core.signal.windows` (with `apodize`); Hann / Hamming / Blackman are `torch.signal.windows`'.
+- **Calibration:** `core.signal.calibration` keeps `find_peak_in_window`, refined between samples by the peak layer's `Parabolic` refiner; `linear_axis_calibration` is gone, the Hz → ppm map being a `core.stats.monotone.LinearMap` (`reference.ppm_map`). The polynomial phase lives in `core.signal.phase_correction` (`core.signal.phase` was taken by `PhaseFold`).
+- **Apodization** builds `em` and `gaussian` directly; `core.stats` distributions are not used for windows.
+- **Digital filter:** removal is its own step (`digital_filter.remove_digital_filter`), and the first sample it keeps is already about half the t = 0 value, so `fourier.fft` does not halve it again after removal (`x.nmr.first_point_scale`). Filtered data from DSPFVS < 20 firmware (`GRPDLY = -1`) are refused unless the delay is given; the DECIM/DSPFVS table is not implemented.
+- **The reader** returns a `ReadResult` whose primary table is `NMR_FID_TABLE` (two rows, real and imaginary, the shape in metadata), not a `Bundle` of `Trace1D`, and is not in the suffix registry (an experiment is a directory, which suffix dispatch cannot name).
+- **Every step refuses data in the wrong domain** (`x.nmr.axis_domain`).
+- **Not done:** a real-data regression fixture (and with it a check of spectrum orientation and `ph1` sign against TopSpin), the explainers (`docs/explainers/nmr/`), the example pipeline script.
 
 ## Context
 
@@ -106,11 +121,7 @@ class BrukerReader(RawReader):
 
 Each step is a self-contained change that lands `main`-ready (tests pass, invariants hold) before the next begins.
 
-1. **Scaffold local session-notes infrastructure.**
-   - Create `context/sessions/` and `context/explainers/_drafts/` at constellation root.
-   - Add both to `.gitignore` (mirrors nmrwelder's pattern).
-   - Add a session-note seed file `context/sessions/2026-MM-DD_session-01_port-kickoff.md` capturing this plan's resolution and the open question states.
-   - **Idiom note:** `.gitignore`'d top-level dirs let personal records coexist with the package without polluting the published distribution. Standard alternative is a separate sibling repo; rejected because the notes need to live adjacent to the code being written.
+1. *(Dropped.)* Local session notes are kept outside the repository (`.git/info/exclude` or a sibling directory), not in its `.gitignore`; nothing in the repository refers to them.
 
 2. **Build `core.signal/` skeleton.**
    - Create `constellation/core/signal/__init__.py` exporting `apodize` at the package root, plus modules `baseline.py`, `calibration.py`, `windows.py`, `phase.py`.
