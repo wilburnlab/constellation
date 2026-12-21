@@ -10,41 +10,38 @@ positions in **parts per million**:
 compound — TMS, DSS, a residual solvent peak — has a known ppm value
 (0.00 for TMS / DSS by IUPAC convention; 7.26 for CDCl₃; etc.).
 
-This module composes the generic primitives in
-:mod:`constellation.core.signal.calibration` with NMR domain knowledge:
+This module composes generic primitives with NMR domain knowledge:
 
-    find_peak_in_window       (core) — argmax of the absorption-mode
-                                       spectrum within a Hz search window.
-    linear_axis_calibration   (core) — affine transform applied to an
-                                       axis given one known calibration
-                                       point.
-    SOLVENT_PPM               (this module) — NMR standards database.
+    find_peak_in_window   (core.signal.calibration) — the apex of the
+                          absorption-mode spectrum in a Hz search window,
+                          refined between samples.
+    LinearMap             (core.stats.monotone) — the affine Hz → ppm map
+                          pinned by the reference, with its inverse.
+    SOLVENT_PPM           (this module) — ¹H reference positions.
 
 The public entry point is :func:`set_ppm_scale`, which finds the
 reference peak in Hz, looks up its known ppm position, and stamps the
-calibration metadata. The ppm axis is then constructed on demand from
-the stamped values by :func:`ppm_axis`. Data is stored once; axes are
+calibration metadata. The map is rebuilt from the stamped values by
+:func:`ppm_map`, and the axis by :func:`ppm_axis`. Data is stored once; axes are
 reconstructed from metadata — the standard "schema-stamped Arrow"
 idiom in constellation.
 """
 
 from __future__ import annotations
 
-import json
-
 import pyarrow as pa
 import torch
 
 from constellation.core.io.schemas import unpack_metadata, with_metadata
-from constellation.core.signal.calibration import (
-    find_peak_in_window,
-    linear_axis_calibration,
-)
-from constellation.nmr.io.schemas import fid_to_complex, log_step
+from constellation.core.signal.calibration import find_peak_in_window
+from constellation.core.stats.monotone import LinearMap
+from constellation.nmr.io.schemas import fid_shape, fid_to_complex, log_step, require_domain
 
 
 # ──────────────────────────────────────────────────────────────────────
-# NMR reference-compound standards database.
+# NMR reference-compound standards database: ¹H chemical shifts only.
+# ``set_ppm_scale`` refuses another nucleus unless ``ref_ppm`` is given
+# (CDCl₃ is 7.26 ppm in ¹H and 77.16 in ¹³C).
 #
 # Values for the residual solvent peaks (CDCl₃, DMSO-d₆, D₂O, CD₃OD)
 # are from Gottlieb, Kotlyar & Nudelman (1997) Table 1, the canonical
@@ -97,15 +94,6 @@ SOLVENT_PPM: dict[str, float] = {
 # ──────────────────────────────────────────────────────────────────────
 
 
-def _shape_of(table: pa.Table) -> list[int]:
-    """Read ``x.nmr.shape`` from table metadata, JSON-decoding if needed."""
-    meta = unpack_metadata(table.schema.metadata)
-    shape = meta["x.nmr.shape"]
-    if isinstance(shape, str):
-        shape = json.loads(shape)
-    return [int(n) for n in shape]
-
-
 def hz_axis(table: pa.Table) -> torch.Tensor:
     """Return the direct-dimension Hz axis (offset from carrier).
 
@@ -120,20 +108,16 @@ def hz_axis(table: pa.Table) -> torch.Tensor:
     belongs at the calling layer.
     """
     meta = unpack_metadata(table.schema.metadata)
-    shape = _shape_of(table)
-    n = shape[-1]
+    n = fid_shape(table)[-1]
     sw_hz = float(meta["x.nmr.sw_hz"])
     k = torch.arange(n, dtype=torch.float64)
     return (k - n // 2) * sw_hz / n
 
 
-def ppm_axis(table: pa.Table) -> torch.Tensor:
-    """Return the direct-dimension ppm axis using stamped calibration metadata.
-
-    Composes :func:`hz_axis` with
-    :func:`constellation.core.signal.calibration.linear_axis_calibration`,
-    using the reference position recorded by :func:`set_ppm_scale`:
-    ``ppm = (Hz_axis − x.nmr.ref_hz) / x.nmr.sfo1_mhz + x.nmr.ref_ppm``.
+def ppm_map(table: pa.Table) -> LinearMap:
+    """The Hz → ppm map stamped by :func:`set_ppm_scale`:
+    ``ppm = (Hz − x.nmr.ref_hz) / x.nmr.sfo1_mhz + x.nmr.ref_ppm``, a
+    ``LinearMap`` whose ``inverse`` takes ppm back to Hz.
 
     Raises
     ------
@@ -152,12 +136,14 @@ def ppm_axis(table: pa.Table) -> torch.Tensor:
     sfo1_mhz = float(meta["x.nmr.sfo1_mhz"])
     ref_hz = float(meta["x.nmr.ref_hz"])
     ref_ppm = float(meta["x.nmr.ref_ppm"])
-    return linear_axis_calibration(
-        hz_axis(table),
-        observed_position=ref_hz,
-        target_position=ref_ppm,
-        scale=sfo1_mhz,
-    )
+    hz = hz_axis(table)
+    return LinearMap(1.0 / sfo1_mhz, ref_ppm - ref_hz / sfo1_mhz, domain=(float(hz[0]), float(hz[-1])))
+
+
+def ppm_axis(table: pa.Table) -> torch.Tensor:
+    """The direct-dimension ppm axis, :func:`hz_axis` through :func:`ppm_map`
+    (ascending, as the Hz axis is)."""
+    return ppm_map(table)(hz_axis(table))
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -184,8 +170,10 @@ def set_ppm_scale(
         2. Pull the absorption-mode (real-part) spectrum and the
            direct-dimension Hz axis.
         3. Find the actual Hz position of the reference peak via
-           :func:`core.signal.calibration.find_peak_in_window` —
-           windowed argmax centred on ``expected_hz``.
+           :func:`core.signal.calibration.find_peak_in_window` — the
+           tallest point within the window centred on ``expected_hz``,
+           refined between samples. The spectrum should be phased: an
+           unphased line's tallest real point can sit off its centre.
         4. Stamp ``x.nmr.ref_hz``, ``x.nmr.ref_ppm``, and
            ``x.nmr.reference_compound`` into the table metadata. The
            ppm axis is then reconstructed on demand by
@@ -231,10 +219,17 @@ def set_ppm_scale(
     Raises
     ------
     ValueError
-        If ``compound`` is not in :data:`SOLVENT_PPM` and no
-        ``ref_ppm`` is supplied; or if the search window is outside
-        the available Hz axis.
+        If the table is not a spectrum; if ``compound`` is not in
+        :data:`SOLVENT_PPM`, or the nucleus is not ¹H, and no ``ref_ppm``
+        is supplied; or if the search window is outside the Hz axis.
     """
+    require_domain(table, "freq", "reference.set_ppm_scale")
+    nucleus = unpack_metadata(table.schema.metadata).get("x.nmr.nucleus")
+    if ref_ppm is None and nucleus not in (None, "1H"):
+        raise ValueError(
+            f"SOLVENT_PPM holds ¹H shifts; this spectrum's nucleus is {nucleus!r}. "
+            "Pass the reference's shift for that nucleus as `ref_ppm=`."
+        )
     if ref_ppm is None:
         if compound not in SOLVENT_PPM:
             raise ValueError(
@@ -269,4 +264,4 @@ def set_ppm_scale(
     )
 
 
-__all__ = ["SOLVENT_PPM", "hz_axis", "ppm_axis", "set_ppm_scale"]
+__all__ = ["SOLVENT_PPM", "hz_axis", "ppm_axis", "ppm_map", "set_ppm_scale"]

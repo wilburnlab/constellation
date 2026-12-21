@@ -351,6 +351,8 @@ import constellation.nmr.io.bruker
 import constellation.nmr.io.schemas
 import constellation.nmr.processing
 import constellation.nmr.processing.apodization
+import constellation.nmr.processing.baseline
+import constellation.nmr.processing.digital_filter
 import constellation.nmr.processing.fourier
 import constellation.nmr.processing.phase
 import constellation.nmr.processing.reference

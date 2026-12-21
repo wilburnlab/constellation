@@ -50,12 +50,11 @@ reader lands.
 
 from __future__ import annotations
 
-import json
+from typing import Any
 
+import numpy as np
 import pyarrow as pa
 import torch
-
-from typing import Any
 
 from constellation.core.io.schemas import (
     pack_metadata,
@@ -123,16 +122,7 @@ def fid_to_complex(table: pa.Table) -> torch.Tensor:
             f"got {sorted(components)}"
         )
 
-    metadata = unpack_metadata(table.schema.metadata)
-    if "x.nmr.shape" not in metadata:
-        raise ValueError(
-            "NMR_FID_TABLE is missing required 'x.nmr.shape' metadata key"
-        )
-    shape = metadata["x.nmr.shape"]
-    if isinstance(shape, str):
-        # `unpack_metadata` json-decodes when possible; defensive fallback.
-        shape = json.loads(shape)
-    shape = tuple(int(n) for n in shape)
+    shape = tuple(fid_shape(table))
 
     values, _ = ragged_to_tensors(table, value_column="fid")
     # Order the (real, imag) pair by component to be robust to row ordering.
@@ -171,7 +161,7 @@ def replace_fid_data(table: pa.Table, new_data: torch.Tensor) -> pa.Table:
        table is still recognised by ``cast_to_schema`` consumers.
 
     Callers that need to update *other* metadata fields (e.g. FFT
-    transitions ``x.nmr.domain`` from ``"fid"`` to ``"spectrum"``)
+    transitions ``x.nmr.axis_domain[-1]`` from ``"time"`` to ``"freq"``)
     follow this call with :func:`core.io.schemas.with_metadata`.
 
     Parameters
@@ -198,23 +188,49 @@ def replace_fid_data(table: pa.Table, new_data: torch.Tensor) -> pa.Table:
             f"replace_fid_data requires a complex tensor; got dtype {new_data.dtype}"
         )
 
-    new_data = new_data.detach().to(torch.complex128).cpu()
-    real_flat = new_data.real.reshape(-1).tolist()
-    imag_flat = new_data.imag.reshape(-1).tolist()
-
-    components = pa.array(["real", "imag"], type=pa.string())
-    fid_lists = pa.array(
-        [real_flat, imag_flat], type=pa.list_(pa.float64())
-    )
-    out = pa.Table.from_arrays(
-        [components, fid_lists], schema=NMR_FID_TABLE
-    )
-
     inherited = unpack_metadata(table.schema.metadata)
     inherited["x.nmr.shape"] = list(new_data.shape)
-    # Preserve the schema-name marker from the canonical schema header.
-    schema_marker = unpack_metadata(NMR_FID_TABLE.metadata)
-    return out.replace_schema_metadata(pack_metadata({**schema_marker, **inherited}))
+    return fid_table(new_data, inherited)
+
+
+def fid_table(data: torch.Tensor, metadata: dict[str, Any]) -> pa.Table:
+    """An ``NMR_FID_TABLE`` holding complex ``data`` (any shape, flattened
+    row-major) with ``metadata`` (``x.nmr.*`` keys; ``x.nmr.shape`` is set
+    from ``data``) and the schema-name marker. The values cross to Arrow
+    through one numpy buffer, not Python lists."""
+    data = data.detach().to(torch.complex128).cpu().contiguous()
+    flat = data.reshape(-1)
+    n = flat.numel()
+    values = pa.array(np.concatenate([flat.real.numpy(), flat.imag.numpy()]), type=pa.float64())
+    offsets = pa.array(np.array([0, n, 2 * n], dtype=np.int32))
+    fid_lists = pa.ListArray.from_arrays(offsets, values)
+    components = pa.array(["real", "imag"], type=pa.string())
+    out = pa.Table.from_arrays([components, fid_lists], schema=NMR_FID_TABLE)
+    meta = {**unpack_metadata(NMR_FID_TABLE.metadata), **metadata, "x.nmr.shape": list(data.shape)}
+    return out.replace_schema_metadata(pack_metadata(meta))
+
+
+def fid_shape(table: pa.Table) -> list[int]:
+    """The dimensional shape recorded in ``x.nmr.shape`` (outer to inner,
+    the direct dimension last)."""
+    meta = unpack_metadata(table.schema.metadata)
+    if "x.nmr.shape" not in meta:
+        raise ValueError("NMR_FID_TABLE is missing required 'x.nmr.shape' metadata key")
+    return [int(n) for n in meta["x.nmr.shape"]]
+
+
+def require_domain(table: pa.Table, domain: str, operation: str) -> None:
+    """Refuse ``operation`` unless the direct dimension is in ``domain``
+    (``"time"`` or ``"freq"``, ``x.nmr.axis_domain[-1]``). A table with no
+    recorded state is taken to be a time-domain FID, as the reader writes
+    one."""
+    state = unpack_metadata(table.schema.metadata).get("x.nmr.axis_domain", ["time"])
+    current = state[-1] if isinstance(state, list) and state else "time"
+    if current != domain:
+        raise ValueError(
+            f"{operation} works on the {domain} domain; this table's direct "
+            f"dimension is in the {current} domain (x.nmr.axis_domain = {state!r})."
+        )
 
 
 def log_step(table: pa.Table, step_name: str, **params: Any) -> pa.Table:
@@ -263,4 +279,12 @@ def log_step(table: pa.Table, step_name: str, **params: Any) -> pa.Table:
     return with_metadata(table, {"x.nmr.processing_history": history})
 
 
-__all__ = ["NMR_FID_TABLE", "fid_to_complex", "log_step", "replace_fid_data"]
+__all__ = [
+    "NMR_FID_TABLE",
+    "fid_shape",
+    "fid_table",
+    "fid_to_complex",
+    "log_step",
+    "replace_fid_data",
+    "require_domain",
+]

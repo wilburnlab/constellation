@@ -10,7 +10,6 @@ step once the test-fixture binary handling decision lands.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
 
 import numpy as np
 import pyarrow as pa
@@ -22,110 +21,7 @@ from constellation.core.io.readers import ReadResult
 from constellation.core.io.schemas import unpack_metadata
 from constellation.nmr.io.bruker import BrukerReader
 from constellation.nmr.io.schemas import NMR_FID_TABLE, fid_to_complex
-
-
-# ──────────────────────────────────────────────────────────────────────
-# Synthetic Bruker dataset generator
-# ──────────────────────────────────────────────────────────────────────
-
-
-# Fields populated by default. Tests override via kwargs.
-_DEFAULT_ACQUS: dict[str, Any] = {
-    "TD": 2048,         # = 2 × n_complex (default n_complex = 1024)
-    "SW_h": 10000.0,
-    # SFO1, BF1, O1 satisfy the Bruker relation SFO1 = BF1 + O1/1e6.
-    # The carrier sits 2400 Hz above the BF1 frequency, putting TMS
-    # (at the BF1 frequency by convention) at -2400 Hz in the
-    # carrier-relative spectrum — typical ¹H NMR setup.
-    "SFO1": 600.0024,
-    "BF1": 600.0,
-    "O1": 2400.0,
-    "GRPDLY": 67.98,
-    "DTYPA": 0,
-    "BYTORDA": 0,
-    "NS": 16,
-    "RG": 256.0,
-    "PULPROG": "zg30",
-    "NUC1": "1H",
-    "TE": 298.0,
-    "SOLVENT": "D2O",
-    "INSTRUM": "AVANCE600",
-}
-
-
-def _write_acqus(path: Path, params: dict[str, Any]) -> None:
-    """Write a JCAMP-DX acqus file from a flat ``{KEY: value}`` dict."""
-    lines = [
-        "##TITLE= Parameter file, synthetic test fixture",
-        "##JCAMP-DX= 5.00 Bruker JCAMP library",
-        "##DATA TYPE= Parameter Values",
-        "##ORIGIN= constellation tests",
-        "##OWNER= constellation",
-    ]
-    for key, value in params.items():
-        if isinstance(value, str):
-            lines.append(f"##${key}= <{value}>")
-        elif isinstance(value, int):
-            lines.append(f"##${key}= {value}")
-        else:
-            lines.append(f"##${key}= {value:.6f}")
-    lines.append("##END=")
-    path.write_text("\n".join(lines) + "\n", encoding="latin-1")
-
-
-def _write_fid_binary(
-    path: Path,
-    *,
-    real: np.ndarray,
-    imag: np.ndarray,
-    dtypa: int,
-    bytorda: int,
-) -> None:
-    """Write a Bruker FID binary (interleaved real/imag) at the given dtype/order."""
-    base = "i4" if dtypa == 0 else "f8"
-    order = "<" if bytorda == 0 else ">"
-    np_dtype = np.dtype(f"{order}{base}")
-
-    interleaved = np.empty(real.size * 2, dtype=np.float64)
-    interleaved[0::2] = real
-    interleaved[1::2] = imag
-    path.write_bytes(interleaved.astype(np_dtype).tobytes())
-
-
-def write_synthetic_bruker_1d(
-    directory: Path,
-    *,
-    n_complex: int = 1024,
-    real: np.ndarray | None = None,
-    imag: np.ndarray | None = None,
-    **acqus_overrides: Any,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Build a minimal synthetic Bruker 1D experiment under `directory`.
-
-    Returns the ``(real, imag)`` arrays that were written so tests can
-    assert numerical recovery. Caller is responsible for ``directory``
-    already existing.
-    """
-    params = {**_DEFAULT_ACQUS, **acqus_overrides}
-    params["TD"] = 2 * n_complex
-
-    # Defaults use integer-valued arrays so they round-trip safely through the
-    # Bruker int32 default (DTYPA=0). Tests that exercise floating-point
-    # storage explicitly override DTYPA=2.
-    if real is None:
-        real = (np.arange(n_complex, dtype=np.float64) - n_complex // 2)
-    if imag is None:
-        imag = (np.arange(n_complex, dtype=np.float64) - n_complex // 4) * 2
-
-    _write_acqus(directory / "acqus", params)
-    _write_fid_binary(
-        directory / "fid",
-        real=real,
-        imag=imag,
-        dtypa=int(params["DTYPA"]),
-        bytorda=int(params["BYTORDA"]),
-    )
-    return real, imag
+from _nmr_fixtures import DEFAULT_ACQUS, write_acqus, write_fid_binary, write_synthetic_bruker_1d
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -228,11 +124,14 @@ def test_metadata_stamps_required_x_nmr_keys(tmp_path: Path) -> None:
 
 
 def test_metadata_stamps_optional_keys_when_present(tmp_path: Path) -> None:
-    write_synthetic_bruker_1d(tmp_path, n_complex=256)
+    write_synthetic_bruker_1d(tmp_path, n_complex=256, GRPDLY=67.98, DIGMOD=1, DECIM=1680, DSPFVS=20)
     result = BrukerReader().read(tmp_path)
     meta = unpack_metadata(result.primary.schema.metadata)
 
     assert meta["x.nmr.grpdly"] == 67.98
+    assert meta["x.nmr.digmod"] == 1.0
+    assert meta["x.nmr.decim"] == 1680.0
+    assert meta["x.nmr.dspfvs"] == 20.0
     assert meta["x.nmr.nucleus"] == "1H"
     assert meta["x.nmr.ns"] == 16
     assert meta["x.nmr.rg"] == 256.0
@@ -253,10 +152,10 @@ def test_metadata_skips_optional_keys_when_absent(tmp_path: Path) -> None:
         "DTYPA": 0,
         "BYTORDA": 0,
     }
-    _write_acqus(tmp_path / "acqus", minimal_params)
+    write_acqus(tmp_path / "acqus", minimal_params)
     real = np.zeros(256, dtype=np.float64)
     imag = np.zeros(256, dtype=np.float64)
-    _write_fid_binary(
+    write_fid_binary(
         tmp_path / "fid", real=real, imag=imag, dtypa=0, bytorda=0
     )
 
@@ -318,7 +217,7 @@ def test_missing_acqus_raises(tmp_path: Path) -> None:
 
 
 def test_missing_fid_and_ser_raises(tmp_path: Path) -> None:
-    _write_acqus(tmp_path / "acqus", _DEFAULT_ACQUS)
+    write_acqus(tmp_path / "acqus", DEFAULT_ACQUS)
     with pytest.raises(FileNotFoundError, match="neither 'fid' nor 'ser'"):
         BrukerReader().read(tmp_path)
 
@@ -377,3 +276,22 @@ def test_fid_to_complex_rejects_missing_shape_metadata() -> None:
     # NMR_FID_TABLE already carries schema_name metadata but not x.nmr.shape.
     with pytest.raises(ValueError, match="x.nmr.shape"):
         fid_to_complex(table)
+
+
+def test_odd_td_is_refused(tmp_path: Path) -> None:
+    """An odd TD gave real and imag rows of different lengths, a table that
+    fid_to_complex could not read back."""
+    write_synthetic_bruker_1d(tmp_path, n_complex=64)
+    params = {**DEFAULT_ACQUS, "TD": 127}
+    write_acqus(tmp_path / "acqus", params)
+    with pytest.raises(ValueError, match="even"):
+        BrukerReader().read(tmp_path)
+
+
+def test_ser_is_refused_without_being_read(tmp_path: Path) -> None:
+    """A ser file can be gigabytes; refusing 2D data must not read it first
+    (a directory named ser cannot be read at all)."""
+    write_synthetic_bruker_1d(tmp_path, n_complex=64)
+    (tmp_path / "ser").mkdir()
+    with pytest.raises(NotImplementedError):
+        BrukerReader().read(tmp_path)

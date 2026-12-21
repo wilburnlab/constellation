@@ -43,13 +43,20 @@ def phase_correct(
 
         - ``ph0``: constant phase added to every point. Source: receiver
           phase offset between excitation and acquisition.
-        - ``ph1``: linear phase ramp across the spectrum. Source: finite
-          dead time before acquisition starts, residual GRPDLY effects
-          if not fully removed in :func:`fourier.fft`, frequency-dependent
-          probe response.
+        - ``ph1``: linear phase ramp across the spectrum. Source: the
+          time between excitation and the first sample (dead time, and
+          what is left of the digital filter's delay after
+          :func:`digital_filter.remove_digital_filter`), the probe's
+          frequency response.
         - ``pivot``: the spectral index at which only ``ph0`` contributes
           (the linear term is zero there). Defaults to ``N // 2``, the
           centre of an fftshifted spectrum — i.e., the carrier frequency.
+
+    Index ``k`` ascends in frequency (``fourier.fft``), so ``ph1`` here
+    turns the phase over the spectrum from low to high frequency. TopSpin
+    and nmrglue index from the high-ppm end and pivot elsewhere (nmrglue's
+    ``ps`` at index 0), so a ``ph1`` copied from them needs its sign and
+    pivot translated; values are not interchangeable as they stand.
 
     Parameters
     ----------

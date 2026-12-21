@@ -1,19 +1,17 @@
 """NMR-conventional apodization wrappers.
 
-Each function takes an ``NMR_FID_TABLE`` in and returns an
-``NMR_FID_TABLE`` out, applying a multiplicative window to the
-time-domain FID. The actual window-multiply operation is
-:func:`constellation.core.signal.apodize`; the window shapes come from
-:func:`constellation.core.signal.windows` (sine bell + DSP standards)
-and from :mod:`constellation.core.stats` (Gaussian distribution
-evaluated as a window). This module concentrates NMR domain
-conventions: Hz line-broadening parameters, dwell-time-derived time
-axis, the conventional names ``em`` / ``gaussian`` / ``sine_bell``.
+Each function takes an ``NMR_FID_TABLE`` in the time domain and returns
+one, the FID multiplied by a window along the direct dimension
+(:func:`constellation.core.signal.apodize`). The sine bell is
+:func:`constellation.core.signal.windows.sine_bell`; ``em`` and
+``gaussian`` are built here, because their parameters are NMR's: line
+broadenings in Hz on the time axis ``t = i / sw_hz``.
 
 Mathematical content:
 
     em(lb)              w(t) = exp(-π·lb·t)
-                        FT-dual: Lorentzian of HWHM lb/π in frequency
+                        FT-dual: Lorentzian of FWHM lb Hz (TopSpin's EM,
+                        NMRPipe's EM)
     gaussian(lb, gb)    w(t) = exp(-π·lb·t) · exp(-(π·gb·t)² / (4·ln 2))
                         FT-dual: convolution of a Lorentzian (from lb)
                         and a Gaussian of FWHM gb in frequency
@@ -34,12 +32,14 @@ import pyarrow as pa
 import torch
 
 from constellation.core.io.schemas import unpack_metadata
-from constellation.core.signal import apodize as _apodize
+from constellation.core.signal.windows import apodize as _apodize
 from constellation.core.signal.windows import sine_bell as _sine_bell_window
 from constellation.nmr.io.schemas import (
+    fid_shape,
     fid_to_complex,
     log_step,
     replace_fid_data,
+    require_domain,
 )
 
 
@@ -50,14 +50,8 @@ def _time_axis_seconds(table: pa.Table) -> torch.Tensor:
     dimension size (``x.nmr.shape[-1]``) and ``sw_hz`` is the direct
     sweep width.
     """
-    meta = unpack_metadata(table.schema.metadata)
-    shape = meta["x.nmr.shape"]
-    if isinstance(shape, str):
-        import json
-
-        shape = json.loads(shape)
-    n_direct = int(shape[-1])
-    sw_hz = float(meta["x.nmr.sw_hz"])
+    n_direct = fid_shape(table)[-1]
+    sw_hz = float(unpack_metadata(table.schema.metadata)["x.nmr.sw_hz"])
     dwell_s = 1.0 / sw_hz
     return torch.arange(n_direct, dtype=torch.float64) * dwell_s
 
@@ -69,8 +63,8 @@ def em(table: pa.Table, lb: float) -> pa.Table:
     spectral lineshapes via Fourier duality (the FT of an exponential
     decay is a Lorentzian; the FT-dual of multiplying by an exponential
     in time is convolving with a Lorentzian in frequency). ``lb`` is
-    the resulting Lorentzian HWHM in Hz × π — i.e., setting ``lb = 1.0``
-    Hz convolves the spectrum with a Lorentzian of HWHM ≈ 0.32 Hz.
+    that Lorentzian's full width at half maximum in Hz: ``lb = 1.0``
+    widens every line by 1 Hz (TopSpin's and NMRPipe's convention).
 
     Positive ``lb`` broadens (sacrifices resolution for SNR by
     down-weighting the noisy tail of the FID); negative ``lb`` sharpens
@@ -89,6 +83,7 @@ def em(table: pa.Table, lb: float) -> pa.Table:
     pa.Table
         Apodized FID, same schema and metadata (shape unchanged).
     """
+    require_domain(table, "time", "apodization.em")
     t = _time_axis_seconds(table)
     window = torch.exp(-torch.pi * lb * t)
     fid = fid_to_complex(table)
@@ -110,11 +105,14 @@ def gaussian(table: pa.Table, lb: float, gb: float) -> pa.Table:
 
     The conversion between Hz line-broadening and time-domain
     Gaussian σ is the standard FT relationship for a Gaussian:
-    ``σ_t = √(2·ln 2) / (π·gb)``. The Gaussian factor in time is then
-    ``exp(-t² / (2·σ_t²))`` — exactly the unnormalized
-    ``NormalDistribution`` shape from :mod:`constellation.core.stats`,
-    here evaluated directly because the windowing use case wants the
-    unnormalized PDF rather than the probability density.
+    ``σ_t = √(2·ln 2) / (π·gb)``, the factor in time being
+    ``exp(-t² / (2·σ_t²))``, centred at t = 0.
+
+    This is not TopSpin's ``GM``, whose ``GB`` is the fraction of the
+    acquisition time at which the window peaks and whose ``LB`` must be
+    negative; TopSpin parameters do not carry over. It is NMRPipe's ``GM``
+    with its centre ``g3 = 0``, ``lb`` its inverse-exponential width ``-g1``
+    and ``gb`` its Gaussian width ``g2``.
 
     Parameters
     ----------
@@ -138,6 +136,7 @@ def gaussian(table: pa.Table, lb: float, gb: float) -> pa.Table:
     """
     if gb <= 0.0:
         raise ValueError(f"`gb` must be positive (got {gb}).")
+    require_domain(table, "time", "apodization.gaussian")
     t = _time_axis_seconds(table)
     exp_term = torch.exp(-torch.pi * lb * t)
     # Gaussian: exp(-(π·gb·t)² / (4·ln 2)) = exp(-t² / (2·σ_t²))
@@ -185,13 +184,8 @@ def sine_bell(
     pa.Table
         Apodized FID, same schema and metadata.
     """
-    meta = unpack_metadata(table.schema.metadata)
-    shape = meta["x.nmr.shape"]
-    if isinstance(shape, str):
-        import json
-
-        shape = json.loads(shape)
-    n_direct = int(shape[-1])
+    require_domain(table, "time", "apodization.sine_bell")
+    n_direct = fid_shape(table)[-1]
     window = _sine_bell_window(n_direct, off=off, end=end, power=power)
     fid = fid_to_complex(table)
     out = replace_fid_data(table, _apodize(fid, window))

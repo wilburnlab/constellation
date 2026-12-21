@@ -39,7 +39,11 @@ dimension (``acqus``):
                 Carrier for Hz ↔ ppm conversion.
     BF1         Base Larmor frequency in MHz (field-strength label).
     O1          Transmitter offset from BF1 in Hz.
-    GRPDLY      Digital-filter group delay in points (modern AVANCE).
+    GRPDLY      Digital-filter group delay in points (modern AVANCE;
+                -1 on DSPFVS < 20 firmware, where it comes from a table).
+    DIGMOD      Digitizer mode (0 = analogue, no digital filter).
+    DECIM       Digital-filter decimation factor.
+    DSPFVS      Digital-filter firmware version.
     DTYPA       FID encoding: 0 = int32, 2 = float64.
     BYTORDA     Byte order: 0 = little-endian, 1 = big-endian.
     NS          Number of scans.
@@ -66,13 +70,11 @@ from pathlib import Path
 from typing import Any, ClassVar
 
 import numpy as np
-import pyarrow as pa
 import torch
 
 from constellation.core.io.bundle import Bundle
 from constellation.core.io.readers import RawReader, ReadResult
-from constellation.core.io.schemas import pack_metadata
-from constellation.nmr.io.schemas import NMR_FID_TABLE
+from constellation.nmr.io.schemas import fid_table
 
 
 # DTYPA code → (torch dtype for direct decode, raw element size in bytes).
@@ -193,13 +195,14 @@ _KNOWN_MEMBERS: tuple[str, ...] = (
 )
 
 
-def _discover_bruker_files(source: Path | Bundle | str) -> dict[str, bytes | Path]:
+def _discover_bruker_files(source: Path | Bundle | str) -> dict[str, bytes | Path | None]:
     """Resolve ``source`` and return the bytes of every Bruker file present.
 
     Returns a dict with keys for each file actually found (subset of
     :data:`_KNOWN_MEMBERS`) plus a sentinel ``"__root__"`` carrying the
     directory ``Path`` for diagnostics. ``acqus`` is required; absence
-    raises ``FileNotFoundError``.
+    raises ``FileNotFoundError``. A ``ser`` file is noted (value None) but
+    not read: it can be gigabytes, and the reader refuses 2D+ data.
     """
     if isinstance(source, Bundle):
         members = set(source.members())
@@ -210,7 +213,7 @@ def _discover_bruker_files(source: Path | Bundle | str) -> dict[str, bytes | Pat
         out: dict[str, bytes | Path] = {"__root__": Path(source.path)}
         for name in _KNOWN_MEMBERS:
             if name in members:
-                out[name] = source.open(name)
+                out[name] = None if name == "ser" else source.open(name)
         return out
 
     root = Path(source)
@@ -226,7 +229,7 @@ def _discover_bruker_files(source: Path | Bundle | str) -> dict[str, bytes | Pat
     for name in _KNOWN_MEMBERS:
         path = root / name
         if path.exists():
-            out[name] = path.read_bytes()
+            out[name] = None if name == "ser" else path.read_bytes()
     return out
 
 
@@ -244,29 +247,21 @@ def _decode_1d(
     1D shape inference (``[TD // 2]``) and 1D metadata stamping.
     """
     td = int(raw_acqus["TD"])
+    if td <= 0 or td % 2:
+        raise ValueError(
+            f"acqus TD = {td}: a 1D FID holds interleaved (real, imag) pairs, "
+            f"so TD must be a positive even count. Experiment: {root}"
+        )
     dtypa = int(raw_acqus.get("DTYPA", 0))
     bytorda = int(raw_acqus.get("BYTORDA", 0))
 
     real, imag = _decode_fid(fid_bytes, td=td, dtypa=dtypa, bytorda=bytorda)
     n_complex = int(real.shape[-1])
 
-    components = pa.array(["real", "imag"], type=pa.string())
-    fid_lists = pa.array(
-        [real.tolist(), imag.tolist()],
-        type=pa.list_(pa.float64()),
-    )
-    primary = pa.Table.from_arrays(
-        [components, fid_lists],
-        schema=NMR_FID_TABLE,
-    )
-
     nmr_meta = _build_nmr_metadata(
         raw_acqus, shape=[n_complex], dimensionality=1
     )
-    existing = NMR_FID_TABLE.metadata or {}
-    primary = primary.replace_schema_metadata(
-        {**existing, **pack_metadata(nmr_meta)}
-    )
+    primary = fid_table(torch.complex(real, imag), nmr_meta)
 
     run_metadata: dict[str, Any] = {
         "run_id": _derive_run_id(root),
@@ -419,6 +414,9 @@ def _build_nmr_metadata(
         x.nmr.bf1_mhz               Base Larmor frequency (channel 1, MHz).
         x.nmr.o1_hz                 Transmitter offset from BF1 (Hz).
         x.nmr.grpdly                Digital-filter group delay in points.
+        x.nmr.digmod                Digitizer mode (0 analogue; else digital).
+        x.nmr.decim                 Digital-filter decimation factor.
+        x.nmr.dspfvs                Digital-filter firmware version.
         x.nmr.nucleus               Nucleus on channel 1 (e.g. '1H').
         x.nmr.dtypa                 Bruker FID encoding code (0 / 2).
         x.nmr.bytorda               Bruker FID byte-order code (0 / 1).
@@ -452,6 +450,12 @@ def _build_nmr_metadata(
     }
     if "GRPDLY" in raw_acqus:
         out["x.nmr.grpdly"] = float(raw_acqus["GRPDLY"])
+    # The digital filter's settings: whether one was applied (DIGMOD 0 is
+    # analogue), its decimation and firmware version, from which data of
+    # DSPFVS < 20 (GRPDLY = -1) take their group delay.
+    for key, name in (("DIGMOD", "x.nmr.digmod"), ("DECIM", "x.nmr.decim"), ("DSPFVS", "x.nmr.dspfvs")):
+        if key in raw_acqus:
+            out[name] = float(raw_acqus[key])
     if "NUC1" in raw_acqus:
         out["x.nmr.nucleus"] = str(raw_acqus["NUC1"])
     if "NS" in raw_acqus:

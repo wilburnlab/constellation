@@ -20,100 +20,7 @@ from constellation.core.io.schemas import unpack_metadata
 from constellation.nmr.io.bruker import BrukerReader
 from constellation.nmr.io.schemas import fid_to_complex
 from constellation.nmr.processing import fourier, reference
-
-
-# ──────────────────────────────────────────────────────────────────────
-# Synthetic Bruker dataset generator (duplicated in each NMR test file
-# to keep them self-contained; matches the constellation convention of
-# fixtures defined where they are used).
-# ──────────────────────────────────────────────────────────────────────
-
-
-_DEFAULT_ACQUS: dict[str, Any] = {
-    "TD": 2048,
-    "SW_h": 10000.0,
-    # SFO1, BF1, O1 satisfy the Bruker relation SFO1 = BF1 + O1/1e6.
-    "SFO1": 600.0024,
-    "BF1": 600.0,
-    "O1": 2400.0,
-    "GRPDLY": 67.98,
-    "DTYPA": 0,
-    "BYTORDA": 0,
-    "NS": 16,
-    "RG": 256.0,
-    "PULPROG": "zg30",
-    "NUC1": "1H",
-    "TE": 298.0,
-    "SOLVENT": "D2O",
-    "INSTRUM": "AVANCE600",
-}
-
-
-def _write_acqus(path: Path, params: dict[str, Any]) -> None:
-    """Write a JCAMP-DX acqus file from a flat ``{KEY: value}`` dict."""
-    lines = [
-        "##TITLE= Parameter file, synthetic test fixture",
-        "##JCAMP-DX= 5.00 Bruker JCAMP library",
-        "##DATA TYPE= Parameter Values",
-        "##ORIGIN= constellation tests",
-        "##OWNER= constellation",
-    ]
-    for key, value in params.items():
-        if isinstance(value, str):
-            lines.append(f"##${key}= <{value}>")
-        elif isinstance(value, int):
-            lines.append(f"##${key}= {value}")
-        else:
-            lines.append(f"##${key}= {value:.6f}")
-    lines.append("##END=")
-    path.write_text("\n".join(lines) + "\n", encoding="latin-1")
-
-
-def _write_fid_binary(
-    path: Path,
-    *,
-    real: np.ndarray,
-    imag: np.ndarray,
-    dtypa: int,
-    bytorda: int,
-) -> None:
-    """Write a Bruker FID binary (interleaved real/imag) at the given dtype/order."""
-    base = "i4" if dtypa == 0 else "f8"
-    order = "<" if bytorda == 0 else ">"
-    np_dtype = np.dtype(f"{order}{base}")
-
-    interleaved = np.empty(real.size * 2, dtype=np.float64)
-    interleaved[0::2] = real
-    interleaved[1::2] = imag
-    path.write_bytes(interleaved.astype(np_dtype).tobytes())
-
-
-def write_synthetic_bruker_1d(
-    directory: Path,
-    *,
-    n_complex: int = 1024,
-    real: np.ndarray | None = None,
-    imag: np.ndarray | None = None,
-    **acqus_overrides: Any,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Build a minimal synthetic Bruker 1D experiment under ``directory``."""
-    params = {**_DEFAULT_ACQUS, **acqus_overrides}
-    params["TD"] = 2 * n_complex
-
-    if real is None:
-        real = (np.arange(n_complex, dtype=np.float64) - n_complex // 2)
-    if imag is None:
-        imag = (np.arange(n_complex, dtype=np.float64) - n_complex // 4) * 2
-
-    _write_acqus(directory / "acqus", params)
-    _write_fid_binary(
-        directory / "fid",
-        real=real,
-        imag=imag,
-        dtypa=int(params["DTYPA"]),
-        bytorda=int(params["BYTORDA"]),
-    )
-    return real, imag
+from _nmr_fixtures import write_synthetic_bruker_1d
 
 
 # Match SFO1 in the default fixture so the calibration math lines up.
@@ -135,8 +42,7 @@ def _spectrum_with_lorentzian_peak(
     time domain Fourier-transforms to a Lorentzian peak at frequency f
     (FWHM ``≈ 1 / (π · T2*)``). The default ``T2* = 50 ms`` gives a
     small-molecule-typical peak (FWHM ≈ 6.4 Hz on a 10 kHz spectral
-    window). See ``context/explainers/_drafts/figures/test_fixture_fid_spectrum.py``
-    for the visualisation.
+    window).
     """
     n = n_complex
     dwell_s = 1.0 / sw_hz
@@ -360,14 +266,14 @@ def test_ppm_axis_reference_compound_lands_at_zero(tmp_path: Path) -> None:
         search_half_width_hz=100.0,
     )
 
-    axis_hz = reference.hz_axis(referenced)
-    axis_ppm = reference.ppm_axis(referenced)
-
-    # Find the index closest to the recorded ref_hz; ppm there should be ~0.
+    # The reference lands at 0 ppm exactly, and its position is refined
+    # between samples (this grid's spacing is 4.88 Hz).
     meta = unpack_metadata(referenced.schema.metadata)
     ref_hz = float(meta["x.nmr.ref_hz"])
-    ref_idx = int(torch.argmin(torch.abs(axis_hz - ref_hz)))
-    assert abs(float(axis_ppm[ref_idx]) - 0.0) < 0.001
+    assert float(reference.ppm_map(referenced)(torch.tensor([ref_hz], dtype=torch.float64))[0]) == pytest.approx(0.0, abs=1e-12)
+    assert abs(ref_hz - peak_hz) < 1.0
+    assert torch.allclose(reference.ppm_map(referenced).inverse(reference.ppm_axis(referenced)),
+                          reference.hz_axis(referenced))  # fmt: skip
 
 
 def test_ppm_axis_slope_matches_one_over_sfo1(tmp_path: Path) -> None:
@@ -452,3 +358,23 @@ def test_multi_peak_ppm_offset_matches_expected(tmp_path: Path) -> None:
     nominal_expected = (peak2_hz - peak1_hz) / sfo1_mhz
     bin_ppm = sw_hz / n / sfo1_mhz
     assert abs(actual_peak2_ppm - nominal_expected) < 3 * bin_ppm
+
+
+def test_set_ppm_scale_refuses_a_time_domain_fid(tmp_path: Path) -> None:
+    write_synthetic_bruker_1d(tmp_path, n_complex=128, DTYPA=2)
+    fid = BrukerReader().read(tmp_path).primary
+    with pytest.raises(ValueError, match="freq domain"):
+        reference.set_ppm_scale(fid, compound="TMS", expected_hz=-2400.0)
+
+
+def test_set_ppm_scale_refuses_proton_shifts_for_another_nucleus(tmp_path: Path) -> None:
+    """SOLVENT_PPM holds ¹H shifts: CDCl3 is 7.26 ppm in ¹H, 77.16 in ¹³C."""
+    peak_hz = -2400.0
+    write_synthetic_bruker_1d(tmp_path, n_complex=2048, DTYPA=2, NUC1="13C",
+                              real=np.cos(2 * np.pi * peak_hz * np.arange(2048) / 10000.0) * np.exp(-np.arange(2048) / 400.0),
+                              imag=np.sin(2 * np.pi * peak_hz * np.arange(2048) / 10000.0) * np.exp(-np.arange(2048) / 400.0))  # fmt: skip
+    spectrum = fourier.fft(BrukerReader().read(tmp_path).primary)
+    with pytest.raises(ValueError, match="nucleus"):
+        reference.set_ppm_scale(spectrum, compound="CDCl3", expected_hz=peak_hz)
+    out = reference.set_ppm_scale(spectrum, compound="CDCl3", expected_hz=peak_hz, ref_ppm=77.16)
+    assert unpack_metadata(out.schema.metadata)["x.nmr.ref_ppm"] == 77.16

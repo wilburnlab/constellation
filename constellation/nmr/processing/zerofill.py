@@ -26,8 +26,7 @@ from __future__ import annotations
 import pyarrow as pa
 import torch
 
-from constellation.core.io.schemas import unpack_metadata
-from constellation.nmr.io.schemas import fid_to_complex, log_step, replace_fid_data
+from constellation.nmr.io.schemas import fid_shape, fid_to_complex, log_step, replace_fid_data, require_domain
 
 
 def to_size(table: pa.Table, target_size: int) -> pa.Table:
@@ -57,6 +56,7 @@ def to_size(table: pa.Table, target_size: int) -> pa.Table:
     ValueError
         If ``target_size`` is smaller than the current direct-dimension size.
     """
+    require_domain(table, "time", "zerofill")
     fid = fid_to_complex(table)
     current = int(fid.shape[-1])
     if target_size < current:
@@ -91,13 +91,7 @@ def double(table: pa.Table) -> pa.Table:
     pa.Table
         FID with direct dimension doubled by zero-padding.
     """
-    meta = unpack_metadata(table.schema.metadata)
-    shape = meta["x.nmr.shape"]
-    if isinstance(shape, str):
-        import json
-
-        shape = json.loads(shape)
-    current = int(shape[-1])
+    current = fid_shape(table)[-1]
     return to_size(table, 2 * current)
 
 
@@ -119,13 +113,7 @@ def to_next_power_of_two(table: pa.Table) -> pa.Table:
     pa.Table
         FID zero-filled up to the next power of two.
     """
-    meta = unpack_metadata(table.schema.metadata)
-    shape = meta["x.nmr.shape"]
-    if isinstance(shape, str):
-        import json
-
-        shape = json.loads(shape)
-    current = int(shape[-1])
+    current = fid_shape(table)[-1]
     if current <= 0:
         raise ValueError("Cannot zero-fill a zero-length FID.")
     # Smallest power of two >= current.
