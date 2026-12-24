@@ -725,14 +725,21 @@ shared by the three).
     `dependent` per scan: from the column, or for a bundle from before v6 from its filter strings,
     or -1 where nothing says (an imported `.dia`).
   - `Ledger.assignment()` gives 1 where the instrument assigned the precursor (a data-dependent
-    scan recording a charge or a monoisotopic m/z), 0 where the method fixed the header, and -1
-    where it is unknown, not false. `assigned_charge()` and `assigned_monoisotopic_mz()` hold the
-    values where it is 1.
+    scan recording a charge or a monoisotopic m/z); -1 where the header records one and nothing says
+    whether the scan was data-dependent (an assignment that may or may not be); and 0 otherwise: a
+    scan the method fixed, or a header recording neither, whatever is known of the scan, since there
+    is then nothing to compare. An imported `.dia` records neither, so its scans are 0 with
+    `dependent` -1. `assigned_charge()` and `assigned_monoisotopic_mz()` hold the values where it is
+    1, and a feature comparing a query with the header (§1.2's flag) is null wherever it is not.
   - A targeted scan (tMS2, PRM) is not data-dependent: its charge is the inclusion list's, which the
     method fixed. It is kept, and `assignment()` gives 0.
+  - The filter-string fallback reads the `d` / `!d` token among a Thermo filter's flags (an
+    analyzer first, the token before the scan's level) and nothing else of the filter, so a filter
+    malformed elsewhere still answers and a string that is not a Thermo filter says nothing (Codex's
+    re-review of #133, findings 2 and 3; the filter parser no longer raises on an energy cut short).
   - Tests: DIA runs of 8–20 cycles give the same answer, a repeatedly targeted run keeps its
-    assignments, a slice of a run gives what the whole run gives, and bundles from before v6 read
-    their filter strings.
+    assignments, a slice of a run gives what the whole run gives, bundles from before v6 read
+    their filter strings (a malformed one included), and `assignment()`'s truth table.
 - The isolation bounds are the window isolated, `target + offset ± width / 2`, with the scan
   event's width and Thermo's isolation offset (a reader test with a nonzero offset). Two real DIA
   runs surveyed (an Orbitrap run of 112,632 scans, a Stellar run of 236,340) had every offset 0

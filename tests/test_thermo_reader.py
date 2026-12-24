@@ -133,6 +133,31 @@ class TestFilterStringParser:
         assert dependent_from_filter("FTMS + c NSI d Full ms2 429.0887@hcd27.00 [59.6667-895.0000]") is True
         assert dependent_from_filter(None) is None and dependent_from_filter("not a filter") is None
 
+    def test_the_dependent_flag_needs_a_thermo_filter(self):
+        """Only a filter Thermo would write answers (an analyzer first, a
+        level among its tokens), and only a ``d`` among its flags; until
+        Codex's review of #133, ``"d"`` and ``"not a d filter"`` read as
+        data-dependent and ``"FTMS"`` as not (finding 2)."""
+        from constellation.massspec.readers.thermo._filter import dependent_from_filter
+
+        for text in ("d", "!d", "not a d filter", "FTMS", "FTMS d", "a d FTMS Full ms2"):
+            assert dependent_from_filter(text) is None, text
+            assert "dependent" not in parse_filter_string(text), text
+        # A "d" after the level is not the flag.
+        assert dependent_from_filter("FTMS + c NSI Full ms2 500.00@hcd30.00 d [100.0-900.0]") is False
+
+    def test_a_filter_cut_short_in_its_energy_still_parses(self):
+        """``@hcd.`` raised ValueError from ``float('.')`` (Codex's review of
+        #133, finding 3), which a bundle's ledger would meet in the
+        filter-string fallback; the parser never raises and the flag is
+        read from the tokens alone."""
+        from constellation.massspec.readers.thermo._filter import dependent_from_filter
+
+        bad = "FTMS + c NSI d Full ms2 500.00@hcd. [100.0-900.0]"
+        out = parse_filter_string(bad)
+        assert out["activations"] == [(500.0, "hcd", None)] and out["dependent"] is True
+        assert dependent_from_filter(bad) is True
+
     def test_malformed_input_no_raise(self):
         # Random text shouldn't crash — sparser dict is acceptable.
         out = parse_filter_string("not a real filter string blah")

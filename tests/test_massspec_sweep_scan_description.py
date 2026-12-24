@@ -99,6 +99,51 @@ def _dia_with_default_charge(cycles: int, **described):
     return run, scans
 
 
+@pytest.mark.parametrize(
+    ("dependent", "charge", "mono", "want"),
+    [
+        (1, 2, 500.0, 1), (1, 2, np.nan, 1), (1, 0, 500.0, 1), (1, 0, np.nan, 0),
+        (0, 2, 500.0, 0), (0, 0, np.nan, 0),
+        (-1, 2, 500.0, -1), (-1, 2, np.nan, -1), (-1, 0, 500.0, -1), (-1, 0, np.nan, 0),
+    ],
+)  # fmt: skip
+def test_assignment_is_dependency_and_a_recorded_header_together(dependent, charge, mono, want):
+    """``Ledger.assignment()``'s truth table (Codex's review of #133, finding
+    1): 1 a data-dependent scan whose header records a charge or a
+    monoisotopic m/z; -1 a header that records one where nothing says
+    whether the scan was data-dependent (an assignment that may or may not
+    be); 0 otherwise, including a header that records neither, whatever is
+    known of the scan, since there is then nothing to compare. A consumer
+    that compares a query with the header (§1.2's header flag) gives null
+    for -1 and for 0, and a value only for 1."""
+    ledger = Ledger(np.arange(1), np.array([2], np.int8), np.zeros(1), np.full(1, 400.0), np.full(1, 600.0),
+                    np.zeros(1, np.int64), precursor_charge=np.array([charge], np.int8),
+                    monoisotopic_mz=np.array([mono]), dependent=np.array([dependent], np.int8))  # fmt: skip
+    assert ledger.assignment()[0] == want
+    assert ledger.assigned_charge()[0] == (charge if want == 1 else 0)
+    assigned = ledger.assigned_monoisotopic_mz()[0]
+    assert (assigned == mono) if want == 1 and np.isfinite(mono) else np.isnan(assigned)
+
+
+def test_a_malformed_filter_string_does_not_stop_the_ledger(tmp_path):
+    """A bundle without the ``dependent`` column reads it from its filter
+    strings, which went through the whole filter parser and raised on an
+    energy cut short (``@hcd.``; Codex's review of #133, finding 3). The flag
+    is read from the tokens alone; a string that is not a Thermo filter
+    says nothing."""
+    _, scans = _dia_with_default_charge(6)
+    for k, s in enumerate(scans):
+        s["filter_string"] = (
+            "FTMS + p NSI Full ms [400.0000-1600.0000]" if s["level"] == 1
+            else "FTMS + c NSI d Full ms2 500.00@hcd. [100.0-900.0]" if k % 2
+            else "not a d filter"
+        )  # fmt: skip
+    ledger = _scan_metadata(_bundle(tmp_path, "run", scans))
+    rows = ledger.scan_rows(np.array([s["scan"] for s in scans]))
+    want = np.array([0 if s["level"] == 1 else (1 if k % 2 else -1) for k, s in enumerate(scans)], np.int8)
+    np.testing.assert_array_equal(ledger.dependent[rows], want)
+
+
 @pytest.mark.parametrize("cycles", [8, 9, 10, 11, 20])
 def test_whether_a_header_assigns_its_precursor_is_the_scan_s_not_the_run_s(tmp_path, cycles):
     """A DIA window's charge is the method's, whatever the run's length.

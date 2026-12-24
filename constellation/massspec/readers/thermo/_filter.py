@@ -103,7 +103,7 @@ def parse_filter_string(filter_str: str) -> dict[str, Any]:
             (
                 leading_mz,
                 lead.group("activation").lower(),
-                float(lead.group("energy")) if lead.group("energy") else None,
+                _energy(lead.group("energy")),
             )
         )
         for fm in _ACTIVATION_FOLLOW_RE.finditer(filter_str, lead.end()):
@@ -111,7 +111,7 @@ def parse_filter_string(filter_str: str) -> dict[str, Any]:
                 (
                     leading_mz,  # all follow-ons share the leading isolation target
                     fm.group("activation").lower(),
-                    float(fm.group("energy")) if fm.group("energy") else None,
+                    _energy(fm.group("energy")),
                 )
             )
     if activations:
@@ -119,18 +119,16 @@ def parse_filter_string(filter_str: str) -> dict[str, Any]:
         reactions = []
         for rm in _REACTION_RE.finditer(filter_str):
             acts = [
-                (am.group("activation").lower(), float(am.group("energy")) if am.group("energy") else None)
+                (am.group("activation").lower(), _energy(am.group("energy")))
                 for am in _ACTIVATION_FOLLOW_RE.finditer(rm.group("activations"))
             ]
             reactions.append((float(rm.group("isolation_mz")), acts))
         if reactions:
             out["reactions"] = reactions
 
-    tokens = filter_str.split()
-    if "d" in tokens:
-        out["dependent"] = True
-    elif "!d" in tokens:
-        out["dependent"] = False
+    dependent = _dependent_token(filter_str)
+    if dependent is not None:
+        out["dependent"] = dependent
 
     m = _SCAN_WINDOW_RE.search(filter_str)
     if m:
@@ -146,17 +144,57 @@ def parse_filter_string(filter_str: str) -> dict[str, Any]:
 
 def dependent_from_filter(filter_str: str | None) -> bool | None:
     """Whether a Thermo filter string's scan was data-dependent: the ``d``
-    token says it was, ``!d`` that it was not, and a filter string with
-    neither (one naming its analyzer) was not, since Thermo writes the flag
-    only when it is on (a DDA run's MS2 filters carry ``d``, a DIA run's
-    none; both runs' scan events agree, 2026-12-24). None for no filter
-    string or one that is not Thermo's."""
+    token says it was, ``!d`` that it was not, and a Thermo filter with
+    neither was not, since Thermo writes the flag only when it is on (a DDA
+    run's MS2 filters carry ``d``, a DIA run's none; both runs' scan events
+    agree, 2026-12-24). None for no filter string or one that is not
+    recognisably Thermo's (see :func:`_dependent_token`).
+
+    Reads the tokens alone and never the rest of the filter (its
+    activations, ranges), so a filter malformed elsewhere still answers;
+    a bundle's ledger takes the flag from here when its scan metadata does
+    not record it (Codex's review of #133, findings 2 and 3)."""
     if not filter_str:
         return None
-    parsed = parse_filter_string(filter_str)
-    if "dependent" in parsed:
-        return bool(parsed["dependent"])
-    return False if "analyzer" in parsed else None
+    tokens = filter_str.split()
+    if not _is_thermo_filter(tokens):
+        return None
+    return bool(_dependent_token(filter_str))
+
+
+_ANALYZERS = frozenset({"ITMS", "TQMS", "SQMS", "TOFMS", "FTMS", "SECTOR"})
+_MS_TOKEN_RE = re.compile(r"^ms\d*$")
+
+
+def _is_thermo_filter(tokens: list[str]) -> bool:
+    """A filter string Thermo would write: its first token an analyzer and
+    one of its tokens the scan's level (``ms``, ``ms2``, ...). ``d`` alone,
+    or prose with a ``d`` in it, is not one."""
+    return bool(tokens) and tokens[0] in _ANALYZERS and any(_MS_TOKEN_RE.match(x) for x in tokens)
+
+
+def _dependent_token(filter_str: str) -> bool | None:
+    """The ``d`` / ``!d`` token of a Thermo filter, looked for only among
+    the scan's flags, before its level (``... NSI d Full ms2 ...``): True,
+    False, or None when neither is there or the string is not a filter."""
+    tokens = filter_str.split()
+    if not _is_thermo_filter(tokens):
+        return None
+    flags = tokens[: next(i for i, x in enumerate(tokens) if _MS_TOKEN_RE.match(x))]
+    if "d" in flags:
+        return True
+    if "!d" in flags:
+        return False
+    return None
+
+
+def _energy(text: str) -> float | None:
+    """An activation energy as written (``35.00``), None when absent or not
+    a number (a filter cut short at ``@hcd.``; the parser never raises)."""
+    try:
+        return float(text) if text else None
+    except ValueError:
+        return None
 
 
 __all__ = ["dependent_from_filter", "parse_filter_string"]
