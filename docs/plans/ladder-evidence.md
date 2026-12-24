@@ -237,7 +237,9 @@ Supersedes GE-4's text in [`global-extraction.md`](global-extraction.md).
   - **Precursor-major** widens each unit's read by the envelope's extent so both layouts give the same
     rows.
   - **The header** is kept as a reported flag (the header precursor within 10 ppm of the query's M0,
-    M+1 or M+2 m/z, at an equal or unknown charge), never a gate.
+    M+1 or M+2 m/z, at an equal or unknown charge), never a gate. Known only in a data-dependent scan;
+    one without an assignment is compared by the m/z it isolated, as the prototype does (built:
+    `sweep.header`, [sweep.md](sweep.md), "The header flag").
 - **Test:**
   - **an oracle:** a brute-force eligibility over every (query, scan) pair agrees exactly with what
     scheduling, counting, the map and replay each use, including zero-hit scans and several isotopes in

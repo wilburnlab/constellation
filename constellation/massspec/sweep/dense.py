@@ -146,6 +146,17 @@ class Dense:
     envelope_share: torch.Tensor | None = None
     transmission: torch.Tensor | None = None
     transmitted_share: torch.Tensor | None = None
+    #: At MS2 (None elsewhere), each slot's scan header against the query's
+    #: precursor (``sweep.header``, §1.2; a reported flag, never a gate),
+    #: ``[Q, S]``: whether it is known (False in padding), the nearest of
+    #: M0..M+2 (-1 where not known), the error in ppm of M0 (NaN where not
+    #: known), whether the charges agree, and whether the header m/z is the
+    #: instrument's assignment. :meth:`header_match` gives the flag.
+    header_known: torch.Tensor | None = None
+    header_isotope: torch.Tensor | None = None
+    header_error_ppm: torch.Tensor | None = None
+    header_charge_agrees: torch.Tensor | None = None
+    header_assigned: torch.Tensor | None = None
 
     @property
     def shape(self) -> tuple[int, int, int]:
@@ -166,6 +177,18 @@ class Dense:
     def n_slots(self) -> torch.Tensor:
         """``[Q]``: each query's axis length (its valid slots)."""
         return self.slot_valid.sum(dim=1)
+
+    def header_match(self, tolerance_ppm: float | None = None) -> torch.Tensor:
+        """``[Q, S]`` int8 at MS2: 1 the slot's scan header names the
+        query's precursor (``HeaderMatch.matches``), 0 another, -1 unknown
+        (and padding)."""
+        from constellation.massspec.sweep.header import HEADER_TOLERANCE_PPM
+
+        if self.header_known is None:
+            raise ValueError(f"a scan's header names a query's precursor at MS2, not MS{self.level}")
+        tol = HEADER_TOLERANCE_PPM if tolerance_ppm is None else tolerance_ppm
+        hit = self.header_charge_agrees & (self.header_error_ppm.abs() <= tol)
+        return torch.where(self.header_known, hit.to(torch.int8), torch.full_like(hit, -1, dtype=torch.int8))
 
     def observed(self) -> torch.Tensor:
         """``intensity`` with NaN wherever the cell was not acquired (and in
@@ -422,6 +445,7 @@ def dense_view(batch: QueryBatch, level: int, *, queries: np.ndarray | None = No
         _ledger_present=scans.present,
         centroiders=scans.centroiders,
         **(_transmission(plan, scans, qs, row, valid) if level > 1 else {}),
+        **(_header(plan, scans, qs, row, valid) if level == 2 else {}),
     )
 
 
@@ -449,6 +473,26 @@ def _transmission(plan, scans, qs: np.ndarray, row: np.ndarray, valid: np.ndarra
     s[qi, si] = share
     return dict(envelope_mz=torch.from_numpy(env_mz), envelope_share=torch.from_numpy(env_share),
                 transmission=torch.from_numpy(t), transmitted_share=torch.from_numpy(s))  # fmt: skip
+
+
+def _header(plan, scans, qs: np.ndarray, row: np.ndarray, valid: np.ndarray) -> dict[str, torch.Tensor]:
+    """``Dense``'s header tensors (``header.header_match`` on every valid
+    slot)."""
+    from constellation.massspec.sweep.header import header_match
+
+    qi, si = np.nonzero(valid)
+    h = header_match(scans, plan.precursor_mz, plan.precursor_charge, qs[qi], row[qi, si])
+    shape = row.shape
+    known = np.zeros(shape, bool)
+    isotope = np.full(shape, -1, np.int8)
+    error = np.full(shape, np.nan)
+    agrees = np.zeros(shape, bool)
+    assigned = np.zeros(shape, bool)
+    known[qi, si], isotope[qi, si], error[qi, si] = h.known, h.isotope, h.error_ppm
+    agrees[qi, si], assigned[qi, si] = h.charge_agrees, h.assigned
+    return dict(header_known=torch.from_numpy(known), header_isotope=torch.from_numpy(isotope),
+                header_error_ppm=torch.from_numpy(error), header_charge_agrees=torch.from_numpy(agrees),
+                header_assigned=torch.from_numpy(assigned))  # fmt: skip
 
 
 def dense_chunks(batch: QueryBatch, max_cells: int, levels: Sequence[int] | None = None) -> Iterator[np.ndarray]:
