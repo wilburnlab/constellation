@@ -720,6 +720,102 @@ shared by the three).
   runs surveyed (an Orbitrap run of 112,632 scans, a Stellar run of 236,340) had every offset 0
   and every window centred on `precursor_mz`; no run with a nonzero offset was at hand.
 
+## Isolation by the isotope envelope (2026-12-24, `feat/ladder-isolation-envelope`)
+
+§1.2 of [ladder-evidence.md](ladder-evidence.md). A query used to be MS2-eligible only when its
+precursor m/z (M0) was inside a scan's isolation window, so a DDA scan triggered on M+1 or M+2, whose
+window can leave M0 out, was never looked at. Now a query is eligible in a scan when any isotope of its
+envelope with a share of at least ε (10⁻³) is transmitted, for every sweep (PI, 2026-12-24: XIC
+extraction and scorer v1 included, not a setting the ladder scorer turns on).
+
+**One rule (`sweep.isolation`).**
+- `Isolation(transmission=Rectangle(), epsilon=1e-3, tail=1e-6, envelope="isotopes")`. The
+  transmission filter is a registered stage (`TRANSMISSION_FILTERS`, `make_filter`): `support(lower,
+  upper)` is the m/z range it can transmit, `weight(lower, upper, mz)` the share it transmits there. The
+  rectangle (inclusive bounds) is the only one; a smooth edge is left to the Counter (§4 of the plan).
+- `IsolationEnvelope`: each query's isotopes from M0 until the cumulative share reaches 1 − tail,
+  ragged. `truncated` records the share beyond the last, and nothing is dropped silently. Built from
+  `peptide.envelope.neutral_envelopes` and placed at `precursor_mz + (M_k − M_0)/z`, so the plan's
+  precursor m/z is M0 whatever gave it. A query with a precursor m/z but no peptide or charge has M0
+  alone (share 1, `modelled` false). One without a precursor m/z has none, and is in every bounded
+  window, as before. Rows that need more than 40 isotopes are computed again, twice as wide.
+- `window_pairs(lower, upper, points, queries, isolation)` is the one eligibility function: the
+  isotopes above ε as points sorted by m/z, a `searchsorted` per window over the filter's support, each
+  query taken once. A window without bounds holds every query. `iter_window_pairs` cuts it into blocks
+  of windows; `windows_per_query` counts (window, isotope) hits, the cost of building the pairs.
+- Its callers, which are everything that decides eligibility: the map's window groups
+  (`schedule.isolation_groups`), replay (`schedule.eligible_pairs`, `reduce._eligible_ranges`),
+  counting and sizing (`reduce._windows_per_query`), the spill estimate (each query counted once per
+  window whose support overlaps its isotopes' extent), precursor-major's choice of windows and its
+  unit sizing, and the acquired m/z range a fragment channel is made within (`compile_queries`'
+  `acquired_ranges`).
+- **Transmission reaches reducers.** `QueryBatch.transmission(level)` gives, per eligible (query,
+  scan), the weight T_k of each isotope of the envelope and the transmitted share S = Σ p_k T_k, over
+  the whole envelope (ε decides which scans are looked at; it removes no probability). A window
+  without bounds transmits everything, S = 1 − truncated. `Dense` carries `envelope_mz` and
+  `envelope_share` `[Q, K]`, `transmission` `[Q, S, K]` and `transmitted_share` `[Q, S]` at MS2.
+- **`envelope="monoisotopic"`** is M0 alone with share 1, the gate as it was. It is kept so that what
+  was measured under it can still be compared: the frozen XIC oracle (`tests/_xic_scan_major_oracle.py`,
+  not edited) gates on M0, and the parity suite now has a case where an envelope crosses a window edge.
+  Under the M0 gate that case is the oracle's trace bit for bit, and under the default it adds the
+  window above. The planted runs never split an envelope across an edge, so on them the two rules give
+  the same rows, and parity alone had not been testing the change.
+
+**A departure from the plan.** The plan names the filter "in the settings and the stage key". It lives
+on the `QueryPlan` instead (`plan.isolation`, written with the plan's channel metadata, and
+`isolation.parquet` beside the plan when there is an envelope), because `compile_queries` needs it:
+the acquired-range restriction asks which windows a query is eligible in before any sweep has
+settings. `extract_xic`, `extract_xic_scan_major` and `score_acquisition` take `isolation=`, and the
+scorer's key records it.
+
+**Tests** (`tests/test_massspec_sweep_isolation.py`): the envelope to 1 − tail, a bare m/z and no m/z,
+the widening, the same envelope by chunk, on disk and taken; the filter registry and the M0 option; the
+M+2-triggered window (T = (0, 1, 1, 1, 0, …), S = p₁ + p₂ + p₃); a window holding M0 alone (S = p₀); ε
+on both sides; a heavy peptide eligible only through M+3; a brute-force oracle against replay,
+counting, the dense axis and the map, zero-hit scans included and the M0 pairs a strict subset;
+identical rows across layouts and worker counts; the dense view's transmission against the long form.
+
+**The cost, on RF30.** The bundle copied to scratch, its precursor-major layout built (2 min); 3,000
+targets and decoys of 100 human proteins from the search space at charges 2–3, MS2 only, every b/y
+channel (no library, so no top-N), 0.35 Da, a query summary, 4 workers, each configuration in a fresh
+process. Main is `e6c78f0` run from a worktree.
+
+| Code | Gate | Eligible (query, scan) | Scan-major | Precursor-major | Largest process |
+|---|---|---|---|---|---|
+| main | M0 | 7,015,320 | 182 s | 113 s | 1.9 / 1.7 GB |
+| this branch | `monoisotopic` | 7,015,320 | 190 s | 109 s | 1.9 / 1.7 GB |
+| this branch | isotopes, ε = 10⁻³ (default) | 9,130,680 (+30 %) | 274 s (+51 %) | 159 s (+41 %) | 1.9 / 2.0 GB |
+
+- **The machinery costs nothing.** The M0 option gives main's pairs exactly, in main's time.
+- **What costs is the pairs the rule adds.** RF30's windows are 8 Th, abutting, and a 2+ precursor's
+  isotopes above 10⁻³ span about 2 Th, so 902 of the 3,000 queries sit in two windows. At ε = 10⁻²,
+  0.05 and 0.2 that would be 657, 490 and 202 (8.56M, 8.17M and 7.49M pairs, counted with
+  `window_pairs` on the run's windows; the count at 10⁻³ is the sweep's own). ε stays at the plan's
+  10⁻³ until the scorer says what the extra windows are worth.
+- **Fragment channels** went from 141,111 to 141,095. A query whose M0 lies in no window had been made
+  every channel (its acquired range unknown); one of its isotopes is now in the first window, so it
+  is made that window's.
+
+**Codex's review (2026-12-24, [the record](../reviews/ladder-isolation-envelope-2026-12-24.md)).**
+Seven findings on this branch, all fixed with a test that fails on the code before:
+- a plan read from its two tables now has its envelope computed again, not M0 alone, and one written
+  before isolation was recorded is read with the M0 gate;
+- a plan written over another keeps none of its envelope, and a given envelope is checked against the
+  plan;
+- `tail` must be below `epsilon`, so nothing left out of an envelope could have been eligible;
+- `core.chem.isotopes.isotope_distributions` gives each row its own bits whatever the batch, so a
+  compile is chunk-invariant to the bit;
+- a precursor-major read finds its windows without building the pairs (`transmitting_windows`: 1.5 GB
+  → 0.8 MB for 2,000 queries without an m/z on 20,000 windows);
+- a segment is sized by all its queries' envelopes;
+- a filter not positive on its whole support is weighed, so no eligible scan transmits nothing.
+
+The eighth, that the ledger's DIA test depends on the run's length (§1.1), waits for the PI.
+
+**Not yet.** The header flag (the scan's header precursor within 10 ppm of M0, M+1 or M+2) needs the
+header columns §1.1 puts in the ledger (PR #131, merged), and follows it. No CLI flag selects the M0
+gate.
+
 ## Still to do
 
 - P7: the two-pass gate is built inside a precursor-major unit (`gate_first`, above); the scan-major
@@ -738,5 +834,4 @@ shared by the three).
   bench's `target_id` offset. One MS1 query per precursor at its own charge is the default since
   2026-11-07 (`--charge-range` asks for a range).
 - Profile-points rule, and with it a kernel choice that sees the points within tolerance of a channel
-  (above) and an evidence gate for scans without peaks; isolation gating by the whole isotope envelope;
-  mixture fits on a scan's competing queries.
+  (above) and an evidence gate for scans without peaks; mixture fits on a scan's competing queries.

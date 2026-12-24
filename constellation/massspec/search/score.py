@@ -361,6 +361,7 @@ def score_acquisition(
     spill_dir: Path | str | None = None,
     pass_: int = 1,
     role: str = "search",
+    isolation=None,
 ):
     """Score ``targets`` in one acquisition (module docstring): compile their
     MS2 queries with ``channels`` (``ChannelSettings.for_scoring()`` by
@@ -368,7 +369,10 @@ def score_acquisition(
     m/z range per window (top-N among the ions acquired), sweep ``bundle`` with
     :class:`KlScorer`, and return the ``SweepResult`` whose ``candidates``
     and ``candidate_fragments`` carry the feature set, the picker and the
-    scorer's settings (and a ``core.stages`` key over them) in their metadata."""
+    scorer's settings (and a ``core.stages`` key over them) in their metadata.
+    ``isolation`` (``sweep.isolation.Isolation``, the precursor's isotopes
+    through a rectangle by default) decides which windows a query is
+    scored in, and is in the key."""
     from constellation.core.stages import stage_key
     from constellation.massspec.peptide.channels import ChannelSettings
     from constellation.massspec.sweep import compile_queries
@@ -384,7 +388,7 @@ def score_acquisition(
     # measured would take a library slot and give the KL nothing.
     plan = compile_queries(targets, levels=[2], channels=channels, rt_window=rt_window,
                            fragment_abundance=fragment_abundance,
-                           acquired_ranges=read_acquired_ranges(bundle))  # fmt: skip
+                           acquired_ranges=read_acquired_ranges(bundle), isolation=isolation)  # fmt: skip
     sweep_settings = SweepSettings(tolerances={2: tuple(tolerance)}, rule=rule, acquisition_id=acquisition_id)
     scorer = KlScorer(settings=settings, acquisition_id=acquisition_id, pass_=pass_, role=role)
     result = sweep(bundle, plan, sweep_settings, reducers=[scorer], layout=layout, workers=workers,
@@ -395,6 +399,7 @@ def score_acquisition(
         "channels": channels.as_dict() if hasattr(channels, "as_dict") else repr(channels),
         "tolerance": list(tolerance),
         "rule": rule.name,
+        "isolation": plan.isolation.describe(),
         "pass": pass_,
         "role": role,
     }

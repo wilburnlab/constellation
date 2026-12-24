@@ -165,25 +165,7 @@ def _units_and_groups(plan: QueryPlan, ledger: Ledger, unit_cells: int,
     pmz = plan.precursor_mz[order]
     finite = int(np.count_nonzero(~np.isnan(pmz)))
     weight = cells[order] + 1
-    frag = next((lv for lv in plan.levels if lv > 1), None)
-    segment = np.zeros(finite, np.int64)
-    points = np.zeros(finite, np.float64)
-    if frag is not None:
-        index = ledger.window_index(frag)
-        bounded = ~index.unbounded
-        lower, upper = index.lower[bounded], index.upper[bounded]
-        held = np.add.reduceat(ledger.n_points[index.rows], index.starts[:-1]) if index.rows.size else np.zeros(0)
-        held = held[bounded] if held.size == index.n_windows else np.zeros(bounded.sum())
-        bounds = np.unique(np.concatenate([lower, upper]))
-        segment = np.searchsorted(bounds, pmz[:finite], side="right")
-        # Points of the windows holding each query's precursor: those with
-        # lower <= pmz, less those with upper < pmz (prefix sums over each).
-        by_lower, by_upper = np.argsort(lower), np.argsort(upper)
-        cum_lower = np.r_[0.0, np.cumsum(held[by_lower])]
-        cum_upper = np.r_[0.0, np.cumsum(held[by_upper])]
-        p = pmz[:finite]
-        points = (cum_lower[np.searchsorted(lower[by_lower], p, side="right")]
-                  - cum_upper[np.searchsorted(upper[by_upper], p, side="left")])  # fmt: skip
+    segment, points = _segment_points(plan, ledger, order, finite)
     units: list[np.ndarray] = []
     groups: list[list[int]] = []
     # Segments, in m/z order: [starts[k], starts[k + 1]).
@@ -220,6 +202,49 @@ def _units_and_groups(plan: QueryPlan, ledger: Ledger, unit_cells: int,
     close(finite)
     cut(finite, n)
     return units, groups
+
+
+def _segment_points(plan: QueryPlan, ledger: Ledger, order: np.ndarray, finite: int) -> tuple[np.ndarray, np.ndarray]:
+    """For the first ``finite`` queries of ``order`` (by precursor m/z,
+    those with one): each one's window segment (between which two window
+    bounds its M0 lies) and the points of the windows its segment's queries
+    can be transmitted in, the same for every query of a segment."""
+    frag = next((lv for lv in plan.levels if lv > 1), None)
+    segment = np.zeros(finite, np.int64)
+    points = np.zeros(finite, np.float64)
+    if frag is not None:
+        index = ledger.window_index(frag)
+        bounded = ~index.unbounded
+        lower, upper = index.lower[bounded], index.upper[bounded]
+        held = np.add.reduceat(ledger.n_points[index.rows], index.starts[:-1]) if index.rows.size else np.zeros(0)
+        held = held[bounded] if held.size == index.n_windows else np.zeros(bounded.sum())
+        bounds = np.unique(np.concatenate([lower, upper]))
+        segment = np.searchsorted(bounds, plan.precursor_mz[order][:finite], side="right")
+        # Points of the windows that can transmit a segment's queries:
+        # those whose support reaches the lowest eligible isotope of any
+        # of them and starts at or below the highest (prefix sums over
+        # each), the envelopes' extent and not M0 alone (§1.2). Queries of
+        # one segment share their M0's windows but not their envelopes'
+        # (charges and isotopes differ), so the segment's extent is all of
+        # theirs: until Codex's review (2026-12-24) it was its first
+        # query's, which could leave out a window the others read.
+        s_lo, s_hi = plan.isolation.transmission.support(lower, upper)
+        pt_q, pt_mz, _ = plan.isolation_points
+        q_lo = plan.precursor_mz.copy()
+        q_hi = plan.precursor_mz.copy()
+        np.minimum.at(q_lo, pt_q, pt_mz)
+        np.maximum.at(q_hi, pt_q, pt_mz)
+        by_lower, by_upper = np.argsort(s_lo), np.argsort(s_hi)
+        cum_lower = np.r_[0.0, np.cumsum(held[by_lower])]
+        cum_upper = np.r_[0.0, np.cumsum(held[by_upper])]
+        top, bottom = q_hi[order][:finite], q_lo[order][:finite]
+        if finite:
+            first = np.flatnonzero(np.r_[True, segment[1:] != segment[:-1]])
+            top = np.repeat(np.maximum.reduceat(top, first), np.diff(np.r_[first, finite]))
+            bottom = np.repeat(np.minimum.reduceat(bottom, first), np.diff(np.r_[first, finite]))
+        points = (cum_lower[np.searchsorted(s_lo[by_lower], top, side="right")]
+                  - cum_upper[np.searchsorted(s_hi[by_upper], bottom, side="left")])  # fmt: skip
+    return segment, points
 
 
 def _cut_by_cells(order, weight, lo: int, hi: int, budget: int, units: list) -> None:
@@ -285,17 +310,20 @@ def _read_fragment_level(layout: PrecursorMajor, plan: QueryPlan, ledger: Ledger
     """The points of every scan of ``level`` (≥ 2) in a window holding one
     of the unit's precursors: (scan, mz, intensity, stored position) per
     point, each scan's points together and in stored order."""
+    from constellation.massspec.sweep.isolation import transmitting_windows
+
     index = ledger.window_index(level)
-    has = plan.channels_for_level(level).counts() > 0
-    pmz = plan.precursor_mz[has]
-    finite = np.sort(pmz[~np.isnan(pmz)])
-    every = bool(np.isnan(pmz).any())
-    lo = np.searchsorted(finite, index.lower, side="left")
-    hi = np.searchsorted(finite, index.upper, side="right")
-    chosen = index.unbounded | (hi > lo) | every if pmz.size else np.zeros(index.n_windows, bool)
-    if not chosen.any():
+    has = np.flatnonzero(plan.channels_for_level(level).counts() > 0)
+    # The windows transmitting one of the unit's queries (the rule the
+    # sweep matches by, so both layouts give the same rows): an eligible
+    # isotope of its envelope, not M0 alone (§1.2). Found without the
+    # pairs, which for a group's queries on a DDA run's windows need not
+    # fit in memory (review by Codex, 2026-12-24).
+    windows = transmitting_windows(np.where(index.unbounded, np.nan, index.lower),
+                                   np.where(index.unbounded, np.nan, index.upper), plan.isolation_points, has,
+                                   plan.isolation)  # fmt: skip
+    if windows.size == 0:
         return None
-    windows = np.flatnonzero(chosen)
     rows = np.concatenate([index.rows[index.starts[w]:index.starts[w + 1]] for w in windows])
     scans = _eligible_scans(plan, ledger, level, window, rows)
     if scans.size == 0:

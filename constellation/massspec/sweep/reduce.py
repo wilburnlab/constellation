@@ -44,8 +44,9 @@ from constellation.massspec.sweep.schemas import (
 if TYPE_CHECKING:
     from constellation.massspec.sweep.engine import SweepSettings
 
-__all__ = ["Cells", "FragmentationMode", "Ledger", "Matches", "QueryBatch", "Reducer", "QuerySummaryReducer",
-           "FLOOR_NONE", "FLOOR_RECORDED", "FLOOR_MAP", "encode_strings", "gaps_from_windows"]
+__all__ = ["Cells", "FragmentationMode", "Transmission", "Ledger", "Matches", "QueryBatch", "Reducer",
+           "QuerySummaryReducer", "FLOOR_NONE", "FLOOR_RECORDED", "FLOOR_MAP", "encode_strings",
+           "gaps_from_windows"]
 
 #: Where a scan's floor came from (``Ledger.floor_source``).
 FLOOR_NONE, FLOOR_RECORDED, FLOOR_MAP = 0, 1, 2
@@ -502,8 +503,9 @@ def _eligible_ranges(plan: QueryPlan, s: Ledger, level: int, queries: np.ndarray
     fragments = level > 1
     assigned = plan.assigned_scan if fragments else None
     scan_rows = s.scan_rows(plan.assigned_scan) if fragments and (plan.assigned_scan >= 0).any() else None
-    q, start, count = eligible_pairs(index, queries, plan.precursor_mz, plan.rt_lo, plan.rt_hi, assigned,
-                                     gate=fragments, scan_rows=scan_rows)  # fmt: skip
+    q, start, count = eligible_pairs(index, queries, plan.isolation_points if fragments else None, plan.rt_lo,
+                                     plan.rt_hi, assigned, gate=fragments, isolation=plan.isolation,
+                                     scan_rows=scan_rows)  # fmt: skip
     if q.size:
         yield q, index.rows, start, count
 
@@ -536,19 +538,31 @@ def eligible_counts(plan: QueryPlan, s: Ledger, level: int, queries: np.ndarray)
 
 
 def _windows_per_query(plan: QueryPlan, s: Ledger, level: int, queries: np.ndarray) -> np.ndarray:
-    """How many of ``level``'s windows each query falls in (what building
-    its (window, query) pairs costs), counted from the windows' sorted
-    bounds alone."""
+    """How many (window, isotope) hits building each query's (window,
+    query) pairs costs (``isolation.windows_per_query``), counted from the
+    windows' sorted bounds alone."""
+    from constellation.massspec.sweep.isolation import windows_per_query
+
     index = s.window_index(level)
     if level == 1:
         return np.full(queries.size, index.n_windows, np.int64)
-    free = int(index.unbounded.sum())
-    lower = np.sort(index.lower[~index.unbounded])
-    upper = np.sort(index.upper[~index.unbounded])
-    pmz = plan.precursor_mz[queries]
-    finite = ~np.isnan(pmz)
-    inside = np.searchsorted(lower, pmz, side="right") - np.searchsorted(upper, pmz, side="left")
-    return np.where(finite, inside, lower.size).astype(np.int64) + free
+    return windows_per_query(np.where(index.unbounded, np.nan, index.lower),
+                             np.where(index.unbounded, np.nan, index.upper), plan.isolation_points,
+                             np.asarray(queries, np.int64), plan.isolation)  # fmt: skip
+
+
+@dataclass(frozen=True)
+class Transmission:
+    """:meth:`QueryBatch.transmission`: per eligible (query, ledger row)
+    pair, sorted as :meth:`QueryBatch.eligible` sorts them, each isotope's
+    transmission ``weight[offsets[i]:offsets[i + 1]]`` and the transmitted
+    share ``share[i]``."""
+
+    query: np.ndarray
+    row: np.ndarray
+    offsets: np.ndarray
+    weight: np.ndarray
+    share: np.ndarray
 
 
 @dataclass(frozen=True)
@@ -628,6 +642,21 @@ class QueryBatch:
         r = np.concatenate(r_parts)
         by = order_by(q, self.scan_order[r])
         return q[by], r[by]
+
+    def transmission(self, level: int, queries: np.ndarray | None = None) -> Transmission:
+        """What each eligible (query, scan) pair's window transmitted of the
+        query's precursor (ladder-evidence plan §1.2): the pairs of
+        :meth:`eligible`, each isotope's transmission T_k (ragged by pair,
+        aligned with the query's ``plan.isolation_envelope``) and the
+        transmitted share S = Σ_k p_k T_k. At MS1, which isolates nothing,
+        every T is 1."""
+        from constellation.massspec.sweep.isolation import transmission
+
+        q, r = self.eligible(level, queries)
+        lower = self.scans.lower[r] if level > 1 else np.full(r.size, np.nan)
+        upper = self.scans.upper[r] if level > 1 else np.full(r.size, np.nan)
+        weight, offsets, share = transmission(self.plan.isolation_envelope, self.plan.isolation, q, lower, upper)
+        return Transmission(query=q, row=r, offsets=offsets, weight=weight, share=share)
 
     def eligible_counts(self, level: int) -> np.ndarray:
         """Per query of the batch, how many (scan, query) pairs ``level``
