@@ -9,7 +9,8 @@ held to its own scan's retention time (and, for fragments, the assigned
 scan) after matching; a pair's verdict holds for each of its cells.
 
 The isolation test is the scan-major extractor's, inclusive at both ends
-on the scan's own float64 bounds: ``lower <= precursor_mz <= upper``,
+on the scan's own float64 bounds (``isolation.window_pairs``: since
+2026-12-24 an eligible isotope of the precursor's envelope, not M0 alone),
 computed as two ``searchsorted`` calls over the active queries sorted by
 precursor m/z. A scan without bounds is matched against every active
 query, and so is a query without a precursor m/z. Pure numpy, shared by
@@ -89,34 +90,26 @@ class ScanGroup:
 
 def isolation_groups(
     active: np.ndarray,
-    precursor_mz: np.ndarray,
     lower: np.ndarray,
     upper: np.ndarray,
     rows: np.ndarray,
     *,
     gate: bool,
-    order: np.ndarray | None = None,
+    points: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None,
+    isolation=None,
 ) -> list[ScanGroup]:
     """Group a level's scans (``rows`` of the block, with isolation bounds
-    ``lower`` / ``upper``) by window, each with the active queries the window
-    covers. With ``gate`` false (MS1) every scan is in one group with every
-    active query. ``order`` is every query by precursor m/z (a stable sort,
-    NaN last: ``QueryPlan.precursor_order``), so the active ones need no
-    sort of their own; until 2026-11-09 they were sorted at every block,
-    about 2 s a block at 9.56M queries."""
+    ``lower`` / ``upper``) by window, each with the active queries the
+    window transmits (``isolation.window_pairs``, on the plan's
+    ``isolation_points``: an eligible isotope of the query's precursor in
+    the window, not only its M0, since 2026-12-24). With ``gate`` false
+    (MS1) every scan is in one group with every active query."""
+    from constellation.massspec.sweep.isolation import window_pairs
+
     if rows.size == 0 or active.size == 0:
         return []
     if not gate:
         return [ScanGroup(rows=rows, queries=active)]
-    if order is None:
-        order = np.argsort(precursor_mz, kind="stable")
-    is_active = np.zeros(precursor_mz.size, dtype=bool)
-    is_active[active] = True
-    by_mz = order[is_active[order]]
-    pmz_sorted = precursor_mz[by_mz]
-    n_finite = int(np.count_nonzero(~np.isnan(pmz_sorted)))
-    gated, gated_pmz = by_mz[:n_finite], pmz_sorted[:n_finite]
-    passall = np.sort(by_mz[n_finite:])
     unbounded = np.isnan(lower) | np.isnan(upper)
     # Windows compared exactly: group scans whose float64 bounds are equal.
     key_lo = np.where(unbounded, -np.inf, lower)
@@ -128,17 +121,15 @@ def isolation_groups(
     # nearly every scan is a window of its own).
     by_window = np.argsort(inverse, kind="stable")
     bounds = np.searchsorted(inverse[by_window], np.arange(len(pairs) + 1))
+    free = (pairs[:, 0] == -np.inf) & (pairs[:, 1] == -np.inf)
+    pair_w, pair_q = window_pairs(np.where(free, np.nan, pairs[:, 0]), np.where(free, np.nan, pairs[:, 1]),
+                                  points, np.asarray(active, np.int64), isolation)  # fmt: skip
+    q_bounds = np.searchsorted(pair_w, np.arange(len(pairs) + 1))
     groups = []
-    for g, (lo, hi) in enumerate(pairs):
-        members = rows[by_window[bounds[g]:bounds[g + 1]]]
-        if lo == -np.inf and hi == -np.inf:
-            queries = active
-        else:
-            a = np.searchsorted(gated_pmz, lo, side="left")
-            b = np.searchsorted(gated_pmz, hi, side="right")
-            queries = np.sort(np.concatenate((gated[a:b], passall)))
+    for g in range(len(pairs)):
+        queries = pair_q[q_bounds[g]:q_bounds[g + 1]]
         if queries.size:
-            groups.append(ScanGroup(rows=members, queries=queries))
+            groups.append(ScanGroup(rows=rows[by_window[bounds[g]:bounds[g + 1]]], queries=queries))
     return groups
 
 
@@ -218,25 +209,28 @@ def window_index(
 def eligible_pairs(
     index: WindowIndex,
     queries: np.ndarray,
-    precursor_mz: np.ndarray,
+    points: tuple[np.ndarray, np.ndarray, np.ndarray] | None,
     rt_lo: np.ndarray,
     rt_hi: np.ndarray,
     assigned_scan: np.ndarray | None,
     *,
     gate: bool,
+    isolation=None,
     scan_rows: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Every (window, query) pair of ``queries`` and, for each, the first
     of the window's ``index.rows`` inside the query's interval and how
     many are: ``(query, start, count)``, ``start`` an offset into
     ``index.rows``. The interval test is :func:`pair_eligible`'s,
-    inclusive at both ends. A window holds the queries whose precursor
-    m/z it covers, with those that have none; an unbounded window (and
-    every scan when not ``gate``) holds every query. With
-    ``assigned_scan`` (fragments), a query with one has that scan's row or
-    none: ``scan_rows`` gives each query's assigned scan as a ledger row
-    (-1 where it has none or it is not in the ledger). Vectorized: no work
-    per window or per query in Python."""
+    inclusive at both ends. A window holds the queries it transmits
+    (``isolation.window_pairs`` on the plan's ``isolation_points``); an
+    unbounded window (and every scan when not ``gate``) holds every query.
+    With ``assigned_scan`` (fragments), a query with one has that scan's
+    row or none: ``scan_rows`` gives each query's assigned scan as a
+    ledger row (-1 where it has none or it is not in the ledger).
+    Vectorized: no work per window or per query in Python."""
+    from constellation.massspec.sweep.isolation import window_pairs
+
     empty = np.empty(0, np.int64)
     queries = np.asarray(queries, dtype=np.int64)
     if queries.size == 0 or index.n_windows == 0:
@@ -245,20 +239,9 @@ def eligible_pairs(
         pair_w = np.zeros(queries.size, np.int64)
         pair_q = queries
     else:
-        pmz = precursor_mz[queries]
-        finite = ~np.isnan(pmz)
-        by_mz = np.argsort(pmz[finite], kind="stable")
-        gated, gated_pmz = queries[finite][by_mz], pmz[finite][by_mz]
-        passall = queries[~finite]
-        bounded = np.flatnonzero(~index.unbounded)
-        a = np.searchsorted(gated_pmz, index.lower[bounded], side="left")
-        b = np.searchsorted(gated_pmz, index.upper[bounded], side="right")
-        n = np.maximum(b - a, 0)
-        free = np.flatnonzero(index.unbounded)
-        parts_w = [np.repeat(bounded, n), np.repeat(bounded, passall.size), np.repeat(free, queries.size)]
-        parts_q = [gated[ragged_arange(a, n)], np.tile(passall, bounded.size), np.tile(queries, free.size)]
-        pair_w = np.concatenate(parts_w).astype(np.int64)
-        pair_q = np.concatenate(parts_q).astype(np.int64)
+        lower = np.where(index.unbounded, np.nan, index.lower)
+        upper = np.where(index.unbounded, np.nan, index.upper)
+        pair_w, pair_q = window_pairs(lower, upper, points, np.sort(queries), isolation)
     # Only windows whose scans' times overlap the query's interval can
     # hold a pair; the rest are dropped before any search.
     first, last = index.starts[pair_w], index.starts[pair_w + 1] - 1

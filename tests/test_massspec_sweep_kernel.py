@@ -14,6 +14,7 @@ import pytest
 import torch
 
 from constellation.core.signal import bounds_within_tolerance, nearest_within_tolerance
+from constellation.massspec.sweep.isolation import Isolation, IsolationEnvelope
 from constellation.massspec.sweep.kernel import match_by_channel, match_by_point, match_group
 from constellation.massspec.sweep.rules import AllWithin, Nearest, SumWithin, rule_named
 from constellation.massspec.sweep.schedule import (
@@ -54,7 +55,9 @@ def test_isolation_groups_against_brute_force(seed):
     lower, upper, pmz = _scans_and_queries(rng)
     active = np.sort(rng.choice(pmz.size, size=60, replace=False))
     rows = np.arange(lower.size)
-    groups = isolation_groups(active, pmz, lower, upper, rows, gate=True)
+    # An envelope of M0 alone: the window holds the queries whose M0 it holds.
+    groups = isolation_groups(active, lower, upper, rows, gate=True,
+                              points=IsolationEnvelope.monoisotopic(pmz).points(1e-3), isolation=Isolation())
     seen = np.concatenate([g.rows for g in groups])
     assert sorted(seen.tolist()) == sorted(set(seen.tolist()))
     for g in groups:
@@ -73,8 +76,7 @@ def test_isolation_groups_against_brute_force(seed):
 
 def test_ms1_is_one_group_with_every_active_query():
     active = np.array([2, 5, 7])
-    groups = isolation_groups(active, np.full(9, np.nan), np.full(4, np.nan), np.full(4, np.nan),
-                              np.arange(4), gate=False)  # fmt: skip
+    groups = isolation_groups(active, np.full(4, np.nan), np.full(4, np.nan), np.arange(4), gate=False)
     assert len(groups) == 1 and groups[0].queries.tolist() == [2, 5, 7]
 
 

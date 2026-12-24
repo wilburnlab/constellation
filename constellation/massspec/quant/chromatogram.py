@@ -63,6 +63,7 @@ if TYPE_CHECKING:
     from constellation.massspec.sweep import ChannelSettings
     from constellation.massspec.sweep.engine import SweepResult
     from constellation.massspec.sweep.evidence import EvidenceGate
+    from constellation.massspec.sweep.isolation import Isolation
     from constellation.massspec.sweep.reduce import QueryBatch
 
 __all__ = [
@@ -483,6 +484,7 @@ def extract_xic(
     layout: str = "scan_major",
     spill_dir: Path | str | None = None,
     acquired_ranges: Any = "bundle",
+    isolation: "Isolation | None" = None,
 ) -> "SweepResult":
     """Extract XIC traces for ``targets`` at every MS level in ``levels`` in
     one sweep of ``peaks`` (a bundle, streamed, or a peak table), each level
@@ -512,7 +514,12 @@ def extract_xic(
     it from a bundle's scan metadata by isolation window, None makes every
     channel, and anything else is given to the compile as it is. Until
     2026-11-11 every channel was made, so the top N fragments counted ions
-    the scans never acquired (review of 2026-11-10, C6)."""
+    the scans never acquired (review of 2026-11-10, C6). ``isolation``
+    (``sweep.isolation.Isolation``; the precursor's isotopes through a
+    rectangle by default) decides which MS2 windows a target is matched
+    in: since 2026-12-24 any of its isotopes with a share of at least
+    ``epsilon``, not its precursor m/z alone, which
+    ``Isolation(envelope="monoisotopic")`` still gives."""
     from constellation.massspec.sweep import ChannelSettings, compile_queries
     from constellation.massspec.sweep.engine import SweepSettings, sweep
     from constellation.massspec.sweep.reduce import QuerySummaryReducer
@@ -535,6 +542,7 @@ def extract_xic(
         assigned_scans_only=assigned_scans_only,
         fragment_abundance=fragment_abundance if fragment_abundance is not None else UNMODELLED,
         acquired_ranges=acquired_ranges,
+        isolation=isolation,
     )
     settings = SweepSettings(
         tolerances=dict(tolerances),
@@ -594,6 +602,7 @@ def extract_xic_scan_major(
     mz_axis: str | None = None,
     workers: int = 1,
     output_path: Path | str | None = None,
+    isolation: "Isolation | None" = None,
 ) -> pa.Table | Path:
     """Mode A scan-major XIC extraction. See module docstring.
 
@@ -603,7 +612,8 @@ def extract_xic_scan_major(
     chimeric work).
     ``mz_axis`` (a bundle's measured m/z axis key, or ``latest``) corrects
     the observed m/z before matching. ``workers > 1`` sweeps a bundle's scan
-    ranges in that many processes; the rows are the same.
+    ranges in that many processes; the rows are the same. ``isolation`` is
+    as for :func:`extract_xic`.
     """
     from constellation.massspec.sweep import ChannelSettings
 
@@ -626,5 +636,6 @@ def extract_xic_scan_major(
         drop_unmatched=drop_unmatched,
         mz_axis=mz_axis,
         workers=workers,
+        isolation=isolation,
     )
     return _finalize(result.table("xic_trace"), output_path)

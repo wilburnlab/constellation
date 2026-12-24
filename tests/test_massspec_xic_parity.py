@@ -144,6 +144,35 @@ def test_assigned_scans_parity_at_ms2(tmp_root):
     oracle.assert_traces_identical(got, want)
 
 
+def test_a_window_holding_only_an_upper_isotope_is_searched(tmp_root):
+    """The planted runs never split an envelope across a window edge, so on
+    them the isotope rule and the M0 gate give the same rows. Here a target
+    whose M0 sits 0.2 Th below the window its fragments were planted in
+    (charge 2: M+1 inside) is matched there, and the M0 gate, which is the
+    oracle's, still gives the oracle's trace bit for bit."""
+    from constellation.massspec.sweep.isolation import Isolation
+
+    run, _, peaks = _run("dia", tmp_root)
+    ms2 = [s for s in run.scans if s["level"] == 2]
+    planted = next(r for r in run.targets.to_pylist() if r["precursor_charge"] == 2)
+    lower = max(s["isolation_lower"] for s in ms2 if s["isolation_lower"] <= planted["precursor_mz"])
+    edge = pa.Table.from_pylist([dict(planted, target_id=777, precursor_mz=lower - 0.2)], schema=XIC_TARGET_TABLE)
+    kw = dict(level=2, drop_unmatched=False)
+    want = oracle.extract_xic_scan_major(peaks, edge, acquisition_id=7, **kw)
+    m0 = extract_xic_scan_major(peaks, edge, acquisition_id=7, isolation=Isolation(envelope="monoisotopic"), **kw)
+    oracle.assert_traces_identical(m0, want)
+    got = extract_xic_scan_major(peaks, edge, acquisition_id=7, **kw)
+    before, after = set(m0.column("scan").to_pylist()), set(got.column("scan").to_pylist())
+    above = {s["scan"] for s in ms2 if s["isolation_lower"] == lower}
+    assert before and before.isdisjoint(above) and after == before | above
+    # Nothing planted in the window below; the fragments are in the one above.
+    matched = got.filter(pc.greater(got.column("intensity"), 0))
+    assert not pc.any(pc.greater(m0.column("intensity"), 0)).as_py()
+    assert matched.num_rows and set(matched.column("scan").to_pylist()) <= above
+    # The rows of the window below are the M0 gate's.
+    oracle.assert_traces_identical(got.filter(pc.is_in(got.column("scan"), pa.array(sorted(before)))), m0)
+
+
 def test_rows_come_in_target_order_then_retention_time(tmp_root):
     run, _, peaks = _run("dia", tmp_root)
     targets = _targets(run, level=2, name="dia")

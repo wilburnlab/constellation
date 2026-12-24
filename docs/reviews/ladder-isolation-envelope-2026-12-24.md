@@ -1,0 +1,114 @@
+# Review of PRs #131 and #132 (ladder-evidence §1.1 and §1.2), 2026-12-24
+
+By Codex, of #131 (`fc9ce5f`, merged) and #132 (`675ade8`, open) together against their common
+predecessor: the scan ledger, the isotope envelope, scheduling, replay, precursor-major reads,
+serialization and the scorer. **Recommendation: request changes before merging #132.** Kept here
+as given (lightly shortened), with what was done under "Status".
+
+| ID | Severity | PR | Finding | Status |
+|---|---|---|---|---|
+| A1 | High | 132 | Plan serialization silently changes isolation eligibility | Fixed |
+| A2 | High | 132 | Precursor-major reads can materialize an unbounded intermediate | Fixed |
+| A3 | High | 131 | DIA header interpretation depends on acquisition length | Open (PI) |
+| B1 | Medium | 132 | Rewriting a plan can retain stale isotope envelopes | Fixed |
+| B2 | Medium | 132 | Envelope truncation can discard eligible isotopes | Fixed |
+| B3 | Medium | 132 | Compilation is not bitwise invariant to chunk size | Fixed |
+| B4 | Medium | 132 | Precursor-major point budgeting assumes equivalent isotope coverage | Fixed |
+| C1 | Low | 132 | The transmission filter interface does not enforce its eligibility contract | Fixed |
+
+## Findings
+
+**A1. Plan serialization silently changes isolation eligibility** (`queries.py`). `plan.to_tables()`
+then `QueryPlan.from_tables(queries, channels)` kept `Isolation(envelope="isotopes")` but fell back
+to M0 alone: LVNELTEFAK 2+ went from shares (0.514, 0.326, 0.119, 0.032) to (1.0), so an M+1-only
+window became ineligible while the settings still described the isotopes. `write()` / `read()`
+worked when the sidecar existed. Required: rebuild the envelope from the stored peptides, or require
+it, with a deliberate legacy path; test eligible pairs and transmitted shares after every
+serialization path.
+
+**A2. Precursor-major reads can materialize an unbounded intermediate** (`precursor_major.py`,
+`isolation.py`). `_read_fragment_level()` built every eligible (window, query) pair of a read group to
+take the unique windows. Queries without a precursor m/z are in every window: 10,000 of them on
+100,000 DDA windows is 10⁹ pairs, 16 GB in two int64 arrays before sorting. Required: a window
+bitmap over `iter_window_pairs()`, or a window-existence operation on the sorted isotopes; a stress
+test with a memory bound.
+
+**A3. DIA header interpretation depends on acquisition length** (#131, `sweep/engine.py`,
+`acquisition_structure.py`). The ledger withholds precursor charge and monoisotopic m/z when
+`infer_acquisition_structure()` calls the run DIA, which takes ten visits per distinct window.
+Planted DIA runs carrying the instrument's default charge 3 kept it at 8 and 9 cycles and lost it
+at 10, 11 and 20; a repeatedly targeted acquisition could lose genuine assignments. Required: keep
+the raw instrument assignments apart from their inferred validity, prefer explicit acquisition
+metadata, allow "unknown" for too little evidence; test short DIA runs, repeated targeted windows
+and run slices.
+
+**B1. Rewriting a plan can retain stale isotope envelopes** (`queries.py`). `write()` never removed
+an earlier `isolation.parquet`, and `read()` loaded it whenever present: an MS1 plan written over a
+two-query MS2 plan failed to read (`provided out is the wrong size`), and an equal-sized plan would
+inherit another's envelope silently. Required: record whether a sidecar is stored, remove obsolete
+ones, check counts and alignment on read.
+
+**B2. Envelope truncation can discard eligible isotopes** (`isolation.py`). `tail` and `epsilon`
+were validated apart: `Isolation(epsilon=0.001, tail=0.4)` stopped LVNELTEFAK at M+1 and dropped an
+M+2 of 11.95 %. The defaults are safe. Required: `tail < epsilon`, or an envelope long enough that
+nothing left out could be eligible.
+
+**B3. Compilation is not bitwise invariant to chunk size** (`isolation.py`,
+`core/chem/isotopes.py`). `isotope_distributions()` took its FFT length from the batch's largest
+composition: LVNELTEFAK's M+1 share was 0.32570727043659436 beside a 100-residue poly-W and
+0.3257072704365958 alone (2.1e-15). An epsilon at that value made the eligible sets differ, against
+the promise of chunk invariance. Required: group by the length each composition needs, or a
+deterministic convention; a mixed-length test across a length boundary.
+
+**B4. Precursor-major point budgeting assumes equivalent isotope coverage** (`precursor_major.py`).
+Each query's points were computed from its envelope, and a segment was then sized by its first
+query's alone. Under isotope gating, queries between the same two bounds can reach different
+neighbouring windows, so the estimate could fall short (memory, not rows). Required: the union of
+the segment's windows, or a conservative bound; a test of two precursors of one segment reaching
+different windows.
+
+**C1. Transmission support and positive transmission are different predicates**
+(`isolation.py`). Eligibility asked only whether an isotope was inside the filter's support. A smooth
+filter reaching 0 at its ends, or with a notch, could make a scan eligible with nothing transmitted.
+Required: positive weight everywhere in the support, or weigh after the range search.
+
+**What held up:** eligibility centralized across map, replay, counting and acquired ranges; the
+envelope independent of the MS1 channels reported; eligibility's epsilon kept apart from the
+transmitted share; no duplicate (query, window) pairs; the M0 gate kept; the isolation in the
+scorer's stage key; dense and ragged transmission ready for the fragment-envelope work. No
+default-setting disagreement between the layouts was found. Verified on the combined code: 554
+passed, 1 skipped (sweep, XIC parity, Thermo reader, scorer), again with one numerical thread.
+
+## Status
+
+Fixed on `feat/ladder-isolation-envelope` after merging `main` (#131); each new test fails on the
+code before the fix (run against the merge commit, with stand-ins for the two private names the
+tests import), except A2's 10⁹-pair case, which the old code cannot run: at 2,000 queries without an
+m/z on 20,000 windows its read peaked at 1.5 GB, now 0.8 MB.
+
+- **A1.** A plan without its envelope (the two tables alone, or a written plan without the file)
+  has it computed again from its query table under its isolation (`queries._plan_envelope`, the
+  compile's own code), which with B3 is the compile's to the bit. A plan whose tables record no
+  isolation was compiled under the M0 gate and is read with it. Test: the two tables, the plan on
+  disk and a chunked compile give the same envelope, pairs and shares (M+1-only windows included).
+- **B1.** The channel table records whether the envelope is stored (`x.massspec.sweep.
+  isolation_envelope`); `write()` removes an earlier one when there is none; a given envelope is
+  checked: no query beyond the plan, rows in query order, isotopes exactly for the queries with a
+  precursor m/z, M0 at it.
+- **B2.** `Isolation` refuses `tail >= epsilon`: what an envelope leaves out is at most `tail`.
+- **B3.** `isotope_distributions` takes each row's own transform length, computes rows in groups of
+  one length and one set of elements, and adds the elements' logarithms in a fixed order instead of
+  a matrix product: a row's bits depend on its composition alone (a core test across a length
+  boundary and an element the row lacks). The shares moved by at most 3e-15; 200,000 compositions
+  took 1.29 s against 1.14 s.
+- **A2.** `isolation.transmitting_windows` finds the windows holding any of a set of queries from
+  the sorted isotopes alone (a free window, a query without an m/z, or an isotope in the support),
+  weighing blocks of hits for a filter that needs it; the precursor-major read uses it.
+- **B4.** `precursor_major._segment_points`: a segment is sized by the extent of all its queries'
+  eligible isotopes.
+- **C1.** A filter declares `positive_on_support`; for one that does not (or does not say), every
+  isotope the range search finds is weighed and kept only where its weight is above 0, in
+  `window_pairs`, `iter_window_pairs` and `transmitting_windows`. `windows_per_query` still counts
+  the support's hits, an upper bound on the cost.
+- **A3** is on #131, already merged, and changes what the PI ruled ("DIA runs can't have a defined
+  charge"): left for the PI, for a PR of its own.
