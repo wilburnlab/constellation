@@ -549,8 +549,8 @@ def _map_block_parts(block: _Block, plan: QueryPlan, settings: SweepSettings, *,
             float(block.rt[timed].min()), float(block.rt[timed].max()),
         )  # fmt: skip
         groups = isolation_groups(
-            active, plan.precursor_mz, block.lower[rows], block.upper[rows], rows, gate=level > 1,
-            order=plan.precursor_order if level > 1 else None,
+            active, block.lower[rows], block.upper[rows], rows, gate=level > 1,
+            points=plan.isolation_points if level > 1 else None, isolation=plan.isolation,
         )
         assigned = plan.assigned_scan if level > 1 else None
 
@@ -941,17 +941,32 @@ def _cells_by_window(plan: QueryPlan, ledger: Ledger, rows: np.ndarray) -> int:
         free = np.isnan(lo) | np.isnan(hi)
         total += int(counts.sum()) * int(free.sum())
         if (~free).any():
+            # A window counts the channels of each query whose eligible
+            # isotopes' extent its support overlaps (a window falling between
+            # two isotopes of one query counts it too: an estimate).
             pairs, n_scans = np.unique(np.stack([lo[~free], hi[~free]], axis=1), axis=0, return_counts=True)
-            pmz = plan.precursor_mz
-            known = ~np.isnan(pmz)
-            order = np.argsort(pmz[known])
-            cum = np.r_[0, np.cumsum(counts[known][order])]
-            sorted_mz = pmz[known][order]
-            a = np.searchsorted(sorted_mz, pairs[:, 0], side="left")
-            b = np.searchsorted(sorted_mz, pairs[:, 1], side="right")
-            per_window = cum[b] - cum[a] + int(counts[~known].sum())
+            q_lo, q_hi, has, none = _isotope_extents(plan)
+            by_lo, by_hi = np.argsort(q_lo[has]), np.argsort(q_hi[has])
+            weight = counts[has]
+            cum_lo = np.r_[0, np.cumsum(weight[by_lo])]
+            cum_hi = np.r_[0, np.cumsum(weight[by_hi])]
+            s_lo, s_hi = plan.isolation.transmission.support(pairs[:, 0], pairs[:, 1])
+            starting = cum_lo[np.searchsorted(q_lo[has][by_lo], s_hi, side="right")]
+            ended = cum_hi[np.searchsorted(q_hi[has][by_hi], s_lo, side="left")]
+            per_window = starting - ended + int(counts[none].sum())
             total += int((per_window * n_scans).sum())
     return total
+
+
+def _isotope_extents(plan: QueryPlan) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Each query's lowest and highest eligible isotope m/z, which queries
+    have one, and the queries with none (no precursor m/z)."""
+    pt_q, pt_mz, none = plan.isolation_points
+    q_lo = np.full(plan.n_queries, np.inf)
+    q_hi = np.full(plan.n_queries, -np.inf)
+    np.minimum.at(q_lo, pt_q, pt_mz)
+    np.maximum.at(q_hi, pt_q, pt_mz)
+    return q_lo, q_hi, np.isfinite(q_lo), none
 
 
 def _spill_estimate(bundle: Path, ledger: Ledger, held: int, window, matched_cells: int | None = None,

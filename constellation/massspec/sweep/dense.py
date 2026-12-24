@@ -136,6 +136,16 @@ class Dense:
     _ledger_present: np.ndarray | None = field(default=None, repr=False, compare=False)
     #: The names ``centroider`` codes index.
     centroiders: tuple[str, ...] = ()
+    #: At MS2 and above (None at MS1), what each slot's window transmitted
+    #: of the query's precursor (ladder-evidence plan §1.2): ``[Q, K]`` the
+    #: query's envelope (``plan.isolation_envelope``: isotope m/z and share,
+    #: NaN padding), ``[Q, S, K]`` each isotope's transmission T_k (0
+    #: padding; float32), and ``[Q, S]`` the transmitted share S = Σ_k p_k T_k (NaN
+    #: padding). K is the batch's longest envelope.
+    envelope_mz: torch.Tensor | None = None
+    envelope_share: torch.Tensor | None = None
+    transmission: torch.Tensor | None = None
+    transmitted_share: torch.Tensor | None = None
 
     @property
     def shape(self) -> tuple[int, int, int]:
@@ -411,7 +421,34 @@ def dense_view(batch: QueryBatch, level: int, *, queries: np.ndarray | None = No
         overlap_group=t(_overlap_groups(mz, c_valid, batch.settings.tolerance(level))),
         _ledger_present=scans.present,
         centroiders=scans.centroiders,
+        **(_transmission(plan, scans, qs, row, valid) if level > 1 else {}),
     )
+
+
+def _transmission(plan, scans, qs: np.ndarray, row: np.ndarray, valid: np.ndarray) -> dict[str, torch.Tensor]:
+    """``Dense``'s envelope and transmission tensors (``isolation.transmission``
+    on every valid slot)."""
+    from constellation.massspec.sweep.isolation import transmission
+
+    env = plan.isolation_envelope
+    n_q, n_s = row.shape
+    k = env.counts()[qs] if n_q else np.zeros(0, np.int64)
+    n_k = int(k.max()) if k.size else 0
+    k_valid = np.arange(n_k)[None, :] < k[:, None]
+    at = np.where(k_valid, env.offsets[qs][:, None] + np.arange(n_k)[None, :], 0)
+    env_mz = np.where(k_valid, env.mz[at] if env.mz.size else 0.0, np.nan)
+    env_share = np.where(k_valid, env.share[at] if env.share.size else 0.0, np.nan)
+    qi, si = np.nonzero(valid)
+    weight, offsets, share = transmission(env, plan.isolation, qs[qi], scans.lower[row[qi, si]],
+                                          scans.upper[row[qi, si]])  # fmt: skip
+    t = np.zeros((n_q, n_s, n_k), np.float32)
+    per = np.diff(offsets)
+    iso = ragged_arange(np.zeros(per.size, np.int64), per)
+    t[np.repeat(qi, per), np.repeat(si, per), iso] = weight
+    s = np.full((n_q, n_s), np.nan)
+    s[qi, si] = share
+    return dict(envelope_mz=torch.from_numpy(env_mz), envelope_share=torch.from_numpy(env_share),
+                transmission=torch.from_numpy(t), transmitted_share=torch.from_numpy(s))  # fmt: skip
 
 
 def dense_chunks(batch: QueryBatch, max_cells: int, levels: Sequence[int] | None = None) -> Iterator[np.ndarray]:

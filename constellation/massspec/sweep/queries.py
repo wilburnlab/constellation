@@ -52,6 +52,7 @@ from constellation.massspec.peptide.channels import (
 )
 from constellation.massspec.peptide.mz import PROTON_MASS
 from constellation.massspec.quant.schemas import XIC_TARGET_TABLE
+from constellation.massspec.sweep.isolation import Isolation, IsolationEnvelope, isolation_envelopes
 from constellation.massspec.sweep.schemas import SWEEP_CHANNEL_TABLE, SWEEP_QUERY_TABLE
 
 __all__ = [
@@ -66,6 +67,7 @@ __all__ = [
 
 #: Where a written plan keeps its ``ChannelSettings`` (channel table metadata).
 _SETTINGS_KEY = b"x.massspec.sweep.channel_settings"
+_ISOLATION_KEY = b"x.massspec.sweep.isolation"
 #: And what its fragment abundances came from.
 _ABUNDANCE_KEY = b"x.massspec.sweep.fragment_abundance"
 
@@ -91,6 +93,11 @@ class QueryPlan:
     #: For a plan taken from another (:meth:`take`), each query's number in
     #: that plan, which is what outputs name it by; None: its own numbers.
     query_ids: np.ndarray | None = None
+    #: How the queries are isolated at MS2 (``sweep.isolation``), and each
+    #: query's precursor envelope, which decides with it the scans a query
+    #: can be matched in. None (a plan matched at MS1 only): M0 alone.
+    isolation: Isolation = field(default_factory=Isolation)
+    envelope: IsolationEnvelope | None = None
 
     @property
     def n_queries(self) -> int:
@@ -121,7 +128,21 @@ class QueryPlan:
             settings=self.settings,
             fragment_abundance=self.fragment_abundance,
             query_ids=self.global_query(queries),
+            isolation=self.isolation,
+            envelope=None if self.envelope is None else self.envelope.take(queries),
         )
+
+    @cached_property
+    def isolation_envelope(self) -> IsolationEnvelope:
+        """Each query's precursor envelope (M0 alone for a plan without one)."""
+        return self.envelope if self.envelope is not None else IsolationEnvelope.monoisotopic(self.precursor_mz)
+
+    @cached_property
+    def isolation_points(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """The eligible isotopes of every query, by m/z, and the queries
+        with none (``IsolationEnvelope.points``): computed once per plan,
+        not per block."""
+        return self.isolation_envelope.points(self.isolation.epsilon)
 
     @cached_property
     def precursor_order(self) -> np.ndarray:
@@ -168,6 +189,7 @@ class QueryPlan:
         ).encode()
         meta[_SETTINGS_KEY] = json.dumps(self.settings.to_dict()).encode()
         meta[_ABUNDANCE_KEY] = json.dumps(self.fragment_abundance).encode()
+        meta[_ISOLATION_KEY] = json.dumps(self.isolation.describe()).encode()
         return queries, channels.replace_schema_metadata(meta)
 
     def write(self, directory) -> None:
@@ -182,7 +204,10 @@ class QueryPlan:
         d = Path(directory)
         d.mkdir(parents=True, exist_ok=True)
         queries, channels = self.to_tables()
-        for name, table in (("queries", queries), ("channels", channels), ("targets", self.targets)):
+        tables = [("queries", queries), ("channels", channels), ("targets", self.targets)]
+        if self.envelope is not None:
+            tables.append(("isolation", self.envelope.table()))
+        for name, table in tables:
             tmp = d / f".{name}.parquet.tmp"
             pq.write_table(table, tmp)
             tmp.replace(d / f"{name}.parquet")
@@ -195,16 +220,20 @@ class QueryPlan:
         import pyarrow.parquet as pq
 
         d = Path(directory)
+        envelope = d / "isolation.parquet"
         return cls.from_tables(
             pq.read_table(d / "queries.parquet"),
             pq.read_table(d / "channels.parquet"),
             pq.read_table(d / "targets.parquet"),
+            envelope=pq.read_table(envelope) if envelope.exists() else None,
         )
 
     @classmethod
-    def from_tables(cls, queries: pa.Table, channels: pa.Table, targets: pa.Table | None = None) -> QueryPlan:
+    def from_tables(cls, queries: pa.Table, channels: pa.Table, targets: pa.Table | None = None, *,
+                    envelope: pa.Table | None = None) -> QueryPlan:  # fmt: skip
         """Rebuild a plan written by :meth:`to_tables`, with its targets
-        (``plan.targets``) when given. Without them the targets are what
+        (``plan.targets``) and its envelope (``IsolationEnvelope.table``)
+        when given. Without them the targets are what
         the query table holds, which leaves out their retention-time
         columns, scan and anything else a reducer may read (as a plan on
         disk did until 2026-11-07, so reducers there saw another plan)."""
@@ -262,6 +291,9 @@ class QueryPlan:
                 json.loads(meta[_ABUNDANCE_KEY].decode()) if _ABUNDANCE_KEY in meta else dict(UNMODELLED.describe())
             ),
             query_ids=_source_queries(queries),
+            isolation=(Isolation.from_description(json.loads(meta[_ISOLATION_KEY].decode()))
+                       if _ISOLATION_KEY in meta else Isolation()),  # fmt: skip
+            envelope=None if envelope is None else IsolationEnvelope.from_table(envelope, n),
         )
 
 
@@ -414,6 +446,7 @@ def compile_queries(
     fragment_abundance: FragmentAbundance = UNMODELLED,
     chunk_targets: int | None = COMPILE_CHUNK,
     acquired_ranges: Any = None,
+    isolation: Isolation | None = None,
 ) -> QueryPlan:
     """Compile extraction targets into a sweep's queries.
 
@@ -438,6 +471,13 @@ def compile_queries(
     rest (review of 2026-11-10, C6); a window that records no range
     restricts nothing. None (the default) makes every channel.
 
+    ``isolation`` (``sweep.isolation.Isolation``, the rectangle filter and
+    epsilon 1e-3 by default) is how a fragment level's queries are
+    isolated: each query's precursor envelope is computed with the plan,
+    and a query is matched in every MS2 scan whose window transmits one of
+    its isotopes with a share of at least epsilon (ladder-evidence plan
+    §1.2), the acquired ranges above included.
+
     Vectorized over targets: each distinct sequence is parsed once and
     its envelope and ladder built once; nothing else runs per target in
     Python (1.3 ms a target at proteome scale until 2026-11-07). Targets
@@ -459,6 +499,7 @@ def compile_queries(
     levels = tuple(sorted(set(int(x) for x in levels)))
     if not levels or min(levels) < 1:
         raise ValueError(f"levels must be MS levels ≥ 1; got {levels!r}")
+    isolation = Isolation() if isolation is None else isolation
     t = cast_to_schema(targets, XIC_TARGET_TABLE)
     n = t.num_rows
     if rt_window is not None:
@@ -477,7 +518,7 @@ def compile_queries(
     try:
         kwargs = dict(levels=levels, channels=channels, rt_window=rt_window, assigned_scans_only=assigned_scans_only,
                       derive_precursor_mz=derive_precursor_mz, fragment_abundance=fragment_abundance,
-                      acquired_ranges=ranges)  # fmt: skip
+                      acquired_ranges=ranges, isolation=isolation)  # fmt: skip
         if chunk_targets is None or n <= chunk_targets:
             plan = _compile(t, **kwargs)
         else:
@@ -551,17 +592,20 @@ def _ranges_table(ranges: Any) -> pa.Table:
                      for c, col in zip(_RANGE_COLUMNS, cols, strict=True)})  # fmt: skip
 
 
-def _query_ranges(ranges: pa.Table, precursor_mz: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+def _query_ranges(ranges: pa.Table, envelope: IsolationEnvelope, isolation: Isolation) -> tuple[np.ndarray, np.ndarray]:
     """Each query's acquired m/z range at MS2: the envelope of the ranges of
-    the windows it is matched in (a window covering its precursor m/z, as
-    the sweep decides it, inclusive at both ends; every window for a query
-    with no precursor m/z, and every window without bounds for any query).
-    ``(-inf, inf)`` where one of them records no range, or none holds it."""
+    the windows it is matched in, as the sweep decides it
+    (``isolation.window_pairs``: a window transmitting one of its eligible
+    isotopes; every window for a query with no precursor m/z, and every
+    window without bounds for any query). ``(-inf, inf)`` where one of
+    them records no range, or none holds it."""
+    from constellation.massspec.sweep.isolation import iter_window_pairs
+
     def col(name: str) -> np.ndarray:
         return ranges.column(name).fill_null(np.nan).to_numpy(zero_copy_only=False).astype(np.float64)
 
     ilo, ihi, slo, shi = (col(c) for c in _RANGE_COLUMNS)
-    n = precursor_mz.size
+    n = envelope.n_queries
     lo = np.full(n, np.inf)
     hi = np.full(n, -np.inf)
     unknown = np.zeros(n, dtype=bool)
@@ -569,48 +613,12 @@ def _query_ranges(ranges: pa.Table, precursor_mz: np.ndarray) -> tuple[np.ndarra
     unknown_w = np.isnan(slo) | np.isnan(shi)
     # An unknown range is flagged, not compared: no NaN enters a minimum.
     slo, shi = np.where(unknown_w, np.inf, slo), np.where(unknown_w, -np.inf, shi)
-    free = np.isnan(ilo) | np.isnan(ihi)
-    gated = np.flatnonzero(~np.isnan(precursor_mz))
-    everyone = np.flatnonzero(np.isnan(precursor_mz))
-
-    def apply(windows: np.ndarray, queries: np.ndarray) -> None:
-        if windows.size == 0 or queries.size == 0:
-            return
+    points = envelope.points(isolation.epsilon)
+    for windows, queries in iter_window_pairs(ilo, ihi, points, np.arange(n, dtype=np.int64), isolation):
         np.minimum.at(lo, queries, slo[windows])
         np.maximum.at(hi, queries, shi[windows])
         np.logical_or.at(unknown, queries, unknown_w[windows])
         seen[queries] = True
-
-    # A window without bounds holds every query, and a query without a
-    # precursor m/z is in every window: the envelope of them all.
-    for w in np.flatnonzero(free):
-        apply(np.full(n, w, np.int64), np.arange(n, dtype=np.int64))
-    if everyone.size and slo.size:
-        np.minimum.at(lo, everyone, np.min(slo))
-        np.maximum.at(hi, everyone, np.max(shi))
-        unknown[everyone] |= bool(unknown_w.any())
-        seen[everyone] = True
-    if gated.size:
-        by = np.argsort(precursor_mz[gated], kind="stable")
-        sorted_q, sorted_mz = gated[by], precursor_mz[gated][by]
-        bounded = np.flatnonzero(~free)
-        a = np.searchsorted(sorted_mz, ilo[bounded], side="left")
-        b = np.searchsorted(sorted_mz, ihi[bounded], side="right")
-        count = np.maximum(b - a, 0)
-        # In blocks of windows, so a DDA run's many narrow windows never
-        # make one huge array of pairs.
-        limit = 1 << 22
-        start = 0
-        cum = np.cumsum(count)
-        while start < bounded.size:
-            stop = int(np.searchsorted(cum, (cum[start - 1] if start else 0) + limit, side="right"))
-            stop = max(stop, start + 1)
-            block = slice(start, stop)
-            c = count[block]
-            windows = np.repeat(bounded[block], c)
-            offsets = np.repeat(a[block] - np.concatenate([[0], np.cumsum(c)[:-1]]), c)
-            apply(windows, sorted_q[np.arange(int(c.sum()), dtype=np.int64) + offsets])
-            start = stop
     unrestricted = unknown | ~seen
     return np.where(unrestricted, -np.inf, lo), np.where(unrestricted, np.inf, hi)
 
@@ -646,6 +654,9 @@ def _join_plans(t: pa.Table, order: np.ndarray, plans: list[QueryPlan]) -> Query
         parts = [getattr(p, name) for p in plans]
         return None if parts[0] is None else concat_channels(parts).take(inverse)
 
+    envelopes = [p.envelope for p in plans]
+    envelope = None if envelopes[0] is None else IsolationEnvelope.concat(envelopes).take(inverse)
+
     described = dict(plans[0].fragment_abundance)
     if "report" in described:
         report: dict[str, Any] = {}
@@ -666,6 +677,8 @@ def _join_plans(t: pa.Table, order: np.ndarray, plans: list[QueryPlan]) -> Query
         fragments=channels("fragments"),
         settings=first.settings,
         fragment_abundance=described,
+        isolation=first.isolation,
+        envelope=envelope,
     )
 
 
@@ -699,6 +712,7 @@ def _compile(
     derive_precursor_mz: bool,
     fragment_abundance: FragmentAbundance,
     acquired_ranges: pa.Table | None,
+    isolation: Isolation,
 ) -> QueryPlan:
     """:func:`compile_queries` on one chunk of cast targets."""
     n = t.num_rows
@@ -764,6 +778,11 @@ def _compile(
         if want_ms1
         else None
     )
+    # The precursor envelope a fragment level is isolated by (§1.2): from
+    # the sequence wherever it can be computed, the plan's precursor m/z
+    # as its M0.
+    envelope = (isolation_envelopes(parsed, peptide, precursor_charge.astype(np.int64), pmz, isolation)
+                if want_frag else None)  # fmt: skip
     fragments = None
     if want_frag:
         # A target with no sequence or no charge has no fragment candidates,
@@ -776,7 +795,7 @@ def _compile(
         fragments = fragment_channels(
             parsed, np.where(frag, peptide, -1), precursor_charge.astype(np.int64), channels, fragment_abundance,
             key=key, target_ids=target_ids, precursor_mz=pmz, decoy=decoy,
-            acquired=None if acquired_ranges is None else _query_ranges(acquired_ranges, pmz),
+            acquired=None if acquired_ranges is None else _query_ranges(acquired_ranges, envelope, isolation),
         )  # fmt: skip
         report = getattr(fragment_abundance, "report", None)
         if isinstance(report, dict):  # the abundance source's report of this compile
@@ -794,4 +813,6 @@ def _compile(
         fragments=fragments,
         settings=channels,
         fragment_abundance=dict(fragment_abundance.describe()),
+        isolation=isolation,
+        envelope=envelope,
     )

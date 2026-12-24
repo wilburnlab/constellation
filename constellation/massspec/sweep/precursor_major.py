@@ -176,14 +176,22 @@ def _units_and_groups(plan: QueryPlan, ledger: Ledger, unit_cells: int,
         held = held[bounded] if held.size == index.n_windows else np.zeros(bounded.sum())
         bounds = np.unique(np.concatenate([lower, upper]))
         segment = np.searchsorted(bounds, pmz[:finite], side="right")
-        # Points of the windows holding each query's precursor: those with
-        # lower <= pmz, less those with upper < pmz (prefix sums over each).
-        by_lower, by_upper = np.argsort(lower), np.argsort(upper)
+        # Points of the windows that can transmit each query: those whose
+        # support reaches its lowest eligible isotope and starts at or
+        # below its highest (prefix sums over each), the envelope's extent
+        # and not M0 alone (§1.2).
+        s_lo, s_hi = plan.isolation.transmission.support(lower, upper)
+        pt_q, pt_mz, _ = plan.isolation_points
+        q_lo = plan.precursor_mz.copy()
+        q_hi = plan.precursor_mz.copy()
+        np.minimum.at(q_lo, pt_q, pt_mz)
+        np.maximum.at(q_hi, pt_q, pt_mz)
+        by_lower, by_upper = np.argsort(s_lo), np.argsort(s_hi)
         cum_lower = np.r_[0.0, np.cumsum(held[by_lower])]
         cum_upper = np.r_[0.0, np.cumsum(held[by_upper])]
-        p = pmz[:finite]
-        points = (cum_lower[np.searchsorted(lower[by_lower], p, side="right")]
-                  - cum_upper[np.searchsorted(upper[by_upper], p, side="left")])  # fmt: skip
+        top, bottom = q_hi[order][:finite], q_lo[order][:finite]
+        points = (cum_lower[np.searchsorted(s_lo[by_lower], top, side="right")]
+                  - cum_upper[np.searchsorted(s_hi[by_upper], bottom, side="left")])  # fmt: skip
     units: list[np.ndarray] = []
     groups: list[list[int]] = []
     # Segments, in m/z order: [starts[k], starts[k + 1]).
@@ -285,17 +293,19 @@ def _read_fragment_level(layout: PrecursorMajor, plan: QueryPlan, ledger: Ledger
     """The points of every scan of ``level`` (≥ 2) in a window holding one
     of the unit's precursors: (scan, mz, intensity, stored position) per
     point, each scan's points together and in stored order."""
+    from constellation.massspec.sweep.isolation import window_pairs
+
     index = ledger.window_index(level)
-    has = plan.channels_for_level(level).counts() > 0
-    pmz = plan.precursor_mz[has]
-    finite = np.sort(pmz[~np.isnan(pmz)])
-    every = bool(np.isnan(pmz).any())
-    lo = np.searchsorted(finite, index.lower, side="left")
-    hi = np.searchsorted(finite, index.upper, side="right")
-    chosen = index.unbounded | (hi > lo) | every if pmz.size else np.zeros(index.n_windows, bool)
-    if not chosen.any():
+    has = np.flatnonzero(plan.channels_for_level(level).counts() > 0)
+    # The windows transmitting one of the unit's queries (the rule the
+    # sweep matches by, so both layouts give the same rows): an eligible
+    # isotope of its envelope, not M0 alone (§1.2).
+    pair_w, _ = window_pairs(np.where(index.unbounded, np.nan, index.lower),
+                             np.where(index.unbounded, np.nan, index.upper), plan.isolation_points, has,
+                             plan.isolation)  # fmt: skip
+    if pair_w.size == 0:
         return None
-    windows = np.flatnonzero(chosen)
+    windows = np.unique(pair_w)
     rows = np.concatenate([index.rows[index.starts[w]:index.starts[w + 1]] for w in windows])
     scans = _eligible_scans(plan, ledger, level, window, rows)
     if scans.size == 0:
