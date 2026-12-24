@@ -368,7 +368,16 @@ def isotope_distributions(counts: np.ndarray, n_peaks: int) -> np.ndarray:
     the elements multiplied, and transformed back once, so no work is done
     per composition in Python. The transform is long enough that the
     distribution's tail (40 standard deviations past its mean) cannot wrap
-    round onto the peaks kept."""
+    round onto the peaks kept.
+
+    Each row depends on its own composition alone, bit for bit, whatever
+    else is in the batch: the transform's length is each row's own, rows
+    are computed in groups of one length and one set of elements, and the
+    elements' logarithms are added in a fixed order rather than by a
+    matrix product. Until 2026-12-24 the length was the batch's longest,
+    so a peptide's shares moved in the 15th digit with what it was
+    compiled beside, and an isotope at a threshold could be eligible in
+    one chunking and not another (review by Codex)."""
     counts = np.asarray(counts, dtype=np.int64)
     n = counts.shape[0]
     out = np.zeros((n, n_peaks), dtype=np.float64)
@@ -388,15 +397,29 @@ def isotope_distributions(counts: np.ndarray, n_peaks: int) -> np.ndarray:
         counts[:, e] * float((np.arange(a.size) ** 2 * a).sum() - (np.arange(a.size) * a).sum() ** 2)
         for e, a in zip(columns, polys)
     )
-    reach = float(np.max(mean + 40.0 * np.sqrt(var))) + 8.0
-    length = 1 << int(np.ceil(np.log2(max(reach, 2 * n_peaks, 16))))
-    logs = np.stack([np.log(np.fft.rfft(a, n=length)) for a in polys])  # (n_elements, length/2 + 1)
-    for lo in range(0, n, 1 << 15):
-        hi = min(n, lo + (1 << 15))
-        spectrum = np.exp(counts[lo:hi][:, columns].astype(np.float64) @ logs)
-        dist = np.clip(np.fft.irfft(spectrum, n=length, axis=1), 0.0, None)
-        total = dist.sum(axis=1, keepdims=True)
-        out[lo:hi] = dist[:, :n_peaks] / np.where(total > 0, total, 1.0)
+    reach = mean + 40.0 * np.sqrt(var) + 8.0
+    floor = max(2 * n_peaks, 16)
+    length = (1 << np.ceil(np.log2(np.maximum(reach, floor))).astype(np.int64)).astype(np.int64)
+    present = counts[:, columns] > 0
+    mask = (present.astype(np.int64) << np.arange(len(columns), dtype=np.int64)).sum(axis=1)
+    keys, group = np.unique(np.stack([length, mask], axis=1), axis=0, return_inverse=True)
+    group = group.reshape(-1)
+    for g, (size, bits) in enumerate(keys.tolist()):
+        rows = np.flatnonzero(group == g)
+        mine = [i for i in range(len(columns)) if bits >> i & 1]
+        if not mine:
+            out[rows, 0] = 1.0
+            continue
+        logs = [np.log(np.fft.rfft(polys[i], n=size)) for i in mine]
+        for lo in range(0, rows.size, 1 << 15):
+            at = rows[lo:lo + (1 << 15)]
+            c = counts[at][:, [columns[i] for i in mine]].astype(np.float64)
+            exponent = c[:, :1] * logs[0][None, :]
+            for j in range(1, len(mine)):
+                exponent = exponent + c[:, j:j + 1] * logs[j][None, :]
+            dist = np.clip(np.fft.irfft(np.exp(exponent), n=size, axis=1), 0.0, None)
+            total = dist.sum(axis=1, keepdims=True)
+            out[at] = dist[:, :n_peaks] / np.where(total > 0, total, 1.0)
     return out
 
 

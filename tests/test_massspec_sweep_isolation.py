@@ -6,7 +6,9 @@ transmitted (T_k and S)."""
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from pathlib import Path
+from typing import ClassVar
 
 import numpy as np
 import pyarrow as pa
@@ -20,11 +22,14 @@ from constellation.massspec.quant.schemas import XIC_TARGET_TABLE
 from constellation.massspec.sweep import compile_queries
 from constellation.massspec.sweep.engine import SweepSettings, sweep
 from constellation.massspec.sweep.isolation import (
+    TRANSMISSION_FILTERS,
     Isolation,
     IsolationEnvelope,
     Rectangle,
     isolation_envelopes,
     make_filter,
+    transmission,
+    transmitting_windows,
     window_pairs,
 )
 from constellation.massspec.sweep.precursor_major import LAYOUT_KEY
@@ -376,3 +381,184 @@ def test_the_dense_view_carries_the_transmission(tmp_path):
     assert by_pair[(0, free)][1] == pytest.approx(1.0 - plan.isolation_envelope.truncated[0], abs=1e-12)
     # MS1 has none.
     assert compile_queries(_targets(), levels=[1, 2]).n_queries == 2
+
+
+# ── Codex's review of 2026-12-24 ─────────────────────────────────────
+
+
+def _same_envelope(a: IsolationEnvelope, b: IsolationEnvelope) -> None:
+    for name in ("offsets", "mz", "share", "truncated", "modelled"):
+        np.testing.assert_array_equal(getattr(a, name), getattr(b, name), err_msg=name)
+
+
+def test_every_way_of_reading_a_plan_again_keeps_its_isolation(tmp_path):
+    """A1: the two tables alone, the plan on disk, a plan whose envelope
+    file is missing, and a chunked compile each give the compile's envelope,
+    so the same eligible pairs and transmitted shares (an M+1-only window
+    included). The two tables used to fall back to M0 alone."""
+    plan, bundle = _many(tmp_path)
+    want, _ = _transmitted(plan, bundle)
+    m1_only = {(q, r) for (q, r), (weight, _) in want.items() if weight.size > 1 and weight[0] == 0 and weight[1] == 1}
+    assert m1_only, "the run has windows holding M+1 and not M0"
+    plan.write(tmp_path / "plan")
+    on_disk = QueryPlan.read(tmp_path / "plan")
+    two_tables = QueryPlan.from_tables(*plan.to_tables())
+    full = pa.Table.from_pylist(plan.targets.to_pylist(), schema=XIC_TARGET_TABLE)
+    chunked = compile_queries(full, levels=[2], chunk_targets=2)
+    for other in (on_disk, two_tables, chunked):
+        assert other.isolation == plan.isolation
+        _same_envelope(other.isolation_envelope, plan.isolation_envelope)
+        got, _ = _transmitted(other, bundle)
+        assert got.keys() == want.keys()
+        for key, (weight, share) in want.items():
+            np.testing.assert_array_equal(got[key][0], weight)
+            assert got[key][1] == share
+
+
+def test_a_plan_from_before_isolation_was_recorded_is_read_with_the_m0_gate():
+    """A plan whose tables say nothing of isolation was compiled under the
+    M0 gate, and is read with it rather than with the isotopes it never
+    had."""
+    queries, channels = _plan().to_tables()
+    meta = {k: v for k, v in channels.schema.metadata.items() if not k.startswith(b"x.massspec.sweep.isolation")}
+    old = QueryPlan.from_tables(queries, channels.replace_schema_metadata(meta))
+    assert old.isolation == Isolation(envelope="monoisotopic")
+    assert old.isolation_envelope.counts().tolist() == [1, 1]
+
+
+def test_a_plan_written_over_another_keeps_none_of_its_envelope(tmp_path):
+    """B1: an MS1 plan written where an MS2 plan was reads back without the
+    MS2 plan's envelope, and an envelope that is not a plan's is refused."""
+    where = tmp_path / "plan"
+    ms2 = _plan()
+    ms2.write(where)
+    assert (where / "isolation.parquet").exists()
+    ms1 = compile_queries(_targets([("PEPTIDEK", 2)]), levels=[1])
+    ms1.write(where)
+    assert not (where / "isolation.parquet").exists()
+    back = QueryPlan.read(where)
+    assert back.n_queries == 1 and back.envelope is None
+    # Another plan's envelope of the same size: refused, not inherited.
+    other = _plan(peptides=[("ELVISLIVESK", 2), ("GK", 1)])
+    with pytest.raises(ValueError, match="does not belong"):
+        QueryPlan.from_tables(*ms2.to_tables(), ms2.targets, envelope=other.envelope.table())
+    bigger = _plan(peptides=[("ELVISLIVESK", 2), ("GK", 1), ("PEPTIDEK", 2)])
+    with pytest.raises(ValueError, match="for a plan of 2"):
+        QueryPlan.from_tables(*ms2.to_tables(), ms2.targets, envelope=bigger.envelope.table())
+
+
+def test_no_isotope_left_out_of_an_envelope_could_have_been_eligible():
+    """B2: the tail must be below epsilon, so whatever an envelope leaves
+    out is below the eligibility threshold. Tail 0.4 had stopped
+    LVNELTEFAK's envelope at M+1 and dropped an M+2 of 12 %."""
+    for tail in (0.4, 1e-3):
+        with pytest.raises(ValueError, match="below epsilon"):
+            Isolation(epsilon=1e-3, tail=tail)
+    plan = _plan(Isolation(epsilon=0.2, tail=0.1))
+    mz, share = _envelope(plan, 0)
+    assert (plan.isolation_envelope.truncated <= 0.1 + 1e-12).all()
+    assert share[2] > 0.1  # M+2 is in the envelope at tail 0.1
+
+
+def test_a_query_s_envelope_does_not_depend_on_what_it_is_compiled_beside():
+    """B3: LVNELTEFAK compiled beside a 100-residue peptide and alone has
+    the same envelope to the bit, so an epsilon set at its M+1 share makes
+    it eligible either way (the shares differed by 2e-15)."""
+    peptides = [("LVNELTEFAK", 2), ("W" * 100, 3), ("PEPTIDEK", 2), ("W" * 100 + "K", 4)]
+    together = compile_queries(_targets(peptides), levels=[2], chunk_targets=None)
+    alone = compile_queries(_targets(peptides), levels=[2], chunk_targets=1)
+    _same_envelope(alone.envelope, together.envelope)
+    epsilon = float(_envelope(together, 0)[1][1])
+    at = Isolation(epsilon=epsilon)
+    a = compile_queries(_targets(peptides), levels=[2], chunk_targets=None, isolation=at)
+    b = compile_queries(_targets(peptides), levels=[2], chunk_targets=1, isolation=at)
+    for x, y in zip(a.isolation_points, b.isolation_points, strict=True):
+        np.testing.assert_array_equal(x, y)
+
+
+def test_the_windows_a_read_needs_are_found_without_building_the_pairs():
+    """A2: ``transmitting_windows`` is the set of windows of
+    ``window_pairs``, and holds 10,000 queries without a precursor m/z on
+    100,000 DDA windows (10⁹ pairs) in a few megabytes."""
+    import tracemalloc
+
+    plan = _plan(peptides=_PEPTIDES + [("PEPTIDEK", 2), ("GK", 1)])
+    rng = np.random.default_rng(7)
+    lower = np.sort(rng.uniform(300.0, 1200.0, 400))
+    upper = lower + rng.choice([0.4, 1.3, 8.0], lower.size)
+    lower[::37] = np.nan
+    points = plan.isolation_points
+    for queries in (np.arange(plan.n_queries), np.array([0, 2]), np.array([3]), np.array([], np.int64)):
+        want = np.unique(window_pairs(lower, upper, points, queries, plan.isolation)[0])
+        np.testing.assert_array_equal(transmitting_windows(lower, upper, points, queries, plan.isolation), want)
+    no_mz = IsolationEnvelope.monoisotopic(np.full(10_000, np.nan)).points(1e-3)
+    dda_lo = 400.0 + 0.01 * np.arange(100_000)
+    tracemalloc.start()
+    try:
+        held = transmitting_windows(dda_lo, dda_lo + 0.005, no_mz, np.arange(10_000), Isolation())
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert held.size == 100_000
+    assert peak < 32 << 20, f"{peak / 2**20:.0f} MB"
+
+
+@dataclass(frozen=True)
+class _Notch:
+    """A filter whose support is the window but which passes nothing in its
+    lower half: positive on part of its support only."""
+
+    name: ClassVar[str] = "notch"
+    positive_on_support: ClassVar[bool] = False
+
+    def identity(self):
+        return {"name": self.name}
+
+    def support(self, lower, upper):
+        return np.asarray(lower, np.float64), np.asarray(upper, np.float64)
+
+    def weight(self, lower, upper, mz):
+        return ((mz > (lower + upper) / 2) & (mz <= upper)).astype(np.float64)
+
+
+def test_eligibility_is_the_filter_s_weight_not_its_support(monkeypatch):
+    """C1: a window whose filter passes nothing where a query's isotopes
+    are does not make it eligible, so no eligible scan transmits nothing."""
+    monkeypatch.setitem(TRANSMISSION_FILTERS, "notch", _Notch)
+    iso = Isolation(transmission=make_filter("notch"))
+    plan = _plan(iso)
+    mz, _ = _envelope(plan, 0)
+    # A window whose lower half holds every isotope of query 0 above epsilon:
+    # in the support, passing nothing.
+    lower = np.array([mz[0] - 0.01, mz[0] - 6.0])
+    upper = np.array([mz[0] + 8.0, mz[0] + 6.0])
+    every = np.arange(plan.n_queries)
+    pair_w, pair_q = window_pairs(lower, upper, plan.isolation_points, every, iso)
+    assert (0, 0) not in set(zip(pair_w.tolist(), pair_q.tolist(), strict=True))
+    np.testing.assert_array_equal(transmitting_windows(lower, upper, plan.isolation_points, every, iso),
+                                  np.unique(pair_w))  # fmt: skip
+    _, _, share = transmission(plan.isolation_envelope, iso, pair_q, lower[pair_w], upper[pair_w])
+    assert (share > 0).all()
+
+
+def test_a_segment_is_sized_by_every_one_of_its_envelopes(tmp_path):
+    """B4: two precursors between the same window bounds, one of them near
+    the upper bound with its M+1 in the next window: the segment's points
+    are both windows', not its first query's window alone."""
+    from constellation.massspec.sweep.precursor_major import _segment_points
+
+    rows = [dict(target_id=0, modified_sequence="LVNELTEFAK", precursor_charge=2, precursor_mz=501.0, rt_center=None),
+            dict(target_id=1, modified_sequence="LVNELTEFAK", precursor_charge=2, precursor_mz=507.9, rt_center=None)]
+    plan = compile_queries(pa.Table.from_pylist(rows, schema=XIC_TARGET_TABLE), levels=[2])
+    assert _envelope(plan, 1)[0][1] > 508.0  # query 1's M+1 is in the next window
+    bundle = _run(tmp_path, plan, [(0, 500.0, 508.0), (0, 500.0, 508.0), (1, 508.0, 516.0)])
+    ledger = sweep(bundle, plan, SweepSettings(tolerances=_TOL)).scans
+    ms2 = ledger.level == 2
+    upper = ledger.upper[ms2]
+    every = float(ledger.n_points[ms2].sum())
+    first_window = float(ledger.n_points[ms2][upper == 508.0].sum())
+    assert 0 < first_window < every
+    order = plan.precursor_order
+    segment, points = _segment_points(plan, ledger, order, plan.n_queries)
+    assert segment[0] == segment[1]
+    assert points.tolist() == [every, every]

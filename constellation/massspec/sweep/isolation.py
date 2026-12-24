@@ -45,6 +45,7 @@ __all__ = [
     "iter_window_pairs",
     "make_filter",
     "transmission",
+    "transmitting_windows",
     "window_pairs",
     "windows_per_query",
 ]
@@ -54,9 +55,19 @@ __all__ = [
 class TransmissionFilter(Protocol):
     """What an isolation window passes of each m/z: ``weight(lower, upper,
     mz)`` in [0, 1], elementwise, and ``support(lower, upper)``, the closed
-    interval outside which the weight is 0 (what eligibility searches)."""
+    interval outside which the weight is 0 (what eligibility searches).
+
+    An isotope is transmitted where its weight is above 0, so eligibility
+    is the weight's, not the support's: a filter with
+    ``positive_on_support`` declares its weight above 0 everywhere in its
+    support (the rectangle), and eligibility is then the range search
+    alone; for any other (a smooth edge reaching 0 at the support's ends,
+    a notch) every isotope the range search finds is weighed and kept only
+    where its weight is above 0, so a scan is never eligible with nothing
+    transmitted (review by Codex, 2026-12-24)."""
 
     name: ClassVar[str]
+    positive_on_support: ClassVar[bool]
 
     def identity(self) -> dict[str, Any]: ...
 
@@ -80,6 +91,7 @@ class Rectangle:
     instrument's nominal window, with nothing known of its edges."""
 
     name: ClassVar[str] = "rectangle"
+    positive_on_support: ClassVar[bool] = True
 
     def identity(self) -> dict[str, Any]:
         return {"name": self.name}
@@ -135,6 +147,16 @@ class Isolation:
             raise ValueError(f"epsilon must be in (0, 1]; got {self.epsilon}")
         if not 0.0 < self.tail < 1.0:
             raise ValueError(f"tail must be in (0, 1); got {self.tail}")
+        # The envelope stops once what is left is at most ``tail``, so an
+        # isotope left out has a share of at most ``tail``: below epsilon,
+        # none of them could have made its query eligible. With tail 0.4
+        # and epsilon 1e-3 an envelope stopped at M+1 and dropped an M+2
+        # of 12 % (review by Codex, 2026-12-24).
+        if not self.tail < self.epsilon:
+            raise ValueError(
+                f"tail ({self.tail}) must be below epsilon ({self.epsilon}): an isotope beyond the "
+                "envelope's end could otherwise have made its query eligible"
+            )
 
     def describe(self) -> dict[str, Any]:
         return {"transmission": self.transmission.identity(), "epsilon": self.epsilon, "tail": self.tail,
@@ -217,6 +239,10 @@ class IsolationEnvelope:
     def from_table(cls, table: pa.Table, n_queries: int) -> IsolationEnvelope:
         """The envelope :meth:`table` wrote, for a plan of ``n_queries``."""
         q = table.column("query").to_numpy().astype(np.int64)
+        if q.size and (int(q.min()) < 0 or int(q.max()) >= n_queries):
+            raise ValueError(f"an isolation envelope naming query {int(q.max())} for a plan of {n_queries} queries")
+        if q.size and (np.diff(q) < 0).any():
+            raise ValueError("an isolation envelope's rows are not in query order")
         offsets = np.zeros(n_queries + 1, np.int64)
         np.cumsum(np.bincount(q, minlength=n_queries), out=offsets[1:])
         truncated = np.zeros(n_queries)
@@ -332,7 +358,23 @@ def _restrict(points, queries: np.ndarray):
     return pt_q[sel], pt_mz[sel], none[wanted[none]]
 
 
-def _supports(lower, upper, isolation: Isolation):
+@dataclass(frozen=True)
+class _Windows:
+    """Windows' bounds as eligibility reads them: ``free`` (no bounds),
+    the filter's support ``lo`` / ``hi`` (NaN where free) and the bounds
+    themselves, which a filter's weight is taken against."""
+
+    free: np.ndarray
+    lo: np.ndarray
+    hi: np.ndarray
+    lower: np.ndarray
+    upper: np.ndarray
+
+    def __getitem__(self, s: slice) -> _Windows:
+        return _Windows(self.free[s], self.lo[s], self.hi[s], self.lower[s], self.upper[s])
+
+
+def _supports(lower, upper, isolation: Isolation) -> _Windows:
     lower = np.asarray(lower, np.float64)
     upper = np.asarray(upper, np.float64)
     free = np.isnan(lower) | np.isnan(upper)
@@ -340,21 +382,41 @@ def _supports(lower, upper, isolation: Isolation):
     hi = np.full(lower.size, np.nan)
     if (~free).any():
         lo[~free], hi[~free] = isolation.transmission.support(lower[~free], upper[~free])
-    return free, lo, hi
+    return _Windows(free, lo, hi, lower, upper)
 
 
-def _pairs(free, lo, hi, restricted, queries: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+def _hits(windows: _Windows, restricted, isolation: Isolation) -> tuple[np.ndarray, np.ndarray]:
+    """Every (bounded window, eligible isotope) hit of ``restricted``'s
+    points: window numbers and point positions, by window. A filter not
+    positive on its support has each hit weighed and those at 0 dropped."""
+    pt_mz = restricted[1]
+    bounded = np.flatnonzero(~windows.free)
+    a = np.searchsorted(pt_mz, windows.lo[bounded], side="left")
+    b = np.searchsorted(pt_mz, windows.hi[bounded], side="right")
+    n = np.maximum(b - a, 0)
+    hit_w = np.repeat(bounded, n)
+    hit_p = ragged_arange(a, n)
+    if not _positive_on_support(isolation) and hit_w.size:
+        keep = isolation.transmission.weight(windows.lower[hit_w], windows.upper[hit_w], pt_mz[hit_p]) > 0
+        hit_w, hit_p = hit_w[keep], hit_p[keep]
+    return hit_w, hit_p
+
+
+def _positive_on_support(isolation: Isolation) -> bool:
+    return bool(getattr(isolation.transmission, "positive_on_support", False))
+
+
+def _pairs(windows: _Windows, restricted, queries: np.ndarray, isolation: Isolation) -> tuple[np.ndarray, np.ndarray]:
     pt_q, pt_mz, none = restricted
     empty = np.empty(0, np.int64)
+    free = windows.free
     if queries.size == 0 or free.size == 0:
         return empty, empty
     bounded = np.flatnonzero(~free)
-    a = np.searchsorted(pt_mz, lo[bounded], side="left")
-    b = np.searchsorted(pt_mz, hi[bounded], side="right")
-    n = np.maximum(b - a, 0)
+    hit_w, hit_p = _hits(windows, restricted, isolation)
     free_w = np.flatnonzero(free)
-    pair_w = np.concatenate([np.repeat(bounded, n), np.repeat(bounded, none.size), np.repeat(free_w, queries.size)])
-    pair_q = np.concatenate([pt_q[ragged_arange(a, n)], np.tile(none, bounded.size), np.tile(queries, free_w.size)])
+    pair_w = np.concatenate([hit_w, np.repeat(bounded, none.size), np.repeat(free_w, queries.size)])
+    pair_q = np.concatenate([pt_q[hit_p], np.tile(none, bounded.size), np.tile(queries, free_w.size)])
     if pair_w.size == 0:
         return empty, empty
     span = np.int64(int(queries.max()) + 1)
@@ -378,8 +440,62 @@ def window_pairs(
     support, each once however many isotopes are there, and the queries
     with no precursor m/z. Returned sorted by (window, query)."""
     queries = np.asarray(queries, np.int64)
-    free, lo, hi = _supports(lower, upper, isolation)
-    return _pairs(free, lo, hi, _restrict(points, queries), queries)
+    return _pairs(_supports(lower, upper, isolation), _restrict(points, queries), queries, isolation)
+
+
+def transmitting_windows(
+    lower: np.ndarray,
+    upper: np.ndarray,
+    points: tuple[np.ndarray, np.ndarray, np.ndarray],
+    queries: np.ndarray,
+    isolation: Isolation,
+) -> np.ndarray:
+    """The windows (ascending) holding at least one of ``queries``
+    (ascending) by :func:`window_pairs`' rule, found without building the
+    pairs: a window without bounds holds them all, a bounded one holds
+    them when one of their eligible isotopes is in its filter's support
+    (weighed, for a filter not positive on it) or one of them has no
+    precursor m/z. What a precursor-major read asks; building every pair
+    to keep only their windows held queries × windows in memory, 10⁹
+    pairs for 10,000 queries without an m/z on 100,000 DDA windows
+    (review by Codex, 2026-12-24)."""
+    queries = np.asarray(queries, np.int64)
+    windows = _supports(lower, upper, isolation)
+    held = np.zeros(windows.free.size, bool)
+    if queries.size == 0 or held.size == 0:
+        return np.flatnonzero(held)
+    restricted = _restrict(points, queries)
+    held[windows.free] = True
+    if restricted[2].size:
+        held[:] = True
+        return np.flatnonzero(held)
+    bounded = np.flatnonzero(~windows.free)
+    pt_mz = restricted[1]
+    if _positive_on_support(isolation):
+        n = (np.searchsorted(pt_mz, windows.hi[bounded], side="right")
+             - np.searchsorted(pt_mz, windows.lo[bounded], side="left"))  # fmt: skip
+        held[bounded[n > 0]] = True
+        return np.flatnonzero(held)
+    # Weighed hits a block of windows at a time, as iter_window_pairs cuts.
+    hits = np.zeros(held.size, np.int64)
+    hits[bounded] = np.maximum(np.searchsorted(pt_mz, windows.hi[bounded], side="right")
+                               - np.searchsorted(pt_mz, windows.lo[bounded], side="left"), 0)  # fmt: skip
+    for start, stop in _blocks(hits, 1 << 22):
+        hit_w, _ = _hits(windows[start:stop], restricted, isolation)
+        held[hit_w + start] = True
+    return np.flatnonzero(held)
+
+
+def _blocks(cost: np.ndarray, budget: int):
+    """``[start, stop)`` blocks of consecutive items, each costing about
+    ``budget`` at most (one item at least)."""
+    cum = np.cumsum(np.maximum(cost, 1))
+    start = 0
+    while start < cost.size:
+        base = cum[start - 1] if start else 0
+        stop = max(int(np.searchsorted(cum, base + budget, side="right")), start + 1)
+        yield start, stop
+        start = stop
 
 
 def iter_window_pairs(
@@ -396,22 +512,18 @@ def iter_window_pairs(
     not fit. Yields ``(pair_w, pair_q)`` with window numbers of the whole
     ``lower`` / ``upper``, blocks in window order."""
     queries = np.asarray(queries, np.int64)
-    free, lo, hi = _supports(lower, upper, isolation)
+    windows = _supports(lower, upper, isolation)
     restricted = _restrict(points, queries)
     pt_mz, none = restricted[1], restricted[2]
+    free = windows.free
     hits = np.where(free, queries.size, 0).astype(np.int64)
     bounded = np.flatnonzero(~free)
-    hits[bounded] = (np.searchsorted(pt_mz, hi[bounded], side="right")
-                     - np.searchsorted(pt_mz, lo[bounded], side="left")) + none.size  # fmt: skip
-    cum = np.cumsum(np.maximum(hits, 1))
-    start = 0
-    while start < free.size:
-        base = cum[start - 1] if start else 0
-        stop = max(int(np.searchsorted(cum, base + budget, side="right")), start + 1)
-        w, q = _pairs(free[start:stop], lo[start:stop], hi[start:stop], restricted, queries)
+    hits[bounded] = (np.searchsorted(pt_mz, windows.hi[bounded], side="right")
+                     - np.searchsorted(pt_mz, windows.lo[bounded], side="left")) + none.size  # fmt: skip
+    for start, stop in _blocks(hits, budget):
+        w, q = _pairs(windows[start:stop], restricted, queries, isolation)
         if w.size:
             yield w + start, q
-        start = stop
 
 
 def windows_per_query(

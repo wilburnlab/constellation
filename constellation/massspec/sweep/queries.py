@@ -68,6 +68,10 @@ __all__ = [
 #: Where a written plan keeps its ``ChannelSettings`` (channel table metadata).
 _SETTINGS_KEY = b"x.massspec.sweep.channel_settings"
 _ISOLATION_KEY = b"x.massspec.sweep.isolation"
+#: Whether a written plan's envelope is beside it (``isolation.parquet``).
+#: A plan without it (the two tables alone, or written before 2026-12-24)
+#: has it computed again from its queries, which gives the same bits.
+_ENVELOPE_KEY = b"x.massspec.sweep.isolation_envelope"
 #: And what its fragment abundances came from.
 _ABUNDANCE_KEY = b"x.massspec.sweep.fragment_abundance"
 
@@ -190,6 +194,7 @@ class QueryPlan:
         meta[_SETTINGS_KEY] = json.dumps(self.settings.to_dict()).encode()
         meta[_ABUNDANCE_KEY] = json.dumps(self.fragment_abundance).encode()
         meta[_ISOLATION_KEY] = json.dumps(self.isolation.describe()).encode()
+        meta[_ENVELOPE_KEY] = b"absent"
         return queries, channels.replace_schema_metadata(meta)
 
     def write(self, directory) -> None:
@@ -204,13 +209,23 @@ class QueryPlan:
         d = Path(directory)
         d.mkdir(parents=True, exist_ok=True)
         queries, channels = self.to_tables()
+        stored = self.envelope is not None
+        meta = dict(channels.schema.metadata)
+        meta[_ENVELOPE_KEY] = b"stored" if stored else b"absent"
+        channels = channels.replace_schema_metadata(meta)
         tables = [("queries", queries), ("channels", channels), ("targets", self.targets)]
-        if self.envelope is not None:
+        if stored:
             tables.append(("isolation", self.envelope.table()))
         for name, table in tables:
             tmp = d / f".{name}.parquet.tmp"
             pq.write_table(table, tmp)
             tmp.replace(d / f"{name}.parquet")
+        # A plan written over another keeps none of its envelope: the
+        # channel table says whether one is stored, and an earlier plan's
+        # is removed (until Codex's review, 2026-12-24, a plan without one
+        # read the earlier plan's).
+        if not stored:
+            (d / "isolation.parquet").unlink(missing_ok=True)
 
     @classmethod
     def read(cls, directory) -> QueryPlan:
@@ -220,12 +235,13 @@ class QueryPlan:
         import pyarrow.parquet as pq
 
         d = Path(directory)
-        envelope = d / "isolation.parquet"
+        channels = pq.read_table(d / "channels.parquet")
+        stored = (channels.schema.metadata or {}).get(_ENVELOPE_KEY) == b"stored"
         return cls.from_tables(
             pq.read_table(d / "queries.parquet"),
-            pq.read_table(d / "channels.parquet"),
+            channels,
             pq.read_table(d / "targets.parquet"),
-            envelope=pq.read_table(envelope) if envelope.exists() else None,
+            envelope=pq.read_table(d / "isolation.parquet") if stored else None,
         )
 
     @classmethod
@@ -236,7 +252,16 @@ class QueryPlan:
         when given. Without them the targets are what
         the query table holds, which leaves out their retention-time
         columns, scan and anything else a reducer may read (as a plan on
-        disk did until 2026-11-07, so reducers there saw another plan)."""
+        disk did until 2026-11-07, so reducers there saw another plan).
+
+        Without its envelope a plan with a fragment level has it computed
+        again from the query table (sequence, charge, precursor m/z) under
+        its isolation, the bits ``compile_queries`` gave; until Codex's
+        review (2026-12-24) it fell back to M0 alone while its isolation
+        still said isotopes, so an M+1-only window was lost. A given
+        envelope is checked against the plan: one per query, M0 at its
+        precursor m/z. A plan written before isolation was recorded was
+        compiled under the M0 gate, and is read with it."""
         meta = channels.schema.metadata or {}
         levels = tuple(int(x) for x in meta[b"x.massspec.sweep.levels"].decode().split(",") if x)
         loss_text = meta.get(b"x.massspec.sweep.loss_ids", b"").decode()
@@ -271,6 +296,17 @@ class QueryPlan:
                 XIC_TARGET_TABLE,
             )
         kinds = channels.column("kind").to_numpy()
+        isolation = (Isolation.from_description(json.loads(meta[_ISOLATION_KEY].decode()))
+                     if _ISOLATION_KEY in meta else Isolation(envelope="monoisotopic"))  # fmt: skip
+        precursor_charge = queries.column("precursor_charge").fill_null(-1).to_numpy().astype(np.int16)
+        precursor_mz = queries.column("precursor_mz").fill_null(np.nan).to_numpy().astype(np.float64)
+        envelope_of = None
+        if envelope is not None:
+            envelope_of = IsolationEnvelope.from_table(envelope, n)
+            _check_envelope(envelope_of, precursor_mz)
+        elif any(level >= 2 for level in levels):
+            envelope_of = _plan_envelope(queries.column("modified_sequence"), precursor_charge, precursor_mz,
+                                         isolation)  # fmt: skip
 
         def of(kind: int, ids: tuple[str, ...]) -> Channels:
             return _channels_from_table(kind, channels.filter(pa.array(kinds == kind)), n, ids)
@@ -278,8 +314,8 @@ class QueryPlan:
         return cls(
             targets=targets,
             levels=levels,
-            precursor_charge=queries.column("precursor_charge").fill_null(-1).to_numpy().astype(np.int16),
-            precursor_mz=queries.column("precursor_mz").fill_null(np.nan).to_numpy().astype(np.float64),
+            precursor_charge=precursor_charge,
+            precursor_mz=precursor_mz,
             precursor_mz_derived=queries.column("precursor_mz_derived").to_numpy(zero_copy_only=False),
             rt_lo=queries.column("rt_lo").to_numpy(),
             rt_hi=queries.column("rt_hi").to_numpy(),
@@ -291,10 +327,49 @@ class QueryPlan:
                 json.loads(meta[_ABUNDANCE_KEY].decode()) if _ABUNDANCE_KEY in meta else dict(UNMODELLED.describe())
             ),
             query_ids=_source_queries(queries),
-            isolation=(Isolation.from_description(json.loads(meta[_ISOLATION_KEY].decode()))
-                       if _ISOLATION_KEY in meta else Isolation()),  # fmt: skip
-            envelope=None if envelope is None else IsolationEnvelope.from_table(envelope, n),
+            isolation=isolation,
+            envelope=envelope_of,
         )
+
+
+def _check_envelope(envelope: IsolationEnvelope, precursor_mz: np.ndarray) -> None:
+    """Refuse an envelope that is not the plan's: one per query, isotopes
+    exactly for the queries with a precursor m/z, and M0 at it."""
+    if envelope.n_queries != precursor_mz.size:
+        raise ValueError(f"an isolation envelope of {envelope.n_queries} queries for a plan of {precursor_mz.size}")
+    has = ~np.isnan(precursor_mz)
+    counts = envelope.counts()
+    if not np.array_equal(counts > 0, has) or not np.array_equal(
+        envelope.mz[envelope.offsets[:-1][has]], precursor_mz[has]
+    ):
+        raise ValueError("the isolation envelope does not belong to this plan (its M0 is not the precursor m/z)")
+
+
+def _peptides(modseq: pa.ChunkedArray | pa.Array) -> tuple[np.ndarray, list[str], np.ndarray]:
+    """Which targets have a sequence, their distinct sequences (in order of
+    first appearance) and each target's index into them (-1 for none): how
+    a compile and a plan read again both see them."""
+    n = len(modseq)
+    present = np.asarray(pc.fill_null(pc.not_equal(modseq, ""), False).to_numpy(zero_copy_only=False), dtype=bool)
+    distinct = pc.unique(modseq.filter(pa.array(present))).to_pylist() if present.any() else []
+    peptide = np.full(n, -1, dtype=np.int64)
+    if distinct:
+        at = pc.index_in(modseq, value_set=pa.array(distinct, pa.string())).to_numpy(zero_copy_only=False)
+        peptide = np.where(present, np.nan_to_num(np.asarray(at, dtype=np.float64), nan=-1), -1).astype(np.int64)
+    return present, distinct, peptide
+
+
+def _plan_envelope(modseq, precursor_charge: np.ndarray, precursor_mz: np.ndarray,
+                   isolation: Isolation) -> IsolationEnvelope:  # fmt: skip
+    """The precursor envelope a fragment level is isolated by (§1.2): from
+    the sequence wherever it can be computed, the plan's precursor m/z as
+    its M0. Each query's depends on its own sequence, charge and m/z alone
+    (``isotope_distributions`` row by row), so a compile in chunks and a
+    plan read again give the same bits."""
+    _, distinct, peptide = _peptides(modseq)
+    parsed = [_peptidoform(m) for m in distinct]
+    charge = np.where(precursor_charge >= 1, precursor_charge, -1).astype(np.int64)
+    return isolation_envelopes(parsed, peptide, charge, precursor_mz, isolation)
 
 
 def _source_queries(queries: pa.Table) -> np.ndarray | None:
@@ -721,13 +796,7 @@ def _compile(
     target_ids = t.column("target_id").to_pylist()
 
     # Each distinct sequence once, in order of first appearance.
-    modseq = t.column("modified_sequence")
-    present = np.asarray(pc.fill_null(pc.not_equal(modseq, ""), False).to_numpy(zero_copy_only=False), dtype=bool)
-    distinct = pc.unique(modseq.filter(pa.array(present))).to_pylist() if present.any() else []
-    peptide = np.full(n, -1, dtype=np.int64)
-    if distinct:
-        at = pc.index_in(modseq, value_set=pa.array(distinct, pa.string())).to_numpy(zero_copy_only=False)
-        peptide = np.where(present, np.nan_to_num(np.asarray(at, dtype=np.float64), nan=-1), -1).astype(np.int64)
+    present, distinct, peptide = _peptides(t.column("modified_sequence"))
     charge_col = t.column("precursor_charge")
     precursor_charge = charge_col.fill_null(-1).to_numpy().astype(np.int16)
     # A charge below 1 is no charge (-1 here, null on disk). Until 2026-11-09
@@ -778,9 +847,7 @@ def _compile(
         if want_ms1
         else None
     )
-    # The precursor envelope a fragment level is isolated by (§1.2): from
-    # the sequence wherever it can be computed, the plan's precursor m/z
-    # as its M0.
+    # The precursor envelope a fragment level is isolated by (§1.2).
     envelope = (isolation_envelopes(parsed, peptide, precursor_charge.astype(np.int64), pmz, isolation)
                 if want_frag else None)  # fmt: skip
     fragments = None

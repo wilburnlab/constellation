@@ -796,8 +796,25 @@ process. Main is `e6c78f0` run from a worktree.
   every channel (its acquired range unknown); one of its isotopes is now in the first window, so it
   is made that window's.
 
+**Codex's review (2026-12-24, [the record](../reviews/ladder-isolation-envelope-2026-12-24.md)).**
+Seven findings on this branch, all fixed with a test that fails on the code before:
+- a plan read from its two tables now has its envelope computed again, not M0 alone, and one written
+  before isolation was recorded is read with the M0 gate;
+- a plan written over another keeps none of its envelope, and a given envelope is checked against the
+  plan;
+- `tail` must be below `epsilon`, so nothing left out of an envelope could have been eligible;
+- `core.chem.isotopes.isotope_distributions` gives each row its own bits whatever the batch, so a
+  compile is chunk-invariant to the bit;
+- a precursor-major read finds its windows without building the pairs (`transmitting_windows`: 1.5 GB
+  → 0.8 MB for 2,000 queries without an m/z on 20,000 windows);
+- a segment is sized by all its queries' envelopes;
+- a filter not positive on its whole support is weighed, so no eligible scan transmits nothing.
+
+The eighth, that the ledger's DIA test depends on the run's length (§1.1), waits for the PI.
+
 **Not yet.** The header flag (the scan's header precursor within 10 ppm of M0, M+1 or M+2) needs the
-header columns §1.1 puts in the ledger (PR #131), and follows it. No CLI flag selects the M0 gate.
+header columns §1.1 puts in the ledger (PR #131, merged), and follows it. No CLI flag selects the M0
+gate.
 
 ## Still to do
 
