@@ -123,6 +123,11 @@ GE-4, GE-7 and GE-8 are improvements. One PR per item or per pair, each with tes
 
 ### GE-4 · Isolation gating by the whole isotope envelope, with the transmitted share
 
+> **Superseded (2026-12-24)** by [`ladder-evidence.md`](ladder-evidence.md) §1.2: isolation through a
+> swappable transmission filter (a rectangle first), eligibility on any isotope above a share ε, and
+> the per-isotope transmission weights that §1.3's conditional fragment envelope needs. The text below
+> is kept as the original statement of the problem.
+
 - **Problem:** a query is MS2-eligible only when its M0 m/z falls inside the isolation window. DDA often
   isolates M+1 or straddles the envelope.
 - **Change:**

@@ -1,0 +1,1060 @@
+# Ladder Evidence (E): an MS2 proposal score, and a joint MS1+MS2 Counter that accepts
+
+Status: draft, 2026-12-21. Reviewed adversarially 2026-12-22
+([`docs/reviews/ladder-evidence-plan-2026-12-22.md`](../reviews/ladder-evidence-plan-2026-12-22.md)),
+then restructured 2026-12-23 after the PI's decisions on the Counter's scope, the mass offset and the
+isolation filter. Reviewed again 2026-12-24 by Codex
+([`docs/reviews/ladder-evidence-plan-2026-12-24.md`](../reviews/ladder-evidence-plan-2026-12-24.md));
+all thirteen findings accepted by the PI and answered here the same day. Not yet reviewed by the PI as
+a build plan. Written against `constellation@a193003`.
+
+The plan has six parts. Two carry the science: the E scorer (§3) and the Counter's joint MS1+MS2 fit
+(§4). Two feed them: shared inputs in the sweep (§1) and the candidate space (§2). Two connect and
+check the whole: the handoff from E to the Counter (§5), and validation and scale (§6). Each numbered
+subsection is about one PR.
+
+## Why
+
+protostar re-analyses about 4,200 ProteomeTools runs: synthetic pools of about 1,000 known peptides
+each. Its curation began from MS1. It now begins from MS2, with this division of labour (PI, revised
+2026-12-22):
+
+> **E proposes; the Counter's joint MS1+MS2 fit accepts.** The MS2 score decides where (and whether)
+> to look. A peptide is called present when one precursor ion-count trace N(t) explains both its MS1
+> isotope envelope and its fragment counts in the MS2 scans that isolated it. A high E whose fragments
+> imply a precursor flux that MS1 does not show is not trusted; it goes on a secondary list, usable at
+> most as a spectrum reference.
+
+The Counter has always been meant as a joint MS1+MS2 model
+([`cartographer-counter-port.md`](cartographer-counter-port.md): "N_total estimates with credible
+intervals from joint MS1+MS2 likelihood"). Only its first prototype, and the code today, are MS1-only.
+Counting ions is what lets each fragment be treated as the product of a gas-phase reaction whose input
+amount is known. Acceptance is therefore one joint fit, not an MS1 fit followed by an MS2 check:
+interference is far more likely at MS1 (a wide m/z range, every co-eluting envelope) than at MS2
+(isolated and fragment-specific), and an MS1-only first pass would let an interferer set the peak
+shape that MS2 is then judged against.
+
+No external identifications and no fragment or retention predictors trained on ProteomeTools enter E
+or its training.
+
+**E** ("Ladder Evidence", called S in older protostar records) is a log-likelihood ratio over a
+peptide's b/y ladder in one MS2 scan, per (peptide × charge, scan). A peptide × run's value is the
+maximum over its scans, with charges merged and each Met-ox form kept apart. The prototype in protostar
+works well enough to port:
+- **Trained without a search engine:** refit on ladder-score pairs instead of MaxQuant PSMs, E moved
+  very little (Spearman 0.998 per peptide × run).
+- **Agreement:** E ≥ E\* on 97.6 % of in-pool, unmodified peptide × runs where MaxQuant has a PSM
+  (20 DDA runs, Met-ox forms searched). Of the 298 cases where MaxQuant has a PSM and E < 0, almost all
+  are scans E never scored: ion trap (197), or a scan whose header does not name the peptide (74,
+  §1.2).
+- **Wrong calls:** 36 of 6,460 control parent × runs pass E\* (0.56 %), against 81 % of in-pool ones
+  (how the earlier "about 0.1 %" was derived is protostar's to state).
+
+The PI's review of 48 gallery cases found almost every failure in **localization, triggering or
+acceptance**, not in the per-ion scoring. That is what this plan builds around.
+
+## Decisions taken (2026-12-22 to 24)
+
+- **The Counter's scope is joint MS1+MS2, fitted once** (above). The MS1→MS2 conversion, today CR-D3
+  in Tier D of [`counter-pt-reconciliation.md`](counter-pt-reconciliation.md), becomes the core of the
+  Counter's revision, in a new Counter plan (§4) that supersedes the MS2 parts of that document.
+- **The m/z offset is a per-run nuisance parameter in the fits.** `massspec.mz_axis` cannot measure an
+  Orbitrap axis: on 256 ProteomeTools runs it read 10–30 ppm of composition bias against true errors of
+  1–3 ppm, and made every run worse (protostar `docs/mz_axis_orbitrap_test.md`). The true errors are
+  small and nearly constant within a run: 1.5 ppm RMS uncorrected, the worst run +8 ppm, drift
+  0.18 ppm SD across the gradient. So E fits one offset per (run, analyzer) in a fitting sweep that
+  keeps every candidate, then scores in a second sweep (§3.2); the Counter does the same at MS1 (§4);
+  the PROCAL standards are the independent check, not a calibrant pass the pipeline depends on (§6.2).
+- **Isolation is a swappable transmission filter, a rectangle first** (§1.2). Edge roll-off is small
+  on current hardware; the interface lets a smooth filter replace it later.
+- **The fragment isotope envelope given what was isolated is computed exactly** (§1.3), as a joint
+  quantity that already carries the transmission.
+- **Yields conserve charge** (§4). A precursor's charge is shared among its survivor, its fragments and
+  what is lost, so a 2+ precursor that always gives a detected b⁺ and y⁺ has yields 1 and 1.
+- **The remainder's prior is uniform at each level** (§4): the lost charge fraction is Uniform(0, 1),
+  and the observed channels share the rest under a uniform Dirichlet. This keeps the PI's "uniform"
+  without making the lost fraction depend on how many channels are modelled.
+- **Yields are shared** per (precursor, mode) across windows and acquisitions, each window held out of
+  its own estimate (§4). Where nothing independent constrains them, the flux comparison is reported as
+  indeterminate with a one-sided bound.
+- **The MS2 likelihood models amplitude**, per channel in ions through α(z) (gamma-Poisson), not
+  composition alone (§4). MS1 observations carry a latent contamination term (§4).
+- **A losing candidate seeds no proposal** unless its identity margin passes a gate (§3.5, §5.1).
+
+## Place in the package
+
+- **Modules.**
+  - `massspec.sweep`: the scan description, isolation, point features, shadow and window channels,
+    and per-level match rules (§1.1, §1.2, §1.4, §1.5).
+  - `massspec.peptide`: a ladder channel preset and the joint fragment envelope (§1.3, §3.1).
+  - `massspec.library.search_space`: deletions and family keys (§2).
+  - `massspec.search.ladder` (new): the E scorer, its fit and competition (§3). E is a second scorer
+    beside `search.score`'s `KlScorer`, built the same way: a sweep reducer, a `score_*` entry point,
+    and a `FEATURE_SET`, settings and parameter-table identity stamped under a `core.stages` key.
+  - `massspec.counter`: the joint fit (§4), in a new plan of its own.
+  - `core.signal`: a generic gap merge (§5.1), shared with GE-1.
+  - `core.stats`: a generic fit-trace schema, the persisted form of `FitResult` (§3.2), for E's fit and
+    the Counter's.
+  - `massspec.workflows`: the driver from proposals to the Counter (§5.2).
+- **Import direction.** `search` may import `sweep`, `library` and `peptide`. `counter` imports nothing
+  from `search`; what it needs from §1 (shadow counts, window totals) comes from the sweep. The driver
+  lives in `workflows`, which may import both.
+- **Tables** are registered with `core.io.schemas`, each with a `schema_version`: `LADDER_EVIDENCE_TABLE`
+  and `LADDER_ION_TABLE` (§3.4), `LADDER_PARAMETER_TABLE` and its fit trace (§3.2),
+  `LADDER_CANDIDATE_TABLE` (§3.5), `PROPOSAL_TABLE` and its members (§5.1), and the acceptance table
+  with its children (§5.2). Two grains:
+  - **per query** (evidence, ion, candidate and member rows): `acquisition_id`, `query`, `target_id`,
+    `precursor_id`, `peptide_id`, `modified_sequence` (ProForma), `precursor_charge`, `is_decoy`,
+    `decoy_set`, `pass` and `role`, as `CANDIDATE_TABLE` does;
+  - **per window** (proposal and acceptance rows): the composite key (`acquisition_id`, `window_id`),
+    `target_id`, `is_decoy`, `decoy_set`, `pass` and `role`, with child tables for what varies by
+    query, precursor, mode, scan or channel.
+
+  Decoys are a population in this package even where protostar uses no target–decoy FDR. E does not
+  feed `results`; it is written to `PRECURSOR_SCORE_TABLE` as one engine's score (§3.4).
+- **Arrow and torch (invariants 3, 4).** No pandas. Fits read rows as a partitioned `pa.dataset` and
+  accumulate sufficient statistics batch by batch; runs are never concatenated. Every tie has a stated,
+  stable rule (content id, then scan), never an unstable sort.
+- **CLI.** The library API is the deliverable until protostar's SLURM use settles the verbs (open,
+  decided later). Each PR adds a bench script (`scripts/bench-ladder-<part>.py`, as
+  `bench-scorer-v1.py`) reporting time and bytes per run on a real bundle.
+
+### Units
+
+| Quantity | Unit | Note |
+|---|---|---|
+| Retention time (every table and API) | s | as the sweep; the Counter takes seconds once CR-A6 lands, a prerequisite |
+| Injection time in the ledger and `SWEEP_SCAN_TABLE` | ms | as recorded |
+| Injection time inside E and the Counter | s | converted at one named place |
+| N(t), the Counter's precursor trace | ions/s | multiplied by injection time to give ions |
+| g, E's supply covariate | log10(ions-equivalent) | §3.3 |
+| Yields | ions per transmitted precursor ion | charge-conserving (§4) |
+| Errors, tolerances, offsets | ppm | the unit carried beside each value, per the package rule |
+
+### Order
+
+```
+§1.1 scan description ─┬─► §1.2 isolation ─┬─► §3 E scorer ──────────┐
+                       └─► §1.4, §1.5 ─────┤                         ├─► §5 handoff ─► acceptance
+§1.3 fragment envelope ────────────────────┴─► §4 Counter (joint) ───┘
+§2 candidate space ──────────────────────────► §3.5 competition
+§6 validation: alongside every part
+```
+
+In the order Codex's review recommends:
+1. Units, the conservation law and what is identifiable are settled first (done above), before yield
+   tables become a training contract.
+2. The sweep's ragged-to-selected data path (§1.5) and its single eligibility function with a
+   brute-force oracle (§1.2) come before any layout change.
+3. The three parity fixtures (§6.1) are frozen before EM is ported, and production changes are kept
+   apart from the port in every comparison.
+4. Global margins (§3.5), proposal grouping (§5.1) and end-to-end validation (§6.7) are proven on
+   adversarial fixtures before corpus-scale runs.
+
+Beside that:
+- §1.1, §1.2, §1.4 and §1.5 come first; both §3 and §4 read them. §1.3 and §2 proceed in parallel.
+- The `core.stats` fit-trace schema is a small prerequisite of §3.2 and of §4.
+- §3 and §4 proceed in parallel. The Counter does not need E to be developed: the pools' known
+  peptides give targets to fit MS1+MS2 against, and keeping E out of the Counter's validation keeps
+  E's errors out of it.
+- §5 joins them once both exist.
+- Mixed-analyzer runs (2xIT_2xHCD) are refused with a clear message until GE-3 adds analyzer-keyed
+  tolerances. Orbitrap HCD first.
+
+---
+
+## 1. Shared inputs in the sweep
+
+What any fragment model needs to know about a scan and its points, computed once and given to every
+reducer. A reducer sees only its queries' matches and cells (`sweep/reduce.py`, the `Reducer`
+protocol). What it can know comes in four kinds:
+- **scan scalars** (TIC, injection time, analyzer, energy): the ledger (§1.1);
+- **which precursor isotopes a window let through**: isolation (§1.2), and what that does to each
+  fragment's isotopes (§1.3);
+- **features of an observed point**, from the instrument or normalized by its scan, carried with the
+  point from match to cell (§1.4);
+- **counts from matching reduced in the map**: shadow channels around each ion (how crowded the scan
+  is there) and one window channel per MS2 scan (the MS1 it let through) (§1.5).
+
+Every part of §1 is held to the sweep's standing rule: identical outputs across scan-major in memory,
+scan-major on disk and precursor-major, and across worker counts. Layout equality alone allows every
+path to be equally wrong, so each part also has a brute-force oracle test.
+
+### 1.1 The scan description in the ledger
+
+- **Problem:** the ledger (`sweep/engine.py`, `_SCAN_CONTEXT`) drops fields the Thermo reader already
+  writes to `scan_metadata` (`readers/thermo/_scans.py`).
+- **Change:** carry `analyzer`, `activation_type`, `collision_energy`, `precursor_mz`,
+  `precursor_charge` and `monoisotopic_mz_override` into the ledger and `SWEEP_SCAN_TABLE` (version
+  bump). All nullable.
+  - A `.dia` import records only `precursor_mz`, and there it is the isolation target, not an
+    instrument assignment; header-derived flags are null there, not false.
+  - The **fragmentation mode** is (analyzer, activation_type, round(collision_energy)). It replaces the
+    prototype's mode parsed from the file name.
+  - Confirm and document what the ledger's isolation bounds are: the nominal width about the target, or
+    with Thermo's isolation offset applied. A test on a real scan records it.
+- **Test:** a Thermo bundle carries the fields; a `.dia`-imported bundle gives nulls; a mixed-analyzer
+  run is refused.
+
+### 1.2 Isolation by the isotope envelope, through a transmission filter
+
+Supersedes GE-4's text in [`global-extraction.md`](global-extraction.md).
+
+- **Problem:** a query is MS2-eligible only when its M0 m/z is inside the isolation window. DDA often
+  isolates M+1 or higher: a 2+ peptide at M0 = 600.30 triggered at M+2 with a 1.3 Th window has the
+  window [600.65, 601.95], which holds M+1 (600.80), M+2 (601.30) and M+3 (601.81) but not M0. The
+  sweep never looks.
+
+  Among 8,221 in-pool, unmodified, Orbitrap best MaxQuant PSMs, 181 fail the prototype's header rule;
+  in 176 of them an isotope of the peptide was inside the window; E < 0 for 36 % of those 181, against
+  0.07 % when the header matches. These are most of gallery stratum C.
+
+  **The gate is applied in several places, all on M0.** The map groups scans with `isolation_groups`
+  (`sweep/schedule.py`, called from `sweep/engine.py`). The reduce side rebuilds eligibility on its own
+  path (`_eligible_ranges` and `eligible_pairs` in `sweep/reduce.py` and `sweep/schedule.py`), and window
+  counts and sizing count windows per query from M0 (`_windows_per_query`). Fixing the map alone would
+  give hits with no eligible slot, or drop an unmatched slot and its negative LLR.
+- **Change:**
+  - **One eligibility function**, used by scheduling, counting, sizing, the map, replay and the dense
+    and cell axes alike. Nothing else decides which (query, scan) pairs are eligible.
+  - **A transmission filter** `T(window, m/z) → [0, 1]`, a registered, interchangeable stage named in
+    the settings and the stage key (the pattern of `core.signal.peaks`). The first and default is the
+    **rectangle**: 1 inside the window's bounds, 0 outside. A smooth-edged filter can be added later
+    without changing a caller; fitting an edge width belongs to the Counter (§4), the one model that
+    can identify it.
+  - **The isolation envelope is the query's own**, independent of the MS1 channels a sweep reports
+    (`for_scoring()` reports M−1 to M+2 only). It runs from M0 to the isotope where the cumulative share
+    reaches 1 − 10⁻⁶; the mass beyond is recorded as truncated, never silently dropped.
+  - **Eligibility:** a query is eligible in a scan when any isotope k of the envelope with share
+    p_k ≥ ε_elig has T > 0. ε_elig is a setting, small (10⁻³ by default) because an isotope below 1 %
+    can be the only isotope transmitted for an abundant precursor. The eligibility cutoff decides which
+    scans are considered; it does not remove probability: S and T are computed over the whole envelope.
+    The gate expands each query into one point per isotope above ε_elig, sorts them by m/z, and runs a
+    `searchsorted` per window, each query taken once.
+  - **Transmission weights:** per (query, MS2 scan), the vector T_k over the envelope's isotopes, and
+    the **transmitted share** S = Σ_k p_k·T_k. The vector is kept, not only the sum, because §1.3 needs
+    it. Both reach reducers beside the cells.
+  - **Precursor-major** widens each unit's read by the envelope's extent so both layouts give the same
+    rows.
+  - **The header** is kept as a reported flag (the header precursor within 10 ppm of the query's M0,
+    M+1 or M+2 m/z, at an equal or unknown charge), never a gate.
+- **Test:**
+  - **an oracle:** a brute-force eligibility over every (query, scan) pair agrees exactly with what
+    scheduling, counting, the map and replay each use, including zero-hit scans and several isotopes in
+    one window;
+  - the M+2-triggered example is eligible, with T = (0, 1, 1, 1, 0, …) and S = p_1 + p_2 + p_3;
+  - a window holding M0 only gives S = p_0;
+  - isotopes on both sides of ε_elig, and a heavy peptide eligible only through M+3;
+  - identical rows across layouts and worker counts;
+  - the cost of the gate against today's, on a real run.
+
+### 1.3 The fragment isotope envelope given what was isolated
+
+- **Problem:** when heavier precursor isotopes are transmitted, their extra neutrons end up in either
+  the fragment or its complement. A fragment's monoisotopic peak then carries less than the transmitted
+  share, and some signal moves to the fragment's M+1. The error grows with peptide mass and is
+  systematic for any model that treats fragment counts as products of a known input (§4).
+- **Change:** a fragment-abundance mode in the channel generator (`massspec.peptide.channels`).
+  Natural isotopes are distributed independently over atoms, so a fragment F and its complement C
+  (F + C = the precursor) carry extra neutrons independently, and the precursor's envelope is their
+  convolution. Given transmission weights T_k, the **joint** share of fragment isotope i, per incident
+  precursor, is
+
+    **J_F(i) = P_F(i) · Σ_k T_k · P_C(k − i)**
+
+  where P_F and P_C are the isotope distributions of the fragment's and the complement's neutral
+  compositions (from the labelled peptide's composition, as the fragment ladder already has it).
+  - **J already carries the transmission:** Σ_i J_F(i) = Σ_k T_k·p_k = S. The distribution among
+    transmitted precursors is J_F(i) / S. A consumer uses one or the other, never J and S together
+    (§3.3, §4).
+  - The distributions come from `core.chem.isotopes.isotope_distributions`, batched over many
+    compositions at once.
+  - Binned by neutron count; isotopic fine structure (13C against 15N) is ignored, which is exact enough
+    at these resolutions. Isotope-labelled modifications enter through composition, as elsewhere.
+  - Neutral losses are out of scope, as they are for E.
+  - Three masks are kept apart: zero transmission (S = 0), tail truncation (the fragment envelope cut
+    at its own cumulative 1 − 10⁻⁶), and observation (an isotope outside the scan's range is unobserved,
+    not absent).
+  - This is the standard result (OpenMS has a conditional fragment isotope function on this principle;
+    averagine approximations exist for when compositions are not known). With compositions in hand, no
+    approximation is needed.
+- **Consumers:** the Counter's MS2 term (§4) uses J. E's port (§3) does not use it, so parity is
+  unaffected.
+- **Test:**
+  - Σ_i J_F(i) = S before any mask, for M0 only, M+1 only, partial and whole transmission;
+  - transmitting M0 alone with p_0 = 0.4 gives J = (0.4, 0, …), and J / S is purely monoisotopic;
+  - transmitting the whole envelope gives each fragment its own unconditional envelope;
+  - on small compositions, J equals a brute-force enumeration of isotopologues;
+  - batched results equal one-at-a-time results.
+
+### 1.4 Point features
+
+- **Problem:** the sweep reduces a point to (m/z, intensity). The bundle holds more, and E needs more:
+  - the Thermo reader writes `peak_resolution`, `peak_noise` and `peak_baseline` for every centroid
+    of an Orbitrap centroid stream (`massspec/schemas.py`, nullable), and the sweep and the
+    precursor-major copy drop them;
+  - E's f_R / f_N read each matched point's rank within its scan;
+  - a model of ion counts wants the intensity in physical terms.
+- **Change:** a point is (m/z, intensity, features), with its **point id**. The kernels still match on
+  m/z alone, as today, and carry the point id and the features a sweep asks for to its matches and
+  cells. A cell with no match has null features.
+  - **Features are named and registered.** The settings name the features a sweep carries, the stage
+    key records them, and a reducer asks for them by name. A feature nobody asks for costs nothing.
+    Two kinds:
+    - **instrument:** `peak_noise`, `peak_baseline`, `peak_resolution`, read as stored. They are null
+      where the reader had none (ion-trap and profile scans, `.dia` imports).
+    - **derived, normalized by the scan:** computed per scan as its points are read, never stored:
+      - `percentile`: `(rank by intensity + 1) / n_points` over every point in the scan, ascending, ties
+        to the lower m/z as the evidence gate's rank (`sweep/evidence.py`); the pilot's unstable ties are
+        a parity matter (§6.1);
+      - `tic_share`: I / TIC;
+      - `intensity_x_iit`: I × injection time (s);
+      - `snr`: (I − baseline) / noise, null where noise is.
+  - **Whole-scan features need the whole scan.** Every MS2 scan is read whole within its window group,
+    in both layouts, so `percentile` is exact at MS2. Precursor-major reads MS1 by m/z range, not by
+    scan, so an MS1 `percentile` is either written by the precursor-major build or refused there; E needs
+    it at MS2 only, so the refusal comes first.
+  - **Precursor-major copies the instrument columns** when the bundle has them (layout version bump),
+    and the build reports what they add to its size.
+- **Test:**
+  - on a synthetic scan with known points, every derived feature is exact, including ties;
+  - features and point ids are identical across layouts and worker counts;
+  - `snr` is null on a bundle without noise; an MS1 `percentile` under precursor-major is refused;
+  - a sweep asking for no features gives today's rows and costs today's time.
+- **Not the Counter's ion count.** `snr` is a feature for reducers that ask for it. The Counter takes its
+  ion counts from its α(z) gain model, which preliminary data support as robust
+  ([`counter-real-data-deconstruction.md`](counter-real-data-deconstruction.md), D4), not from S/N
+  (PI, 2026-12-24).
+
+### 1.5 Ragged matches, shadow channels and window channels
+
+Three inputs that the sweep cannot give today: every candidate point of an ion, how crowded a scan is
+around an ion's m/z, and how much MS1 an isolation window let through. All three are matching, by the
+sweep's own kernels and rules, so they inherit its guarantees.
+
+- **Rules per level.** The rule is sweep-wide today, and the dense view refuses `all`
+  ([`sweep/dense.py`](../../constellation/massspec/sweep/dense.py), which holds one value per cell), so a
+  sweep with `all` at MS2 has no dense MS1 view for its brackets either. The settings give each level
+  its own rule: `all` for E's fragments, `nearest` or `sum` at MS1.
+- **The ion's own channel: a ragged match set.** E's fragment channels are matched with `AllWithin` at
+  a raw tolerance R ≥ W + the largest offset expected (the prototype used 30 ppm). E reads the **cell
+  view** (`QueryBatch.cells`), never the dense view: per cell, every candidate point with its point id,
+  raw error and features, and empty eligible cells kept as cells. The scorer reduces each cell to one
+  selected point explicitly (§3.1). Two ions served by one centroid are detected by **point id**: overlap
+  groups describe overlapping tolerance windows, not shared points.
+- **Shadow channels: chance counts** (E's q, the Counter's background).
+  - An ion channel at m/z m and fragment charge z_f carries 40 shadow channels at m + k·Δ/z_f,
+    |k| = 4..23, matched within ±20 ppm. Its chance count h is the number of shadows with at least one
+    point: 0–40, the pilot's definition, which E's λ formula assumes. The bench's variant (points within
+    ±20 ppm of the ion, capped at 40) is a setting, for parity with bench rows only. Each cell also
+    gets the mean intensity of its shadow hits, so a model of background counts (§4) has an intensity
+    scale and not only a probability.
+  - Δ = 1.000495 Da, the peptide mass-cluster spacing, a named constant with its source. Shifting by
+    whole periods of the lattice samples the same on-lattice density as the ion's own position;
+    positions between clusters are mostly empty and would understate it. |k| ≥ 4 skips the ion's own
+    isotopes; |k| ≤ 23 keeps the count local.
+  - **A new rule**, `AnyWithin`: whether any point is within tolerance. Both kernels implement it and
+    are held equal, as for the other rules.
+  - **Reduced in the map.** Shadow matches are counted per (query, scan, channel) and discarded; they
+    never become cells or match rows. An option keeps them, for diagnostics.
+  - **Which cells get shadows** is a setting: every cell with a candidate within R (scoring), or every
+    in-range cell, matched or not (fitting, because κ is set so that Σq over the null ions equals their
+    matches).
+- **Window channels: the MS1 transmitted by an MS2 window.**
+  - One MS1 query per MS2 scan, compiled from the ledger: a single channel at the centre of the scan's
+    isolation window, tolerance its half-width in Th, rule `SumWithin`, restricted in RT to the two MS1
+    scans that bracket it. With the rectangle filter (§1.2) the sum is exactly the transmitted MS1
+    total. A smooth filter would need a weighted-sum rule, added with that filter.
+  - **The one engine extension is tolerance per channel.** Tolerance is set per MS level today, and
+    windows differ in width (and offset) from scan to scan. The per-channel tolerance carries its unit
+    explicitly.
+  - **It runs before the search's sweep**, as a short MS1 sweep of its own. Its result, the total at the
+    previous and next bracketing MS1 scan, is joined into the ledger by those scans' ids. It depends on
+    no search query, so it is stage-keyed by the bundle, the filter and the rule, and reused across
+    searches.
+  - **The co-isolation share ("purity")** is the reducer's: the query's own transmitted MS1 intensity
+    (Σ_k I_k·T_k over its isotope cells) over the window total. Both are taken at the **same bracketing
+    scan ids** (joined by id, not through `Dense.brackets`, whose axis is the query's own and loses a
+    flank at an RT boundary), each interpolated in RT to the MS2 scan, and then divided. Between 1/1 and
+    0/99 the midpoint is 0.01, not the 0.5 of interpolated ratios. The unclipped value is recorded; the
+    value used is clipped to ≤ 1 and flagged when the clip acted. Null where there is no MS1.
+- **Test:**
+  - candidates at raw −1 and +7 ppm, both kept, so that an offset of +8 ppm changes which one is
+    selected (§3.1);
+  - two distinct points in overlapping windows, one point shared by two ions, and both empty, across
+    layouts;
+  - both chance-count definitions equal a brute-force count, for matched and unmatched cells, and no
+    shadow reaches the output unless asked;
+  - `AnyWithin` and per-channel tolerances give identical results under both kernels;
+  - window totals equal a brute-force sum over the MS1 points, including points straddling the window's
+    edge;
+  - purity: a lone peptide gives 1, two planted at 70 / 30 give 0.7 / 0.3, the 1/1 and 0/99 case gives
+    0.01, and a query whose RT window cuts a flank still gets both brackets;
+  - identical across layouts and worker counts.
+- **Bench:** the time and memory §1.4 and §1.5 add to a sweep, and the window sweep's time, per run.
+
+## 2. Candidate space
+
+What is scored against each spectrum when the question is "what is this?" rather than "is this peptide
+here?". The package already has one enumerator, `library.search_space`, with provenance tables, content
+ids, I/L-twin decoys, `Oxidation@M:max=3` and the pseudo-reversed decoys (`reverse-c-fixed`). This part
+adds what it lacks.
+
+- **Single-residue deletions** as a search-space stage, each keyed to its parent peptidoform with the
+  deleted residue and position in a provenance table. The prototype's rules become settings:
+  - deletions only from parents of length ≥ 6;
+  - a deletion inside a run of one residue (PPP) is one candidate;
+  - a deletion equal to a target is dropped;
+  - Met-ox applies to targets and deletions alike;
+  - decoys are deduplicated against both.
+
+  Identical sequences collapse by content id. The prototype's label-priority rule for parents is
+  protostar's, applied to its labels outside Constellation.
+- **Reuse across runs** through GE-8's compiled plan. The prototype spent 85–116 s per run building
+  candidates.
+- **Family keys** (what §3.5's margins compare):
+  - **identity family:** the parent span with I and L made one, plus the multiset of edits by type
+    (modifications by name, deletions by residue), positions dropped;
+  - **localization family:** members of one identity family that differ only in where their edits sit.
+
+  Examples:
+  - `PEPTLDEK` and `PEPTIDEK`: one identity family (I = L), not each other's competitors;
+  - `PEPTIDEM[Oxidation]K` and `PEPTIDEMK` with the oxidation elsewhere: one identity family, different
+    localization;
+  - a deletion and its parent: different identity families (that is the question asked);
+  - deletions of the same residue type at two positions: one identity family, different localization;
+  - an unrelated permutation of the same residues (same elemental composition, different sequence):
+    different identity families, so it counts against the identity margin;
+  - candidates of different precursor charge, or of different isotope windows of the same spectrum:
+    compared like any other eligible candidate, with the relation (charge, mass difference) recorded.
+- **Test:** a synthetic FASTA gives the expected deletions, collapses, provenance and family keys for
+  every example above; a run of one residue gives one candidate; a deletion equal to a target is absent;
+  the counts on the prototype's pools match protostar's, apart from listed, intended differences.
+
+## 3. The E scorer
+
+A port of the prototype, held to it by parity (§6.1), with departures decided above: eligibility is
+§1.2's, the offset is fitted per run, and the fit's objective is made exact. Parity and production are
+kept as two named configurations, never mixed in one comparison.
+
+### 3.1 The model
+
+For ion i of class c, with residual error e, intensity I and within-scan percentile r (§1.4):
+- **The error.** Raw error x = 10⁶·(m_obs − m_theo)/m_theo, in ppm.
+  - **Production:** e = x − μ_run (§3.2), and e ~ N(0, σ(I)) for a real match.
+  - **Parity:** e = x − offset_grid(RT) as the prototype supplies it, and e ~ N(μ_mode, σ(I)).
+- **present:** matched with probability π_{c,g} = sigmoid(a_c + β_g); error as above; percentile
+  ~ f_R(r). Otherwise a chance point may sit in the window with probability q.
+- **absent:** a chance point with probability q; error uniform on ±W; percentile ~ f_N(r).
+- **q = 1 − exp(−κ_c·λ)**, with λ = −ln(1 − (h + 0.5)/41) · W/20 from the ion's chance count h
+  (§1.5), and κ_c a per-class factor fitted on null queries, which absorbs fragments shared across
+  peptides (y1 of every …K peptide is the same ion).
+- **LLR:** matched, log[π·N(e)·f_R(r) + (1−π)·q·U·f_N(r)] − log[q·U·f_N(r)] with U = 1/(2W);
+  unmatched, log(1 − π); outside the scan's acquired m/z range, 0 (a missing range counts as inside, as
+  in the prototype). **E = Σ LLR / ln 10** over the ladder.
+- **Selecting a point.** From the cell's ragged candidates (§1.5): in production, the nearest after the
+  offset correction, then the ±W test; in parity, the nearest on the raw error, ties to the lower m/z,
+  then the ±W test on the corrected error. A setting, measured against the default, sums the likelihood
+  over every candidate within ±W instead. Two ions served by one point (by point id) are each counted,
+  as in the prototype, and flagged.
+- **Ions: a ladder preset**, `ChannelSettings.for_ladder()` (new), not `for_scoring()`. `for_scoring()`
+  drops fragments below 200 Th and within ±10 Th of the precursor and keeps a library's top 10, which
+  loses y1 of a K-terminal peptide near 147 Th even in a scan starting at 100 Th. The ladder preset is
+  the pilot's: every loss-free b and y ion, b1 and y1 included, no precursor ion, no floor, no
+  exclusion, no top-N, at fragment charge `min(2, max(1, z − 1))` (a 2+ precursor gets 1+ fragments
+  only).
+- **Constants:** q clipped to [1e-4, 0.98], π to [1e-3, 0.98]. f_R and f_N are 10-bin percentile
+  histograms with a pseudocount of 1e-3 × total. σ(I) is free in 11 bins of log10 I, edges 2.5 to 7.0
+  in steps of 0.5.
+- **Classes:** terminal basic residue × b/y × fragment charge × precursor charge (1..5+; 6 clipped to
+  5) × position = 360. Terminal basic residue: C-terminal K/R, else N-terminal K/R, else neither.
+  Position: ion 1, ion 2, then quarters of n/L (n the ion number from its own terminus, L the length),
+  **right-closed**, as the pilot's `searchsorted` makes them: ion 3 of 12 (n/L = 0.25) is in the first
+  quarter.
+- **Known limits, not fixed here:** ions are treated as independent; π is a class average, so
+  non-tryptic pools (AspN, HLA) lose ions to it. A detectability model is out of scope for
+  Constellation for now; protostar's ledger #26 makes it a condition for promoting E beyond
+  proposals.
+
+### 3.2 The fit
+
+Per fragmentation mode (§1.1), cross-fitted across two folds. **Folds are grouped by pool**, as the
+pilot's are: the caller gives a grouping key (protostar's pool), and the fold is a content hash of the
+key (xxh64). Hashing acquisitions instead would put replicates of one pool in both folds and measure a
+different generalization. Transfer across pools is claimed only with pool-held-out results, and
+run-held-out results are reported beside them where both are measured.
+
+**Two sweeps per run in production.** As μ moves, the selected point and ±W membership can change, so
+one persisted nearest row cannot be refitted. A **fitting sweep** over the training and null queries
+writes ion rows with every candidate within R (raw errors, point ids) and shadow counts for every
+in-range cell; μ_run and the mode parameters are fitted on those rows; a **scoring sweep** then scores
+with μ_run known. The scoring output's stage key includes the fitting sweep's key, so a score is never
+reused under another offset.
+
+1. **Mixture EM** over training ions, real against chance, with per-class mixing weights λ_c
+   (360, with the pilot's pseudocounts, +1 / +2), μ, σ in 11 bins and f_R in 10 bins. Start λ_c = 0.5,
+   μ = 0, σ = 3, f_R uniform; σ² clipped to [0.25, 100].
+   - **Parity** reproduces the pilot's updates exactly, including its μ, which is the
+     responsibility-weighted mean of errors, not weighted by 1/σ², and its f_R estimate. With unequal σ
+     that update is not an M-step and can lower the likelihood (errors 0 and 8 ppm at widths 1 and 4:
+     the optimum is 8/17 ppm, the pilot's update gives 4), so parity makes no monotonicity claim. Sixty
+     iterations, as the pilot.
+   - **Production** uses the exact M-step (μ weighted by responsibility / σ²) on a **fixed objective**:
+     the data are every candidate within the raw window ±R, chosen before iteration and not reselected;
+     at most one candidate per ion is real; the chance density is uniform over the window it is
+     normalized on, stated in the parameter table. It iterates to convergence.
+2. **π by bisection**, matching the posterior real mass over every in-window training channel,
+   hierarchically: 24 coarse classes (b/y × fragment charge × position) with β_g; then 120 classes;
+   then 360, each shrunk toward its parent with 100 pseudo-channels (`prior_k`).
+3. **κ by bisection** on log κ in [−6, 6] (60 steps) over the null ions. The global κ makes Σq equal
+   the null matches. A class with ≥ 2,000 null ions gets its own κ_c, making Σq equal its matches + 0.5;
+   every other class takes the global κ. f_N comes from the null ions.
+4. **Fallbacks:** a mode with < 500 training pairs takes a named reference mode's parameters (DDA/28 in
+   the prototype); a mode with < 50,000 null ions borrows κ and f_N.
+
+**The offset μ_run** is one constant per (run, analyzer), shared by every mode of that analyzer in the
+run (the activation type and energy change the fragments, not the m/z axis). For a run in the scored
+fold, the mode parameters come from the other fold, and μ_run alone is fitted on that run's own fitting
+rows (E-step with the parameters fixed, including the λ_c the pilot never returned, M-step for μ only).
+- **Anchors are points, not candidates:** a centroid that several candidate rows share counts once.
+- **Weak or empty runs:** below a minimum of anchors (a setting), μ_run is 0 and flagged, never a fit
+  to a handful of points.
+- Fitting a nuisance with one or two degrees of freedom on thousands of anchors moves any one
+  candidate's score by about 1/N; cross-fitting μ is cheap and is reported as a check (§6.2). What
+  must stay out of sample are claims of accuracy: wrong-call rates are never reported on the pairs that
+  fitted π and κ.
+
+**Training and null sets** are supplied by the caller; the fit does not choose them. protostar uses
+in-pool pairs with s ≥ 4 for training and triggers on control-pool peptides (absent by design) as
+nulls. A label-free choice (high-s pairs; decoy or off-window triggers) is a setting, so that E is
+usable outside ProteomeTools.
+
+**The ladder score s**, which selects training pairs: s = −log10 `binom.sf(n_tight − 1, n_channels,
+p0)`, clipped at 1e-300; n_tight counts ions within ±10 ppm raw error; p0 is one rate per run, pooled
+over the null set's triggers, falling back to off-target pairs below 1,000 null channels, or a pooled
+p0 given by the caller.
+
+**`LADDER_PARAMETER_TABLE`** replaces `params.json`: long-form, one row per (mode, fold, parameter,
+index), keyed by mode and fold, holding everything needed to score a new run, the 360 λ_c included.
+Its metadata holds W, R and every bin edge, the objective that was optimized (parity or production),
+the fallback each mode took, the digests of the training and null sets, the grouping key and fold rule,
+the run ids and their μ_run with provenance, and the code version. A `core.stages` key is taken over
+all of it, and the scorer's outputs name it.
+
+**The fit trace and convergence.** The prototype records nothing about its optimization and runs a
+fixed 60 EM iterations with no convergence test, so whether 60 is enough is unknown. Every fit here
+writes a trace beside the parameter table, in the generic fit-trace schema of `core.stats` (below),
+long-form so that it joins the parameter table on (mode, fold, parameter, index):
+- **EM:** one row per iteration and parameter (360 λ_c, μ, σ in 11 bins, f_R in 10 bins), and per
+  iteration the objective actually optimized and the largest relative change in any parameter.
+- **Bisections** (π at each level of the hierarchy; κ global and per class): one row per solve, not
+  per step: the final residual (for κ, Σq − target), the steps taken, the final bracket width, and
+  whether the solution sits at a bracket end (log κ at ±6). A pinned value looks like a fitted one in
+  the parameter table; only the trace tells them apart.
+- **μ_run:** per run, the anchors, the iterations, the final change, the objective and the value (what
+  §6.2 compares against PROCAL).
+
+Convergence is a recorded fact:
+- **Parity** keeps the prototype's fixed 60 iterations, and the trace reports how much was still
+  changing at the 60th.
+- **Production** iterates until the objective's relative change and the largest relative parameter
+  change are both below stated tolerances, under an iteration cap. `converged` is recorded per (mode,
+  fold) in the parameter table's metadata. A mode that did not converge is warned about by default and
+  refused under a strict setting.
+
+**Test:**
+- **production only:** the objective never decreases;
+- the widths example: errors 0 and 8 ppm at widths 1 and 4 give μ = 8/17 ppm in production, and the
+  pilot's value in parity;
+- +8 ppm with narrow peaks, the candidate reselection case of §1.5, and duplicated candidates sharing a
+  centroid (counted once);
+- a weak run and an empty run fall back and are flagged;
+- on the parity fixtures and a synthetic fit, every bisection ends within tolerance and none is pinned
+  at a bracket end;
+- the trace's last row equals the parameter table, and the trace's key is under the parameter table's
+  stage key.
+
+**The generic fit-trace schema** (`core.stats`, a small item §3.2 depends on). `core.stats.FitResult`
+already holds `loss_history`, `n_iter`, `converged` and `final_loss`, in memory and for one loss. The
+schema is its persisted, long-form counterpart: (fit, stage, iteration, parameter, index, value) rows,
+with per-iteration objective, change and per-stage `converged`, `n_iter` and stop reason, registered
+with `core.io.schemas` and versioned. E's fit is its first user; the Counter's fits (§4) are the next,
+with a summary per fit by default (iterations, converged, final objective) and the full trace on
+request, since it fits per window.
+
+### 3.3 Eligibility and the supply covariate
+
+- **Eligibility** is §1.2's: every MS2 scan whose window transmits an isotope of the peptide.
+- **The supply covariate.** The prototype's g is log10(max(TIC × iit_s, 1)) in six fixed bins (edges
+  [4.3, 4.7, 5.0, 5.3, 5.6]; NaN to bin 2): the scan's total supply, which over-penalizes missing ions
+  in a chimeric spectrum where the peptide supplies only part of them. The production g is the
+  peptide's own share of what the scan acquired:
+
+    **g = log10(purity × TIC_MS2 × iit_s)**
+
+  binned the same way. The MS2 TIC already measures what got through isolation, and purity's numerator
+  is already transmitted MS1 (§1.5), so the transmitted share S does not enter: multiplying by S again
+  would drop g by a decade when S goes from 1 to 0.1 at the same acquired supply. A missing purity (no
+  MS1) gives the prototype's g with a flag; a purity of 0 gives the lowest bin.
+- The parity port keeps the prototype's g. The production g is a refit with a different feature set,
+  recorded in the parameter table; a fit under one g is never applied under the other.
+- **Test:** g directly, not through E: at fixed TIC_MS2 × time and purity 1, changing S leaves g
+  unchanged; two ladders planted at purities 0.7 / 0.3 get g differing by log10(0.7/0.3). E's shift
+  under the new g is measured and reported, not tested to a tolerance, because the other ladder also
+  changes ranks and shadows. On real data, the 176 header-off MaxQuant scans are scored and reported
+  back.
+
+### 3.4 Outputs
+
+- **One feature function, two callers.** The scorer reducer computes E where it reads, from the cell
+  view, §1.4's point features and §1.5's counts, and writes `LADDER_EVIDENCE_TABLE`, one row per
+  (query, MS2 scan): E, s, ion counts (expected, matched, in range), S, purity (used and unclipped),
+  the header flag, the mode and μ_run. With `per_ion=True` it also writes per-ion LLRs.
+- **A precursor score** (PI, 2026-12-24). Each (precursor, acquisition) also gets one row of
+  `PRECURSOR_SCORE_TABLE`:
+  - `score` is the maximum E over the precursor's scans;
+  - `engine` names the ladder scorer and its parameter table's stage key;
+  - `qvalue` and `pep` are null, since there is no FDR;
+  - `pass`, `role`, `is_decoy` and `decoy_set` are carried from the evidence rows.
+
+  The peptide × run value (charges merged, Met-ox forms apart) is derived from these rows, not stored.
+  `results` is unchanged.
+- **The ion-row reducer** writes `LADDER_ION_TABLE`, one row per (query, MS2 scan, ion, candidate
+  point), through the same function: point id, raw error, intensity, percentile, chance count and the
+  scan covariates, with empty eligible cells as rows of their own. It feeds the fitting sweep (§3.2)
+  and diagnostics; nothing at search scale writes ion rows by default.
+- **Test:** on a synthetic scan with a planted ladder and a known point density, the rows are exact,
+  empty cells included; E separates planted ladders from chance; the production EM recovers planted μ
+  and σ; the π stage recovers planted class rates, including a sparse class shrunk toward its parent.
+
+### 3.5 Competition per spectrum
+
+- **Problem:** targeted scoring asks only "is this peptide's ladder in its own triggers?". Deletions
+  and off-pool sequences need every candidate whose isotopes the window transmits (§2), scored on the
+  same spectrum and ranked. A deletion's confidence is its margin over the best alternative; the PI
+  prefers margins to site-specific priors at this stage.
+- **Margins over every eligible candidate, before any cut** (PI, 2026-12-24), under §2's family keys:
+  - **identity margin:** over the best candidate of another identity family, whatever its mass or
+    charge;
+  - **localization margin:** over the best candidate of the same identity family at other positions.
+
+  A candidate with no competitor of a kind gets a null margin and a reason (none eligible; none scored
+  above the floor). An absent competitor is not evidence of a confident identity.
+- **Exact across partitions.** A spectrum's candidates can fall in different reducer batches and
+  precursor-major units, so each partition keeps, per spectrum:
+  - its top K candidates (default 20);
+  - its best candidate of each of its two best identity families;
+  - its best decoy.
+
+  A merge by spectrum then gives the exact global top K and exact identity margins: a family in the
+  global top two is in the top two of the partition holding its best member. Localization margins for
+  the global top K come from a second, targeted pass that scores only those candidates' families at
+  those spectra. `LADDER_CANDIDATE_TABLE` holds the merged result: rank, both margins with their
+  competitors' ids, scores and relations, per-ion detail for the leaders, and the best decoy. Ties break
+  stably by content id.
+- **A losing candidate seeds no proposal** unless its identity margin passes a gate (a setting), so two
+  indistinguishable alternatives cannot each reuse the same evidence (§5.1).
+- **Narrowing** is the isolation gate (§1.2). No fragment index is planned; if the bench shows the
+  sweep too slow, one is designed then, inside the sweep, with its own accepted design.
+- **Scale:** the prototype's brute force is 21.9M candidates per run without Met-ox, 34.6 CPU-ms per
+  spectrum, about 1,200 CPU-h and 0.3 TB for the corpus (ledger #29). Figures with Met-ox (28.9M, 76 ms,
+  2,600 CPU-h) are protostar's to confirm.
+- **Evidence for Met-ox:** with the forms searched, MaxQuant's Met-ox PSMs agree with E's RT (median
+  0 s, 93 % within 30 s, n = 3,011, against a median +301 s before); the Met-ox cases with a PSM and
+  E < 0 go from 516 to 0; 720 more in-pool parents reach E\* (+4.9 %) against 4 more controls.
+- **Calibration under a large search** (ledger #29: a decoy is the best candidate with S ≥ 10 on
+  2.6 % of spectra) is protostar's question, not Constellation's for now. Constellation reports the
+  margins and keeps the decoy population that measures it (§6.4).
+- **Test:**
+  - the rank-21 case: the identity runner-up of the top candidate is 21st and in another partition, and
+    the merged margin is exact;
+  - a positional isomer far below the cut still sets the localization margin;
+  - two candidates from different isotope windows of one spectrum are each other's competitors;
+  - a synthetic run with planted parent, deletion and Met-ox spectra ranks each first with the expected
+    margins; every §2 example gets the expected margins;
+  - on one real run, rank-1 calls match the prototype's (protostar supplies `percand`) apart from
+    listed, intended differences.
+
+## 4. The Counter's joint MS1+MS2 fit
+
+Planned in a new Counter revision plan, to be written, which supersedes the MS2 parts (CR-D3) of
+[`counter-pt-reconciliation.md`](counter-pt-reconciliation.md) (PI, 2026-12-24). Recorded here is what
+this plan requires of it, so the two stay consistent.
+
+- **One precursor ion-count trace N(t)**, in ions/s, HyperEMG in RT, explains both levels in one fit.
+  There is no MS1-only first pass. For a target-wide trace, CR-B4's charge fraction f_z gives each
+  charge its share before that charge's isolation is applied.
+- **MS1 term:** the isotope envelope at each MS1 scan, all charges of a target (CR-B4), CR-B1's
+  Student-t intensity model, and a per-run m/z offset fitted as a nuisance, as E's is (§3.2), with a
+  **latent contamination term** (below).
+- **MS2 term.** For precursor charge z in MS2 scan s, with injection time τ_s:
+  - fragment j at its isotope i: **N(t_s)·f_z·τ_s·y_j·J_j(i)** ions, with J from §1.3, which already
+    carries the transmission;
+  - the survivor at isotope k: **N(t_s)·f_z·τ_s·y_surv·p_k·T_k** ions.
+
+  Transmission enters once. The observation masks (zero transmission, truncation, out of range) are
+  §1.3's, kept apart; an unobserved channel is masked, never treated as zero.
+- **Yields conserve charge** (PI, 2026-12-24). y_j is the expected number of detected fragment-j ions
+  per transmitted precursor ion, for one precursor under one fragmentation mode (§1.1), shared by every
+  MS2 scan of that precursor in that mode. Charge is the conserved unit:
+
+    Σ_j z_j·y_j + z·y_surv + z·w_lost = z
+
+  so the charge fractions w_j = z_j·y_j / z, w_surv = y_surv and w_lost lie on a simplex. A 2+
+  precursor that always gives a detected b⁺ and y⁺ has y_b = y_y = 1 (w = ½ each), which a simplex of
+  ion yields could not express. The channels are the chemistry (every modelled fragment, the survivor,
+  and the lost remainder); what a scan covers masks observations without redefining the yields.
+- **The yields' prior is uniform at each level** (PI, 2026-12-24): w_lost ~ Uniform(0, 1), and the
+  observed channels share 1 − w_lost under a uniform Dirichlet. A uniform Dirichlet over d channels
+  plus the remainder would give the remainder a Beta(1, d) prior (with d = 10, a 1/1024 chance of
+  losing over half the charge), and changing the channel list would change it.
+- **Yields are shared and held out** (PI, 2026-12-24). For each (precursor, mode), the yields are
+  estimated from every window and acquisition of that precursor and mode, each window held out of its
+  own estimate, and enter each window's fit as an informative prior. ProteomeTools' replicate runs make
+  this strong: an interferer rarely repeats proportionally across runs. With no other window of that
+  precursor and mode, the yields are free under the prior, and §5.2 says so.
+- **The MS2 likelihood models amplitude.** Per channel, gamma-Poisson (negative binomial) on ion counts,
+  intensities converted through α(z) with the level gain ratio anchored by α(z) being one detector's
+  (an Orbitrap MS1 and MS2 share it; stated as an assumption and checked on PROCAL), and a shared
+  over-dispersion (protostar's exp03 found MS2 over-dispersed by orders of magnitude). A
+  Dirichlet-multinomial conditioned on the observed total would model composition only, and multiplying
+  every predicted count by ten would leave it unchanged. Also in the likelihood:
+  - censoring below the floor (CR-B2);
+  - missing channels, masked;
+  - one centroid serving two channels (by point id), modelled as their sum;
+  - **background counts** per channel from §1.5's shadow counts and shadow-hit intensities, which come
+    from the sweep, so the Counter needs neither E nor `search`.
+- **The latent contamination term at MS1** (Codex's proposal, adopted as written):
+  - each MS1 isotope observation has a latent contamination indicator, with an asymmetric prior on the
+    extra ion count, non-negative under interference; a deficit is noise or censoring and is treated
+    separately;
+  - an observation is suspicious when it exceeds the clean prediction from the other isotopes, the other
+    charges, the neighbouring scans and MS2;
+  - the centroid's m/z residual, after the run offset and the scan's space-charge shift supported by
+    its other ions, enters with the intensity, each observation counted once; clean precision comes from
+    the inferred target count, so a suspect intensity cannot set its own threshold;
+  - plausible contamination is down-weighted by its posterior; a centroid outside a calibrated clean
+    residual range is masked from the target fit, its value and mask reason kept for audit; a masked
+    measurement is unavailable, never zero flux;
+  - each window reports contamination probabilities, mask counts and the clean support remaining, and
+    "insufficient evidence" when masking leaves too little.
+- **What the flux comparison can claim.**
+  - **MS2 implies more than MS1 shows** (F08, F09): yields are at most 1 in charge, so the fragment counts
+    bound the transmitted flux from below. This is a one-sided, defensible statement.
+  - **MS1 shows more than MS2 supports** (interference): only when the yields are constrained
+    independently of the window (shared, held out). An interferer that co-elutes proportionally, leaves
+    no centroid displacement and matches the isotope and charge pattern is otherwise indistinguishable:
+    supply 100 with products 20 and survivor 10 fits yields (0.2, 0.1; 0.7 lost), and supply 200 fits
+    (0.1, 0.05; 0.85 lost) with identical MS2 means. Without that constraint the comparison is reported
+    as **indeterminate**, with any one-sided bound the data support.
+- **What DDA can constrain.** DDA samples a peak's MS2 a few times, pushed to the leading edge by
+  dynamic exclusion, so MS2 mostly constrains amplitude and location at those times while MS1 carries
+  the shape. In DIA, MS2 carries the shape too.
+- **Selection.** E chose the window on strong matched ladders, and calling the second use of those
+  counts quantitative does not remove that selection, especially for a single trigger. Held-out shared
+  yields keep a window's own counts from setting its yields, and the effect of selection is measured end
+  to end (§6.7).
+- **Shared analyzer physics** (the prototype's LE-4 evidence, kept here because both models can use
+  it): a physical m/z width law σ(x) in the ion count x = I·iit_s/z_frag (a logistic in log10 x between
+  a low-x plateau and a high-x floor, plus a high-abundance upturn), and a scan offset shared by all
+  ions of a scan, rising with trap load. Fitted on 66 runs, six modes (on MaxQuant-PSM training pairs,
+  so to be refit on ladder pairs): plateau 4.8–7.0 ppm, floor 0.22–0.32 ppm, midpoint at log10 x ≈
+  3.6–3.7, scan-offset SD τ ≈ 0.26–0.35 ppm, γ ≈ 0.065–0.087 ppm per 10⁵ ions. It changes no
+  classification (E\* 2.5 against 2.75; MaxQuant recovery 0.942 against 0.941), so it is for physical
+  fidelity and shared parameters, not accuracy. The scan's space-charge shift is what the contamination
+  term's m/z residual is measured against. The width law is a Gaussian counterpart of D4c's Student-t
+  (σ² = c/N^α_mz): comparable, not the same model. Integrating the scan offset out needs Gauss–Hermite
+  quadrature, which goes in `core.stats` (it has none today).
+- **Development does not wait for E.** The pools' known peptides, at known retention times, are targets
+  to fit against.
+- **Prerequisites** among the Counter CRs: A1 (ProForma), A2 (component alignment), A3 (v3 inputs), A6
+  (seconds), B1 (Student-t), B2 (the floor), B4 (all charges); the MS1→MS2 term itself is the new
+  Counter plan's.
+- **Its fits record their convergence** in the `core.stats` fit-trace schema (§3.2): a summary per
+  window fit by default, the full trace on request. The acceptance table (§5.2) carries each window's
+  `converged` and stop reason, so a window that did not converge is never read as one that found
+  nothing.
+- **Tests the Counter plan must carry:**
+  - absolute counts for two charges, M0 only, M+1 only and partial transmission, at known gains;
+  - complementary fragments, mixed product charges and survivors at known gains;
+  - with yields fixed, multiplying every count by ten changes the inferred supply or the lack of fit;
+  - an F08-like window (strong MS2, negligible MS1), and a co-isolated peak sharing one ion;
+  - contamination: excess counts planted in one isotope with positive and negative centroid shifts (the
+    target recovered from the rest); a coherent scan-wide space-charge shift; a clean high-count apex;
+    a low-count observation with the same raw ppm error; false masking and interval coverage measured;
+  - the likelihood profiled on the two supplies above, with one trigger, proportional repeats and
+    non-proportional repeats, varying the channel count and the prior, reporting what the prior supplies
+    apart from what the observations supply.
+
+**Future work, a plan of its own: a kinetic model of fragmentation.** The PI's direction: fragmentation
+is kinetic, not thermodynamic. A rapid pre-equilibrium over where the mobile proton sits (free
+energies ΔG, populations normalized by their partition function at the effective temperature) feeds
+competing cleavages, each with an Arrhenius rate (activation energy E_a at the effective temperature).
+An NN predicts ΔG and E_a for each cleavage; an irreversible reaction network (larger species decompose
+into smaller, never the reverse) is solved for the end-point fractions, which become a yield provider.
+What that plan must answer, recorded here so the yields above are collected to serve it:
+1. **ΔG and E_a enter as a sum.** For a channel i fed by protonation state q, k_obs,i =
+   [exp(−ΔG_q/kT)/Z]·A_i·exp(−E_a,i/kT). With ΔG = ΔH − TΔS this is an Eyring form: per channel, the
+   data identify about two numbers, ln A_eff = ln A_i + ΔS_q/k and E_eff = ΔH_q + E_a,i. Z is common
+   to every channel and cancels from branching ratios; it sets only the total rate, and so precursor
+   survival and secondary fragmentation. ΔG and E_a are separable only through sharing (one site
+   feeding several cleavages; one residue pair's barrier recurring across peptides), which an NN can
+   impose. The decomposition is an assumption of its architecture, tested against a model of effective
+   parameters per channel on held-out data.
+2. **Absolute energies need a temperature scale.** Only E/kT_eff and A·τ appear (τ the activation
+   time), NCE → T_eff is unknown and instrument-specific, and ln A and E trade off over a narrow
+   temperature range (the kinetic compensation effect). ProteomeTools' multi-NCE acquisitions give
+   breakdown curves; a monotone NCE → T_eff map per instrument and activation type
+   (`core.stats.monotone`), and reduced units unless thermometer ions anchor them.
+3. **A branching process, not a single-particle chain.** A 2+ precursor cleaves into b⁺ + y⁺ and both
+   go on; where the charges go is itself a branching probability from the pre-equilibrium. Expected
+   counts follow linear first-order kinetics, dn/dt = M·n, over (span, charge, loss) states, a few
+   hundred for a 20-mer. Nothing re-forms, so M is triangular in a size order and the solution is exact
+   and cheap. The charge-conserving yields above are its natural targets.
+4. **Activation types differ in structure.** Ion-trap CID excites only the precursor's m/z (products
+   cool, little secondary fragmentation; a low-mass cutoff), HCD heats everything (consecutive
+   fragmentation; an internal-energy distribution broader than thermal, so T_eff is rougher), and ETD
+   is not thermal.
+5. **Yields, not intensities.** It trains on the Counter's yields, which have detection, transmission
+   and AGC separated out, so that it learns chemistry and not the instrument. A yield defined by
+   detection does not by itself certify chemistry; the detector response stays a separate term.
+
+## 5. From E to the Counter
+
+### 5.1 Proposals
+
+- **Problem:** E is per scan. Taking the best-E scan's RT went wrong in named ways:
+  - **B01 (MPLLTPR):** about 12 triggers across one MS1 peak, all E 10–21; the best fell on the tail
+    (2,108 s), the apex near 2,050 s.
+  - **B00 (DKNESLTMRLHETLKQCQ):** two separate peaks with triggers of similar E (12.4 against 10.7);
+    best-E chose the smaller; the PI and MaxQuant chose the larger.
+  - **B06 (ILDFSATPDLPDQVLR):** a same-mass doublet 60 s apart, both on-mass, both E 35–40: a peptide
+    can have two real peaks.
+- **Change:** `PROPOSAL_TABLE`, one row per (acquisition, window), with a member table of the queries
+  (precursors, charges) and scans each window holds.
+  - **Passing triggers are clustered first**, by a generic gap merge in `core.signal` (intervals closer
+    than a gap join), the same function GE-1's region merge uses. A trigger passes at E ≥ a gate (a
+    setting; protostar passes its E\*). The gap is in seconds, a setting.
+  - **Failing triggers are attached afterwards** as context, only within a bounded distance (a setting,
+    in seconds) of a passing trigger. They never join two clusters: with a 15 s gap, passing triggers at
+    0 and 60 s and failing ones every 10 s between are two windows, not one seeded at 30 s, and frequent
+    DIA sampling cannot join a whole gradient.
+  - A window is a cluster widened by a margin in seconds. **The scans that enter the quantitative fit**
+    are every eligible scan inside the widened bounds, passing and failing alike.
+  - **Overlapping windows of one target** (after widening) are merged into one fit region before
+    fitting, with one seed per cluster, so one peak is never fitted twice and a doublet is fitted as two
+    components of one fit.
+  - The window id is deterministic: `core.ids.content_id` of the acquisition id, the target's id and the
+    first passing trigger's scan. The key is (`acquisition_id`, `window_id`); scan ids repeat across
+    acquisitions.
+  - Each window carries RT bounds; a seed RT per cluster, the median of passing triggers' RTs (dynamic
+    exclusion puts triggers early in a peak, so this is a seed, not an apex); the charges seen; trigger
+    counts, total and passing; E max and the E of the best two triggers; header and share summaries;
+    the best scan; and `pass`, `role` and decoy identity, carried through the grouping.
+  - **Only targets and candidates that may seed** propose: in competition, a candidate whose identity
+    margin fails the gate (§3.5) does not.
+  - **A known limit:** a weak peak with no passing trigger is never proposed, whatever its MS1. How
+    many of the gray-zone cases the PI accepted this loses depends on the gate protostar chooses, and is
+    measured (§6.7).
+- **Test:** one peak gives one window; two separated peaks give two; the failing-trigger bridge above
+  gives two; overlapping widened windows are merged into one fit region; a real doublet gives two seeds
+  in one fit; two triggers exactly one gap apart follow the merge's stated boundary rule; a lone passing
+  trigger gives a flagged one-trigger window; ids are stable across worker counts and layouts and
+  distinct across two acquisitions with repeated scan ids.
+
+### 5.2 The driver and the acceptance table
+
+- **Change:** a driver in `massspec.workflows` that fits each fit region with the Counter's joint model
+  (§4), all charges of the target, seeded at the windows' RTs. Seconds throughout: CR-A6 is a
+  prerequisite, and the driver converts nothing. It writes a registered, versioned acceptance table,
+  one row per (acquisition, window), with child tables for what varies below a window:
+  - **per window:** N_total with its interval; the fitted peak (apex, width) and its shape-fit quality
+    against the run's calibrated shape prior; isotope coherence; the m/z residual location and spread
+    about the run's offset; agreement across charge states; peak height over the local floor (CR-B2; a
+    prerequisite, so never missing silently); contamination probabilities, mask counts and remaining
+    clean support; the flux comparison as **MS2 > MS1**, **consistent**, **MS1 > MS2** or
+    **indeterminate**, with its one-sided bound; whether the yields were shared or free; `converged` and
+    the stop reason;
+  - **per (window, precursor, mode, channel):** the yields (survivor and lost charge included) with
+    their intervals;
+  - **per (window, scan, channel):** the fragment-count residuals.
+
+  Every window is reported, failed fits included. Several accepted windows for one target are allowed
+  (doublets).
+- **Not in this part:** the acceptance thresholds and the secondary list. protostar sets those and
+  records them in its decision log; Constellation emits the quantities.
+- **The cases it must handle:**
+  - **E10 (VHTEEKPCK):** "≥ 3 consecutive scans with M0 and M+1 within ±5 ppm" passed in a dense
+    early-gradient noise floor, M0 at +3.3 ppm and no peak. The PI rejected it.
+  - **F08, F09:** excellent spectra (spectral angle 0.93 and 0.75 against Prosit) with no coherent MS1
+    peak. Both rejected; their fragment counts bound the flux from below at more than MS1 shows.
+  - **The gray zone (−3 ≤ E < 3):** of 12 cases the PI accepted one and half-accepted two, the three
+    with a real MS1 peak.
+- **Test:**
+  - synthetic: a planted peak in one of two windows is found and the empty window reports N_total near
+    0; a planted doublet reports two peaks; flat noise at the target m/z reports no peak; an MS1
+    interferer under a true peak is masked or down-weighted when it is resolvable, and reported
+    indeterminate when it is not;
+  - grain: two acquisitions with repeated scan ids, two charges, two modes and one failed fit give the
+    expected join cardinalities, units and missing diagnostics;
+  - real: the fixtures of §6.3.
+
+## 6. Validation and scale
+
+Alongside every part, not after it. Thresholds are tuned on development runs and evaluated on runs
+reserved for evaluation, never the same runs.
+
+### 6.1 Parity with the prototype
+
+Three fixtures, supplied by protostar from frozen pilot snapshots (the reviewed ones: `pool_dda_frag_ions.py`
+e4f8b40a4146, `pool_dda_frag_score.py` dd47d62130ba, `pool_confident_replicate.py` df39ace54d27, by
+SHA-256 prefix):
+1. **Extraction:** raw scans with the expected channel and match rows.
+2. **Scoring:** frozen ion rows with externally computed E per (query, scan), the per-run offset grids
+   (`params.json` holds none), each pair's mode and fold, and the scan windows as the prototype stored
+   them.
+3. **Fitting:** multi-run training rows with the reference fitted parameters and fold membership.
+
+Each includes a quartile boundary (ion 3 of 12), tied intensities (with the pilot's ranks recorded,
+since its argsort does not guarantee stable ties), a zero-hit pair, a mode borrowing parameters and a
+missing reference fold.
+- E matches the prototype to 1e-6 per (query, scan), computed in the prototype's dtype (float32 rows, a
+  float32 offset subtraction). Not on the best scan per peptide × run: the prototype's own rescoring
+  agreed on the best scan only 98.85 % of the time, through an unstable sort.
+- Parity runs the parity configuration (§3.1, §3.2) and the prototype's eligibility (header-matched
+  FTMS scans). Every production change (eligibility, offset, objective, supply covariate, ties) is
+  measured as a separate difference and reported, never folded into the parity result.
+
+### 6.2 The offset against PROCAL
+
+- On the 240 step-0 calibration runs, compare E's μ_run (MS2) and the Counter's MS1 offset against the
+  PROCAL/standards anchors (about 0.2 ppm per run, protostar `calibrant_experiments.md` §7). The anchor
+  peptides' observations are excluded from the offset fits, so the check is independent.
+- **Pass:** a tolerance declared on development runs before the evaluation runs are looked at;
+  reported with tails, failures and coverage by mode. Cross-fitted μ is reported beside in-sample μ.
+- The α(z) level-gain assumption of §4 is checked on the same runs.
+- `mz_axis` is not used for Orbitrap data. Its ion-trap use is untested against truth; the fixes the
+  protostar report recommends for it are a separate change.
+
+### 6.3 Real-data cases
+
+B00, B01, B06, E10 and F08 as small slices from protostar, under `tests/data/ladder_evidence/`, each
+under 400 KB as the existing fixtures are, with a README giving the ProteomeTools PRIDE accession, run
+and scans. Each keeps its scans whole, or the frozen whole-scan features (percentiles, shadow counts,
+window totals), since a slice of points cannot recompute them. They test §5.1 and §5.2.
+
+### 6.4 E under a large search
+
+Ledger #29's miscalibration (a decoy the best candidate with S ≥ 10 on 2.6 % of spectra) is protostar's
+to explain for now, out of scope on the Constellation side. What Constellation owes it is the means: the
+decoy population in every table (§2, `decoy_set`), both margins with their competitors and the best
+decoy per spectrum (§3.5), so the question can be answered from the outputs.
+
+### 6.5 Scale
+
+Each PR's bench reports time and bytes per run on a real bundle: §1's added sweep cost; §3's fitting
+and scoring sweeps; §3.5's CPU-ms per spectrum, merge and second pass, and output bytes against the
+prototype's; §4's fit time per window. Budgets are set from the corpus: 4,200 runs under SLURM.
+
+### 6.6 How protostar will test it
+
+Not for Constellation to run, but it shapes what §5 must emit:
+- **Labels and nulls:** in-pool peptides present by design, control-pool peptides absent, deletions and
+  Met-ox forms the open populations. No target–decoy FDR (decision log D19). Pool membership says a
+  peptide is present, not where its peak is.
+- **A spectrum-blind graded set.** The gallery grades were made with MS1 visible, so they cannot
+  validate acceptance; protostar will grade a fresh set from spectra alone. Such grades assess spectral
+  identity; whether MS1 supports the inferred flux is §6.7's to measure.
+- **E\* is noisy:** an order statistic of 8–9 control peptides, moving from 3.0 to 3.5 between two
+  refits. protostar will estimate it from the tail of the control distribution, or fix it.
+
+### 6.7 End to end, on planted signals
+
+The proposal-to-fit path is run whole on planted signals, nulls and interferers, alongside fits at
+windows declared in advance, so that the effect of selecting windows on E can be seen. At fixed
+downstream rules, it reports:
+- false proposals per target and run, and missed windows;
+- localization error of the seed and of the fitted apex;
+- interval coverage of N_total and the yields;
+- false acceptance conditional on selection.
+
+One-trigger cases and control targets with no eligible scans are in the denominators. Threshold tuning
+is kept apart from this evaluation.
+
+---
+
+## Out of scope
+
+- Ion-trap CID (the 0.5 Da regime) and ETD. Orbitrap HCD first; classes and tolerances extend later
+  (GE-3).
+- Fragment intensity prediction. No predictor enters E.
+- Acceptance thresholds, the secondary list, labels and run selection (protostar).
+- A smooth transmission filter (§1.2 leaves room for one).
+- The kinetic model of fragmentation (§4, future work): its own plan, trained on the Counter's yields.
+- Export of E as PSI: when mzIdentML or mzTab export lands, E's rows map onto `PSM_TABLE` with USIs.
+
+## Open questions for the PI
+
+Answered 2026-12-24:
+- **The Counter's plan:** a new plan, superseding the MS2 parts of `counter-pt-reconciliation.md` (§4).
+- **Margins:** both, identity and localization, over every eligible candidate (§2, §3.5).
+- **Downstream:** E is written to `PRECURSOR_SCORE_TABLE` as one engine's score (§3.4); `results` is
+  unchanged.
+- **Large-search calibration, detectability, and protostar's numbers:** out of scope on the
+  Constellation side for now (§3.1, §3.5, §6.4).
+- **S/N as an ion count:** no; the Counter keeps its α(z) gain model (§1.4).
+- After the second review: charge as the yields' conserved unit; the remainder's prior uniform at each
+  level (replacing "uniform over the closed set"); yields shared across windows and acquisitions, held
+  out; a gamma-Poisson likelihood with amplitude; Codex's MS1 contamination term; no proposals from
+  losing candidates without an identity margin (§4, §3.5, §5.1).
+
+Still open:
+- **CLI.** Verbs (fit, score, propose, accept) with each part, or after protostar's SLURM use settles
+  them? To be decided later; the library API is the deliverable until then.
+
+## Evidence locations
+
+protostar branch `exp/standards-ms1-pilot` (pilot scripts under `pipelines/experiments/pilots/`, not
+all committed). Data under ESS `PAS2254/DBW/protostar/data/pilots/`.
+
+| What | Where | Outputs |
+|---|---|---|
+| Per-ion rows from bundle centroids | `pool_dda_frag_ions.py` | `pool_dda*/frag/` |
+| The ladder score s | `pool_dda_features.py` | — |
+| The fit (EM) and evaluation | `pool_dda_frag_score.py`, `pool_confident_replicate.py` (`--train ladder`) | `pool_sibs*/replicate_ladder/params.json` |
+| Physical width and shared scan offset | `pool_confident_coherence.py` | `pool_sibs/coherence*/` |
+| Competition (benchmark) | `pool_global_bench.py` | `global_bench/runs20_{ladder,ox}/` |
+| Met-ox forms | `protostar/search_space.py` (`with_met_ox`) | `pool_{dda,sibs}_ox/` |
+| Gallery and summaries | `e_gallery.py` | `e_gallery{,_ox}/`; protostar `notebooks/pool_dda_figs/{ladderE,metox}/gallery/` |
+| `mz_axis` on Orbitrap | `mzaxis_*.py`; protostar `docs/mz_axis_orbitrap_test.md` | `pilots/mzaxis/` |
+
+protostar's contribution ledger rows #25, #26, #28 and #29 track the same capabilities.
+
+## Where the reviews' items went
+
+**2026-12-22** (earlier numbering): LE-0 → §1.1, §1.4, §1.5. LE-1 → §3.1 (ions), §3.4 (ion rows).
+LE-2 → §3.1–3.4, §6.1. LE-3 → §1.2, §3.3. LE-4 → §4 (shared analyzer physics). LE-5 → §2, §3.5, §6.4.
+LE-6 → §5.1. LE-7 → §4, §5.2. GE-4 → §1.2. Its Q1 (the production offset) is decided (§3.2, §6.2).
+
+**2026-12-24** (Codex): 1, transmission applied twice → §1.3, §3.3, §4. 2, the closed simplex → §4
+(charge conserved). 3, MS1 contamination and identifiability → §4. 4, amplitude in the likelihood →
+§4. 5, the `all` rule and the dense view → §1.5, §3.4. 6, the channel preset → §1.2 (envelope),
+§3.1 (ladder preset). 7, several isolation gates and brackets → §1.2, §1.5. 8, the offset's objective
+→ §3.1, §3.2. 9, top K and margins → §2, §3.5. 10, failing triggers and padding → §5.1. 11, grain and
+dependencies → Place in the package, §5, §4 (B2). 12, parity fixtures → §3.1, §3.2, §6.1. 13,
+selection and validation → §4, §6.6, §6.7.
+
+## Process for the implementing session
+
+1. Read this file and both reviews; GE-1, GE-3 and GE-8 in `global-extraction.md`; the Counter CRs §4
+   names.
+2. Read the protostar scripts above; re-derive rather than copy. The reviews list their constants and
+   tie rules with line numbers.
+3. Before coding a part, record its accepted design and tests here.
+4. One PR per subsection, with tests. Do not merge your own PRs; the PI reviews each one.
+5. When a part lands, update the root `CLAUDE.md` current-state paragraph and the massspec `search` /
+   `sweep` / `counter` rows. The Counter's description there should read "MS1 implemented; the model is
+   joint MS1+MS2".
+6. Report back with PR links; §6.1's parity results and the measured production differences; §6.2's
+   comparison; §6.7's end-to-end results; each bench's numbers; and any place this plan was wrong about
+   the code.
