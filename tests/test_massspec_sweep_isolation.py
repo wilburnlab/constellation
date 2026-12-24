@@ -392,10 +392,11 @@ def _same_envelope(a: IsolationEnvelope, b: IsolationEnvelope) -> None:
 
 
 def test_every_way_of_reading_a_plan_again_keeps_its_isolation(tmp_path):
-    """A1: the two tables alone, the plan on disk, a plan whose envelope
-    file is missing, and a chunked compile each give the compile's envelope,
-    so the same eligible pairs and transmitted shares (an M+1-only window
-    included). The two tables used to fall back to M0 alone."""
+    """A1: the two tables alone, the plan on disk and a chunked compile each
+    give the compile's envelope, so the same eligible pairs and transmitted
+    shares (an M+1-only window included). The two tables used to fall back
+    to M0 alone. (A plan on disk whose envelope file is gone raises
+    FileNotFoundError, since it records that one was stored: tested below.)"""
     plan, bundle = _many(tmp_path)
     want, _ = _transmitted(plan, bundle)
     m1_only = {(q, r) for (q, r), (weight, _) in want.items() if weight.size > 1 and weight[0] == 0 and weight[1] == 1}
@@ -413,6 +414,16 @@ def test_every_way_of_reading_a_plan_again_keeps_its_isolation(tmp_path):
         for key, (weight, share) in want.items():
             np.testing.assert_array_equal(got[key][0], weight)
             assert got[key][1] == share
+
+
+def test_a_written_plan_missing_the_envelope_it_stored_is_refused(tmp_path):
+    """A plan that records a stored envelope and has lost its file fails
+    rather than read as another isolation (Codex's re-review, R2)."""
+    plan, _ = _many(tmp_path)
+    plan.write(tmp_path / "plan")
+    (tmp_path / "plan" / "isolation.parquet").unlink()
+    with pytest.raises(FileNotFoundError):
+        QueryPlan.read(tmp_path / "plan")
 
 
 def test_a_plan_from_before_isolation_was_recorded_is_read_with_the_m0_gate():

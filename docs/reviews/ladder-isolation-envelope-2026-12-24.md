@@ -9,7 +9,7 @@ as given (lightly shortened), with what was done under "Status".
 |---|---|---|---|---|
 | A1 | High | 132 | Plan serialization silently changes isolation eligibility | Fixed |
 | A2 | High | 132 | Precursor-major reads can materialize an unbounded intermediate | Fixed |
-| A3 | High | 131 | DIA header interpretation depends on acquisition length | Open (PI) |
+| A3 | High | 131 | DIA header interpretation depends on acquisition length | Fixed in #133 |
 | B1 | Medium | 132 | Rewriting a plan can retain stale isotope envelopes | Fixed |
 | B2 | Medium | 132 | Envelope truncation can discard eligible isotopes | Fixed |
 | B3 | Medium | 132 | Compilation is not bitwise invariant to chunk size | Fixed |
@@ -110,5 +110,55 @@ m/z on 20,000 windows its read peaked at 1.5 GB, now 0.8 MB.
   isotope the range search finds is weighed and kept only where its weight is above 0, in
   `window_pairs`, `iter_window_pairs` and `transmitting_windows`. `windows_per_query` still counts
   the support's hits, an upper bound on the cost.
-- **A3** is on #131, already merged, and changes what the PI ruled ("DIA runs can't have a defined
-  charge"): left for the PI, for a PR of its own.
+- **A3** was on #131, already merged, and changed what the PI ruled ("DIA runs can't have a defined
+  charge"), so it went to the PI, who chose a flag on each scan over any test of the whole run. Fixed
+  in #133: scan metadata v6 records whether each scan was data-dependent (the scan event's flag,
+  else the filter string's `d`), the ledger (sweep schemas v9) keeps the header as recorded, and
+  `Ledger.assignment()` says scan by scan whether it is the instrument's assignment.
+
+## Re-review of #132 and #133
+
+By Codex, of #132 at `ed50514` and #133 at `0cdbe2d`, merged together in a temporary checkout.
+**#132: approve, merge first** (merged); **#133: approve with minor corrections.** All seven of
+#132's findings above were judged fixed, and A3 resolved by #133.
+
+| ID | Severity | PR | Finding | Status |
+|---|---|---|---|---|
+| R1 | Medium | 132 | An interrupted plan overwrite can still change eligibility | Open |
+| R2 | Low | 132 | The missing-sidecar test claims a case it does not test | Fixed in #133 |
+| R3 | Medium | 133 | The PR said `assignment()` is -1 for an imported `.dia`; it is 0 | Fixed in #133 |
+| R4 | Low | 133 | The filter-string fallback reads `d` from strings that are not filters | Fixed in #133 |
+| R5 | Low | 133 | A malformed filter string raised while building a ledger | Fixed in #133 |
+
+**R1** (`queries.py`). A monoisotopic plan overwritten by an isotope-envelope plan for the same
+targets, with the write failing just before the new envelope file, read back with the isotope
+settings and the old monoisotopic envelope (lengths [1, 1] for [9, 15]; an M+1-only window not
+eligible). `_check_envelope` checks M0, which both envelopes share. Suggested: bind the envelope to
+the plan by a content digest, or publish the plan whole and atomically; useful for compiled plans
+kept between runs and SLURM jobs that are stopped. Not blocking: it needs a failed overwrite.
+
+**R2** (`tests/test_massspec_sweep_isolation.py`). The test of every way of reading a plan again
+claimed a plan whose envelope file is missing, and never removed it; removing a file the plan says
+it stored raises `FileNotFoundError`, which is failing closed. The docstring now says so (fixed in
+#133, since #132 had merged).
+
+**R3** (#133, `reduce.py`). Its description said `assignment()` is -1 for an imported `.dia`; on a
+bundle exported and imported again it is 0 with `dependent` -1, because a `.dia` records neither a
+charge nor a monoisotopic m/z. Codex recommended keeping the implementation (dependency and a
+recorded header are separate questions) and stating it, with a truth table: 1 for dependent with a
+header; 0 for dependent without one, for not dependent, and for unknown without one; -1 for unknown
+with one. A feature comparing a query with the header stays null wherever the assignment is not 1.
+Done: the docstring, the plan and a test of all ten combinations.
+
+**R4** (#133, `_filter.py`). `dependent_from_filter("d")` and `("not a d filter")` gave True, and
+`("FTMS")` False. Now only a filter Thermo would write answers (an analyzer as its first token, a
+level among its tokens), and only a `d` / `!d` among its flags, before the level; the three give
+None. On 71,151 real filters (a DDA and a DIA run) the answers are unchanged.
+
+**R5** (#133, `engine.py`). The fallback ran the whole filter parser to get one flag, and
+`FTMS + c NSI Full ms2 500.00@hcd. [100.0-900.0]` raised `ValueError` from `float('.')`, which would
+stop a ledger for an old bundle. The flag is read from the tokens alone, and the parser, which
+promises never to raise, gives an energy it cannot read as None. The parser's fault predates #133.
+
+The re-review also simulated merging #132 then #133: one conflict, the sweep row of the massspec
+`CLAUDE.md`, both sides kept.

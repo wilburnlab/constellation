@@ -243,7 +243,32 @@ def _f64(col: pa.ChunkedArray) -> np.ndarray:
 #: Scan metadata the ledger carries beyond its own columns, when a bundle has them.
 _SCAN_CONTEXT = ("tic", "iit", "scan_window_lower", "scan_window_upper", "precursor_scan", "faims_cv", "peak_count",
                  "intensity_floor", "centroider", "scan_windows", "filter_string", "analyzer", "activation_type",
-                 "collision_energy", "precursor_mz", "precursor_charge", "monoisotopic_mz_override")
+                 "collision_energy", "precursor_mz", "precursor_charge", "monoisotopic_mz_override", "dependent")
+
+
+def _dependent_scans(t: pa.Table, context: list[str]) -> np.ndarray:
+    """Each scan's ``Ledger.dependent``: scan metadata's ``dependent`` where
+    it says (v6), else its Thermo filter string's ``d`` token, else -1. Per
+    scan, never from the run: until Codex's review (2026-12-24) a run the
+    acquisition test called DIA (ten visits per window) lost every scan's
+    charge, so a planted DIA run kept its default charge at nine cycles and
+    lost it at ten, and a targeted run could lose real assignments."""
+    from constellation.massspec.readers.thermo._filter import dependent_from_filter
+
+    out = np.full(t.num_rows, -1, np.int8)
+    if "dependent" in context:
+        col = t.column("dependent")
+        said = np.asarray(col.is_valid().to_numpy(zero_copy_only=False), bool)
+        out[said] = np.asarray(col.fill_null(False).to_numpy(zero_copy_only=False), bool)[said]
+    if "filter_string" in context and (out < 0).any():
+        filters = t.column("filter_string")
+        distinct = pc.unique(filters).to_pylist()
+        said = {f: dependent_from_filter(f) for f in distinct}
+        codes = np.array([-1 if said[f] is None else int(said[f]) for f in distinct], np.int8)
+        at = pc.index_in(filters, value_set=pa.array(distinct, pa.string())).fill_null(-1).to_numpy()
+        from_filter = np.where(at >= 0, codes[np.maximum(at, 0)] if codes.size else -1, -1).astype(np.int8)
+        out = np.where(out < 0, from_filter, out).astype(np.int8)
+    return out
 
 
 def _refuse_several_voltages(where: str, cv: np.ndarray | None) -> None:
@@ -277,11 +302,7 @@ def _scan_metadata(bundle: Path, window: tuple[int, int] | None = None) -> Ledge
         return _f64(t.column(name).cast(pa.float64()).fill_null(np.nan)) if name in context else None
 
     cv = opt("faims_cv")
-    from constellation.massspec.acquisition_structure import (
-        impute_injection_times,
-        infer_acquisition_structure,
-        refuse_unsupported,
-    )
+    from constellation.massspec.acquisition_structure import impute_injection_times, refuse_unsupported
 
     # The one test the browser and the .dia export use too (review A13).
     refuse_unsupported(t, f"{bundle} cannot be swept")
@@ -303,18 +324,7 @@ def _scan_metadata(bundle: Path, window: tuple[int, int] | None = None) -> Ledge
     charge = (t.column("precursor_charge").cast(pa.int8()).fill_null(0).to_numpy().astype(np.int8)
               if "precursor_charge" in context else None)
     monoisotopic = opt("monoisotopic_mz_override")
-    try:
-        dia = infer_acquisition_structure(t).acquisition_type == "DIA"
-    except ValueError:  # no MS2 scan, or none with bounds: nothing to withhold
-        dia = False
-    if dia:
-        # A DIA window isolates every precursor in it, so no scan of the run
-        # has a precursor charge or a monoisotopic m/z, whatever its header
-        # says: an Orbitrap DIA method records its default charge state (the
-        # charge it turns NCE into an energy at) on every MS2 scan. The
-        # bundle keeps the instrument's values; the ledger does not take
-        # them for the precursor's.
-        charge, monoisotopic = None, None
+    dependent = _dependent_scans(t, context)
     ledger = Ledger(
         scan=scan,
         level=level,
@@ -345,6 +355,7 @@ def _scan_metadata(bundle: Path, window: tuple[int, int] | None = None) -> Ledge
         precursor_mz=opt("precursor_mz"),
         precursor_charge=charge,
         monoisotopic_mz=monoisotopic,
+        dependent=dependent,
     )
     return ledger
 
@@ -1286,6 +1297,7 @@ def _read_ledger(path: Path) -> Ledger:
         precursor_mz=_f64(t.column("precursor_mz").fill_null(np.nan)),
         precursor_charge=t.column("precursor_charge").fill_null(0).to_numpy().astype(np.int8),
         monoisotopic_mz=_f64(t.column("monoisotopic_mz_override").fill_null(np.nan)),
+        dependent=np.asarray(t.column("dependent").cast(pa.int8()).fill_null(-1).to_numpy(), np.int8),
     )
     for column, codes, vocabulary in (("centroider", "centroider", "centroiders"), ("analyzer", "analyzer", "analyzers"),
                                       ("activation_type", "activation", "activations")):  # fmt: skip

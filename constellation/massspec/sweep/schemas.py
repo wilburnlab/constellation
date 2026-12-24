@@ -37,7 +37,11 @@ from constellation.core.io.schemas import register_schema
 #: (analyzer, activation, collision energy, precursor m/z and charge, the
 #: instrument's monoisotopic m/z), from which a fragmentation mode is keyed
 #: (ladder-evidence plan §1.1).
-SWEEP_SCHEMA_VERSION: int = 8
+#: 9 (2026-12-24): the scan ledger carries whether each scan was
+#: data-dependent, and keeps a DIA run's header charge and monoisotopic m/z
+#: (whether they are an assignment is the scan's, not the run's; review of
+#: §1.1 by Codex).
+SWEEP_SCHEMA_VERSION: int = 9
 
 
 def _meta(name: str) -> dict[bytes, bytes]:
@@ -145,17 +149,19 @@ SWEEP_SCAN_TABLE: pa.Schema = pa.schema(
         # energy; the precursor m/z stored (the instrument's monoisotopic
         # m/z where it assigned one, else the isolation target) and charge;
         # and the monoisotopic m/z alone, null where the instrument assigned
-        # none (always, for a .dia import). Charge and monoisotopic m/z are
-        # null in every scan of a DIA run, whose windows isolate every
-        # precursor in them, whatever the header says. The isolation bounds
-        # above are the window isolated, with the instrument's isolation
-        # offset applied.
+        # none (always, for a .dia import). They are the header's: an
+        # Orbitrap DIA method records its default charge on every MS2 scan,
+        # and `dependent` says whether they are an assignment (true: a
+        # data-dependent scan; false: a scan the method fixed, such as a DIA
+        # window; null: nothing says). The isolation bounds above are the
+        # window isolated, with the instrument's isolation offset applied.
         pa.field("analyzer", pa.string(), nullable=True),
         pa.field("activation_type", pa.string(), nullable=True),
         pa.field("collision_energy", pa.float32(), nullable=True),
         pa.field("precursor_mz", pa.float64(), nullable=True),
         pa.field("precursor_charge", pa.int8(), nullable=True),
         pa.field("monoisotopic_mz_override", pa.float64(), nullable=True),
+        pa.field("dependent", pa.bool_(), nullable=True),
     ],
     metadata=_meta("SweepScan"),
 )

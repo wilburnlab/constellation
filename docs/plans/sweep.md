@@ -710,11 +710,36 @@ shared by the three).
   was made, so a flag judged against the instrument's assignment is unknown there, not false. An
   imported `.dia` records the target and no analyzer, activation or energy: no scan of it has a
   mode or an assignment.
-- A DIA run (`acquisition_structure.infer_acquisition_structure`, the test the `.dia` export uses)
-  has no precursor charge and no monoisotopic m/z in the ledger, whatever its headers say: a window
-  isolates every precursor in it (PI). A surveyed Orbitrap DIA run records charge 3 on every MS2
-  scan, the method's default charge state (the one it turns NCE into an energy at). The bundle
-  keeps the instrument's values; only the ledger withholds them.
+- A DIA window isolates every precursor in it, so its header's charge is not a precursor's (PI): a
+  surveyed Orbitrap DIA run records charge 3 on every MS2 scan, the method's default charge state
+  (the one it turns NCE into an energy at). Whether a header assigns its precursor is decided scan
+  by scan, since Codex's review of 2026-12-24 (A3, in PR #132's record
+  `docs/reviews/ladder-isolation-envelope-2026-12-24.md`). Until then the ledger withheld every
+  charge and monoisotopic m/z of a run the acquisition test called DIA. That test takes ten visits
+  per window, so a planted DIA run kept its default charge at 9 cycles and lost it at 10, and a
+  targeted run could lose real assignments.
+  - Scan metadata v6 records each scan's `dependent`: the scan event's `Dependent` flag, or else its
+    filter string's `d` token. A surveyed DDA run had `On` and `d` on every MS2 scan; RF30 (DIA) had
+    `Off` and no `d`. Thermo writes the token only when the flag is on.
+  - The ledger (sweep schemas v9) keeps the header's charge and monoisotopic m/z as recorded, with
+    `dependent` per scan: from the column, or for a bundle from before v6 from its filter strings,
+    or -1 where nothing says (an imported `.dia`).
+  - `Ledger.assignment()` gives 1 where the instrument assigned the precursor (a data-dependent
+    scan recording a charge or a monoisotopic m/z); -1 where the header records one and nothing says
+    whether the scan was data-dependent (an assignment that may or may not be); and 0 otherwise: a
+    scan the method fixed, or a header recording neither, whatever is known of the scan, since there
+    is then nothing to compare. An imported `.dia` records neither, so its scans are 0 with
+    `dependent` -1. `assigned_charge()` and `assigned_monoisotopic_mz()` hold the values where it is
+    1, and a feature comparing a query with the header (§1.2's flag) is null wherever it is not.
+  - A targeted scan (tMS2, PRM) is not data-dependent: its charge is the inclusion list's, which the
+    method fixed. It is kept, and `assignment()` gives 0.
+  - The filter-string fallback reads the `d` / `!d` token among a Thermo filter's flags (an
+    analyzer first, the token before the scan's level) and nothing else of the filter, so a filter
+    malformed elsewhere still answers and a string that is not a Thermo filter says nothing (Codex's
+    re-review of #133, findings 2 and 3; the filter parser no longer raises on an energy cut short).
+  - Tests: DIA runs of 8–20 cycles give the same answer, a repeatedly targeted run keeps its
+    assignments, a slice of a run gives what the whole run gives, bundles from before v6 read
+    their filter strings (a malformed one included), and `assignment()`'s truth table.
 - The isolation bounds are the window isolated, `target + offset ± width / 2`, with the scan
   event's width and Thermo's isolation offset (a reader test with a nonzero offset). Two real DIA
   runs surveyed (an Orbitrap run of 112,632 scans, a Stellar run of 236,340) had every offset 0
