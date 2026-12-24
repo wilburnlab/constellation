@@ -51,7 +51,15 @@ from constellation.massspec.sweep.claims import Claims, claims_table, find_claim
 from constellation.massspec.sweep.evidence import Evidence, EvidenceGate, count_evidence, decide
 from constellation.massspec.sweep.kernel import match_group
 from constellation.massspec.sweep.queries import QueryPlan
-from constellation.massspec.sweep.reduce import Ledger, Matches, QueryBatch, Reducer, eligible_counts, gaps_from_windows
+from constellation.massspec.sweep.reduce import (
+    Ledger,
+    Matches,
+    QueryBatch,
+    Reducer,
+    eligible_counts,
+    encode_strings,
+    gaps_from_windows,
+)
 from constellation.massspec.sweep.rules import AllWithin, MatchRule, Nearest
 from constellation.massspec.sweep.schemas import SWEEP_EVIDENCE_TABLE, SWEEP_POINT_CLAIM_TABLE
 from constellation.massspec.sweep.schedule import (
@@ -234,7 +242,8 @@ def _f64(col: pa.ChunkedArray) -> np.ndarray:
 
 #: Scan metadata the ledger carries beyond its own columns, when a bundle has them.
 _SCAN_CONTEXT = ("tic", "iit", "scan_window_lower", "scan_window_upper", "precursor_scan", "faims_cv", "peak_count",
-                 "intensity_floor", "centroider", "scan_windows", "filter_string")
+                 "intensity_floor", "centroider", "scan_windows", "filter_string", "analyzer", "activation_type",
+                 "collision_energy", "precursor_mz", "precursor_charge", "monoisotopic_mz_override")
 
 
 def _refuse_several_voltages(where: str, cv: np.ndarray | None) -> None:
@@ -268,7 +277,11 @@ def _scan_metadata(bundle: Path, window: tuple[int, int] | None = None) -> Ledge
         return _f64(t.column(name).cast(pa.float64()).fill_null(np.nan)) if name in context else None
 
     cv = opt("faims_cv")
-    from constellation.massspec.acquisition_structure import impute_injection_times, refuse_unsupported
+    from constellation.massspec.acquisition_structure import (
+        impute_injection_times,
+        infer_acquisition_structure,
+        refuse_unsupported,
+    )
 
     # The one test the browser and the .dia export use too (review A13).
     refuse_unsupported(t, f"{bundle} cannot be swept")
@@ -279,13 +292,29 @@ def _scan_metadata(bundle: Path, window: tuple[int, int] | None = None) -> Ledge
     if iit is not None and tic is not None:
         iit, imputed = impute_injection_times(level, iit, tic)
     floor = opt("intensity_floor")
-    centroider, vocabulary = None, ()
-    if "centroider" in context:
-        made = t.column("centroider")
-        vocabulary = tuple(sorted(v for v in pc.unique(made).to_pylist() if v is not None))
-        code = {v: i for i, v in enumerate(vocabulary)}
-        centroider = np.array([code.get(v, -1) if v is not None else -1 for v in made.to_pylist()], np.int16)
+
+    def strings(name):
+        return encode_strings(t.column(name)) if name in context else (None, ())
+
+    centroider, vocabulary = strings("centroider")
+    analyzer, analyzers = strings("analyzer")
+    activation, activations = strings("activation_type")
     gaps = gaps_from_windows(t.column("scan_windows").to_pylist()) if "scan_windows" in context else (None, None, None)
+    charge = (t.column("precursor_charge").cast(pa.int8()).fill_null(0).to_numpy().astype(np.int8)
+              if "precursor_charge" in context else None)
+    monoisotopic = opt("monoisotopic_mz_override")
+    try:
+        dia = infer_acquisition_structure(t).acquisition_type == "DIA"
+    except ValueError:  # no MS2 scan, or none with bounds: nothing to withhold
+        dia = False
+    if dia:
+        # A DIA window isolates every precursor in it, so no scan of the run
+        # has a precursor charge or a monoisotopic m/z, whatever its header
+        # says: an Orbitrap DIA method records its default charge state (the
+        # charge it turns NCE into an energy at) on every MS2 scan. The
+        # bundle keeps the instrument's values; the ledger does not take
+        # them for the precursor's.
+        charge, monoisotopic = None, None
     ledger = Ledger(
         scan=scan,
         level=level,
@@ -308,6 +337,14 @@ def _scan_metadata(bundle: Path, window: tuple[int, int] | None = None) -> Ledge
         gap_offsets=gaps[0],
         gap_lower=gaps[1],
         gap_upper=gaps[2],
+        analyzer=analyzer,
+        analyzers=analyzers,
+        activation=activation,
+        activations=activations,
+        collision_energy=opt("collision_energy"),
+        precursor_mz=opt("precursor_mz"),
+        precursor_charge=charge,
+        monoisotopic_mz=monoisotopic,
     )
     return ledger
 
@@ -1245,16 +1282,18 @@ def _read_ledger(path: Path) -> Ledger:
         iit_imputed=t.column("iit_imputed").to_numpy(zero_copy_only=False).astype(bool),
         floor=_f64(t.column("intensity_floor").fill_null(np.nan)),
         floor_source=t.column("floor_source").to_numpy().astype(np.int8),
+        collision_energy=_f64(t.column("collision_energy").cast(pa.float64()).fill_null(np.nan)),
+        precursor_mz=_f64(t.column("precursor_mz").fill_null(np.nan)),
+        precursor_charge=t.column("precursor_charge").fill_null(0).to_numpy().astype(np.int8),
+        monoisotopic_mz=_f64(t.column("monoisotopic_mz_override").fill_null(np.nan)),
     )
-    made = t.column("centroider")
-    vocabulary = tuple(sorted(v for v in pc.unique(made).to_pylist() if v is not None))
-    codes = np.full(t.num_rows, -1, np.int16)
-    if vocabulary:
-        index = {v: i for i, v in enumerate(vocabulary)}
-        codes = np.array([index.get(v, -1) if v is not None else -1 for v in made.to_pylist()], np.int16)
+    for column, codes, vocabulary in (("centroider", "centroider", "centroiders"), ("analyzer", "analyzer", "analyzers"),
+                                      ("activation_type", "activation", "activations")):  # fmt: skip
+        found = encode_strings(t.column(column))
+        object.__setattr__(ledger, codes, found[0])
+        object.__setattr__(ledger, vocabulary, found[1])
     gaps = gaps_from_windows(t.column("scan_windows").to_pylist())
-    for name, value in (("centroider", codes), ("centroiders", vocabulary), ("gap_offsets", gaps[0]),
-                        ("gap_lower", gaps[1]), ("gap_upper", gaps[2])):  # fmt: skip
+    for name, value in (("gap_offsets", gaps[0]), ("gap_lower", gaps[1]), ("gap_upper", gaps[2])):
         object.__setattr__(ledger, name, value)
     parent = t.column("parent_scan").fill_null(-1).to_numpy().astype(np.int64)
     rows = ledger.scan_rows(parent)
