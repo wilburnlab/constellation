@@ -730,7 +730,8 @@ shared by the three).
     scan the method fixed, or a header recording neither, whatever is known of the scan, since there
     is then nothing to compare. An imported `.dia` records neither, so its scans are 0 with
     `dependent` -1. `assigned_charge()` and `assigned_monoisotopic_mz()` hold the values where it is
-    1, and a feature comparing a query with the header (§1.2's flag) is null wherever it is not.
+    1. The header flag (below, after §1.2) is unknown wherever `dependent` is not 1, and compares a
+    data-dependent scan without an assignment by the m/z it isolated.
   - A targeted scan (tMS2, PRM) is not data-dependent: its charge is the inclusion list's, which the
     method fixed. It is kept, and `assignment()` gives 0.
   - The filter-string fallback reads the `d` / `!d` token among a Thermo filter's flags (an
@@ -837,9 +838,52 @@ Seven findings on this branch, all fixed with a test that fails on the code befo
 
 The eighth, that the ledger's DIA test depends on the run's length (§1.1), waits for the PI.
 
-**Not yet.** The header flag (the scan's header precursor within 10 ppm of M0, M+1 or M+2) needs the
-header columns §1.1 puts in the ledger (PR #131, merged), and follows it. No CLI flag selects the M0
-gate.
+**Not yet.** No CLI flag selects the M0 gate.
+
+## The header flag (2026-12-24, `feat/ladder-header-flag`, §1.2 of the ladder-evidence plan)
+
+Whether an MS2 scan's header names a query's precursor: reported for every eligible (query, MS2
+scan) pair, a gate nowhere (`sweep.header`).
+
+- **The rule is the prototype's** (protostar `pool_dda_features.ms2_targeted`, which the parity
+  configuration of §3 uses): the header m/z (`Ledger.precursor_mz`) within 10 ppm of the query's M0,
+  M+1 or M+2 m/z, isotopes spaced by `ISOTOPE_MASS_DIFF / z` (1.0033548378, the prototype's `C13`),
+  the error in ppm of M0, at the query's charge or none recorded.
+- **Known only where the header can name a precursor:** an MS2 scan with `dependent` 1 and a header
+  m/z above 0, for a query with a precursor m/z above 0 and a charge. A scan the method fixed (a DIA window: its m/z
+  the window's centre, its charge the method's default; a targeted scan: the inclusion list's) and a
+  scan of unknown dependency (an imported `.dia`) are unknown, never false.
+- **A departure from what §1.1 said** (PR #133: "null wherever `assignment()` is not 1"). A
+  data-dependent scan without an assignment (charge 0, monoisotopic m/z 0: 31,313 of the 57,263 MS2
+  scans of the DDA run surveyed for #133) still isolated a peak the instrument chose, and the
+  bundle's `precursor_mz` is that peak's m/z. The prototype compares it, so the flag does too;
+  `assigned` says whether the m/z compared was the instrument's monoisotopic m/z (one recorded) or the
+  m/z it isolated. A scan recording a charge and no monoisotopic m/z is compared by the m/z isolated,
+  with its charge, and is not `assigned`, though `Ledger.assignment()` counts its charge.
+- **What is kept**, per pair: whether it is known, the nearest of M0..M+2, the signed error, whether
+  the charges agree, and `assigned`, so that any tolerance can be applied afterwards
+  (`HeaderMatch.matches(tolerance_ppm)`: 1, 0, or -1 unknown; a tolerance must be finite and at
+  least 0). `QueryBatch.header(2)` gives them in
+  `eligible`'s order; `Dense` gives `header_known`, `header_isotope`, `header_error_ppm`,
+  `header_charge_agrees` and `header_assigned` `[Q, S]` at MS2, and `Dense.header_match()`.
+- **Tests** (`tests/test_massspec_sweep_header.py`): each isotope, M+3 and elsewhere, the 10 ppm edge
+  at M0 and M+2, charge equal, unrecorded and different, not data-dependent and unknown, nothing to
+  compare, `assigned`, MS2 only; on a planted run of every case, a hand-written oracle of every
+  eligible pair, through a reducer's output, in scan-major, scan-major on two workers and
+  precursor-major (the errors identical to the bit); a scan triggered on another precursor eligible
+  with flag 0 and a DIA-like scan with -1 (the flag gates nothing); the dense view against the long
+  form.
+- **Cost:** 0.17 µs a pair (10M pairs in 1.7 s), against 274 s to sweep RF30's 9.1M eligible pairs;
+  only the pairs' own rows are read, so a small batch costs the same on 10 scans as on 250,000
+  (30–115 µs for 0–1,000 pairs).
+- **Codex's review** ([the record](../reviews/ladder-header-flag-2026-12-24.md)) agreed with the rule
+  and the departure, matched the prototype's expression on 100,000 random pairs, and found four
+  defects, each fixed with a test that fails on the code before: `assigned` was true for a charge
+  alone (it read `Ledger.assignment()`, now whether a monoisotopic m/z is recorded); that same call
+  computed over the whole ledger at every batch and dense view (0.5 ms a call on 250,000 scans); an
+  m/z of 0 or below counted as known; and a negative, NaN or infinite tolerance was taken.
+- **Not checked on real DDA data here.** The scratch DDA bundle of #133 was deleted, and how many of
+  a run's eligible pairs the flag passes is §3's parity measure, against the prototype's flags.
 
 ## Still to do
 

@@ -25,6 +25,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from constellation.massspec.sweep.evidence import Decision, Evidence
+from constellation.massspec.sweep.header import HeaderMatch, header_match
 from constellation.massspec.sweep.queries import Channels, QueryPlan
 from constellation.massspec.sweep.schedule import (
     WindowIndex,
@@ -685,6 +686,17 @@ class QueryBatch:
         upper = self.scans.upper[r] if level > 1 else np.full(r.size, np.nan)
         weight, offsets, share = transmission(self.plan.isolation_envelope, self.plan.isolation, q, lower, upper)
         return Transmission(query=q, row=r, offsets=offsets, weight=weight, share=share)
+
+    def header(self, level: int = 2, queries: np.ndarray | None = None) -> HeaderMatch:
+        """Whether each eligible (query, scan) pair's scan header names the
+        query's precursor (ladder-evidence plan §1.2; ``sweep.header``): the
+        pairs of :meth:`eligible` at MS2, a reported flag that gates
+        nothing, unknown where the scan was not data-dependent or nothing
+        says. ``HeaderMatch.matches(tolerance_ppm)`` gives the flag."""
+        if level != 2:
+            raise ValueError(f"a scan's header names a query's precursor at MS2, not MS{level}")
+        q, r = self.eligible(level, queries)
+        return header_match(self.scans, self.plan.precursor_mz, self.plan.precursor_charge, q, r)
 
     def eligible_counts(self, level: int) -> np.ndarray:
         """Per query of the batch, how many (scan, query) pairs ``level``

@@ -73,8 +73,8 @@ def test_the_ledger_carries_each_scans_header(tmp_path, layout):
                    "dependent"):  # fmt: skip
         assert table.column(column).to_pylist() == meta[column], column
     assert table.column("collision_energy").to_pylist() == meta["collision_energy"]
-    # What the plan's header flags read: an assignment where the instrument
-    # made one, unknown (NaN) where it did not, which is not "no match".
+    # The instrument's assignment where it made one, NaN where it did not
+    # (the header flag, ``sweep.header``, then compares the m/z isolated).
     ms2 = ledger.level == 2
     assigned = np.isfinite(ledger.monoisotopic_mz)
     assert assigned[ms2].any() and not assigned[ms2].all() and not assigned[~ms2].any()
@@ -113,9 +113,10 @@ def test_assignment_is_dependency_and_a_recorded_header_together(dependent, char
     monoisotopic m/z; -1 a header that records one where nothing says
     whether the scan was data-dependent (an assignment that may or may not
     be); 0 otherwise, including a header that records neither, whatever is
-    known of the scan, since there is then nothing to compare. A consumer
-    that compares a query with the header (§1.2's header flag) gives null
-    for -1 and for 0, and a value only for 1."""
+    known of the scan, since there is then no assignment. §1.2's header
+    flag (``sweep.header``) is unknown wherever ``dependent`` is not 1, and
+    compares a data-dependent scan without an assignment by the m/z it
+    isolated, as the prototype does."""
     ledger = Ledger(np.arange(1), np.array([2], np.int8), np.zeros(1), np.full(1, 400.0), np.full(1, 600.0),
                     np.zeros(1, np.int64), precursor_charge=np.array([charge], np.int8),
                     monoisotopic_mz=np.array([mono]), dependent=np.array([dependent], np.int8))  # fmt: skip
