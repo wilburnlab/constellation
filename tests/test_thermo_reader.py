@@ -469,6 +469,20 @@ class TestRangeReader:
         # ...and the file's own strings stay readable.
         assert ("Ion Injection Time (ms):", "0.000") in gone["trailer_extras"]
 
+    def test_the_isolation_bounds_are_the_window_isolated_offset_included(self, fake_centroider):
+        """The bounds are ``target + offset ± width / 2``: the window the
+        instrument isolated, not the nominal one about the target, while the
+        precursor m/z stays the target (or the instrument's monoisotopic
+        m/z). Real DIA runs surveyed on 2026-12-24 had every offset 0
+        (ladder-evidence plan §1.1)."""
+        raw = FakeRaw({
+            1: scan(MS1, rt_min=0.1, mz=[400.0]),
+            2: scan(MS2, rt_min=0.2, mz=[300.0], event=FakeEvent(mass=500.25, width=2.0, offset=0.5)),
+        })
+        ms2 = _read(raw)[0].to_pylist()[1]
+        assert (ms2["isolation_lower"], ms2["isolation_upper"]) == (500.25 + 0.5 - 1.0, 500.25 + 0.5 + 1.0)
+        assert ms2["precursor_mz"] == 500.25 and ms2["monoisotopic_mz_override"] is None
+
     def test_a_zero_injection_time_alone_is_not_a_blank_trailer(self, fake_centroider):
         raw = FakeRaw({1: scan(MS1, rt_min=0.1, mz=[400.0], trailer=[
             ("Micro Scan Count:", "1"), ("Ion Injection Time (ms):", "0.000"),
