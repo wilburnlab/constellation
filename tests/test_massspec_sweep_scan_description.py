@@ -23,15 +23,18 @@ from constellation.massspec.sweep.schemas import SWEEP_SCAN_TABLE
 _TOL = {1: (20.0, "ppm"), 2: (0.35, "Da")}
 
 
-def _described(scans, *, analyzer="FTMS", energy=27.5, assign=True):
+def _described(scans, *, analyzer="FTMS", energy=27.5, assign=True, dependent=None):
     """The scans with a header: every scan's analyzer, and (``assign``)
     every other MS2 scan a monoisotopic m/z and charge the instrument
     assigned (the precursor m/z it stores is then that, not the
-    isolation target)."""
+    isolation target). ``dependent`` is every MS2 scan's flag (MS1 scans
+    False), or left unrecorded (None)."""
     out = []
     n_ms2 = 0
     for s in scans:
         s = dict(s, analyzer=analyzer(s) if callable(analyzer) else analyzer)
+        if dependent is not None:
+            s["dependent"] = bool(dependent) and s["level"] == 2
         if s["level"] == 2:
             s["collision_energy"] = energy
             if assign and n_ms2 % 2 == 0:
@@ -60,13 +63,14 @@ def _metadata(bundle: Path) -> dict[str, list]:
 @pytest.mark.parametrize("layout", ["scan_major", "precursor_major"])
 def test_the_ledger_carries_each_scans_header(tmp_path, layout):
     run = planted_run(acquisition="dda", cycles=40)
-    bundle = _bundle(tmp_path, "run", _described(run.scans))
+    bundle = _bundle(tmp_path, "run", _described(run.scans, dependent=True))
     ledger = sweep(bundle, _plan(run), SweepSettings(tolerances=_TOL), layout=layout).scans
     meta = _metadata(bundle)
     by = np.argsort(ledger.scan)
     assert ledger.scan[by].tolist() == meta["scan"]
     table = ledger.table().take(pa.array(by))
-    for column in ("analyzer", "activation_type", "precursor_charge", "precursor_mz", "monoisotopic_mz_override"):
+    for column in ("analyzer", "activation_type", "precursor_charge", "precursor_mz", "monoisotopic_mz_override",
+                   "dependent"):  # fmt: skip
         assert table.column(column).to_pylist() == meta[column], column
     assert table.column("collision_energy").to_pylist() == meta["collision_energy"]
     # What the plan's header flags read: an assignment where the instrument
@@ -76,37 +80,103 @@ def test_the_ledger_carries_each_scans_header(tmp_path, layout):
     assert assigned[ms2].any() and not assigned[ms2].all() and not assigned[~ms2].any()
     np.testing.assert_array_equal(ledger.precursor_mz[assigned], ledger.monoisotopic_mz[assigned])
     assert (ledger.precursor_charge[assigned] == 2).all() and (ledger.precursor_charge[~ms2] == 0).all()
+    # Data-dependent scans: what the header records is the instrument's assignment.
+    recorded = (ledger.precursor_charge > 0) | assigned
+    assert recorded[ms2].all()
+    np.testing.assert_array_equal(ledger.assignment() == 1, ms2)
+    np.testing.assert_array_equal(ledger.assigned_charge(), np.where(ms2, ledger.precursor_charge, 0))
+    np.testing.assert_array_equal(ledger.assigned_monoisotopic_mz(), ledger.monoisotopic_mz)
+
+
+def _dia_with_default_charge(cycles: int, **described):
+    """A DIA run whose every MS2 scan records the method's default charge
+    (3, as a surveyed Orbitrap DIA run does) and one a monoisotopic m/z."""
+    run = planted_run(acquisition="dia", cycles=cycles, window_width=100.0)
+    scans = [dict(s, precursor_charge=3) if s["level"] == 2 else s
+             for s in _described(run.scans, assign=False, **described)]  # fmt: skip
+    ms2 = [i for i, s in enumerate(scans) if s["level"] == 2]
+    scans[ms2[0]].update(monoisotopic_mz_override=scans[ms2[0]]["precursor_mz"])
+    return run, scans
+
+
+@pytest.mark.parametrize("cycles", [8, 9, 10, 11, 20])
+def test_whether_a_header_assigns_its_precursor_is_the_scan_s_not_the_run_s(tmp_path, cycles):
+    """A DIA window's charge is the method's, whatever the run's length.
+    Until Codex's review (2026-12-24) the ledger withheld charge and
+    monoisotopic m/z when the acquisition test (ten visits per window)
+    called the run DIA: a planted run kept charge 3 at 8 and 9 cycles and
+    lost it at 10. Now the header's values are kept and each scan's
+    flag says whether they are an assignment: not, in every scan of a DIA
+    run, at any length; unknown where nothing says."""
+    run, scans = _dia_with_default_charge(cycles, dependent=False)
+    ledger = _scan_metadata(_bundle(tmp_path, "run", scans))
+    ms2 = ledger.level == 2
+    assert (ledger.precursor_charge[ms2] == 3).all()  # the header, kept
+    assert (ledger.dependent == 0).all()
+    assert (ledger.assignment() == 0).all() and (ledger.assigned_charge() == 0).all()
+    assert np.isnan(ledger.assigned_monoisotopic_mz()).all()
+    # With nothing to say whether a scan was data-dependent: unknown, not none.
+    _, bare = _dia_with_default_charge(cycles)
+    bare = [{k: v for k, v in s.items() if k != "filter_string"} for s in bare]
+    unknown = _scan_metadata(_bundle(tmp_path, "bare", bare))
+    assert (unknown.dependent == -1).all()
+    assert (unknown.assignment()[ms2] == -1).all() and (unknown.assignment()[~ms2] == 0).all()
+
+
+def test_a_repeatedly_targeted_run_keeps_its_assignments(tmp_path):
+    """Data-dependent scans that isolate the same windows cycle after cycle
+    (what the acquisition test calls DIA) keep the instrument's
+    assignments."""
+    _, scans = _dia_with_default_charge(20, dependent=True)
+    ledger = _scan_metadata(_bundle(tmp_path, "run", scans))
+    ms2 = ledger.level == 2
+    assert (ledger.assignment()[ms2] == 1).all() and (ledger.assigned_charge()[ms2] == 3).all()
+
+
+def test_a_thermo_bundle_from_before_v6_says_it_by_its_filter_strings(tmp_path):
+    """A bundle with no ``dependent`` column reads each scan's from its
+    filter string: ``d`` for a data-dependent scan, nothing for a DIA
+    window (as on a surveyed DDA and DIA run)."""
+    _, scans = _dia_with_default_charge(6)
+    for k, s in enumerate(scans):
+        if s["level"] == 1:
+            s["filter_string"] = "FTMS + p NSI Full ms [400.0000-1600.0000]"
+        else:
+            flag = "d " if k % 2 else ""
+            s["filter_string"] = f"FTMS + c NSI {flag}Full ms2 500.0000@hcd27.00 [100.0000-1500.0000]"
+    ledger = _scan_metadata(_bundle(tmp_path, "run", scans))
+    want = np.array([int(s["level"] == 2 and k % 2 == 1) for k, s in enumerate(scans)], np.int8)
+    rows = ledger.scan_rows(np.array([s["scan"] for s in scans]))
+    np.testing.assert_array_equal(ledger.dependent[rows], want)
 
 
 @pytest.mark.parametrize("layout", ["scan_major", "precursor_major"])
-def test_a_dia_run_has_no_precursor_charge_whatever_its_header_says(tmp_path, layout):
-    """A DIA window isolates every precursor in it. An Orbitrap DIA method
-    records its default charge state on every MS2 scan (3, on a surveyed
-    run) and could record a monoisotopic m/z; the bundle keeps them, the
-    ledger does not take them for the precursor's."""
-    run = planted_run(acquisition="dia", cycles=20, window_width=100.0)
-    scans = [dict(s, precursor_charge=3) if s["level"] == 2 else s for s in _described(run.scans, assign=False)]
-    ms2 = [i for i, s in enumerate(scans) if s["level"] == 2]
-    scans[ms2[0]].update(monoisotopic_mz_override=scans[ms2[0]]["precursor_mz"])
+def test_a_slice_of_a_run_says_what_the_whole_run_says(tmp_path, layout):
+    """Each scan's flag is its own, so a sweep over part of a run gives its
+    scans what the whole run's sweep gives them."""
+    run, scans = _dia_with_default_charge(20, dependent=False)
     bundle = _bundle(tmp_path, "run", scans)
-    assert set(_metadata(bundle)["precursor_charge"]) == {None, 3}
-    ledger = sweep(bundle, _plan(run), SweepSettings(tolerances=_TOL), layout=layout).scans
-    assert (ledger.precursor_charge == 0).all() and np.isnan(ledger.monoisotopic_mz).all()
-    table = ledger.table()
-    assert table.column("precursor_charge").null_count == table.num_rows
-    assert table.column("monoisotopic_mz_override").null_count == table.num_rows
-    # Its scans still have a mode and a precursor m/z (the target).
-    assert np.isfinite(ledger.precursor_mz[ledger.level == 2]).all()
-    assert (ledger.fragmentation_modes()[0][ledger.level == 2] >= 0).all()
+    whole = sweep(bundle, _plan(run), SweepSettings(tolerances=_TOL), layout=layout).scans
+    first = int(whole.scan.min())
+    part = sweep(bundle, _plan(run), SweepSettings(tolerances=_TOL), layout=layout,
+                 scan_range=(first, first + 12)).scans  # fmt: skip
+    rows = whole.scan_rows(part.scan)
+    np.testing.assert_array_equal(part.assignment(), whole.assignment()[rows])
+    np.testing.assert_array_equal(part.precursor_charge, whole.precursor_charge[rows])
 
 
 def test_the_header_survives_the_ledger_on_disk(tmp_path):
     run = planted_run(acquisition="dda", cycles=40)
-    bundle = _bundle(tmp_path, "run", _described(run.scans))
+    scans = _described(run.scans, dependent=True)
+    scans[0].pop("dependent")  # one scan that says nothing, by either
+    scans[0].pop("filter_string")
+    bundle = _bundle(tmp_path, "run", scans)
     ledger = sweep(bundle, _plan(run), SweepSettings(tolerances=_TOL)).scans
+    assert set(ledger.dependent.tolist()) == {-1, 0, 1}
     _write(ledger.table(), tmp_path / "scans.parquet")
     back = _read_ledger(tmp_path / "scans.parquet")
-    for name in ("analyzer", "activation", "collision_energy", "precursor_mz", "precursor_charge", "monoisotopic_mz"):
+    for name in ("analyzer", "activation", "collision_energy", "precursor_mz", "precursor_charge", "monoisotopic_mz",
+                 "dependent"):  # fmt: skip
         np.testing.assert_array_equal(getattr(back, name), getattr(ledger, name), err_msg=name)
     assert (back.analyzers, back.activations) == (ledger.analyzers, ledger.activations)
     assert back.fragmentation_modes()[1] == ledger.fragmentation_modes()[1]
@@ -151,8 +221,9 @@ def test_an_imported_dia_says_nothing_it_does_not_record(tmp_path):
     np.testing.assert_allclose(ledger.precursor_mz[ms2], (ledger.lower[ms2] + ledger.upper[ms2]) / 2)
     assert (ledger.fragmentation_modes()[0] == -1).all() and ledger.fragmentation_modes()[1] == ()
     assert ledger.one_analyzer(2, "run") is None
+    assert (ledger.dependent == -1).all()  # a .dia says nothing of it
     table = ledger.table()
-    for column in ("analyzer", "activation_type", "collision_energy", "monoisotopic_mz_override"):
+    for column in ("analyzer", "activation_type", "collision_energy", "monoisotopic_mz_override", "dependent"):
         assert table.column(column).null_count == table.num_rows, column
 
 
@@ -180,8 +251,9 @@ def test_a_ledger_without_metadata_records_no_header():
                     np.full(n, np.nan), np.zeros(n, np.int64))  # fmt: skip
     table = ledger.table()
     for column in ("analyzer", "activation_type", "collision_energy", "precursor_mz", "precursor_charge",
-                   "monoisotopic_mz_override"):  # fmt: skip
+                   "monoisotopic_mz_override", "dependent"):  # fmt: skip
         assert table.column(column).null_count == n, column
+    assert (ledger.assignment() == 0).all()
     assert ledger.fragmentation_modes() == (ledger.fragmentation_modes()[0], ())
     assert ledger.one_analyzer(2, "points") is None
 

@@ -25,6 +25,9 @@ Recognised tokens:
 - ``scan_window`` ``(lo, hi)`` tuple in m/z: the scan's range, or the
                  envelope of its ranges when it has several
 - ``scan_windows`` list of ``(lo, hi)`` when the scan has several ranges
+- ``dependent``  ``True`` for a data-dependent scan (the ``d`` token),
+                 ``False`` for ``!d``; Thermo writes neither for a scan
+                 that is not data-dependent (see :func:`dependent_from_filter`)
 
 Patterns lifted from ms_deisotope's ``_thermo_helper.py``; ported here as
 a clean rewrite so Constellation never depends on the upstream
@@ -123,6 +126,12 @@ def parse_filter_string(filter_str: str) -> dict[str, Any]:
         if reactions:
             out["reactions"] = reactions
 
+    tokens = filter_str.split()
+    if "d" in tokens:
+        out["dependent"] = True
+    elif "!d" in tokens:
+        out["dependent"] = False
+
     m = _SCAN_WINDOW_RE.search(filter_str)
     if m:
         ranges = [(float(r.group("lo")), float(r.group("hi"))) for r in _RANGE_RE.finditer(m.group("ranges"))]
@@ -135,4 +144,19 @@ def parse_filter_string(filter_str: str) -> dict[str, Any]:
     return out
 
 
-__all__ = ["parse_filter_string"]
+def dependent_from_filter(filter_str: str | None) -> bool | None:
+    """Whether a Thermo filter string's scan was data-dependent: the ``d``
+    token says it was, ``!d`` that it was not, and a filter string with
+    neither (one naming its analyzer) was not, since Thermo writes the flag
+    only when it is on (a DDA run's MS2 filters carry ``d``, a DIA run's
+    none; both runs' scan events agree, 2026-12-24). None for no filter
+    string or one that is not Thermo's."""
+    if not filter_str:
+        return None
+    parsed = parse_filter_string(filter_str)
+    if "dependent" in parsed:
+        return bool(parsed["dependent"])
+    return False if "analyzer" in parsed else None
+
+
+__all__ = ["dependent_from_filter", "parse_filter_string"]

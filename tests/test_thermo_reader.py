@@ -121,6 +121,18 @@ class TestFilterStringParser:
         out = parse_filter_string("FTMS - p NSI Full ms [400-1600]")
         assert out["polarity"] == "-"
 
+    def test_data_dependent_token(self):
+        from constellation.massspec.readers.thermo._filter import dependent_from_filter
+
+        assert parse_filter_string("FTMS + c NSI d Full ms2 429.0887@hcd27.00 [59.6667-895.0000]")["dependent"] is True
+        assert parse_filter_string("FTMS + c NSI !d Full ms2 429.0887@hcd27.00 [59.6667-895.0000]")["dependent"] is False
+        dia = "ITMS + p NSI r Full ms2 404.4337@hcd24.00 [200.0000-1500.0000]"
+        assert "dependent" not in parse_filter_string(dia)
+        # Thermo writes the flag only when it is on (a surveyed DDA and DIA run).
+        assert dependent_from_filter(dia) is False
+        assert dependent_from_filter("FTMS + c NSI d Full ms2 429.0887@hcd27.00 [59.6667-895.0000]") is True
+        assert dependent_from_filter(None) is None and dependent_from_filter("not a filter") is None
+
     def test_malformed_input_no_raise(self):
         # Random text shouldn't crash — sparser dict is acceptable.
         out = parse_filter_string("not a real filter string blah")
@@ -278,7 +290,7 @@ class TestSchemaRegistration:
         assert {"analyzer", "activation_type"} <= names
         assert SCAN_METADATA_TABLE.field("analyzer").type == pa.string()
         assert SCAN_METADATA_TABLE.field("activation_type").type == pa.string()
-        assert SCAN_METADATA_TABLE.metadata[b"schema_version"] == b"5"
+        assert SCAN_METADATA_TABLE.metadata[b"schema_version"] == b"6"
 
     def test_acquisition_metadata_table_has_tune_data_map(self):
         f = ACQUISITION_METADATA_TABLE.field("tune_data")
@@ -482,6 +494,22 @@ class TestRangeReader:
         ms2 = _read(raw)[0].to_pylist()[1]
         assert (ms2["isolation_lower"], ms2["isolation_upper"]) == (500.25 + 0.5 - 1.0, 500.25 + 0.5 + 1.0)
         assert ms2["precursor_mz"] == 500.25 and ms2["monoisotopic_mz_override"] is None
+
+    def test_whether_a_scan_was_data_dependent_is_its_scan_event_s(self, fake_centroider):
+        """``dependent`` is the scan event's ``Dependent`` (On / Off), and
+        where the event says nothing (Any, or no event) the filter
+        string's ``d`` token: a DIA window's charge is the method's, a DDA
+        scan's the instrument's assignment (Codex's review of §1.1)."""
+        dda = MS2.replace("NSI r", "NSI d")
+        raw = FakeRaw({
+            1: scan(MS1, rt_min=0.1, mz=[400.0], event=FakeEvent(dependent="Off")),
+            2: scan(MS2, rt_min=0.2, mz=[300.0], event=FakeEvent(mass=500.25, width=2.0, dependent="On")),
+            3: scan(MS2, rt_min=0.3, mz=[300.0], event=FakeEvent(mass=500.25, width=2.0, dependent="Off")),
+            4: scan(dda, rt_min=0.4, mz=[300.0], event=FakeEvent(mass=500.25, width=2.0, dependent="Any")),
+            5: scan(MS2, rt_min=0.5, mz=[300.0], event=FakeEvent(mass=500.25, width=2.0)),
+        })
+        rows = _read(raw)[0].to_pylist()
+        assert [r["dependent"] for r in rows] == [False, True, False, True, False]
 
     def test_a_zero_injection_time_alone_is_not_a_blank_trailer(self, fake_centroider):
         raw = FakeRaw({1: scan(MS1, rt_min=0.1, mz=[400.0], trailer=[

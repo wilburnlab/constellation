@@ -166,14 +166,19 @@ class Ledger:
     #: assignment alone (scan metadata's ``monoisotopic_mz_override``), NaN
     #: where the instrument made none, so anything judged against the
     #: instrument's assignment is unknown there, not false.
-    #: ``precursor_charge`` is 0 where none is recorded. In a DIA run
-    #: (``acquisition_structure.infer_acquisition_structure``) both are
-    #: withheld: a window isolates every precursor in it, so no scan has a
-    #: precursor charge or a monoisotopic m/z, though an Orbitrap DIA method
+    #: ``precursor_charge`` is 0 where none is recorded. Both are the
+    #: header's as recorded; whether they are an assignment is
+    #: ``dependent``'s to say (:meth:`assignment`): an Orbitrap DIA method
     #: records its default charge state on every MS2 scan.
     precursor_mz: np.ndarray | None = None
     precursor_charge: np.ndarray | None = None
     monoisotopic_mz: np.ndarray | None = None
+    #: Whether the instrument chose the scan's precursor from data (1, a
+    #: data-dependent scan), the method fixed it (0: a DIA window, an MS1
+    #: scan) or nothing says (-1: an imported ``.dia``, a bundle with no
+    #: filter strings): scan by scan, from the scan event or filter string,
+    #: never from a test of the whole run.
+    dependent: np.ndarray | None = None
     #: Built on first use: each level's WindowIndex (eligibility is
     #: decided on it at every call, so it is built once, not regrouped).
     _cache: dict = field(default_factory=dict, compare=False, repr=False)
@@ -203,6 +208,28 @@ class Ledger:
                 object.__setattr__(self, name, np.full(self.scan.size, np.nan))
         if self.precursor_charge is None:
             object.__setattr__(self, "precursor_charge", np.zeros(self.scan.size, np.int8))
+        if self.dependent is None:
+            object.__setattr__(self, "dependent", np.full(self.scan.size, -1, np.int8))
+
+    def assignment(self) -> np.ndarray:
+        """Whether each scan's header names its precursor: 1 where the
+        scan was data-dependent and records a charge or a monoisotopic m/z
+        (the instrument's assignment), -1 where it records one and nothing
+        says whether the scan was data-dependent (unknown, not false), 0
+        otherwise (a scan the method fixed, whatever its header carries,
+        or one recording neither)."""
+        recorded = (self.precursor_charge > 0) | np.isfinite(self.monoisotopic_mz)
+        return np.where(recorded, np.where(self.dependent < 0, -1, (self.dependent > 0).astype(np.int8)), 0).astype(np.int8)
+
+    def assigned_charge(self) -> np.ndarray:
+        """The precursor charge where the header assigns one (:meth:`assignment`
+        1), else 0."""
+        return np.where(self.assignment() == 1, self.precursor_charge, 0).astype(np.int8)
+
+    def assigned_monoisotopic_mz(self) -> np.ndarray:
+        """The instrument's monoisotopic m/z where the header assigns one
+        (:meth:`assignment` 1), else NaN."""
+        return np.where(self.assignment() == 1, self.monoisotopic_mz, np.nan)
 
     def fragmentation_modes(self) -> tuple[np.ndarray, tuple[FragmentationMode, ...]]:
         """Each scan's :class:`FragmentationMode` as an int32 code into the
@@ -367,6 +394,7 @@ class Ledger:
                 "precursor_mz": pa.array(self.precursor_mz, mask=np.isnan(self.precursor_mz)),
                 "precursor_charge": pa.array(self.precursor_charge.astype(np.int8), mask=self.precursor_charge <= 0),
                 "monoisotopic_mz_override": pa.array(self.monoisotopic_mz, mask=np.isnan(self.monoisotopic_mz)),
+                "dependent": pa.array(self.dependent > 0, mask=self.dependent < 0),
             },
             schema=SWEEP_SCAN_TABLE,
         )

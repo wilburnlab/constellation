@@ -105,7 +105,11 @@ register_schema("MSPeakTable", MS_PEAK_TABLE)
 # v5 (2026-11-11, additive): intensity_floor (the scan's lowest stored
 #   intensity) and scan_windows (every range of a scan acquired over
 #   several).
-SCAN_METADATA_SCHEMA_VERSION: int = 5
+# v6 (2026-12-24, additive): dependent (whether the scan was data-dependent,
+#   from its scan event): a precursor charge or monoisotopic m/z in the
+#   header is an assignment only in such a scan. Null in bundles before v6,
+#   whose filter strings say it for a Thermo run.
+SCAN_METADATA_SCHEMA_VERSION: int = 6
 
 
 # Mirrors Cartographer's SCAN_METADATA_SCHEMA v5 column-for-column with
@@ -177,6 +181,13 @@ SCAN_METADATA_TABLE: pa.Schema = pa.schema(
         # Raw trailer-reported monoisotopic m/z (before the reader
         # elected to use it as precursor_mz).
         pa.field("monoisotopic_mz_override", pa.float64(), nullable=True),
+        # Whether the instrument chose this scan's precursor from data (a
+        # data-dependent scan: its scan event's Dependent flag, a filter
+        # string's `d`), so its header's charge and monoisotopic m/z are
+        # an assignment; False for a scan the method fixed (a DIA window,
+        # whose header carries the method's default charge); null where
+        # nothing says (an imported .dia).
+        pa.field("dependent", pa.bool_(), nullable=True),
         # Full verbatim trailer extras dump. Keys preserved as Thermo
         # writes them (including trailing colon); the catch-all for
         # firmware-specific keys not promoted to typed columns.
