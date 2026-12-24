@@ -17,7 +17,9 @@ scan, whose are the inclusion list's) and a scan of unknown dependency (an
 imported ``.dia``) give unknown, never false. So a data-dependent scan with
 no assignment (charge 0, as for 31,313 of 57,263 MS2 scans of a surveyed
 DDA run) is compared by the m/z it isolated, as the prototype compares it,
-and ``assigned`` says which the header m/z was.
+and ``assigned`` says which the header m/z was: the instrument's
+monoisotopic m/z where it recorded one, otherwise the m/z isolated, a
+charge alone included.
 
 What is kept per pair is the nearest isotope, the signed error and whether
 the charges agree, so that any tolerance can be applied afterwards
@@ -46,8 +48,10 @@ class HeaderMatch:
     header m/z less that isotope's in ppm of the query's M0 m/z (NaN where
     not known), whether the header's charge is the query's or none
     (``charge_agrees``, False where not known), and whether the header m/z
-    is the instrument's monoisotopic assignment rather than the m/z it
-    isolated (``assigned``)."""
+    is the instrument's monoisotopic m/z rather than the m/z it isolated
+    (``assigned``: a scan recording a charge and no monoisotopic m/z is
+    compared by the m/z it isolated, so is not assigned here though
+    ``Ledger.assignment()`` counts its charge)."""
 
     query: np.ndarray
     row: np.ndarray
@@ -61,7 +65,7 @@ class HeaderMatch:
         """int8 per pair: 1 the header names the query's precursor (an
         isotope within ``tolerance_ppm``, the charge agreeing), 0 it names
         another, -1 unknown."""
-        hit = self.charge_agrees & (np.abs(self.error_ppm) <= tolerance_ppm)
+        hit = self.charge_agrees & (np.abs(self.error_ppm) <= check_tolerance(tolerance_ppm))
         return np.where(self.known, hit.astype(np.int8), -1).astype(np.int8)
 
 
@@ -79,11 +83,19 @@ def header_match(
     row = np.asarray(row, np.int64)
     if row.size and (ledger.level[row] != 2).any():
         raise ValueError("a header names a query's precursor only in an MS2 scan")
-    mz0 = np.asarray(precursor_mz, np.float64)[query]
-    z = np.asarray(precursor_charge, np.int64)[query]
+    # Only the pairs' own rows and queries are read: a batch's cost is its
+    # pairs', not the run's (Codex's review of #134, B1).
+    mz0 = np.asarray(precursor_mz)[query].astype(np.float64)
+    z = np.asarray(precursor_charge)[query].astype(np.int64)
     header_mz = ledger.precursor_mz[row]
     header_z = ledger.precursor_charge[row].astype(np.int64)
-    known = (ledger.dependent[row] == 1) & np.isfinite(header_mz) & np.isfinite(mz0) & (z >= 1)
+    # An m/z of 0 or below names nothing (C1).
+    known = (
+        (ledger.dependent[row] == 1)
+        & np.isfinite(header_mz) & (header_mz > 0)
+        & np.isfinite(mz0) & (mz0 > 0)
+        & (z >= 1)
+    )  # fmt: skip
 
     zz = np.where(known, z, 1)
     k = np.arange(HEADER_ISOTOPES)
@@ -98,8 +110,21 @@ def header_match(
         isotope=np.where(known, nearest, -1).astype(np.int8),
         error_ppm=np.where(known, error_ppm, np.nan),
         charge_agrees=known & ((header_z <= 0) | (header_z == z)),
-        assigned=known & (ledger.assignment()[row] == 1),
+        # The m/z compared is the instrument's monoisotopic m/z exactly
+        # where it recorded one (the bundle's precursor_mz is then that);
+        # a charge alone leaves the m/z the one isolated (A1).
+        assigned=known & np.isfinite(ledger.monoisotopic_mz[row]),
     )
 
 
-__all__ = ["HEADER_ISOTOPES", "HEADER_TOLERANCE_PPM", "HeaderMatch", "header_match"]
+def check_tolerance(tolerance_ppm: float) -> float:
+    """A header tolerance, refused unless finite and at least 0: a negative
+    or NaN tolerance would call every header another precursor's, and an
+    infinite one every header the query's (Codex's review of #134, C2)."""
+    tol = float(tolerance_ppm)
+    if not np.isfinite(tol) or tol < 0:
+        raise ValueError(f"a header tolerance must be a finite number of ppm, at least 0, not {tolerance_ppm!r}")
+    return tol
+
+
+__all__ = ["HEADER_ISOTOPES", "HEADER_TOLERANCE_PPM", "HeaderMatch", "check_tolerance", "header_match"]

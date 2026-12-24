@@ -182,11 +182,11 @@ class Dense:
         """``[Q, S]`` int8 at MS2: 1 the slot's scan header names the
         query's precursor (``HeaderMatch.matches``), 0 another, -1 unknown
         (and padding)."""
-        from constellation.massspec.sweep.header import HEADER_TOLERANCE_PPM
+        from constellation.massspec.sweep.header import HEADER_TOLERANCE_PPM, check_tolerance
 
         if self.header_known is None:
             raise ValueError(f"a scan's header names a query's precursor at MS2, not MS{self.level}")
-        tol = HEADER_TOLERANCE_PPM if tolerance_ppm is None else tolerance_ppm
+        tol = check_tolerance(HEADER_TOLERANCE_PPM if tolerance_ppm is None else tolerance_ppm)
         hit = self.header_charge_agrees & (self.header_error_ppm.abs() <= tol)
         return torch.where(self.header_known, hit.to(torch.int8), torch.full_like(hit, -1, dtype=torch.int8))
 

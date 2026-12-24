@@ -6,10 +6,12 @@ scan; a reported flag that gates nothing."""
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pyarrow as pa
 import pytest
+import torch
 
 from _massspec_fixtures import write_bundle, write_bundle_manifest
 from constellation.core.chem.elements import ISOTOPE_MASS_DIFF
@@ -97,6 +99,68 @@ def test_assigned_says_whether_the_header_m_z_is_the_instrument_s_assignment():
     assert flag == 1 and assigned.assigned[0]
 
 
+def test_a_charge_alone_leaves_the_m_z_compared_the_one_isolated():
+    """A data-dependent scan recording a charge and a monoisotopic m/z of 0
+    (none): the reader stores the m/z isolated, which is what is compared,
+    so it is not the instrument's assignment, though ``Ledger.assignment()``
+    counts the charge (Codex's review of #134, A1: it said assigned)."""
+    led = _ledger([500.25], header_z=2)
+    h = header_match(led, np.array([500.25]), np.array([2], np.int16), [0], [0])
+    assert led.assignment()[0] == 1
+    assert h.matches()[0] == 1 and h.charge_agrees[0] and not h.assigned[0]
+    for header_z, mono, want in ((0, np.nan, False), (2, np.nan, False), (0, 500.25, True), (2, 500.25, True)):
+        h = header_match(_ledger([500.25], header_z=header_z, mono=mono), np.array([500.25]),
+                         np.array([2], np.int16), [0], [0])  # fmt: skip
+        assert h.assigned[0] == want, (header_z, mono)
+
+
+def test_an_m_z_of_zero_or_below_names_nothing():
+    """Unknown, without a warning, rather than a ppm of a nonphysical m/z
+    (C1: a query and header at 0 gave 0 with division warnings, both at
+    -600.3 gave 1)."""
+    import warnings
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        for query_mz, header in ((0.0, 0.0), (-600.3, -600.3), (600.3, 0.0), (600.3, -600.3), (-600.3, 600.3)):
+            h, flag = _one(header, query_mz=query_mz)
+            assert flag == -1 and not h.known[0], (query_mz, header)
+
+
+@pytest.mark.parametrize("tolerance", [-1.0, float("nan"), float("inf"), float("-inf")])
+def test_a_tolerance_must_be_finite_and_not_negative(tolerance):
+    """A negative or NaN tolerance called every header another precursor's
+    and an infinite one every header the query's (C2): refused, in the
+    long form and the dense view alike. 0 is a tolerance."""
+    h, _ = _one(_MZ0)
+    with pytest.raises(ValueError, match="tolerance"):
+        h.matches(tolerance)
+    assert h.matches(0.0)[0] == 1
+    from constellation.massspec.sweep.dense import Dense
+
+    known = torch.ones(1, 1, dtype=torch.bool)
+    dense = SimpleNamespace(level=2, header_known=known, header_charge_agrees=known,
+                            header_error_ppm=torch.zeros(1, 1, dtype=torch.float64))  # fmt: skip
+    with pytest.raises(ValueError, match="tolerance"):
+        Dense.header_match(dense, tolerance)
+    assert Dense.header_match(dense, 0.0).item() == 1
+
+
+def test_a_batch_s_cost_is_its_pairs_not_the_run_s(monkeypatch):
+    """Only the pairs' own rows are read: nothing is computed over the
+    whole ledger (B1: ``Ledger.assignment()`` over every scan at each call,
+    0.5 ms a call on 250,000 scans, at every dense view)."""
+
+    def whole(self):
+        raise AssertionError("computed over the whole ledger")
+
+    monkeypatch.setattr(Ledger, "assignment", whole)
+    n = 250_000
+    led = _ledger(np.full(n, _MZ0), header_z=2)
+    h = header_match(led, np.array([_MZ0]), np.array([2], np.int16), np.zeros(3, np.int64), np.array([0, 7, n - 1]))
+    assert (h.matches() == 1).all()
+
+
 def test_a_header_is_read_at_ms2_only():
     with pytest.raises(ValueError, match="MS2"):
         header_match(_ledger([_MZ0], level=1), np.array([_MZ0]), np.array([2], np.int16), [0], [0])
@@ -121,7 +185,8 @@ def _plan(peptides=_PEPTIDES):
 def _scans(plan):
     """An MS1 scan, then per query MS2 scans triggered (1.3 Th windows) on
     each of M0..M+3 with the isolated m/z as header and no charge, one with
-    the instrument's assignment, one assigned another charge, one header
+    the instrument's assignment, one assigned another charge, one with a
+    charge and no monoisotopic m/z (triggered on M+1), one header
     6 ppm and one 15 ppm off, a DIA-like scan (not data-dependent) on M0,
     one of unknown dependency, and one triggered on another peptide's M0
     whose window still holds this one's isotopes."""
@@ -147,6 +212,7 @@ def _scans(plan):
             add(q, mz0 + k * ISOTOPE_MASS_DIFF / z)
         add(q, mz0, z=z, mono=mz0)
         add(q, mz0, z=z + 1, mono=mz0)
+        add(q, mz0 + ISOTOPE_MASS_DIFF / z, z=z)  # a charge and no monoisotopic m/z: the m/z isolated
         add(q, mz0 * (1 + 6e-6))
         add(q, mz0 * (1 + 15e-6))
         add(q, mz0, z=z, dependent=False)
@@ -176,7 +242,7 @@ def _oracle(plan, scans, eligible: set[tuple[int, int]]) -> dict[tuple[int, int]
         k = int(np.argmin(err))
         hz = s.get("precursor_charge") or 0
         flag = int(err[k] <= 10.0 and (hz <= 0 or hz == z))
-        assigned = hz > 0 or s.get("monoisotopic_mz_override") is not None
+        assigned = s.get("monoisotopic_mz_override") is not None  # the m/z compared is it
         out[(q, scan)] = (flag, k, assigned)
     return out
 
