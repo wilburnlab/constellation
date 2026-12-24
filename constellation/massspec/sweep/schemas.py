@@ -33,7 +33,11 @@ from constellation.core.io.schemas import register_schema
 #: its intensity floor and where that came from, its centroider, and the
 #: ranges of a scan acquired over several (a cell between them is not
 #: acquired).
-SWEEP_SCHEMA_VERSION: int = 7
+#: 8 (2026-12-24): the scan ledger carries each scan's header description
+#: (analyzer, activation, collision energy, precursor m/z and charge, the
+#: instrument's monoisotopic m/z), from which a fragmentation mode is keyed
+#: (ladder-evidence plan §1.1).
+SWEEP_SCHEMA_VERSION: int = 8
 
 
 def _meta(name: str) -> dict[bytes, bytes]:
@@ -136,6 +140,22 @@ SWEEP_SCAN_TABLE: pa.Schema = pa.schema(
             pa.list_(pa.struct([pa.field("lower", pa.float64()), pa.field("upper", pa.float64())])),
             nullable=True,
         ),
+        # The scan's header, as scan metadata records it (null where it does
+        # not): the mass analyzer, the primary activation and its collision
+        # energy; the precursor m/z stored (the instrument's monoisotopic
+        # m/z where it assigned one, else the isolation target) and charge;
+        # and the monoisotopic m/z alone, null where the instrument assigned
+        # none (always, for a .dia import). Charge and monoisotopic m/z are
+        # null in every scan of a DIA run, whose windows isolate every
+        # precursor in them, whatever the header says. The isolation bounds
+        # above are the window isolated, with the instrument's isolation
+        # offset applied.
+        pa.field("analyzer", pa.string(), nullable=True),
+        pa.field("activation_type", pa.string(), nullable=True),
+        pa.field("collision_energy", pa.float32(), nullable=True),
+        pa.field("precursor_mz", pa.float64(), nullable=True),
+        pa.field("precursor_charge", pa.int8(), nullable=True),
+        pa.field("monoisotopic_mz_override", pa.float64(), nullable=True),
     ],
     metadata=_meta("SweepScan"),
 )

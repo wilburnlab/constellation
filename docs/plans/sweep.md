@@ -690,6 +690,36 @@ peak's tail or a neighbour's can win (planted runs show it for two peptides that
 fragments). Co-elution (`n_coeluting`, AUC 0.87–0.89) is the strongest single column; combining
 columns is the rescoring step.
 
+## The scan's header in the ledger (2026-12-24, `feat/ladder-scan-description`)
+
+The first item of the ladder-evidence plan (`docs/plans/ladder-evidence.md` §1.1, PR #130). The
+ledger and `SWEEP_SCAN_TABLE` (sweep schemas v8) now carry what scan metadata already held about
+each scan's header: `analyzer`, `activation_type`, `collision_energy`, `precursor_mz`,
+`precursor_charge` and `monoisotopic_mz_override` (`Ledger.monoisotopic_mz`), all nullable. Strings
+are held as codes into sorted vocabularies, as the centroider was (`reduce.encode_strings`, now
+shared by the three).
+
+- `Ledger.fragmentation_modes()` keys each MS2+ scan by (analyzer, activation, collision energy
+  rounded half up): a ladder model is fitted per mode. A scan missing any of the three has none
+  (-1), as does every MS1 scan.
+- `Ledger.one_analyzer(level, where)` refuses a level measured with several analyzers, or where
+  only some scans say which. It is a helper for E's entry point, not a refusal in the sweep, so
+  every sweep that ran before still runs; keying tolerances by analyzer is GE-3.
+- `precursor_mz` is what the bundle stores: the instrument's monoisotopic m/z where it assigned
+  one, otherwise the isolation target. The assignment alone is `monoisotopic_mz`, NaN where none
+  was made, so a flag judged against the instrument's assignment is unknown there, not false. An
+  imported `.dia` records the target and no analyzer, activation or energy: no scan of it has a
+  mode or an assignment.
+- A DIA run (`acquisition_structure.infer_acquisition_structure`, the test the `.dia` export uses)
+  has no precursor charge and no monoisotopic m/z in the ledger, whatever its headers say: a window
+  isolates every precursor in it (PI). A surveyed Orbitrap DIA run records charge 3 on every MS2
+  scan, the method's default charge state (the one it turns NCE into an energy at). The bundle
+  keeps the instrument's values; only the ledger withholds them.
+- The isolation bounds are the window isolated, `target + offset ± width / 2`, with the scan
+  event's width and Thermo's isolation offset (a reader test with a nonzero offset). Two real DIA
+  runs surveyed (an Orbitrap run of 112,632 scans, a Stellar run of 236,340) had every offset 0
+  and every window centred on `precursor_mz`; no run with a nonzero offset was at hand.
+
 ## Still to do
 
 - P7: the two-pass gate is built inside a precursor-major unit (`gate_first`, above); the scan-major

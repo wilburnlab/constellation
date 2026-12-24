@@ -18,10 +18,11 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, NamedTuple, Protocol
 
 import numpy as np
 import pyarrow as pa
+import pyarrow.compute as pc
 
 from constellation.massspec.sweep.evidence import Decision, Evidence
 from constellation.massspec.sweep.queries import Channels, QueryPlan
@@ -43,11 +44,35 @@ from constellation.massspec.sweep.schemas import (
 if TYPE_CHECKING:
     from constellation.massspec.sweep.engine import SweepSettings
 
-__all__ = ["Cells", "Ledger", "Matches", "QueryBatch", "Reducer", "QuerySummaryReducer",
-           "FLOOR_NONE", "FLOOR_RECORDED", "FLOOR_MAP", "gaps_from_windows"]
+__all__ = ["Cells", "FragmentationMode", "Ledger", "Matches", "QueryBatch", "Reducer", "QuerySummaryReducer",
+           "FLOOR_NONE", "FLOOR_RECORDED", "FLOOR_MAP", "encode_strings", "gaps_from_windows"]
 
 #: Where a scan's floor came from (``Ledger.floor_source``).
 FLOOR_NONE, FLOOR_RECORDED, FLOOR_MAP = 0, 1, 2
+
+
+class FragmentationMode(NamedTuple):
+    """How a scan's fragments were made and measured: the mass analyzer, the
+    primary activation and the collision energy rounded to a whole number
+    (half up). A ladder model is fitted per mode (ladder-evidence plan
+    §1.1); the prototype parsed it from the file name."""
+
+    analyzer: str
+    activation: str
+    energy: int
+
+
+def encode_strings(values: pa.Array | pa.ChunkedArray) -> tuple[np.ndarray, tuple[str, ...]]:
+    """A string column as int16 codes into its sorted distinct values (-1
+    for null), the way the ledger holds a scan's centroider, analyzer and
+    activation."""
+    vocabulary = tuple(sorted(v for v in pc.unique(values).to_pylist() if v is not None))
+    codes = pc.index_in(values, value_set=pa.array(vocabulary, pa.string())).fill_null(-1)
+    return np.asarray(codes.to_numpy(zero_copy_only=False), np.int16).reshape(len(values)), vocabulary
+
+
+def _decode(codes: np.ndarray, vocabulary: tuple[str, ...]) -> pa.Array:
+    return pa.array([vocabulary[c] if c >= 0 else None for c in codes.tolist()], pa.string())
 
 
 def gaps_from_windows(windows: list) -> tuple[np.ndarray | None, np.ndarray, np.ndarray]:
@@ -78,7 +103,13 @@ class Ledger:
     scan: np.ndarray  # int64
     level: np.ndarray  # int8
     rt: np.ndarray  # float64
-    lower: np.ndarray  # float64, NaN without bounds
+    #: The isolation bounds (NaN without): for a Thermo scan the window the
+    #: instrument isolated, ``target + offset ± width / 2``, with the scan
+    #: event's width and its isolation offset applied
+    #: (``readers.thermo._scans``); for a ``.dia`` import the file's bounds.
+    #: The 2026-12-24 survey of two real DIA runs (Orbitrap and Stellar)
+    #: found every offset 0 and every window centred on ``precursor_mz``.
+    lower: np.ndarray  # float64
     upper: np.ndarray
     n_points: np.ndarray  # int64
     #: Each scan's total ion current and ion injection time (ms), NaN where
@@ -119,6 +150,30 @@ class Ledger:
     gap_offsets: np.ndarray | None = None
     gap_lower: np.ndarray | None = None
     gap_upper: np.ndarray | None = None
+    #: The scan's description from its header (scan metadata's columns of
+    #: the same names; ladder-evidence plan §1.1). ``analyzer`` and
+    #: ``activation`` are codes into ``analyzers`` / ``activations`` (-1 not
+    #: recorded: MS1 has no activation, a ``.dia`` import neither);
+    #: ``collision_energy`` NaN where not recorded.
+    analyzer: np.ndarray | None = None
+    analyzers: tuple[str, ...] = ()
+    activation: np.ndarray | None = None
+    activations: tuple[str, ...] = ()
+    collision_energy: np.ndarray | None = None
+    #: ``precursor_mz`` is what the bundle stores: the instrument's
+    #: monoisotopic m/z where it assigned one, else the isolation target (a
+    #: ``.dia`` import's is always the target). ``monoisotopic_mz`` is the
+    #: assignment alone (scan metadata's ``monoisotopic_mz_override``), NaN
+    #: where the instrument made none, so anything judged against the
+    #: instrument's assignment is unknown there, not false.
+    #: ``precursor_charge`` is 0 where none is recorded. In a DIA run
+    #: (``acquisition_structure.infer_acquisition_structure``) both are
+    #: withheld: a window isolates every precursor in it, so no scan has a
+    #: precursor charge or a monoisotopic m/z, though an Orbitrap DIA method
+    #: records its default charge state on every MS2 scan.
+    precursor_mz: np.ndarray | None = None
+    precursor_charge: np.ndarray | None = None
+    monoisotopic_mz: np.ndarray | None = None
     #: Built on first use: each level's WindowIndex (eligibility is
     #: decided on it at every call, so it is built once, not regrouped).
     _cache: dict = field(default_factory=dict, compare=False, repr=False)
@@ -140,8 +195,52 @@ class Ledger:
         if self.floor_source is None:
             source = np.where(np.isnan(self.floor), FLOOR_NONE, FLOOR_RECORDED).astype(np.int8)
             object.__setattr__(self, "floor_source", source)
-        if self.centroider is None:
-            object.__setattr__(self, "centroider", np.full(self.scan.size, -1, np.int16))
+        for name in ("centroider", "analyzer", "activation"):
+            if getattr(self, name) is None:
+                object.__setattr__(self, name, np.full(self.scan.size, -1, np.int16))
+        for name in ("collision_energy", "precursor_mz", "monoisotopic_mz"):
+            if getattr(self, name) is None:
+                object.__setattr__(self, name, np.full(self.scan.size, np.nan))
+        if self.precursor_charge is None:
+            object.__setattr__(self, "precursor_charge", np.zeros(self.scan.size, np.int8))
+
+    def fragmentation_modes(self) -> tuple[np.ndarray, tuple[FragmentationMode, ...]]:
+        """Each scan's :class:`FragmentationMode` as an int32 code into the
+        sorted modes returned with it: -1 for an MS1 scan and for one whose
+        analyzer, activation or collision energy is not recorded (a ``.dia``
+        import records none of them)."""
+        found = self._cache.get("modes")
+        if found is not None:
+            return found
+        known = (self.level >= 2) & (self.analyzer >= 0) & (self.activation >= 0) & np.isfinite(self.collision_energy)
+        energy = np.floor(np.where(known, self.collision_energy, 0.0) + 0.5).astype(np.int64)
+        modes = sorted({FragmentationMode(self.analyzers[a], self.activations[c], int(e))
+                        for a, c, e in zip(self.analyzer[known], self.activation[known], energy[known], strict=True)})  # fmt: skip
+        index = {m: i for i, m in enumerate(modes)}
+        codes = np.full(self.n, -1, np.int32)
+        rows = np.flatnonzero(known)
+        codes[rows] = [index[FragmentationMode(self.analyzers[self.analyzer[r]], self.activations[self.activation[r]],
+                                               int(energy[r]))] for r in rows]  # fmt: skip
+        found = (codes, tuple(modes))
+        self._cache["modes"] = found
+        return found
+
+    def one_analyzer(self, level: int, where: str) -> str | None:
+        """The one mass analyzer of the scans read at ``level``, None when
+        none records one. A run that measures a level with several analyzers
+        (an ion trap and an Orbitrap) is refused: a tolerance, and a ladder
+        model, belong to one analyzer, and keying them by analyzer waits on
+        the global-extraction plan's GE-3. So is a run where only some
+        scans say which analyzer they used."""
+        at = (self.level == level) & self.read
+        codes = np.unique(self.analyzer[at])
+        named = [self.analyzers[c] for c in codes if c >= 0]
+        if len(named) > 1:
+            raise ValueError(f"{where}: MS{level} was measured with several analyzers ({', '.join(named)}); "
+                             f"split the run by analyzer first.")  # fmt: skip
+        if named and codes[0] < 0:
+            raise ValueError(f"{where}: some MS{level} scans record their analyzer ({named[0]}) and some do not.")
+        return named[0] if named else None
 
     @property
     def range_known(self) -> np.ndarray:
@@ -259,10 +358,15 @@ class Ledger:
                 "iit_imputed": pa.array(self.iit_imputed.astype(bool)),
                 "intensity_floor": pa.array(self.floor, mask=np.isnan(self.floor)),
                 "floor_source": pa.array(self.floor_source.astype(np.int8)),
-                "centroider": pa.array(
-                    [self.centroiders[c] if c >= 0 else None for c in self.centroider.tolist()], pa.string()
-                ),
+                "centroider": _decode(self.centroider, self.centroiders),
                 "scan_windows": self._windows_column(),
+                "analyzer": _decode(self.analyzer, self.analyzers),
+                "activation_type": _decode(self.activation, self.activations),
+                "collision_energy": pa.array(self.collision_energy.astype(np.float32),
+                                             mask=np.isnan(self.collision_energy)),
+                "precursor_mz": pa.array(self.precursor_mz, mask=np.isnan(self.precursor_mz)),
+                "precursor_charge": pa.array(self.precursor_charge.astype(np.int8), mask=self.precursor_charge <= 0),
+                "monoisotopic_mz_override": pa.array(self.monoisotopic_mz, mask=np.isnan(self.monoisotopic_mz)),
             },
             schema=SWEEP_SCAN_TABLE,
         )
