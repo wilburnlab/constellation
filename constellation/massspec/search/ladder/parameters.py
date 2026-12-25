@@ -9,6 +9,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import math
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -24,7 +25,7 @@ from constellation.massspec.search.ladder.model import (
 )
 from constellation.massspec.search.ladder.schemas import LADDER_PARAMETER_TABLE
 
-__all__ = ["ParameterSet", "mode_key", "ALL_FOLDS"]
+__all__ = ["ParameterSet", "mode_key", "ALL_FOLDS", "check_fold"]
 
 #: The fold of parameters fitted on every fold, which score any pair.
 ALL_FOLDS = -1
@@ -34,6 +35,35 @@ _META_KEY = b"x.massspec.ladder.parameters"
 #: that lost a group, an array (``lam`` is optional, so its loss passed) or a
 #: value is refused, not read as another set.
 _DIGEST_KEY = b"x.massspec.ladder.parameters.digest"
+#: The set's whole key (:meth:`ParameterSet.key`), over its rows and its
+#: description (Codex's second re-review of PR A, G: the rows digest missed
+#: a description edited, a window of 20 read as 5, or fallbacks or offsets
+#: dropped).
+_KEY_KEY = b"x.massspec.ladder.parameters.key"
+#: The largest fold (the parameter table stores folds as int8).
+MAX_FOLD = 127
+
+
+def check_fold(value, what: str = "fold") -> int:
+    """A fold, exactly: an integer (not a bool, not a float however near
+    one), ``ALL_FOLDS`` (-1) or 0..:data:`MAX_FOLD` (Codex's second
+    re-review of PR A, E: 1.5 and True were read as fold 1, -1.1 as pooled,
+    and 128 failed only when written)."""
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)):
+        raise ValueError(f"{what} must be an integer (ALL_FOLDS = {ALL_FOLDS}, or 0..{MAX_FOLD}), not {value!r}")
+    v = int(value)
+    if v != ALL_FOLDS and not 0 <= v <= MAX_FOLD:
+        raise ValueError(f"{what} {v}: a fold is 0..{MAX_FOLD}, or ALL_FOLDS ({ALL_FOLDS}) for pooled parameters")
+    return v
+
+
+def _offset(x) -> float:
+    """A run offset (ppm): finite, and 0 without a sign (Codex's second
+    re-review of PR A, G and K)."""
+    v = float(x)
+    if not math.isfinite(v):
+        raise ValueError(f"a run offset must be finite, not {x!r}")
+    return v + 0.0
 
 
 def mode_key(mode) -> str:
@@ -65,9 +95,15 @@ class ParameterSet:
         # The set's own copies (Codex's re-review of PR A, #6): a caller's
         # dict changed after construction would change what scores under the
         # key already taken. Each LadderParameters holds read-only arrays.
-        object.__setattr__(self, "params", {(str(m), int(f)): p for (m, f), p in dict(self.params).items()})
+        params = {}
+        for (m, f), p in dict(self.params).items():
+            key = (str(m), check_fold(f, f"the fold of mode {m!r}"))
+            if key in params:
+                raise ValueError(f"({m}, fold {key[1]}) is given twice")
+            params[key] = p
+        object.__setattr__(self, "params", params)
         object.__setattr__(self, "fallbacks", {str(k): str(v) for k, v in dict(self.fallbacks).items()})
-        object.__setattr__(self, "run_offsets", {str(r): {str(a): float(x) for a, x in dict(v).items()}
+        object.__setattr__(self, "run_offsets", {str(r): {str(a): _offset(x) for a, x in dict(v).items()}
                                                  for r, v in dict(self.run_offsets).items()})  # fmt: skip
         object.__setattr__(self, "meta", copy.deepcopy(dict(self.meta)))
         if not self.params:
@@ -75,8 +111,6 @@ class ParameterSet:
         for (m, f), p in self.params.items():
             if not isinstance(p, LadderParameters):
                 raise TypeError(f"({m}, fold {f}): parameters must be LadderParameters")
-            if f != ALL_FOLDS and f < 0:
-                raise ValueError(f"({m}, fold {f}): a fold is >= 0, or ALL_FOLDS ({ALL_FOLDS}) for pooled parameters")
         windows = {p.window_ppm for p in self.params.values()}
         gs = {p.g for p in self.params.values()}
         objectives = {p.objective for p in self.params.values()}
@@ -113,9 +147,7 @@ class ParameterSet:
         ``ALL_FOLDS`` (deployment), and then only pooled ones. Raises for a
         mode with none in the fold."""
         mode = "*" if mode is None else str(mode)
-        fold = int(fold)
-        if fold != ALL_FOLDS and fold < 0:
-            raise ValueError(f"fold {fold}: a fold is >= 0, or ALL_FOLDS ({ALL_FOLDS}) for pooled parameters")
+        fold = check_fold(fold)
         chain = [mode, self.fallbacks.get(mode), self.fallbacks.get("*") if mode != "*" else None]
         seen = []
         for to in chain:
@@ -176,6 +208,7 @@ class ParameterSet:
         meta = dict(t.schema.metadata or {})
         meta[_META_KEY] = json.dumps(self.describe(), default=str, sort_keys=True).encode()
         meta[_DIGEST_KEY] = _rows_digest(t).encode()
+        meta[_KEY_KEY] = self.key().encode()
         return t.replace_schema_metadata(meta)
 
     def _rows(self) -> pa.Table:
@@ -212,7 +245,9 @@ class ParameterSet:
         as this one); a row given twice, an array with an index missing or
         one it has no name for; groups other than those the description
         names (a group removed whole was read as a fallback's); and rows
-        whose digest is not the one written (an optional array lost)."""
+        whose digest is not the one written (an optional array lost); and a
+        set whose whole key is not the one written (its second re-review, G:
+        a window, a fallback or a run offset edited in the description)."""
         meta = table.schema.metadata or {}
         raw = meta.get(_META_KEY)
         if raw is None:
@@ -276,6 +311,12 @@ class ParameterSet:
         if _rows_digest(out._rows()).encode() != want:
             raise ValueError("the table's rows are not the ones written (their digest differs): a group, an array "
                              "or a value was lost or changed")  # fmt: skip
+        key = meta.get(_KEY_KEY)
+        if key is None:
+            raise ValueError("a ladder parameter table without its key cannot be checked whole")
+        if out.key().encode() != key:
+            raise ValueError("the table's parameters are not the ones written (their key differs): its description "
+                             "(a window, the fallbacks, the run offsets, the provenance) was changed")  # fmt: skip
         return out
 
     def save(self, path) -> None:

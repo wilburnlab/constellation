@@ -392,7 +392,11 @@ def _expected_e(scan: dict, seq: str, z: int, params: LadderParameters, mu_run: 
         j = cand[np.lexsort((mz[cand], np.abs(x[cand] - mu_run)))[0]]
         e = x[j] - mu_run
         sh = theo[k] + SHIFTS * SPACING / fz[k]
-        hit = np.array([bool(np.any(np.abs((mz[measured] - s) / s * 1e6) <= 20.0)) for s in sh])
+        # A position s is hit by a point in [s − h, s + h], h = 20·s·1e-6,
+        # the sweep's m/z interval (the pilot's |ppm| ≤ 20 can differ at
+        # its last bit: Codex's second re-review of PR A, M).
+        hit = np.array([bool(np.any((mz[measured] >= s - 20.0 * s * 1e-6) & (mz[measured] <= s + 20.0 * s * 1e-6)))
+                        for s in sh])  # fmt: skip
         inside = (sh >= lo) & (sh <= hi)
         hits = int((hit & inside).sum()) if production else int(hit.sum())
         total += float(_proto_llr(np.array([inten[j]]), np.array([pct[j]]), np.array([hits]), np.array([e]),

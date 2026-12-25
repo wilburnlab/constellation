@@ -30,7 +30,7 @@ import numpy as np
 import pyarrow as pa
 
 from constellation.massspec.search.ladder.model import ion_classes, ion_llr, supply_bins
-from constellation.massspec.search.ladder.parameters import ParameterSet
+from constellation.massspec.search.ladder.parameters import ParameterSet, check_fold
 
 __all__ = ["replay_pilot", "pilot_terminal"]
 
@@ -98,7 +98,14 @@ def replay_pilot(pairs: pa.Table, ions: pa.Table, parameters: ParameterSet) -> n
     # as one (Codex's review of PR A, M1: ``str(None)`` was grouped and then
     # compared with None, and its pairs scored 0).
     mode = np.asarray(["*" if m is None else str(m) for m in pairs.column("mode").to_pylist()], dtype=object)[g]
+    # A fold exactly (Codex's second re-review of PR A, E: a float fold of
+    # 0.99 was truncated to fold 0).
+    if not pa.types.is_integer(pairs.schema.field("fold").type) or pairs.column("fold").null_count:
+        raise ValueError(f"the pairs' fold must be an integer column without nulls, not "
+                         f"{pairs.schema.field('fold').type}")  # fmt: skip
     fold = _np(pairs, "fold", np.int64)[g]
+    for f in np.unique(fold).tolist():
+        check_fold(f, "a pair's fold")
     inten = _np(ions, "inten", np.float32)
     pct = _np(ions, "pct", np.float32)
     h = _np(ions, "shift_hits", np.int64)

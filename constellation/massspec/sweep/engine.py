@@ -963,6 +963,17 @@ def _group_shadows(block, rows, channel_mz, charge, channel_query, ordinal, m, e
     first (132 MB for 2,000 such queries over one window). The (query, scan)
     pairs are built a budget of them at a time too. Each cell is matched in
     its own scan alone (:func:`_shadow_rows`)."""
+    # The group's measured points, made once for every chunk of its cells
+    # (Codex's second re-review of PR A, C: made per chunk, a growing group
+    # was compacted once per budget of cells, quadratic in its scans).
+    points = None
+
+    def group_points():
+        nonlocal points
+        if points is None:
+            points = _shadow_points(block, rows, shadowed)
+        return points
+
     if shadowed.cells == "matched":
         if m is None or m.n == 0:
             return Shadows.empty()
@@ -973,7 +984,7 @@ def _group_shadows(block, rows, channel_mz, charge, channel_query, ordinal, m, e
             keep = np.r_[True, (cell_row[1:] != cell_row[:-1]) | (cell_channel[1:] != cell_channel[:-1])]
             cell_row, cell_channel = cell_row[keep], cell_channel[keep]
         return _shadow_rows(block, rows, channel_mz, charge, channel_query, ordinal, cell_row, cell_channel,
-                            shadowed, level, kw)  # fmt: skip
+                            shadowed, level, kw, points=group_points())  # fmt: skip
     if channel_query.size == 0 or rows.size == 0:
         return Shadows.empty()
     # The group's queries, each with its channels together.
@@ -996,7 +1007,7 @@ def _group_shadows(block, rows, channel_mz, charge, channel_query, ordinal, m, e
             n = n_ch[q]
             out.append(_shadow_rows(block, rows, channel_mz, charge, channel_query, ordinal,
                                     np.repeat(pair_row[at:stop], n), ragged_arange(start[q], n), shadowed, level,
-                                    kw))  # fmt: skip
+                                    kw, points=group_points()))  # fmt: skip
             done, at = int(ends[stop - 1]), stop
 
     fixed = np.zeros(queries.size, bool) if assigned is None else assigned[queries] >= 0
@@ -1042,8 +1053,21 @@ def _shadow_budget(shadowed: ShadowSettings, kw) -> int:
 _SHADOW_ARRAYS = 8
 
 
+def _shadow_points(block, rows, shadowed: ShadowSettings) -> tuple:
+    """The points a group's shadows are looked for among: its scans' points
+    (m/z, intensity, offsets, rows), under ``measured`` without those of no
+    measured intensity (``shadows.measured_points``, the rows then
+    renumbered 0.. in ``rows``' order)."""
+    from constellation.massspec.sweep.shadows import measured_points
+
+    points = (block.mz, block.intensity, block.offsets, rows)
+    if shadowed.measured:
+        points = measured_points(block.mz, block.intensity, block.offsets, rows) or points
+    return points
+
+
 def _shadow_rows(block, rows, channel_mz, charge, channel_query, ordinal, cell_row, cell_channel,
-                 shadowed: ShadowSettings, level: int, kw) -> Shadows:  # fmt: skip
+                 shadowed: ShadowSettings, level: int, kw, *, points: tuple | None = None) -> Shadows:  # fmt: skip
     """The shadows of the cells (``cell_row``, ``cell_channel``) that have
     any, a bounded chunk of them at a time, each cell's positions matched in
     its own scan alone (``shadows.shadow_cells``). A cell whose channel its
@@ -1054,17 +1078,15 @@ def _shadow_rows(block, rows, channel_mz, charge, channel_query, ordinal, cell_r
     (``exposed_hits``: a hit at a position not acquired, from a point within
     the tolerance of it but inside the range, is in the pilot's ``count``
     and not in a rate over ``exposed``; Codex's third review of §1.5 found
-    40 hits over 39 exposed)."""
-    from constellation.massspec.sweep.shadows import exposure, measured_points
+    40 hits over 39 exposed). ``points`` are the group's
+    (:func:`_shadow_points`), made once by the caller for all its calls."""
+    from constellation.massspec.sweep.shadows import exposure
 
     budget = _shadow_budget(shadowed, kw)
     ledger = getattr(block, "ledger", None)
     ledger_rows = getattr(block, "ledger_rows", None)
-    # Points of no measured intensity are no hit under ``measured``: dropped
-    # from the group's scans once, not per chunk of cells.
-    points = (block.mz, block.intensity, block.offsets, rows)
-    if shadowed.measured:
-        points = measured_points(block.mz, block.intensity, block.offsets, rows) or points
+    if points is None:
+        points = _shadow_points(block, rows, shadowed)
     out = []
     for a in range(0, cell_row.size, budget):
         cr, cc = cell_row[a : a + budget], cell_channel[a : a + budget]
