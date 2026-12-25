@@ -6,10 +6,15 @@ production scoring evaluates, streamed over the ion rows of a fitting sweep.
 - ``ions``: :data:`LADDER_ION_TABLE` rows written by ``LadderIonReducer``
   (every candidate within ±R, one row per empty in-range cell, a chance
   count on every cell), as Parquet files or directories, in any partition.
-  A stamp ``ladder_ion_rows`` wrote must agree with the settings (R, W, the
-  supply covariate).
-- ``pairs``: the caller's membership: ``acquisition_id``, ``query``, ``scan``
-  and ``role``, ``train`` or ``null``.
+  Every file must carry the complete stamp ``ladder_ion_rows`` writes,
+  agreeing with the settings (R, W, the supply covariate), unless the fit
+  is told its rows are ``unverified`` (recorded). An explicit file is
+  always read; a directory gives every file below it but those of a fit's
+  own working directory.
+- ``pairs``: the caller's membership: ``acquisition_id``, ``query``, ``scan``,
+  ``target_id`` and ``role``, ``train`` or ``null``. A pair whose ion rows are
+  of another target is refused (the membership was made for another
+  extraction).
 - ``runs``: per acquisition, its ``group`` (the key folds are drawn from,
   e.g. a pool), its ``source`` (``Ledger.source``, which keys its offset at
   scoring) and its MS2 ``analyzer``; (source, analyzer) names one run.
@@ -28,7 +33,8 @@ that cells of two queries, or two cells of one query, of the same scan hold
 is an anchor of none of them: those cells are left out of the calibration
 (§3.2: anchors are points, not candidates).
 
-**Stage 1, calibration** (per training fold). Each training cell with n ≥ 1
+**Stage 1, calibration** (per training fold, in a layout of that fold's own
+modes; each run's μ solved over its own). Each training cell with n ≥ 1
 candidates is a group with likelihood, relative to all background,
 (1 − λ_c) + (λ_c/n) Σ_j A_j / B_j, where A_j is the Gaussian of x_j − μ_run
 with width σ_b(I_j) normalized on the candidate window ±R, times f_R(r_j),
@@ -38,7 +44,9 @@ each intensity bin's σ_b, then f_R (Dirichlet(2) prior); f_N is the null
 cells' candidates'. The objective, priors included, cannot fall (an error
 under ``strict``, otherwise a warning). A run whose posterior anchor mass
 Σw at the end is below ``min_anchors`` is weak: no offset, scored with
-μ_run = 0, and selected at μ_run = 0 below. A strong run at |μ_run| = R − W
+μ_run = 0, and selected at μ_run = 0 below; its fold is then calibrated
+again from the start with its weak runs held at μ_run = 0, since a freely
+centred weak run tells the widths nothing. A strong run at |μ_run| = R − W
 is an error.
 
 **Stage 2, selection and chance** (per training fold). With the offsets
@@ -57,24 +65,30 @@ Dirichlet(2) prior, π by the prototype's hierarchy on per class × supply
 counts (``fit_pilot._fit_pi``'s arithmetic, with unsupported effects
 pooled and the supply effects centred). The hierarchy is not an exact
 M-step, so it is a proposal: a π that lowers the penalized objective is
-refused and the step keeps the old π with the new σ and f_R, an exact
-conditional M-step (generalized EM). The objective cannot fall.
+refused, and π takes instead the exact conditional M-step of its binomial
+Q from the old π (generalized EM), kept if it raises the objective. The
+objective cannot fall; a fit whose only change was a refused proposal,
+away from a stationary point, has stalled, not converged.
 
 **Plan.** A (mode, scoring fold) is scored by its own fit if it had
 ``min_train_pairs`` training pairs and a chance model; else by the
 reference mode's of the same fold (an entry of its own, noted); else it is
-skipped. A scoring fold nothing can score is refused.
+skipped. A scoring fold nothing can score is refused. ``meta["plan"]``
+says which, for every (mode, scoring fold).
 
 **Held-out offsets.** Each run's μ_run for scoring is solved over its own
 training cells with the calibration of the parameters that score its fold
-(trained on the other fold) frozen, from the mode of its own raw errors:
-nothing of another run of its fold enters. :func:`fit_offsets` runs the same
-solve for runs the fit never saw.
+(trained on the other fold) frozen, from the mode of its own raw errors, in
+a layout of its own modes: nothing of another run in the call enters.
+:func:`fit_offsets` runs the same solve for runs the fit never saw, and a
+run keeps its identity (acquisition, source, analyzer, group) across calls.
 
-**Streaming.** One pass writes the working set (bounded by a source batch);
-each calibration iteration reads its fold's run files; selection reads every
-run once and keeps the training hits (misses as counts); every EM iteration
-reads the hits once or twice; a held-out offset reads its run once.
+**Streaming.** One pass writes the working set (bounded by a source batch,
+the membership sliced by acquisition); the second holds one run's rows; each
+calibration iteration reads its fold's run files; selection reads every run
+once and keeps the training hits (misses as counts); every EM iteration
+reads the hit files of the fits still iterating; a held-out offset reads its
+run once.
 """
 
 from __future__ import annotations
@@ -111,7 +125,7 @@ from constellation.massspec.search.ladder.model import (
 )
 from constellation.massspec.search.ladder.parameters import ParameterSet
 
-__all__ = ["FitSettings", "LadderFit", "fold_of", "fit_ladder", "fit_offsets", "ladder_p0"]
+__all__ = ["FitSettings", "LadderFit", "fold_of", "fit_ladder", "fit_offsets", "ladder_p0", "run_fold"]
 
 _NI = INT_EDGES.size + 1
 _NH = N_SHIFTS + 1
@@ -214,25 +228,58 @@ class _Problems:
 
 # ── inputs ─────────────────────────────────────────────────────────────
 
-_IN_COLS = ["acquisition_id", "query", "scan", "mode", "channel", "ion_class", "g_bin", "point_index",
+_IN_COLS = ["acquisition_id", "query", "target_id", "scan", "mode", "channel", "ion_class", "g_bin", "point_index",
             "error_raw", "intensity", "percentile", "chance_count"]  # fmt: skip
+#: Columns every row must have (an empty cell has no point, error, intensity or percentile).
+_NOT_NULL = ("acquisition_id", "query", "target_id", "scan", "mode", "channel", "ion_class", "g_bin")
+_INTEGER = ("acquisition_id", "query", "target_id", "scan", "channel", "ion_class", "g_bin", "point_index",
+            "chance_count")  # fmt: skip
+#: The marker a fit's working directory carries: discovery never reads below it.
+_MARKER = ".constellation-ladder-work"
 
 
-def _sources(ions, exclude: Path) -> list[Path]:
+def _generated(path: Path, stop: Path | None = None) -> bool:
+    """Whether ``path`` lies in a fit's working directory (one holding
+    :data:`_MARKER`), looking no higher than ``stop``."""
+    for d in path.parents:
+        if (d / _MARKER).exists():
+            return True
+        if stop is not None and d == stop:
+            break
+    return False
+
+
+def _sources(ions) -> list[Path]:
+    """The input files. An explicit file is always read (one inside a fit's
+    working directory is refused); a directory gives every Parquet file below
+    it but those in a fit's working directory, and must give one."""
     paths = [ions] if isinstance(ions, (str, Path)) else list(ions)
-    ex = exclude.resolve()
     out = []
     for p in map(Path, paths):
-        found = sorted(p.rglob("*.parquet")) if p.is_dir() else [p]
-        out += [f for f in found if not f.resolve().is_relative_to(ex)]
-    if not out:
-        raise ValueError("no ion rows to fit")
+        p = p.resolve()
+        if p.is_dir():
+            if (p / _MARKER).exists() or _generated(p):
+                raise ValueError(f"{p} is a fit's working directory, not ion rows")
+            found = [f for f in sorted(p.rglob("*.parquet")) if not _generated(f, stop=p)]
+            if not found:
+                raise ValueError(f"no ion rows in {p}")
+            out += found
+        elif p.is_file():
+            if _generated(p):
+                raise ValueError(f"{p} is a fit's working file, not ion rows")
+            out.append(p)
+        else:
+            raise ValueError(f"no such ion rows: {p}")
     return out
 
 
-def _stamps(sources: list[Path], s: FitSettings) -> tuple[list[str], int]:
-    """The ladder stamps of the inputs (their keys), each checked against
-    the settings; and the count of unstamped files."""
+_STAMP_FIELDS = (("raw_ppm", ()), ("window_ppm", ("context",)), ("g", ("context",)))
+
+
+def _stamps(sources: list[Path], s: FitSettings, unverified: bool) -> tuple[list[str], int]:
+    """The ladder stamps of the inputs (their keys), each complete and
+    checked against the settings; and the count of unstamped files, which
+    only ``unverified`` admits."""
     keys: set[str] = set()
     unstamped = 0
     for src in sources:
@@ -241,29 +288,46 @@ def _stamps(sources: list[Path], s: FitSettings) -> tuple[list[str], int]:
         if missing:
             hint = " (LADDER_ION_TABLE v1 rows have no mode: extract them again)" if "mode" in missing else ""
             raise ValueError(f"{src}: ion rows without {sorted(missing)}{hint}")
+        for name in _INTEGER:
+            if not pa.types.is_integer(schema.field(name).type):
+                raise ValueError(f"{src}: {name} is {schema.field(name).type}, not an integer")
+        if not (pa.types.is_string(schema.field("mode").type) or pa.types.is_large_string(schema.field("mode").type)):
+            raise ValueError(f"{src}: mode is {schema.field('mode').type}, not a string")
         raw = (schema.metadata or {}).get(_STAMP)
         if raw is None:
+            if not unverified:
+                raise ValueError(f"{src} has no ladder stamp: ion rows of ladder_ion_rows carry one (pass "
+                                 "unverified=True to fit rows of another origin, recorded as such)")  # fmt: skip
             unstamped += 1
             continue
         rec = json.loads(raw)
-        ctx = rec.get("context") or {}
-        for name, got, want in (("raw_ppm", rec.get("raw_ppm"), s.raw_ppm),
-                                ("window_ppm", ctx.get("window_ppm"), s.window_ppm),
-                                ("supply", ctx.get("g"), s.supply)):  # fmt: skip
-            same = got == want if isinstance(want, str) else got is not None and math.isclose(float(got), float(want))
-            if got is not None and not same:
-                raise ValueError(f"{src} was extracted with {name} = {got!r}; the fit asks {want!r}")
-        keys.add((schema.metadata or {}).get(_STAMP_KEY, b"").decode())
+        got = {}
+        for name, path in _STAMP_FIELDS:
+            d = rec
+            for k in path:
+                d = d.get(k) if isinstance(d, dict) else None
+            got[name] = d.get(name) if isinstance(d, dict) else None
+        absent = [n for n, v in got.items() if v is None]
+        if absent or _STAMP_KEY not in (schema.metadata or {}):
+            raise ValueError(f"{src}: its ladder stamp lacks {absent or ['its key']}: extract the rows again")
+        for name, want in (("raw_ppm", s.raw_ppm), ("window_ppm", s.window_ppm), ("g", s.supply)):
+            v = got[name]
+            same = v == want if isinstance(want, str) else math.isclose(float(v), float(want))
+            if not same:
+                label = "supply" if name == "g" else name
+                raise ValueError(f"{src} was extracted with {label} = {v!r}; the fit asks {want!r}")
+        keys.add(schema.metadata[_STAMP_KEY].decode())
     return sorted(keys), unstamped
 
 
 def _membership(pairs: pa.Table) -> pa.Table:
-    """The pairs as (acquisition_id, query, scan, role code: 0 train, 1
-    null), one row per pair; a pair named twice with one role is one row,
-    with two roles an error."""
-    need = {"acquisition_id", "query", "scan", "role"}
+    """The pairs as (acquisition_id, query, scan, target_id, role code: 0
+    train, 1 null), one row per pair; a pair named twice with one role and
+    one target is one row, else an error. ``target_id`` binds a pair to the
+    target its query was compiled from: the fit refuses ion rows of another."""
+    need = {"acquisition_id", "query", "scan", "target_id", "role"}
     if need - set(pairs.column_names):
-        raise ValueError(f"the pairs table needs {sorted(need)}")
+        raise ValueError(f"the pairs table needs {sorted(need)}; missing {sorted(need - set(pairs.column_names))}")
     for name in need:
         if pairs.column(name).null_count:
             raise ValueError(f"the pairs table's {name} has nulls")
@@ -275,22 +339,28 @@ def _membership(pairs: pa.Table) -> pa.Table:
         "acquisition_id": pc.cast(pairs.column("acquisition_id"), pa.int64()),
         "query": pc.cast(pairs.column("query"), pa.int64()),
         "scan": pc.cast(pairs.column("scan"), pa.int64()),
+        "_target": pc.cast(pairs.column("target_id"), pa.int64()),
         "_role": pc.cast(pc.equal(role, "null"), pa.int8()),
     })  # fmt: skip
-    g = t.group_by(["acquisition_id", "query", "scan"]).aggregate([("_role", "min"), ("_role", "max")])
+    g = t.group_by(["acquisition_id", "query", "scan"]).aggregate(
+        [("_role", "min"), ("_role", "max"), ("_target", "min"), ("_target", "max")])
     conflict = pc.not_equal(g.column("_role_min"), g.column("_role_max"))
     if pc.any(conflict).as_py():
         k = g.filter(conflict).slice(0, 1).to_pylist()[0]
         raise ValueError(f"pair {(k['acquisition_id'], k['query'], k['scan'])} is both a training and a null pair")
+    conflict = pc.not_equal(g.column("_target_min"), g.column("_target_max"))
+    if pc.any(conflict).as_py():
+        k = g.filter(conflict).slice(0, 1).to_pylist()[0]
+        raise ValueError(f"pair {(k['acquisition_id'], k['query'], k['scan'])} names two targets")
     out = pa.table({"acquisition_id": g.column("acquisition_id"), "query": g.column("query"),
-                    "scan": g.column("scan"), "_role": g.column("_role_min")})  # fmt: skip
+                    "scan": g.column("scan"), "_target": g.column("_target_min"), "_role": g.column("_role_min")})  # fmt: skip
     return out.sort_by([("acquisition_id", "ascending"), ("query", "ascending"), ("scan", "ascending")])
 
 
 def _membership_digest(member: pa.Table) -> str:
     """BLAKE2b of the deduplicated, sorted membership."""
     d = hashlib.blake2b(digest_size=16)
-    for name in ("acquisition_id", "query", "scan", "_role"):
+    for name in ("acquisition_id", "query", "scan", "_target", "_role"):
         d.update(member.column(name).to_numpy().tobytes())
     return d.hexdigest()
 
@@ -354,26 +424,57 @@ class _Data:
         return 2 * len(self.modes)
 
 
+class _MemberIndex:
+    """The membership split once by acquisition (it is sorted by it): the
+    pairs of a batch's acquisitions are sliced, not filtered from all."""
+
+    def __init__(self, member: pa.Table):
+        self.member = member
+        acq = member.column("acquisition_id").to_numpy()
+        self.keys, self.start = np.unique(acq, return_index=True)
+        self.stop = np.r_[self.start[1:], acq.size]
+
+    def of(self, acq: np.ndarray) -> pa.Table | None:
+        at = np.searchsorted(self.keys, acq)
+        ok = (at < self.keys.size) & (self.keys[np.minimum(at, max(self.keys.size - 1, 0))] == acq)
+        parts = [self.member.slice(int(self.start[i]), int(self.stop[i] - self.start[i])) for i in at[ok]]
+        return pa.concat_tables(parts) if parts else None
+
+
 def _project(sources, member: pa.Table, runs: _Runs, s: FitSettings, work: Path, n_g: int) -> _Data:
     """Write the working set (module docstring): pass 1 splits the training
-    and null rows by run, pass 2 makes each run's file in canonical order."""
+    and null rows by run, pass 2 makes each run's file in canonical order.
+    Memory: a source batch in pass 1; one run's rows in pass 2 (§3.9 F17)."""
     stage = work / "stage"
     n_run = runs.acq.size
     names: set = set()
     keys = ["acquisition_id", "query", "scan"]
+    index = _MemberIndex(member)
     for i, src in enumerate(sources):
         for j, batch in enumerate(pq.ParquetFile(src).iter_batches(batch_size=1 << 20, columns=_IN_COLS)):
             t = pa.Table.from_batches([batch])
             if t.num_rows == 0:
                 continue
-            for k in keys:
+            for k in keys + ["target_id"]:
                 t = t.set_column(t.schema.get_field_index(k), k, pc.cast(t.column(k), pa.int64()))
-            m = member.filter(pc.is_in(member.column("acquisition_id"), value_set=pc.unique(t.column(keys[0]))))
-            if m.num_rows == 0:
+            m = index.of(pc.unique(t.column(keys[0])).to_numpy())
+            if m is None:
                 continue
             t = t.join(m, keys=keys, join_type="inner")
             if t.num_rows == 0:
                 continue
+            for name in _NOT_NULL:
+                if t.column(name).null_count:
+                    raise ValueError(f"{src}: a row of a training or null pair has no {name}")
+            if pc.any(pc.equal(t.column("mode"), "")).as_py():
+                raise ValueError(f"{src}: a row's mode is empty: the fit is keyed by mode")
+            wrong = pc.not_equal(t.column("target_id"), t.column("_target"))
+            if pc.any(wrong).as_py():
+                k = t.filter(wrong).slice(0, 1).to_pylist()[0]
+                raise ValueError(f"pair {(k['acquisition_id'], k['query'], k['scan'])} names target {k['_target']}, "
+                                 f"but its ion rows are of target {k['target_id']}: the membership was made for "
+                                 "another extraction")  # fmt: skip
+            t = t.drop_columns(["_target", "target_id"])
             run = runs.index(t.column("acquisition_id").to_numpy())
             names |= set(pc.unique(t.column("mode")).to_pylist())
             order = np.argsort(run, kind="stable")
@@ -386,8 +487,6 @@ def _project(sources, member: pa.Table, runs: _Runs, s: FitSettings, work: Path,
                 pq.write_table(t.slice(int(a), int(b - a)), d / f"{i:05d}-{j:05d}.parquet")
     if not names:
         raise ValueError("none of the ion rows belong to a training or null pair")
-    if None in names:
-        raise ValueError("ion rows of scans with no fragmentation mode: the fit is keyed by mode")
     modes = sorted(names)
     mode_names = pa.array(modes, pa.string())
     n_fit = 2 * len(modes)
@@ -401,22 +500,36 @@ def _project(sources, member: pa.Table, runs: _Runs, s: FitSettings, work: Path,
         d = stage / f"{r:06d}"
         if not d.exists():
             continue
-        t = pa.concat_tables([pq.read_table(p) for p in sorted(d.glob("*.parquet"))], promote_options="permissive")
-        shutil.rmtree(d)
         acq = int(runs.acq[r])
-        if t.column("chance_count").null_count:
-            raise ValueError("a cell has no chance count: fit from a sweep with MS2 shadows on every cell "
-                             "(cells='eligible')")  # fmt: skip
-        q = t.column("query").to_numpy()
-        sc = t.column("scan").to_numpy()
-        ch = t.column("channel").to_numpy().astype(np.int64)
-        has = ~t.column("point_index").is_null().to_numpy(zero_copy_only=False)
-        pt = pc.fill_null(t.column("point_index"), -1).to_numpy().astype(np.int64)
+        # One run's rows as NumPy columns; the Arrow pieces are dropped as
+        # they are read.
+        cols: dict[str, list] = {k: [] for k in ("query", "scan", "channel", "point_index", "has", "_role",
+                                                 "ion_class", "g_bin", "chance_count", "mode", "error_raw",
+                                                 "intensity", "percentile")}  # fmt: skip
+        for path in sorted(d.glob("*.parquet")):
+            t = pq.read_table(path)
+            if t.column("chance_count").null_count:
+                raise ValueError("a cell has no chance count: fit from a sweep with MS2 shadows on every cell "
+                                 "(cells='eligible')")  # fmt: skip
+            cols["has"].append(~t.column("point_index").is_null().to_numpy(zero_copy_only=False))
+            cols["point_index"].append(pc.fill_null(t.column("point_index"), -1).to_numpy().astype(np.int64))
+            cols["mode"].append(pc.index_in(t.column("mode"), value_set=mode_names).to_numpy().astype(np.int64))
+            for k in ("query", "scan", "channel", "_role", "ion_class", "g_bin", "chance_count"):
+                cols[k].append(t.column(k).to_numpy().astype(np.int64))
+            for k in ("error_raw", "intensity", "percentile"):
+                cols[k].append(t.column(k).to_numpy(zero_copy_only=False).astype(np.float64))
+            del t
+        shutil.rmtree(d)
+        col = {k: np.concatenate(v) for k, v in cols.items()}
+        del cols
+        q, sc, ch, pt, has = col["query"], col["scan"], col["channel"], col["point_index"], col["has"]
         if (pt[has] < 0).any():
             raise ValueError(f"acquisition {acq}: a negative point index")
         order = np.lexsort((pt, ch, sc, q))
-        q, sc, ch, pt, has = (a[order] for a in (q, sc, ch, pt, has))
-        t = t.take(pa.array(order))
+        for k in list(col):  # one column at a time: never two copies of the run
+            col[k] = col[k][order]
+        del order
+        q, sc, ch, pt, has = col["query"], col["scan"], col["channel"], col["point_index"], col["has"]
         same_cell = np.r_[False, (q[1:] == q[:-1]) & (sc[1:] == sc[:-1]) & (ch[1:] == ch[:-1])]
         if (same_cell[1:] & (pt[1:] == pt[:-1])).any():
             k = int(np.flatnonzero(same_cell[1:] & (pt[1:] == pt[:-1]))[0]) + 1
@@ -426,11 +539,8 @@ def _project(sources, member: pa.Table, runs: _Runs, s: FitSettings, work: Path,
         n_rows = np.bincount(cell)
         if (n_rows[cell[~has]] > 1).any():
             raise ValueError(f"acquisition {acq}: a cell has both an empty row and candidates")
-        role = t.column("_role").to_numpy().astype(np.int8)
-        cls = t.column("ion_class").to_numpy().astype(np.int64)
-        gb = t.column("g_bin").to_numpy().astype(np.int64)
-        h = t.column("chance_count").to_numpy().astype(np.int64)
-        mode = pc.index_in(t.column("mode"), value_set=mode_names).to_numpy().astype(np.int64)
+        role = col["_role"].astype(np.int8)
+        cls, gb, h, mode = col["ion_class"], col["g_bin"], col["chance_count"], col["mode"]
         for name, v, hi in (("ion_class", cls, N_CLASSES), ("g_bin", gb, n_g), ("chance_count", h, _NH)):
             if ((v < 0) | (v >= hi)).any():
                 raise ValueError(f"acquisition {acq}: {name} outside [0, {hi})"
@@ -438,9 +548,7 @@ def _project(sources, member: pa.Table, runs: _Runs, s: FitSettings, work: Path,
         for name, v in (("class", cls), ("supply bin", gb), ("chance count", h), ("mode", mode)):
             if (same_cell[1:] & (v[1:] != v[:-1])).any():
                 raise ValueError(f"acquisition {acq}: the rows of one cell disagree on its {name}")
-        x = t.column("error_raw").to_numpy(zero_copy_only=False).astype(np.float64)
-        inten = t.column("intensity").to_numpy(zero_copy_only=False).astype(np.float64)
-        pct = t.column("percentile").to_numpy(zero_copy_only=False).astype(np.float64)
+        x, inten, pct = col["error_raw"], col["intensity"], col["percentile"]
         with np.errstate(invalid="ignore"):
             bad = has & ~(np.isfinite(x) & (np.abs(x) <= R * (1 + 1e-9)) & np.isfinite(inten) & (inten > 0)
                           & np.isfinite(pct) & (pct >= 0) & (pct <= 1))  # fmt: skip
@@ -483,6 +591,7 @@ def _project(sources, member: pa.Table, runs: _Runs, s: FitSettings, work: Path,
             "has": pa.array(has),
             "shared": pa.array(shared),
         })  # fmt: skip
+        del col
         cell_base += int(cell[-1]) + 1
         path = work / "working" / f"run-{r:06d}.parquet"
         pq.write_table(out, path)
@@ -551,7 +660,8 @@ class _Calibration:
     f_real: np.ndarray  # [fits, 10]
     f_null: np.ndarray  # [fits, 10]
     mu: np.ndarray  # [runs]
-    weight: np.ndarray  # [runs]: Σw at the end
+    weight: np.ndarray  # [runs]: Σw at the end of the free calibration (what weakness is judged on)
+    weak: np.ndarray  # [runs]: judged weak, then held at μ_run = 0
     converged: dict = field(default_factory=dict)
 
 
@@ -560,37 +670,58 @@ def _calibration_rows(w):
     return use
 
 
-def _calibration_pass(data: _Data, runs_k, cal: _Calibration, R: float):
+@dataclass
+class _FoldState:
+    """One training fold's calibration in compact arrays: ``fits`` (the
+    fold's fit indices with training rows, ascending) index their rows, and
+    ``own[j]`` the rows run ``runs[j]`` has rows of."""
+
+    runs: list[int]
+    fits: np.ndarray
+    slot: np.ndarray  # [n_fit] → row, −1 for a fit of no row here
+    own: list[np.ndarray]
+    lam: np.ndarray
+    sigma: np.ndarray
+    f_real: np.ndarray
+    f_null: np.ndarray
+    mu: np.ndarray  # [runs]
+    start: np.ndarray  # [runs]: each run's own starting μ
+
+
+def _calibration_pass(data: _Data, fs: _FoldState, R: float):
     """One pass over a fold's runs: the likelihood and the sufficient
-    statistics of every M-step at the current parameters."""
-    n_fit = data.n_fit
-    st = {"objective": 0.0, "w_cls": np.zeros((n_fit, N_CLASSES)), "n_cls": np.zeros((n_fit, N_CLASSES)),
-          "w": np.zeros((3, n_fit, _NI, len(runs_k))), "w_pct": np.zeros((n_fit, N_PCT)),
-          "w_run": np.zeros(len(runs_k))}  # fmt: skip
-    for j, r in enumerate(runs_k):
+    statistics of every M-step at the current parameters, in the fold's
+    compact layout."""
+    n_k = fs.fits.size
+    st = {"objective": 0.0, "w_cls": np.zeros((n_k, N_CLASSES)), "n_cls": np.zeros((n_k, N_CLASSES)),
+          "w": np.zeros((3, n_k, _NI, len(fs.runs))), "w_pct": np.zeros((n_k, N_PCT)),
+          "w_run": np.zeros(len(fs.runs))}  # fmt: skip
+    for j, r in enumerate(fs.runs):
         w = _read(data.parts[r])
         use = _calibration_rows(w)
         if not use.any():
             continue
-        f, cls, ib, pb, x = (w[k][use].astype(np.int64) if k != "x" else w[k][use] for k in ("fit", "cls", "ib", "pb", "x"))
+        f = fs.slot[w["fit"][use].astype(np.int64)]
+        cls, ib, pb = (w[k][use].astype(np.int64) for k in ("cls", "ib", "pb"))
+        x = w["x"][use]
         cid = w["cell"][use]
         first = np.r_[True, cid[1:] != cid[:-1]]
         grp = np.cumsum(first) - 1
         n_grp = int(grp[-1]) + 1
         n = np.bincount(grp, minlength=n_grp).astype(np.float64)
-        mu = cal.mu[r]
-        log_a = _log_trunc_norm(x - mu, cal.sigma[f, ib], -R - mu, R - mu) + np.log(cal.f_real[f, pb])
-        ratio = np.exp(log_a - np.log(cal.f_null[f, pb] / (2 * R)))
+        mu = fs.mu[j]
+        log_a = _log_trunc_norm(x - mu, fs.sigma[f, ib], -R - mu, R - mu) + np.log(fs.f_real[f, pb])
+        ratio = np.exp(log_a - np.log(fs.f_null[f, pb] / (2 * R)))
         g_f, g_c = f[first], cls[first]
-        lam = cal.lam[g_f, g_c]
+        lam = fs.lam[g_f, g_c]
         like = (1 - lam) + lam / n * np.bincount(grp, ratio, n_grp)
         st["objective"] += float(np.sum(np.log(like)))
         wj = (lam / n / like)[grp] * ratio
-        st["w_cls"] += _acc((n_fit, N_CLASSES), (g_f, g_c), np.bincount(grp, wj, n_grp))
-        st["n_cls"] += _acc((n_fit, N_CLASSES), (g_f, g_c))
+        st["w_cls"] += _acc((n_k, N_CLASSES), (g_f, g_c), np.bincount(grp, wj, n_grp))
+        st["n_cls"] += _acc((n_k, N_CLASSES), (g_f, g_c))
         for k, v in enumerate((wj, wj * x, wj * x * x)):
-            st["w"][k, :, :, j] += _acc((n_fit, _NI), (f, ib), v)
-        st["w_pct"] += _acc((n_fit, N_PCT), (f, pb), wj)
+            st["w"][k, :, :, j] += _acc((n_k, _NI), (f, ib), v)
+        st["w_pct"] += _acc((n_k, N_PCT), (f, pb), wj)
         st["w_run"][j] = float(wj.sum())
     return st
 
@@ -616,73 +747,118 @@ def _solve_mu(w0, w1, w2, sig, R, W) -> float:
     return float(res.x)
 
 
+def _fold_state(data: _Data, runs_k: list[int], s: FitSettings) -> _FoldState:
+    """A training fold's layout (its own fits, in fit order) and each run's
+    own rows and starting μ: nothing outside the fold enters."""
+    n_fit = data.n_fit
+    fits = np.flatnonzero(data.train_fits[runs_k].any(0)) if runs_k else np.zeros(0, np.int64)
+    slot = np.full(n_fit, -1)
+    slot[fits] = np.arange(fits.size)
+    own, start = [], []
+    for r in runs_k:
+        w = _read(data.parts[r])
+        use = _calibration_rows(w)
+        own.append(np.unique(slot[w["fit"][use].astype(np.int64)]))
+        start.append(_offset_start(w["x"][use], s))
+    n_k = fits.size
+    return _FoldState(runs=runs_k, fits=fits, slot=slot, own=own, lam=np.full((n_k, N_CLASSES), 0.5),
+                      sigma=np.full((n_k, _NI), 3.0), f_real=np.stack([_dirichlet_density(np.zeros(N_PCT))] * n_k)
+                      if n_k else np.zeros((0, N_PCT)),
+                      f_null=np.stack([_dirichlet_density(c) for c in data.null_pct[fits]]) if n_k
+                      else np.zeros((0, N_PCT)), mu=np.asarray(start, np.float64), start=np.asarray(start, np.float64))  # fmt: skip
+
+
+def _penalized(fs: _FoldState, st) -> float:
+    return st["objective"] + float(_dirichlet_prior(fs.f_real).sum()) + float(
+        np.sum(np.log(fs.lam) + np.log1p(-fs.lam)))
+
+
+def _calibrate_fold(data: _Data, fs: _FoldState, fixed: np.ndarray, s: FitSettings, trace: FitTrace, group: str,
+                    problems: _Problems) -> tuple[np.ndarray, bool]:  # fmt: skip
+    """ECM on one fold's state, in place; runs ``fixed`` held at μ = 0.
+    Returns each run's Σw at the end and whether it converged."""
+    R, W = float(s.raw_ppm), float(s.window_ppm)
+    fs.mu = np.where(fixed, 0.0, fs.start)
+    last = None
+    converged = False
+    it = 0
+    for it in range(s.max_iter):
+        st = _calibration_pass(data, fs, R)
+        objective = _penalized(fs, st)
+        if last is not None and objective < last - 1e-9 * max(1.0, abs(last)):
+            problems(f"calibration ({group}): the objective fell at iteration {it} ({last!r} → {objective!r})")
+        before = (fs.lam.copy(), fs.sigma.copy(), fs.f_real.copy(), fs.mu.copy())
+        fs.lam = (st["w_cls"] + 1.0) / (st["n_cls"] + 2.0)
+        for j in range(len(fs.runs)):
+            o = fs.own[j]
+            w0, w1, w2 = st["w"][:, :, :, j][:, o]
+            if not fixed[j] and w0.sum() > 0:
+                fs.mu[j] = _solve_mu(w0, w1, w2, fs.sigma[o], R, W)
+        for fi in range(fs.fits.size):
+            for b in range(_NI):
+                w0, w1, w2 = st["w"][:, fi, b, :]
+                if w0.sum() < 1e-9:
+                    continue
+                res = minimize_scalar(lambda sg, w0=w0, w1=w1, w2=w2: -_sigma_objective(sg, w0, w1, w2, fs.mu, R),
+                                      bounds=_SIG_BOUNDS, method="bounded", options={"xatol": 1e-9})  # fmt: skip
+                fs.sigma[fi, b] = float(res.x)
+        if fs.fits.size:
+            fs.f_real = np.stack([_dirichlet_density(c) for c in st["w_pct"]])
+        old = np.concatenate([a.ravel() for a in before])
+        new = np.concatenate([fs.lam.ravel(), fs.sigma.ravel(), fs.f_real.ravel(), fs.mu])
+        scale = np.r_[np.full(old.size - len(fs.runs), 1e-9), np.full(len(fs.runs), _MU_SCALE)]
+        change = float(np.max(np.abs(new - old) / np.maximum(np.abs(old), scale))) if old.size else 0.0
+        # The objective is that of the parameters before this step's update.
+        trace.record("calibration", group, it, objective=objective, max_rel_change=change, mu_run=before[3],
+                     sigma=before[1], f_real=before[2], lam=before[0])  # fmt: skip
+        obj_change = math.inf if last is None else abs(objective - last) / max(1.0, abs(objective))
+        last = objective
+        if change <= s.tolerance and obj_change <= s.tolerance:
+            converged = True
+            break
+    st = _calibration_pass(data, fs, R)
+    final = _penalized(fs, st)
+    if last is not None and final < last - 1e-9 * max(1.0, abs(last)):
+        problems(f"calibration ({group}): the objective fell on its last step ({last!r} → {final!r})")
+    trace.record("calibration", group, it + 1, objective=final, mu_run=fs.mu, sigma=fs.sigma, f_real=fs.f_real,
+                 lam=fs.lam)  # fmt: skip
+    trace.end("calibration", group, it + 1, converged=converged,
+              stop_reason="tolerance" if converged else f"max_iter ({s.max_iter})")  # fmt: skip
+    if not converged:
+        problems(f"calibration ({group}) did not converge in {s.max_iter} iterations")
+    return st["w_run"], converged
+
+
 def _calibrate(data: _Data, runs: _Runs, s: FitSettings, trace: FitTrace, problems: _Problems) -> _Calibration:
+    """Stage 1 (module docstring), per training fold in a layout of its own
+    (§3.9 F15). Every run's μ is free; a run whose Σw ends below
+    ``min_anchors`` is weak, and if any is, the fold is calibrated again
+    from the start with its weak runs held at μ = 0 (F19): a freely centred
+    weak run gives the widths no information and had shrunk them."""
     R, W = float(s.raw_ppm), float(s.window_ppm)
     n_fit, n_run = data.n_fit, runs.acq.size
     cal = _Calibration(lam=np.full((n_fit, N_CLASSES), 0.5), sigma=np.full((n_fit, _NI), 3.0),
                        f_real=np.stack([_dirichlet_density(np.zeros(N_PCT))] * n_fit),
                        f_null=np.stack([_dirichlet_density(c) for c in data.null_pct]),
-                       mu=np.zeros(n_run), weight=np.zeros(n_run))  # fmt: skip
+                       mu=np.zeros(n_run), weight=np.zeros(n_run), weak=np.zeros(n_run, bool))  # fmt: skip
     for k in (0, 1):
         runs_k = [r for r in range(n_run) if runs.fold[r] == k and data.parts[r] is not None]
-        fits_k = np.arange(k, n_fit, 2)
+        if not runs_k:
+            continue
         group = f"trained on fold {k}"
-        for r in runs_k:
-            w = _read(data.parts[r])
-            cal.mu[r] = _offset_start(w["x"][_calibration_rows(w)], s)
-        last = None
-        converged = False
-        it = 0
-        for it in range(s.max_iter):
-            st = _calibration_pass(data, runs_k, cal, R)
-            objective = st["objective"] + float(_dirichlet_prior(cal.f_real[fits_k]).sum()) + float(
-                np.sum(np.log(cal.lam[fits_k]) + np.log1p(-cal.lam[fits_k])))
-            if last is not None and objective < last - 1e-9 * max(1.0, abs(last)):
-                problems(f"calibration ({group}): the objective fell at iteration {it} ({last!r} → {objective!r})")
-            before = (cal.lam[fits_k].copy(), cal.sigma[fits_k].copy(), cal.f_real[fits_k].copy(), cal.mu[runs_k].copy())
-            cal.lam[fits_k] = ((st["w_cls"] + 1.0) / (st["n_cls"] + 2.0))[fits_k]
-            for j, r in enumerate(runs_k):
-                w0, w1, w2 = st["w"][:, :, :, j]
-                if w0.sum() > 0:
-                    cal.mu[r] = _solve_mu(w0, w1, w2, cal.sigma, R, W)
-            mu_k = cal.mu[runs_k]
-            for fi in fits_k:
-                for b in range(_NI):
-                    w0, w1, w2 = st["w"][:, fi, b, :]
-                    if w0.sum() < 1e-9:
-                        continue
-                    res = minimize_scalar(lambda sg, w0=w0, w1=w1, w2=w2: -_sigma_objective(sg, w0, w1, w2, mu_k, R),
-                                          bounds=_SIG_BOUNDS, method="bounded", options={"xatol": 1e-9})  # fmt: skip
-                    cal.sigma[fi, b] = float(res.x)
-            cal.f_real[fits_k] = np.stack([_dirichlet_density(c) for c in st["w_pct"][fits_k]])
-            old = np.concatenate([a.ravel() for a in before])
-            new = np.concatenate([cal.lam[fits_k].ravel(), cal.sigma[fits_k].ravel(), cal.f_real[fits_k].ravel(),
-                                  cal.mu[runs_k]])  # fmt: skip
-            scale = np.r_[np.full(old.size - len(runs_k), 1e-9), np.full(len(runs_k), _MU_SCALE)]
-            change = float(np.max(np.abs(new - old) / np.maximum(np.abs(old), scale))) if old.size else 0.0
-            # The objective is that of the parameters before this step's update.
-            trace.record("calibration", group, it, objective=objective, max_rel_change=change, mu_run=before[3],
-                         sigma=before[1], f_real=before[2], lam=before[0])  # fmt: skip
-            obj_change = math.inf if last is None else abs(objective - last) / max(1.0, abs(objective))
-            last = objective
-            if change <= s.tolerance and obj_change <= s.tolerance:
-                converged = True
-                break
-        st = _calibration_pass(data, runs_k, cal, R)
-        final = st["objective"] + float(_dirichlet_prior(cal.f_real[fits_k]).sum()) + float(
-            np.sum(np.log(cal.lam[fits_k]) + np.log1p(-cal.lam[fits_k])))
-        if last is not None and final < last - 1e-9 * max(1.0, abs(last)):
-            problems(f"calibration ({group}): the objective fell on its last step ({last!r} → {final!r})")
-        trace.record("calibration", group, it + 1, objective=final, mu_run=cal.mu[runs_k], sigma=cal.sigma[fits_k],
-                     f_real=cal.f_real[fits_k], lam=cal.lam[fits_k])  # fmt: skip
-        trace.end("calibration", group, it + 1, converged=converged,
-                  stop_reason="tolerance" if converged else f"max_iter ({s.max_iter})")  # fmt: skip
-        if not converged:
-            problems(f"calibration ({group}) did not converge in {s.max_iter} iterations")
+        fs = _fold_state(data, runs_k, s)
+        free = np.zeros(len(runs_k), bool)
+        weight, converged = _calibrate_fold(data, fs, free, s, trace, group, problems)
+        weak = weight < s.min_anchors
+        if weak.any():
+            fs = _fold_state(data, runs_k, s)
+            _, converged = _calibrate_fold(data, fs, weak, s, trace, f"{group}, weak runs at μ 0", problems)
+        cal.lam[fs.fits], cal.sigma[fs.fits], cal.f_real[fs.fits] = fs.lam, fs.sigma, fs.f_real
+        cal.mu[runs_k] = fs.mu
+        cal.weight[runs_k] = weight
+        cal.weak[runs_k] = weak
         cal.converged[k] = converged
-        cal.weight[runs_k] = st["w_run"]
-    weak = cal.weight < s.min_anchors
-    edge = ~weak & (np.abs(cal.mu) >= (R - W) - 1e-6)
+    edge = ~cal.weak & (np.abs(cal.mu) >= (R - W) - 1e-6)
     if edge.any():
         raise ValueError(f"run {runs.source[int(np.flatnonzero(edge)[0])]}'s offset reached R − W ({R - W} ppm): "
                          "sweep again with a wider raw tolerance")  # fmt: skip
@@ -715,7 +891,7 @@ class _Selection:
     n_null: np.ndarray  # [fit]
     miss: np.ndarray  # [fit, class, g, h]: training misses
     exposure: np.ndarray  # [fit, class, g]: training cells
-    hit_parts: list[Path]
+    hit_parts: list[tuple[Path, np.ndarray]]  # each run's training hits and the fits they hold
 
 
 def _select(data: _Data, cal: _Calibration, weak: np.ndarray, s: FitSettings, n_g: int, work: Path) -> _Selection:
@@ -744,7 +920,7 @@ def _select(data: _Data, cal: _Calibration, weak: np.ndarray, s: FitSettings, n_
         if th.any():
             path = work / "hits" / f"run-{r:06d}.parquet"
             pq.write_table(pa.table({k: c[k][th] for k in ("fit", "cls", "gbin", "ib", "pb", "h", "e")}), path)
-            sel.hit_parts.append(path)
+            sel.hit_parts.append((path, np.unique(f[th])))
     return sel
 
 
@@ -850,7 +1026,9 @@ def _evaluate(theta: _Theta, sel: _Selection, chance: _Chance, active: np.ndarra
     obj = obj + _dirichlet_prior(theta.f_real)
     st = {"r_cg": np.zeros((n_fit, N_CLASSES, n_g)), "s0": np.zeros((n_fit, _NI)), "s2": np.zeros((n_fit, _NI)),
           "r_pct": np.zeros((n_fit, N_PCT))}  # fmt: skip
-    for path in sel.hit_parts:
+    for path, holds in sel.hit_parts:
+        if not active[holds].any():  # read only the hits of a fit still iterating
+            continue
         w = _read(path)
         keep = active[w["fit"]]
         if not keep.any():
@@ -872,15 +1050,73 @@ def _evaluate(theta: _Theta, sel: _Selection, chance: _Chance, active: np.ndarra
     return obj, st
 
 
+def _pi_gradient(theta: _Theta, st, sel: _Selection, fi: int) -> tuple[np.ndarray, np.ndarray]:
+    """d objective / d (a, β) of fit ``fi`` at ``theta`` (whose E-step gave
+    ``st``): per (class, bin), Σ r − π·n (a hit's d log L / d logit is
+    r − π, a miss's −π), zero where π is clipped."""
+    logit = theta.a[fi][:, None] + theta.beta[fi][None, :]
+    p = 1 / (1 + np.exp(-logit))
+    g = np.where((p > 1e-3) & (p < 0.98), st["r_cg"][fi] - p * sel.exposure[fi], 0.0)
+    return g.sum(1), g.sum(0)
+
+
+def _recentre(theta: _Theta, sel: _Selection, fi: int) -> None:
+    """The production convention (§3.9 F4): β's exposure-weighted mean is 0
+    over the bins with channels; an unseen bin keeps β = 0."""
+    expo = sel.exposure[fi].sum(0)
+    seen = expo > 0
+    if seen.any():
+        c = float(np.sum(expo[seen] * theta.beta[fi][seen]) / expo[seen].sum())
+        theta.beta[fi] = np.where(seen, theta.beta[fi] - c, 0.0)
+        theta.a[fi] = theta.a[fi] + c
+
+
+def _pi_mstep(r_cg: np.ndarray, n_cg: np.ndarray, a: np.ndarray, beta: np.ndarray, rounds: int = 20):
+    """An exact conditional M-step of π's binomial Q, Σ_cg r log π + (n − r)
+    log(1 − π) with logit π = a_c + β_g, by block coordinate ascent from (a,
+    β): every class's a given β, then every bin's β given a, each a
+    monotone one-dimensional solve (bisection on [−12, 12]). Each block
+    raises Q, so the step is a generalized-EM step. A class or bin with no
+    channels keeps its value."""
+
+    def sig(x):
+        return 1 / (1 + np.exp(-x))
+
+    def solve(target, expected, n):
+        lo, hi = np.full(n, -12.0), np.full(n, 12.0)
+        for _ in range(50):
+            mid = (lo + hi) / 2
+            up = expected(mid) < target
+            lo, hi = np.where(up, mid, lo), np.where(up, hi, mid)
+        return (lo + hi) / 2
+
+    a, beta = a.copy(), beta.copy()
+    seen_c, seen_g = n_cg.sum(1) > 0, n_cg.sum(0) > 0
+    for _ in range(rounds):
+        new_a = solve(r_cg.sum(1), lambda m: np.sum(n_cg * sig(m[:, None] + beta[None, :]), 1), a.size)
+        a = np.where(seen_c, new_a, a)
+        new_b = solve(r_cg.sum(0), lambda m: np.sum(n_cg * sig(a[:, None] + m[None, :]), 0), beta.size)
+        beta = np.where(seen_g, new_b, beta)
+    return a, beta
+
+
 def _selected_model(sel: _Selection, chance: _Chance, cal: _Calibration, fits: list[int], n_g: int,
                     s: FitSettings, trace: FitTrace, names: list[str], problems: _Problems) -> tuple[_Theta, dict]:  # fmt: skip
+    """Stage 3 (module docstring), a safeguarded generalized EM (§3.9 F18):
+    σ and f_R are exact M-steps; π's hierarchy is a proposal kept only if it
+    raises the observed penalized objective; a refused proposal is replaced
+    by the exact conditional M-step of π's binomial Q (:func:`_pi_mstep`); a
+    fit whose step changes nothing only because no π step raised the
+    objective, away from a stationary point, has stalled (a problem), not
+    converged."""
     W = float(s.window_ppm)
     n_fit = cal.sigma.shape[0]
     theta = _Theta(a=np.zeros((n_fit, N_CLASSES)), beta=np.zeros((n_fit, n_g)), sigma=cal.sigma.copy(),
                    f_real=cal.f_real.copy())  # fmt: skip
     active = np.zeros(n_fit, bool)
     active[fits] = True
-    info = {fi: {"converged": False, "iterations": 0, "pi_refused": 0, "pi_pinned": 0} for fi in fits}
+    info = {fi: {"converged": False, "stalled": False, "iterations": 0, "pi_refused": 0, "pi_mstep": 0,
+                 "pi_pinned": 0} for fi in fits}  # fmt: skip
     obj, st = _evaluate(theta, sel, chance, active, s, n_g)
     for it in range(s.max_iter):
         if not active.any():
@@ -900,12 +1136,31 @@ def _selected_model(sel: _Selection, chance: _Chance, cal: _Calibration, fits: l
             prop.f_real[fi] = _dirichlet_density(st["r_pct"][fi])
         new_obj, new_st = _evaluate(prop, sel, chance, active, s, n_g)
         refuse = active & (new_obj < obj - 1e-12 * np.maximum(1.0, np.abs(obj)))
+        stalled = np.zeros(n_fit, bool)
         if refuse.any():
-            # The hierarchy's π lowered the objective: keep the old π with
-            # the new σ and f_R (an exact conditional M-step).
+            # The hierarchy's π lowered the objective: π takes the exact
+            # conditional M-step of its binomial Q from the old π instead,
+            # with the new σ and f_R (each maximizes its part of Q, so the
+            # step cannot lower the objective); kept only if it raises it.
+            keep = prop.copy()
             for fi in np.flatnonzero(refuse):
-                prop.a[fi], prop.beta[fi] = theta.a[fi], theta.beta[fi]
+                keep.a[fi], keep.beta[fi] = theta.a[fi], theta.beta[fi]
+            base_obj, _ = _evaluate(keep, sel, chance, refuse, s, n_g)
+            ref = np.flatnonzero(refuse)
+            for fi in ref:
+                prop.a[fi], prop.beta[fi] = _pi_mstep(st["r_cg"][fi], sel.exposure[fi], theta.a[fi], theta.beta[fi])
+                _recentre(prop, sel, fi)
                 info[fi]["pi_refused"] += 1
+            m_obj, _ = _evaluate(prop, sel, chance, active, s, n_g)
+            for fi in ref:
+                if m_obj[fi] > base_obj[fi] + 1e-12 * max(1.0, abs(base_obj[fi])):
+                    info[fi]["pi_mstep"] += 1
+                else:
+                    # No ascent: keep the old π (σ and f_R still move).
+                    prop.a[fi], prop.beta[fi] = theta.a[fi], theta.beta[fi]
+                    ga, gb = _pi_gradient(prop, st, sel, fi)
+                    top = max(float(np.max(np.abs(ga))), float(np.max(np.abs(gb))))
+                    stalled[fi] = top > 1e-6 * max(1.0, float(sel.exposure[fi].sum()))
             new_obj, new_st = _evaluate(prop, sel, chance, active, s, n_g)
         for fi in live:
             if new_obj[fi] < obj[fi] - 1e-9 * max(1.0, abs(obj[fi])):
@@ -917,18 +1172,25 @@ def _selected_model(sel: _Selection, chance: _Chance, cal: _Calibration, fits: l
                          beta=theta.beta[fi], sigma=theta.sigma[fi], f_real=theta.f_real[fi])  # fmt: skip
             info[fi]["iterations"] = it + 1
             if change <= s.tolerance and obj_change <= s.tolerance:
-                info[fi]["converged"] = True
                 active[fi] = False
+                if stalled[fi]:
+                    info[fi]["stalled"] = True
+                else:
+                    info[fi]["converged"] = True
         # A fit that converged keeps its objective: later passes skip its rows.
         obj = np.where(np.isin(np.arange(n_fit), live), new_obj, obj)
         theta, st = prop, new_st
     for fi in fits:
         trace.record("selected", names[fi], info[fi]["iterations"], objective=float(obj[fi]), a=theta.a[fi],
                      beta=theta.beta[fi], sigma=theta.sigma[fi], f_real=theta.f_real[fi])  # fmt: skip
-        trace.end("selected", names[fi], info[fi]["iterations"], converged=info[fi]["converged"],
-                  stop_reason="tolerance" if info[fi]["converged"] else f"max_iter ({s.max_iter})")  # fmt: skip
+        reason = ("tolerance" if info[fi]["converged"] else "stall" if info[fi]["stalled"]
+                  else f"max_iter ({s.max_iter})")  # fmt: skip
+        trace.end("selected", names[fi], info[fi]["iterations"], converged=info[fi]["converged"], stop_reason=reason)
         info[fi]["objective"] = float(obj[fi])
-        if not info[fi]["converged"]:
+        if info[fi]["stalled"]:
+            problems(f"{names[fi]}: the selected model stalled: π's proposal was refused and its conditional M-step "
+                     "did not raise the objective, away from a stationary point")  # fmt: skip
+        elif not info[fi]["converged"]:
             problems(f"{names[fi]}: the selected model did not converge in {s.max_iter} iterations")
     return theta, info
 
@@ -1032,8 +1294,9 @@ class _HeldOutCalibration:
         for fi in sorted(entries):
             slot[fi] = len(rows)
             rows.append([np.asarray(a, np.float64) for a in entries[fi]])
-        if not rows:
-            raise ValueError("none of the runs' modes and folds is scored")
+        if not rows:  # nothing scored: every run is left without an offset
+            return cls(slot=slot, lam=np.zeros((0, N_CLASSES)), sigma=np.zeros((0, _NI)), f_real=np.zeros((0, N_PCT)),
+                       f_null=np.zeros((0, N_PCT)))  # fmt: skip
         return cls(slot=slot, **{k: np.stack([r[i] for r in rows])
                                  for i, k in enumerate(("lam", "sigma", "f_real", "f_null"))})  # fmt: skip
 
@@ -1046,7 +1309,11 @@ def _held_out_run(w, hc: _HeldOutCalibration, s: FitSettings, trace: FitTrace, g
     if not use.any():
         trace.end("held-out offsets", group, 0, converged=True, stop_reason="no anchors")
         return 0.0, 0.0, True
-    c = hc.slot[w["fit"][use]]
+    # Only this run's own slots, in fit order (§3.9 F16): the layout of the
+    # call (which other runs brought which slots) never enters its sums.
+    slots = hc.slot[w["fit"][use]]
+    own = np.unique(slots)
+    c = np.searchsorted(own, slots)
     cls, ib, pb = (w[k][use].astype(np.int64) for k in ("cls", "ib", "pb"))
     x = w["x"][use]
     cid = w["cell"][use]
@@ -1054,11 +1321,12 @@ def _held_out_run(w, hc: _HeldOutCalibration, s: FitSettings, trace: FitTrace, g
     grp = np.cumsum(first) - 1
     n_grp = int(grp[-1]) + 1
     n = np.bincount(grp, minlength=n_grp).astype(np.float64)
-    lam = hc.lam[c[first], cls[first]]
-    sig = hc.sigma[c, ib]
-    log_b = np.log(hc.f_null[c, pb] / (2 * R))
-    log_f = np.log(hc.f_real[c, pb])
-    shape = (hc.sigma.shape[0], _NI)
+    lam = hc.lam[own][c[first], cls[first]]
+    sigma = hc.sigma[own]
+    sig = sigma[c, ib]
+    log_b = np.log(hc.f_null[own][c, pb] / (2 * R))
+    log_f = np.log(hc.f_real[own][c, pb])
+    shape = (own.size, _NI)
 
     def estep(mu):
         ratio = np.exp(_log_trunc_norm(x - mu, sig, -R - mu, R - mu) + log_f - log_b)
@@ -1072,7 +1340,7 @@ def _held_out_run(w, hc: _HeldOutCalibration, s: FitSettings, trace: FitTrace, g
     for it in range(s.max_iter):
         objective, wj = estep(mu)
         w0, w1, w2 = (_acc(shape, (c, ib), v) for v in (wj, wj * x, wj * x * x))
-        new = _solve_mu(w0, w1, w2, hc.sigma, R, W) if w0.sum() > 0 else mu
+        new = _solve_mu(w0, w1, w2, sigma, R, W) if w0.sum() > 0 else mu
         change = abs(new - mu) / max(abs(mu), _MU_SCALE)
         trace.record("held-out offsets", group, it, objective=objective, max_rel_change=change, mu_run=mu,
                      anchors=float(wj.sum()))  # fmt: skip
@@ -1116,22 +1384,33 @@ def _code_version() -> str:
     return str(getattr(constellation, "__version__", "unknown"))
 
 
+def _workdir(root: Path, prefix: str) -> Path:
+    """A fit's own working directory under ``root``, marked so that input
+    discovery never reads it (§3.9 F20)."""
+    work = Path(tempfile.mkdtemp(prefix=prefix, dir=root))
+    (work / _MARKER).touch()
+    return work
+
+
 def fit_ladder(ions, pairs: pa.Table, runs: pa.Table, *, settings: FitSettings | None = None,
-               work_dir: Path | str) -> LadderFit:  # fmt: skip
+               work_dir: Path | str, unverified: bool = False) -> LadderFit:  # fmt: skip
     """The production fit (module docstring). Its working files are made in
-    a directory of its own under ``work_dir`` and removed when it ends."""
+    a directory of its own under ``work_dir`` and removed when it ends.
+    ``pairs`` carries each pair's ``target_id``; ion rows of another target
+    are refused. Rows without a complete ladder stamp are refused unless
+    ``unverified`` (recorded in the metadata)."""
     s = settings or FitSettings()
     n_g = N_G_PURITY if s.supply == "purity" else N_G
     root = Path(work_dir)
     root.mkdir(parents=True, exist_ok=True)
-    sources = _sources(ions, exclude=root)
-    stamp_keys, unstamped = _stamps(sources, s)
+    sources = _sources(ions)
+    stamp_keys, unstamped = _stamps(sources, s, unverified)
     member = _membership(pairs)
     rs = _runs(runs, s)
     if len(set(rs.fold.tolist())) < 2:
         raise ValueError("every run is in one fold: cross-fitting needs runs of both folds (more groups)")
     problems = _Problems(s.strict)
-    work = Path(tempfile.mkdtemp(prefix="ladder-fit-", dir=root))
+    work = _workdir(root, "ladder-fit-")
     try:
         data = _project(sources, member, rs, s, work, n_g)
         modes = data.modes
@@ -1143,8 +1422,7 @@ def fit_ladder(ions, pairs: pa.Table, runs: pa.Table, *, settings: FitSettings |
         trace = FitTrace("ladder-production")
 
         cal = _calibrate(data, rs, s, trace, problems)
-        weak_cal = cal.weight < s.min_anchors
-        sel = _select(data, cal, weak_cal, s, n_g, work)
+        sel = _select(data, cal, cal.weak, s, n_g, work)
         chance = _chance(sel, data, ref, s, trace, names, problems)
 
         # The plan: which fit scores each (mode, scoring fold).
@@ -1153,19 +1431,23 @@ def fit_ladder(ions, pairs: pa.Table, runs: pa.Table, *, settings: FitSettings |
         use = np.full(n_fit, -1)
         skipped: list[tuple[str, int, str]] = []
         notes: list[str] = []
+        plan: dict[str, dict] = {}
         for fi in range(n_fit):
             m, t = divmod(fi, 2)
             ri = None if ref is None or ref == m else 2 * ref + t
             if usable[fi]:
                 use[fi] = fi
+                plan[f"{modes[m]}|{1 - t}"] = {"status": "own", "fitted_as": modes[m], "reason": ""}
             elif ri is not None and usable[ri]:
                 use[fi] = ri
-                notes.append(f"{modes[m]} fold {1 - t}: {int(data.n_pairs[fi])} training pairs; takes "
-                             f"{modes[ref]}'s parameters")  # fmt: skip
+                why = f"{int(data.n_pairs[fi])} training pairs; takes {modes[ref]}'s parameters"
+                notes.append(f"{modes[m]} fold {1 - t}: {why}")
+                plan[f"{modes[m]}|{1 - t}"] = {"status": "reference", "fitted_as": modes[ref], "reason": why}
             else:
                 why = (f"{int(data.n_pairs[fi])} training pairs (< {s.min_train_pairs})" if not train_ok[fi]
                        else chance.notes.get(fi, "no chance model"))  # fmt: skip
                 skipped.append((modes[m], 1 - t, why))
+                plan[f"{modes[m]}|{1 - t}"] = {"status": "skipped", "fitted_as": None, "reason": why}
         for t in (0, 1):
             if not (use[t::2] >= 0).any():
                 raise ValueError(f"nothing can score fold {1 - t}: no mode had {s.min_train_pairs} training pairs "
@@ -1197,7 +1479,8 @@ def fit_ladder(ions, pairs: pa.Table, runs: pa.Table, *, settings: FitSettings |
                        "n_train_pairs": int(data.n_pairs[u]), "n_train_cells": float(sel.exposure[u].sum()),
                        "n_null_cells": float(sel.n_null[u]), "converged": bool(info[u]["converged"]),
                        "iterations": int(info[u]["iterations"]), "objective": info[u]["objective"],
-                       "pi_refused": int(info[u]["pi_refused"]), "pi_pinned": int(info[u]["pi_pinned"]),
+                       "stalled": bool(info[u]["stalled"]), "pi_refused": int(info[u]["pi_refused"]),
+                       "pi_mstep": int(info[u]["pi_mstep"]), "pi_pinned": int(info[u]["pi_pinned"]),
                        "calibration_converged": bool(cal.converged.get(t, False)),
                        "calibration": {"sigma": cal.sigma[u].tolist(), "f_real": cal.f_real[u].tolist(),
                                        "f_null": cal.f_null[u].tolist(), "raw_ppm": s.raw_ppm}},
@@ -1214,17 +1497,22 @@ def fit_ladder(ions, pairs: pa.Table, runs: pa.Table, *, settings: FitSettings |
             "settings": s.as_dict(),
             "trace": trace_key(table),
             "membership": _membership_digest(member),
-            "ion_rows": {"stamps": stamp_keys, "unstamped": bool(unstamped)},
+            "ion_rows": {"stamps": stamp_keys, "unstamped": bool(unstamped), "unverified": bool(unverified)},
             "fold_rule": f"xxh64('{s.namespace}:<group>', seed 0) & 1; parameters of fold k trained on the other",
             "folds": {str(int(a)): int(f) for a, f in zip(rs.acq, rs.fold, strict=True)},
             "groups": {str(int(a)): str(g) for a, g in zip(rs.acq, rs.group, strict=True)},
             "runs": {str(int(rs.acq[r])): {"source": rs.source[r], "analyzer": rs.analyzer[r],
+                                           "group": rs.group[r], "fold": int(rs.fold[r]), "origin": "fit",
                                            "anchors": int(data.anchors[r]), "calibration_mu": float(cal.mu[r]),
                                            "calibration_weight": float(cal.weight[r]),
-                                           "held_out_weight": float(w_held[r])}
+                                           "calibration_weak": bool(cal.weak[r]),
+                                           "held_out_weight": float(w_held[r]),
+                                           "weak": bool(weak[r]), "offset": None if weak[r] or data.parts[r] is None
+                                           else float(mu_held[r])}
                      for r in range(rs.acq.size)},  # fmt: skip
             "weak_runs": weak_names,
             "skipped": [list(x) for x in skipped],
+            "plan": dict(sorted(plan.items())),
             "notes": notes,
             "warnings": list(problems.messages),
             "offsets_added": [],
@@ -1236,18 +1524,46 @@ def fit_ladder(ions, pairs: pa.Table, runs: pa.Table, *, settings: FitSettings |
         shutil.rmtree(work, ignore_errors=True)
 
 
+def _check_identity(rs: _Runs, known: dict) -> None:
+    """A run keeps its identity across additions (§3.9 F21): an acquisition
+    the parameters know keeps its source, analyzer and group; a (source,
+    analyzer) they know keeps its acquisition."""
+    by_key = {(v["source"], v["analyzer"]): a for a, v in known.items() if "source" in v and "analyzer" in v}
+    for r in range(rs.acq.size):
+        a = str(int(rs.acq[r]))
+        k = known.get(a)
+        if k is not None:
+            for name, got in (("source", rs.source[r]), ("analyzer", rs.analyzer[r]), ("group", rs.group[r])):
+                if name in k and k[name] != got:
+                    what = "was fitted in group" if name == "group" else f"is {name}"
+                    raise ValueError(f"acquisition {a} {what} {k[name]!r}, not {got!r}")
+        other = by_key.get((rs.source[r], rs.analyzer[r]))
+        if other is not None and other != a:
+            raise ValueError(f"run {(rs.source[r], rs.analyzer[r])} is acquisition {other}, not {a}: their offsets "
+                             "would collide")  # fmt: skip
+
+
+def run_fold(parameters: ParameterSet, source: str, analyzer: str) -> int | None:
+    """The fold of a run the parameters know (by its source and analyzer),
+    whose pairs only the parameters stored under that fold may score; None
+    for a run they do not know."""
+    return parameters.run_fold(source, analyzer)
+
+
 def fit_offsets(ions, pairs: pa.Table, runs: pa.Table, parameters: ParameterSet, *,
-                settings: FitSettings | None = None, work_dir: Path | str) -> tuple[ParameterSet, tuple[str, ...]]:  # fmt: skip
+                settings: FitSettings | None = None, work_dir: Path | str,
+                unverified: bool = False) -> tuple[ParameterSet, tuple[str, ...]]:  # fmt: skip
     """The offsets of runs a fit did not see (§3.8, ``fit_offsets``): each
     run's μ_run by :func:`fit_ladder`'s own held-out solve, with the
     calibration of the parameters that score its fold (``lam`` and
     ``extra["calibration"]``) frozen, over the run's own training cells
     (``pairs`` with role ``train``; null pairs are ignored). Only the
-    (mode, fold) of those cells are resolved. A run the fit assigned to a
-    group must keep it, and the fold namespace must be the fit's. Returns
-    the parameter set with those offsets added (a run already there is
-    replaced; the runs' folds and groups recorded) and the runs too weak to
-    have one."""
+    (mode, fold) of those cells are resolved. A run keeps its identity
+    (acquisition, source, analyzer, group: §3.9 F21), and the fold namespace
+    must be the fit's. Returns the parameter set with those offsets added
+    (a run given again is solved again; ``meta["runs"]`` and
+    ``meta["weak_runs"]`` say each run's live state, ``offsets_added`` keeps
+    the history) and the runs too weak to have one."""
     import dataclasses
 
     s = settings or FitSettings()
@@ -1260,19 +1576,20 @@ def fit_offsets(ions, pairs: pa.Table, runs: pa.Table, parameters: ParameterSet,
         raise ValueError(f"the parameters' window is {parameters.window_ppm} ppm, not {s.window_ppm}")
     root = Path(work_dir)
     root.mkdir(parents=True, exist_ok=True)
-    sources = _sources(ions, exclude=root)
-    stamp_keys, _ = _stamps(sources, s)
+    sources = _sources(ions)
+    stamp_keys, unstamped = _stamps(sources, s, unverified)
     train = pairs.filter(pc.equal(pairs.column("role"), "train"))
     if train.num_rows == 0:
         raise ValueError("no training pairs: an offset is fitted on a run's training cells")
     member = _membership(train)
     rs = _runs(runs, s)
+    known = {a: dict(v) for a, v in parameters.meta.get("runs", {}).items()}
     groups = parameters.meta.get("groups", {})
-    for a, g in zip(rs.acq, rs.group, strict=True):
-        if str(int(a)) in groups and groups[str(int(a))] != g:
-            raise ValueError(f"acquisition {int(a)} was fitted in group {groups[str(int(a))]!r}, not {g!r}")
+    for a, g in groups.items():  # parameters from before the run registry held groups
+        known.setdefault(a, {}).setdefault("group", g)
+    _check_identity(rs, known)
     problems = _Problems(s.strict)
-    work = Path(tempfile.mkdtemp(prefix="ladder-offsets-", dir=root))
+    work = _workdir(root, "ladder-offsets-")
     try:
         data = _project(sources, member, rs, s, work, N_G_PURITY if s.supply == "purity" else N_G)
         n_fit = data.n_fit
@@ -1304,15 +1621,27 @@ def fit_offsets(ions, pairs: pa.Table, runs: pa.Table, parameters: ParameterSet,
         offsets.get(rs.source[r], {}).pop(rs.analyzer[r], None)
         if not weak[r]:
             offsets.setdefault(rs.source[r], {})[rs.analyzer[r]] = float(mu[r])
+        a = str(int(rs.acq[r]))
+        entry = known.get(a, {})
+        entry.update({"source": rs.source[r], "analyzer": rs.analyzer[r], "group": rs.group[r],
+                      "fold": int(rs.fold[r]), "origin": entry.get("origin", "offsets"),
+                      "held_out_weight": float(weight[r]), "weak": bool(weak[r]),
+                      "offset": None if weak[r] else float(mu[r])})  # fmt: skip
+        known[a] = entry
     offsets = {k: v for k, v in offsets.items() if v}
     meta = dict(parameters.meta)
+    meta["runs"] = {a: known[a] for a in sorted(known, key=int) if "source" in known[a]}
+    meta["weak_runs"] = sorted({v["source"] for v in meta["runs"].values() if v.get("weak")})
     meta["folds"] = {**meta.get("folds", {}), **{str(int(rs.acq[r])): int(rs.fold[r]) for r in range(rs.acq.size)}}
     meta["groups"] = {**groups, **{str(int(rs.acq[r])): rs.group[r] for r in range(rs.acq.size)}}
     meta["offsets_added"] = list(meta.get("offsets_added", [])) + [{
-        "trace": trace_key(trace.table()), "ion_rows": stamp_keys, "membership": _membership_digest(member),
-        "runs": {rs.source[r]: (None if weak[r] else float(mu[r])) for r in seen},
-        "weights": {rs.source[r]: float(weight[r]) for r in seen}, "notes": notes,
-        "warnings": list(problems.messages),
+        "trace": trace_key(trace.table()), "ion_rows": {"stamps": stamp_keys, "unstamped": bool(unstamped),
+                                                        "unverified": bool(unverified)},
+        "membership": _membership_digest(member),
+        "runs": {str(int(rs.acq[r])): {"source": rs.source[r], "analyzer": rs.analyzer[r],
+                                       "offset": None if weak[r] else float(mu[r]), "weight": float(weight[r]),
+                                       "weak": bool(weak[r])} for r in seen},
+        "notes": notes, "warnings": list(problems.messages),
     }]  # fmt: skip
     out = dataclasses.replace(parameters, run_offsets=offsets, meta=meta)
     return out, tuple(rs.source[r] for r in seen if weak[r])

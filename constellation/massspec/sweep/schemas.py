@@ -47,7 +47,11 @@ from constellation.core.io.schemas import register_schema
 #: a channel's own tolerance (window channels).
 #: 11 (2026-12-24, Codex's second review of §1.5): a shadow row says how many
 #: of its cell's positions the scan acquired (``exposed``).
-SWEEP_SCHEMA_VERSION: int = 11
+#: 12 (2026-12-25, Codex's third review of §1.5): and how many of those were
+#: hit (``exposed_hits``, never more than ``exposed``); the scan ledger's
+#: acquired ranges are on the m/z axis the sweep corrected by (its digest
+#: in the table's metadata), and nested ranges are merged.
+SWEEP_SCHEMA_VERSION: int = 12
 
 
 def _meta(name: str) -> dict[bytes, bytes]:
@@ -225,8 +229,10 @@ SWEEP_EVIDENCE_TABLE: pa.Schema = pa.schema(
 # those positions' most intense points, and which positions they were (bit
 # j for the j-th shift), and how many of the cell's positions its scan
 # acquired (inside its range and not in a gap: what a chance model divides
-# by; ``count`` stays out of every position, the pilot's). A cell the sweep
-# gave shadows with no row has none.
+# by; ``count`` stays out of every position, the pilot's) and how many of
+# those were hit (``exposed_hits``: a chance rate is ``exposed_hits /
+# exposed``, none where ``exposed`` is 0). A cell the sweep gave shadows
+# with no row has none.
 SWEEP_SHADOW_TABLE: pa.Schema = pa.schema(
     [
         pa.field("query", pa.int32(), nullable=False),
@@ -238,6 +244,7 @@ SWEEP_SHADOW_TABLE: pa.Schema = pa.schema(
         pa.field("intensity", pa.float64(), nullable=False),
         pa.field("hits", pa.int64(), nullable=False),
         pa.field("exposed", pa.int16(), nullable=False),
+        pa.field("exposed_hits", pa.int16(), nullable=False),
     ],
     metadata=_meta("SweepShadow"),
 )

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from functools import partial
+
 import numpy as np
 import pyarrow as pa
 import pyarrow.compute  # noqa: F401
@@ -12,6 +14,10 @@ from constellation.massspec.search.ladder import fit as F
 from constellation.massspec.search.ladder.fit_pilot import _fit_pi
 from constellation.massspec.search.ladder.model import N_SHIFTS, SHADOW_PPM
 from constellation.massspec.search.ladder.parameters import ParameterSet
+
+# The synthetic rows carry no ladder stamp: every fit of them says so.
+_fit_ladder = partial(F.fit_ladder, unverified=True)
+_fit_offsets = partial(F.fit_offsets, unverified=True)
 
 MODE = "FTMS/HCD/28"
 R, W, SIGMA = 30.0, 20.0, 3.0
@@ -34,13 +40,13 @@ OFFSETS = (3.0, -2.0, 5.0, 0.5)
 
 
 def _synthetic(seed=0, n_train=300, n_null=300, n_cells=24, pi=0.6, kappa=1.0, offsets=OFFSETS, prefix="run",
-               spec=None):  # fmt: skip
+               spec=None, acq0=100):  # fmt: skip
     """Rows of planted runs; ``spec`` gives each run its (mode, training
     pairs, null pairs) blocks (default: one block of MODE)."""
     rng = np.random.default_rng(seed)
-    rows = {k: [] for k in ("acquisition_id", "query", "scan", "mode", "channel", "ion_class", "g_bin", "point_index",
-                            "error_raw", "intensity", "percentile", "chance_count")}  # fmt: skip
-    pairs = {"acquisition_id": [], "query": [], "scan": [], "role": []}
+    rows = {k: [] for k in ("acquisition_id", "query", "target_id", "scan", "mode", "channel", "ion_class", "g_bin",
+                            "point_index", "error_raw", "intensity", "percentile", "chance_count")}  # fmt: skip
+    pairs = {"acquisition_id": [], "query": [], "scan": [], "target_id": [], "role": []}
     groups = _groups()
     blocks = [((MODE, n_train, n_null),)] * len(offsets) if spec is None else spec
     todo = []
@@ -48,12 +54,13 @@ def _synthetic(seed=0, n_train=300, n_null=300, n_cells=24, pi=0.6, kappa=1.0, o
         for b, (mode, nt, nn) in enumerate(blocks[r]):
             todo += [(r, mu, mode, nt, b * 100000 + p, p < nt) for p in range(nt + nn)]
     for r, mu, mode, n_train, p, is_train in todo:
-        acq = 100 + r
+        acq = acq0 + r
         role = "train" if is_train else "null"
         q, scan = p, 1000 + p
         pairs["acquisition_id"].append(acq)
         pairs["query"].append(q)
         pairs["scan"].append(scan)
+        pairs["target_id"].append(q)
         pairs["role"].append(role)
         gb = int(rng.integers(0, 6))
         point = 0
@@ -77,6 +84,7 @@ def _synthetic(seed=0, n_train=300, n_null=300, n_cells=24, pi=0.6, kappa=1.0, o
             for x, inten, pct in cands:
                 rows["acquisition_id"].append(acq)
                 rows["query"].append(q)
+                rows["target_id"].append(q)
                 rows["scan"].append(scan)
                 rows["mode"].append(mode)
                 rows["channel"].append(c)
@@ -91,6 +99,7 @@ def _synthetic(seed=0, n_train=300, n_null=300, n_cells=24, pi=0.6, kappa=1.0, o
     ions = pa.table({
         "acquisition_id": pa.array(rows["acquisition_id"], pa.int64()),
         "query": pa.array(rows["query"], pa.int64()),
+        "target_id": pa.array(rows["target_id"], pa.int64()),
         "scan": pa.array(rows["scan"], pa.int64()),
         "mode": pa.array(rows["mode"], pa.string()),
         "channel": pa.array(rows["channel"], pa.int32()),
@@ -103,7 +112,7 @@ def _synthetic(seed=0, n_train=300, n_null=300, n_cells=24, pi=0.6, kappa=1.0, o
         "chance_count": pa.array(rows["chance_count"], pa.int16()),
     })  # fmt: skip
     runs = pa.table({
-        "acquisition_id": pa.array([100 + r for r in range(len(offsets))], pa.int64()),
+        "acquisition_id": pa.array([acq0 + r for r in range(len(offsets))], pa.int64()),
         "group": groups[: len(offsets)],
         "source": [f"{prefix}{r}" for r in range(len(offsets))],
         "analyzer": ["FTMS"] * len(offsets),
@@ -124,7 +133,7 @@ def synthetic(tmp_path_factory):
 
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        fit = F.fit_ladder(d, pairs, runs, settings=SETTINGS, work_dir=d / "work")
+        fit = _fit_ladder(d, pairs, runs, settings=SETTINGS, work_dir=d / "work")
     assert not [w for w in caught if "calibration" in str(w.message)]
     return ions, pairs, runs, d, fit
 
@@ -215,7 +224,7 @@ def test_row_order_does_not_change_the_fit(synthetic, tmp_path):
     ions, pairs, runs, _, fit = synthetic
     perm = np.random.default_rng(1).permutation(ions.num_rows)
     pq.write_table(ions.take(pa.array(perm)), tmp_path / "part-0.parquet")
-    again = F.fit_ladder(tmp_path / "part-0.parquet", pairs.take(pa.array(np.arange(pairs.num_rows)[::-1])), runs,
+    again = _fit_ladder(tmp_path / "part-0.parquet", pairs.take(pa.array(np.arange(pairs.num_rows)[::-1])), runs,
                          settings=SETTINGS, work_dir=tmp_path / "work")  # fmt: skip
     assert again.parameters.key() == fit.parameters.key()
 
@@ -232,7 +241,7 @@ def test_any_partition_of_the_rows_gives_the_same_fit(synthetic, tmp_path):
         files.append(tmp_path / f"part-{i}.parquet")
         pq.write_table(ions.filter(pa.array((q + ch) % 4 == i)), files[-1])
     for order in (files, files[::-1]):
-        again = F.fit_ladder(order, pairs, runs.take(pa.array([2, 0, 3, 1])), settings=SETTINGS,
+        again = _fit_ladder(order, pairs, runs.take(pa.array([2, 0, 3, 1])), settings=SETTINGS,
                              work_dir=tmp_path / "work")  # fmt: skip
         assert again.parameters.key() == fit.parameters.key()
 
@@ -243,7 +252,7 @@ def test_refusals(synthetic, tmp_path):
         1, "group", pa.array([runs.column("group")[0].as_py()] * runs.num_rows)
     )
     with pytest.raises(ValueError, match="one fold"):
-        F.fit_ladder(
+        _fit_ladder(
             d / "part-0.parquet",
             pairs,
             one_fold,
@@ -251,10 +260,10 @@ def test_refusals(synthetic, tmp_path):
             work_dir=tmp_path / "w1",
         )
     both = pa.concat_tables(
-        [pairs, pairs.slice(0, 1).set_column(3, "role", pa.array(["null"]))]
+        [pairs, pairs.slice(0, 1).set_column(pairs.schema.get_field_index("role"), "role", pa.array(["null"]))]
     )
     with pytest.raises(ValueError, match="both a training and a null"):
-        F.fit_ladder(
+        _fit_ladder(
             d / "part-0.parquet",
             both,
             runs,
@@ -262,13 +271,13 @@ def test_refusals(synthetic, tmp_path):
             work_dir=tmp_path / "w2",
         )
     with pytest.raises(ValueError, match="given twice"):
-        F.fit_ladder([d / "part-0.parquet", d / "part-0.parquet"], pairs, runs, settings=SETTINGS,
+        _fit_ladder([d / "part-0.parquet", d / "part-0.parquet"], pairs, runs, settings=SETTINGS,
                      work_dir=tmp_path / "w3")  # fmt: skip
     nulls = ions.set_column(ions.schema.get_field_index("chance_count"), "chance_count",
                             pa.nulls(ions.num_rows, pa.int16()))  # fmt: skip
     pq.write_table(nulls, tmp_path / "n.parquet")
     with pytest.raises(ValueError, match="chance count"):
-        F.fit_ladder(
+        _fit_ladder(
             tmp_path / "n.parquet",
             pairs,
             runs,
@@ -276,7 +285,7 @@ def test_refusals(synthetic, tmp_path):
             work_dir=tmp_path / "w4",
         )
     with pytest.raises(ValueError, match="R − W|exceed"):
-        F.fit_ladder(d / "part-0.parquet", pairs, runs, settings=F.FitSettings(raw_ppm=20.0),
+        _fit_ladder(d / "part-0.parquet", pairs, runs, settings=F.FitSettings(raw_ppm=20.0),
                      work_dir=tmp_path / "w5")  # fmt: skip
 
 
@@ -284,7 +293,7 @@ def test_no_mode_with_enough_training_pairs_is_refused(synthetic, tmp_path):
     _, pairs, runs, d, _ = synthetic
     s = F.FitSettings(**{**SETTINGS.as_dict(), "min_train_pairs": 10**6})
     with pytest.raises(ValueError, match="nothing can score fold"):
-        F.fit_ladder(d / "part-0.parquet", pairs, runs, settings=s, work_dir=tmp_path / "w")
+        _fit_ladder(d / "part-0.parquet", pairs, runs, settings=s, work_dir=tmp_path / "w")
 
 
 def test_a_weak_run_keeps_no_offset(synthetic, tmp_path):
@@ -294,7 +303,7 @@ def test_a_weak_run_keeps_no_offset(synthetic, tmp_path):
     # Run 3 keeps one training pair: too few anchors.
     q = pairs.column("query").to_numpy()
     keep = ~((acq == 103) & (role == "train") & (q > 0))
-    fit = F.fit_ladder(d / "part-0.parquet", pairs.filter(pa.array(keep)), runs, settings=SETTINGS,
+    fit = _fit_ladder(d / "part-0.parquet", pairs.filter(pa.array(keep)), runs, settings=SETTINGS,
                        work_dir=tmp_path / "w")  # fmt: skip
     assert fit.weak_runs == ("run3",)
     assert fit.parameters.offset("run3", "FTMS") is None
@@ -305,14 +314,14 @@ def test_an_offset_past_r_minus_w_is_refused(tmp_path):
     ions, pairs, runs = _synthetic(n_train=120, n_null=120, offsets=(12.0, 0.0, 1.0, -1.0))
     pq.write_table(ions, tmp_path / "part-0.parquet")
     with pytest.raises(ValueError, match="R − W"):
-        F.fit_ladder(tmp_path / "part-0.parquet", pairs, runs, settings=SETTINGS, work_dir=tmp_path / "w")
+        _fit_ladder(tmp_path / "part-0.parquet", pairs, runs, settings=SETTINGS, work_dir=tmp_path / "w")
 
 
 def test_an_offset_far_from_zero_is_found(tmp_path):
     """A start at the mode of the raw errors: an 8 ppm offset is found."""
     ions, pairs, runs = _synthetic(n_train=150, n_null=150, offsets=(8.0, -7.0, 0.0, 2.0))
     pq.write_table(ions, tmp_path / "part-0.parquet")
-    fit = F.fit_ladder(tmp_path / "part-0.parquet", pairs, runs, settings=SETTINGS, work_dir=tmp_path / "w")
+    fit = _fit_ladder(tmp_path / "part-0.parquet", pairs, runs, settings=SETTINGS, work_dir=tmp_path / "w")
     assert fit.parameters.offset("run0", "FTMS") == pytest.approx(8.0, abs=0.4)
     assert fit.parameters.offset("run1", "FTMS") == pytest.approx(-7.0, abs=0.4)
 
@@ -320,9 +329,9 @@ def test_an_offset_far_from_zero_is_found(tmp_path):
 def test_offsets_of_runs_the_fit_did_not_see(synthetic, tmp_path):
     fit = synthetic[4]
     new = (-4.0, 6.0, 1.5, -0.5)
-    ions, pairs, runs = _synthetic(seed=5, n_train=150, n_null=0, offsets=new, prefix="new")
+    ions, pairs, runs = _synthetic(seed=5, n_train=150, n_null=0, offsets=new, prefix="new", acq0=200)
     pq.write_table(ions, tmp_path / "part-0.parquet")
-    ps, weak = F.fit_offsets(tmp_path / "part-0.parquet", pairs, runs, fit.parameters, settings=SETTINGS,
+    ps, weak = _fit_offsets(tmp_path / "part-0.parquet", pairs, runs, fit.parameters, settings=SETTINGS,
                              work_dir=tmp_path / "w")  # fmt: skip
     assert weak == ()
     for r, mu in enumerate(new):
@@ -350,7 +359,7 @@ MODE2 = "FTMS/HCD/35"
 def _fit(tmp_path, ions, pairs, runs, settings=SETTINGS, name="w"):
     path = tmp_path / f"{name}.parquet"
     pq.write_table(ions, path)
-    return F.fit_ladder(path, pairs, runs, settings=settings, work_dir=tmp_path / f"{name}-work")
+    return _fit_ladder(path, pairs, runs, settings=settings, work_dir=tmp_path / f"{name}-work")
 
 
 def _set(table, name, values):
@@ -457,7 +466,7 @@ def test_a_mode_short_of_pairs_in_one_fold_takes_the_references_there(tmp_path):
     assert to == MODE2 and p0.extra["fitted_as"] == MODE
     np.testing.assert_array_equal(p0.a, ps.params[(MODE, 0)].a)
     assert ps.resolve(MODE2, 1)[1].extra["fitted_as"] == MODE2
-    again, weak = F.fit_offsets(tmp_path / "w.parquet", pairs, runs, ps, settings=s, work_dir=tmp_path / "o")
+    again, weak = _fit_offsets(tmp_path / "w.parquet", pairs, runs, ps, settings=s, work_dir=tmp_path / "o")
     assert weak == tuple(fit.weak_runs)
     for r in range(4):
         assert again.offset(f"run{r}", "FTMS") == ps.offset(f"run{r}", "FTMS")
@@ -472,12 +481,12 @@ def _lone_point_rows(acq, n, *, x=5.0, scan=12, q0=500000, pct=None, empty=0):
         q = q0 + i
         sc = scan if pct is None else 900000 + i
         has = i < n
-        rows.append({"acquisition_id": acq, "query": q, "scan": sc, "mode": MODE, "channel": 0, "ion_class": 0,
+        rows.append({"acquisition_id": acq, "query": q, "target_id": q, "scan": sc, "mode": MODE, "channel": 0, "ion_class": 0,
                      "g_bin": 0, "point_index": 0 if has else None, "error_raw": x if has else None,
                      "intensity": 1e5 if has else None,
                      "percentile": (0.5 if pct is None else pct[i % len(pct)]) if has else None,
                      "chance_count": 3})  # fmt: skip
-        pairs.append({"acquisition_id": acq, "query": q, "scan": sc, "role": "train"})
+        pairs.append({"acquisition_id": acq, "query": q, "scan": sc, "target_id": q, "role": "train"})
     return rows, pairs
 
 
@@ -497,7 +506,7 @@ def test_one_point_claimed_by_many_queries_is_no_anchor(tmp_path):
     pq.write_table(ions.filter(pa.array(q % 2 == 0)), tmp_path / "a.parquet")
     pq.write_table(ions.filter(pa.array(q % 2 == 1)), tmp_path / "b.parquet")
     s = F.FitSettings(**{**SETTINGS.as_dict(), "min_anchors": 50})
-    fit = F.fit_ladder([tmp_path / "a.parquet", tmp_path / "b.parquet"], pairs, runs, settings=s,
+    fit = _fit_ladder([tmp_path / "a.parquet", tmp_path / "b.parquet"], pairs, runs, settings=s,
                        work_dir=tmp_path / "w")  # fmt: skip
     assert "run0" in fit.weak_runs and fit.parameters.offset("run0", "FTMS") is None
     assert fit.parameters.meta["runs"]["100"]["anchors"] == 0
@@ -511,8 +520,8 @@ def _one_cell_runs(data):
     for r, rows in enumerate(data):
         runs.append({"acquisition_id": r, "group": groups[r], "source": f"r{r}", "analyzer": "FTMS"})
         for i, (role, x, pct) in enumerate(rows):
-            pairs.append({"acquisition_id": r, "query": i, "scan": i, "role": role})
-            ions.append({"acquisition_id": r, "query": i, "scan": i, "mode": MODE, "channel": 0, "ion_class": 0,
+            pairs.append({"acquisition_id": r, "query": i, "scan": i, "target_id": i, "role": role})
+            ions.append({"acquisition_id": r, "query": i, "target_id": i, "scan": i, "mode": MODE, "channel": 0, "ion_class": 0,
                          "g_bin": 0, "point_index": None if x is None else 0, "error_raw": x,
                          "intensity": None if x is None else 1e4, "percentile": pct, "chance_count": 4})  # fmt: skip
     schema = _synthetic(n_train=1, n_null=0, n_cells=1, offsets=(0.0,))[0].schema
@@ -587,18 +596,18 @@ def test_run_identity_and_fold_assignments_are_checked(synthetic, tmp_path):
     for ``fit_offsets`` a run moved to another group or another namespace."""
     ions, pairs, runs, d, fit = synthetic
     with pytest.raises(ValueError, match="same run"):
-        F.fit_ladder(d / "part-0.parquet", pairs, _set(runs, "source", ["run0", "run0", "run2", "run3"]),
+        _fit_ladder(d / "part-0.parquet", pairs, _set(runs, "source", ["run0", "run0", "run2", "run3"]),
                      settings=SETTINGS, work_dir=tmp_path / "a")  # fmt: skip
     with pytest.raises(ValueError, match="nulls"):
-        F.fit_ladder(d / "part-0.parquet", pairs, _set(runs, "source", ["run0", None, "run2", "run3"]),
+        _fit_ladder(d / "part-0.parquet", pairs, _set(runs, "source", ["run0", None, "run2", "run3"]),
                      settings=SETTINGS, work_dir=tmp_path / "b")  # fmt: skip
     g = runs.column("group").to_pylist()
     with pytest.raises(ValueError, match="was fitted in group"):
-        F.fit_offsets(d / "part-0.parquet", pairs, _set(runs, "group", [g[2], g[1], g[0], g[3]]), fit.parameters,
+        _fit_offsets(d / "part-0.parquet", pairs, _set(runs, "group", [g[2], g[1], g[0], g[3]]), fit.parameters,
                       settings=SETTINGS, work_dir=tmp_path / "c")  # fmt: skip
     other = F.FitSettings(**{**SETTINGS.as_dict(), "namespace": "batch"})
     with pytest.raises(ValueError, match="namespace"):
-        F.fit_offsets(d / "part-0.parquet", pairs, runs, fit.parameters, settings=other, work_dir=tmp_path / "d")
+        _fit_offsets(d / "part-0.parquet", pairs, runs, fit.parameters, settings=other, work_dir=tmp_path / "d")
 
 
 def test_rows_outside_the_membership_and_null_only_modes_are_ignored(synthetic, tmp_path):
@@ -610,9 +619,9 @@ def test_rows_outside_the_membership_and_null_only_modes_are_ignored(synthetic, 
     again = _fit(tmp_path, pa.concat_tables([ions, stray]), pairs, runs)
     assert again.parameters.key() == fit.parameters.key()
     spec = [((MODE, 150, 0), ("ITMS/CID/35", 0, 2))] * 4
-    new, new_pairs, new_runs = _synthetic(seed=5, offsets=(-4.0, 6.0, 1.5, -0.5), prefix="new", spec=spec)
+    new, new_pairs, new_runs = _synthetic(seed=5, offsets=(-4.0, 6.0, 1.5, -0.5), prefix="new", spec=spec, acq0=200)
     pq.write_table(new, tmp_path / "new.parquet")
-    ps, weak = F.fit_offsets(tmp_path / "new.parquet", new_pairs, new_runs, fit.parameters, settings=SETTINGS,
+    ps, weak = _fit_offsets(tmp_path / "new.parquet", new_pairs, new_runs, fit.parameters, settings=SETTINGS,
                              work_dir=tmp_path / "o")  # fmt: skip
     assert weak == () and ps.offset("new0", "FTMS") == pytest.approx(-4.0, abs=0.3)
 
@@ -627,7 +636,7 @@ def test_rows_extracted_with_other_settings_are_refused(synthetic, tmp_path):
         stamp = {b"x.massspec.ladder": json.dumps(rec).encode(), b"x.massspec.ladder.key": b"k"}
         pq.write_table(ions.replace_schema_metadata(stamp), tmp_path / "s.parquet")
         with pytest.raises(ValueError, match=match):
-            F.fit_ladder(tmp_path / "s.parquet", pairs, runs, settings=SETTINGS, work_dir=tmp_path / "w")
+            _fit_ladder(tmp_path / "s.parquet", pairs, runs, settings=SETTINGS, work_dir=tmp_path / "w")
 
 
 def test_strict_refuses_a_fit_that_did_not_converge(synthetic, tmp_path):
@@ -636,10 +645,10 @@ def test_strict_refuses_a_fit_that_did_not_converge(synthetic, tmp_path):
     ions, pairs, runs, d, _ = synthetic
     one = {**SETTINGS.as_dict(), "max_iter": 1}
     with pytest.raises(RuntimeError, match="did not converge"):
-        F.fit_ladder(d / "part-0.parquet", pairs, runs, settings=F.FitSettings(**{**one, "strict": True}),
+        _fit_ladder(d / "part-0.parquet", pairs, runs, settings=F.FitSettings(**{**one, "strict": True}),
                      work_dir=tmp_path / "a")  # fmt: skip
     with pytest.warns(RuntimeWarning, match="did not converge"):
-        fit = F.fit_ladder(d / "part-0.parquet", pairs, runs, settings=F.FitSettings(**one), work_dir=tmp_path / "b")
+        fit = _fit_ladder(d / "part-0.parquet", pairs, runs, settings=F.FitSettings(**one), work_dir=tmp_path / "b")
     assert any("did not converge" in w for w in fit.warnings)
     assert fit.parameters.params[(MODE, 0)].extra["converged"] is False
 
@@ -651,8 +660,8 @@ def test_repeated_fits_in_one_work_directory(synthetic, tmp_path):
     inp = tmp_path / "in"
     inp.mkdir()
     pq.write_table(ions, inp / "part-0.parquet")
-    a = F.fit_ladder(inp, pairs, runs, settings=SETTINGS, work_dir=inp / "work")
-    b = F.fit_ladder(inp, pairs, runs, settings=SETTINGS, work_dir=inp / "work")
+    a = _fit_ladder(inp, pairs, runs, settings=SETTINGS, work_dir=inp / "work")
+    b = _fit_ladder(inp, pairs, runs, settings=SETTINGS, work_dir=inp / "work")
     assert a.parameters.key() == b.parameters.key() == fit.parameters.key()
     assert not list((inp / "work").iterdir())
 
@@ -686,3 +695,242 @@ def test_p0_is_one_runs_rate():
     with pytest.raises(ValueError, match="pooled"):
         F.ladder_p0(zero)
     assert F.ladder_p0(zero, pooled=0.01) == (0.01, "pooled")
+
+
+# ── Codex's re-review of PR B (2026-12-25): a test for each finding ─────
+
+
+def _gem_rows(h: int):
+    """Codex's 12-bin case: one class, 478 one-cell pairs of purity bin 0
+    with ``h`` hits at 0 ppm, and one hit in two cells of each other bin;
+    five null hits in 100 null cells. In each fold's run."""
+    rows = [("train", 0.0, 0.55)] * h + [("train", None, None)] * (478 - h)
+    rows += [("train", 0.0, 0.55), ("train", None, None)] * 11
+    rows += [("null", 0.0, 0.55)] * 5 + [("null", None, None)] * 95
+    ions, pairs, runs = _one_cell_runs([rows, [], rows])
+    gb = ([0] * 478 + list(np.repeat(np.arange(1, 12), 2)) + [0] * 100) * 2
+    return _set(ions, "g_bin", gb), pairs, runs
+
+
+def test_a_mode_in_one_fold_leaves_the_other_folds_fit_bit_identical(tmp_path):
+    """Re-review 1: one null scan of a fold-0 run given another mode (one
+    that sorts first, so every fit index moves) changes nothing trained on
+    fold 1, bit for bit: its parameters, its runs' calibration offsets, and
+    the held-out offsets of fold 0's runs, which those parameters give."""
+    ions, pairs, runs = _synthetic(seed=0, n_train=250, n_null=100, n_cells=6)
+    s = F.FitSettings(**{**SETTINGS.as_dict(), "reference_mode": MODE})
+    acq = ions.column("acquisition_id").to_numpy()
+    q = ions.column("query").to_numpy()
+    moved = _set(ions, "mode", np.where((acq == 101) & (q == 250), "FTMS/CID/35", MODE).tolist())
+    a = _fit(tmp_path, ions, pairs, runs, settings=s, name="a")
+    b = _fit(tmp_path, moved, pairs, runs, settings=s, name="b")
+    assert "FTMS/CID/35" in {k[0] for k in b.parameters.params}
+    pa_, pb_ = a.parameters.params[(MODE, 0)], b.parameters.params[(MODE, 0)]
+    for name in ("a", "beta", "kappa", "sigma", "f_real", "f_null", "lam"):
+        np.testing.assert_array_equal(getattr(pa_, name), getattr(pb_, name))
+    for k in ("102", "103"):
+        assert a.parameters.meta["runs"][k]["calibration_mu"] == b.parameters.meta["runs"][k]["calibration_mu"]
+    for r in ("run0", "run1"):
+        assert a.parameters.offset(r, "FTMS") == b.parameters.offset(r, "FTMS")
+
+
+def test_a_held_out_offset_is_the_same_alone_or_beside_any_runs(tmp_path):
+    """Re-review 2: a run's offset by ``fit_offsets`` alone, beside a run of
+    its fold, beside a run of the other fold, and beside all: the fit's own,
+    bit for bit, and so is its weight (a weak decision cannot flip)."""
+    ions, pairs, runs = _synthetic(seed=0, n_train=25, n_null=30, n_cells=10)
+    s = F.FitSettings(min_train_pairs=1, min_null_cells=1, max_iter=60, min_anchors=5, tolerance=1e-5)
+    fit = _fit(tmp_path, ions, pairs, runs, settings=s)
+    sets = []
+    for sub in ([0], [0, 1], [0, 2], [0, 1, 2, 3]):
+        keep = pa.compute.is_in(pairs.column("acquisition_id"), value_set=pa.array([100 + j for j in sub]))
+        ps, _ = _fit_offsets(tmp_path / "w.parquet", pairs.filter(keep), runs.take(sub), fit.parameters, settings=s,
+                             work_dir=tmp_path / f"o{len(sub)}{sub[-1]}")  # fmt: skip
+        sets.append(ps)
+    assert {ps.offset("run0", "FTMS") for ps in sets} == {fit.parameters.offset("run0", "FTMS")}
+    weights = {ps.meta["offsets_added"][-1]["runs"]["100"]["weight"] for ps in sets}
+    assert weights == {fit.parameters.meta["runs"]["100"]["held_out_weight"]}
+
+
+def test_a_refused_pi_proposal_takes_its_conditional_m_step(tmp_path):
+    """Re-review 4: the hierarchy's +0.5 pseudo-count on eleven two-cell
+    bins makes its proposal lower the objective at every step; π had stayed
+    at its start (0.5) and the fit had been reported converged. Now π takes
+    the exact conditional M-step: bin 0 at its raw fraction 260/478, the
+    objective 1.83 nats higher (Codex's figure), converged under strict."""
+    ions, pairs, runs = _gem_rows(260)
+    fit = _fit(tmp_path, ions, pairs, runs, settings=F.FitSettings(supply="purity", strict=True))
+    p = fit.parameters.params[(MODE, 0)]
+    pi = 1 / (1 + np.exp(-(p.a[0] + p.beta)))
+    assert pi[0] == pytest.approx(260 / 478, abs=2e-3)
+    assert p.extra["converged"] and not p.extra["stalled"]
+    assert p.extra["pi_refused"] >= 1 and p.extra["pi_mstep"] >= 1
+    assert p.extra["objective"] > 334.6  # 332.82 at π = 0.5
+
+
+def test_pi_m_step_raises_q():
+    rng = np.random.default_rng(9)
+    n = rng.integers(0, 30, (360, 12)).astype(float)
+    n[200:] = 0
+    r = rng.uniform(0, 1, n.shape) * n
+    a0, b0 = rng.normal(0, 1, 360), rng.normal(0, 1, 12)
+
+    def q(a, b):
+        p = 1 / (1 + np.exp(-(a[:, None] + b[None, :])))
+        return float(np.sum(r * np.log(p) + (n - r) * np.log1p(-p)))
+
+    a, b = F._pi_mstep(r, n, a0, b0)
+    assert q(a, b) > q(a0, b0)
+    np.testing.assert_array_equal(a[200:], a0[200:])  # no channels: kept
+
+
+def test_a_weak_run_does_not_shrink_the_widths(tmp_path):
+    """Re-review 5: a weak run's one training point centred on itself had
+    driven its fold's σ to 0.25 ppm, which then moved a strong run of the
+    other fold from +3 to +5 ppm; and an all-weak fit had learned nothing
+    (π = 0.001). Weak runs are now refitted at μ = 0."""
+    null = [("null", 0.0, 0.55)] + [("null", None, None)] * 99
+    weak = [("train", 8.0, 0.55)] + [("train", None, None)] * 499 + null
+    strong = [("train", 1.0, 0.55)] * 250 + [("train", 5.0, 0.55)] * 250 + null
+    fit = _fit(tmp_path, *_one_cell_runs([weak, [], strong]), settings=F.FitSettings(strict=True), name="a")
+    assert fit.weak_runs == ("r0",)
+    assert fit.parameters.meta["runs"]["0"]["calibration_mu"] == 0.0
+    assert fit.parameters.offset("r2", "FTMS") == pytest.approx(3.0, abs=0.1)
+    assert fit.parameters.params[(MODE, 1)].extra["calibration"]["sigma"][3] > 1.0
+    rows = [("train", 9.5, (i % 10 + 0.5) / 10) for i in range(40)] + [("train", None, None)] * 460
+    rows += [("null", 1.0, 0.55)] + [("null", None, None)] * 99
+    fit = _fit(tmp_path, *_one_cell_runs([rows, [], rows]), settings=F.FitSettings(strict=True), name="b")
+    p = fit.parameters.params[(MODE, 0)]
+    assert p.sigma[3] > 1.0 and 1 / (1 + np.exp(-(p.a[0] + p.beta[0]))) > 0.01
+    assert p.extra["objective"] > -320.0  # −360.95 with σ at 0.25
+
+
+def _small_fit(tmp_path):
+    null = [("null", 0.0, 0.55), ("null", None, None)]
+    data = [[("train", 4.0, 0.55)] * 100 + null, [], [("train", -3.0, 0.55)] * 100 + null]
+    s = F.FitSettings(min_train_pairs=1, min_null_cells=1, max_iter=60)
+    return _fit(tmp_path, *_one_cell_runs(data), settings=s), s
+
+
+def _more(tmp_path, rows, acq, source, group):
+    ions, pairs, _ = _one_cell_runs([rows])
+    ions, pairs = _set(ions, "acquisition_id", [acq] * ions.num_rows), _set(pairs, "acquisition_id",
+                                                                           [acq] * pairs.num_rows)  # fmt: skip
+    runs = pa.table({"acquisition_id": [acq], "group": [group], "source": [source], "analyzer": ["FTMS"]})
+    pq.write_table(ions, tmp_path / "more.parquet")
+    return ions, pairs, runs
+
+
+def test_fit_offsets_keeps_each_runs_identity(tmp_path):
+    """Re-review 6: a new acquisition under a known (source, analyzer), and
+    a known acquisition under a new source, are refused (one had replaced
+    the other's offset); a run solved again and now weak loses its offset
+    and is listed weak; the history records each run's analyzer."""
+    fit, s = _small_fit(tmp_path)
+    g = _groups()
+    ps = fit.parameters
+    _, pairs, runs = _more(tmp_path, [("train", -8.0, 0.55)] * 100, 12, "r0", g[2])
+    with pytest.raises(ValueError, match="collide"):
+        _fit_offsets(tmp_path / "more.parquet", pairs, runs, ps, settings=s, work_dir=tmp_path / "w1")
+    _, pairs, runs = _more(tmp_path, [("train", 1.0, 0.55)] * 100, 0, "new", g[0])
+    with pytest.raises(ValueError, match="is source"):
+        _fit_offsets(tmp_path / "more.parquet", pairs, runs, ps, settings=s, work_dir=tmp_path / "w2")
+    _, pairs, runs = _more(tmp_path, [("train", 1.0, 0.55)] * 5, 0, "r0", g[0])
+    again, weak = _fit_offsets(tmp_path / "more.parquet", pairs, runs, ps, settings=s, work_dir=tmp_path / "w3")
+    assert weak == ("r0",) and again.offset("r0", "FTMS") is None
+    assert "r0" in again.meta["weak_runs"] and again.meta["runs"]["0"]["weak"]
+    assert again.meta["offsets_added"][-1]["runs"]["0"]["analyzer"] == "FTMS"
+    assert F.run_fold(again, "r0", "FTMS") == F.fold_of(g[0])
+    assert F.run_fold(again, "nobody", "FTMS") is None
+
+
+def test_explicit_inputs_are_read_wherever_they_are(tmp_path):
+    """Re-review 8: an explicit file inside ``work_dir`` had been skipped
+    without a word (one run's training pairs lost); only a fit's own
+    working directory is never read."""
+    null = [("null", 0.0, 0.55), ("null", None, None)]
+    ions, pairs, runs = _one_cell_runs([[("train", x, 0.55)] * 100 + null for x in (1.0, 5.0, 2.0)])
+    inside = tmp_path / "work"
+    inside.mkdir()
+    files = []
+    for j in range(3):
+        files.append((inside if j == 1 else tmp_path) / f"r{j}.parquet")
+        pq.write_table(ions.filter(pa.compute.equal(ions.column("acquisition_id"), j)), files[-1])
+    s = F.FitSettings(min_train_pairs=1, min_null_cells=1, max_iter=60)
+    out = _fit_ladder(files, pairs, runs, settings=s, work_dir=tmp_path / "elsewhere")
+    under = _fit_ladder(files, pairs, runs, settings=s, work_dir=inside)
+    assert under.parameters.key() == out.parameters.key()
+    assert under.parameters.offset("r1", "FTMS") == pytest.approx(5.0, abs=0.1)
+    marked = tmp_path / "ladder-fit-x"
+    marked.mkdir()
+    (marked / F._MARKER).touch()
+    pq.write_table(ions, marked / "run.parquet")
+    with pytest.raises(ValueError, match="working"):
+        _fit_ladder(marked / "run.parquet", pairs, runs, settings=s, work_dir=tmp_path / "w")
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    with pytest.raises(ValueError, match="no ion rows in"):
+        _fit_ladder([files[0], empty], pairs, runs, settings=s, work_dir=tmp_path / "w")
+
+
+def test_membership_is_bound_to_its_targets_and_rows_to_their_stamp(tmp_path):
+    """Re-review 9: membership made for another extraction (a query that is
+    now another target) had silently trained on a decoy; unstamped rows, a
+    stamp missing a field, and malformed rows are refused."""
+    import json
+
+    null = [("null", 0.0, 0.55), ("null", None, None)]
+    ions, pairs, runs = _one_cell_runs([[("train", 1.0, 0.55)] * 50 + null, [], [("train", 2.0, 0.55)] * 50 + null])
+    s = F.FitSettings(min_train_pairs=1, min_null_cells=1, max_iter=60)
+    t = pairs.column("target_id").to_numpy()
+    with pytest.raises(ValueError, match="another extraction"):
+        _fit(tmp_path, ions, _set(pairs, "target_id", np.where(t == 0, 99, t).tolist()), runs, settings=s)
+    with pytest.raises(ValueError, match="target_id"):
+        _fit(tmp_path, ions, pairs.drop_columns(["target_id"]), runs, settings=s)
+    pq.write_table(ions, tmp_path / "u.parquet")
+    with pytest.raises(ValueError, match="no ladder stamp"):
+        F.fit_ladder(tmp_path / "u.parquet", pairs, runs, settings=s, work_dir=tmp_path / "w")
+    rec = {"raw_ppm": 30.0, "context": {"g": "scan"}}
+    stamp = {b"x.massspec.ladder": json.dumps(rec).encode(), b"x.massspec.ladder.key": b"k"}
+    pq.write_table(ions.replace_schema_metadata(stamp), tmp_path / "s.parquet")
+    with pytest.raises(ValueError, match="lacks"):
+        F.fit_ladder(tmp_path / "s.parquet", pairs, runs, settings=s, work_dir=tmp_path / "w")
+    for column, value, match in (("mode", "", "mode is empty"), ("channel", None, "no channel")):
+        col = ions.column(column).to_pylist()
+        col[0] = value
+        with pytest.raises(ValueError, match=match):
+            _fit(tmp_path, _set(ions, column, col), pairs, runs, settings=s)
+
+
+def test_the_plan_says_how_each_mode_and_fold_is_scored(tmp_path):
+    """Re-review 7 (the fit's side): every (mode, scoring fold) is recorded
+    as its own fit, the reference's, or skipped with why, so a scorer can
+    leave a skipped pair unscored rather than fail, and report the mode
+    whose parameters it used."""
+    null = [("null", 0.0, 0.55), ("null", None, None)]
+    rows = [("train", 0.0, 0.55)] * 100 + null
+    ions, pairs, runs = _one_cell_runs([rows + [("train", -2.0, 0.55)] * 60 + null, [], rows])
+    n = ions.num_rows
+    is_b = (ions.column("acquisition_id").to_numpy() == 0) & (ions.column("query").to_numpy() >= 102)
+    ions = _set(ions, "mode", np.where(is_b, MODE2, MODE).tolist())
+    s = F.FitSettings(min_train_pairs=1, min_null_cells=1, max_iter=60)
+    plan = _fit(tmp_path, ions, pairs, runs, settings=s, name="a").parameters.meta["plan"]
+    assert plan[f"{MODE2}|0"]["status"] == "skipped" and plan[f"{MODE2}|0"]["fitted_as"] is None
+    assert plan[f"{MODE2}|1"] == {"status": "own", "fitted_as": MODE2, "reason": ""}
+    ref = F.FitSettings(**{**s.as_dict(), "reference_mode": MODE})
+    plan = _fit(tmp_path, ions, pairs, runs, settings=ref, name="b").parameters.meta["plan"]
+    assert plan[f"{MODE2}|0"]["status"] == "reference" and plan[f"{MODE2}|0"]["fitted_as"] == MODE
+    assert n == ions.num_rows
+
+
+def test_hits_of_a_finished_fit_are_not_read(tmp_path):
+    """Re-review 3: an E-step reads only the hit files of fits still
+    iterating (it had decoded every file and then masked its rows)."""
+    sel = F._Selection(h_counts=np.zeros((2, 360, 41)), hits=np.zeros((2, 360)), null_pct=np.zeros((2, 10)),
+                       n_null=np.zeros(2), miss=np.zeros((2, 360, 6, 41)), exposure=np.zeros((2, 360, 6)),
+                       hit_parts=[(tmp_path / "absent.parquet", np.array([1]))])  # fmt: skip
+    theta = F._Theta(a=np.zeros((2, 360)), beta=np.zeros((2, 6)), sigma=np.full((2, 11), 3.0),
+                     f_real=np.ones((2, 10)))  # fmt: skip
+    chance = F._Chance(kappa=np.ones((2, 360)), f_null=np.ones((2, 10)), source=np.array([0, 1]), notes={})
+    obj, _ = F._evaluate(theta, sel, chance, np.array([True, False]), F.FitSettings(), 6)
+    assert np.isfinite(obj[0])

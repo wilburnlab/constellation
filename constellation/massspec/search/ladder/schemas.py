@@ -16,6 +16,8 @@ __all__ = [
     "LADDER_CANDIDATE_TABLE",
 ]
 
+_PPM = {b"unit": b"ppm"}
+
 _IDENTITY = [
     pa.field("acquisition_id", pa.int64(), nullable=False),
     pa.field("query", pa.int64(), nullable=False),
@@ -59,23 +61,37 @@ LADDER_EVIDENCE_TABLE: pa.Schema = pa.schema(
         pa.field("purity", pa.float64(), nullable=True),
         pa.field("purity_unclipped", pa.float64(), nullable=True),
         pa.field("purity_partial", pa.bool_(), nullable=True),
+        # Whether every isotope of the share's set had a channel, acquired,
+        # at the brackets used (``CoIsolation.complete``); false where the
+        # plan gave an isotope none even when the purity is null (Codex's
+        # review of PR A, H3); null without MS1.
+        pa.field("purity_complete", pa.bool_(), nullable=True),
         # The header flag (§1.2): 1 names the query, 0 another, null unknown;
         # the isotope it names.
         pa.field("header_match", pa.int8(), nullable=True),
         pa.field("header_isotope", pa.int8(), nullable=True),
-        # The supply covariate g (log10), its bin, and what it was made from:
-        # "scan" (TIC·iit), "purity" (purity·TIC·iit), or under a purity g
-        # "scan:unknown" / "scan:partial" / "scan:incomplete", the scan's
-        # own supply in the fallback bins where the purity is uncertain.
+        # The supply covariate g (log10; −inf for a measured 0), its bin, and
+        # what it was made from: "scan" (TIC·iit), "purity" (purity·TIC·iit),
+        # under a purity g "scan:unknown" / "scan:partial" /
+        # "scan:incomplete" (the scan's own supply in the fallback bins, and
+        # why the purity was not used), or "missing" (no TIC or injection
+        # time: g null, the missing bin).
         pa.field("g", pa.float64(), nullable=True),
         pa.field("g_bin", pa.int8(), nullable=False),
         pa.field("g_source", pa.string(), nullable=False),
-        # The run's offset the errors were corrected by (ppm) and where it came
-        # from: "fitted", "given", "parity" (an offset function of RT), "none".
-        pa.field("mu_run", pa.float64(), nullable=True),
+        # The offset the errors were corrected by (ppm), the one applied (0
+        # where none was: "none"), and where it came from: "fitted", "given"
+        # (or a caller's own name), "parity" (the prototype's grid of RT).
+        pa.field("mu_run", pa.float64(), nullable=False, metadata=_PPM),
         pa.field("mu_source", pa.string(), nullable=False),
+        # The key of the parameters that scored the row (``ParameterSet.key``):
+        # what a precursor score names its engine by, row by row, so rows of
+        # several parameter sets are never relabelled (Codex's review, M4).
+        pa.field("parameters", pa.string(), nullable=False),
     ],
-    metadata={b"schema_name": b"LadderEvidenceTable", b"schema_version": b"1"},
+    # v2 (Codex's review of PR A): ``purity_complete``, ``parameters``, and
+    # ``mu_run`` the offset applied (0, not null, under "none").
+    metadata={b"schema_name": b"LadderEvidenceTable", b"schema_version": b"2"},
 )
 
 #: One row per (query, MS2 scan, ion) with a cell; for the ion-row reducer,
@@ -86,6 +102,14 @@ LADDER_ION_TABLE: pa.Schema = pa.schema(
         pa.field("acquisition_id", pa.int64(), nullable=False),
         pa.field("query", pa.int64(), nullable=False),
         pa.field("target_id", pa.int64(), nullable=False),
+        # The pair's identity, as the evidence table has it (Codex's review
+        # of PR A, M5): rows of two populations or passes never share a key.
+        pa.field("precursor_id", pa.int64(), nullable=True),
+        pa.field("peptide_id", pa.int64(), nullable=True),
+        pa.field("is_decoy", pa.bool_(), nullable=False),
+        pa.field("decoy_set", pa.int16(), nullable=True),
+        pa.field("pass", pa.int8(), nullable=False),
+        pa.field("role", pa.string(), nullable=False),
         pa.field("scan", pa.int64(), nullable=False),
         # The scan's fragmentation mode (null where its scan records none).
         pa.field("mode", pa.string(), nullable=True),
@@ -100,22 +124,30 @@ LADDER_ION_TABLE: pa.Schema = pa.schema(
         # (all rows of the scorer's per-ion output are).
         pa.field("point_index", pa.int32(), nullable=True),
         pa.field("mz_observed", pa.float64(), nullable=True),
-        pa.field("error_raw", pa.float64(), nullable=True),
+        pa.field("error_raw", pa.float64(), nullable=True, metadata=_PPM),
         pa.field("intensity", pa.float64(), nullable=True),
         pa.field("percentile", pa.float64(), nullable=True),
         pa.field("selected", pa.bool_(), nullable=False),
         # The residual e (ppm, after the offset) and whether |e| ≤ W.
-        pa.field("error", pa.float64(), nullable=True),
+        pa.field("error", pa.float64(), nullable=True, metadata=_PPM),
         pa.field("matched", pa.bool_(), nullable=False),
+        # Whether another ion of the pair selected the same point (each still
+        # counted; the flag is of the selection, matched or not).
         pa.field("shared", pa.bool_(), nullable=False),
         # The cell's chance count h; null where the sweep gave the cell none
         # (an empty cell under matched shadows: not a count of 0).
         pa.field("chance_count", pa.int16(), nullable=True),
+        # The pair's covariates: its supply bin and what g was made from, the
+        # fold it was scored in, and the offset applied (ppm).
         pa.field("g_bin", pa.int8(), nullable=False),
+        pa.field("g_source", pa.string(), nullable=False),
+        pa.field("fold", pa.int8(), nullable=True),
+        pa.field("mu_run", pa.float64(), nullable=False, metadata=_PPM),
         # The ion's LLR (nats); null in the ion-row reducer's rows.
         pa.field("llr", pa.float64(), nullable=True),
     ],
-    # v2: ``mode`` (the fit is keyed by it).
+    # v2: ``mode`` (the fit is keyed by it), the pair's identity and
+    # covariates (Codex's review of PR A, M5).
     metadata={b"schema_name": b"LadderIonTable", b"schema_version": b"2"},
 )
 

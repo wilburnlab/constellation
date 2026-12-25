@@ -36,7 +36,7 @@ targets by ``peptide_id``. A target without a family is refused.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -52,10 +52,13 @@ from constellation.massspec.search.ladder.schemas import (
     LADDER_SCAN_COUNT_TABLE,
 )
 from constellation.massspec.search.ladder.scorer import (
+    _check_max_queries,
     _chunks,
+    _co_isolation,
     _evidence_rows,
     _ladder_run,
     _ladder_setup,
+    check_population,
     check_sweep,
 )
 
@@ -179,8 +182,8 @@ def _partial_rows(ev: pa.Table, plan, local: np.ndarray, families: FamilyIndex) 
         raise ValueError("a competing target's is_decoy is null")
     col = {
         **{f.name: ev.column(f.name) for f in LADDER_PARTIAL_TABLE if f.name in ev.column_names},
-        "precursor_mz": pa.array(np.asarray(plan.targets.column("precursor_mz").take(pa.array(local)).to_numpy(
-            zero_copy_only=False), np.float64)),
+        # The compiled m/z: a target's own column may be null (computed).
+        "precursor_mz": pa.array(np.asarray(plan.precursor_mz, np.float64)[local]),
         "identity_family": pa.array(ident.astype(np.int64)),
         "localization_family": pa.array(loc.astype(np.int64)),
     }  # fmt: skip
@@ -210,6 +213,7 @@ class LadderCompetitor:
     acquisition_id: int = 0
     k: int = 20
     max_queries: int = 2048
+    _key: str = field(default="", init=False, repr=False, compare=False)
     name: ClassVar[str] = "ladder_partials"
     schema: ClassVar[pa.Schema] = LADDER_PARTIAL_TABLE
     gated: ClassVar[bool] = False
@@ -218,6 +222,8 @@ class LadderCompetitor:
     def __post_init__(self) -> None:
         if self.context.parameters is None:
             raise ValueError("competition scores with parameters")
+        object.__setattr__(self, "max_queries", _check_max_queries(self.max_queries))
+        object.__setattr__(self, "_key", self.context.parameters.key())
         if int(self.k) < 1:
             raise ValueError("k must be >= 1")
         if self.context.g == "purity" and self.totals is None:
@@ -230,15 +236,13 @@ class LadderCompetitor:
     def reduce(self, batch) -> dict[str, pa.Table]:
         check_sweep(batch, self.context)
         parts = []
-        for chunk in _chunks(batch.queries, int(self.max_queries)):
-            co = None
-            if self.totals is not None:
-                from constellation.massspec.sweep.windows import co_isolation
-
-                co = co_isolation(batch, self.totals, queries=chunk)
-            lc = ladder_cells(batch, self.context, co_isolation=co, queries=chunk)
-            ev = _evidence_rows(batch, lc, self.context, self.acquisition_id, 1, "search")
-            parts.append(_partial_rows(ev, batch.plan, lc.query, self.families))
+        # Each chunk on a batch of its own, as LadderScorer scores (Codex's
+        # review of PR A, M9), its populations checked where rows are made.
+        for sub in _chunks(batch, self.max_queries):
+            check_population(sub.plan, sub.queries)
+            lc = ladder_cells(sub, self.context, co_isolation=_co_isolation(sub, self.totals))
+            ev = _evidence_rows(sub, lc, self.context, self.acquisition_id, 1, "search", self._key)
+            parts.append(_partial_rows(ev, sub.plan, lc.query, self.families))
         rows = pa.concat_tables(parts) if parts else LADDER_PARTIAL_TABLE.empty_table()
         return {"ladder_partials": _keep(rows, int(self.k)), "ladder_scan_counts": _counts(rows)}
 

@@ -110,8 +110,15 @@ def pilot_rows(pairs: pa.Table, ions: pa.Table) -> PilotRows:
     return PilotRows(
         g=g, inwin=inwin, e=e, cls=cls.astype(np.int64), gb=gb.astype(np.int64), inten=_np(ions, "inten", np.float32),
         pct=_np(ions, "pct", np.float32), h=_np(ions, "shift_hits", np.int64),
-        mode=np.asarray(pairs.column("mode").to_pylist(), dtype=object), fold=_np(pairs, "fold", np.int64),
+        mode=_modes(pairs), fold=_np(pairs, "fold", np.int64),
     )  # fmt: skip
+
+
+def _modes(pairs: pa.Table) -> np.ndarray:
+    """Each pair's mode; an unknown (null) mode is "*", grouped and resolved
+    as one (Codex's review of PR A, M1: ``str(None)`` was grouped and then
+    compared with None, and its pairs scored 0)."""
+    return np.asarray(["*" if m is None else str(m) for m in pairs.column("mode").to_pylist()], dtype=object)
 
 
 def replay_pilot(pairs: pa.Table, ions: pa.Table, parameters: ParameterSet) -> np.ndarray:
@@ -129,7 +136,7 @@ def replay_pilot(pairs: pa.Table, ions: pa.Table, parameters: ParameterSet) -> n
     # A mode and fold the fit skipped is unscored, E = 0 as in the
     # prototype; any other missing parameters are an error.
     skipped = {(str(m), int(f)) for m, f, *_ in parameters.meta.get("skipped", [])}
-    for m, f in sorted({(str(a), int(b)) for a, b in zip(mode, fold, strict=True)}):
+    for m, f in sorted({(a, int(b)) for a, b in zip(mode, fold, strict=True)}):
         if (m, f) in skipped:
             continue
         at = np.flatnonzero((mode == m) & (fold == f))

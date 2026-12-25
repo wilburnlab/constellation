@@ -10,24 +10,26 @@ Selection, per cell, among its candidates within R:
 - **production**: the nearest after the run's offset, |x − μ_run|; ties to
   the lower observed m/z, then the lower point index;
 - **parity rules**: the nearest on the raw error |x| (the prototype's
-  ``nearest``: ties to the lower m/z), then e = float32(x) −
+  ``nearest``: ties to the lower m/z, and among points of one m/z the last
+  below the theoretical m/z or the first at or above it), then e = float32(x) −
   float32(offset(RT)), and intensity and percentile binned in float32. These
   are the prototype's rules applied to a sweep, for measuring how far the
   sweep departs from it; 1e-6 parity is held on the prototype's own frozen
   rows (``replay``), since a sweep's pairs, bounds and ranks are not the
   prototype's.
 
-An ion is matched when |e| ≤ W, and R ≥ W + |μ| is required. Two ions of one
-query served by one point in a scan are each counted and flagged
-(``shared``), as the prototype counts them.
+Either way a point whose intensity is not finite and above 0 is no
+candidate. An ion is matched when |e| ≤ W, and R ≥ max(10 ppm, W + |μ|) is
+required. Two ions of one query that select one point in a scan are each
+counted and both flagged (``shared``, matched or not), as the prototype
+counts them.
 """
 
 from __future__ import annotations
 
 import math
-import re
-from collections.abc import Callable
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Literal
 
 import numpy as np
@@ -43,16 +45,21 @@ from constellation.massspec.search.ladder.model import (
 )
 from constellation.massspec.search.ladder.parameters import ALL_FOLDS, ParameterSet, mode_key
 
-__all__ = ["LadderContext", "ParityOffset", "LadderCells", "ladder_cells", "residues"]
-
-_MODS = re.compile(r"\[[^\]]*\]|<[^>]*>|\{[^}]*\}")
+__all__ = ["LadderContext", "ParityOffset", "LadderCells", "ladder_cells", "sequence_facts"]
 
 
-def residues(modified_sequence: str) -> str:
-    """The residues of a ProForma string: modifications, global labels and
-    the terminal dashes removed, the charge suffix dropped."""
-    s = _MODS.sub("", modified_sequence.split("/", 1)[0])
-    return s.replace("-", "").upper()
+@lru_cache(maxsize=1 << 16)
+def sequence_facts(modified_sequence: str) -> tuple[int, int]:
+    """(length, terminal class) of a ProForma string's residues, as the
+    compiler parses it (``parse_proforma``): every annotation, label and
+    ambiguity group the specification allows is the parser's, not a
+    pattern's (Codex's review of PR A, H2: ``KM[Oxidation|INFO:x/y]PEPTIDEK``
+    lost its first residues to a split at the slash). The frozen replay keeps
+    the prototype's own bracket rule (``replay.pilot_terminal``)."""
+    from constellation.core.sequence.proforma import parse_proforma
+
+    residues = parse_proforma(modified_sequence).sequence
+    return len(residues), terminal_residue(residues)
 
 
 @dataclass(frozen=True)
@@ -62,6 +69,22 @@ class ParityOffset:
 
     rt: tuple[float, ...]
     offset: tuple[float, ...]
+
+    def __post_init__(self) -> None:
+        # A grid, held by value (so it pickles to workers and is hashed into
+        # the stage key by its values), nonempty, of finite knots at
+        # strictly increasing times: ``np.interp`` silently misreads any
+        # other (Codex's review of PR A, M2: two knots reversed gave 0, 0).
+        rt = tuple(float(x) for x in self.rt)
+        offset = tuple(float(x) for x in self.offset)
+        if not rt or len(rt) != len(offset):
+            raise ValueError("a parity offset needs one offset per RT knot, at least one")
+        if not (all(math.isfinite(x) for x in rt) and all(math.isfinite(x) for x in offset)):
+            raise ValueError("a parity offset's knots must be finite")
+        if any(b <= a for a, b in zip(rt, rt[1:])):
+            raise ValueError("a parity offset's RT knots must increase strictly")
+        object.__setattr__(self, "rt", rt)
+        object.__setattr__(self, "offset", offset)
 
     def __call__(self, rt: np.ndarray) -> np.ndarray:
         return np.interp(np.asarray(rt, np.float64), np.asarray(self.rt, np.float64),
@@ -73,11 +96,13 @@ class LadderContext:
     """How a batch is scored: the ``configuration``, the parameters, the
     run's offset and the fold the run's pairs are in.
 
-    The offset: in parity, ``parity_offset``, a function of RT (the
-    prototype's grid of medians). In production, ``mu_run`` (ppm) when given
-    (``mu_source`` says from where, "given" by default); else the
-    parameters' offset for the run (``ParameterSet.run_offsets``, keyed by
-    ``Ledger.source`` and the MS2 analyzer: "fitted"); else 0 ("none").
+    The offset: in parity, ``parity_offset``, a :class:`ParityOffset` (the
+    prototype's grid of medians; a grid of values, never a function, so it
+    reaches workers and the stage key by value). In production, ``mu_run``
+    (ppm) when given (``mu_source`` says from where, "given" by default,
+    never "none" or "parity"); else the parameters' offset for the run
+    (``ParameterSet.run_offsets``, keyed by ``Ledger.source`` and the MS2
+    analyzer: "fitted"); else 0 ("none"), recorded as the 0 it is.
 
     Without ``parameters`` (the ion-row reducer, which feeds a fit) nothing
     is scored: ``window_ppm`` and ``g`` are then given, and the LLR is NaN."""
@@ -86,7 +111,7 @@ class LadderContext:
     configuration: Configuration = "production"
     mu_run: float | None = None
     mu_source: str = "given"
-    parity_offset: Callable[[np.ndarray], np.ndarray] | None = None
+    parity_offset: ParityOffset | None = None
     fold: int = ALL_FOLDS
     header_tolerance_ppm: float = 10.0
     tight_ppm: float = TIGHT_PPM
@@ -109,6 +134,17 @@ class LadderContext:
             raise ValueError("without parameters, give the matching window (window) and the supply covariate (supply)")
         if self.supply not in (None, "scan", "purity"):
             raise ValueError(f"supply must be 'scan' or 'purity', got {self.supply!r}")
+        if self.configuration == "parity" and self.g == "purity":
+            raise ValueError("the parity configuration is the prototype's, whose g is the scan's supply")
+        if self.parity_offset is not None and not isinstance(self.parity_offset, ParityOffset):
+            raise ValueError("parity_offset must be a ParityOffset (a grid of values, not a function): a function "
+                             "cannot reach a worker or a stage key by its values")  # fmt: skip
+        if self.mu_run is not None and self.mu_source in ("none", "parity"):
+            raise ValueError(f"mu_source {self.mu_source!r} says no offset was given, but mu_run is")
+        if not isinstance(self.mu_source, str) or not self.mu_source:
+            raise ValueError("mu_source must name where mu_run came from")
+        if self.window is not None and not math.isfinite(float(self.window)):
+            raise ValueError("the matching window must be finite")
         if self.window is not None and not float(self.window) > 0:
             raise ValueError("the matching window must be positive")
         if self.configuration == "parity":
@@ -141,8 +177,7 @@ class LadderContext:
             "g": self.g,
             "mu_run": self.mu_run,
             "mu_source": self.mu_source if self.mu_run is not None else None,
-            "parity_offset": ({"rt": list(po.rt), "offset": list(po.offset)} if isinstance(po, ParityOffset)
-                              else (None if po is None else repr(po))),
+            "parity_offset": None if po is None else {"rt": list(po.rt), "offset": list(po.offset)},
             "fold": self.fold,
             "header_tolerance_ppm": self.header_tolerance_ppm,
             "tight_ppm": self.tight_ppm,
@@ -179,6 +214,8 @@ class LadderCells:
     purity: np.ndarray
     purity_unclipped: np.ndarray
     purity_partial: np.ndarray
+    purity_complete: np.ndarray
+    co_isolated: bool
     header_match: np.ndarray
     header_isotope: np.ndarray
     g: np.ndarray
@@ -213,6 +250,9 @@ class LadderCells:
     cand_error: np.ndarray
     cand_intensity: np.ndarray
     cand_percentile: np.ndarray
+    # the fold the pairs were scored in (the run's own where the parameters
+    # know it; Codex's re-review of PR B, #6)
+    fold: int = ALL_FOLDS
 
 
 def _first_of_groups(group: np.ndarray, *keys: np.ndarray) -> np.ndarray:
@@ -230,11 +270,39 @@ def _supply(scans, rows: np.ndarray, *, imputed: bool) -> np.ndarray:
     """TIC × injection time (s) of each MS2 scan: what the prototype's g is
     the log of. An injection time the ledger imputed is used only when
     ``imputed`` (production); the prototype read none, so parity's g is
-    then missing (NaN, bin 2)."""
+    then missing (NaN, bin 2). A supply that is not a finite value ≥ 0 is
+    missing (NaN)."""
     iit = scans.iit[rows] / 1000.0
     if not imputed and scans.iit_imputed is not None:
         iit = np.where(scans.iit_imputed[rows], np.nan, iit)
-    return scans.tic[rows] * iit
+    supply = scans.tic[rows] * iit
+    with np.errstate(invalid="ignore"):
+        return np.where(np.isfinite(supply) & (supply >= 0), supply, np.nan)
+
+
+def check_raw_tolerance(batch, window_ppm: float, mu: np.ndarray, tight_ppm: float) -> float:
+    """The sweep's raw MS2 tolerance R (ppm), refused unless it is finite,
+    in ppm, one for every channel, and at least max(tight window, W + |μ|)
+    for every offset μ applied (D6; Codex's review of PR A, H7): a point
+    past R is never a candidate, so a narrower R silently censors matches,
+    tight counts and the fit's rows. No slack: R ≥ W + |μ| exactly."""
+    value, unit = batch.settings.tolerance(2)
+    value = float(value)
+    if str(unit) != "ppm":
+        raise ValueError(f"the ladder scorer's MS2 tolerance is in ppm (its window is), not {unit!r}")
+    if not math.isfinite(value):
+        raise ValueError(f"the sweep's MS2 tolerance must be finite, not {value}")
+    fragments = batch.plan.fragments
+    if fragments is not None and fragments.tolerance is not None:
+        raise ValueError("the ladder scorer matches every fragment at the sweep's one raw tolerance: the plan "
+                         "gives its channels tolerances of their own")  # fmt: skip
+    worst = float(np.max(np.abs(mu))) if np.size(mu) else 0.0
+    need = max(float(tight_ppm), float(window_ppm) + worst)
+    if value < need:
+        raise ValueError(f"the sweep's raw tolerance ({value} ppm) is narrower than the tight window "
+                         f"({tight_ppm} ppm) or the window plus the run's offset ({window_ppm} + {worst:.6g} ppm): "
+                         "widen it and sweep again")  # fmt: skip
+    return value
 
 
 def ladder_cells(batch, ctx: LadderContext, *, co_isolation=None, queries: np.ndarray | None = None) -> LadderCells:
@@ -244,91 +312,118 @@ def ladder_cells(batch, ctx: LadderContext, *, co_isolation=None, queries: np.nd
     wants those filters on ``header_match``, and the off-target pairs stay
     for the ladder score's p0). ``co_isolation`` (``sweep.windows.
     CoIsolation`` of the same batch, the same eligible pairs) gives the
-    production g its purity."""
+    production g its purity.
+
+    Refused before anything is chosen (Codex's review of PR A): a run whose
+    MS2 was measured by several analyzers, or by some named and some not
+    (H1: every path, whatever gives the offset); a raw tolerance that
+    censors (:func:`check_raw_tolerance`, H7). A point whose intensity is
+    not finite and above 0 is no candidate, as the pilot's upstream took
+    none (M8)."""
     from constellation.massspec.sweep.reduce import _find_cells
 
     plan, scans = batch.plan, batch.scans
+    analyzer = scans.one_analyzer(2, "the ladder scorer")
     W = ctx.window_ppm
+    production = ctx.configuration == "production"
     tr = batch.transmission(2, queries)
     q, r = tr.query, tr.row
     hm = batch.header(2, queries)
     header = hm.matches(ctx.header_tolerance_ppm)
     n_pairs = q.size
-    production = ctx.configuration == "production"
 
-    # The pairs' modes, and the parameters each is scored with.
+    # The pairs' modes, and the parameters each is scored with; a scan of
+    # no recorded mode is mode "*".
     codes, modes = scans.fragmentation_modes()
     names = np.array([mode_key(m) for m in modes] + ["*"], dtype=object)
     pair_mode = names[np.where(codes[r] >= 0, codes[r], len(modes))] if n_pairs else np.empty(0, object)
     resolved_by_name: dict = {}
+    # A run the parameters know is scored in its own fold (Codex's re-review
+    # of PR B, #6); the parameters' mode reported is the one they were
+    # fitted as (a reference mode's stand in under the scan's: #7).
+    fold = ctx.fold
     if ctx.parameters is not None:
-        resolved = {m: ctx.parameters.resolve(m, ctx.fold) for m in dict.fromkeys(pair_mode.tolist())}
-        param_mode = np.array([resolved[m][0] for m in pair_mode.tolist()], dtype=object)
+        fold = ctx.parameters.scoring_fold(ctx.fold, scans.source, analyzer)
+        resolved = {m: ctx.parameters.resolve(m, fold) for m in dict.fromkeys(pair_mode.tolist())}
         resolved_by_name = {name: prm for name, prm in resolved.values()}
+        reported = {m: str(prm.extra.get("fitted_as") or name) for m, (name, prm) in resolved.items()}
+        param_mode = np.array([reported[m] for m in pair_mode.tolist()], dtype=object)
+        dispatch = np.array([resolved[m][0] for m in pair_mode.tolist()], dtype=object)
     else:
         param_mode = np.full(n_pairs, None, dtype=object)
+        dispatch = param_mode
 
-    # The supply covariate g per pair (§3.3). Parity's (and a scan g's) is
-    # log10(TIC·iit). Production's purity g is log10(purity·TIC·iit) where
-    # the purity is certain (known, its windows acquired whole, every
-    # transmitted isotope given a channel); elsewhere the scan's own supply
-    # in bins of its own (``purity_supply_bins``), with the reason in
-    # ``g_source``. An imputed injection time is used only in production.
+    # The supply covariate g per pair (§3.3; D3; Codex's review of PR A, M7).
+    # Parity's is the prototype's log10(max(TIC·iit, 1)). Production's scan
+    # g is log10(TIC·iit) with no floor (a subunit supply keeps its
+    # logarithm, a measured 0 is −inf, bin 0); its purity g is
+    # log10(purity·TIC·iit) where the purity is certain (known, its windows
+    # acquired whole, every transmitted isotope given a channel) and the
+    # supply measured; elsewhere the scan's own supply in bins of its own
+    # (``purity_supply_bins``). ``g_source`` says what g is: "scan",
+    # "purity", "scan:unknown" / "scan:partial" / "scan:incomplete" (why
+    # the purity was not used), or "missing" (no supply: g null, the
+    # missing bin). An imputed injection time is used only in production.
     supply = _supply(scans, r, imputed=production)
+    has_supply = ~np.isnan(supply)
     purity = np.full(n_pairs, np.nan)
     purity_raw = np.full(n_pairs, np.nan)
     partial = np.zeros(n_pairs, bool)
-    complete = np.ones(n_pairs, bool)
+    complete = np.zeros(n_pairs, bool)
+    bracketed = np.zeros(n_pairs, bool)
     if co_isolation is not None:
         if not (np.array_equal(co_isolation.query, q) and np.array_equal(co_isolation.row, r)):
             raise ValueError("the co-isolation share is not of this batch's eligible pairs")
         purity = np.asarray(co_isolation.purity, np.float64)
         purity_raw = np.asarray(co_isolation.purity_unclipped, np.float64)
         partial = np.asarray(co_isolation.partial, bool)
-        if getattr(co_isolation, "complete", None) is not None:
-            complete = np.asarray(co_isolation.complete, bool)
+        complete = np.asarray(co_isolation.complete, bool)
+        bracketed = (np.asarray(co_isolation.prev_scan) >= 0) | (np.asarray(co_isolation.next_scan) >= 0)
     use_purity = ctx.g == "purity"
     if use_purity and co_isolation is None:
         raise ValueError("these parameters' g is the purity's: score with the co-isolation share (MS1 and window totals)")
     with np.errstate(invalid="ignore", divide="ignore"):
-        g_scan = np.log10(np.maximum(supply, 1.0))
-        g_pur = np.log10(np.maximum(purity * supply, 1.0))
+        g_scan = np.log10(supply) if production else np.log10(np.maximum(supply, 1.0))
+        g_pur = np.log10(purity * supply)
     if use_purity:
         known = ~np.isnan(purity)
-        certain = known & ~partial & complete & np.isfinite(g_pur)
+        certain = known & ~partial & complete & has_supply
         g = np.where(certain, g_pur, g_scan)
-        g_source = np.where(certain, "purity", np.where(~known, "scan:unknown",
-                            np.where(partial, "scan:partial", "scan:incomplete"))).astype(object)  # fmt: skip
+        why = np.where(known, np.where(partial, "scan:partial", "scan:incomplete"),
+                       np.where(~complete & bracketed, "scan:incomplete", "scan:unknown"))  # fmt: skip
+        g_source = np.where(~has_supply, "missing", np.where(certain, "purity", why)).astype(object)
         g_bin = purity_supply_bins(g_pur, certain, g_scan)
     else:
         g = g_scan
-        g_source = np.full(n_pairs, "scan", dtype=object)
+        g_source = np.where(has_supply, "scan", "missing").astype(object)
         g_bin = supply_bins(g)
 
     # The offset per pair. The sweep's raw tolerance R must hold every
-    # candidate the corrected window can select: R ≥ W + |μ|.
+    # candidate the corrected window can select: R ≥ W + |μ| (D6).
     if ctx.configuration == "parity":
         mu_pair = np.asarray(ctx.parity_offset(scans.rt[r]), np.float64)
         mu_source = "parity"
     else:
         mu, mu_source = ctx.mu_run, ctx.mu_source
         if mu is None:
-            analyzer = scans.one_analyzer(2, "the ladder scorer")
             mu = None if ctx.parameters is None else ctx.parameters.offset(scans.source, analyzer)
             mu_source = "fitted" if mu is not None else "none"
         mu_pair = np.full(n_pairs, 0.0 if mu is None else float(mu))
-    raw_tol = float(batch.settings.tolerances[2][0])
     if n_pairs and not np.all(np.isfinite(mu_pair)):
         raise ValueError("the run's offset is not finite")
-    if n_pairs and raw_tol < W + float(np.max(np.abs(mu_pair))) - 1e-9:
-        raise ValueError(f"the sweep's raw tolerance ({raw_tol} ppm) is narrower than the window plus the run's "
-                         f"offset ({W} + {float(np.max(np.abs(mu_pair))):.3f} ppm): widen it and sweep again")  # fmt: skip
+    check_raw_tolerance(batch, W, mu_pair, ctx.tight_ppm)
 
     # The cells of the scored pairs.
     # A cell is in range where its scan acquired the channel's theoretical
     # m/z (``Ledger.acquired``), matched or not: a match whose point lies
-    # inside the range for a channel just outside it is not counted.
+    # inside the range for a channel just outside it is not counted (D4).
     cells = batch.cells(2, fill=True, queries=queries)
+    pct_all = cells.features.get("percentile")
+    if pct_all is None:
+        raise ValueError("the ladder scorer needs the MS2 point feature 'percentile' (SweepSettings.point_features)")
+    h_all = cells.shadow_count
+    if h_all is None:
+        raise ValueError("the ladder scorer needs MS2 shadows (SweepSettings.shadows)")
     cell_pair_all = _find_cells((q, r), (cells.query, cells.row)) if n_pairs else np.full(cells.n, -1)
     if cells.n:
         acquired = scans.acquired(cells.row, cells.channels.mz[cells.channel_index])
@@ -336,19 +431,58 @@ def ladder_cells(batch, ctx: LadderContext, *, co_isolation=None, queries: np.nd
     rows = np.flatnonzero(cell_pair_all >= 0)
     cq, cr, cc = cells.query[rows], cells.row[rows], cells.channel[rows]
     pair_of_row = cell_pair_all[rows]
-    new = np.ones(rows.size, bool)
-    if rows.size:
-        new[1:] = (cq[1:] != cq[:-1]) | (cr[1:] != cr[:-1]) | (cc[1:] != cc[:-1])
+    ch_row = cells.channel_index[rows]
+    matched_row = cells.matched[rows].copy()
+    x = cells.mz_error_ppm[rows].astype(np.float64, copy=True)
+    mz_obs = cells.mz_observed[rows].astype(np.float64, copy=True)
+    point = cells.point_index[rows].astype(np.int64, copy=True)
+    inten_row = cells.intensity[rows].astype(np.float64, copy=True)
+    pct_row = pct_all[rows].astype(np.float64, copy=True)
+    h_row = h_all[rows]
+
+    def cell_starts(cq_, cr_, cc_) -> np.ndarray:
+        new_ = np.ones(cq_.size, bool)
+        if cq_.size:
+            new_[1:] = (cq_[1:] != cq_[:-1]) | (cr_[1:] != cr_[:-1]) | (cc_[1:] != cc_[:-1])
+        return new_
+
+    # A point whose intensity was not measured (not finite, or not above 0)
+    # is no candidate (M8): dropped, and a cell left with none is an empty
+    # cell, as one the sweep found nothing in.
+    with np.errstate(invalid="ignore"):
+        unmeasured = matched_row & ~(np.isfinite(inten_row) & (inten_row > 0))
+    if unmeasured.any():
+        new = cell_starts(cq, cr, cc)
+        group = np.cumsum(new) - 1
+        has_good = np.bincount(group, weights=(~unmeasured).astype(np.float64), minlength=int(new.sum())) > 0
+        keep = ~unmeasured | (new & ~has_good[group])
+        emptied = keep & unmeasured
+        matched_row[emptied] = False
+        x[emptied] = np.nan
+        mz_obs[emptied] = np.nan
+        point[emptied] = -1
+        inten_row[emptied] = 0.0
+        pct_row[emptied] = np.nan
+        at = np.flatnonzero(keep)
+        rows, cq, cr, cc, pair_of_row, ch_row = rows[at], cq[at], cr[at], cc[at], pair_of_row[at], ch_row[at]
+        matched_row, x, mz_obs, point = matched_row[at], x[at], mz_obs[at], point[at]
+        inten_row, pct_row, h_row = inten_row[at], pct_row[at], h_row[at]
+    new = cell_starts(cq, cr, cc)
     group = np.cumsum(new) - 1
     n_cells = int(new.sum())
-    matched_row = cells.matched[rows]
-    x = cells.mz_error_ppm[rows]
-    mz_obs = cells.mz_observed[rows]
-    point = cells.point_index[rows]
     mu_row = mu_pair[pair_of_row]
-    key = np.abs(x) if ctx.configuration == "parity" else np.abs(x - mu_row)
+    if ctx.configuration == "parity":
+        # The pilot's nearest (searchsorted on the scan's sorted m/z): the
+        # least |x|, ties to the lower m/z; among points of one m/z, the last
+        # below the theoretical m/z and the first at or above it (M2).
+        key = np.abs(x)
+        theo = cells.channels.mz[ch_row]
+        third = np.where(mz_obs < theo, -point, point)
+    else:
+        key = np.abs(x - mu_row)
+        third = point
     key = np.where(matched_row, key, np.inf)
-    sel_rows = _first_of_groups(group, key, np.where(matched_row, mz_obs, np.inf), point)
+    sel_rows = _first_of_groups(group, key, np.where(matched_row, mz_obs, np.inf), third)
     sel_mask = np.zeros(rows.size, bool)
     sel_mask[sel_rows] = True
 
@@ -367,47 +501,42 @@ def ladder_cells(batch, ctx: LadderContext, *, co_isolation=None, queries: np.nd
     np.minimum.at(best_raw, group, abs_x)
     tight = best_raw <= ctx.tight_ppm
 
-    # Two ions of a query sharing a point in a scan: each counted, flagged.
+    # A point two ions of a query selected in one scan: each still counted
+    # (as the prototype counts them), each flagged ``shared``, matched or
+    # not (L2: the flag is of the selection, not of the window).
     s_point = point[sel_rows]
     shared = np.zeros(n_cells, bool)
-    if hit.any():
-        h_at = np.flatnonzero(hit & (s_point >= 0))
+    h_at = np.flatnonzero(s_point >= 0)
+    if h_at.size > 1:
         by = np.lexsort((s_point[h_at], cell_pair[h_at]))
         hp, pp = cell_pair[h_at][by], s_point[h_at][by]
         dup = np.zeros(by.size, bool)
-        if by.size > 1:
-            same = (hp[1:] == hp[:-1]) & (pp[1:] == pp[:-1])
-            dup[1:] |= same
-            dup[:-1] |= same
+        same = (hp[1:] == hp[:-1]) & (pp[1:] == pp[:-1])
+        dup[1:] |= same
+        dup[:-1] |= same
         shared[h_at[by][dup]] = True
 
-    # Classes.
-    ch = cells.channel_index[rows][sel_rows]
+    # Classes, from each query's parsed sequence (H2), over the batch's own
+    # queries only (M9: no vector of the plan's length).
+    ch = ch_row[sel_rows]
     channels = cells.channels
     targets = plan.targets
     local_q = np.unique(q)
     seqs = targets.column("modified_sequence").take(np.asarray(local_q)).to_pylist() if local_q.size else []
-    res = [residues(s or "") for s in seqs]
-    term_of = np.zeros(plan.precursor_charge.size, np.int64)
-    len_of = np.zeros(plan.precursor_charge.size, np.int64)
-    term_of[local_q] = [terminal_residue(s) for s in res]
-    len_of[local_q] = [len(s) for s in res]
+    facts = [sequence_facts(s) for s in seqs]
+    len_local = np.array([f[0] for f in facts], np.int64)
+    term_local = np.array([f[1] for f in facts], np.int64)
     cq_sel = q[cell_pair]
-    cls = ion_classes(term_of[cq_sel], channels.ion_type[ch], channels.fragment_charge[ch],
-                      plan.precursor_charge[cq_sel], channels.position[ch], len_of[cq_sel]) if ch.size else \
-        np.empty(0, np.int16)  # fmt: skip
+    at_q = np.searchsorted(local_q, cq_sel)
+    len_sel, term_sel = len_local[at_q], term_local[at_q]
+    cls = ion_classes(term_sel, channels.ion_type[ch], channels.fragment_charge[ch], plan.precursor_charge[cq_sel],
+                      channels.position[ch], len_sel) if ch.size else np.empty(0, np.int16)  # fmt: skip
     is_y = channels.ion_type[ch] == 4
-    ion_number = np.where(is_y, len_of[cq_sel] - 1 - channels.position[ch], channels.position[ch] + 1)
+    ion_number = np.where(is_y, len_sel - 1 - channels.position[ch], channels.position[ch] + 1)
 
-    intensity = cells.intensity[rows][sel_rows]
-    pct_all = cells.features.get("percentile")
-    if pct_all is None:
-        raise ValueError("the ladder scorer needs the MS2 point feature 'percentile' (SweepSettings.point_features)")
-    percentile = pct_all[rows][sel_rows]
-    h_all = cells.shadow_count
-    if h_all is None:
-        raise ValueError("the ladder scorer needs MS2 shadows (SweepSettings.shadows)")
-    chance = h_all[rows][sel_rows]
+    intensity = inten_row[sel_rows]
+    percentile = pct_row[sel_rows]
+    chance = h_row[sel_rows]
 
     # Each cell's LLR, by the parameters of its pair's mode. The prototype's
     # ion rows hold intensity and percentile in float32, and it bins them so
@@ -418,7 +547,7 @@ def ladder_cells(batch, ctx: LadderContext, *, co_isolation=None, queries: np.nd
     else:
         llr_int, llr_pct = intensity, percentile
     llr = np.zeros(n_cells) if ctx.parameters is not None else np.full(n_cells, np.nan)
-    cell_param = param_mode[cell_pair] if n_cells else np.empty(0, object)
+    cell_param = dispatch[cell_pair] if n_cells else np.empty(0, object)
     for m in (dict.fromkeys(cell_param.tolist()) if ctx.parameters is not None else ()):
         at = np.flatnonzero(cell_param == m)
         prm = resolved_by_name[m]
@@ -430,19 +559,22 @@ def ladder_cells(batch, ctx: LadderContext, *, co_isolation=None, queries: np.nd
         return np.bincount(cell_pair, weights=values, minlength=n_pairs)
 
     evidence = per_pair(llr) / math.log(10)
-    n_ions = np.diff(plan.fragments.offsets)[q].astype(np.int64)
+    if ctx.parameters is not None and not np.all(np.isfinite(evidence)):
+        raise ValueError("a pair's E is not finite")
+    offsets = plan.fragments.offsets
+    n_ions = (offsets[q + 1] - offsets[q]).astype(np.int64)
     return LadderCells(
         query=q, row=r, evidence=evidence, n_ions=n_ions,
         n_in_range=np.bincount(cell_pair, minlength=n_pairs), n_matched=per_pair(hit).astype(np.int64),
         n_tight=per_pair(tight).astype(np.int64), n_shared=per_pair(shared).astype(np.int64),
         transmitted_share=tr.share, purity=purity, purity_unclipped=purity_raw, purity_partial=partial,
+        purity_complete=complete, co_isolated=co_isolation is not None,
         header_match=header, header_isotope=hm.isotope, g=g, g_bin=g_bin, g_source=g_source,
-        mu_run=mu_pair if mu_source != "none" else np.full(n_pairs, np.nan),
-        mode=pair_mode, parameter_mode=param_mode, mu_source=mu_source,
+        mu_run=mu_pair, mode=pair_mode, parameter_mode=param_mode, mu_source=mu_source, fold=fold,
         cell_pair=cell_pair, cell_channel=cc[sel_rows], cell_channel_index=ch, cell_point=s_point,
         cell_mz_observed=mz_obs[sel_rows], cell_error_raw=s_x, cell_error=s_e, cell_intensity=intensity,
         cell_percentile=percentile, cell_chance_count=chance, cell_class=cls, cell_ion_number=ion_number,
         cell_matched=hit, cell_shared=shared, cell_llr=llr,
-        cand_cell=group, cand_selected=sel_mask, cand_point=point, cand_mz_observed=mz_obs, cand_error_raw=x, cand_error=e_row,
-        cand_intensity=cells.intensity[rows], cand_percentile=pct_all[rows],
+        cand_cell=group, cand_selected=sel_mask, cand_point=point, cand_mz_observed=mz_obs, cand_error_raw=x,
+        cand_error=e_row, cand_intensity=inten_row, cand_percentile=pct_row,
     )  # fmt: skip
