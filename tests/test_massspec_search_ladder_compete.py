@@ -12,12 +12,13 @@ import pytest
 
 from constellation.core.chem.elements import PROTON_MASS
 from constellation.massspec.search.ladder import compete as C
-from constellation.massspec.library.families import FAMILY_POPULATION_KEY, family_population
+from constellation.massspec.library.families import family_population, stamp_families
 from constellation.massspec.search.ladder.schemas import LADDER_CANDIDATE_TABLE, LADDER_PARTIAL_TABLE
 
-# Hand-built family tables: one made-up population, as ``peptide_families``
-# would record (Codex's second review of §2, H6).
-_POPULATION = {FAMILY_POPULATION_KEY: b"hand-built"}
+# Hand-built family tables are stamped with a made-up population, as
+# ``peptide_families`` stamps what it makes (§2, H6 and H8): an edited, sliced
+# or concatenated table must be stamped again.
+_POPULATION = "hand-built"
 
 _INT64_MAX = 2**63 - 1
 
@@ -265,8 +266,8 @@ def run(tmp_path_factory):
     families = pa.table({"peptide_id": pa.array([21, 22, 23], pa.int64()),
                          "is_deletion": [False, False, False],
                          "identity_family": pa.array([1, 2, 1], pa.int64()),
-                         "localization_family": pa.array([11, 22, 12], pa.int64())}).replace_schema_metadata(
-                             _POPULATION)  # fmt: skip
+                         "localization_family": pa.array([11, 22, 12], pa.int64())})  # fmt: skip
+    families = stamp_families(families, _POPULATION)
     ps = _params_set(np.random.default_rng(3))
     return bundle, targets, families, ps, PEPTIDE
 
@@ -372,13 +373,13 @@ def test_leader_ions_are_in_canonical_order_across_layouts(run, tmp_path, monkey
 def test_a_target_without_a_family_is_refused(run):
     bundle, targets, families, ps, _ = run
     with pytest.raises(ValueError, match="no family"):
-        C.compete_ladder(bundle, targets, families.slice(0, 2), ps, mu_run=0.0, layout="scan_major")
+        C.compete_ladder(bundle, targets, stamp_families(families.slice(0, 2), _POPULATION), ps, mu_run=0.0, layout="scan_major")
 
 
 def test_a_decoy_in_a_target_family_is_refused(run):
     """M7 through the driver: all three in one identity family."""
     bundle, targets, families, ps, _ = run
-    ff = families.set_column(2, "identity_family", pa.array([1, 1, 1], pa.int64()))
+    ff = stamp_families(families.set_column(2, "identity_family", pa.array([1, 1, 1], pa.int64())), _POPULATION)
     with pytest.raises(ValueError, match="targets and decoys"):
         C.compete_ladder(bundle, targets, ff, ps, mu_run=0.0, layout="scan_major")
 
@@ -406,7 +407,7 @@ def test_competition_provenance_names_the_families(run, tmp_path):
     stamped, and written with their stamps."""
     bundle, targets, families, ps, _ = run
     x = C.compete_ladder(bundle, targets, families, ps, mu_run=0.0, layout="scan_major", k=1)
-    ff = families.set_column(2, "identity_family", pa.array([1, 2, 3], pa.int64()))
+    ff = stamp_families(families.set_column(2, "identity_family", pa.array([1, 2, 3], pa.int64())), _POPULATION)
     y = C.compete_ladder(bundle, targets, ff, ps, mu_run=0.0, layout="scan_major", k=1)
     key = b"x.massspec.ladder.competition.key"
     for t in (x.candidates, x.leader_ions):
@@ -448,8 +449,8 @@ def test_pass_two_is_bounded_by_what_it_is_asked(run, tmp_path):
                                for j in range(200)], schema=targets.schema)  # fmt: skip
     ff = pa.table({"peptide_id": pa.array(range(3000, 3200), pa.int64()),
                    "identity_family": pa.array([1] * 200, pa.int64()),
-                   "localization_family": pa.array(range(200), pa.int64())}).replace_schema_metadata(
-                       _POPULATION)  # fmt: skip
+                   "localization_family": pa.array(range(200), pa.int64())})  # fmt: skip
+    ff = stamp_families(ff, _POPULATION)
     comp = C.compete_ladder(bundle, tt, ff, ps, mu_run=0.0, layout="scan_major", k=1, work_dir=tmp_path)
     assert not comp.first.tables and not comp.second.tables
     n_ion_rows = sum(pq.ParquetFile(f).metadata.num_rows for name, schema in comp.second.schemas.items()
@@ -539,10 +540,10 @@ def test_families_must_record_the_population_they_were_computed_over(run):
                          layout="scan_major", k=1)  # fmt: skip
     key = b"x.massspec.ladder.competition.key"
     x = C.compete_ladder(bundle, targets, families, ps, mu_run=0.0, layout="scan_major", k=1)
-    other = families.replace_schema_metadata({FAMILY_POPULATION_KEY: b"another"})
+    other = stamp_families(families, "another")
     y = C.compete_ladder(bundle, targets, other, ps, mu_run=0.0, layout="scan_major", k=1)
-    assert _stamped_population(x.candidates) == _stamped_population(x.leader_ions) == "hand-built"
-    assert _stamped_population(y.candidates) == "another"
+    assert _stamped_population(x.candidates) == _stamped_population(x.leader_ions) == family_population(families)
+    assert _stamped_population(y.candidates) == family_population(other) != family_population(families)
     assert x.candidates.schema.metadata[key] != y.candidates.schema.metadata[key]
 
 
@@ -571,3 +572,12 @@ def test_competition_reducers_refuse_parameters_changed_under_their_key(run):
         red.context.parameters.params[mode] = dataclasses.replace(p, a=np.full_like(p.a, 5.0))
         with pytest.raises(ValueError, match="changed after it took their key"):
             red.reduce(None)
+
+
+def test_a_cut_or_edited_family_table_is_refused(run):
+    """Families are taken whole, as computed (§2's third review, H8): a slice
+    or an edit keeps the stamp of the table it came from, and is refused."""
+    bundle, targets, families, ps, _ = run
+    for cut in (families.slice(0, 2), families.set_column(2, "identity_family", pa.array([1, 2, 3], pa.int64()))):
+        with pytest.raises(ValueError):
+            C.compete_ladder(bundle, targets, cut, ps, mu_run=0.0, layout="scan_major", k=1)
