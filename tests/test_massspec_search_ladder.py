@@ -49,13 +49,14 @@ G_EDGES = np.array([4.3, 4.7, 5.0, 5.3, 5.6])
 # ── the prototype, transcribed ────────────────────────────────────────
 
 
-def _proto_llr(inten, pct, shift_hits, e, cls, gb, W, prm, *, selected=False):
+def _proto_llr(inten, pct, shift_hits, e, cls, gb, W, prm, *, selected=False, exposed=None):
     """``pool_dda_frag_score.llr``, line for line (its I.inten, I.pct and
     I.shift_hits as arrays); ``selected`` normalizes the Gaussian on ±W, as
-    production's selected-channel density does."""
+    production's selected-channel density does, and ``exposed`` puts the
+    hits over the positions acquired instead of the pilot's 40 (D26)."""
     pi = np.clip(1 / (1 + np.exp(-(np.asarray(prm["a_c"])[cls] + np.asarray(prm["beta_g"])[gb]))), 1e-3, 0.98)
     matched = np.abs(e) <= W
-    p = (shift_hits + 0.5) / 41
+    p = (shift_hits + 0.5) / (41 if exposed is None else np.asarray(exposed) + 1)
     rate = -np.log1p(-p) * W / 20.0
     q = np.clip(1 - np.exp(-np.asarray(prm["kappa"])[cls] * rate), 1e-4, 0.98)
     ib = np.clip(np.searchsorted(INT_EDGES, np.log10(np.maximum(inten, 1))), 0, len(INT_EDGES))
@@ -116,9 +117,16 @@ def test_the_llr_is_the_prototypes(objective):
     pct = rng.uniform(0.0, 1.0, n)
     pct[:20] = np.linspace(0, 1, 11).repeat(2)[:20]  # bin edges exactly
     h = rng.integers(0, 41, n)
-    want = _proto_llr(inten, pct, h, e, cls, gb, W, _proto_params(p), selected=objective == "production")
+    exposed = None
+    if objective == "production":
+        # Production's hits are among the positions acquired (D26): any
+        # exposure from h to 40, none at all among them.
+        exposed = rng.integers(h, 41)
+        exposed[:50], h[:50] = 0, 0
+    want = _proto_llr(inten, pct, h, e, cls, gb, W, _proto_params(p), selected=objective == "production",
+                      exposed=exposed)  # fmt: skip
     got = ion_llr(p, cls=cls, g_bin=gb, matched=np.abs(e) <= W, error=e, intensity=inten, percentile=pct,
-                  chance_count=h)  # fmt: skip
+                  chance_count=h, exposed=exposed)  # fmt: skip
     np.testing.assert_allclose(got, want, rtol=0, atol=1e-12)
 
 
@@ -208,11 +216,15 @@ def test_a_parameter_table_reads_back_and_its_key_follows_its_values(tmp_path):
 
 
 def test_a_mode_resolves_to_its_own_then_its_fallback_then_every_modes():
+    # Within the fold asked for, held out (k >= 0) or pooled (ALL_FOLDS),
+    # never one for the other (D28).
     rng = np.random.default_rng(8)
     p, q = _random_params(rng), _random_params(rng)
     ps = ParameterSet({(MODE, ALL_FOLDS): p, ("FTMS/hcd/30", 1): q}, fallbacks={"FTMS/hcd/27": "FTMS/hcd/30"})
-    assert ps.resolve(MODE, 0) == (MODE, p)
-    assert ps.resolve("FTMS/hcd/30", 1)[1] is q
+    assert ps.resolve(MODE, ALL_FOLDS) == (MODE, p)
+    with pytest.raises(KeyError, match="pooled parameters were fitted on every fold"):
+        ps.resolve(MODE, 0)
+    assert ps.resolve("FTMS/hcd/30", 1)[1] == q
     assert ps.resolve("FTMS/hcd/27", 1) == ("FTMS/hcd/30", q)
     with pytest.raises(KeyError, match="in fold 0"):
         ps.resolve("FTMS/hcd/30", 0)
@@ -221,8 +233,8 @@ def test_a_mode_resolves_to_its_own_then_its_fallback_then_every_modes():
     with pytest.raises(KeyError, match="no fallback"):
         ps.resolve("*", 0)
     every = ParameterSet({(MODE, ALL_FOLDS): p}, fallbacks={"*": MODE})
-    assert every.resolve("ITMS/cid/35", 0) == (MODE, p)
-    assert every.resolve("*", 0) == (MODE, p)
+    assert every.resolve("ITMS/cid/35", ALL_FOLDS) == (MODE, p)
+    assert every.resolve("*", ALL_FOLDS) == (MODE, p)
 
 
 def test_a_context_refuses_parameters_of_another_objective():
@@ -325,16 +337,22 @@ def _bundle(tmp_path: Path, scans, name="run") -> Path:
 
 def _oracle_g_bin(scan: dict) -> int:
     """β's bin of a scan's supply, from its own TIC and injection time and
-    the frozen edges (production: no floor)."""
-    g = np.log10(scan["tic"] * scan["iit"] / 1000.0)
+    the frozen edges (production: no floor; a measured zero supply, −inf,
+    the lowest bin, and only a missing one bin 2: Codex's re-review, #16)."""
+    with np.errstate(divide="ignore"):
+        g = np.log10(scan["tic"] * scan["iit"] / 1000.0)
+    if g == -np.inf:
+        return 0
     return int(np.searchsorted(G_EDGES, g)) if np.isfinite(g) else 2
 
 
 def _oracle_percentile(mz: np.ndarray, inten: np.ndarray) -> np.ndarray:
     """(rank + 1) / n, ascending by intensity; of two equal intensities the
-    lower m/z ranks above (``sweep.features``' documented rule, recomputed
-    here by a sort of its own)."""
-    order = sorted(range(mz.size), key=lambda i: (inten[i], -mz[i]))
+    lower m/z ranks above, and of two at one m/z too the earlier stored
+    (``sweep.features``' documented rule, recomputed here by a sort of its
+    own; Codex's re-review, #16, found the oracle ranking those the other
+    way)."""
+    order = sorted(range(mz.size), key=lambda i: (inten[i], -mz[i], -i))
     rank = np.empty(mz.size)
     rank[order] = np.arange(mz.size)
     return (rank + 1) / mz.size
@@ -345,11 +363,17 @@ def _expected_e(scan: dict, seq: str, z: int, params: LadderParameters, mu_run: 
     """E of ``seq`` in ``scan`` recomputed from the scan's own points, as the
     prototype's ion step and llr do it (nearest by |x − μ_run|, which is the
     raw nearest when μ_run is 0); with ``detail`` also each in-range ion's
-    (m/z, selected point or None, matched, tight)."""
+    (m/z, selected point or None, matched, tight). Only a point of measured
+    intensity (finite, above 0) is a candidate or a shadow hit (D22, D27);
+    production's chance count is the hits among the shadow positions inside
+    the scan's range, over how many are (D26)."""
     it, pos, num, fz, theo = _ladder(seq)
     mz, inten = scan["mz"], scan["intensity"]
     lo, hi = scan["scan_window_lower"], scan["scan_window_upper"]
     pct = _oracle_percentile(mz, inten)
+    with np.errstate(invalid="ignore"):
+        measured = np.isfinite(inten) & (inten > 0)
+    production = params.objective == "production"
     g_bin = _oracle_g_bin(scan) if g_bin is None else g_bin
     total = 0.0
     ions = []
@@ -358,7 +382,7 @@ def _expected_e(scan: dict, seq: str, z: int, params: LadderParameters, mu_run: 
         if theo[k] < lo or theo[k] > hi:
             continue
         x = (mz - theo[k]) / theo[k] * 1e6
-        cand = np.flatnonzero(np.abs(x) <= 30.0)
+        cand = np.flatnonzero((np.abs(x) <= 30.0) & measured)
         cls = _proto_class([seq], np.array([len(seq)]), np.array([z]), np.array([it[k]]), np.array([num[k]]),
                            np.array([fz[k]]))  # fmt: skip
         if cand.size == 0:
@@ -368,10 +392,12 @@ def _expected_e(scan: dict, seq: str, z: int, params: LadderParameters, mu_run: 
         j = cand[np.lexsort((mz[cand], np.abs(x[cand] - mu_run)))[0]]
         e = x[j] - mu_run
         sh = theo[k] + SHIFTS * SPACING / fz[k]
-        hits = sum(bool(np.any(np.abs((mz - s) / s * 1e6) <= 20.0)) for s in sh)
+        hit = np.array([bool(np.any(np.abs((mz[measured] - s) / s * 1e6) <= 20.0)) for s in sh])
+        inside = (sh >= lo) & (sh <= hi)
+        hits = int((hit & inside).sum()) if production else int(hit.sum())
         total += float(_proto_llr(np.array([inten[j]]), np.array([pct[j]]), np.array([hits]), np.array([e]),
                                   cls, np.array([g_bin]), W, {**_proto_params(params), "mu": 0.0},
-                                  selected=params.objective == "production")[0])  # fmt: skip
+                                  selected=production, exposed=[int(inside.sum())] if production else None)[0])  # fmt: skip
         ions.append((float(theo[k]), int(j), bool(abs(e) <= W), bool(np.min(np.abs(x[cand])) <= 10.0)))
     return (total / np.log(10), ions) if detail else total / np.log(10)
 
@@ -545,6 +571,13 @@ def test_every_layout_gives_the_same_rows(layout_run):
             r = sweep(bundle, plan, st, reducers=[red], layout=layout, workers=workers,
                       work_dir=root / f"w{int(fit)}{n}" if disk else None, spill_dir=root / f"s{int(fit)}{n}")  # fmt: skip
             names = ["ladder_ions"] if fit else ["ladder_evidence", "ladder_ions"]
+            # The configuration did what it is here for (Codex's re-review,
+            # #16): a spill at one row spilled, and a run on disk wrote its
+            # outputs in several parts (shards, units, reduce buckets).
+            if memory_rows == 1:
+                assert r.work is not None and all(len(r.parts.get(name, [])) > 1 for name in names)
+            if disk:
+                assert r.work is not None and all(len(r.parts[name]) > 1 for name in names), (layout, workers)
             got = {name: _sorted(r.table(name)) for name in names}
             if base is None:
                 base = got
@@ -553,10 +586,12 @@ def test_every_layout_gives_the_same_rows(layout_run):
                     assert ev.num_rows > 10 and pa.compute.max(ev.column("n_shared")).as_py() >= 2
                     assert set(ev.column("mu_run").to_pylist()) == {2.0}
                 else:
-                    assert got["ladder_ions"].column("llr").null_count == got["ladder_ions"].num_rows
+                    ions = got["ladder_ions"]
+                    assert ions.num_rows > 100 and ions.column("llr").null_count == ions.num_rows
+                    # Every cell of a fit has its chance count and exposure.
+                    for col in ("chance_count", "shadow_exposed", "shadow_exposed_hits"):
+                        assert ions.column(col).null_count == 0, col
                 continue
-            if disk:
-                assert r.work is not None
             for name in names:
                 assert got[name].equals(base[name]), (fit, layout, workers, memory_rows, name)
 

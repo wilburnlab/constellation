@@ -19,10 +19,17 @@ Selection, per cell, among its candidates within R:
   prototype's.
 
 Either way a point whose intensity is not finite and above 0 is no
-candidate. An ion is matched when |e| ≤ W, and R ≥ max(10 ppm, W + |μ|) is
-required. Two ions of one query that select one point in a scan are each
-counted and both flagged (``shared``, matched or not), as the prototype
-counts them.
+candidate, nor a shadow hit (``ShadowSettings.measured``). An ion is matched
+when |e| ≤ W, and R ≥ max(10 ppm, W + |μ|) is required (under parity with
+room for float32's roundings). Two ions of one query that select one point
+in a scan are each counted and both flagged (``shared``, matched or not), as
+the prototype counts them.
+
+:func:`ladder_cells` is the public entry: it checks the sweep and the
+batch's targets (:func:`check_sweep`, :func:`check_population`) before it
+scores anything, as the reducers do (Codex's re-review of PR A, #7: a
+nearest-only sweep, or shadows at another spacing, passed straight to it
+scored silently).
 """
 
 from __future__ import annotations
@@ -33,8 +40,13 @@ from functools import lru_cache
 from typing import Literal
 
 import numpy as np
+import pyarrow as pa
 
 from constellation.massspec.search.ladder.model import (
+    N_SHIFTS,
+    SHADOW_PPM,
+    SHADOW_SHIFTS,
+    SHADOW_SPACING,
     TIGHT_PPM,
     Configuration,
     ion_classes,
@@ -45,7 +57,41 @@ from constellation.massspec.search.ladder.model import (
 )
 from constellation.massspec.search.ladder.parameters import ALL_FOLDS, ParameterSet, mode_key
 
-__all__ = ["LadderContext", "ParityOffset", "LadderCells", "ladder_cells", "sequence_facts"]
+__all__ = [
+    "LadderContext",
+    "ParityOffset",
+    "LadderCells",
+    "ladder_cells",
+    "sequence_facts",
+    "check_sweep",
+    "check_population",
+    "check_raw_tolerance",
+]
+
+#: Relative room parity's raw window leaves for float32: e = float32(x) −
+#: float32(μ) rounds x, μ and their difference each by at most 2⁻²⁴ of its
+#: size, so a raw |x| up to (W + |μ|)(1 + 3·2⁻²⁴) can be matched; 2⁻²⁰ is
+#: past that (Codex's re-review of PR A, #9: +10.0000001 ppm rounded to 10
+#: and was matched under W = 10, but R = 10 had censored it).
+PARITY_RAW_SLACK = 2.0**-20
+#: What the ladder's channels are (``ChannelSettings.for_ladder``): the
+#: model's classes are of b and y ions without losses at fragment charges
+#: 1..min(2, max(1, z − 1)), every one of them (Codex's review of PR A, M6).
+_LADDER_FRAGMENTS = {"ion_types": ["B", "Y"], "max_fragment_charge": 2, "fragment_charge_below_precursor": 1,
+                     "neutral_losses": None, "top_fragments": None, "min_fragment_mz": None,
+                     "precursor_exclusion_th": None}  # fmt: skip
+
+
+def _finite_positive(name: str, value) -> float:
+    if isinstance(value, (bool, np.bool_)):
+        raise ValueError(f"{name} must be a finite positive number, not {value!r}")
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"{name} must be a finite positive number, not {value!r}") from None
+    if not (math.isfinite(v) and v > 0):
+        raise ValueError(f"{name} must be a finite positive number, not {value!r}")
+    return v
 
 
 @lru_cache(maxsize=1 << 16)
@@ -121,6 +167,24 @@ class LadderContext:
     def __post_init__(self) -> None:
         if self.configuration not in ("parity", "production"):
             raise ValueError(f"configuration must be 'parity' or 'production', got {self.configuration!r}")
+        # Widths finite and positive, scalars canonical (Codex's re-review of
+        # PR A, #8 and #15: a NaN tight window counted no hit, and an int 0
+        # and a float 0.0 offset gave two stage keys).
+        object.__setattr__(self, "tight_ppm", _finite_positive("tight_ppm", self.tight_ppm))
+        object.__setattr__(self, "header_tolerance_ppm",
+                           _finite_positive("header_tolerance_ppm", self.header_tolerance_ppm))  # fmt: skip
+        if self.window is not None:
+            object.__setattr__(self, "window", _finite_positive("the matching window", self.window))
+        if self.mu_run is not None:
+            mu = float(self.mu_run)
+            if not math.isfinite(mu):
+                raise ValueError("mu_run must be finite")
+            object.__setattr__(self, "mu_run", mu)
+        if isinstance(self.fold, (bool, np.bool_)) or int(self.fold) != self.fold:
+            raise ValueError(f"fold must be an integer, not {self.fold!r}")
+        object.__setattr__(self, "fold", int(self.fold))
+        if self.fold != ALL_FOLDS and self.fold < 0:
+            raise ValueError(f"fold {self.fold}: a fold is >= 0, or ALL_FOLDS ({ALL_FOLDS}) for pooled parameters")
         p = self.parameters
         if p is not None:
             if self.configuration != p.objective:
@@ -143,10 +207,6 @@ class LadderContext:
             raise ValueError(f"mu_source {self.mu_source!r} says no offset was given, but mu_run is")
         if not isinstance(self.mu_source, str) or not self.mu_source:
             raise ValueError("mu_source must name where mu_run came from")
-        if self.window is not None and not math.isfinite(float(self.window)):
-            raise ValueError("the matching window must be finite")
-        if self.window is not None and not float(self.window) > 0:
-            raise ValueError("the matching window must be positive")
         if self.configuration == "parity":
             if self.parity_offset is None:
                 raise ValueError("parity scoring needs the prototype's offset function (parity_offset)")
@@ -154,8 +214,6 @@ class LadderContext:
                 raise ValueError("parity scoring takes its offset from parity_offset, not mu_run")
         elif self.parity_offset is not None:
             raise ValueError("production scoring corrects by mu_run; parity_offset is the parity configuration's")
-        if self.mu_run is not None and not math.isfinite(float(self.mu_run)):
-            raise ValueError("mu_run must be finite")
 
     @property
     def window_ppm(self) -> float:
@@ -195,7 +253,8 @@ class LadderCells:
 
     Per cell with a cell (the selected candidate): ``cell_pair`` (into the
     pairs), its channel, point, raw error, residual, intensity, percentile,
-    chance count, class, ``matched``, ``shared`` and ``llr``.
+    chance count, shadow exposure and the hits among it (D26), class,
+    ``matched``, ``shared`` and ``llr``.
 
     Per candidate (every row of the cells, for the ion-row reducer):
     ``cand_cell`` (into the cells) and ``cand_selected``; the cells' arrays
@@ -236,6 +295,8 @@ class LadderCells:
     cell_intensity: np.ndarray
     cell_percentile: np.ndarray
     cell_chance_count: np.ndarray
+    cell_exposed: np.ndarray
+    cell_exposed_hits: np.ndarray
     cell_class: np.ndarray
     cell_ion_number: np.ndarray
     cell_matched: np.ndarray
@@ -277,12 +338,16 @@ def _supply(scans, rows: np.ndarray, *, imputed: bool) -> np.ndarray:
         return np.where(np.isfinite(supply) & (supply >= 0), supply, np.nan)
 
 
-def check_raw_tolerance(batch, window_ppm: float, mu: np.ndarray, tight_ppm: float) -> float:
+def check_raw_tolerance(batch, window_ppm: float, mu: np.ndarray, tight_ppm: float, *,
+                        parity: bool = False) -> float:  # fmt: skip
     """The sweep's raw MS2 tolerance R (ppm), refused unless it is finite,
     in ppm, one for every channel, and at least max(tight window, W + |μ|)
     for every offset μ applied (D6; Codex's review of PR A, H7): a point
     past R is never a candidate, so a narrower R silently censors matches,
-    tight counts and the fit's rows. No slack: R ≥ W + |μ| exactly."""
+    tight counts and the fit's rows. No slack in production: R ≥ W + |μ|
+    exactly. Parity's residual is float32's, which matches a raw error
+    rounded down onto W; it needs R ≥ (W + |μ|)(1 + :data:`PARITY_RAW_SLACK`)
+    (its re-review, #9)."""
     value, unit = batch.settings.tolerance(2)
     value = float(value)
     if str(unit) != "ppm":
@@ -293,16 +358,120 @@ def check_raw_tolerance(batch, window_ppm: float, mu: np.ndarray, tight_ppm: flo
     if fragments is not None and fragments.tolerance is not None:
         raise ValueError("the ladder scorer matches every fragment at the sweep's one raw tolerance: the plan "
                          "gives its channels tolerances of their own")  # fmt: skip
+    tight_ppm = _finite_positive("tight_ppm", tight_ppm)
+    window_ppm = _finite_positive("the matching window", window_ppm)
     worst = float(np.max(np.abs(mu))) if np.size(mu) else 0.0
-    need = max(float(tight_ppm), float(window_ppm) + worst)
+    if not math.isfinite(worst):
+        raise ValueError("the run's offset is not finite")
+    reach = window_ppm + worst
+    if parity:
+        reach *= 1.0 + PARITY_RAW_SLACK
+    need = max(tight_ppm, reach)
     if value < need:
         raise ValueError(f"the sweep's raw tolerance ({value} ppm) is narrower than the tight window "
-                         f"({tight_ppm} ppm) or the window plus the run's offset ({window_ppm} + {worst:.6g} ppm): "
-                         "widen it and sweep again")  # fmt: skip
+                         f"({tight_ppm} ppm) or the window plus the run's offset ({window_ppm} + {worst:.6g} ppm"
+                         f"{', with float32 room under parity' if parity else ''}): widen it and sweep again")  # fmt: skip
     return value
 
 
+def _check_channels(plan, *, channels: bool = True) -> None:
+    """Refuse a plan whose fragment channels are not the ladder the model
+    was fitted on (M6): other series, losses (which took the intact ions'
+    classes), a floor, an exclusion or a top N (which removed ions the
+    model scores as misses), per-channel tolerances (H7). ``channels``
+    checks the channels themselves too (a pass over them: a chunk's plan,
+    never the whole plan per batch)."""
+    d = plan.settings.to_dict()
+    got = {k: (sorted(d[k]) if k == "ion_types" else d[k]) for k in _LADDER_FRAGMENTS}
+    if got != _LADDER_FRAGMENTS:
+        diff = {k: got[k] for k in got if got[k] != _LADDER_FRAGMENTS[k]}
+        raise ValueError(f"the ladder model scores the b/y ladder of ChannelSettings.for_ladder(); this plan's "
+                         f"fragments differ: {diff}")  # fmt: skip
+    fr = plan.fragments
+    if fr is None:
+        raise ValueError("the ladder scorer needs fragment channels: compile MS2")
+    if fr.tolerance is not None:
+        raise ValueError("the ladder scorer matches every fragment at the sweep's one raw tolerance: the plan "
+                         "gives its channels tolerances of their own")  # fmt: skip
+    if channels and fr.n and (np.any(fr.loss != 0) or not np.all((fr.ion_type == 1) | (fr.ion_type == 4))):
+        raise ValueError("the ladder's channels are b and y ions without losses")
+
+
+def check_sweep(batch, ctx: LadderContext) -> None:
+    """Refuse a sweep the model was not built for (module docstring), before
+    anything is chosen: its MS2 analyzers (H1), its raw tolerance (H7, #9),
+    its rule, point features and shadows (M6, #5), its channels (M6), and
+    for a purity g its MS1 tolerance (Codex's re-review of PR A, #8: NaN or
+    −1 ppm read every purity as unknown)."""
+    settings = batch.settings
+    batch.scans.one_analyzer(2, "the ladder scorer")
+    tol = settings.tolerances.get(2) if hasattr(settings, "tolerances") else None
+    if tol is None:
+        raise ValueError("the ladder scorer needs MS2: sweep level 2")
+    check_raw_tolerance(batch, ctx.window_ppm, np.zeros(1), ctx.tight_ppm, parity=ctx.configuration == "parity")
+    rule = settings.rule_for(2)
+    if rule.name != "all":
+        raise ValueError(f"the ladder scorer selects among every point within the tolerance: match MS2 by 'all', "
+                         f"not {rule.name!r}")  # fmt: skip
+    if "percentile" not in settings.features_for(2):
+        raise ValueError("the ladder scorer needs the MS2 point feature 'percentile' (SweepSettings.point_features)")
+    sh = settings.shadows_for(2)
+    if sh is None:
+        raise ValueError("the ladder scorer needs MS2 shadows (SweepSettings.shadows)")
+    if (sh.count != "positions" or tuple(sh.shifts) != SHADOW_SHIFTS or float(sh.spacing) != SHADOW_SPACING
+            or float(sh.tolerance_ppm) != SHADOW_PPM or not sh.measured):  # fmt: skip
+        raise ValueError(f"the ladder model's chance rate assumes the pilot's shadows ({N_SHIFTS} positions at "
+                         f"steps {SHADOW_SHIFTS[0]}..{SHADOW_SHIFTS[-1]} of {SHADOW_SPACING}/z, ±{SHADOW_PPM} ppm, "
+                         f"counted by position, of measured points only)")  # fmt: skip
+    if ctx.g == "purity":
+        if 1 not in settings.tolerances:
+            raise ValueError("a purity g needs MS1: sweep level 1")
+        value, unit = settings.tolerance(1)
+        _finite_positive("the sweep's MS1 tolerance", value)
+        if str(unit) not in ("ppm", "Da"):
+            raise ValueError(f"the sweep's MS1 tolerance is in ppm or Da, not {unit!r}")
+    _check_channels(batch.plan, channels=False)
+
+
+def check_population(plan, queries: np.ndarray) -> None:
+    """Refuse queries of no population or no ladder (Codex's review of PR A,
+    H6, M6), at reduce time, so a reducer used directly holds the wrapper's
+    rule: a target id (its re-review, #13: a null one was written in memory
+    and refused on disk), a sequence that parses to residues, a positive
+    charge, a non-null ``is_decoy`` (an unknown is never made a target), and
+    at least one channel."""
+    queries = np.asarray(queries, np.int64)
+    if not queries.size:
+        return
+    _check_channels(plan, channels=plan.n_queries == queries.size)
+    t = plan.targets.take(pa.array(queries))
+    for name in ("target_id", "modified_sequence", "precursor_charge", "is_decoy"):
+        if t.column(name).null_count:
+            raise ValueError(f"every ladder target needs {name!r}: a b/y ladder is a sequence's at a charge, a "
+                             f"row names its target, and a score belongs to targets or to decoys")  # fmt: skip
+    if np.any(plan.precursor_charge[queries] < 1):
+        raise ValueError("every ladder target needs a positive precursor charge")
+    for seq in dict.fromkeys(t.column("modified_sequence").to_pylist()):
+        if not seq or sequence_facts(seq)[0] < 1:
+            raise ValueError(f"a ladder target's sequence {seq!r} has no residues")
+    offsets = plan.fragments.offsets
+    empty = np.flatnonzero(offsets[queries + 1] == offsets[queries])
+    if empty.size:
+        tid = t.column("target_id")[int(empty[0])].as_py()
+        raise ValueError(f"target {tid}: its ladder compiled to no channel, so nothing could score it")
+
+
 def ladder_cells(batch, ctx: LadderContext, *, co_isolation=None, queries: np.ndarray | None = None) -> LadderCells:
+    """The ladder evidence of ``batch`` (:func:`_ladder_cells`), after the
+    checks every reducer makes: the sweep (:func:`check_sweep`) and the
+    batch's targets (:func:`check_population`). The public entry; a reducer
+    that has checked its batch calls :func:`_ladder_cells` itself."""
+    check_sweep(batch, ctx)
+    check_population(batch.plan, batch.queries if queries is None else np.asarray(queries, np.int64))
+    return _ladder_cells(batch, ctx, co_isolation=co_isolation, queries=queries)
+
+
+def _ladder_cells(batch, ctx: LadderContext, *, co_isolation=None, queries: np.ndarray | None = None) -> LadderCells:
     """The ladder evidence of ``batch`` (module docstring): every §1.2
     eligible (query, MS2 scan) pair, each with its header flag (the
     prototype scored only pairs whose flag named the query; a consumer that
@@ -400,7 +569,7 @@ def ladder_cells(batch, ctx: LadderContext, *, co_isolation=None, queries: np.nd
         mu_pair = np.full(n_pairs, 0.0 if mu is None else float(mu))
     if n_pairs and not np.all(np.isfinite(mu_pair)):
         raise ValueError("the run's offset is not finite")
-    check_raw_tolerance(batch, W, mu_pair, ctx.tight_ppm)
+    check_raw_tolerance(batch, W, mu_pair, ctx.tight_ppm, parity=ctx.configuration == "parity")
 
     # The cells of the scored pairs.
     # A cell is in range where its scan acquired the channel's theoretical
@@ -413,6 +582,7 @@ def ladder_cells(batch, ctx: LadderContext, *, co_isolation=None, queries: np.nd
     h_all = cells.shadow_count
     if h_all is None:
         raise ValueError("the ladder scorer needs MS2 shadows (SweepSettings.shadows)")
+    exp_all, exp_hits_all = cells.shadow_exposed, cells.shadow_exposed_hits
     cell_pair_all = _find_cells((q, r), (cells.query, cells.row)) if n_pairs else np.full(cells.n, -1)
     if cells.n:
         acquired = scans.acquired(cells.row, cells.channels.mz[cells.channel_index])
@@ -428,6 +598,7 @@ def ladder_cells(batch, ctx: LadderContext, *, co_isolation=None, queries: np.nd
     inten_row = cells.intensity[rows].astype(np.float64, copy=True)
     pct_row = pct_all[rows].astype(np.float64, copy=True)
     h_row = h_all[rows]
+    exp_row, exp_hits_row = exp_all[rows], exp_hits_all[rows]
 
     def cell_starts(cq_, cr_, cc_) -> np.ndarray:
         new_ = np.ones(cq_.size, bool)
@@ -456,6 +627,7 @@ def ladder_cells(batch, ctx: LadderContext, *, co_isolation=None, queries: np.nd
         rows, cq, cr, cc, pair_of_row, ch_row = rows[at], cq[at], cr[at], cc[at], pair_of_row[at], ch_row[at]
         matched_row, x, mz_obs, point = matched_row[at], x[at], mz_obs[at], point[at]
         inten_row, pct_row, h_row = inten_row[at], pct_row[at], h_row[at]
+        exp_row, exp_hits_row = exp_row[at], exp_hits_row[at]
     new = cell_starts(cq, cr, cc)
     group = np.cumsum(new) - 1
     n_cells = int(new.sum())
@@ -526,6 +698,7 @@ def ladder_cells(batch, ctx: LadderContext, *, co_isolation=None, queries: np.nd
     intensity = inten_row[sel_rows]
     percentile = pct_row[sel_rows]
     chance = h_row[sel_rows]
+    exposed, exposed_hits = exp_row[sel_rows], exp_hits_row[sel_rows]
 
     # Each cell's LLR, by the parameters of its pair's mode. The prototype's
     # ion rows hold intensity and percentile in float32, and it bins them so
@@ -537,12 +710,18 @@ def ladder_cells(batch, ctx: LadderContext, *, co_isolation=None, queries: np.nd
         llr_int, llr_pct = intensity, percentile
     llr = np.zeros(n_cells) if ctx.parameters is not None else np.full(n_cells, np.nan)
     cell_param = param_mode[cell_pair] if n_cells else np.empty(0, object)
+    # The chance rate: parity's is the pilot's h out of its 40 positions;
+    # production's the hits among the positions the scan acquired (D26).
     for m in (dict.fromkeys(cell_param.tolist()) if ctx.parameters is not None else ()):
         at = np.flatnonzero(cell_param == m)
         prm = resolved_by_name[m]
-        llr[at] = ion_llr(prm, cls=cls[at], g_bin=g_bin[cell_pair[at]], matched=hit[at], error=s_e[at],
-                          intensity=llr_int[at], percentile=llr_pct[at], chance_count=chance[at],
-                          mu=None if ctx.configuration == "parity" else 0.0)  # fmt: skip
+        if production:
+            llr[at] = ion_llr(prm, cls=cls[at], g_bin=g_bin[cell_pair[at]], matched=hit[at], error=s_e[at],
+                              intensity=llr_int[at], percentile=llr_pct[at], chance_count=exposed_hits[at],
+                              exposed=exposed[at], mu=0.0)  # fmt: skip
+        else:
+            llr[at] = ion_llr(prm, cls=cls[at], g_bin=g_bin[cell_pair[at]], matched=hit[at], error=s_e[at],
+                              intensity=llr_int[at], percentile=llr_pct[at], chance_count=chance[at])  # fmt: skip
 
     def per_pair(values) -> np.ndarray:
         return np.bincount(cell_pair, weights=values, minlength=n_pairs)
@@ -562,7 +741,8 @@ def ladder_cells(batch, ctx: LadderContext, *, co_isolation=None, queries: np.nd
         mu_run=mu_pair, mode=pair_mode, parameter_mode=param_mode, mu_source=mu_source,
         cell_pair=cell_pair, cell_channel=cc[sel_rows], cell_channel_index=ch, cell_point=s_point,
         cell_mz_observed=mz_obs[sel_rows], cell_error_raw=s_x, cell_error=s_e, cell_intensity=intensity,
-        cell_percentile=percentile, cell_chance_count=chance, cell_class=cls, cell_ion_number=ion_number,
+        cell_percentile=percentile, cell_chance_count=chance, cell_exposed=exposed,
+        cell_exposed_hits=exposed_hits, cell_class=cls, cell_ion_number=ion_number,
         cell_matched=hit, cell_shared=shared, cell_llr=llr,
         cand_cell=group, cand_selected=sel_mask, cand_point=point, cand_mz_observed=mz_obs, cand_error_raw=x,
         cand_error=e_row, cand_intensity=inten_row, cand_percentile=pct_row,

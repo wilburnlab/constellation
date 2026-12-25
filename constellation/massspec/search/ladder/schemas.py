@@ -100,9 +100,13 @@ LADDER_ION_TABLE: pa.Schema = pa.schema(
         pa.field("query", pa.int64(), nullable=False),
         pa.field("target_id", pa.int64(), nullable=False),
         # The pair's identity, as the evidence table has it (Codex's review
-        # of PR A, M5): rows of two populations or passes never share a key.
+        # of PR A, M5): rows of two populations or passes never share a key;
+        # and the sequence and charge whose ladder the rows are (its
+        # re-review, #1: two peptides without library ids gave equal rows).
         pa.field("precursor_id", pa.int64(), nullable=True),
         pa.field("peptide_id", pa.int64(), nullable=True),
+        pa.field("modified_sequence", pa.string(), nullable=False),
+        pa.field("precursor_charge", pa.int8(), nullable=False),
         pa.field("is_decoy", pa.bool_(), nullable=False),
         pa.field("decoy_set", pa.int16(), nullable=True),
         pa.field("pass", pa.int8(), nullable=False),
@@ -131,9 +135,14 @@ LADDER_ION_TABLE: pa.Schema = pa.schema(
         # Whether another ion of the pair selected the same point (each still
         # counted; the flag is of the selection, matched or not).
         pa.field("shared", pa.bool_(), nullable=False),
-        # The cell's chance count h; null where the sweep gave the cell none
-        # (an empty cell under matched shadows: not a count of 0).
+        # The cell's chance count h (the pilot's, out of its 40 positions);
+        # null where the sweep gave the cell none (an empty cell under
+        # matched shadows: not a count of 0). Then how many of those
+        # positions its scan acquired and how many of those held a point:
+        # production's chance rate is exposed_hits over exposed (D26).
         pa.field("chance_count", pa.int16(), nullable=True),
+        pa.field("shadow_exposed", pa.int16(), nullable=True),
+        pa.field("shadow_exposed_hits", pa.int16(), nullable=True),
         # The pair's covariates: its supply bin and what g was made from, the
         # fold it was scored in, and the offset applied (ppm).
         pa.field("g_bin", pa.int8(), nullable=False),
@@ -144,13 +153,16 @@ LADDER_ION_TABLE: pa.Schema = pa.schema(
         pa.field("llr", pa.float64(), nullable=True),
     ],
     # v2: ``mode`` (the fit is keyed by it), the pair's identity and
-    # covariates (Codex's review of PR A, M5).
-    metadata={b"schema_name": b"LadderIonTable", b"schema_version": b"2"},
+    # covariates (Codex's review of PR A, M5). v3: the sequence and charge,
+    # and the shadows' exposure (its re-review, #1 and #4).
+    metadata={b"schema_name": b"LadderIonTable", b"schema_version": b"3"},
 )
 
 #: Long form: one row per (mode, fold, parameter, index). Metadata holds the
 #: windows, edges, objective, fallbacks, run offsets and provenance
-#: (``search.ladder.parameters``).
+#: (``search.ladder.parameters``), and from v2 a digest of the rows, so a
+#: table that lost a group or an array is refused (Codex's re-review of PR
+#: A, #2).
 LADDER_PARAMETER_TABLE: pa.Schema = pa.schema(
     [
         pa.field("mode", pa.string(), nullable=False),
@@ -161,7 +173,7 @@ LADDER_PARAMETER_TABLE: pa.Schema = pa.schema(
         pa.field("index", pa.int32(), nullable=False),
         pa.field("value", pa.float64(), nullable=False),
     ],
-    metadata={b"schema_name": b"LadderParameterTable", b"schema_version": b"1"},
+    metadata={b"schema_name": b"LadderParameterTable", b"schema_version": b"2"},
 )
 
 register_schema("LadderEvidenceTable", LADDER_EVIDENCE_TABLE)

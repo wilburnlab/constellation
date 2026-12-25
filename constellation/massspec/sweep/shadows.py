@@ -75,6 +75,7 @@ __all__ = [
     "shadow_cells",
     "positions",
     "exposure",
+    "measured_points",
     "MAX_CAP",
 ]
 
@@ -113,6 +114,11 @@ class ShadowSettings:
     #: table stores a count as (a larger count was stored negative on disk
     #: and whole in memory, until Codex's second review of §1.5).
     cap: int = 40
+    #: Only a point of measured intensity (finite and above 0) is a hit:
+    #: what the ladder scorer takes as a candidate, so its chance rate is of
+    #: the event it scores (Codex's re-review of the ladder scorer, #5: 20
+    #: zero-intensity points at empty positions counted as 20 hits).
+    measured: bool = False
 
     def __post_init__(self) -> None:
         if self.count not in ("positions", "points"):
@@ -138,11 +144,15 @@ class ShadowSettings:
             raise ValueError(f"a shadow count's cap is at most {MAX_CAP}, what the shadow table stores a count as "
                              f"(int16), and at least 1, not {cap}")  # fmt: skip
         object.__setattr__(self, "cap", int(cap))
+        if not isinstance(self.measured, (bool, np.bool_)):
+            raise ValueError(f"a shadow's measured must be True or False, not {self.measured!r}")
+        object.__setattr__(self, "measured", bool(self.measured))
 
     def describe(self) -> dict:
         """The settings as plain data, for an output's metadata."""
         return {"count": self.count, "cells": self.cells, "tolerance_ppm": self.tolerance_ppm,
-                "shifts": list(self.shifts), "spacing": self.spacing, "cap": self.cap}  # fmt: skip
+                "shifts": list(self.shifts), "spacing": self.spacing, "cap": self.cap,
+                "measured": self.measured}  # fmt: skip
 
 
 def normalize(shadows) -> dict[int, ShadowSettings]:
@@ -293,6 +303,7 @@ def shadow_cells(
     settings: ShadowSettings,
     *,
     finite: bool = False,
+    measured: bool = False,
     **kernel,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """The shadows of cells ``(rows[cell_row], cell_channel)`` of one window
@@ -309,16 +320,23 @@ def shadow_cells(
     the chunk's scans times its channels. A point of non-finite m/z is never
     a hit; ``finite`` says the caller has dropped them (a sweep's blocks
     have none), so the group's points are not looked over again for each
-    call. ``kernel`` is accepted and not needed: the rows are the
-    kernels'."""
+    call. Under ``settings.measured`` a point whose intensity is not finite
+    and above 0 is no hit either; ``measured`` says the caller has dropped
+    those too (:func:`measured_points`). ``kernel`` is accepted and not
+    needed: the rows are the kernels'."""
     from constellation.massspec.sweep.kernel import _finite_points, _half
 
     none = (np.empty(0, np.int64), np.empty(0, np.int64), np.empty(0, np.float64), np.empty(0, np.int64))
     if cell_row.size == 0:
         return none
-    compact = None if finite else _finite_points(points_mz, points_intensity, offsets, rows)
+    if settings.measured and not measured:
+        compact = measured_points(points_mz, points_intensity, offsets, rows)
+    elif not (finite or measured):
+        compact = _finite_points(points_mz, points_intensity, offsets, rows)
+    else:
+        compact = None
     if compact is not None:
-        points_mz, points_intensity, offsets, rows, _ = compact
+        points_mz, points_intensity, offsets, rows = compact[:4]
     pos = positions(channel_mz[cell_channel], channel_charge[cell_channel], settings)
     n_cells, k = pos.shape
     q = pos.ravel()
@@ -351,6 +369,25 @@ def shadow_cells(
     intensity = np.where(hit2[cell], top2[cell], 0.0).sum(axis=1) / count
     hits = (hit2[cell].astype(np.int64) << np.arange(k, dtype=np.int64)[None, :]).sum(axis=1)
     return cell, count, intensity, hits
+
+
+def measured_points(points_mz: np.ndarray, points_intensity: np.ndarray, offsets: np.ndarray, rows: np.ndarray):
+    """The scans ``rows`` without their points of non-finite m/z or of an
+    intensity that is not finite and above 0: (m/z, intensity, offsets,
+    rows), the rows renumbered 0.. in the order given, or None when every
+    point is kept. Kept points stay in their scan's order."""
+    from constellation.massspec.sweep.kernel import _scan_points
+
+    flat, row_of, _ = _scan_points(offsets, rows)
+    inten = points_intensity[flat]
+    with np.errstate(invalid="ignore"):
+        keep = np.isfinite(points_mz[flat]) & np.isfinite(inten) & (inten > 0)
+    if keep.all():
+        return None
+    flat, row_of = flat[keep], row_of[keep]
+    new_offsets = np.zeros(rows.size + 1, np.int64)
+    np.cumsum(np.bincount(row_of, minlength=rows.size), out=new_offsets[1:])
+    return points_mz[flat], points_intensity[flat], new_offsets, np.arange(rows.size, dtype=np.int64)
 
 
 def _segment_search(values: np.ndarray, start: np.ndarray, end: np.ndarray, target: np.ndarray, *,
