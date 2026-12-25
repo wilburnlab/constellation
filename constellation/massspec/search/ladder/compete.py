@@ -59,6 +59,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from constellation.core.chem.elements import PROTON_MASS
+from constellation.massspec.library.families import check_family_population
 from constellation.massspec.search.ladder.evidence import LadderContext, ladder_cells
 from constellation.massspec.search.ladder.schemas import (
     LADDER_CANDIDATE_TABLE,
@@ -843,6 +844,11 @@ def compete_ladder(
     the search's, on every candidate (M9); pass 2's rows have a role of
     their own, ``localization``."""
     k = _check_k(k)
+    # Families are closed over a whole population (§2, H6 of Codex's
+    # second review): only a table that records the population it was
+    # computed over is taken, and that population goes into the stamp, so
+    # two competitions over differently computed families never compare.
+    population = check_family_population(families)
     index = FamilyIndex.of(targets, families)
     common = dict(configuration=None, acquisition_id=acquisition_id, raw_ppm=raw_ppm, channels=channels,
                   rt_window=rt_window, isolation=isolation, mu_run=mu_run, mu_source=mu_source,
@@ -851,7 +857,7 @@ def compete_ladder(
     plan = setup.plan
     plan_tid = np.asarray(plan.targets.column("target_id").to_numpy(), np.int64)
     plan_ident, plan_loc = index.lookup(plan_tid)
-    competition = {"k": k, "families": _family_digest(plan_tid, plan_ident, plan_loc),
+    competition = {"k": k, "families": _family_digest(plan_tid, plan_ident, plan_loc), "family_population": population,
                    "localization": bool(localization), "max_queries": int(max_queries)}  # fmt: skip
     reducer = LadderCompetitor(context=setup.context, families=index, totals=setup.totals,
                                acquisition_id=acquisition_id, k=k, max_queries=max_queries, pass_=pass_,

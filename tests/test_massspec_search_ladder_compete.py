@@ -12,7 +12,12 @@ import pytest
 
 from constellation.core.chem.elements import PROTON_MASS
 from constellation.massspec.search.ladder import compete as C
+from constellation.massspec.library.families import FAMILY_POPULATION_KEY, family_population
 from constellation.massspec.search.ladder.schemas import LADDER_CANDIDATE_TABLE, LADDER_PARTIAL_TABLE
+
+# Hand-built family tables: one made-up population, as ``peptide_families``
+# would record (Codex's second review of §2, H6).
+_POPULATION = {FAMILY_POPULATION_KEY: b"hand-built"}
 
 _INT64_MAX = 2**63 - 1
 
@@ -260,7 +265,8 @@ def run(tmp_path_factory):
     families = pa.table({"peptide_id": pa.array([21, 22, 23], pa.int64()),
                          "is_deletion": [False, False, False],
                          "identity_family": pa.array([1, 2, 1], pa.int64()),
-                         "localization_family": pa.array([11, 22, 12], pa.int64())})  # fmt: skip
+                         "localization_family": pa.array([11, 22, 12], pa.int64())}).replace_schema_metadata(
+                             _POPULATION)  # fmt: skip
     ps = _params_set(np.random.default_rng(3))
     return bundle, targets, families, ps, PEPTIDE
 
@@ -442,7 +448,8 @@ def test_pass_two_is_bounded_by_what_it_is_asked(run, tmp_path):
                                for j in range(200)], schema=targets.schema)  # fmt: skip
     ff = pa.table({"peptide_id": pa.array(range(3000, 3200), pa.int64()),
                    "identity_family": pa.array([1] * 200, pa.int64()),
-                   "localization_family": pa.array(range(200), pa.int64())})  # fmt: skip
+                   "localization_family": pa.array(range(200), pa.int64())}).replace_schema_metadata(
+                       _POPULATION)  # fmt: skip
     comp = C.compete_ladder(bundle, tt, ff, ps, mu_run=0.0, layout="scan_major", k=1, work_dir=tmp_path)
     assert not comp.first.tables and not comp.second.tables
     n_ion_rows = sum(pq.ParquetFile(f).metadata.num_rows for name, schema in comp.second.schemas.items()
@@ -513,3 +520,33 @@ def test_real_families_compete_and_localize(library_run, k):
     assert win[2] in ("PEPTIDEK", "PEPTLDEK")
     loc = {r["scan"]: r for r in cand.to_pylist() if r["rank"] == 1}
     assert loc[6]["localization_margin"] is not None and loc[6]["localization_margin"] > 0
+
+
+
+def _stamped_population(table: pa.Table) -> str:
+    import json
+
+    return json.loads(table.schema.metadata[b"x.massspec.ladder.competition"])["competition"]["family_population"]
+
+
+def test_families_must_record_the_population_they_were_computed_over(run):
+    """Families are closed over a whole population (§2, H6 of Codex's second
+    review): a table that records none is refused, and the population goes
+    into the competition's stamp and key."""
+    bundle, targets, families, ps, _ = run
+    with pytest.raises(ValueError, match="population fingerprint"):
+        C.compete_ladder(bundle, targets, families.replace_schema_metadata(None), ps, mu_run=0.0,
+                         layout="scan_major", k=1)  # fmt: skip
+    key = b"x.massspec.ladder.competition.key"
+    x = C.compete_ladder(bundle, targets, families, ps, mu_run=0.0, layout="scan_major", k=1)
+    other = families.replace_schema_metadata({FAMILY_POPULATION_KEY: b"another"})
+    y = C.compete_ladder(bundle, targets, other, ps, mu_run=0.0, layout="scan_major", k=1)
+    assert _stamped_population(x.candidates) == _stamped_population(x.leader_ions) == "hand-built"
+    assert _stamped_population(y.candidates) == "another"
+    assert x.candidates.schema.metadata[key] != y.candidates.schema.metadata[key]
+
+
+def test_real_families_carry_their_population_into_the_stamp(library_run):
+    bundle, targets, families, ps = library_run
+    comp = C.compete_ladder(bundle, targets, families, ps, mu_run=0.0, layout="scan_major", k=1)
+    assert _stamped_population(comp.candidates) == family_population(families) is not None
