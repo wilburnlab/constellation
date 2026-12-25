@@ -247,6 +247,20 @@ class ParquetDirReader:
         }
         if not fragments:
             tables["fragments"] = LIBRARY_FRAGMENT_TABLE.empty_table()
+        # A table the manifest lists is part of the library: one missing is a
+        # broken directory, not a library without it (until 2026-12-25 a
+        # missing peptide_deletions.parquet read as a library of no
+        # deletions, and its deletions as plain peptides; Codex's review of
+        # §2, M6).
+        missing = [
+            name for name in manifest.get("tables", ())
+            if name in _OPTIONAL_TABLES and not (path / f"{name}.parquet").exists()
+        ]  # fmt: skip
+        if missing:
+            raise FileNotFoundError(
+                f"{path}: its manifest lists {', '.join(missing)}, which "
+                f"{'is' if len(missing) == 1 else 'are'} not there"
+            )
         optional = {
             name: pq.read_table(path / f"{name}.parquet")
             for name in _OPTIONAL_TABLES

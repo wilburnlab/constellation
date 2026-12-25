@@ -572,6 +572,156 @@ adds what it lacks.
   of the byte-identity test give main's tables and stage keys exactly. Unmeasured: build time and size
   on a pool of ProteomeTools' size, and any proteome-scale run.
 
+### §2 as built, revised after Codex's review (2026-12-25)
+
+Codex reviewed `6c58c43` adversarially (3 High, 8 Medium, 5 Low; request changes). Every finding is
+fixed or declined below, each fix with a test that fails on `6c58c43`
+(`tests/test_search_space_deletions_review.py`, with Codex's own cases among them; the older file's tests
+are strengthened). Where the design above says otherwise, the numbered decisions here replace it; they
+are for the PI to review.
+
+**Decisions**
+
+1. **Families are closed over shared molecules and shared explanations** (H1, M1). The design keyed a
+   peptide's identity by the smallest of its parents. Codex showed two failures. First,
+   indistinguishable molecules got different families: `PEPITAK` and `PEPLTAK` from `PEPILTAK` (the
+   deleted residue was written literally), and `PEPTIDEK` and `PEPTLDEK` from two different parents.
+   Second, the smallest-parent choice was arbitrary for a deletion two parents explain. Now:
+   - A peptide's **molecule** is its namespace and canonical key, with I and L made one in its residues
+     and a global label dropped where the chain has no atom of its element (decision 2).
+   - Its **explanations** are `family-v2|NAMESPACE|PARENT|EDITS`, one per parent (its own residues if it
+     is no deletion). The deleted residue is written with I and L made one (`del:L`).
+   - Peptides sharing a molecule or an explanation are one **identity family**, closed transitively (a
+     union-find). Its id is of the smallest explanation in the family, so it does not depend on the
+     table's order.
+   - The **localization family** is of the identity string and the molecule.
+   - Every family has one elemental composition: members sharing an explanation are one parent less one
+     residue type with one set of edits, and members sharing a molecule are one molecule.
+
+   For Codex's example, `PEPATIDEAGK` and `PEPGTIDEAGK` give `PEPTIDEAGK` (either parent),
+   `PEPATIDEGK` and `PEPGTIDEAK`. All three are now one identity family and three localization families.
+   Codex's alternatives were also weighed:
+   - **Explanation sets:** a candidate's identity competitors are those sharing none of its explanations.
+     This is faithful but not transitive, so it needs set-valued families. It also breaks §3.5's exact
+     partition merge, which holds only for an equivalence relation with one id per candidate.
+   - **A marker of ambiguous multi-parent products**, with margins per explanation.
+
+   The closure keeps one id per candidate (PR C's `LADDER_CANDIDATE_TABLE` and its merge are unchanged)
+   and adds the marker: `PEPTIDE_FAMILY_TABLE` gains `family_explanations`, the number of distinct
+   explanations its family joins.
+
+   The cost is one-sided. In a family joining several explanations, `PEPATIDEGK` and `PEPGTIDEAK` (one
+   parent each) are each other's localization competitors, though no single parent explains both. Their
+   identity margins are therefore larger, and their localization margins smaller, than explanation sets
+   would give. This happens only among candidates of one composition. A deletion's margin over its parent
+   and over every other composition is unaffected.
+
+   `FAMILY_SCHEME` is `family-v2`, and every family id changes.
+2. **A label that changes no atom is no edit** (M4). `<34S>PEPTIDEK`, a deletion of `PEPMTIDEK`'s only
+   sulfur-bearing residue, is the molecule `PEPTIDEK`. The two keep their own peptide ids and rows, as
+   I/L twins do, but share both families. The label stays in `PEPTIDE_MODIFICATION_TABLE` as provenance.
+   A global label covers the chain, not a modification's atoms (PI, 2026-11-05), so effectiveness is
+   judged on the chain's residues. C, H, N and O are always present.
+3. **A deletion is compared with the targets as a molecule, after its forms are made** (M3; the design
+   compared sequences before modification).
+   - A target deletion form is dropped when it is a target form's molecule (one form, I/L twins, or a
+     label changing no atom).
+   - `<13C>PEPTIDEK` (from heavy `APEPTIDEK`) beside light `PEPTIDEK`, and `[Acetyl]-HEPTIDEK` (a
+     protein N-terminus less its first residue) beside an internal `HEPTIDEK`, are now kept.
+   - `deletions_equal_to_target` now counts peptidoforms, not sequences, and `deletion_sequences` counts
+     every distinct sequence of a target span's deletions, those later dropped included.
+   - A form any span makes is that span's peptide and keeps no deletion rows, for decoy spans as for
+     target spans.
+   - A deletion of a reversed protein's span is still dropped by sequence (I = L) against every span,
+     as decoys colliding with targets are.
+4. **A target's form that a reversed protein also makes is not the decoy protein's** (H2).
+   - The decoy protein's span edge to a hypothesis (a target or a target deletion) is dropped, as a
+     reversed protein's deletion rows already were.
+   - The set's `dropped` count includes these forms (it counted only the I/L-equal ones).
+   - This changes the output with deletions off where a reversed protein makes a target's exact
+     sequence (`PEPTIDEK` and `EDITPEP`: `EDITPEP` had an edge to `DECOY_` of the first). Main had the
+     defect too.
+   - No configuration of the byte-identity test, and none of Codex's 25-configuration matrix, has such a
+     collision. All 915 of that matrix's files were rerun and are identical to `7a7674b`'s (Parquet by
+     bytes, `.dlib` by content).
+   - `Library` refuses a target on a decoy protein only in deletion rows. Refusing it in span edges would
+     refuse search spaces made before this fix.
+5. **A decoy of a deletion names its decoy protein** (H3, M2; the design gave it no protein and kept it
+   with its deletion through `decoy_of`).
+   - Its rows are its deletion's, each with `protein_id` the decoy protein of its set made from the
+     parent's protein (`DECOY_<accession>`, made if no other decoy made it), and `start` and `end` null.
+   - The rows are projected into `PROTEIN_PEPTIDE_EDGE`, so `subset_proteins` keeps such a decoy by its
+     own protein after its deletion is gone, and keeps only the parents of the proteins kept.
+   - `PEPTIDE_DELETION_TABLE` is v2 (this change, and `run_length` int32; v1 was never on main).
+   - A row naming no protein is still accepted on a decoy, for libraries made otherwise.
+   - Declined: Codex's check that a held decoy's records equal its deletion's. A protein subset naming a
+     decoy protein without its target's protein rightly leaves them different, because a decoy stands
+     on its own (PI, 2026-11-07). Decision 6 checks the decoy against its own sequence instead.
+6. **Validation** (M5):
+   - The parent sequence, position, run length and residue are present.
+   - `start` and `end` are set together, and only with a protein.
+   - A row without a span is a decoy's.
+   - A row's protein is a decoy exactly when its peptide is.
+   - A decoy's row without a span names a parent whose deletion its sequence permutes.
+7. **`min_parent_length` is an integer of at least 3** (M7, L4). The alternative was to keep
+   one-residue products as MS1-only queries, but such a product is no candidate anyone searches. A
+   *target* of length 1 (`Digestion(min_length=1)`) still fails MS2 compilation; that is out of scope
+   and was so before.
+8. **Provenance is not lost without a word** (M6):
+   - The Parquet reader refuses a directory whose manifest lists a table that is missing.
+   - A `.dlib` export of a library with deletion rows warns that they, and the families they make, are
+     lost.
+   - The old-reader guarantee is qualified. A reader that ignores `peptide_deletions.parquet` refuses
+     any library holding a span or a span edge: every search space as built, and every protein subset
+     keeping a target, because a deletion row always projects a pair no span edge gives.
+   - It cannot refuse a library holding only decoys of deletions and no span table. That library has
+     no provenance an older reader checks. Declined, since released readers cannot be changed.
+9. **The peptidoform budget is checked as each group is counted** (M8). Before, every deletion row,
+   group and count was made first. Measured on Codex's synthetic 20,000-protein FASTA, default digestion:
+   - With a budget of 1, the build is refused in 19.5 s at 1.5 GB (digestion alone). Before, it reached
+     3.1 GB at 19.3 s and had not yet been refused.
+   - With the default budget of 5M, it is refused in 115 s at 3.6 GB, after 3.24M deletion rows. Memory
+     is now bounded by the budget, not by the deletion population (27.6M).
+   - The enumeration groups are chained lazily.
+   - Declined as scale work, for GE-8's partitioned candidate spaces: streaming or partitioned
+     generation, and family keys in bounded batches. The family closure is global by nature. The stage
+     remains for synthetic pools and purified proteins (search-space.md).
+   - The CLI's `--max-peptidoforms` help now says that it is an enumeration bound, and that
+     peptide-level decoys come on top.
+10. **Smaller fixes:**
+    - L1: which labels a file's name or path binds is in the stage key, only when one does. Other keys
+      are unchanged.
+    - L2: a global fixed declaration is expanded onto its sites before a family is keyed. A modification
+      of unknown position, on a range or in an ambiguity group is an edit with no position, and its
+      molecule is marked unplaced. Residues come from the canonical key, so `sequence="peptidek"` is
+      `PEPTIDEK`. Only a cross-link is refused.
+    - L3: `attach_predictions` keeps the source's metadata. The prediction adds its
+      `x.massspec.prediction.*` keys (replacing the source's) and keys the source lacks.
+    - L4: a NaN m/z bound is refused, and a decoy set's index is at most 32766 (`decoy_set` is int16;
+      32767 is the builder's sentinel).
+11. **Tests** (L5):
+    - The pool test's deletion set comes from an oracle independent of `deletions_of`.
+    - Deletion and decoy-deletion counts are explicit.
+    - A four-Met parent reaches three oxidations on its deletion.
+    - Content ids are derived from a genuine permutation of every id.
+    - Decoy-only protein subsets are tested.
+    - The byte-identity digest now covers each table's schema: nullability and field and schema
+      metadata. It was regenerated on `7a7674b`'s code, and both trees give identical digests.
+    - Declined: Parquet bytes in the suite, since they depend on the writer's version. The matrix of
+      decision 4 compared them outside the suite.
+
+**For PR C** (`feat/ladder-competition`, which merged `6c58c43`):
+- `FAMILY_SCHEME` is `family-v2`, so every `identity_family` / `localization_family` id differs from
+  v1's.
+- `PEPTIDE_FAMILY_TABLE` is v2 and gains `family_explanations` (int32, not null). Its other columns are
+  unchanged, and `compete.py` selects them by name.
+- `PEPTIDE_DELETION_TABLE` is v2: a deletion decoy's rows name a decoy protein, and `run_length` is
+  int32.
+
+**Cost**, measured on Codex's synthetic 300-protein FASTA (861,201 peptides, 808,815 deletion rows, the
+same counts as `6c58c43`): the build took 88.9 s against 80.2 s, the families 24.7 s against 24.5 s
+(one machine, one run each). Unmeasured: a pool of ProteomeTools' size.
+
 ## 3. The E scorer
 
 A port of the prototype, held to it by parity (§6.1), with departures decided above: eligibility is

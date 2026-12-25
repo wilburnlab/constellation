@@ -53,6 +53,8 @@ raises with the counts rather than truncating.
 
 from __future__ import annotations
 
+import itertools
+import math
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
@@ -143,10 +145,20 @@ def search_space_key(fasta: Sequence[Path | str], settings: SearchSpaceSettings)
     proteins were cut by, and the element masses every m/z comes from), and
     the content-id scheme. Until 2026-11-11 the protease and element tables
     were not in it, so a search space made under other cleavage rules or
-    masses passed ``--resume`` as current (review of 2026-11-10, B9)."""
+    masses passed ``--resume`` as current (review of 2026-11-10, B9).
+
+    A label bound to a file by its name or path (``--label human.fasta=13C``)
+    labels what that file holds, so which labels each input's name binds is
+    in the key too, only when one is (so other keys are unchanged): two
+    byte-identical files of different names had one key, and ``--resume``
+    took one's space for the other's (Codex's review of §2, L1)."""
     from constellation.core.stages import stage_key
     from constellation.massspec.library.ids import ID_SCHEME
 
+    extra: dict[str, Any] = {}
+    bound = [sorted({t for t, _iso in settings.labels if t in (str(f), Path(f).name)}) for f in fasta]
+    if any(bound):
+        extra["file_labels"] = bound
     return stage_key(
         settings=settings.as_dict(),
         inputs=[file_sha256(Path(f)) for f in fasta],
@@ -155,6 +167,7 @@ def search_space_key(fasta: Sequence[Path | str], settings: SearchSpaceSettings)
         proteases=_data_digest("proteases.json"),
         elements=_data_digest("elements.json"),
         id_scheme=ID_SCHEME,
+        **extra,
     )
 
 
@@ -259,11 +272,19 @@ class Deletions:
     min_parent_length: int = 6
 
     def __post_init__(self) -> None:
-        if int(self.min_parent_length) < 2:
+        # An integer of at least 3: a deletion of a 2-residue parent is one
+        # residue, which has no fragment ladder, and one such query aborted
+        # a whole MS2 compilation (Codex's review of §2, M7); "6" and 2.8
+        # were taken until then (L4).
+        n = self.min_parent_length
+        if isinstance(n, bool) or not isinstance(n, (int, np.integer)):
+            raise TypeError(f"min_parent_length must be an integer, got {n!r}")
+        if n < 3:
             raise ValueError(
-                f"min_parent_length must be at least 2 (a deletion of one residue leaves nothing), "
-                f"got {self.min_parent_length}"
+                f"min_parent_length must be at least 3 (a deletion of a shorter parent has no fragment "
+                f"ladder), got {n}"
             )
+        object.__setattr__(self, "min_parent_length", int(n))
 
 
 def deletions_of(sequence: str) -> list[tuple[int, int, str]]:
@@ -514,6 +535,10 @@ class SearchSpaceSettings:
     def __post_init__(self) -> None:
         if not self.charges or any(int(z) < 1 for z in self.charges):
             raise ValueError(f"charges must be positive, got {self.charges}")
+        if math.isnan(self.min_mz) or math.isnan(self.max_mz):
+            # A NaN bound kept every m/z out, and the space came out empty
+            # without a word (Codex's review of §2, L4).
+            raise ValueError(f"min_mz and max_mz must be numbers, got {self.min_mz} and {self.max_mz}")
         if self.min_mz > self.max_mz:
             raise ValueError(f"min_mz {self.min_mz} > max_mz {self.max_mz}")
         labels = tuple(
@@ -772,55 +797,12 @@ def build_search_space(
     counts["spans"] = len(span_rows)
     counts["spans_noncanonical_skipped"] = n_noncanonical
 
-    # ── single-residue deletions (off by default) ─────────────────────
-    # (span index, run's first position, run length, deletion sequence). A
-    # deletion keeps its parent span's protein-terminal context (it is a
-    # change inside the molecule, whose ends are still its protein's), and
-    # is dropped where it equals a target span's sequence with I and L made
-    # one (a deletion of a decoy protein's span: any span's). Ladder-evidence
-    # §2, "Design (2026-12-24)".
-    del_rows: list[tuple[int, int, int, str]] = []
-    if s.deletions is not None:
-        target_il = {il_key(sp.sequence) for pi, sp in span_rows if not proteins[pi].is_decoy}
-        any_il = target_il | {il_key(sp.sequence) for pi, sp in span_rows if proteins[pi].is_decoy}
-        runs_of: dict[str, list[tuple[int, int, str]]] = {}
-        too_short = 0
-        equal_to_target: set[str] = set()
-        for si, (pi, sp) in enumerate(span_rows):
-            if len(sp.sequence) < s.deletions.min_parent_length:
-                too_short += 1
-                continue
-            runs = runs_of.get(sp.sequence)
-            if runs is None:
-                runs = runs_of[sp.sequence] = deletions_of(sp.sequence)
-            exclude = any_il if proteins[pi].is_decoy else target_il
-            for position, run, dseq in runs:
-                if il_key(dseq) in exclude:
-                    if not proteins[pi].is_decoy:
-                        equal_to_target.add(dseq)
-                    continue
-                del_rows.append((si, position, run, dseq))
-        counts["deletions"] = len(del_rows)
-        counts["deletion_parents_too_short"] = too_short
-        counts["deletion_sequences"] = len({d for si, _p, _r, d in del_rows if not proteins[span_rows[si][0]].is_decoy})
-        counts["deletions_equal_to_target"] = len(equal_to_target)
-
     # ── groups: one enumeration per (sequence, protein-terminal context, label) ──
     fixed, variable, limits, rules_of = _enumeration_args(s.rules)
     groups: dict[tuple[str, bool, bool, tuple[str, ...]], list[int]] = {}
     for si, (pi, sp) in enumerate(span_rows):
         for state in proteins[pi].states:
             groups.setdefault((sp.sequence, sp.n_term == "protein", sp.c_term == "protein", state), []).append(si)
-    # Deletions in groups of their own, enumerated after every span's (so a
-    # target form's index is what it is without deletions).
-    del_groups: dict[tuple[str, bool, bool, tuple[str, ...]], list[int]] = {}
-    for di, (si, _position, _run, dseq) in enumerate(del_rows):
-        pi, sp = span_rows[si]
-        for state in proteins[pi].states:
-            del_groups.setdefault((dseq, sp.n_term == "protein", sp.c_term == "protein", state), []).append(di)
-    counts["enumeration_groups"] = len(groups)
-    if s.deletions is not None:
-        counts["deletion_enumeration_groups"] = len(del_groups)
     kw = dict(
         fixed=fixed or None,
         variable=variable or None,
@@ -829,24 +811,79 @@ def build_search_space(
         skip_unlicensed=True,
         limit_groups=limits or None,
     )
-    planned = 0
-    # one count per (sequence, context): the label does not change the forms
+    # One count per (sequence, context): the label does not change the
+    # forms. Counted as groups are made, and the budget checked as each is
+    # counted, so a space over budget is refused before its deletions are
+    # all held (until 2026-12-25 every deletion row, group and count was
+    # made first: 3.1 GB before a budget of 1 was refused; Codex's review
+    # of §2, M8).
     counted: dict[tuple[str, bool, bool], int] = {}
-    for seq, pn, pc_, _state in [*groups, *del_groups]:
+    planned = 0
+    del_rows: list[tuple[int, int, int, str]] = []
+    del_groups: dict[tuple[str, bool, bool, tuple[str, ...]], list[int]] = {}
+
+    def plan(seq: str, pn: bool, pc_: bool) -> None:
+        nonlocal planned
         c = counted.get((seq, pn, pc_))
         if c is None:
             c = counted[(seq, pn, pc_)] = count_modforms(seq, context=SiteContext(pn, pc_), **kw)
         planned += c
+        if s.max_peptidoforms is not None and planned > s.max_peptidoforms:
+            raise SearchSpaceBudgetError(
+                f"the search space would hold over {s.max_peptidoforms:,} peptidoforms, its budget "
+                f"(spans {len(span_rows):,}, enumeration groups {len(groups) + len(del_groups):,}"
+                + (f", deletions so far {len(del_rows):,}" if s.deletions is not None else "")
+                + "); "
+                "narrow the variable modifications, lower max_variable or the missed cleavages, "
+                "or raise max_peptidoforms"
+            )
+
+    for seq, pn, pc_, _state in groups:
+        plan(seq, pn, pc_)
+
+    # ── single-residue deletions (off by default) ─────────────────────
+    # (span index, run's first position, run length, deletion sequence). A
+    # deletion keeps its parent span's protein-terminal context (it is a
+    # change inside the molecule, whose ends are still its protein's). One of
+    # a decoy protein's span is dropped where it equals any span's sequence
+    # with I and L made one, as a decoy colliding with a target is; one of a
+    # target's is kept here and compared with the targets as a molecule once
+    # its forms are made (below: until 2026-12-25 it was dropped here by
+    # sequence, losing <13C>PEPTIDEK beside a light PEPTIDEK and an acetylated
+    # protein N-terminus beside an internal span; Codex's review of §2, M3).
+    # Ladder-evidence §2.
+    if s.deletions is not None:
+        any_il = {il_key(sp.sequence) for _pi, sp in span_rows}
+        runs_of: dict[str, list[tuple[int, int, str]]] = {}
+        too_short = 0
+        for si, (pi, sp) in enumerate(span_rows):
+            if len(sp.sequence) < s.deletions.min_parent_length:
+                too_short += 1
+                continue
+            runs = runs_of.get(sp.sequence)
+            if runs is None:
+                runs = runs_of[sp.sequence] = deletions_of(sp.sequence)
+            decoy_span = proteins[pi].is_decoy
+            pn, pc_ = sp.n_term == "protein", sp.c_term == "protein"
+            for position, run, dseq in runs:
+                if decoy_span and il_key(dseq) in any_il:
+                    continue
+                di = len(del_rows)
+                del_rows.append((si, position, run, dseq))
+                for state in proteins[pi].states:
+                    group = del_groups.get((dseq, pn, pc_, state))
+                    if group is None:
+                        group = del_groups[(dseq, pn, pc_, state)] = []
+                        plan(dseq, pn, pc_)
+                    group.append(di)
+        del runs_of, any_il
+        counts["deletions"] = len(del_rows)
+        counts["deletion_parents_too_short"] = too_short
+        counts["deletion_sequences"] = len({d for si, _p, _r, d in del_rows if not proteins[span_rows[si][0]].is_decoy})
+    counts["enumeration_groups"] = len(groups)
+    if s.deletions is not None:
+        counts["deletion_enumeration_groups"] = len(del_groups)
     counts["peptidoforms_planned"] = planned
-    if s.max_peptidoforms is not None and planned > s.max_peptidoforms:
-        raise SearchSpaceBudgetError(
-            f"the search space would hold up to {planned:,} peptidoforms, over the budget of "
-            f"{s.max_peptidoforms:,} (spans {len(span_rows):,}, enumeration groups {len(groups) + len(del_groups):,}"
-            + (f", deletions {len(del_rows):,}" if s.deletions is not None else "")
-            + "); "
-            "narrow the variable modifications, lower max_variable or the missed cleavages, "
-            "or raise max_peptidoforms"
-        )
 
     # ── peptidoforms, their modifications and their spans ─────────────
     forms: list[Peptidoform] = []
@@ -873,10 +910,10 @@ def build_search_space(
     edges: list[tuple[int, int]] = []  # (span index, peptide index)
     del_edges: list[tuple[int, int]] = []  # (deletion row, peptide index)
     enumerated: dict[tuple[str, bool, bool], list] = {}
-    for is_deletion, ((seq, pn, pc_, state), span_ids) in [
-        *((False, g) for g in groups.items()),
-        *((True, g) for g in del_groups.items()),
-    ]:
+    for is_deletion, ((seq, pn, pc_, state), span_ids) in itertools.chain(
+        ((False, g) for g in groups.items()),
+        ((True, g) for g in del_groups.items()),
+    ):
         base = enumerated.get((seq, pn, pc_))
         if base is None:
             base = enumerated[(seq, pn, pc_)] = enumerate_modforms(
@@ -911,35 +948,59 @@ def build_search_space(
 
     # target vs decoy: a peptidoform is a decoy when every span making it is
     # from a decoy protein (a sequence a target protein also makes is a target)
-    from_target = np.zeros(len(forms), dtype=bool)
-    decoy_set_of = np.full(len(forms), np.iinfo(np.int16).max, dtype=np.int64)
+    n_forms = len(forms)
+    from_target = np.zeros(n_forms, dtype=bool)
+    from_decoy_span = np.zeros(n_forms, dtype=bool)
+    decoy_set_of = np.full(n_forms, np.iinfo(np.int16).max, dtype=np.int64)
     for si, k in edges:
         p = proteins[span_rows[si][0]]
         if p.is_decoy:
+            from_decoy_span[k] = True
             decoy_set_of[k] = min(decoy_set_of[k], p.decoy_set)
         else:
             from_target[k] = True
     # A deletion of a target span is a hypothesis beside the targets, not a
-    # decoy; one of a decoy protein's span is a decoy of its set.
-    from_deletion = np.zeros(len(forms), dtype=bool)
-    has_deletion = np.zeros(len(forms), dtype=bool)
+    # decoy; one of a decoy protein's span is a decoy of its set. A form a
+    # span makes is that span's peptide, not a deletion, whatever deletion
+    # also makes it.
+    from_target_deletion = np.zeros(n_forms, dtype=bool)
+    from_decoy_deletion = np.zeros(n_forms, dtype=bool)
     for di, k in del_edges:
-        has_deletion[k] = True
         p = proteins[span_rows[del_rows[di][0]][0]]
         if p.is_decoy:
+            from_decoy_deletion[k] = True
             decoy_set_of[k] = min(decoy_set_of[k], p.decoy_set)
         else:
-            from_deletion[k] = True
+            from_target_deletion[k] = True
+    # A target deletion that is a target's molecule (one form, or I/L twins,
+    # or forms that differ only by a label changing no atom) is dropped, as
+    # the same candidate; compared as peptidoforms, so a label or a terminal
+    # modification that does change the molecule keeps it (Codex's review of
+    # §2, M3 and M4).
+    from constellation.massspec.library.families import observable_key
+
+    target_molecules = {observable_key(keys[k], forms[k].sequence) for k in np.flatnonzero(from_target)}
+    candidates = np.flatnonzero(from_target_deletion & ~from_target)
+    equal = [k for k in candidates if observable_key(keys[k], forms[k].sequence) in target_molecules]
+    from_deletion = from_target_deletion & ~from_target
+    from_deletion[equal] = False
+    if s.deletions is not None:
+        counts["deletions_equal_to_target"] = len(equal) + int((from_target_deletion & from_target).sum())
     hypothesis = from_target | from_deletion
+    decoy_deletion = from_decoy_deletion & ~hypothesis & ~from_decoy_span
+    made = hypothesis | from_decoy_span | decoy_deletion
     # A reversed protein's peptide that is a target's (or a target
     # deletion's) with I and L made equal has its masses and fragments: it
-    # is dropped, as a peptide-level decoy colliding with a target is.
+    # is dropped, as a peptide-level decoy colliding with a target is. One
+    # that is a target's exactly is the target's, and its decoy protein
+    # loses it too (below).
     target_il = {il_key(sp.sequence) for pi, sp in span_rows if not proteins[pi].is_decoy}
-    target_il |= {il_key(d) for si, _p, _r, d in del_rows if not proteins[span_rows[si][0]].is_decoy}
+    target_il |= {il_key(forms[k].sequence) for k in np.flatnonzero(from_deletion)}
     collides = np.array(
-        [not hypothesis[k] and il_key(forms[k].sequence) in target_il for k in range(len(forms))], dtype=bool
+        [not hypothesis[k] and il_key(forms[k].sequence) in target_il for k in range(n_forms)], dtype=bool
     )
-    keep_peptide = in_range.any(axis=1) & ~collides
+    keep_peptide = in_range.any(axis=1) & ~collides & made
+    has_deletion = from_deletion | decoy_deletion
 
     # ── peptide-level decoys ─────────────────────────────────────────
     # Targets, then deletions (whose forms come after every span's): a
@@ -972,10 +1033,16 @@ def build_search_space(
             )
     for ds in s.decoys:
         if ds.level == "protein":
-            in_set = (~hypothesis) & (decoy_set_of == ds.index) & in_range.any(axis=1)
+            # Every form a decoy protein of the set makes in range: kept as
+            # its decoy, or dropped as a target's (I/L-equal, or the same
+            # form, which is the target's; until 2026-12-25 the second kind
+            # was not counted, and kept its decoy protein: Codex's review of
+            # §2, H2).
+            in_set = (decoy_set_of == ds.index) & in_range.any(axis=1) & made
             decoy_counts.append(
                 {"set": ds.index, "method": ds.method, "seed": ds.seed,
-                 "made": int((in_set & keep_peptide).sum()), "dropped": int((in_set & collides).sum())}
+                 "made": int((in_set & keep_peptide & ~hypothesis).sum()),
+                 "dropped": int((in_set & (collides | hypothesis)).sum())}
             )
     # Peptide-level decoys on decoy proteins. Each decoy takes the spans of
     # the target form it was made from (on target proteins), with its own
@@ -991,20 +1058,51 @@ def build_search_space(
     for si, k in edges:
         if keep_peptide[k] and not proteins[span_rows[si][0]].is_decoy:
             target_spans.setdefault(k, []).append(si)
+    # A kept deletion's rows, each naming its parent span: a target
+    # deletion's from target proteins, a reversed protein's deletion's from
+    # its decoy protein. A form a span makes keeps none (it is that span's
+    # peptide), and a hypothesis none from a decoy protein (a decoy protein's
+    # deletion of the same form gives way to it, as decoys give way to
+    # targets).
+    kept_deletions: dict[tuple[int, int], None] = {}  # (deletion row, form index)
+    deletion_rows_of: dict[int, list[int]] = {}  # form index → its kept deletion rows
+    for di, k in del_edges:
+        if not keep_peptide[k]:
+            continue
+        on_decoy = proteins[span_rows[del_rows[di][0]][0]].is_decoy
+        if (from_deletion[k] and not on_decoy) or (decoy_deletion[k] and on_decoy):
+            if (di, k) not in kept_deletions:
+                kept_deletions[(di, k)] = None
+                deletion_rows_of.setdefault(k, []).append(di)
     decoy_protein_of: dict[tuple[int, int], int] = {}
+
+    def decoy_protein(pi: int, ds_index: int) -> int:
+        dp = decoy_protein_of.get((pi, ds_index))
+        if dp is None:
+            dp = decoy_protein_of[(pi, ds_index)] = len(proteins)
+            prefix = "DECOY_" if ds_index == 0 else f"DECOY{ds_index}_"
+            proteins.append(_Protein(f"{prefix}{proteins[pi].accession}", None, "", [], True, ds_index,
+                                     proteins[pi].states))  # fmt: skip
+        return dp
+
     decoy_spans: dict[tuple[int, int, int], tuple[Any, str]] = {}  # (decoy protein, start, end) → (span, sequence)
     decoy_edges: dict[tuple[int, int, int, int], None] = {}  # (decoy protein, start, end, decoy j)
+    # A decoy of a deletion: its deletion's rows, each on the decoy protein
+    # of its set made from the parent's protein, with no span (the parent's
+    # coordinates are not the decoy's), so a protein subset keeps it by its
+    # own edge and with its own parents (until 2026-12-25 it had no protein
+    # and followed its deletion through ``decoy_of``: lost when the deletion
+    # was, and kept with every parent when the deletion lost some; Codex's
+    # review of §2, H3 and M2).
+    decoy_deletion_rows: dict[tuple[int, int, int], None] = {}  # (decoy j, decoy protein, deletion row)
     for j, (form, _key, t, ds_index, _order) in enumerate(decoy_peptides):
         for si in dict.fromkeys(target_spans.get(t, [])):
             pi, sp = span_rows[si]
-            dp = decoy_protein_of.get((pi, ds_index))
-            if dp is None:
-                dp = decoy_protein_of[(pi, ds_index)] = len(proteins)
-                prefix = "DECOY_" if ds_index == 0 else f"DECOY{ds_index}_"
-                proteins.append(_Protein(f"{prefix}{proteins[pi].accession}", None, "", [], True, ds_index,
-                                         proteins[pi].states))  # fmt: skip
+            dp = decoy_protein(pi, ds_index)
             decoy_spans.setdefault((dp, sp.start, sp.end), (sp, form.sequence))
             decoy_edges[(dp, sp.start, sp.end, j)] = None
+        for di in deletion_rows_of.get(t, ()):
+            decoy_deletion_rows[(j, decoy_protein(span_rows[del_rows[di][0]][0], ds_index), di)] = None
     counts["decoy_proteins"] = len(proteins) - len(targets)
     _check_decoy_accessions(targets, proteins[len(targets):], counts)
     # Targets and decoys apart: the forms a reversed protein makes are decoys
@@ -1092,16 +1190,16 @@ def build_search_space(
         }
     )
 
-    # spans that make a kept peptidoform, and their edges
-    kept_edges = [(si, int(new_index[k])) for si, k in edges if keep_peptide[k]]
-    # A kept deletion's rows, each naming its parent span. A hypothesis (a
-    # target deletion) keeps only its rows from target proteins: a decoy
-    # protein's deletion of the same sequence gives way to it, as decoys
-    # give way to targets.
-    kept_deletions: dict[tuple[int, int], None] = {}  # (deletion row, new peptide index)
-    for di, k in del_edges:
-        if keep_peptide[k] and not (hypothesis[k] and proteins[span_rows[del_rows[di][0]][0]].is_decoy):
-            kept_deletions[(di, int(new_index[k]))] = None
+    # spans that make a kept peptidoform, and their edges. A target's (or a
+    # target deletion's) form that a decoy protein also makes is the
+    # target's alone: its decoy protein does not claim it (until 2026-12-25
+    # it kept the edge, so a target sat on a decoy protein, a protein subset
+    # kept it by that protein, and a .dlib said so; Codex's review of §2, H2).
+    kept_edges = [
+        (si, int(new_index[k]))
+        for si, k in edges
+        if keep_peptide[k] and not (hypothesis[k] and proteins[span_rows[si][0]].is_decoy)
+    ]
     used_spans = sorted({si for si, _ in kept_edges} | {del_rows[di][0] for di, _ in kept_deletions})
     # Target (and protein-level decoy) spans, then the peptide-level decoys'
     # spans on their decoy proteins: (protein index, span, its sequence).
@@ -1137,7 +1235,7 @@ def build_search_space(
         }
     )
     peptide_deletions = _deletion_table(
-        kept_deletions, del_rows, span_rows, decoy_peptides, new_index, n_kept, protein_ids, peptide_ids
+        kept_deletions, decoy_deletion_rows, del_rows, span_rows, new_index, n_kept, protein_ids, peptide_ids
     )
     with_span = peptide_deletions.filter(pc.is_valid(peptide_deletions.column("protein_id")))
     pairs = list(dict.fromkeys(zip(span_peptide.column("protein_id").to_pylist()
@@ -1219,30 +1317,28 @@ def build_search_space(
 
 def _deletion_table(
     kept: Mapping[tuple[int, int], None],
+    decoy_rows: Mapping[tuple[int, int, int], None],
     del_rows: Sequence[tuple[int, int, int, str]],
     span_rows: Sequence[tuple[int, Any]],
-    decoy_peptides: Sequence[tuple],
     new_index: np.ndarray,
     n_kept: int,
     protein_ids: np.ndarray,
     peptide_ids: np.ndarray,
 ) -> pa.Table:
     """``PEPTIDE_DELETION_TABLE``: a row per kept (deletion peptidoform,
-    parent span, run), then a row per (decoy made from a deletion, parent,
-    run) with no span, its deletion's records inherited (as its
-    modification rows are): its parent's coordinates are the decoy of the
-    parent's. Sorted by (protein, start, end, peptide, parent, position),
-    rows without a span last."""
+    parent span, run), then a row per (decoy made from a deletion, its
+    deletion's row) on the decoy protein of the parent's protein, with no
+    span (its parent's coordinates are not the decoy's). Sorted by
+    (protein, start, end, peptide, parent, position), rows without a span
+    last."""
     rows: dict[tuple, None] = {}
-    parents_of: dict[int, dict[tuple[str, int, int], None]] = {}  # new peptide index → (parent, position, run)
     for di, k in kept:
         si, position, run, _dseq = del_rows[di]
         pi, sp = span_rows[si]
-        rows[(int(peptide_ids[k]), int(protein_ids[pi]), sp.start, sp.end, sp.sequence, position, run)] = None
-        parents_of.setdefault(k, {})[(sp.sequence, position, run)] = None
-    for j, (_f, _key, t, _s, _o) in enumerate(decoy_peptides):
-        for parent, position, run in parents_of.get(int(new_index[t]), {}):
-            rows[(int(peptide_ids[n_kept + j]), None, None, None, parent, position, run)] = None
+        rows[(int(peptide_ids[new_index[k]]), int(protein_ids[pi]), sp.start, sp.end, sp.sequence, position, run)] = None
+    for j, dp, di in decoy_rows:
+        si, position, run, _dseq = del_rows[di]
+        rows[(int(peptide_ids[n_kept + j]), int(protein_ids[dp]), None, None, span_rows[si][1].sequence, position, run)] = None
     columns = list(zip(*rows, strict=True)) if rows else [[] for _ in range(7)]
     pep, prot, start, end, parent, position, run = columns
     table = pa.table(
@@ -1253,7 +1349,7 @@ def _deletion_table(
             "end": pa.array(end, pa.int32()),
             "parent_sequence": pa.array(parent, pa.string()),
             "position": pa.array(position, pa.int32()),
-            "run_length": pa.array(run, pa.int16()),
+            "run_length": pa.array(run, pa.int32()),
             "residue": pa.array([seq[i] for seq, i in zip(parent, position, strict=True)], pa.string()),
         },
         schema=PEPTIDE_DELETION_TABLE,

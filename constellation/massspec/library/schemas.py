@@ -235,13 +235,18 @@ PEPTIDE_MODIFICATION_TABLE: pa.Schema = pa.schema(
 
 # A single-residue deletion's provenance: one row per (peptidoform, parent
 # span, deleted run), as SPAN_PEPTIDE_EDGE is per peptidoform. ``protein_id``,
-# ``start`` and ``end`` key the parent span in PEPTIDE_SPAN_TABLE; they are
-# null for a decoy made from a deletion by a peptide-level method, whose row
-# records the deletion it was made from (as ``decoy_of`` does). ``position``
-# is 0-based in ``parent_sequence`` and is the first residue of the maximal
-# run of ``residue`` it lies in, ``run_length`` residues long: deleting any
-# residue of a run gives one sequence, so a run is one deletion.
-PEPTIDE_DELETION_SCHEMA_VERSION = 1
+# ``start`` and ``end`` key the parent span in PEPTIDE_SPAN_TABLE. A decoy
+# made from a deletion by a peptide-level method has a row per row of its
+# deletion, recording the deletion it was made from (as ``decoy_of`` does):
+# its ``protein_id`` is the decoy protein of its set made from the parent's
+# protein (``DECOY_<accession>``), and ``start`` and ``end`` are null, since
+# the parent's coordinates are not the decoy's. ``position`` is 0-based in
+# ``parent_sequence`` and is the first residue of the maximal run of
+# ``residue`` it lies in, ``run_length`` residues long: deleting any residue
+# of a run gives one sequence, so a run is one deletion. Version 2
+# (2026-12-25, Codex's review of §2; version 1 was never on main): a decoy's
+# rows name its decoy protein, and ``run_length`` is int32.
+PEPTIDE_DELETION_SCHEMA_VERSION = 2
 PEPTIDE_DELETION_TABLE: pa.Schema = pa.schema(
     [
         pa.field("peptide_id", pa.int64(), nullable=False),
@@ -250,7 +255,7 @@ PEPTIDE_DELETION_TABLE: pa.Schema = pa.schema(
         pa.field("end", pa.int32(), nullable=True),
         pa.field("parent_sequence", pa.string(), nullable=False),
         pa.field("position", pa.int32(), nullable=False),
-        pa.field("run_length", pa.int16(), nullable=False),
+        pa.field("run_length", pa.int32(), nullable=False),
         pa.field("residue", pa.string(), nullable=False),
     ],
     metadata={
@@ -266,14 +271,19 @@ PEPTIDE_DELETION_TABLE: pa.Schema = pa.schema(
 # ``is_deletion`` is true for a single-residue deletion and for a decoy made
 # from one; with ``PEPTIDE_TABLE.is_decoy`` it tells target, deletion and
 # decoy apart. The two families are content ids (xxh64) of the recipe's
-# strings (``families.FAMILY_SCHEME``).
-PEPTIDE_FAMILY_SCHEMA_VERSION = 1
+# strings (``families.FAMILY_SCHEME``). ``family_explanations`` is how many
+# distinct explanations (parent and edits) the identity family joins: above
+# one, its members are not all localization alternatives of one parent.
+# Version 2 (2026-12-25, Codex's review of §2; version 1 was never on main):
+# ``family_explanations``, and the ``family-v2`` recipe.
+PEPTIDE_FAMILY_SCHEMA_VERSION = 2
 PEPTIDE_FAMILY_TABLE: pa.Schema = pa.schema(
     [
         pa.field("peptide_id", pa.int64(), nullable=False),
         pa.field("is_deletion", pa.bool_(), nullable=False),
         pa.field("identity_family", pa.int64(), nullable=False),
         pa.field("localization_family", pa.int64(), nullable=False),
+        pa.field("family_explanations", pa.int32(), nullable=False),
     ],
     metadata={
         b"schema_name": b"PeptideFamilyTable",

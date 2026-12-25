@@ -28,7 +28,8 @@ across the FK columns (precursor → peptide, fragment → precursor,
 protein_peptide → both endpoints; span → protein, span_peptide → span
 and peptide with the span's sequence the peptide's, modification →
 peptide, decoy_of → a target peptide; a deletion row → its parent span,
-whose sequence less the deleted residue is the peptide's), with Arrow
+whose sequence less the deleted residue is the peptide's, or for a decoy
+made from a deletion its decoy protein and a parent it permutes), with Arrow
 compute rather than Python sets so that it costs little at a proteome's
 size. When spans are present, ``protein_peptide`` must be the projection
 of the span edges and the deletion rows.
@@ -198,52 +199,79 @@ class Library:
             )
 
     def _validate_deletions(self, peptide_ids: pa.ChunkedArray) -> pa.Table:
-        """The deletion rows: each names a held peptide; a row with a span
-        names a span of PEPTIDE_SPAN_TABLE whose sequence is its
-        ``parent_sequence``; a row without one is a decoy's (made from a
-        deletion); in every row the parent less the residue at ``position``
-        is the peptide's sequence and the run is the maximal run of
-        ``residue`` there. Returns the (protein, peptide) pairs of the rows
-        with a span, which ``protein_peptide`` projects."""
+        """The deletion rows. Each names a held peptide, and has a parent
+        sequence, position, run length and residue. ``start`` and ``end``
+        are both set or both null, and set only with a protein. A row with
+        a span names a span of PEPTIDE_SPAN_TABLE whose sequence is its
+        ``parent_sequence``. A row without one is a decoy's (made from a
+        deletion), on a decoy protein when it names one. A row's protein is
+        a decoy exactly when its peptide is: a target's deletion has target
+        parents, and a decoy's are its decoy proteins. In every row the run
+        is the maximal run of ``residue`` at ``position``, and the parent
+        less that residue is the peptide's sequence (a row with a span) or
+        is a permutation of it (a decoy's row without one, whose sequence
+        the decoy permutes). Until 2026-12-25 a decoy's row could name half
+        a span, any parent, or no position (Codex's review of §2, M5).
+        Returns the (protein, peptide) pairs of the rows that name a
+        protein, which ``protein_peptide`` projects."""
         rows = self.peptide_deletions
         if not rows.num_rows:
             return _PAIRS.empty_table()
         _check_fk(rows, "peptide_id", peptide_ids, "PEPTIDE_TABLE")
+        for name in ("parent_sequence", "position", "run_length", "residue"):
+            if rows.column(name).null_count:
+                raise ValueError(f"PEPTIDE_DELETION_TABLE has rows with no {name}")
         _check_unique_key(
             rows, ("peptide_id", "protein_id", "start", "end", "parent_sequence", "position"), "PEPTIDE_DELETION_TABLE"
         )
-        spanned = pc.is_valid(rows.column("protein_id"))
-        partial = pc.xor(spanned, pc.and_(pc.is_valid(rows.column("start")), pc.is_valid(rows.column("end"))))
-        if pc.any(partial).as_py():
-            raise ValueError("a PEPTIDE_DELETION_TABLE row names part of a span: protein_id, start and end go together")
+        has_protein = pc.is_valid(rows.column("protein_id"))
+        has_start, has_end = pc.is_valid(rows.column("start")), pc.is_valid(rows.column("end"))
+        spanned = pc.and_(has_start, has_end)
+        if pc.any(pc.xor(has_start, has_end)).as_py() or pc.any(pc.and_(spanned, pc.invert(has_protein))).as_py():
+            raise ValueError(
+                "a PEPTIDE_DELETION_TABLE row names part of a span: start and end go together, and with a protein"
+            )
         peptides = self.peptides.select(["peptide_id", "sequence", "is_decoy"])
-        unspanned = rows.filter(pc.invert(spanned)).join(peptides, keys="peptide_id", join_type="left outer")
-        if unspanned.num_rows and not pc.all(pc.fill_null(unspanned.column("is_decoy"), False)).as_py():
+        proteins = self.proteins.select(["protein_id", "is_decoy"]).rename_columns(["protein_id", "protein_is_decoy"])
+        joined = (
+            rows.append_column("spanned", spanned)
+            .join(peptides, keys="peptide_id", join_type="left outer")
+            .join(proteins, keys="protein_id", join_type="left outer")
+        )
+        peptide_decoy = pc.fill_null(joined.column("is_decoy"), False)
+        unspanned = pc.invert(joined.column("spanned"))
+        if not pc.all(pc.or_(pc.invert(unspanned), peptide_decoy)).as_py():
             raise ValueError("a PEPTIDE_DELETION_TABLE row without a parent span is on a peptide that is not a decoy")
+        named = joined.filter(pc.is_valid(joined.column("protein_id")))
+        if named.num_rows:
+            differ = pc.not_equal(
+                pc.fill_null(named.column("is_decoy"), False), pc.fill_null(named.column("protein_is_decoy"), False)
+            )
+            if pc.any(differ).as_py():
+                sample = named.filter(differ).select(["peptide_id", "protein_id"]).slice(0, 3).to_pylist()
+                raise ValueError(
+                    "a PEPTIDE_DELETION_TABLE row puts a target on a decoy protein or a decoy on a target one: "
+                    f"{sample}"
+                )
         with_span = rows.filter(spanned)
         if with_span.num_rows:
-            joined = with_span.join(
+            joined_spans = with_span.join(
                 self.peptide_spans.select([*SPAN_KEY, "sequence"]).rename_columns([*SPAN_KEY, "span_sequence"]),
                 keys=list(SPAN_KEY),
                 join_type="left outer",
             )
-            missing = pc.is_null(joined.column("span_sequence"))
+            missing = pc.is_null(joined_spans.column("span_sequence"))
             if pc.any(missing).as_py():
-                sample = joined.filter(missing).select(list(SPAN_KEY)).slice(0, 3).to_pylist()
+                sample = joined_spans.filter(missing).select(list(SPAN_KEY)).slice(0, 3).to_pylist()
                 raise ValueError(f"PEPTIDE_DELETION_TABLE names parent spans not in PEPTIDE_SPAN_TABLE: {sample}")
-            differ = pc.not_equal(joined.column("span_sequence"), joined.column("parent_sequence"))
+            differ = pc.not_equal(joined_spans.column("span_sequence"), joined_spans.column("parent_sequence"))
             if pc.any(differ).as_py():
-                sample = joined.filter(differ).select(["parent_sequence", "span_sequence"]).slice(0, 3).to_pylist()
+                sample = joined_spans.filter(differ).select(["parent_sequence", "span_sequence"]).slice(0, 3).to_pylist()
                 raise ValueError(f"a deletion's parent_sequence is not its span's sequence: {sample}")
-        # The edit itself, once per distinct (parent, run, peptide sequence):
-        # the run is the maximal run of the residue, and, on a row with a
-        # span, the parent less one of its residues is the peptide (a decoy's
-        # row without a span records the deletion it was made from, whose
-        # sequence the decoy permutes).
+        # The edit itself, once per distinct (parent, run, peptide sequence,
+        # spanned).
         edits = (
-            rows.select(["peptide_id", "protein_id", "parent_sequence", "position", "run_length", "residue"])
-            .append_column("spanned", spanned)
-            .join(peptides.select(["peptide_id", "sequence"]), keys="peptide_id", join_type="left outer")
+            joined.select(["parent_sequence", "position", "run_length", "residue", "sequence", "spanned"])
             .group_by(["parent_sequence", "position", "run_length", "residue", "sequence", "spanned"])
             .aggregate([])
         )
@@ -253,19 +281,22 @@ class Library:
             strict=True,
         ):  # fmt: skip
             end = position + run
+            less = parent[:position] + parent[position + 1 :] if 0 <= position < len(parent) else None
             if not (
                 0 <= position < end <= len(parent)
                 and len(residue) == 1
                 and parent[position:end] == residue * run
                 and (position == 0 or parent[position - 1] != residue)
                 and (end == len(parent) or parent[end] != residue)
-                and (not has_span or sequence == parent[:position] + parent[position + 1 :])
+                and sequence is not None
+                and (sequence == less if has_span else sorted(sequence) == sorted(less))
             ):
                 raise ValueError(
                     f"a PEPTIDE_DELETION_TABLE row is not a deletion of the run of {residue!r} at {position} "
                     f"(length {run}) of {parent!r} giving {sequence!r}"
+                    + ("" if has_span else " (or a permutation of it, for a decoy)")
                 )
-        return with_span.select(["protein_id", "peptide_id"]).cast(_PAIRS)
+        return rows.filter(has_protein).select(["protein_id", "peptide_id"]).cast(_PAIRS)
 
     # ── views ───────────────────────────────────────────────────────
     @property
@@ -401,11 +432,16 @@ class Library:
             peptide_modifications=self.peptide_modifications.filter(
                 pc.is_in(self.peptide_modifications.column("peptide_id"), value_set=keep_peptides)
             ),
+            # A row is kept with its protein: a decoy's names its decoy
+            # protein, so it keeps the parents of the proteins kept (until
+            # 2026-12-25 a decoy's row named none and kept every parent;
+            # Codex's review of §2, M2). A row naming no protein (a library
+            # made otherwise) is kept with its peptide.
             peptide_deletions=self.peptide_deletions.filter(
                 pc.and_(
                     pc.is_in(self.peptide_deletions.column("peptide_id"), value_set=keep_peptides),
                     pc.or_(
-                        pc.is_null(self.peptide_deletions.column("protein_id")),  # a decoy's: no span
+                        pc.is_null(self.peptide_deletions.column("protein_id")),
                         pc.is_in(self.peptide_deletions.column("protein_id"), value_set=keep_proteins),
                     ),
                 )
@@ -434,7 +470,7 @@ class Library:
         spans = self.peptide_spans
         if spans.num_rows:
             # A span stays while a kept peptide is made from it or is a deletion of it.
-            parents = deletions.filter(pc.is_valid(deletions.column("protein_id"))).select(list(SPAN_KEY))
+            parents = deletions.filter(pc.is_valid(deletions.column("start"))).select(list(SPAN_KEY))
             keys = pa.schema([(k, spans.schema.field(k).type) for k in SPAN_KEY])
             used = (
                 pa.concat_tables([span_peptide.select(list(SPAN_KEY)).cast(keys), parents.cast(keys)])
@@ -514,8 +550,22 @@ def attach_predictions(source: Library, predicted: Library) -> tuple[Library, di
         "precursors_not_predicted": source.precursors.num_rows - out.precursors.num_rows,
         "fragments": fragments.num_rows,
     }
-    merged = {**source.metadata_extras, **predicted.metadata_extras}
+    # The source's own record (its search space, its id scheme) stays: the
+    # prediction adds what it says about its predictions
+    # (``x.massspec.prediction.*``, which replace the source's) and keys the
+    # source has not (until 2026-12-25 every key of the prediction replaced
+    # the source's, so a search space's record described the prediction's
+    # own input; Codex's review of §2, L3).
+    merged = {
+        **{k: v for k, v in predicted.metadata_extras.items() if k not in source.metadata_extras},
+        **source.metadata_extras,
+        **{k: v for k, v in predicted.metadata_extras.items() if k.startswith(_PREDICTION_METADATA_PREFIX)},
+    }
     return replace(out, precursors=precursors, fragments=fragments, metadata_extras=merged), counts
+
+
+#: The metadata a prediction owns (``library.prediction``, ``library.koina``).
+_PREDICTION_METADATA_PREFIX = "x.massspec.prediction."
 
 
 # ──────────────────────────────────────────────────────────────────────

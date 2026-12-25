@@ -121,6 +121,19 @@ def write_encyclopedia(
         raise FileExistsError(f"refusing to overwrite existing {p}")
 
     library, n_decoy_peptides, decoy_precursors = _without_decoys(library)
+    deleted = library.peptide_deletions
+    if deleted.num_rows:
+        # The container has no place for it: read back, a deletion is a
+        # plain peptide, and its family keys (``library.families``) are a
+        # plain peptide's (Codex's review of §2, M6).
+        n_deleted = pc.count_distinct(deleted.column("peptide_id")).as_py()
+        warnings.warn(
+            f"{n_deleted} single-residue deletion peptide(s) written to {p.name} without their provenance "
+            f"(PEPTIDE_DELETION_TABLE): read back they are plain peptides, with a plain peptide's family "
+            f"keys; keep the Parquet library for anything that needs them",
+            UserWarning,
+            stacklevel=2,
+        )
     if n_decoy_peptides:
         warnings.warn(
             f"{n_decoy_peptides} decoy peptide(s) ({len(decoy_precursors)} precursors) left out "
