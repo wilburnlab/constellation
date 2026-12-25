@@ -257,7 +257,8 @@ XIC_TRACE_TABLE: pa.Schema = pa.schema(
         # from the scans' arrays, not as nulls).
         pa.field("isolation_lower", pa.float64(), nullable=True),
         pa.field("isolation_upper", pa.float64(), nullable=True),
-        # MS1 coordinate (null on MS2 rows).
+        # MS1 coordinate (null on MS2 rows, but where the plan made fragment
+        # isotope channels: then the fragment's isotope, ladder-evidence §1.3).
         pa.field("isotope", pa.int8(), nullable=True),
         # MS2 coordinates (reuse FRAGMENT_ION_TABLE conventions; null on MS1).
         pa.field("ion_type", pa.int8(), nullable=True),  # IonType enum value

@@ -99,6 +99,9 @@ SWEEP_CHANNEL_TABLE: pa.Schema = pa.schema(
         pa.field("channel", pa.int32(), nullable=False),
         pa.field("mz_theoretical", pa.float64(), nullable=False),
         pa.field("precursor_charge", pa.int8(), nullable=False),
+        # The precursor's isotope; a fragment's where the plan makes fragment
+        # isotope channels (``ChannelSettings.fragment_isotopes`` above 1;
+        # ladder-evidence §1.3), null otherwise. Likewise in every table here.
         pa.field("isotope", pa.int8(), nullable=True),
         pa.field("ion_type", pa.int8(), nullable=True),
         pa.field("position", pa.int32(), nullable=True),

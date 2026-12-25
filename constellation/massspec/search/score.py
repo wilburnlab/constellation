@@ -112,6 +112,18 @@ def _gather_slot(t: torch.Tensor, at: torch.Tensor) -> torch.Tensor:
     return torch.gather(t, 1, view)
 
 
+def _refuse_fragment_isotopes(channels) -> None:
+    """Scorer v1 models the monoisotopic ladder: its library shares are
+    the monoisotopic ions', and :data:`CANDIDATE_FRAGMENT_TABLE` has no
+    isotope column, so an ion's M+1 row could not be told from its M0 row
+    (ladder-evidence §1.3)."""
+    if int(getattr(channels, "fragment_isotopes", 1)) > 1:
+        raise ValueError(
+            "the KL scorer models monoisotopic fragment channels only (its fragment table has no isotope "
+            f"column); got fragment_isotopes={channels.fragment_isotopes}: compile its queries with 1"
+        )
+
+
 @dataclass(frozen=True)
 class KlScorer:
     """The scorer as a sweep reducer (module docstring)."""
@@ -129,6 +141,7 @@ class KlScorer:
     zero_fills: ClassVar[bool] = True
 
     def reduce(self, batch) -> dict[str, pa.Table]:
+        _refuse_fragment_isotopes(batch.plan.settings)
         candidates, fragments = [], []
         for chunk in batch.dense_chunks(self.settings.max_cells, levels=[self.level]):
             d = batch.dense(self.level, queries=chunk, dtype=torch.float64)
@@ -383,6 +396,7 @@ def score_acquisition(
 
     settings = settings or ScorerSettings()
     channels = channels or ChannelSettings.for_scoring()
+    _refuse_fragment_isotopes(channels)
     rule = rule or Nearest()
     # Top-N among the ions each window acquired (review C6): a channel never
     # measured would take a library slot and give the KL nothing.

@@ -1130,6 +1130,49 @@ part, with its `coverage` (0.90 for those windows), and a share computed from it
 acquired part has no cell there and stays unknown, as finding 1 requires. A consumer that wants the
 strict rule filters on `coverage == 1` or `partial`.
 
+## The fragment isotope envelope (2026-12-25, `feat/ladder-fragment-envelope`, §1.3 of the ladder-evidence plan)
+
+When a window transmits heavier precursor isotopes, their extra neutrons go to the fragment or to its
+complement, so a fragment's monoisotopic share is less than the transmitted share and some of it is
+at the fragment's M+1. The model is exact for given compositions: J_F(i) = P_F(i) · Σ_k T_k P_C(k − i),
+whose sum over i is the transmitted share S.
+
+- **`massspec.peptide.fragment_envelope`**, pure (it imports nothing of the sweep):
+  `fragment_compositions` (b and y ions' neutral natural-abundance fragment and complement, from
+  prefix peptides in one `natural_abundance_compositions` call; F + C is the precursor's natural
+  composition exactly, labels and heavy modifications included), `fragment_envelopes` (P_F and P_C to
+  the precursor envelope's length K, each row computed at a fixed width so its values are its own
+  whatever it is computed beside; the fragment's own `extent` at 1 − `tail` and the `truncated` share
+  past it), `joint_shares` (a loop over the shift k − i, never over ions). A global label on H or O
+  is refused with the reason. Other ion types, neutral-loss ions and peptides with a bare mass delta
+  are NaN with a reason code (`REASONS`).
+- **Fragment isotope channels:** `ChannelSettings.fragment_isotopes` (default 1, today's channels).
+  With n > 1 each fragment channel the selection kept is followed by its isotopes 1..n − 1, at
+  `ISOTOPE_MASS_DIFF` / z_f apart, the same `evidence_key` (the gate counts one ion once, tested), and
+  abundance NaN. The selection (minimum m/z, precursor exclusion, acquired range, top N) is the
+  monoisotopic ion's, unchanged; an isotope channel past the scan's acquired range is not a cell, as
+  for any channel. The setting is in the settings' JSON and repr only when it is not 1, so a plan, a
+  scorer record and every key without it are the bytes they were.
+- **Every table that names a channel** (the plan's channel table, `Cells.table()`, point claims, the
+  XIC trace) writes a fragment's `isotope` when its plan makes fragment isotope channels, and null
+  otherwise, as before. No schema version moved: the column was nullable and is filled only under the
+  new setting.
+- **`QueryBatch.fragment_envelope(level=2, queries=None)`** (`sweep.fragment_envelope`): per eligible
+  pair, sorted as `transmission` sorts them, and each of the query's fragment channels, J at the
+  channel's isotope, with S per pair, `conditional()` (J / S, NaN where S = 0), `past_extent`,
+  `truncated` and the reason; `.to_dense(dense)` lays it onto a dense view's `[Q, S, C]`. It is
+  computed from the plan (each distinct sequence of the call parsed once), so no plan column was added.
+  Tested equal to the pure function, and identical in scan-major in memory, on two workers, spilled,
+  precursor-major on one and two workers, and on a plan written and read again.
+- **Consumers.** The KL scorer refuses fragment isotopes (`score_acquisition` and `KlScorer.reduce`):
+  its fragment table has no isotope column and its model is the monoisotopic ladder.
+  `spectra.annotate` and `spectra.consensus` build their own settings and cannot receive the setting.
+  The dense view carries `isotope` per channel already; overlap groups, shadows and the evidence gate
+  treat an isotope channel as any channel (its shadows are its own). `quant.chromatogram._query_ions`
+  (the retired indexed mode's) drops a fragment's isotope, and nothing calls it.
+- **Unmeasured:** what n > 1 costs a sweep (n times the fragment channels, cells and shadows), and
+  what `fragment_envelope` costs a batch on a real run.
+
 ## Still to do
 
 - P7: the two-pass gate is built inside a precursor-major unit (`gate_first`, above); the scan-major

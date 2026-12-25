@@ -288,6 +288,59 @@ Supersedes GE-4's text in [`global-extraction.md`](global-extraction.md).
   - transmitting the whole envelope gives each fragment its own unconditional envelope;
   - on small compositions, J equals a brute-force enumeration of isotopologues;
   - batched results equal one-at-a-time results.
+- **Design (2026-12-24).** Accepted before the build; kept true to what was built.
+  1. **A pure module, `massspec.peptide.fragment_envelope`**, which imports nothing of the sweep.
+     - `fragment_compositions(peptidoforms, peptide, ion_type, position, loss)`: the neutral
+       natural-abundance element counts of each ion's fragment F and complement C, protons excluded as
+       the precursor envelope excludes them. Bond `position` is the ladder's: b holds residues
+       0..position, y the rest. F is read from prefix sub-peptidoforms (`sequence[:position + 1]`, its
+       residue modifications, the N-terminal ones, the same global labels; fixed modifications placed
+       first), all prefixes of all peptides in one `natural_abundance_compositions` call: b's F is the
+       prefix less H₂O, y's F is the whole less b's, and C is the whole less F, so F + C is the
+       precursor's natural composition exactly. A global label on H or O (D, T, ¹⁸O) is refused, with
+       the reason: the water a b ion loses is taken from natural atoms, and deuterium on exchangeable
+       hydrogens is not fixed. Ion types other than b and y, neutral-loss ions, and a peptide whose
+       composition is not known (a bare mass delta) are not modelled: NaN, with the reason as a code.
+     - `fragment_envelopes(compositions, width, tail)`: P_F and P_C per ion from
+       `isotope_distributions`, one call for each, zero past the ion's `width` K (its query's
+       isolation-envelope length). J_F(i) = 0 for i ≥ K, so K columns are exact. Each row is computed
+       at a fixed width (40, doubled for rows that need more), never the batch's, so a row's values
+       do not depend on what it is computed beside.
+     - `joint_shares(P_F, P_C, T, isotope=None)`: J per ion (or at one isotope per row), a loop over the
+       isotope shift d = k − i (at most K steps), never over ions.
+     - **Three masks, kept apart.** Zero transmission (S = 0; J is then 0 and J / S undefined);
+       the fragment envelope's own tail, cut at its cumulative 1 − `tail` (its `extent`, and the
+       `truncated` mass beyond it, are reported; J is not changed); and observation (an isotope outside
+       the scan's acquired range is unobserved, not absent), which is the cell view's and so the
+       consumer's.
+  2. **Fragment isotope channels.** `ChannelSettings.fragment_isotopes` (default 1: today's
+     monoisotopic channels and nothing else). With n > 1, every fragment channel kept by the selection
+     (minimum m/z, precursor exclusion, acquired range and top N, all decided on the monoisotopic ion,
+     unchanged) is followed in ladder order by channels for its isotopes 1..n − 1 at
+     m/z + i · 1.0033548378 / z_f (`ISOTOPE_MASS_DIFF`, the ¹³C − ¹²C spacing the MS1 isotope channels
+     are placed at), `Channels.isotope = i`, the same `evidence_key` (one ion is one piece of
+     evidence) and abundance NaN for i > 0 (not modelled; J is the model). It enters the settings'
+     JSON and every key over them only when it is not 1, so a plan without fragment isotopes is the
+     same bytes as before. Every table that names a fragment channel (the plan's channel table, cells,
+     claims, the XIC trace) writes a fragment's isotope when the plan makes fragment isotope
+     channels, and null otherwise, as before. The KL scorer refuses n > 1 (its fragment table has no
+     isotope column and its model is the monoisotopic ladder).
+  3. **Sweep access.** `QueryBatch.fragment_envelope(level=2, queries=None)`: per eligible (query,
+     scan) pair, sorted as `QueryBatch.eligible` and `transmission` sort them, and each of the query's
+     fragment channels, J at that channel's isotope, with S per pair; from `plan.targets`'
+     `modified_sequence` (each distinct one of the batch parsed once) and the plan's fragment
+     channels. No new plan column, so plan IO, `take()`, workers and layouts are unchanged. A query
+     without a modelled envelope, or a channel without a model, gets NaN. `.to_dense(dense)` lays it
+     onto a dense view's `[Q, S, C]` axes; it is not built with every dense view, which would cost every
+     scorer the compositions whether it reads them or not.
+- Built: `peptide.fragment_envelope`, `ChannelSettings.fragment_isotopes`,
+  `channels.with_fragment_isotopes`, `QueryBatch.fragment_envelope` (`sweep.fragment_envelope`)
+  ([sweep.md](sweep.md), "The fragment isotope envelope"). As designed, with two choices the design
+  left open: the oracle for J enumerates each atom's isotopes one atom at a time (the joint
+  distribution of extra neutrons in F and in C, exact, with the abundances rounded to float32 as
+  `core.chem.isotopes` holds them, which otherwise differ by 7 × 10⁻⁸ relative), and a ProForma global
+  label together with an isotopic substitution (SILAC), which the package refuses everywhere, is not
+  a case here either.
 
 ### 1.4 Point features
 

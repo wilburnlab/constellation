@@ -200,7 +200,8 @@ class QueryPlan:
             },
             schema=SWEEP_QUERY_TABLE,
         )
-        tables = [_channel_table(c) for c in (self.isotopes, self.fragments) if c is not None]
+        named = self.settings.fragment_isotopes > 1
+        tables = [_channel_table(c, fragment_isotopes=named) for c in (self.isotopes, self.fragments) if c is not None]
         channels = (
             pa.concat_tables(tables) if tables else SWEEP_CHANNEL_TABLE.empty_table()
         )  # two small in-memory tables of one plan, not a stage hand-off
@@ -402,7 +403,11 @@ def _source_queries(queries: pa.Table) -> np.ndarray | None:
     return None if np.array_equal(ids, np.arange(ids.size)) else ids
 
 
-def _channel_table(c: Channels) -> pa.Table:
+def _channel_table(c: Channels, *, fragment_isotopes: bool = False) -> pa.Table:
+    """``c`` as :data:`SWEEP_CHANNEL_TABLE` rows. A fragment's isotope is
+    written where the plan makes fragment isotope channels
+    (``ChannelSettings.fragment_isotopes`` above 1), and is null otherwise,
+    as before them; read back, a null is 0."""
     frag = c.kind == FRAGMENTS
     n = c.n
     none = np.ones(n, dtype=bool)
@@ -414,7 +419,7 @@ def _channel_table(c: Channels) -> pa.Table:
             "channel": pa.array(c.ordinal().astype(np.int32)),
             "mz_theoretical": pa.array(c.mz),
             "precursor_charge": pa.array(c.precursor_charge),
-            "isotope": pa.array(c.isotope, mask=none if frag else None),
+            "isotope": pa.array(c.isotope, mask=none if frag and not fragment_isotopes else None),
             "ion_type": pa.array(c.ion_type, mask=None if frag else none),
             "position": pa.array(c.position, mask=None if frag else none),
             "fragment_charge": pa.array(c.fragment_charge, mask=None if frag else none),

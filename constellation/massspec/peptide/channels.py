@@ -26,6 +26,12 @@ Where fragment abundance comes from is the caller's choice
 classic pre-Prosit DDA scores), or a library's predicted or observed
 intensities (``massspec.library.fragment_abundance``).
 
+**Fragment isotopes** (``ChannelSettings.fragment_isotopes``, 1 by
+default): with n > 1 each fragment channel the selection keeps is followed
+by its isotopes 1..n−1 (:func:`with_fragment_isotopes`), one ion and one
+evidence key, abundance NaN: their model is the joint fragment envelope
+(``peptide.fragment_envelope``), not a share of the ladder.
+
 **Top N** keeps a group's N most abundant channels, in their own order:
 the most abundant isotopes (which for a heavy peptide need not include
 M+0), or a library's most intense fragments (EncyclopeDIA traces 10). It
@@ -36,7 +42,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field, fields, replace
 from typing import Any, Protocol
 
 import numpy as np
@@ -60,6 +66,7 @@ __all__ = [
     "Uniform",
     "isotope_channels",
     "fragment_channels",
+    "with_fragment_isotopes",
     "select_top",
     "concat_channels",
 ]
@@ -112,6 +119,20 @@ class ChannelSettings:
     #: review of 2026-11-10, D11).
     min_fragment_mz: float | None = None
     precursor_exclusion_th: float | None = None
+    #: Isotopes of each fragment ion to look for: 1 (the default) is its
+    #: monoisotopic channel alone. With n > 1, every fragment channel the
+    #: selection keeps (``min_fragment_mz``, ``precursor_exclusion_th``,
+    #: the acquired range and ``top_fragments``, all decided on the
+    #: monoisotopic ion) is followed by channels for its isotopes 1..n−1
+    #: (ladder-evidence §1.3), which the selection does not see.
+    fragment_isotopes: int = 1
+
+    def __repr__(self) -> str:
+        # The dataclass's own, less ``fragment_isotopes`` at its default, so
+        # that a key or record made from the repr of settings without
+        # fragment isotopes is the same as before them.
+        shown = [f for f in fields(self) if f.repr and not (f.name == "fragment_isotopes" and self.fragment_isotopes == 1)]
+        return f"{type(self).__qualname__}({', '.join(f'{f.name}={getattr(self, f.name)!r}' for f in shown)})"
 
     @classmethod
     def for_scoring(cls) -> ChannelSettings:
@@ -154,6 +175,9 @@ class ChannelSettings:
                 raise ValueError(f"{name} must be a finite m/z >= 0; got {value}")
         if not self.ion_types:
             raise ValueError("ion_types must name at least one ion series")
+        if isinstance(self.fragment_isotopes, bool) or int(self.fragment_isotopes) != self.fragment_isotopes \
+                or not 1 <= int(self.fragment_isotopes) <= 127:
+            raise ValueError(f"fragment_isotopes must be an integer from 1 to 127; got {self.fragment_isotopes!r}")
 
     def offsets(self) -> tuple[int, ...]:
         if self.isotope_offsets is not None:
@@ -168,8 +192,11 @@ class ChannelSettings:
         return np.where(z >= 1, capped, int(self.max_fragment_charge))
 
     def to_dict(self) -> dict:
-        """The settings as plain data (JSON), for a plan written to disk."""
-        return {
+        """The settings as plain data (JSON), for a plan written to disk.
+        ``fragment_isotopes`` is there only when it is not 1, so a plan or a
+        key over settings without fragment isotopes is the same bytes as
+        before them."""
+        out = {
             "n_isotopes": int(self.n_isotopes),
             "isotope_offsets": None if self.isotope_offsets is None else [int(k) for k in self.isotope_offsets],
             "top_isotopes": self.top_isotopes,
@@ -183,6 +210,9 @@ class ChannelSettings:
             "min_fragment_mz": None if self.min_fragment_mz is None else float(self.min_fragment_mz),
             "precursor_exclusion_th": None if self.precursor_exclusion_th is None else float(self.precursor_exclusion_th),
         }
+        if int(self.fragment_isotopes) != 1:
+            out["fragment_isotopes"] = int(self.fragment_isotopes)
+        return out
 
     @classmethod
     def from_dict(cls, d: Mapping[str, Any]) -> ChannelSettings:
@@ -203,6 +233,8 @@ class ChannelSettings:
             # Absent from plans written before 2026-11-11: no such filter.
             min_fragment_mz=d.get("min_fragment_mz"),
             precursor_exclusion_th=d.get("precursor_exclusion_th"),
+            # Absent: 1 (written only when it is not).
+            fragment_isotopes=int(d.get("fragment_isotopes", 1)),
         )
 
 
@@ -706,7 +738,7 @@ def fragment_channels(
     distinct, rank = np.unique(ion, return_inverse=True)
     first = np.searchsorted(distinct, np.arange(n, dtype=np.int64) << 24)
     evidence = (rank - first[row_query]).astype(np.int32)
-    return Channels(
+    channels = Channels(
         kind=FRAGMENTS,
         offsets=offsets,
         mz=ladder.mz[take],
@@ -720,6 +752,41 @@ def fragment_channels(
         evidence_key=evidence,
         loss_ids=ladder.loss_ids,
     )
+    return with_fragment_isotopes(channels, int(settings.fragment_isotopes))
+
+
+def with_fragment_isotopes(channels: Channels, n: int) -> Channels:
+    """``channels`` (fragments, monoisotopic) with each followed by its
+    isotopes 1..n−1 (ladder-evidence §1.3): at m/z + i·``ISOTOPE_MASS_DIFF``
+    / z_f (the ¹³C − ¹²C spacing, 1.0033548378 Da, at which the MS1 isotope
+    channels are placed), ``isotope`` i, the same ion type, position,
+    charge, loss and ``evidence_key`` (one ion is one piece of evidence,
+    whichever of its isotopes is seen), and abundance NaN (the joint
+    fragment envelope, ``peptide.fragment_envelope``, is their model, not
+    the channel's abundance). ``n == 1`` gives ``channels`` itself."""
+    if n == 1:
+        return channels
+    if n < 1:
+        raise ValueError(f"fragment isotopes must be >= 1; got {n}")
+    if channels.kind != FRAGMENTS or (channels.isotope != 0).any():
+        raise ValueError("fragment isotopes are added to monoisotopic fragment channels")
+    src = np.repeat(np.arange(channels.n, dtype=np.int64), n)
+    iso = np.tile(np.arange(n, dtype=np.int64), channels.n)
+    z = channels.fragment_charge[src].astype(np.float64)
+    mz = channels.mz[src] + (iso * ISOTOPE_MASS_DIFF) / z
+    # The monoisotopic m/z kept as it was, bit for bit.
+    mz = np.where(iso == 0, channels.mz[src], mz)
+    abundance = np.where(iso == 0, channels.abundance[src], np.float32(np.nan)).astype(np.float32)
+    return replace(
+        channels,
+        offsets=channels.offsets * n,
+        tolerance=None if channels.tolerance is None else channels.tolerance[src],
+        isotope=iso.astype(np.int8),
+        mz=mz,
+        abundance=abundance,
+        **{name: getattr(channels, name)[src] for name in _PER_CHANNEL
+           if name not in ("isotope", "mz", "abundance")},
+    )  # fmt: skip
 
 
 def _with_model_losses(
