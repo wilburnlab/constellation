@@ -183,6 +183,7 @@ import constellation.massspec.search.ladder
 import constellation.massspec.search.ladder.replay
 import constellation.massspec.search.ladder.fit_pilot
 import constellation.massspec.search.ladder.fit
+import constellation.massspec.search.ladder.compete
 import constellation.massspec.search.encyclopedia.library_export
 import constellation.massspec.search.encyclopedia.library_search
 import constellation.massspec.search.encyclopedia.outputs

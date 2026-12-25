@@ -11,6 +11,9 @@ __all__ = [
     "LADDER_EVIDENCE_TABLE",
     "LADDER_ION_TABLE",
     "LADDER_PARAMETER_TABLE",
+    "LADDER_PARTIAL_TABLE",
+    "LADDER_SCAN_COUNT_TABLE",
+    "LADDER_CANDIDATE_TABLE",
 ]
 
 _IDENTITY = [
@@ -131,6 +134,90 @@ LADDER_PARAMETER_TABLE: pa.Schema = pa.schema(
     metadata={b"schema_name": b"LadderParameterTable", b"schema_version": b"1"},
 )
 
+#: Competition (§3.5, §3.10): what each partition keeps of a spectrum's
+#: candidates, for an exact merge by scan. One row per kept (scan, query):
+#: its top K, the best member of each of its two best identity families,
+#: and its best decoy (a row kept for several reasons is one row).
+LADDER_PARTIAL_TABLE: pa.Schema = pa.schema(
+    [
+        pa.field("acquisition_id", pa.int64(), nullable=False),
+        pa.field("scan", pa.int64(), nullable=False),
+        pa.field("rt", pa.float64(), nullable=False),
+        pa.field("query", pa.int64(), nullable=False),
+        pa.field("target_id", pa.int64(), nullable=False),
+        pa.field("precursor_id", pa.int64(), nullable=True),
+        pa.field("peptide_id", pa.int64(), nullable=True),
+        pa.field("modified_sequence", pa.string(), nullable=True),
+        pa.field("precursor_charge", pa.int8(), nullable=True),
+        pa.field("precursor_mz", pa.float64(), nullable=False),
+        pa.field("is_decoy", pa.bool_(), nullable=False),
+        pa.field("decoy_set", pa.int16(), nullable=True),
+        pa.field("identity_family", pa.int64(), nullable=False),
+        pa.field("localization_family", pa.int64(), nullable=False),
+        pa.field("evidence", pa.float64(), nullable=False),
+        pa.field("n_in_range", pa.int32(), nullable=False),
+        pa.field("n_matched", pa.int32(), nullable=False),
+        pa.field("header_match", pa.int8(), nullable=True),
+    ],
+    metadata={b"schema_name": b"LadderPartialTable", b"schema_version": b"1"},
+)
+
+#: Each partition's count of the eligible candidates it scored at a scan;
+#: the merge sums them.
+LADDER_SCAN_COUNT_TABLE: pa.Schema = pa.schema(
+    [
+        pa.field("acquisition_id", pa.int64(), nullable=False),
+        pa.field("scan", pa.int64(), nullable=False),
+        pa.field("n_candidates", pa.int64(), nullable=False),
+        pa.field("n_decoys", pa.int64(), nullable=False),
+    ],
+    metadata={b"schema_name": b"LadderScanCountTable", b"schema_version": b"1"},
+)
+
+_COMPETITOR = [
+    # The competitor: its query, target, precursor, E, charge and neutral
+    # mass difference (Da, competitor − candidate); the margin E − E_comp
+    # (log10 units); null with a reason where there is none.
+    ("query", pa.int64()),
+    ("target_id", pa.int64()),
+    ("precursor_id", pa.int64()),
+    ("evidence", pa.float64()),
+    ("charge", pa.int8()),
+    ("delta_mass", pa.float64()),
+]
+
+#: One row per (scan, candidate) of a spectrum's global top K: its rank,
+#: identity margin (over the best candidate of another identity family,
+#: targets and decoys alike), localization margin (over the best member of
+#: its identity family at other positions, from the targeted second pass),
+#: and the spectrum's best decoy and candidate counts.
+LADDER_CANDIDATE_TABLE: pa.Schema = pa.schema(
+    [
+        *[f for f in LADDER_PARTIAL_TABLE if f.name not in ("header_match",)],
+        pa.field("header_match", pa.int8(), nullable=True),
+        pa.field("rank", pa.int32(), nullable=False),
+        pa.field("n_candidates", pa.int64(), nullable=False),
+        pa.field("n_decoys", pa.int64(), nullable=False),
+        pa.field("identity_margin", pa.float64(), nullable=True),
+        *[pa.field(f"identity_competitor_{n}", t, nullable=True) for n, t in _COMPETITOR],
+        pa.field("identity_competitor_is_decoy", pa.bool_(), nullable=True),
+        # "none eligible": no candidate of another identity family at the scan.
+        pa.field("identity_reason", pa.string(), nullable=True),
+        pa.field("localization_margin", pa.float64(), nullable=True),
+        *[pa.field(f"localization_competitor_{n}", t, nullable=True) for n, t in _COMPETITOR],
+        # "none eligible": the family has no other localization at the scan;
+        # "not scored": the second pass was not run.
+        pa.field("localization_reason", pa.string(), nullable=True),
+        pa.field("best_decoy_target_id", pa.int64(), nullable=True),
+        pa.field("best_decoy_evidence", pa.float64(), nullable=True),
+    ],
+    metadata={b"schema_name": b"LadderCandidateTable", b"schema_version": b"1"},
+)
+
+
 register_schema("LadderEvidenceTable", LADDER_EVIDENCE_TABLE)
 register_schema("LadderIonTable", LADDER_ION_TABLE)
 register_schema("LadderParameterTable", LADDER_PARAMETER_TABLE)
+register_schema("LadderPartialTable", LADDER_PARTIAL_TABLE)
+register_schema("LadderScanCountTable", LADDER_SCAN_COUNT_TABLE)
+register_schema("LadderCandidateTable", LADDER_CANDIDATE_TABLE)

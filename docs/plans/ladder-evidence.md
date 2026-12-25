@@ -1208,6 +1208,50 @@ caller's rule (the pilot: in-pool with s ≥ 4; offsets anchored on s ≥ 8).
   - Run identity is `sweep.engine.run_identity` as it stands. The §1.5 fix replaces it with a
     content digest, and the runs table's `source` follows whatever that gives.
 
+### 3.10 Competition, PR C, as built (2026-12-25, for the PI's review)
+
+`search.ladder.compete` implements §3.5, on §2's family keys (`library.families.peptide_families`,
+joined to targets by `peptide_id`).
+
+- **Pass 1** is a sweep reducer, `LadderCompetitor`. It scores every eligible (query, MS2 scan) pair
+  as `LadderScorer` does, with the same `ladder_cells`, context and setup, shared through
+  `scorer._ladder_setup`. For each reduce call (a partition) and each scan it keeps three things in
+  `LADDER_PARTIAL_TABLE`:
+  - the top K (default 20);
+  - the best member of each of its two best identity families;
+  - its best decoy.
+
+  It writes the counts of what it scored to `LADDER_SCAN_COUNT_TABLE`.
+- **Order** is E descending, then precursor id (null last), target id and query, all ascending. The
+  same key decides every rank, in every partition and layout.
+- **`merge_partials`** gives `LADDER_CANDIDATE_TABLE`: the global top K per scan with their rank, the
+  identity margin and its competitor (query, target, precursor, E, charge, Δ neutral mass, decoy or
+  not), the scan's best decoy and its candidate and decoy counts. The merge is exact, for the reasons
+  §3.5 gives. A property test splits random candidates, ties included, into random partitions and
+  compares the merge with brute force, and the rank-21 case has a test of its own.
+- **Pass 2** (`localization=True`) rescores the top-K candidates' identity families with
+  `LadderScorer` and keeps rows only at the scans where they were candidates. It gives each candidate
+  its localization margin over the best member of its family with another localization family at
+  that scan, with reason `none eligible` where there is none. It also gives `leader_ions`, the
+  rank-1 candidates' per-ion rows. Its E equal pass 1's, since it is one scorer with one setup.
+- **Decisions.**
+  - C1. The identity margin is taken over targets and decoys alike. A decoy is a candidate like any
+    other, which is the target–decoy convention. The best decoy is reported apart, so a margin over
+    targets alone can be derived.
+  - C2. Multi-parent deletions (§3.7, M8) need nothing here. A deletion and each of its parents are
+    different identity families whichever parent names the deletion's family, so every parent
+    competes with it. The deletion table keeps every parent.
+  - C3. No proposal gate (a losing candidate seeding none) is built. Proposals are §5's.
+  - C4. Partials are merged in memory per acquisition. They are bounded by scans × partitions × (K +
+    3) rows, and §6's bench will say whether a by-scan streaming merge is needed.
+  - C5. No floor: the reason "none scored above the floor" waits for a floor setting the PI chooses.
+  - C6. Sparse MS1 brackets (§3.7) are untouched; competition inherits the scorer's purity handling.
+- **Not done.**
+  - Rank-1 agreement with the prototype's `percand` on a real run needs protostar's output; the PI
+    runs it.
+  - The pass-2 join is a Python set over (scan, family), which is fine for top-K counts. Pass 2
+    sweeps whole families at every scan, and the rows are then filtered.
+
 ## 4. The Counter's joint MS1+MS2 fit
 
 Planned in a new Counter revision plan, to be written, which supersedes the MS2 parts (CR-D3) of

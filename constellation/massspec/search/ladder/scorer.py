@@ -339,13 +339,35 @@ def score_ladder(
     the feature set, the configuration, the parameters' key and the sweep's
     settings (and a ``core.stages`` key over them) in their metadata.
     ``configuration`` is the parameters' objective by default."""
-    from constellation.core.stages import stage_key
-    from constellation.massspec.peptide.channels import ChannelSettings
-    from constellation.massspec.sweep import compile_queries
-    from constellation.massspec.sweep.engine import sweep
-    from constellation.massspec.sweep.windows import window_totals, with_ms1_brackets
 
+
+    setup = _ladder_setup(bundle, targets, parameters, configuration=configuration, acquisition_id=acquisition_id,
+                          raw_ppm=raw_ppm, channels=channels, rt_window=rt_window, isolation=isolation, mu_run=mu_run,
+                          mu_source=mu_source, parity_offset=parity_offset, fold=fold, ms1_tolerance=ms1_tolerance)  # fmt: skip
+    scorer = LadderScorer(context=setup.context, totals=setup.totals, acquisition_id=acquisition_id, pass_=pass_,
+                          role=role, per_ion=per_ion)  # fmt: skip
+    return _ladder_run(bundle, setup, scorer, layout=layout, workers=workers, work_dir=work_dir, spill_dir=spill_dir,
+                       extra={"pass": pass_, "role": role})  # fmt: skip
+
+
+@dataclass(frozen=True)
+class _Setup:
+    context: LadderContext
+    plan: Any
+    totals: Any
+    settings: Any
+    record: dict
+
+
+def _ladder_setup(bundle, targets, parameters, *, configuration, acquisition_id, raw_ppm, channels, rt_window,
+                  isolation, mu_run, mu_source, parity_offset, fold, ms1_tolerance) -> _Setup:  # fmt: skip
+    """The context, plan, window totals, sweep settings and provenance
+    record a scoring sweep of ``targets`` in ``bundle`` uses (shared by
+    :func:`score_ladder` and ``compete.compete_ladder``)."""
+    from constellation.massspec.peptide.channels import ChannelSettings
     from constellation.massspec.search.ladder.parameters import ALL_FOLDS
+    from constellation.massspec.sweep import compile_queries
+    from constellation.massspec.sweep.windows import window_totals, with_ms1_brackets
 
     configuration = configuration or parameters.objective
     _check_targets(targets)
@@ -365,10 +387,6 @@ def score_ladder(
         totals = window_totals(bundle, isolation=plan.isolation)
     settings = ladder_sweep_settings(raw_ppm=raw_ppm, acquisition_id=acquisition_id, purity=purity,
                                      ms1_tolerance=ms1_tolerance)  # fmt: skip
-    scorer = LadderScorer(context=ctx, totals=totals, acquisition_id=acquisition_id, pass_=pass_, role=role,
-                          per_ion=per_ion)  # fmt: skip
-    result = sweep(bundle, plan, settings, reducers=[scorer], layout=layout, workers=workers, work_dir=work_dir,
-                   spill_dir=spill_dir)  # fmt: skip
     record = {
         "feature_set": FEATURE_SET,
         "context": ctx.describe(),
@@ -378,15 +396,26 @@ def score_ladder(
         "window_totals": None if totals is None else totals.key,
         "isolation": plan.isolation.describe(),
         "rt_window": rt_window,
-        "pass": pass_,
-        "role": role,
     }
+    return _Setup(ctx, plan, totals, settings, record)
+
+
+def _ladder_run(bundle, setup: _Setup, reducer, *, layout, workers, work_dir, spill_dir, extra: dict):
+    """Sweep ``bundle`` with ``reducer`` and stamp its outputs with the
+    feature set, the record (plus ``extra``) and a ``core.stages`` key."""
+    from constellation.core.stages import stage_key
+    from constellation.massspec.sweep.engine import sweep
+
+    result = sweep(bundle, setup.plan, setup.settings, reducers=[reducer], layout=layout, workers=workers,
+                   work_dir=work_dir, spill_dir=spill_dir)  # fmt: skip
+    record = {**setup.record, **extra}
     stamp = {
         b"x.massspec.feature_set": json.dumps(FEATURE_SET).encode(),
         b"x.massspec.ladder": json.dumps(record, default=str).encode(),
         b"x.massspec.ladder.key": stage_key(**json.loads(json.dumps(record, default=str))).encode(),
     }
-    for name in scorer.outputs:
+    names = reducer.outputs if hasattr(reducer, "outputs") else {reducer.name: reducer.schema}
+    for name in names:
         result.metadata[name] = {**result.metadata.get(name, {}), **stamp}
     return result
 
