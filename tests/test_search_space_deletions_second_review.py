@@ -1,6 +1,10 @@
 """Codex's second review of ladder-evidence §2 (2026-12-25, at ``f3834a3``):
-a test per finding, each failing on ``f3834a3`` (the plan's "§2 after
-Codex's second review"). Several cases are Codex's own
+a test per finding (the plan's "§2 after Codex's second review"). Not every
+one fails on ``f3834a3``: six pin behaviour that did not change (the
+fixture's own difference, charge 0, a label that still covers an atom,
+subsets that validate, L8's row counts, L10's four methionines), and five
+others fail there only for a name that did not exist yet (Codex's third
+review, L12, counted them). Several cases are Codex's own
 (``/var/tmp/ladder-codex/s2check.npz3``)."""
 
 from __future__ import annotations
@@ -325,14 +329,13 @@ def test_a_protein_subset_still_validates(tmp_path):
 
 def test_a_long_parent_over_budget_makes_one_deletion_not_all(tmp_path, monkeypatch):
     made = []
-    real = search_space_module._iter_deletions
+    real = search_space_module._deleted
 
-    def counting(sequence):
-        for deletion in real(sequence):
-            made.append(len(deletion[2]))
-            yield deletion
+    def counting(sequence, position):  # strings made, not items yielded (third review, L11)
+        made.append(position)
+        return real(sequence, position)
 
-    monkeypatch.setattr(search_space_module, "_iter_deletions", counting)
+    monkeypatch.setattr(search_space_module, "_deleted", counting)
     with pytest.raises(SearchSpaceBudgetError):
         build(tmp_path, "AG" * 4000, method=None, max_peptidoforms=1,
               digestion=Digestion(protease="No_enzyme", max_length=None, min_length=5))  # fmt: skip

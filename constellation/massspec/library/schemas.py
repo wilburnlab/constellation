@@ -236,13 +236,13 @@ PEPTIDE_MODIFICATION_TABLE: pa.Schema = pa.schema(
 # A single-residue deletion's provenance: one row per (peptidoform, parent
 # span, deleted run), as SPAN_PEPTIDE_EDGE is per peptidoform. ``protein_id``,
 # ``start`` and ``end`` key the parent span in PEPTIDE_SPAN_TABLE. A decoy
-# made from a deletion by a peptide-level method has a row per row of its
-# deletion, recording the deletion it was made from (as ``decoy_of`` does):
-# its ``protein_id`` is the decoy protein of its set made from the parent's
-# protein (``DECOY_<accession>``), and ``start`` and ``end`` are null, since
-# the parent's coordinates are not the decoy's. So a decoy has one row per
+# made from a deletion by a peptide-level method has rows recording the
+# deletion it was made from (as ``decoy_of`` does): its ``protein_id`` is
+# the decoy protein of its set made from the parent's protein
+# (``DECOY_<accession>``), and ``start`` and ``end`` are null, since the
+# parent's coordinates are not the decoy's. So a decoy has one row per
 # distinct (decoy protein, parent sequence, run), not one per row of its
-# deletion: a parent a protein holds twice (``AEPTIDEKAEPTIDEK``'s two
+# deletion (Codex's third review of §2, L12: this said both): a parent a protein holds twice (``AEPTIDEKAEPTIDEK``'s two
 # ``AEPTIDEK`` spans) gives its deletion two rows and the deletion's decoy
 # one (Codex's second review of §2, L8). ``position`` is 0-based in
 # ``parent_sequence`` and is the first residue of the maximal run of

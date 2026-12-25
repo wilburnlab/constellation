@@ -1187,10 +1187,22 @@ def _walk_modrefs(p: Peptidoform) -> Iterator[ModRef]:
         yield from rng.mods
 
 
+def occupies_site(mods: Sequence[TaggedMod]) -> bool:
+    """Whether a site's explicit modifications override a global fixed one
+    there (ProForma §4.6.2): any but an ``INFO:`` note, which is no
+    chemistry. A bare group label (``S[#g1]``) occupies its site. Until
+    2026-12-25 a note did too, so ``<[Carbamidomethyl]@C>AC[INFO:note]DEK``
+    lost its carbamidomethyl (57.02 Da; Codex's third review of
+    ladder-evidence §2, M17)."""
+    return any(
+        tm.mod is None or not (tm.mod.cv == "INFO" or tm.mod.info_text is not None) for tm in mods
+    )
+
+
 def _count_fixed_mod_locations(seq: str, loc: str, p: Peptidoform) -> int:
     """Number of residues matching a fixed-mod location rule, skipping
     positions already carrying an explicit mod (manual override wins per
-    ProForma §4.6.2).
+    ProForma §4.6.2; an ``INFO:`` note is no override: :func:`occupies_site`).
 
     Recognized location rules:
 
@@ -1198,15 +1210,16 @@ def _count_fixed_mod_locations(seq: str, loc: str, p: Peptidoform) -> int:
         single AA   → every residue of that letter
         ``"N-term"``/``"C-term"`` → terminal slot if not occupied
     """
+    occupied = {i for i, mods in p.residue_mods.items() if occupies_site(mods)}
     if loc == "*":
-        return sum(1 for i in range(len(seq)) if i not in p.residue_mods)
+        return sum(1 for i in range(len(seq)) if i not in occupied)
     if loc == "N-term":
-        return 0 if p.n_term_mods else 1
+        return 0 if occupies_site(p.n_term_mods) else 1
     if loc == "C-term":
-        return 0 if p.c_term_mods else 1
+        return 0 if occupies_site(p.c_term_mods) else 1
     if len(loc) == 1:
         return sum(
-            1 for i, r in enumerate(seq) if r == loc and i not in p.residue_mods
+            1 for i, r in enumerate(seq) if r == loc and i not in occupied
         )
     raise ValueError(f"unsupported fixed-mod location: {loc!r}")
 

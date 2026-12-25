@@ -352,14 +352,15 @@ def test_a_space_over_budget_is_refused_before_its_deletions_are_made(tmp_path, 
     )
     targets_only = count_search_space([path], base)["peptidoforms_planned"]
     made = Counter()
-    real = search_space_module._iter_deletions
+    real = search_space_module._deleted
 
-    def counting(sequence):
-        for deletion in real(sequence):  # counts each deletion made, not each call (second review, L10)
-            made[sequence] += 1
-            yield deletion
+    def counting(sequence, position):
+        # counts each deletion's string made, below the iterator, not each
+        # call (second review, L10) nor each item yielded (third review, L11)
+        made[sequence] += 1
+        return real(sequence, position)
 
-    monkeypatch.setattr(search_space_module, "_iter_deletions", counting)
+    monkeypatch.setattr(search_space_module, "_deleted", counting)
     with pytest.raises(SearchSpaceBudgetError):
         build_search_space([path], replace(base, deletions=Deletions(), max_peptidoforms=targets_only))
     assert sum(made.values()) == 1  # refused at the first deletion over budget

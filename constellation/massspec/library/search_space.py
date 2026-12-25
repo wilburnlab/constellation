@@ -185,16 +185,22 @@ def search_space_key(fasta: Sequence[Path | str], settings: SearchSpaceSettings)
 
     A label bound to a file by its name or path (``--label human.fasta=13C``)
     labels what that file holds, so which labels each input's name binds is
-    in the key too, only when one is (so other keys are unchanged): two
-    byte-identical files of different names had one key, and ``--resume``
-    took one's space for the other's (Codex's review of §2, L1)."""
+    in the key too: two byte-identical files of different names had one
+    key, and ``--resume`` took one's space for the other's (Codex's review
+    of §2, L1). It is in the key of every space with a label, even where
+    no name binds one: kept only where one did, a space main made from a
+    file whose name a label bound (whose key never held the binding) had
+    the key a byte-identical file of another name has now, and resumed as
+    it, labelled where a fresh build is not (Codex's third review of §2,
+    H7). A space with no label keeps its key."""
     from constellation.core.stages import stage_key
     from constellation.massspec.library.ids import ID_SCHEME
 
     extra: dict[str, Any] = {}
-    bound = [sorted({t for t, _iso in settings.labels if t in (str(f), Path(f).name)}) for f in fasta]
-    if any(bound):
-        extra["file_labels"] = bound
+    if settings.labels:
+        extra["file_labels"] = [
+            sorted({t for t, _iso in settings.labels if t in (str(f), Path(f).name)}) for f in fasta
+        ]
     revisions = search_space_revisions(settings)
     if revisions:
         extra["revisions"] = revisions
@@ -346,14 +352,21 @@ def deletions_of(sequence: str) -> list[tuple[int, int, str]]:
 
 
 def _iter_deletions(sequence: str) -> Iterator[tuple[int, int, str]]:
-    """:func:`deletions_of`, made one at a time."""
+    """:func:`deletions_of`, made one at a time: each sequence is made
+    (:func:`_deleted`) only when the one before it has been taken."""
     i, n = 0, len(sequence)
     while i < n:
         j = i + 1
         while j < n and sequence[j] == sequence[i]:
             j += 1
-        yield i, j - i, sequence[:i] + sequence[i + 1 :]
+        yield i, j - i, _deleted(sequence, i)
         i = j
+
+
+def _deleted(sequence: str, position: int) -> str:
+    """``sequence`` less its residue at ``position``: where every deletion's
+    string is made, so a test counts them (Codex's third review of §2, L11)."""
+    return sequence[:position] + sequence[position + 1 :]
 
 
 @dataclass(frozen=True, slots=True)
@@ -373,6 +386,14 @@ class ModRule:
     kind: Literal["fixed", "variable"] = "variable"
     max_per_peptide: int | None = None
     name: str = ""
+
+    def __post_init__(self) -> None:
+        # An integer limit, not a bool or a float: 1.5 and True were read
+        # as a limit of one (Codex's third review of §2, M19).
+        if self.kind not in ("fixed", "variable"):
+            raise ValueError(f"a rule's kind is 'fixed' or 'variable', got {self.kind!r}")
+        if self.max_per_peptide is not None:
+            object.__setattr__(self, "max_per_peptide", _integer("max_per_peptide", self.max_per_peptide, 0, None))
 
     @classmethod
     def parse(cls, text: str, kind: Literal["fixed", "variable"], *, vocab: ModVocab = UNIMOD) -> ModRule:
@@ -564,6 +585,11 @@ def _check_fixed_rules(rules: Sequence[ModRule]) -> None:
 
 
 _INT32_MAX = 2**31 - 1
+#: The highest charge a search space makes: what the queries it is read
+#: into hold (``XIC_TARGET_TABLE.precursor_charge`` is int8). Until
+#: 2026-12-25 charge 128 built and then failed in ``targets_from_library``
+#: (Codex's third review of §2, M19).
+MAX_CHARGE = 127
 
 
 def _integer(name: str, value: Any, minimum: int, maximum: int | None) -> int:
@@ -605,7 +631,7 @@ class SearchSpaceSettings:
         # Integers in their columns' range, None only for no budget: charge
         # 2.9 was read as 2, 2**31 failed in Arrow after the build, and a NaN
         # budget turned its check off (Codex's second review of §2, M13).
-        charges = tuple(_integer("a charge", z, 1, _INT32_MAX) for z in self.charges)
+        charges = tuple(_integer("a charge", z, 1, MAX_CHARGE) for z in self.charges)
         if not charges:
             raise ValueError(f"charges must be positive, got {self.charges}")
         object.__setattr__(self, "charges", charges)

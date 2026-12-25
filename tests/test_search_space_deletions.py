@@ -164,13 +164,16 @@ def test_without_deletions_the_output_is_mains(name: str, tmp_path: Path) -> Non
     # A reverse-protein space has a revision of its own since Codex's second
     # review of §2 (H4): one main made is rebuilt on --resume, since the
     # first review's H2 changed what such a space holds where a reversed
-    # protein makes a target's sequence. Every other key is main's.
+    # protein makes a target's sequence. A labelled space's key holds which
+    # labels each input's name binds, even none, since the third review
+    # (H7): main's held none, and one main made from a file a label bound
+    # resumed as a byte-identical file of another name. Every other key is
+    # main's.
     revisions = library.metadata["x.constellation.search_space"].get("revisions")
-    if name == "reverse_protein":
-        assert revisions == {"reverse_protein": 1}
+    assert revisions == ({"reverse_protein": 1} if name == "reverse_protein" else None)
+    if name in ("reverse_protein", "labelled_windowed"):
         assert search_space_key([fasta], settings) != MAIN_KEYS[name]
     else:
-        assert revisions is None
         assert search_space_key([fasta], settings) == MAIN_KEYS[name]
     assert "deletions" not in settings.as_dict()
     save_library(library, tmp_path / name, format="parquet_dir")

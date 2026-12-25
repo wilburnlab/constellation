@@ -167,13 +167,24 @@ def _settings(args: argparse.Namespace):
         max_variable=args.max_variable_mods,
         labels=tuple(parse_label(t) for t in args.label),
         protein_termini=tuple(parse_protein_terminus(t) for t in args.protein_terminus),
-        charges=tuple(range(args.min_charge, args.max_charge + 1)),
+        charges=_charges(args.min_charge, args.max_charge),
         min_mz=args.min_mz,
         max_mz=args.max_mz,
         decoys=_decoy_sets(args.decoys),
         max_peptidoforms=args.max_peptidoforms or None,
         max_precursors=args.max_precursors or None,
     )
+
+
+def _charges(low: int, high: int) -> tuple[int, ...]:
+    """``--min-charge``..``--max-charge``, refused before the range is made
+    when it leaves 1..``MAX_CHARGE`` (a range to 10⁹ was made whole first;
+    Codex's third review of §2, M19)."""
+    from constellation.massspec.library.search_space import MAX_CHARGE
+
+    if not 1 <= low <= high <= MAX_CHARGE:
+        raise ValueError(f"charges run from --min-charge to --max-charge within 1..{MAX_CHARGE}, got {low}..{high}")
+    return tuple(range(low, high + 1))
 
 
 def _print_counts(counts: dict) -> None:
