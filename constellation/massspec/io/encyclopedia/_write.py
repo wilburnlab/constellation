@@ -454,16 +454,22 @@ def _warn_divergent_forms(forms: pa.Table) -> None:
     if not repeated.num_rows:
         return
     shared = forms.join(repeated.select(["sequence"]), keys="sequence", join_type="left semi")
-    shared = shared.take(
-        pc.sort_indices(shared, sort_keys=[("sequence", "ascending"), ("peptide_id", "ascending"),
-                                           ("accession", "ascending")])  # fmt: skip
+    # Each form's accessions as a set (a protein row twice under one
+    # accession is one accession), then: the forms of a sequence agree iff
+    # every accession any of them has, all of them have. Compared as sets,
+    # not as joined strings: until the Claude review of §2's third fix
+    # round a "\x1f"-joined list let an accession holding "\x1f" pass for
+    # two, and a list kept a repeated accession (boundaries F4, execution
+    # F4).
+    distinct = shared.select(["sequence", "peptide_id", "accession"]).group_by(
+        ["sequence", "peptide_id", "accession"], use_threads=False
+    ).aggregate([])
+    held_by = distinct.group_by(["sequence", "accession"], use_threads=False).aggregate([("peptide_id", "count")])
+    held_by = held_by.join(
+        repeated.select(["sequence", "peptide_id_count_distinct"]), keys="sequence", join_type="inner"
     )
-    per_form = shared.group_by(["sequence", "peptide_id"], use_threads=False).aggregate([("accession", "list")])
-    per_form = per_form.append_column(
-        "accessions", pc.binary_join(per_form.column("accession_list"), "\x1f")
-    )
-    kinds = per_form.group_by("sequence").aggregate([("accessions", "count_distinct")])
-    divergent = kinds.filter(pc.greater(kinds.column("accessions_count_distinct"), 1)).column("sequence")
+    partial = pc.less(held_by.column("peptide_id_count"), held_by.column("peptide_id_count_distinct"))
+    divergent = held_by.filter(partial).column("sequence").unique()
     if len(divergent):
         warnings.warn(
             f"{len(divergent)} sequence(s) have forms from different proteins (e.g. {min(divergent.to_pylist())}); "

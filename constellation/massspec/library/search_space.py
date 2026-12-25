@@ -278,6 +278,7 @@ DEFAULT_MIN_MZ = 300.0
 DEFAULT_MAX_MZ = 2000.0
 
 _CANONICAL = set("ACDEFGHIKLMNPQRSTVWY")
+_TERMINAL_SITES = frozenset({N_TERM, C_TERM, PROTEIN_N_TERM, PROTEIN_C_TERM})
 _SITE_SPELLINGS = {
     "n-term": N_TERM,
     "nterm": N_TERM,
@@ -393,7 +394,23 @@ class ModRule:
         if self.kind not in ("fixed", "variable"):
             raise ValueError(f"a rule's kind is 'fixed' or 'variable', got {self.kind!r}")
         if self.max_per_peptide is not None:
+            if self.kind == "fixed":
+                raise ValueError(f"a fixed rule takes no max_per_peptide ({self.modification!r})")
             object.__setattr__(self, "max_per_peptide", _integer("max_per_peptide", self.max_per_peptide, 0, None))
+        # Sites as parse gives them: a non-empty sequence of residue letters
+        # and terminal sentinels. A bare string was read one character at a
+        # time ('N-term' placed nothing, 'MK' was two sites) and an empty
+        # tuple placed nothing without a word (the Claude review of §2's
+        # third fix round, boundaries F5).
+        if isinstance(self.sites, str) or not isinstance(self.sites, (tuple, list)):
+            raise ValueError(f"a rule's sites are a tuple of sites, got {self.sites!r}")
+        sites = tuple(dict.fromkeys(self.sites))
+        unknown = [s for s in sites if not (isinstance(s, str) and (s in _CANONICAL or s in _TERMINAL_SITES))]
+        if unknown or not sites:
+            raise ValueError(
+                f"a rule's sites are residue letters and {sorted(_TERMINAL_SITES)}; got {self.sites!r}"
+            )
+        object.__setattr__(self, "sites", sites)
 
     @classmethod
     def parse(cls, text: str, kind: Literal["fixed", "variable"], *, vocab: ModVocab = UNIMOD) -> ModRule:

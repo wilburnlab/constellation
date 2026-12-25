@@ -1,7 +1,12 @@
 """Codex's third review of ladder-evidence §2 (2026-12-25, at ``f50a2b7``):
-a test per finding (the plan's "§2 after Codex's third review"), each
-failing on ``f50a2b7`` but where its comment says it pins what did not
-change. Several cases are Codex's own (``/var/tmp/ladder-codex/s2third``)."""
+a test per finding (the plan's "§2 after Codex's third review"). Overlaid
+on ``f50a2b7`` (the Claude execution review, ``before.log``): 18 of 19
+fail; one passes, the ``labelled.fasta`` case its comment pins. Of the
+18, four fail only on a symbol ``f50a2b7`` lacks: the ``expected=``
+keyword, ``stamp_families``, the CLI's ``_charges`` and the search
+space's ``_deleted`` (the last is genuine: an eager deletion iterator
+fails it at ``e92ed30``). Several cases are Codex's own
+(``/var/tmp/ladder-codex/s2third``)."""
 
 from __future__ import annotations
 
@@ -127,7 +132,7 @@ def test_a_hand_made_family_table_is_stamped_over_its_rows():
                       "identity_family": pa.array([1, 2, 1], pa.int64()),
                       "localization_family": pa.array([11, 22, 12], pa.int64())})  # fmt: skip
     stamped = stamp_families(table, "hand-built")
-    assert check_family_population(stamped).startswith("v2.hand-built.")
+    assert check_family_population(stamped).startswith("v3.hand-built.")
     with pytest.raises(ValueError, match="rows are not"):
         check_family_population(stamped.slice(1))
     with pytest.raises(ValueError, match="not one this code makes"):

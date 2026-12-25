@@ -45,6 +45,7 @@ from constellation.core.sequence.proforma import (
     MultiPeptidoform,
     Peptidoform,
     TaggedMod,
+    format_proforma,
     parse_isotope_label,
 )
 
@@ -1187,6 +1188,11 @@ def _walk_modrefs(p: Peptidoform) -> Iterator[ModRef]:
         yield from rng.mods
 
 
+class ImpossibleCompositionError(ValueError):
+    """A peptidoform whose modifications take more atoms off its chain (its
+    residues and termini) than it holds: no molecule."""
+
+
 def occupies_site(mods: Sequence[TaggedMod]) -> bool:
     """Whether a site's explicit modifications override a global fixed one
     there (ProForma §4.6.2): any but an ``INFO:`` note, which is no
@@ -1199,29 +1205,51 @@ def occupies_site(mods: Sequence[TaggedMod]) -> bool:
     )
 
 
-def _count_fixed_mod_locations(seq: str, loc: str, p: Peptidoform) -> int:
-    """Number of residues matching a fixed-mod location rule, skipping
-    positions already carrying an explicit mod (manual override wins per
-    ProForma §4.6.2; an ``INFO:`` note is no override: :func:`occupies_site`).
+def fixed_mod_residue_indices(sequence: str, location: str, p: Peptidoform) -> list[int]:
+    """The residue indices a global fixed modification's location rule
+    (``<[Mod]@LOCATION>``) puts it on: every residue (``"*"``) or every
+    residue of one letter (case-insensitive), less those whose explicit
+    modifications override it (:func:`occupies_site`; ProForma §4.6.2).
+    Empty for a terminal rule (``"N-term"`` / ``"C-term"``, see
+    :func:`fixed_mod_on_terminal`); any other rule (``"N-term:K"``) is
+    refused.
 
-    Recognized location rules:
-
-        ``"*"``     → every residue (subject to override-skip)
-        single AA   → every residue of that letter
-        ``"N-term"``/``"C-term"`` → terminal slot if not occupied
-    """
+    The one rule for where a fixed modification lands: the masses and
+    compositions here, the fragment ladders
+    (``massspec.peptide.ions``) and the family keys
+    (``massspec.library.families``) all call it. Until 2026-12-25 the
+    ladders kept a copy in which an ``INFO:`` note still held its site, so
+    ``<[Carbamidomethyl]@C>AC[INFO:note]DEK`` had a carbamidomethylated
+    precursor and unmodified fragments (the Claude reviews of
+    ladder-evidence §2's third fix round, F1)."""
+    if location in ("N-term", "C-term"):
+        return []
     occupied = {i for i, mods in p.residue_mods.items() if occupies_site(mods)}
-    if loc == "*":
-        return sum(1 for i in range(len(seq)) if i not in occupied)
-    if loc == "N-term":
-        return 0 if occupies_site(p.n_term_mods) else 1
-    if loc == "C-term":
-        return 0 if occupies_site(p.c_term_mods) else 1
-    if len(loc) == 1:
-        return sum(
-            1 for i, r in enumerate(seq) if r == loc and i not in occupied
-        )
-    raise ValueError(f"unsupported fixed-mod location: {loc!r}")
+    if location == "*":
+        return [i for i in range(len(sequence)) if i not in occupied]
+    if len(location) == 1 and location.isalpha():
+        site = location.upper()
+        return [i for i, r in enumerate(sequence) if r.upper() == site and i not in occupied]
+    raise ValueError(f"unsupported fixed-mod location: {location!r}")
+
+
+def fixed_mod_on_terminal(location: str, p: Peptidoform) -> bool:
+    """Whether a global fixed modification of a terminal rule
+    (``"N-term"`` / ``"C-term"``) lands on its terminus: unless the
+    terminus's explicit modifications override it (:func:`occupies_site`)."""
+    if location == "N-term":
+        return not occupies_site(p.n_term_mods)
+    if location == "C-term":
+        return not occupies_site(p.c_term_mods)
+    raise ValueError(f"not a terminal fixed-mod location: {location!r}")
+
+
+def _count_fixed_mod_locations(seq: str, loc: str, p: Peptidoform) -> int:
+    """Number of sites a fixed-mod location rule puts its modification on
+    (:func:`fixed_mod_residue_indices`, :func:`fixed_mod_on_terminal`)."""
+    if loc in ("N-term", "C-term"):
+        return int(fixed_mod_on_terminal(loc, p))
+    return len(fixed_mod_residue_indices(seq, loc, p))
 
 
 def _residue_index_check(p: Peptidoform) -> None:
@@ -1365,6 +1393,8 @@ def _batched(
                 or pf.unknown_pos_mods or pf.ranges or pf.fixed_mods):
             continue
         row = comp[i]
+        taken = np.zeros_like(row)  # what modifications take off the chain
+        before = row.copy()
         acc = 0.0
         for modref in _walk_modrefs(pf):
             if not for_mass and _is_bare_mass_delta(modref):
@@ -1377,8 +1407,7 @@ def _batched(
             d_comp, d_mass, h, own = resolve(modref)
             row += d_comp
             acc += d_mass
-            if chain is not None:
-                chain[i] += np.minimum(d_comp, 0)
+            taken += np.minimum(d_comp, 0)
             if h is not None:
                 heavy[i] += h  # type: ignore[index]
                 if own and substituted is not None:
@@ -1390,12 +1419,22 @@ def _batched(
                 if count:
                     row += d_comp * count
                     acc += d_mass * count
-                    if chain is not None:
-                        chain[i] += np.minimum(d_comp, 0) * count
+                    taken += np.minimum(d_comp, 0) * count
                     if h is not None:
                         heavy[i] += h * count
                         if own and substituted is not None:
                             substituted[i] += h * count
+        if (before + taken < 0).any():
+            # More atoms taken off than the chain holds: no molecule (two
+            # Cys->Dha on one cysteine). Refused here, for every mass and
+            # composition, so that they and the family keys agree; until
+            # 2026-12-25 only the families refused it, and a mass of a
+            # chain with -1 sulfur was given (the Claude review of
+            # ladder-evidence §2's third fix round, science F4).
+            bad = [ELEMENTS.symbols[int(e)] for e in np.flatnonzero(before + taken < 0)]
+            raise ImpossibleCompositionError(f"{format_proforma(pf)} takes more {bad} off its chain than it holds")
+        if chain is not None:
+            chain[i] += taken
         extra[i] = acc
     return comp, extra, chain
 
@@ -1658,6 +1697,10 @@ __all__ = [
     "cleave_sites",
     "enumerate_modforms",
     "count_modforms",
+    "ImpossibleCompositionError",
+    "fixed_mod_on_terminal",
+    "fixed_mod_residue_indices",
+    "occupies_site",
     "N_TERM",
     "C_TERM",
     "PROTEIN_N_TERM",

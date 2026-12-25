@@ -53,8 +53,9 @@ so a library without deletions is what it was. Any library whose peptides
 each name their modifications has them: a global fixed declaration
 (``<[Carbamidomethyl]@C>``) is expanded onto its sites, and a modification
 of unknown position or on a range is an edit with no position (its
-molecule is marked unlocalized); only a cross-linked peptidoform is
-refused (``NoCanonicalKeyError``).
+molecule is marked unlocalized); a cross-linked or branched peptidoform
+(two chains, or an ``#XL`` / ``#BRANCH`` group within one) is refused
+(``NoCanonicalKeyError``).
 """
 
 from __future__ import annotations
@@ -73,7 +74,6 @@ from constellation.core.sequence.proforma import (
     MultiPeptidoform,
     Peptidoform,
     TaggedMod,
-    format_proforma,
     parse_isotope_label,
     parse_proforma,
 )
@@ -158,15 +158,14 @@ def _labelled_elements(peptidoforms: list[Peptidoform], vocab: ModVocab) -> list
     residue, a modification of no known composition): the label is kept
     then, as an edit, rather than assumed to change nothing."""
     from constellation.core.chem.elements import ELEMENTS
-    from constellation.core.sequence.protein import labelled_compositions
+    from constellation.core.sequence.protein import ImpossibleCompositionError, labelled_compositions
 
-    def elements(row, pf: Peptidoform) -> frozenset[str]:
-        if (row < 0).any():
-            # More atoms taken off than the chain holds: no molecule, not a
-            # removal (two Cys->Dha on one cysteine; Codex's third review of
-            # §2, M16). A valid removal leaves zero.
-            bad = [ELEMENTS.symbols[int(e)] for e in np.flatnonzero(row < 0)]
-            raise ValueError(f"{format_proforma(pf)} takes more {bad} off its chain than it holds")
+    # A chain left with negative atoms (two Cys->Dha on one cysteine) is no
+    # molecule: core refuses its every mass and composition
+    # (``ImpossibleCompositionError``), and the families refuse it too, by
+    # that one rule (Codex's third review of §2, M16; until the Claude
+    # review of its fix round the families had a copy of their own).
+    def elements(row) -> frozenset[str]:
         return frozenset(ELEMENTS.symbols[int(e)] for e in np.flatnonzero(row))
 
     # A modification of no known composition (a bare mass, a glycan) takes
@@ -179,18 +178,22 @@ def _labelled_elements(peptidoforms: list[Peptidoform], vocab: ModVocab) -> list
     todo = [i for i, k in enumerate(known) if k]
     try:
         counts = labelled_compositions([peptidoforms[i] for i in todo], vocab=vocab).numpy() if todo else None
+    except ImpossibleCompositionError:
+        raise
     except (ValueError, KeyError, NotImplementedError):
         counts = None
     if counts is not None:
         for i, row in zip(todo, counts, strict=True):
-            out[i] = elements(row, peptidoforms[i])
+            out[i] = elements(row)
         return out
     for i in todo:
         try:
             row = labelled_compositions([peptidoforms[i]], vocab=vocab).numpy()[0]
+        except ImpossibleCompositionError:
+            raise
         except (ValueError, KeyError, NotImplementedError):
             continue
-        out[i] = elements(row, peptidoforms[i])
+        out[i] = elements(row)
     return out
 
 
@@ -252,28 +255,24 @@ def observable_key(key: str, residues: str | None = None, *, vocab: ModVocab = U
 
 def _expand_fixed(p: Peptidoform) -> Peptidoform:
     """A global fixed declaration (``<[Mod]@C>``) put on every site it
-    names that carries no explicit modification (ProForma 2.0 §4.6.2); an
-    ``INFO:`` note is none (``core.sequence.protein.occupies_site``: until
-    2026-12-25 it was, and ``AC[INFO:note]DEK`` under
-    ``<[Carbamidomethyl]@C>`` lost its carbamidomethyl; Codex's third review
-    of §2, M17)."""
-    from constellation.core.sequence.protein import occupies_site
+    names that carries no explicit modification (ProForma 2.0 §4.6.2), by
+    core's one rule (``core.sequence.protein.fixed_mod_residue_indices``,
+    ``fixed_mod_on_terminal``), which the masses and the fragment ladders
+    use too; an ``INFO:`` note holds no site."""
+    from constellation.core.sequence.protein import fixed_mod_on_terminal, fixed_mod_residue_indices
 
     residue_mods = {i: tuple(m) for i, m in p.residue_mods.items()}
     n_term, c_term = tuple(p.n_term_mods), tuple(p.c_term_mods)
-    sequence = p.sequence.upper()
-    occupied = {i for i, m in p.residue_mods.items() if occupies_site(m)}
     for mod, locations in p.fixed_mods:
         tagged = TaggedMod(mod=mod)
         for loc in locations:
             if loc == "N-term":
-                n_term = n_term if occupies_site(p.n_term_mods) else (*n_term, tagged)
+                n_term = (*n_term, tagged) if fixed_mod_on_terminal(loc, p) else n_term
             elif loc == "C-term":
-                c_term = c_term if occupies_site(p.c_term_mods) else (*c_term, tagged)
+                c_term = (*c_term, tagged) if fixed_mod_on_terminal(loc, p) else c_term
             else:
-                for i, r in enumerate(sequence):
-                    if (loc == "*" or r == loc.upper()) and i not in occupied:
-                        residue_mods[i] = (*residue_mods.get(i, ()), tagged)
+                for i in fixed_mod_residue_indices(p.sequence, loc, p):
+                    residue_mods[i] = (*residue_mods.get(i, ()), tagged)
     return Peptidoform(
         sequence=p.sequence,
         residue_mods=residue_mods,
@@ -316,6 +315,20 @@ def _family_form(modseq: str, vocab: ModVocab) -> tuple[str, Counter[str], list[
     parsed = parse_proforma(modseq)
     if isinstance(parsed, MultiPeptidoform):
         raise NoCanonicalKeyError(f"a cross-linked peptidoform has no family: {modseq!r}")
+    linked = {
+        t.group_id
+        for mods in (*parsed.residue_mods.values(), parsed.n_term_mods, parsed.c_term_mods)
+        for t in mods
+        if t.group_id is not None and (t.group_id.upper().startswith("XL") or t.group_id.upper() == "BRANCH")
+    }
+    if linked:
+        # A cross-link (``#XL1``) or branch (``#BRANCH``) within one chain is
+        # one linking modification on two sites, not an ambiguity group:
+        # until 2026-12-25 it was read as one, each declaration counted as
+        # an edit, and PEPK[UNIMOD:1#XL1]TIDEK[UNIMOD:1#XL1]R (one acetyl's
+        # mass, by core's rule) shared a family with two acetyls, 42.01 Da
+        # heavier (the Claude review of §2's third fix round, science F2).
+        raise NoCanonicalKeyError(f"a cross-linked or branched peptidoform has no family: {modseq!r}")
     parsed = _expand_fixed(parsed)
     unplaced: Counter[str] = Counter()
     where: list[str] = []
@@ -352,8 +365,7 @@ def _family_form(modseq: str, vocab: ModVocab) -> tuple[str, Counter[str], list[
     n_term = placed(parsed.n_term_mods, "N")
     c_term = placed(parsed.c_term_mods, "C")
     for group, mods in group_mods.items():
-        label = group.upper()
-        if len(mods) > 1 and not (label.startswith("XL") or label == "BRANCH"):
+        if len(mods) > 1:
             # core's rule (``core.sequence.protein``): an ambiguity group's
             # modification declared on two members does not say whether it
             # is one or two, and core refuses its mass; until 2026-12-25 the
@@ -474,15 +486,75 @@ FAMILY_POPULATION_KEY = b"x.constellation.family_population"
 #: The form of a family table's fingerprint. 1 (2026-12-25, ``f50a2b7``):
 #: the population only. 2 (2026-12-25, Codex's third review of §2, H8):
 #: ``v2.<population>.<mapping>``, the population and a digest of the
-#: table's own rows, since families of one population computed under
-#: another modification vocabulary (or other rules) are other families,
-#: and version 1 certified both.
-FAMILY_FINGERPRINT_VERSION = 2
+#: table's own rows. 3 (2026-12-25, the Claude review of that fix round,
+#: boundaries F2, execution F2, F3 and F5):
+#: ``v3.<population>.<families>.<is_deletion>.<family_explanations>``, a
+#: digest per column of canonical values (so a projection, a widening of
+#: an integer column or a dictionary-encoded column read back from a hive
+#: partition is the same table), ``-`` for a column the table was stamped
+#: without; and the population digest of Arrow buffers, length-framed.
+FAMILY_FINGERPRINT_VERSION = 3
 
-#: The columns of a family table its fingerprint's mapping digest covers:
-#: always these, and :data:`_MAPPING_OPTIONAL` where the table has them.
+#: The columns of a family table its fingerprint covers: always these, as
+#: one digest, and each of :data:`_MAPPING_OPTIONAL` on its own where the
+#: table has it, with its canonical type.
 _MAPPING_REQUIRED = ("peptide_id", "identity_family", "localization_family")
 _MAPPING_OPTIONAL = ("is_deletion", "family_explanations")
+_CANONICAL_TYPES = {
+    "peptide_id": pa.int64(),
+    "identity_family": pa.int64(),
+    "localization_family": pa.int64(),
+    "is_deletion": pa.bool_(),
+    "family_explanations": pa.int64(),
+}
+_POPULATION_NAME = re.compile(r"[A-Za-z0-9_-]+")
+
+
+def _canonical(column: pa.ChunkedArray | pa.Array, name: str) -> pa.Array:
+    """A column's values in one type, whatever the table's storage: a
+    dictionary decoded, an integer widened to int64 (a value that does
+    not fit refused), so equal values hash equal. Refuses a column of
+    another kind (strings, floats) rather than cast it."""
+    if isinstance(column, pa.ChunkedArray):
+        column = column.combine_chunks()
+    if pa.types.is_dictionary(column.type):
+        column = column.dictionary_decode()
+    target = _CANONICAL_TYPES[name]
+    if pa.types.is_boolean(target) and (pa.types.is_string(column.type) or pa.types.is_large_string(column.type)):
+        # A hive partition key reads back as text: ``true`` / ``false``.
+        lowered = pc.utf8_lower(column)
+        if not pc.all(pc.is_in(lowered, pa.array(["true", "false"]))).as_py():
+            raise ValueError(f"a family table's {name} column holds text other than true and false")
+        column = pc.equal(lowered, "true")
+    kind = pa.types.is_boolean if pa.types.is_boolean(target) else pa.types.is_integer
+    if not kind(column.type):
+        raise ValueError(f"a family table's {name} column is {column.type}, not {target}")
+    return column.cast(target, safe=True)
+
+
+def _hash_array(digest, array: pa.Array) -> None:
+    """Feeds one canonical column to ``digest``, framed: its length, which
+    rows are null, its values with nulls as zero (or empty), and, for a
+    string or binary column, each value's length before the bytes."""
+    n = len(array)
+    digest.update(f"{n}\x1f{array.type}\x1f".encode())
+    if array.null_count:
+        digest.update(np.asarray(array.is_valid().to_numpy(zero_copy_only=False), dtype=np.uint8).tobytes())
+    if pa.types.is_string(array.type) or pa.types.is_large_string(array.type) or pa.types.is_binary(array.type):
+        array = pc.fill_null(array, "").cast(pa.large_binary())
+        offsets = np.frombuffer(array.buffers()[1], dtype=np.int64)[array.offset : array.offset + n + 1]
+        digest.update(np.diff(offsets).astype("<i8").tobytes())
+        data = array.buffers()[2]
+        if data is not None and offsets[-1] > offsets[0]:
+            digest.update(memoryview(data)[int(offsets[0]) : int(offsets[-1])])
+        return
+    if pa.types.is_boolean(array.type):
+        values = np.asarray(pc.fill_null(array, False).to_numpy(zero_copy_only=False), dtype=np.uint8)
+    elif pa.types.is_integer(array.type):
+        values = np.asarray(pc.fill_null(array.cast(pa.int64()), 0).to_numpy(zero_copy_only=False), dtype="<i8")
+    else:
+        raise ValueError(f"no canonical digest of a {array.type} column")
+    digest.update(values.tobytes())
 
 
 def population_fingerprint(library: Library) -> str:
@@ -493,8 +565,10 @@ def population_fingerprint(library: Library) -> str:
     the families of one candidate depend on which others are held:
     computed over a subset, two candidates a third joined fall apart
     (Codex's second review of §2, H6). It is the first part of a family
-    table's fingerprint; the second is of the table's rows
-    (:func:`stamp_families`)."""
+    table's fingerprint; the rest are of the table's rows
+    (:func:`stamp_families`). Hashes Arrow's buffers, length-framed (until
+    the fourth review of §2, a ``repr`` of every value: 10 s and 240 MB a
+    million peptides)."""
     import xxhash
 
     peptides = library.peptides.select(["peptide_id", "modified_sequence", "is_decoy", "decoy_set"])
@@ -509,101 +583,179 @@ def population_fingerprint(library: Library) -> str:
     for table in (peptides, deletions):
         digest.update(f"{table.num_rows}\x1e".encode())
         for column in table.column_names:
-            digest.update(("\x1f".join(map(repr, table.column(column).to_pylist())) + "\x1e").encode())
+            array = table.column(column).combine_chunks()
+            if pa.types.is_dictionary(array.type):
+                array = array.dictionary_decode()
+            if pa.types.is_integer(array.type):
+                array = array.cast(pa.int64())
+            elif pa.types.is_string(array.type) or pa.types.is_large_string(array.type):
+                array = array.cast(pa.large_string())
+            _hash_array(digest, array)
+            digest.update(b"\x1e")
     return digest.hexdigest()
 
 
-def _mapping_digest(families: pa.Table) -> str:
-    """A digest of a family table's rows, in peptide-id order: each
-    peptide's identity and localization family (and deletion flag and
-    explanation count, where the table has them). Refuses a table with a
-    null in them or a peptide twice."""
+def _mapping_digests(families: pa.Table) -> tuple[str, str, str]:
+    """Digests of a family table's rows, in peptide-id order, of canonical
+    values (:func:`_canonical`): of each peptide's identity and
+    localization family together, and of its deletion flag and its
+    explanation count each on its own (``-`` where the table has no such
+    column). Refuses a table with a null in them or a peptide twice."""
     import xxhash
 
     missing = [c for c in _MAPPING_REQUIRED if c not in families.column_names]
     if missing:
         raise ValueError(f"a family table has no {missing} column")
-    columns = [*_MAPPING_REQUIRED, *(c for c in _MAPPING_OPTIONAL if c in families.column_names)]
-    table = families.select(columns)
-    for c in columns:
-        if table.column(c).null_count:
+    present = [c for c in (*_MAPPING_REQUIRED, *_MAPPING_OPTIONAL) if c in families.column_names]
+    columns = {c: _canonical(families.column(c), c) for c in present}
+    for c, values in columns.items():
+        if values.null_count:
             raise ValueError(f"a family table has a null {c}: every peptide has a family of its own")
-    if pc.count_distinct(table.column("peptide_id")).as_py() != table.num_rows:
+    order = pc.sort_indices(columns["peptide_id"])
+    ids = columns["peptide_id"].take(order)
+    sorted_ids = ids.to_numpy()
+    if sorted_ids.size > 1 and (sorted_ids[1:] == sorted_ids[:-1]).any():
         raise ValueError("a family table names a peptide twice")
-    table = table.take(pc.sort_indices(table, sort_keys=[("peptide_id", "ascending")]))
-    digest = xxhash.xxh3_128()
-    digest.update(f"{table.num_rows}\x1e{','.join(columns)}\x1e".encode())
-    for c in columns:
-        values = np.ascontiguousarray(table.column(c).combine_chunks().to_numpy(zero_copy_only=False))
-        digest.update(values.dtype.str.encode())
-        digest.update(values.tobytes())
-    return digest.hexdigest()
+
+    def digest_of(names: tuple[str, ...]) -> str:
+        digest = xxhash.xxh3_128()
+        digest.update(f"{len(sorted_ids)}\x1e{','.join(names)}\x1e".encode())
+        _hash_array(digest, ids)
+        for c in names:
+            _hash_array(digest, columns[c].take(order))
+        return digest.hexdigest()
+
+    families_digest = digest_of(("identity_family", "localization_family"))
+    optional = tuple(digest_of((c,)) if c in columns else "-" for c in _MAPPING_OPTIONAL)
+    return families_digest, *optional
 
 
 def stamp_families(families: pa.Table, population: str) -> pa.Table:
     """``families`` with the fingerprint of its rows under ``population``
-    (:func:`population_fingerprint`, or any name of a population for a
-    table made otherwise, by hand in a test). :func:`peptide_families`
-    stamps what it makes so."""
-    if not population or "." in population:
-        raise ValueError(f"a population is named by a non-empty string without '.', got {population!r}")
-    stamp = f"v{FAMILY_FINGERPRINT_VERSION}.{population}.{_mapping_digest(families)}"
+    (:func:`population_fingerprint`, or a name of letters, digits, ``-``
+    and ``_`` for a population made otherwise: by hand in a test, or a
+    bench's). :func:`peptide_families` stamps what it makes so."""
+    if not isinstance(families, pa.Table):
+        raise TypeError(f"stamp_families takes a pyarrow Table, got {type(families).__name__}")
+    if not isinstance(population, str) or not _POPULATION_NAME.fullmatch(population):
+        raise ValueError(f"a population is named by letters, digits, '-' and '_', got {population!r}")
+    stamp = ".".join((f"v{FAMILY_FINGERPRINT_VERSION}", population, *_mapping_digests(families)))
     return families.replace_schema_metadata({**(families.schema.metadata or {}), FAMILY_POPULATION_KEY: stamp.encode()})
 
 
+def _as_table(families) -> pa.Table:
+    """A family table to check: a Table as it is, a RecordBatch as one, a
+    dataset (``pyarrow.dataset``, a partitioned family table on disk) read
+    whole in the columns the fingerprint covers. A schema is refused: it
+    holds no rows to check (until the fourth review of §2 it was compared
+    by its stamp alone, so a partition swapped for families of another
+    population passed: execution F2)."""
+    import pyarrow.dataset as pads
+
+    if isinstance(families, pa.Table):
+        return families
+    if isinstance(families, pa.RecordBatch):
+        return pa.Table.from_batches([families])
+    if isinstance(families, pads.Dataset):
+        names = [c for c in (*_MAPPING_REQUIRED, *_MAPPING_OPTIONAL) if c in families.schema.names]
+        return families.to_table(columns=names).replace_schema_metadata(families.schema.metadata)
+    if isinstance(families, pa.Schema):
+        raise TypeError(
+            "a family table's schema holds no rows to check against its fingerprint: pass the table, or the "
+            "pyarrow dataset of its partitions"
+        )
+    raise TypeError(f"a family table is a pyarrow Table, RecordBatch or dataset, got {type(families).__name__}")
+
+
 def family_population(families: pa.Table | pa.Schema) -> str | None:
-    """The fingerprint a family table records (:func:`stamp_families`), or
-    None for one that records none."""
-    schema = families.schema if isinstance(families, pa.Table) else families
+    """The fingerprint a family table (or its schema, or a dataset of its
+    partitions) records (:func:`stamp_families`), or None for one that
+    records none."""
+    schema = families if isinstance(families, pa.Schema) else families.schema
     value = (schema.metadata or {}).get(FAMILY_POPULATION_KEY)
     return None if value is None else value.decode()
 
 
-def _check_rows(families: pa.Table, stamp: str) -> None:
-    """Refuses a table whose rows are not those its fingerprint was made of."""
+def _parts(stamp: str) -> list[str]:
     parts = stamp.split(".")
-    if len(parts) != 3 or parts[0] != f"v{FAMILY_FINGERPRINT_VERSION}":
+    if len(parts) != 5 or parts[0] != f"v{FAMILY_FINGERPRINT_VERSION}":
         raise ValueError(
             f"a family table's fingerprint {stamp!r} is not one this code makes (v{FAMILY_FINGERPRINT_VERSION}): "
             "compute the families with peptide_families, or stamp a table made otherwise with stamp_families"
         )
-    if _mapping_digest(families) != parts[2]:
-        raise ValueError(
-            "a family table's rows are not those its fingerprint was made of: a slice, a concatenation or an "
-            "edit of one (an Arrow join or concatenation keeps or drops the schema's metadata without "
-            "regard to the rows); use the table peptide_families gave, whole, and check it before joining it"
-        )
+    return parts
 
 
-def check_family_population(*families: pa.Table | pa.Schema, expected: str | None = None) -> str:
-    """The one fingerprint of these family tables. Refuses a table that
-    records none, one whose rows are not those it records (a slice or a
-    concatenation of tables: Codex's third review of §2, M14), and tables
+def _check_rows(families: pa.Table, stamp: str) -> None:
+    """Refuses a table whose rows are not those its fingerprint was made of:
+    its families must be the stamped ones, and each optional column it
+    holds must be the stamped one (one it was stamped without is refused,
+    as nothing certifies it)."""
+    parts = _parts(stamp)
+    found = _mapping_digests(families)
+    for name, recorded, got in zip(("families", *_MAPPING_OPTIONAL), parts[2:], found, strict=True):
+        if got == "-" and name != "families":
+            continue  # a projection without the column
+        if recorded == "-":
+            raise ValueError(f"a family table holds a {name} column its fingerprint was made without")
+        if got != recorded:
+            raise ValueError(
+                f"a family table's rows are not those its fingerprint was made of ({name}): a slice, a "
+                "concatenation or an edit of one (an Arrow join or concatenation keeps or drops the schema's "
+                "metadata without regard to the rows); use the table peptide_families gave, whole, and check it "
+                "before joining it"
+            )
+
+
+def check_family_population(
+    *families: pa.Table, expected: str | None = None, library: Library | None = None
+) -> str:
+    """The one fingerprint of these family tables (each a Table, a
+    RecordBatch, or a ``pyarrow.dataset`` of a family table's partitions).
+    Refuses a table that records none, one whose rows are not those it
+    records (a slice, a concatenation, an edit: Codex's third review of
+    §2, M14; a partition swapped for another population's), and tables
     that record different ones: families computed over different
     populations (Codex's second review of §2, H6), or over one population
     under another vocabulary or other rules (third review, H8), cannot be
-    merged. A schema is compared by its fingerprint alone (it has no rows
-    to check). ``expected``, a fingerprint got elsewhere (the search's own,
-    say), must be the one found.
+    merged. A schema is refused: it holds no rows.
+
+    Against the search at hand: ``library`` (the library the families are
+    to be used with) must be their population
+    (:func:`population_fingerprint`), and ``expected`` must be the
+    fingerprint found, whole, or its population part alone (a
+    :func:`population_fingerprint`, or a hand-made population's name).
+    Without either, a table of families computed over a subset of the
+    library passes on its own.
 
     A family table is used whole, as :func:`peptide_families` made it:
     check it here, then join it to queries by ``peptide_id``; a join's
-    output carries no fingerprint, and a table cut into partitions is
-    checked before it is cut, never by the parts."""
-    found = [family_population(f) for f in families]
+    output carries no fingerprint. A table written as partitions is
+    checked as the dataset of all of them, never part by part."""
+    tables = [_as_table(f) for f in families]
+    found = [family_population(t) for t in tables]
     if not found or any(f is None for f in found):
         raise ValueError("a family table records no population fingerprint; compute it with peptide_families")
-    for table, stamp in zip(families, found, strict=True):
-        if isinstance(table, pa.Table):
-            _check_rows(table, stamp)
+    for table, stamp in zip(tables, found, strict=True):
+        _check_rows(table, stamp)
     if len(set(found)) > 1:
         raise ValueError(
             f"family tables computed over different populations, or by different rules ({sorted(set(found))}): "
             "compute the families once, over the whole candidate population, before partitioning or subsetting it"
         )
-    if expected is not None and found[0] != expected:
-        raise ValueError(f"family tables of fingerprint {found[0]!r}, where {expected!r} was expected")
-    return found[0]
+    stamp = found[0]
+    population = _parts(stamp)[1]
+    if expected is not None:
+        if not isinstance(expected, str):
+            raise TypeError(f"expected is a fingerprint (str), got {type(expected).__name__}")
+        if expected not in (stamp, population):
+            raise ValueError(f"family tables of fingerprint {stamp!r}, where {expected!r} was expected")
+    if library is not None and population_fingerprint(library) != population:
+        raise ValueError(
+            f"family tables of population {population!r} are not this library's ({population_fingerprint(library)!r}): "
+            "computed over another candidate population, or a subset of this one"
+        )
+    return stamp
 
 
 def peptide_families(library: Library, *, vocab: ModVocab = UNIMOD) -> pa.Table:
