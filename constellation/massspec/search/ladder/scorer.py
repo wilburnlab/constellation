@@ -24,7 +24,6 @@ from typing import Any, ClassVar
 import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
-import pyarrow.parquet as pq
 
 from constellation.massspec.search.ladder.evidence import LadderCells, LadderContext, ladder_cells
 from constellation.massspec.search.ladder.model import N_SHIFTS, SHADOW_PPM
