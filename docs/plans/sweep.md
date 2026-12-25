@@ -1006,7 +1006,12 @@ three are matching, by the sweep's own kernels and rules.
   (`SWEEP_SHADOW_TABLE`), which travels as the evidence counts do (in memory sliced by query, on disk
   as sorted runs under `shadows/`, precursor-major with the unit's matches, the gate decided first or
   not). `Cells.shadow_count` (−1 where a cell was not given shadows), `shadow_intensity`,
-  `shadow_hits`; `Dense.shadow_count` / `shadow_intensity` (`[Q, S, C]`, NaN where not given). None
+  `shadow_hits`, `shadow_exposed`; `Dense.shadow_count` / `shadow_intensity` / `shadow_exposed`
+  (`[Q, S, C]`, NaN where not given). Since Codex's second review a cell whose channel its scan did not
+  acquire gets no shadows (as it gets no cell), each cell's positions are looked for in its own scan
+  only, and each row says how many of its positions the scan acquired (`exposed`, sweep schemas v11;
+  1 under `count="points"`), so a chance rate can be taken over the positions that could hold a point.
+  The count h is unchanged. None
   asked matches nothing for them and gives the same matches. MS1 shadows are refused precursor-major,
   which reads MS1 by m/z slices 23 lattice steps too narrow. Outputs are stamped
   (`x.massspec.sweep.shadows`).
@@ -1024,9 +1029,15 @@ three are matching, by the sweep's own kernels and rules.
   the run has no MS1 there. (Codex's review asked for unknown where coverage is missing; the fix first
   nulled every window not acquired whole, which on RF30 lost the top window of all 2,340 cycles, whose
   MS1 stops at 1200 Th and whose window at 1200.8. A partial total is kept and marked instead; see the
-  decision below.) The totals carry the run (`engine.run_identity`, also `Ledger.source`: a digest of the
-  scan metadata's bytes and the peak parts' names and sizes), the axis and the filter, and
-  `co_isolation` refuses totals of another run, axis or filter. They were first a sweep of one MS1
+  decision below.) A point is counted where its scan acquired its stored m/z (inside a range, not in a
+  gap between ranges: `Ledger.acquired`) and the window transmits its corrected m/z, the rule the share
+  applies too; a total with a counted point of no measured intensity (NaN, or negative) is null. The
+  totals carry the run (`engine.run_identity`, also `Ledger.source`: since Codex's second review an
+  xxh3-128 digest of every byte of the peak parts and the scan metadata, cached in
+  `<bundle>/.run_identity.json` by each file's name, size and modification time), the resolved curve's
+  key and a digest of its values (`MzAxis.content_digest`, also in the key, so a curve saved again
+  under its key makes another key), and the filter; `co_isolation` refuses totals of another run,
+  curve or filter. They were first a sweep of one MS1
   channel per MS2 scan, its own tolerance the window's half-width (the per-channel tolerance above was
   made for it); a centre and half-width cannot hold the window's bounds in floating point, so they are
   summed directly (Codex's review, below).
@@ -1034,18 +1045,25 @@ three are matching, by the sweep's own kernels and rules.
   (query, MS2 scan) pair, the query's own transmitted MS1 and the window's total, both at the same
   bracketing scans, each interpolated in time to the MS2 scan, then divided (1/1 and 0/99 give 0.01
   midway). The query's own is the precursor's signal, not its reporting channels: the points matched
-  to its isotope channels from M0 up at its charge (a diagnostic M−1 channel's are interference),
-  **each point once** however many channels matched it, and only where the window transmits the
-  point's own m/z, so the numerator is part of the total. It is known at a bracket only where the query
-  has a channel, acquired there, for every isotope of its envelope the window transmits with a share of
-  at least the isolation's ε (the isotopes that made the pair eligible); otherwise null. So the plan's
+  to the channels of the isotopes of its envelope the window transmits with a share of at least the
+  isolation's ε (the isotopes that made the pair eligible; other channels, more isotopes or M−1, are
+  ignored, so adding reporting channels never changes the share), **each point once** however many
+  channels matched it, and only where its scan acquired it and the window transmits its own m/z, so the
+  numerator is part of the total. It is known at a bracket only where the query has a channel for every
+  one of those isotopes, each channel's m/z within the MS1 tolerance of the envelope's (a precursor
+  m/z supplied apart from the sequence's moves the envelope and not the channels) and acquired there,
+  and every point counted has a measured intensity; otherwise null. So the plan's
   MS1 channels must cover the envelope (`ChannelSettings(n_isotopes=8)` covers a 40 Th window of a
   tryptic peptide), the MS1 rule must name its points (`nearest` or `all`; `sum` and `any` are
   refused) and a charge range is refused. The unclipped value is kept and the value used clipped to 1,
   flagged where it went over by more than rounding (1e-9), which the numerator being part of the total
-  leaves to a defect alone. A share that used a partial total is flagged `partial`: the MS1 outside
-  the acquired part is unseen, so the share is an upper bound, and the query's own isotopes are all
-  inside the acquired part or the share is unknown. The totals are joined by scan number, not written into the ledger, which
+  leaves to a defect alone. The bracket after weighs f = (t − t_prev) / (t_next − t_prev) (½ for brackets
+  at one time); a bracket of positive weight that is unusable makes the share unknown, a bracket of no
+  weight takes no part, and a scan with one bracket in the run (its start or end) is shared from that
+  one. `status` says which brackets were used (`both`, `prev`, `next`), with `weight_next`, each
+  bracket's `coverage` and `complete` (the isotope set acquired at every bracket of positive weight).
+  A share that used (with positive weight) a partial total is flagged `partial`: it is the share of the
+  acquired part, and says nothing about the part not acquired, which may hold anything. The totals are joined by scan number, not written into the ledger, which
   every sweep shares. A query's MS1 cells reach both brackets when its plan is widened by
   `with_ms1_brackets`, which gives the plan an MS1 interval of its own (`QueryPlan.ms1_rt_lo` /
   `ms1_rt_hi`, read through `rt_bounds(level)` everywhere an interval is, and written with the plan for
@@ -1061,7 +1079,8 @@ three are matching, by the sweep's own kernels and rules.
   inside a window (null where it acquired none), a share over such a window flagged, kept and reused, and on the curve `latest` names now; purity 1 alone, 0.7 / 0.3 shared, 0.01 between 1/1 and
   0/99, both brackets for a query whose interval cuts them (on workers in both layouts too), a point
   outside the window not counted, the transmitted envelope (unknown without its channels), M−1 not
-  counted, a point two channels match counted once, and totals of another run or axis refused.
+  counted, a point two channels match counted once, and totals of another run or axis refused; and the
+  tests of Codex's second review, below.
 
 ### Bench (RF30, after Codex's review)
 
@@ -1120,15 +1139,79 @@ Codex reproduced each outside them):
 8. **`any` took the first point of a cell with a NaN beside its maximum** ([1, NaN, 20] gave 1):
    `maximum.reduceat` propagates NaN; `fmax` does not.
 
-### Decision: a window acquired in part (2026-12-24, for the PI's review)
+### Codex's second review of §1.5 (2026-12-24)
+
+Six high, twelve medium and five low findings on de8fe15, each fixed with a test that fails on the
+code before. The "before" values are those of Codex's probes, run again on de8fe15, and of the new tests
+run against it (48 of them failed there: a few on the new API alone, the rest on values); "after" is
+this commit. The test-only findings (M11, Lows 2 to 5) are shown by a mutation of the fixed code that
+the old test let pass and the new one catches.
+
+| # | Finding | Fix | Before → after | Test |
+|---|---|---|---|---|
+| H1 | The run was its files' sizes and footers: two runs differing in one intensity (21 against 22) were one, and either's totals passed for the other's (purity 0.9545 for 1.0) | `run_identity` is an xxh3-128 digest of every byte (`content_digest`) of the peak parts and scan metadata, cached in `.run_identity.json` (written atomically, keyed by each file's name, size and `mtime_ns`, not written if a file changed while hashed) | one identity `4b402a1a…` for both → two; refused | windows `test_two_runs_of_one_size_are_two_runs` |
+| H2 | The totals' key named a curve by its key: saved again under it with other values, the old totals (402,162.7) stood for the new (398,632.9), and the check passed them | `MzAxis.content_digest()` over the curve's levels, m/z, shifts and ambiguous levels, in the key and on `WindowTotals.mz_axis_digest`; the sweep resolves the curve once and records its digest (`SweepSettings._mz_axis_digest`), which `check` compares | same key `fe47c1c9…` → another key; stale totals refused ("another curve") | windows `test_a_curve_saved_again_under_its_key_is_another_curve` |
+| H3 | The total and the share judged acquisition two ways: a point in a gap in the total (0.25 for 1.0), a point stored below the scan's range in the share and not the total (0.333), the total cutting the corrected axis at the stored range (75 for 100) | One rule: acquired is the stored m/z by `Ledger.acquired` (gaps included), transmitted is the corrected m/z in the window, in both; the stored m/z of a corrected one is the curve's correction taken back by four fixed-point steps; an isotope is acquired at a bracket where its channel's m/z is; the coverage subtracts gaps | gap 0.25 → 1.0 (partial, coverage 0.8); below the range 0.333 → unknown (`complete` false); on a 0.003 Th curve total 75 → 100, share 0.25, both layouts | windows `test_the_total_and_the_share_count_one_acquired_set` |
+| H4 | The numerator counted whichever isotope channels the plan reported: 25 at M0 and 75 at M+6 read 0.25 with 5 channels, 1.0 with 7 or 9 | The numerator counts only points matched to channels of the transmitted isotopes with share ≥ ε (a bit mask per point); completeness is judged on that set; other channels are ignored, not refused | 0.25 / 1.0 / 1.0 → 0.25 / 0.25 / 0.25 | windows `test_reporting_channels_do_not_change_the_share` |
+| H5 | Shadows matched each chunk's scans against all its channels: N cells of one m/z, one per scan, cost N² | Each cell's positions are looked for in its own scan by a vectorised binary search (`shadows.shadow_cells`, `_segment_search`), the most intense by `fmax.reduceat`; a chunk holds about 8 position-sized arrays within `kernel_elements` | 9.9 / 39.1 / 155.2 MB at N = 250 / 500 / 1,000 → 1.0 / 2.0 / 4.1 MB | ragged `test_shadows_of_cells_sharing_points_grow_with_the_cells` |
+| H6 | A null MS1 bound beside set ones became NaN in the plan, so its query's MS1 was every scan scan-major and none precursor-major (10 at purity 1.0 against 0 and 0.0) | `_ms1_bounds` fills a null with the row's own interval, refuses one bound without the other and NaN; `QueryPlan.__post_init__` holds both or neither, one value each, no NaN | plan `[0, nan]` → `[0, 5]`; precursor-major 0.0 → 1.0 | queries `test_an_ms1_interval_left_null_is_the_querys_own`, windows `test_an_ms1_interval_left_null_is_the_rows_own_in_either_layout` |
+| M1 | A precursor m/z supplied 0.05 Th from the sequence's moved the envelope, not the channels: the share read 0 | A channel more than the MS1 tolerance (its own, or the level's) from its isotope's envelope m/z makes the share unknown | 0.0 → unknown | windows `test_a_precursor_mz_unlike_the_sequences_is_unknown` |
+| M2 | Brackets: a scan at the next bracket's time, that bracket not acquiring M0, read 0.25 from the bracket of weight 0; a bracket missing M0 left the other to stand in (0.25); a zero-weight partial bracket flagged `partial` | f = (t − t_prev)/(t_next − t_prev); a positive-weight bracket that is unusable makes the share unknown; one-sided only where the run has one bracket; `status`, `weight_next`, `coverage_prev` / `coverage_next`, `complete` on `CoIsolation` and `CO_ISOLATION_TABLE`; `partial` from the brackets used | tied 0.25 → unknown (`weight_next` 1); one flank 0.25 → unknown; zero weight `partial` true → false, `status` `prev` | windows `test_the_brackets_used_are_those_of_positive_weight` |
+| M3 | A NaN beside the window (matched, not transmitted) made the share unknown; a negative point read −0.0714; a NaN in one bracket left the other (0.25) | Points not counted are dropped before any arithmetic; a counted point of non-finite or negative intensity makes its bracket, and the total, unknown | unknown → 1.0; −0.0714 → unknown; 0.25 → unknown | windows `test_an_intensity_that_is_not_a_measurement` |
+| M4 | One query's share built every query's isotopes | The share's channels, cells and pairs are the batch's queries'; the totals' columns are made once (`WindowTotals._columns`); the eligibility and cell code take a batch's channel counts from the offsets, not the plan's whole `counts()` | 0.05 / 4.1 / 40.8 MB at 100 / 10,000 / 100,000 queries → 0.03 / 0.08 / 0.80 MB | windows `test_the_share_costs_its_batch_not_the_plan` |
+| M5 | Point-driven widened every point by the largest tolerance: one 9 Da channel among 0.0001 Da ones made every pair a candidate | `match_group`'s `auto` takes the channel-driven kernel when the channels' own tolerances differ (same rows) | 4.5 / 18.0 / 72.1 MB at 250 / 500 / 1,000 → 0.08 / 0.15 / 0.29 MB | kernel `test_channels_of_tolerances_that_differ_are_matched_channel_driven` |
+| M6 | A cap of 40,000 stored 33,000 as int16 on disk: −32,536 | `ShadowSettings.cap` at most 32,767 (`MAX_CAP`), refused above | −32,536 on disk → refused; 32,767 in memory, on disk and precursor-major | ragged `test_a_shadow_count_past_what_is_stored_is_refused` |
+| M7 | One channel's tolerance given and the rest null came back as none at all; a tolerance without its unit was taken | `_channels_from_table` refuses a kind mixing null and set tolerances, and a tolerance and unit set apart | tolerance None (purity 0.0) → refused | queries `test_tolerances_of_one_kind_are_given_for_every_channel_or_none` |
+| M8 | A NaN m/z broke the channel-driven kernel's sorted search: [100, NaN] matched nothing channel-driven and point 0 point-driven | Both kernels drop non-finite m/z first and map point ids back (`kernel._finite_points`); `_sorted_within_scans` sees NaN as disorder | channel `[]` / point `[5]` → `[5]` / `[5]`, both layouts | kernel `test_a_point_of_no_m_z_is_never_a_match_and_hides_none`, ragged `test_a_point_of_no_m_z_hides_no_match_in_a_sweep` |
+| M9 | The gate's refusal of per-channel tolerances sat in the scan-major map: a window holding no query passed precursor-major | Checked in `_check_gate`, before the layout | precursor-major accepted → refused | ragged `test_a_gate_with_tolerances_per_channel_is_refused_before_either_layout` |
+| M10 | `with_ms1_brackets` took an average's kinds of scan for scans in time (MS1 interval −inf to inf) | `require_scans` first | → refused | windows `test_brackets_of_an_average_are_refused` |
+| M11 | The bucket-weight test's ledger had no point counts, so every eligible count was 0 and the test passed on broken code | The test fills `n_points`, asserts `[4, 4]` eligible pairs and `[135, 163]`, and covers a zero-filling reducer with eligible shadows | mutation (eligible shadows not counted): old test passed, new fails (`[7, 3]` for `[135, 163]`) | ragged `test_shadow_rows_are_counted_when_reduce_buckets_are_sized` |
+| M12 | A channel below its scan's range had a shadow row the cell view had no cell for; a channel at the range's edge was counted over 40 positions with half outside (h 20 of 20, λ 0.69) | No shadow row for a channel its scan did not acquire; each row has `exposed`, the positions acquired (`SWEEP_SHADOW_TABLE`, sweep schemas v11; `Cells.shadow_exposed`, `Dense.shadow_exposed`); h unchanged | shadow rows for channel 5 outside the range → none; exposure recorded | ragged `test_a_shadow_is_of_a_cell_its_scan_acquired`, `test_a_shadows_exposure_is_the_positions_its_scan_acquired` |
+| L1 | Only the levels given in `rules` were stamped: `{"2": "any"}` under MS1 `nearest` (25) and `sum` (100) alike | Every swept level's rule is stamped, the default's too | → `{"1": "nearest", "2": "any"}` / `{"1": "sum", "2": "any"}` | ragged `test_the_rules_stamped_are_every_levels_own` |
+| L2 | The multi-worker shadow tests made one shard and one unit (`[(1, 9)]`, `[[0]]`) | The layout test also runs with Codex's small settings and asserts several parts, shadow runs, shards and units | defaults one shard / one unit → six shards, two units, several parts each path | ragged `test_shadows_are_the_same_in_every_layout_and_worker_count` |
+| L3 | The dense view's shadow intensities and NaN masks were not compared with the cells' | The shadow reducer compares count, intensity (value and NaN mask) and exposure cell by cell | mutation (0 for NaN): old tests passed, new fail | ragged `_ShadowRows` |
+| L4 | `Cells.mz_error_ppm` was not tested: the test worked out its own error | The test reads `mz_error_ppm` against the planted −1 and +7 ppm | mutation (wrong denominator): old test passed, new fails (−10, 70) | ragged `test_every_candidate_of_a_cell_is_kept_with_its_point_id` |
+| L5 | The totals' oracle could not hold gaps, windows of no width or partial windows | `_brute_totals` takes each scan's ranges, counts acquired points only and gives coverage; a new test plants points in and at the edges of a gap, windows of no width on a point and in the gap, and partial windows | mutation (gaps ignored): old tests passed, new fails | windows `test_window_totals_with_gaps_and_windows_of_no_width_are_a_brute_force_sum` |
+
+### Decisions after Codex's second review (2026-12-24)
+
+Taken by the lead session with Codex's findings, for the PI's review:
+
+- **The numerator's isotope set (H4).** The share counts points matched to the channels of the isotopes
+  the window transmits with share ≥ ε (and T > 0), and its completeness is judged on that set. Other
+  channels (more isotopes, M−1) are ignored, not refused, so reporting channels never change it.
+- **One acquisition rule (H3).** Acquired is judged on the stored m/z (`Ledger.acquired`, gaps
+  included), transmitted on the corrected m/z, the same in the total and the share. A required
+  isotope is acquired at a bracket where its channel's theoretical m/z passes `Ledger.acquired`.
+  Departure: the share recovers a point's stored m/z by inverting the curve (to rounding, four
+  fixed-point steps) rather than carrying the stored value through the sweep, so that both sums apply
+  one function of the corrected m/z.
+- **Run identity (H1)** is the xxh3-128 `content_digest` of every peak part and the scan metadata,
+  cached beside the bundle by (name, size, `mtime_ns`). A file rewritten with the same size and
+  modification time would keep the cached identity; that is the cache's limit.
+- **Axis identity (H2)** is a digest of the resolved curve's values, resolved once in `sweep()` and
+  carried on `SweepSettings._mz_axis_digest` (a field set by the sweep, not by callers), which the
+  totals' check compares.
+- **Brackets (M2)**: f as above; unusable positive-weight brackets make the share unknown; one-sided
+  only at the run's ends.
+- **Shadow exposure (M12)**: `exposed` per shadow row (1 under `count="points"`: the channel's own
+  position), the stored value where a row exists and computed for a cell without one; the pilot's h
+  unchanged.
+- **The rule stamp (L1)** names every swept level when any level rule is given; a sweep with no level
+  rules writes no stamp, as before.
+- **Per-channel tolerances (M5)** are matched channel-driven under `auto`.
+
+### Decision: a window acquired in part (2026-12-24, revised after Codex's second review)
 
 The review's fix to finding 5 first made a total null unless its MS1 scan acquired the whole window.
 RF30's MS1 range ends at 1200 Th, and the top window of every cycle at 1200.796, so that rule left
 2,340 of 234,000 windows with no total at either bracket. The rule now is a total over the acquired
-part, with its `coverage` (0.90 for those windows), and a share computed from it is flagged
-`partial`. The share is then an upper bound. A query whose transmitted isotope lies outside the
-acquired part has no cell there and stays unknown, as finding 1 requires. A consumer that wants the
-strict rule filters on `coverage == 1` or `partial`.
+part, with its `coverage` (0.90 for those windows), and a share computed from it (with positive weight)
+is flagged `partial`. Such a share is the share of the acquired part: it says nothing about the part
+not acquired, which may hold anything, so it is no bound on the whole window's share (the earlier
+text called it an upper bound, which Codex's second review showed it is not). A query whose
+transmitted isotope lies outside the acquired part is unknown (`complete` false). A consumer that
+wants the strict rule filters on `coverage == 1` or `partial`.
 
 ## Still to do
 

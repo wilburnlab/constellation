@@ -582,7 +582,8 @@ def _eligible_ranges(plan: QueryPlan, s: Ledger, level: int, queries: np.ndarray
     channels = plan.channels_for_level(level)
     if channels is None or queries.size == 0:
         return
-    queries = queries[channels.counts()[queries] > 0]
+    # The queries' own counts, not the plan's (a batch's cost is its own).
+    queries = queries[channels.offsets[queries + 1] > channels.offsets[queries]]
     index = s.window_index(level)
     fragments = level > 1
     assigned = plan.assigned_scan if fragments else None
@@ -822,7 +823,7 @@ class QueryBatch:
 
     def _acquired_cells(self, level: int, q: np.ndarray, r: np.ndarray):
         channels = self.plan.channels_for_level(level)
-        n = channels.counts()[q]
+        n = channels.offsets[q + 1] - channels.offsets[q]
         channel = ragged_arange(np.zeros(q.size, np.int64), n)
         cq, cr = np.repeat(q, n), np.repeat(r, n)
         keep = self.scans.acquired(cr, channels.mz[channels.offsets[cq] + channel])
@@ -851,9 +852,14 @@ class QueryBatch:
 
     def _with_shadows(self, cells: Cells) -> Cells:
         """``cells`` with their shadows (``sweep.shadows``), where the level has
-        them: each row its cell's chance count, mean hit intensity and hit
-        mask. A cell given shadows with no row has none (0, NaN, 0); with
-        ``cells="matched"`` an unmatched cell was given none (-1, NaN, 0)."""
+        them: each row its cell's chance count, mean hit intensity, hit mask
+        and the positions its scan acquired. A cell given shadows with no
+        row has none (0, NaN, 0, and its exposure); with ``cells="matched"``
+        an unmatched cell was given none (-1, NaN, 0, -1), nor was a cell
+        whose channel its scan did not acquire (a match there is kept as a
+        cell, but no shadow is judged around a channel never measured)."""
+        from constellation.massspec.sweep.shadows import exposure
+
         shadowed = self.settings.shadows_for(cells.level)
         if shadowed is None:
             return cells
@@ -862,10 +868,21 @@ class QueryBatch:
         found = at >= 0
         src = np.maximum(at, 0)
         defined = cells.matched if shadowed.cells == "matched" else np.ones(cells.n, bool)
+        defined = defined & self.scans.acquired(cells.row, cells.mz_theoretical)
         count = np.where(found, sh.count[src] if sh.n else 0, np.where(defined, 0, -1)).astype(np.int64)
         intensity = np.where(found, sh.intensity[src] if sh.n else np.nan, np.nan)
         hits = np.where(found, sh.hits[src] if sh.n else 0, 0).astype(np.int64)
-        return replace(cells, shadow_count=count, shadow_intensity=intensity, shadow_hits=hits)
+        exposed = np.full(cells.n, -1, np.int64)
+        if found.any():
+            exposed[found] = sh.exposed[src[found]]
+        rest = np.flatnonzero(defined & ~found)
+        if rest.size:
+            kind = "fragment_charge" if cells.level > 1 else "precursor_charge"
+            idx = cells.channel_index[rest]
+            exposed[rest] = exposure(self.scans, cells.row[rest], cells.channels.mz[idx],
+                                     getattr(cells.channels, kind)[idx], shadowed)  # fmt: skip
+        return replace(cells, shadow_count=count, shadow_intensity=intensity, shadow_hits=hits,
+                       shadow_exposed=exposed)  # fmt: skip
 
     def _cells(self, level: int, *, fill: bool = True, queries: np.ndarray | None = None) -> Cells:
         channels = self.plan.channels_for_level(level)
@@ -890,7 +907,10 @@ class QueryBatch:
         # both one sequence, and the unmatched cells are merged in by one
         # search (until 2026-11-09 both were re-sorted on four keys, twice).
         sub = self.queries if queries is None else queries
-        width = int(channels.counts().max()) + 1 if channels.n else 1
+        # The batch's own widest query (the plan's, until Codex's second
+        # review of §1.5, cost a pass over the whole plan per call).
+        own = channels.offsets[sub + 1] - channels.offsets[sub] if sub.size else np.zeros(1, np.int64)
+        width = int(own.max()) + 1 if channels.n and own.size else 1
         span = int(order.max()) + 1 if order.size else 1
         fits = float(sub.size + 1) * span * width < 2.0**62
 
@@ -1043,6 +1063,11 @@ class Cells:
     shadow_count: np.ndarray | None = None
     shadow_intensity: np.ndarray | None = None
     shadow_hits: np.ndarray | None = None
+    #: How many of the cell's shadow positions its scan acquired (inside its
+    #: range and not in a gap; -1 for a cell not given shadows): what a
+    #: chance model divides ``shadow_count`` by, which is out of every
+    #: position, the pilot's (Codex's second review of §1.5).
+    shadow_exposed: np.ndarray | None = None
 
     @property
     def n(self) -> int:

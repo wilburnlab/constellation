@@ -157,6 +157,22 @@ class MzAxis:
                 f"at MS{level}. Measure the axis on a run with MS2, or apply it to MS2 only"
             )
 
+    def content_digest(self) -> str:
+        """xxh3-128 of what the correction is made of: every knot's level,
+        m/z and shift (as stored, every byte) and the levels left
+        undetermined. A curve saved again under its key with other values
+        has another digest, which the key (of how it was measured) cannot
+        say (Codex's second review of ladder-evidence §1.5)."""
+        import xxhash
+
+        digest = xxhash.xxh3_128()
+        for name in ("level", "mz", "shift_th"):
+            values = np.ascontiguousarray(self.table.column(name).to_numpy())
+            digest.update(name.encode() + str(values.dtype).encode() + values.tobytes())
+        ambiguous = sorted(int(v) for v in self.parameters.get("ambiguous_levels", ()))
+        digest.update(json.dumps(ambiguous).encode())
+        return digest.hexdigest()
+
     def corrected(self, level: int, mz: np.ndarray) -> np.ndarray:
         """Instrument m/z of this level to what it should have read."""
         mz = np.asarray(mz, dtype=np.float64)
