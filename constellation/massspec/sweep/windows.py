@@ -245,8 +245,15 @@ def with_ms1_brackets(plan, ledger):
         last = np.searchsorted(rt2, hi, side="right") - 1
         has = (first <= last) & (first < rt2.size) & (last >= 0)
         f, la = np.minimum(first, rt2.size - 1), np.maximum(last, 0)
-        ms1_lo = np.where(has & ~np.isnan(prev_rt[f]), np.fmin(have_lo, prev_rt[f]), have_lo)
-        ms1_hi = np.where(has & ~np.isnan(next_rt[la]), np.fmax(have_hi, next_rt[la]), have_hi)
+        # Every bracket's time, at both ends: the first MS2 scan with no MS1
+        # before it has its next one as its earliest bracket, the last with
+        # none after it its previous one (Codex's fourth review of §1.5: a
+        # lone next bracket at 10 s left an interval of [20, 30] as it was,
+        # and the share null). fmin / fmax pass over a missing bracket.
+        earliest = np.fmin(prev_rt[f], next_rt[f])
+        latest = np.fmax(prev_rt[la], next_rt[la])
+        ms1_lo = np.where(has & ~np.isnan(earliest), np.fmin(have_lo, earliest), have_lo)
+        ms1_hi = np.where(has & ~np.isnan(latest), np.fmax(have_hi, latest), have_hi)
     return replace(plan, ms1_rt_lo=ms1_lo, ms1_rt_hi=ms1_hi)
 
 
@@ -295,20 +302,24 @@ _TRANSMISSION_KEY = b"x.massspec.sweep.transmission"
 
 
 def window_totals(bundle, *, isolation=None, mz_axis: str | None = None, store: bool = True,
-                  block_rows: int = 1 << 20) -> WindowTotals:  # fmt: skip
+                  block_rows: int = 1 << 20, recompute: bool = False) -> WindowTotals:  # fmt: skip
     """Every MS2 scan's window total at its bracketing MS1 scans
     (:data:`WINDOW_TOTAL_TABLE`), from the bundle's own store when it has
     them under the same key, else summed and (``store``) kept there.
     ``mz_axis`` is resolved first (``latest`` names the newest curve now),
     and the key takes the curve's values (``MzAxis.content_digest``), so a
     curve saved since, or saved again under its key with other values,
-    makes another key, never the older totals."""
+    makes another key, never the older totals. ``recompute`` sums them
+    though they are kept (for measuring the sum), and keeps nothing."""
     from constellation.core import stages
     from constellation.massspec.bundle import read_bundle_manifest, require_scans
-    from constellation.massspec.sweep.engine import _scan_metadata, run_identity
+    from constellation.massspec.sweep.engine import _scan_metadata, run_identity, verify_run
     from constellation.massspec.sweep.isolation import Isolation
 
-    bundle = Path(bundle)
+    # Absolute, so the file they are kept in is found from a worker or after
+    # a change of directory (Codex's fourth review of §1.5: totals made from
+    # a relative name broke a two-worker sweep run from elsewhere).
+    bundle = Path(os.path.abspath(bundle))
     require_scans(read_bundle_manifest(bundle), bundle, "window totals")
     isolation = isolation or Isolation()
     _check_filter(isolation)
@@ -328,7 +339,9 @@ def window_totals(bundle, *, isolation=None, mz_axis: str | None = None, store: 
     key = _totals_key(source, isolation, axis_key, axis_digest)
     where = bundle / "window_totals" / key
     transmission = isolation.transmission.identity()
-    if stages.is_done(where, key):
+    if recompute:
+        store = False
+    elif stages.is_done(where, key):
         table = pq.read_table(where / "totals.parquet")
         meta = table.schema.metadata or {}
         return _kept(WindowTotals(table, key, source=meta[_SOURCE_KEY].decode(), mz_axis=axis_key,
@@ -336,6 +349,10 @@ def window_totals(bundle, *, isolation=None, mz_axis: str | None = None, store: 
                                   axis=axis), where / "totals.parquet")  # fmt: skip
     ledger = _scan_metadata(bundle, source=source, axis=axis)
     table = _assemble(bundle, ledger, axis, block_rows)
+    # Summed from the run hashed: read again before they are kept or given
+    # (Codex's fourth review of §1.5: peaks replaced between the hash and
+    # the sum were kept under the first run's key, 22 over its 21).
+    verify_run(bundle, source, "its window totals")
     if store and not os.access(bundle, os.W_OK):
         # A bundle one cannot write to: the totals are made and not kept.
         warnings.warn(f"{bundle} is not writable: its window totals are not kept", stacklevel=2)
@@ -504,7 +521,11 @@ class WindowTotals:
     def __getstate__(self) -> dict:
         state = {f: getattr(self, f) for f in ("key", "source", "mz_axis", "transmission", "mz_axis_digest",
                                                  "axis", "path")}  # fmt: skip
-        state["table"] = None if self.path is not None else self.table
+        # Sent by its path while the file is there; whole when it is not
+        # (removed, or the totals moved), so a worker never looks for it.
+        state["table"] = None if self.path is not None and Path(self.path).is_file() else self.table
+        if state["table"] is not None:
+            state["path"] = None
         return state
 
     def __setstate__(self, state: dict) -> None:

@@ -1016,7 +1016,8 @@ own held to the `any` rule (below).
   acquire gets no shadows (as it gets no cell), each cell's positions are looked for in its own scan
   only, and each row says how many of its positions the scan acquired (`exposed`, sweep schemas v11;
   1 under `count="points"`), and since its third review how many of its hits are among them
-  (`exposed_hits`, sweep schemas v12), so a chance rate is `exposed_hits / exposed`, at most 1, and
+  (`exposed_hits`, sweep schemas v12; under `count="points"` the one position's occupancy, 0 or 1,
+  since the fourth), so a chance rate is `exposed_hits / exposed`, at most 1, and
   there is none where `exposed` is 0. The count h is unchanged (the pilot's, for parity: it counts a
   hit whose position's centre the scan did not acquire, so h / exposed can pass 1). None
   asked matches nothing for them and gives the same matches. MS1 shadows are refused precursor-major,
@@ -1042,9 +1043,9 @@ own held to the `any` rule (below).
   m/z (inside a range, not in a gap between ranges: `Ledger.acquired`) and the window transmits it, the
   rule the share and the shadows' exposure apply too; a total with a counted point of no measured
   intensity (NaN, or negative) is null. The totals carry the run (`engine.run_identity`, also
-  `Ledger.source`: an xxh3-128 digest of every byte of the peak parts and the scan metadata, hashed
-  once per sweep and kept only by the process that hashed it, while every file's device, inode, size,
-  modification and change times are unchanged; see the third review's decisions), the resolved curve's
+  `Ledger.source`: an xxh3-128 digest of every byte of the peak parts and the scan metadata, read
+  once per sweep in its parent and again before it returns, and by window totals again before they
+  are kept, never reused between operations; see the fourth review's decisions), the resolved curve's
   key and a digest of its values (`MzAxis.content_digest`, also in the key, so a curve saved again
   under its key makes another key), and the filter; `co_isolation` refuses totals of another run,
   curve or filter. They were first a sweep of one MS1
@@ -1308,6 +1309,63 @@ Taken by the fork that fixed the review, for the PI:
   on 10 cores) while this was fixed, and times measured so would mean nothing; the script is in place
   to rerun it. The second review's H5 bounds hold; the assigned-scan path (H14) is new and measured
   only synthetically.
+
+### Codex's fourth review of §1.5 (2026-12-25)
+
+Three high, eight medium and three low findings on 5f2948d (`r15d.out.md`), verdict "request
+changes": two ways to join one run's window totals to another's points, a quadratic temporary in the
+shadow search, a worker-only crash, a one-sided bracket regression, and smaller numeric holes. Every
+one is fixed; each has a test in `tests/test_massspec_sweep_review4.py`, from Codex's own probe, that
+fails on 5f2948d and passes here (21 of its 22 fail there; the 22nd, L21's float64 ledger, is the
+control). The ragged oracle's `count="points"` case changed with M20 and fails on 5f2948d too.
+
+| # | Finding | Fix | Before → after | Test |
+|---|---|---|---|---|
+| H15 | Peak parts rewritten through a writable memory mapping keep every stat field, so the process's cache of identities gave the new points the old identity and the old totals: 21 over 22 with one or two workers | No identity is kept between operations: `run_identity` reads the files at every call; a sweep reads them once in its parent (its workers get the identity) and again before it returns (`verify_run`), window totals before they are kept or given | 0.955 → the old totals refused, new ones 1 | `test_h15_points_rewritten_through_a_memory_mapping_are_another_run` |
+| H16 | Points replaced between the hash and the sum were kept under the first run's key (22 over its 21, found again after it was put back); replaced after the parent hashed and before workers read, a sweep returned the new points under the old identity | `window_totals` reads the files again after summing, before storing or returning; `sweep` reads them again after its workers, refuses on a change and removes its own directory; `file_digests` refuses a file whose stat changed while it was read | 22/21 kept → refused, nothing kept; 22/21 returned → refused (1 and 2 workers) | `test_h16_totals_of_points_replaced_…`, `test_h16_a_sweep_whose_points_were_replaced_…` |
+| H17 | Each hit position's points were gathered on their own: N channels sharing one position in a scan of N points gathered N² (5.3 / 18.7 / 69.3 MB at N = 500 / 1,000 / 2,000) | `shadows._interval_max`: each distinct point interval once, gathered `INTERVAL_POINTS` (2²⁰) at a time | 69.3 MB → linear (peak(2,000) < 6 × peak(500)) | `test_h17_crowded_shadow_positions_…`, `test_h17_the_interval_maximum_is_a_brute_force_…` |
+| M17 | Totals made from a relative bundle name kept a relative path; a two-worker sweep run from another directory failed to unpickle them (`BrokenProcessPool`) | The bundle path is made absolute; totals whose file has gone travel whole | crash → 1 | `test_m17_totals_made_from_a_relative_name_…` |
+| M18 | An MS2 scan with no MS1 before it and one after at 10 s left an MS1 interval of [20, 30] as it was, and the share null | The interval is the union with both brackets' times at both ends (`fmin` / `fmax` over each end's two brackets) | [20, 30], null → [10, 30], 1 | `test_m18_a_lone_next_bracket_…`, `test_m18_a_lone_previous_bracket_…` |
+| M19 | A null MS1 bound beside a NaN ordinary bound was filled with the raw NaN and refused when another row gave its MS1 bounds | The row's own bound is canonicalised (NaN → ±inf) before it fills a null | refused → [−inf, inf] | `test_m19_a_null_ms1_bound_beside_a_nan_own_bound_…` |
+| M20 | Under `count="points"`, three points near the ion gave `exposed_hits` 3 over `exposed` 1 | `exposed_hits` is the position's occupancy, 1 where it holds any point; `count` keeps the bench's multiplicity | 3/1 → 1/1 (count 3 kept) | `test_m20_the_bench_count_keeps_its_multiplicity_…`, ragged `_brute_shadows` |
+| M21 | The forced point kernel's channel-driven fallback (over 16 tolerances) dropped the caller's budget: 640,000 cells against 4,000 | `match_by_point` takes `max_elements` and passes it on | 640,000 → 3,200 cells a chunk | `test_m21_the_point_kernel_passes_its_budget_…` |
+| M22 | `exposure` diffed the whole ledger's gap offsets before indexing: 8 MB for one cell of a million-scan ledger | Gap counts of the rows asked only | 8.0 MB → 12 kB | `test_m22_exposure_reads_the_gap_counts_…` |
+| M23 | A one-knot curve of NaN (or inf) shift made every corrected point and bound NaN: 0 of 0, coverage 1, complete | `Ledger.on_axis` refuses a knot of non-finite m/z or shift, and a non-finite slope | silent zero → refused (totals and sweep) | `test_m23_a_curve_with_a_non_finite_knot_…` |
+| M24 | A cold precursor-major sweep read the bundle's files once for the run identity and once more for the layout key | `precursor_major.file_digests` reads them once for both (`layout_key(digests=)`, `find_precursor_major(digests=)`); the only other read is the check after the sweep | 3 + 3 (+ 0 check) → 3 + 3 check | `test_m24_a_precursor_major_sweep_reads_its_files_…` |
+| L21 | `Ledger.on_axis` kept a caller's dtype: a float32 bound lay below its own corrected point, an integer one lost its fraction | Bounds and gaps are corrected in float64 | 464 / excluded → 464.997, included | `test_l21_a_ledger_on_an_axis_…` |
+| L22 | The bench's `windows` timed a read of kept totals as a sum, and its shadow exposure summed hit rows only | `window_totals(recompute=True)` and `--recompute`; the line says `cached`; the field is `shadow_exposed_hit_rows`, documented as no rate's denominator | — | `test_l22_the_bench_says_whether_its_totals_…` |
+| L23 | A fractional shadow shift was truncated, (4.9,) to (4,) | Refused, as a bool is | silent → refused | `test_l23_a_fractional_shadow_shift_…` |
+
+### Decisions after Codex's fourth review (2026-12-25)
+
+Taken by the fork that fixed the review, for the PI:
+
+- **No run identity is reused between operations (H15, H16; supersedes the third review's in-process
+  reuse).** Every check on a file's stat (device, inode, size, modification and change times) passed
+  a rewrite through a writable memory mapping, so none says a file's bytes are the ones read. A sweep
+  reads the bundle's peak parts and scan metadata twice: once in its parent for the identity (and the
+  precursor-major layout's key, from the same read), and once after its workers, to refuse a result
+  whose points were replaced meanwhile; window totals read them once more after summing, before they
+  are kept. A read also refuses a file whose stat changed while it was read. **Cost:** one read of
+  RF30's 4.5 GB of peaks (49 files) took 2.7 s from the page cache and 12–19 s cold under load 6 on
+  this machine (2026-12-25), so a sweep pays one more of them than before; a scoring sweep of RF30
+  takes minutes. Not done: an immutable bundle generation or a reader-writer lock, which would let the
+  second read go; a bundle being rewritten during a sweep is refused, not waited for. An ABA rewrite
+  (B written and A put back between the two reads) still passes, and would give A's result.
+- **Points mode's occupancy (M20).** `count` stays the bench's h (points near the ion, capped) for
+  parity; `exposed_hits` is the one position's occupancy, 0 or 1, so `exposed_hits / exposed` is a
+  rate in either mode. 0 over 0 stays unknown.
+- **The shadow gather (H17)** deduplicates identical point intervals and bounds the points gathered
+  at a time; distinct overlapping intervals are still gathered each (time proportional to their
+  points, memory bounded by `INTERVAL_POINTS`). A range-maximum structure over each scan would make
+  the time linear too, at log(points) times the block's memory; not needed at real densities.
+- **Curves (M23)** must have finite knots; an undetermined branch (no knots) keeps the documented
+  identity correction. Codex's note that a steep slope on the MS2 branch refuses MS1 totals is kept:
+  a curve is refused whole where any branch a ledger corrects is not monotone.
+- **Schema changes:** none. `exposed_hits` keeps its type (int16) and changes value under
+  `count="points"` only; `window_totals` gains `recompute=`; `run_identity` gains `digests=` and
+  returns the same digest for the same bytes; `verify_run` and `precursor_major.file_digests` are new;
+  `layout_key` / `find_precursor_major` take `digests=`; `match_by_point` takes `max_elements=`.
 
 ## Still to do
 

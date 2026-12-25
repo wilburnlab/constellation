@@ -79,6 +79,7 @@ __all__ = [
     "PrecursorMajorWriter",
     "build_precursor_major",
     "finish_precursor_major",
+    "file_digests",
     "find_precursor_major",
     "layout_key",
 ]
@@ -333,18 +334,48 @@ def _content_digest(path: Path) -> str:
 content_digest = _content_digest
 
 
-def layout_key(bundle: Path | str) -> str:
+def file_digests(bundle: Path | str) -> list[tuple[Path, str]]:
+    """Each peak part's and the scan metadata's content digest
+    (:func:`content_digest`), in that order: what a bundle's run identity
+    (``sweep.engine.run_identity``) and its precursor-major layout key
+    (:func:`layout_key`) are both made from, so one operation reads the
+    files once for both (until Codex's fourth review of §1.5 a sweep read
+    them once for each). Every file's stat is taken before and after the
+    whole is read, and a file that changed meanwhile (its size, its times,
+    or the file itself replaced) is refused: the digests would be of no one
+    state of the bundle."""
+    bundle = Path(bundle)
+    files = [*peak_paths(bundle), bundle / "scan_metadata.parquet"]
+    before = _stat_stamp(files)
+    out = [(f, _content_digest(f)) for f in files]
+    if _stat_stamp([*peak_paths(bundle), bundle / "scan_metadata.parquet"]) != before:
+        raise ValueError(f"{bundle}: its peak parts or scan metadata changed while they were read")
+    return out
+
+
+def _stat_stamp(files) -> tuple:
+    out = []
+    for f in files:
+        st = os.stat(f)
+        out.append((str(f), st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns))
+    return tuple(out)
+
+
+def layout_key(bundle: Path | str, *, digests: list[tuple[Path, str]] | None = None) -> str:
     """The stage key of a bundle's precursor-major layout: the layout
     version and a digest of every byte of each peak part and of the scan
     metadata. Until 2026-11-09 each file's size and Parquet footer stood in
     for its bytes, and two intensities swapped inside a page kept both, so
     an obsolete layout passed as current (review by Codex). About a second
-    for 2 GB of peaks, paid once by a sweep's parent and once by a build."""
+    for 2 GB of peaks, paid once by a sweep's parent and once by a build.
+    ``digests`` (:func:`file_digests`) are the bundle's own, read already."""
     bundle = Path(bundle)
-    parts = [[p.name, _content_digest(p)] for p in peak_paths(bundle)]
-    return stages.stage_key(
-        layout=LAYOUT_VERSION, peaks=parts, scan_metadata=_content_digest(bundle / "scan_metadata.parquet")
-    )
+    if digests is None:
+        digests = file_digests(bundle)
+    parts = [[f.name, d] for f, d in digests[:-1]]
+    if digests[-1][0].name != "scan_metadata.parquet":
+        raise ValueError("a bundle's file digests end with its scan metadata's")
+    return stages.stage_key(layout=LAYOUT_VERSION, peaks=parts, scan_metadata=digests[-1][1])
 
 
 def finish_precursor_major(bundle: Path | str, counts: Iterable[pa.Table]) -> Path:
@@ -421,15 +452,17 @@ class PrecursorMajor:
         return pq.read_table(self.root / SCANS_FILENAME)
 
 
-def find_precursor_major(bundle: Path | str) -> PrecursorMajor | None:
+def find_precursor_major(bundle: Path | str, *, digests: list[tuple[Path, str]] | None = None
+                         ) -> PrecursorMajor | None:  # fmt: skip
     """The bundle's precursor-major layout if it is finished and still the
-    peak list's (its key holds); None otherwise."""
+    peak list's (its key holds); None otherwise. ``digests``: the bundle's
+    files read already (:func:`file_digests`)."""
     bundle = Path(bundle)
     root = bundle / PRECURSOR_MAJOR_DIR
     if not (root / MANIFEST_FILENAME).exists():
         return None
     try:
-        key = layout_key(bundle)
+        key = layout_key(bundle, digests=digests)
     except (OSError, ValueError):
         return None
     if not stages.is_done(root, key):

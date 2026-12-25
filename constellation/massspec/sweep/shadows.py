@@ -119,6 +119,13 @@ class ShadowSettings:
             raise ValueError(f"shadow count must be 'positions' or 'points', got {self.count!r}")
         if self.cells not in ("matched", "eligible"):
             raise ValueError(f"shadow cells must be 'matched' or 'eligible', got {self.cells!r}")
+        # Whole steps (a fractional one was truncated: (4.9,) became (4,), a
+        # position 0.9 periods from the one asked; Codex's fourth review of
+        # §1.5).
+        for k in self.shifts:
+            if isinstance(k, (bool, np.bool_)) or not isinstance(k, (int, np.integer, float, np.floating)) \
+                    or not np.isfinite(k) or float(k) != int(k):  # fmt: skip
+                raise ValueError(f"shadow shifts are whole lattice steps, not {k!r}")
         shifts = tuple(int(k) for k in self.shifts)
         if not shifts or 0 in shifts or len(set(shifts)) != len(shifts) or len(shifts) > 63:
             raise ValueError("shadow shifts must be 1 to 63 distinct steps, none of them 0")
@@ -171,9 +178,10 @@ class Shadows:
     intensity: np.ndarray  # float64; NaN counted as points
     hits: np.ndarray  # int64 bit mask over the shifts
     exposed: np.ndarray  # int64, the cell's positions its scan acquired
-    #: int64: the positions hit among those acquired (``count`` under
-    #: ``points``, where the one position is the acquired channel's own):
-    #: what a chance rate puts over ``exposed``.
+    #: int64: the positions hit among those acquired (under ``points``, 1
+    #: where the one position, the acquired channel's own, holds any point,
+    #: whatever ``count`` is: Codex's fourth review of §1.5): what a chance
+    #: rate puts over ``exposed``, so it is at most 1.
     exposed_hits: np.ndarray
 
     @property
@@ -261,7 +269,9 @@ def exposure(ledger, rows: np.ndarray, channel_mz: np.ndarray, channel_charge: n
     if ledger is None:
         count = np.full(n, k, np.int64)
         return (count, np.full(n, full, np.int64)) if mask else count
-    gaps = (np.diff(ledger.gap_offsets)[rows] if ledger.gap_offsets is not None and n
+    # The asked rows' gap counts alone (a diff over the whole ledger was 8 MB
+    # for one cell of a million-scan run; Codex's fourth review of §1.5).
+    gaps = (ledger.gap_offsets[rows + 1] - ledger.gap_offsets[rows] if ledger.gap_offsets is not None and n
             else np.zeros(n, np.int64))  # fmt: skip
     per_cell = k * (1 + gaps)
     ends = np.cumsum(per_cell)
@@ -337,13 +347,7 @@ def shadow_cells(
                 np.zeros(cell.size, np.int64))  # fmt: skip
     top = np.zeros(q.size)
     at = np.flatnonzero(hit)
-    # The most intense point of each hit position: fmax over its points,
-    # gathered (until Codex's third review of §1.5 the block's intensities
-    # were copied whole, padded, for every chunk).
-    from constellation.massspec.sweep.schedule import ragged_arange
-
-    gathered = np.asarray(points_intensity, np.float64)[ragged_arange(a[at], n[at])]
-    top[at] = np.fmax.reduceat(gathered, np.r_[0, np.cumsum(n[at])[:-1]])
+    top[at] = _interval_max(points_intensity, a[at], b[at])
     hit2, top2 = hit.reshape(n_cells, k), top.reshape(n_cells, k)
     count = hit2.sum(axis=1).astype(np.int64)
     cell = np.flatnonzero(count > 0)
@@ -351,6 +355,43 @@ def shadow_cells(
     intensity = np.where(hit2[cell], top2[cell], 0.0).sum(axis=1) / count
     hits = (hit2[cell].astype(np.int64) << np.arange(k, dtype=np.int64)[None, :]).sum(axis=1)
     return cell, count, intensity, hits
+
+
+#: The most points :func:`_interval_max` gathers at once.
+INTERVAL_POINTS = 1 << 20
+
+
+def _interval_max(intensity: np.ndarray, start: np.ndarray, stop: np.ndarray, *,
+                  budget: int = INTERVAL_POINTS) -> np.ndarray:  # fmt: skip
+    """``fmax`` of ``intensity[start:stop]`` for each (nonempty) interval:
+    each distinct interval once, and their points gathered a bounded batch
+    at a time. Until Codex's fourth review of §1.5 every position's points
+    were gathered together, and N channels sharing one m/z in a scan of N
+    points within the tolerance of their one hit position gathered N²
+    (69 MB at N = 2,000, for N rows of output)."""
+    from constellation.massspec.sweep.schedule import order_by, ragged_arange
+
+    start, stop = np.asarray(start, np.int64), np.asarray(stop, np.int64)
+    if start.size == 0:
+        return np.empty(0, np.float64)
+    by = order_by(start, stop)
+    s, e = start[by], stop[by]
+    new = np.r_[True, (s[1:] != s[:-1]) | (e[1:] != e[:-1])]
+    first = np.flatnonzero(new)
+    which = np.empty(start.size, np.int64)
+    which[by] = np.cumsum(new) - 1
+    us, un = s[first], e[first] - s[first]
+    values = np.asarray(intensity, np.float64)
+    tops = np.empty(us.size, np.float64)
+    ends = np.cumsum(un)
+    i = 0
+    while i < us.size:
+        done = int(ends[i - 1]) if i else 0
+        j = max(int(np.searchsorted(ends, done + budget, side="right")), i + 1)
+        gathered = values[ragged_arange(us[i:j], un[i:j])]
+        tops[i:j] = np.fmax.reduceat(gathered, np.r_[0, np.cumsum(un[i:j])[:-1]])
+        i = j
+    return tops[which]
 
 
 def _segment_search(values: np.ndarray, start: np.ndarray, end: np.ndarray, target: np.ndarray, *,

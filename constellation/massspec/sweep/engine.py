@@ -24,7 +24,6 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import shutil
 import tempfile
 import uuid
@@ -509,17 +508,16 @@ def _scan_metadata(bundle: Path, window: tuple[int, int] | None = None, *, sourc
 RUN_IDENTITY_FILE = ".run_identity.json"
 
 
-def run_identity(bundle: Path) -> str:
+def run_identity(bundle: Path, *, digests: list | None = None) -> str:
     """The run a bundle's scans are of (``Ledger.source``): an xxh3-128
-    digest over the content digests (``precursor_major.content_digest``,
-    every byte) of its peak parts and scan metadata, so two bundles are one
-    run only when their points and scans are. A sweep asks once, in its
-    parent, and hands its workers the identity. Hashed afresh unless this
-    process hashed the same files before with every one's device, inode,
-    size, modification and change time (``st_ctime_ns``, which setting a
-    file's times back does not restore) unchanged before and after it read
-    them (:data:`_IDENTITIES`); nothing is kept on disk. On RF30 (4.5 GB of
-    peaks) a hash is 4 to 20 s by the machine's load.
+    digest over the content digests (``precursor_major.file_digests``, every
+    byte) of its peak parts and scan metadata, so two bundles are one run
+    only when their points and scans are. Read afresh at every call (or
+    from ``digests``, the bundle's files read already by the caller): a
+    sweep asks once, in its parent, hands its workers the identity, and
+    reads the files again before it returns (:func:`verify_run`), as window
+    totals do before they are kept. On RF30 (4.5 GB of peaks) a read is 4
+    to 20 s by the machine's load.
 
     Until Codex's second review of §1.5 it digested the peak parts' names
     and sizes only: two peak lists of equal size and scan metadata,
@@ -527,39 +525,36 @@ def run_identity(bundle: Path) -> str:
     window totals gave the other a share of 0.955 where its own gave 1.
     Until its third review the digest was kept in ``.run_identity.json``
     and read again while each file's name, size and modification time were
-    unchanged: points replaced by others of the same size, their times set
-    back, kept the old identity and took the old run's totals (22/21 =
-    1.048 unclipped), and a bundle one could not write to was hashed again
-    by every shard."""
+    unchanged. Until its fourth review the process kept the identities it
+    had hashed while every file's device, inode, size and times were
+    unchanged, and a file written through a writable memory mapping keeps
+    all of those: its old identity was taken for its new points, and the
+    old run's totals with them (21 over 22, a share of 0.955 where its own
+    gave 1). No stat says that a file's bytes are the ones read, so none is
+    trusted to."""
     import xxhash
 
-    from constellation.massspec.precursor_major import content_digest
+    from constellation.massspec.precursor_major import file_digests
 
     bundle = Path(bundle)
-    files = [*peak_paths(bundle), bundle / "scan_metadata.parquet"]
-    stamp = _stamp(files)
-    if stamp in _IDENTITIES:
-        return _IDENTITIES[stamp]
-    described = json.dumps({"files": [[f.relative_to(bundle).as_posix(), content_digest(f)] for f in files]})
-    identity = xxhash.xxh3_128_hexdigest(described.encode())
-    if _stamp(files) == stamp:
-        while len(_IDENTITIES) >= _KEPT_IDENTITIES:
-            _IDENTITIES.pop(next(iter(_IDENTITIES)))
-        _IDENTITIES[stamp] = identity
-    return identity
+    if digests is None:
+        digests = file_digests(bundle)
+    described = json.dumps({"files": [[f.relative_to(bundle).as_posix(), d] for f, d in digests]})
+    return xxhash.xxh3_128_hexdigest(described.encode())
 
 
-#: The identities this process has hashed, by :func:`_stamp` of their files.
-_IDENTITIES: dict[tuple, str] = {}
-_KEPT_IDENTITIES = 16
-
-
-def _stamp(files) -> tuple:
-    out = []
-    for f in files:
-        st = os.stat(f)
-        out.append((str(f), st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns))
-    return tuple(out)
+def verify_run(bundle: Path, identity: str, what: str) -> None:
+    """Refuse a bundle whose files are no longer the run ``identity`` was
+    read from: what was made from them (``what``) mixes two states of it.
+    Codex's fourth review of §1.5 replaced the peak parts after a sweep's
+    parent had hashed them and before its workers read them, and after
+    window totals had been hashed and before they were summed: each result
+    named one run and held another's points (22 over 21), and the totals
+    were kept under the first run's key, where a later sweep of it found
+    them."""
+    if run_identity(bundle) != identity:
+        raise ValueError(f"{bundle}: its peak parts or scan metadata changed during {what}, so it would hold one "
+                         f"run's points under another's identity: run it again on a bundle no one is writing")  # fmt: skip
 
 
 def _parent_rows(scan: np.ndarray, level: np.ndarray, recorded, cv) -> np.ndarray:
@@ -1087,7 +1082,11 @@ def _exposed_hits(shadowed: ShadowSettings, count: np.ndarray, hits: np.ndarray,
     or under ``points`` (one position, the channel's own) the count where it
     was acquired."""
     if shadowed.count == "points":
-        return np.where(acquired & 1, count, 0).astype(np.int64)
+        # One position, hit or not: the occupancy is 1 where it holds any
+        # point, whatever the count (the bench's h, kept in ``count``). The
+        # count was put over an exposure of 1 until Codex's fourth review of
+        # §1.5, a "rate" of 3 for three points near the ion.
+        return np.where((acquired & 1) & (count > 0), 1, 0).astype(np.int64)
     both = np.ascontiguousarray(hits & acquired, np.int64)
     if hasattr(np, "bitwise_count"):  # numpy 2
         return np.bitwise_count(both).astype(np.int64)
@@ -1328,15 +1327,32 @@ def sweep(
         settings = replace(settings, mz_axis=axis.key, _mz_axis_digest=axis.content_digest(), _mz_axis_curve=axis)
     elif settings.mz_axis is None:
         settings = replace(settings, _mz_axis_digest=None, _mz_axis_curve=None)
-    # The run, hashed once here for every reader (none for a table of points).
-    settings = replace(settings, _run=None if isinstance(source, pa.Table) else run_identity(Path(source)))
+    # The run, read once here for every reader (none for a table of points),
+    # its files' digests also the precursor-major layout's key (Codex's
+    # fourth review of §1.5: they were read once for each).
+    digests = None
+    if not isinstance(source, pa.Table):
+        from constellation.massspec.precursor_major import file_digests
+
+        digests = file_digests(Path(source))
+    settings = replace(settings, _run=None if digests is None else run_identity(Path(source), digests=digests))
     if layout == "precursor_major":
         from constellation.massspec.sweep.precursor_major import sweep_precursor_major
 
         result = sweep_precursor_major(source, plan, settings, reducers, workers, work_dir, progress, window,
-                                       spill_dir=spill_dir)  # fmt: skip
+                                       spill_dir=spill_dir, digests=digests)  # fmt: skip
     else:
         result = _sweep(source, plan, settings, reducers, workers, work_dir, progress, window, spill_dir=spill_dir)
+    if settings._run is not None:
+        # The points read are the run named: read again, after the workers
+        # (Codex's fourth review of §1.5: points replaced after the parent
+        # read them gave a result naming one run and holding another's).
+        try:
+            verify_run(Path(source), settings._run, "the sweep")
+        except BaseException:
+            if result.work is not None:
+                shutil.rmtree(result.work, ignore_errors=True)
+            raise
     stamp = {}
     if window is not None:
         stamp[b"x.massspec.sweep.scan_range"] = f"{window[0]},{window[1] - 1}".encode()
