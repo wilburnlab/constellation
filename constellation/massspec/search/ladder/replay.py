@@ -116,7 +116,9 @@ def pilot_rows(pairs: pa.Table, ions: pa.Table) -> PilotRows:
 
 def replay_pilot(pairs: pa.Table, ions: pa.Table, parameters: ParameterSet) -> np.ndarray:
     """E of every row of ``pairs`` (module docstring), in ``pairs`` order:
-    the prototype's arithmetic, step for step, with the ported model."""
+    the prototype's arithmetic, step for step, with the ported model. A pair
+    of a mode and fold the fit skipped (``meta["skipped"]``) has E = 0, as
+    in the prototype."""
     if parameters.objective != "parity":
         raise ValueError("the pilot's rows are replayed with parameters fitted under the parity objective")
     W = parameters.window_ppm
@@ -124,7 +126,12 @@ def replay_pilot(pairs: pa.Table, ions: pa.Table, parameters: ParameterSet) -> n
     matched = np.abs(rows.e) <= W
     llr = np.zeros(ions.num_rows)
     mode, fold = rows.mode[rows.g], rows.fold[rows.g]
+    # A mode and fold the fit skipped is unscored, E = 0 as in the
+    # prototype; any other missing parameters are an error.
+    skipped = {(str(m), int(f)) for m, f, *_ in parameters.meta.get("skipped", [])}
     for m, f in sorted({(str(a), int(b)) for a, b in zip(mode, fold, strict=True)}):
+        if (m, f) in skipped:
+            continue
         at = np.flatnonzero((mode == m) & (fold == f))
         _, prm = parameters.resolve(m, f)
         llr[at] = ion_llr(prm, cls=rows.cls[at], g_bin=rows.gb[at], matched=matched[at], error=rows.e[at],

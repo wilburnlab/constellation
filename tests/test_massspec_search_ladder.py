@@ -652,3 +652,25 @@ def test_ion_rows_fit_and_score_end_to_end(tmp_path):
         assert {e["mu_source"] for e in ev} == {"fitted"}
         best = {t: max(e["evidence"] for e in ev if e["target_id"] == t) for t in (1, 2)}
         assert best[1] > best[2] + 3
+
+
+def test_ion_rows_stream_from_a_sweep_on_disk(tmp_path, monkeypatch):
+    """Codex's review of PR B, H7: on disk, ``ladder_ion_rows`` writes the
+    sweep's parts one by one and never reads its whole output into memory
+    (``SweepResult.table``); the rows and the stamp are the in-memory run's."""
+    from constellation.massspec.search.ladder.scorer import ladder_ion_rows
+    from constellation.massspec.sweep.engine import SweepResult
+
+    scans, pmz = _run(np.random.default_rng(20), planted_ppm=4.0, skip=())
+    b = _bundle(tmp_path / "b", scans, name="run0")
+    mem = pa.parquet.read_table(ladder_ion_rows(b, _targets(pmz), tmp_path / "mem", layout="scan_major"))
+
+    def whole(self, name):
+        raise AssertionError("the whole sweep output was read into memory")
+
+    monkeypatch.setattr(SweepResult, "table", whole)
+    disk = pa.parquet.read_table(ladder_ion_rows(b, _targets(pmz), tmp_path / "disk", layout="scan_major", workers=2,
+                                                 work_dir=tmp_path / "work"))  # fmt: skip
+    keys = [(c, "ascending") for c in ("acquisition_id", "query", "scan", "channel", "point_index")]
+    assert disk.sort_by(keys).equals(mem.sort_by(keys))
+    assert disk.schema.metadata[b"x.massspec.ladder.key"] == mem.schema.metadata[b"x.massspec.ladder.key"]

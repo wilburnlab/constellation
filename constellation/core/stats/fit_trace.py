@@ -53,7 +53,9 @@ register_schema("FitTraceTable", FIT_TRACE_TABLE)
 
 
 def _arr(value) -> np.ndarray:
-    return np.atleast_1d(np.asarray(value, np.float64))
+    """A parameter's values, flattened in C order (a [k, n] array is
+    recorded as k·n indices)."""
+    return np.asarray(value, np.float64).reshape(-1)
 
 
 @dataclass
@@ -72,11 +74,16 @@ class FitTrace:
         c["iteration"] += [int(iteration)] * n
         c["parameter"] += [parameter] * n
         c["index"] += list(range(n))
-        c["value"] += [None if not np.isfinite(v) and np.isnan(v) else float(v) for v in values]
+        c["value"] += [None if np.isnan(v) else float(v) for v in values]
         for name in ("objective", "max_rel_change", "residual", "bracket", "pinned", "converged", "stop_reason"):
             v = scalars.get(name)
             if isinstance(v, np.ndarray):
-                c[name] += [None if (isinstance(x, float) and np.isnan(x)) else x.item() for x in v]
+                v = v.reshape(-1)
+                if v.size == 1:
+                    v = np.broadcast_to(v, (n,))
+                elif v.size != n:
+                    raise ValueError(f"{name} has {v.size} values for {n} recorded values")
+                c[name] += [None if (isinstance(x, float) and np.isnan(x)) else x for x in v.tolist()]
             else:
                 c[name] += [v] * n
 
@@ -98,9 +105,10 @@ class FitTrace:
         pinned (within one bracket width of ``lower`` or ``upper``)."""
         value = _arr(value)
         bracket = np.broadcast_to(_arr(bracket), value.shape).astype(np.float64)
+        residual = np.broadcast_to(_arr(residual), value.shape).astype(np.float64)
         pinned = (value - lower <= bracket) | (upper - value <= bracket)
-        self._add(stage, group, iteration, parameter, value, residual=_arr(residual).astype(np.float64),
-                  bracket=bracket, pinned=pinned)  # fmt: skip
+        self._add(stage, group, iteration, parameter, value, residual=residual, bracket=bracket,
+                  pinned=pinned)  # fmt: skip
 
     def end(self, stage: str, group: str, iteration: int, *, converged: bool, stop_reason: str) -> None:
         self._add(stage, group, iteration, "end", _arr(np.nan), converged=bool(converged), stop_reason=stop_reason)
@@ -120,7 +128,10 @@ def trace_key(table: pa.Table) -> str:
     for f in FIT_TRACE_TABLE:
         col = t.column(f.name)
         if pa.types.is_string(f.type):
-            digest.update("\x1f".join("\x00" if v is None else v for v in col.to_pylist()).encode())
+            # Length-framed: ("a", "bc") and ("ab", "c") differ; null is −1.
+            for v in col.to_pylist():
+                b = b"" if v is None else v.encode()
+                digest.update((-1 if v is None else len(b)).to_bytes(8, "little", signed=True) + b)
         else:
             values = col.to_numpy(zero_copy_only=False)
             mask = col.is_null().to_numpy(zero_copy_only=False)
