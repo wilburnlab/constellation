@@ -227,7 +227,8 @@ def eligible_pairs(
     unbounded window (and every scan when not ``gate``) holds every query.
     With ``assigned_scan`` (fragments), a query with one has that scan's
     row or none: ``scan_rows`` gives each query's assigned scan as a
-    ledger row (-1 where it has none or it is not in the ledger).
+    ledger row (-1 where it has none or it is not in the ledger), as an
+    array over the plan's queries or a function of queries.
     Vectorized: no work per window or per query in Python."""
     from constellation.massspec.sweep.isolation import window_pairs
 
@@ -264,7 +265,7 @@ def eligible_pairs(
     if assigned_scan is not None and scan_rows is not None:
         fixed = np.flatnonzero(assigned_scan[pair_q] >= 0)
         if fixed.size:
-            row = scan_rows[pair_q[fixed]]
+            row = scan_rows(pair_q[fixed]) if callable(scan_rows) else scan_rows[pair_q[fixed]]
             at = np.where(row >= 0, index.position[np.maximum(row, 0)], -1)
             ok = (at >= 0) & (index.window[np.maximum(at, 0)] == pair_w[fixed]) & (start[fixed] <= at) & (at < stop[fixed])
             start[fixed] = np.maximum(at, 0)

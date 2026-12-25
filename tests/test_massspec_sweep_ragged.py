@@ -249,7 +249,7 @@ def _shadow_bundle(tmp_path: Path, plan, seed: int = 0, ms2_lower: float = 100.0
 _SHADOW_CELLS = pa.schema([("query", pa.int64()), ("scan", pa.int64()), ("channel", pa.int64()),
                            ("mz", pa.float64()), ("charge", pa.int64()), ("matched", pa.bool_()),
                            ("count", pa.int64()), ("intensity", pa.float64()), ("hits", pa.int64()),
-                           ("exposed", pa.int64())])  # fmt: skip
+                           ("exposed", pa.int64()), ("exposed_hits", pa.int64())])  # fmt: skip
 
 
 class _ShadowRows:
@@ -263,31 +263,46 @@ class _ShadowRows:
 
     def reduce(self, batch):
         c = batch.cells(2)
-        d = batch.dense(2)
         if c.shadow_count is not None:
             # The dense view lays out the same values, NaN where not given:
             # the count, the mean intensity (NaN where no position hit, as
-            # in the cells) and the positions acquired.
-            q = np.searchsorted(d.queries, c.query)
-            count = d.shadow_count.numpy().astype(np.float64)
-            mean = d.shadow_intensity.numpy().astype(np.float64)
-            exposed = d.shadow_exposed.numpy().astype(np.float64)
-            for i in range(c.n):
-                s = int(np.flatnonzero(d.row.numpy()[q[i]] == c.row[i])[0])
-                at = (q[i], s, c.channel[i])
-                given = c.shadow_count[i] >= 0
-                assert (np.isnan(count[at]) and not given) or count[at] == c.shadow_count[i]
-                assert np.isnan(mean[at]) == np.isnan(c.shadow_intensity[i])
-                if not np.isnan(mean[at]):
-                    assert mean[at] == np.float32(c.shadow_intensity[i])
-                assert (np.isnan(exposed[at]) and not given) or exposed[at] == c.shadow_exposed[i]
+            # in the cells), the positions acquired and those hit. Given,
+            # each is the cell's; not given, each is NaN, never the cells'
+            # -1 (Codex's third review of §1.5: an assertion of either
+            # passed a view that wrote -1). For the whole batch, and for
+            # its queries after the first (a subset not starting at 0).
+            subsets = [None] + ([batch.queries[1:]] if batch.queries.size > 1 else [])
+            for subset in subsets:
+                d = batch.dense(2, queries=subset)
+                count = d.shadow_count.numpy().astype(np.float64)
+                mean = d.shadow_intensity.numpy().astype(np.float64)
+                exposed = d.shadow_exposed.numpy().astype(np.float64)
+                exposed_hits = d.shadow_exposed_hits.numpy().astype(np.float64)
+                laid = np.zeros(count.shape, bool)
+                for i in np.flatnonzero(np.isin(c.query, d.queries)):
+                    q = int(np.searchsorted(d.queries, c.query[i]))
+                    s = int(np.flatnonzero(d.row.numpy()[q] == c.row[i])[0])
+                    at = (q, s, c.channel[i])
+                    laid[at] = True
+                    if c.shadow_count[i] >= 0:
+                        assert count[at] == c.shadow_count[i] and exposed[at] == c.shadow_exposed[i]
+                        assert exposed_hits[at] == c.shadow_exposed_hits[i]
+                    else:
+                        assert np.isnan(count[at]) and np.isnan(exposed[at]) and np.isnan(exposed_hits[at])
+                    assert np.isnan(mean[at]) == np.isnan(c.shadow_intensity[i])
+                    if not np.isnan(mean[at]):
+                        assert mean[at] == np.float32(c.shadow_intensity[i])
+                # Padding (slots and channels a query does not have) is NaN.
+                for values in (count, mean, exposed, exposed_hits):
+                    assert np.isnan(values[~laid]).all()
         none = np.full(c.n, -9)
         return pa.table({"query": c.global_query, "scan": c.scan, "channel": c.channel, "mz": c.mz_theoretical,
                          "charge": c._of("fragment_charge"), "matched": c.matched,
                          "count": none if c.shadow_count is None else c.shadow_count,
                          "intensity": np.full(c.n, np.nan) if c.shadow_intensity is None else c.shadow_intensity,
                          "hits": none if c.shadow_hits is None else c.shadow_hits,
-                         "exposed": none if c.shadow_exposed is None else c.shadow_exposed},
+                         "exposed": none if c.shadow_exposed is None else c.shadow_exposed,
+                         "exposed_hits": none if c.shadow_exposed_hits is None else c.shadow_exposed_hits},
                         schema=_SHADOW_CELLS)  # fmt: skip
 
 
@@ -296,17 +311,18 @@ _MS2_RANGE = (100.0, 2000.0)
 
 
 def _brute_shadows(points, mz, charge, how: ShadowSettings, acquired=_MS2_RANGE):
-    """(count, mean intensity, hits, positions acquired) of one cell by a
-    loop over its scan's points; None for a cell whose channel its scan did
-    not acquire, which has no shadows (Codex's second review of §1.5)."""
+    """(count, mean intensity, hits, positions acquired, positions acquired
+    and hit) of one cell by a loop over its scan's points; None for a cell
+    whose channel its scan did not acquire, which has no shadows (Codex's
+    second review of §1.5)."""
     pmz, pint = points
     lo, hi = acquired
     if not lo <= mz <= hi:
         return None
     if how.count == "points":
         n = int(((pmz >= mz - how.tolerance_ppm * mz * 1e-6) & (pmz <= mz + how.tolerance_ppm * mz * 1e-6)).sum())
-        return min(n, how.cap), float("nan"), 0, 1
-    count, tops, hits, exposed = 0, [], 0, 0
+        return min(n, how.cap), float("nan"), 0, 1, min(n, how.cap)
+    count, tops, hits, exposed, exposed_hits = 0, [], 0, 0, 0
     for j, k in enumerate(how.shifts):
         pos = mz + k * (how.spacing / max(abs(charge), 1))
         exposed += lo <= pos <= hi
@@ -316,7 +332,8 @@ def _brute_shadows(points, mz, charge, how: ShadowSettings, acquired=_MS2_RANGE)
             count += 1
             tops.append(pint[inside].max())
             hits |= 1 << j
-    return count, (float(np.sum(tops)) / count if count else float("nan")), hits, exposed
+            exposed_hits += lo <= pos <= hi
+    return count, (float(np.sum(tops)) / count if count else float("nan")), hits, exposed, exposed_hits
 
 
 def _shadow_table(bundle, plan, settings, layout, workers, tmp_path, gated=False) -> pa.Table:
@@ -344,11 +361,12 @@ def test_a_cells_chance_count_is_a_brute_force_count(tmp_path, count, cells):
         if (cells == "matched" and not r["matched"]) or want is None:
             # A matched channel outside the scan's range (b1 at 98 Th, its
             # point planted below the scan's 100 Th) is given no shadows.
-            assert (r["count"], r["hits"], r["exposed"]) == (-1, 0, -1) and r["intensity"] is None
+            assert (r["count"], r["hits"], r["exposed"], r["exposed_hits"]) == (-1, 0, -1, -1)
+            assert r["intensity"] is None
             outside += want is None
             continue
-        n, mean, hits, exposed = want
-        assert (r["count"], r["hits"], r["exposed"]) == (n, hits, exposed), r
+        n, mean, hits, exposed, exposed_hits = want
+        assert (r["count"], r["hits"], r["exposed"], r["exposed_hits"]) == (n, hits, exposed, exposed_hits), r
         assert (r["intensity"] is None) if np.isnan(mean) else r["intensity"] == pytest.approx(mean, rel=1e-12)
         hit += n > 0
     assert hit > 10 and outside > 0
@@ -658,9 +676,10 @@ def test_a_shadows_exposure_is_the_positions_its_scan_acquired(tmp_path, layout)
     for r in rows:
         want = _brute_shadows(points[r["scan"]], r["mz"], r["charge"], how, acquired=(130.0, 2000.0))
         if want is None:
-            assert r["count"] == -1 and r["exposed"] == -1
+            assert r["count"] == -1 and r["exposed"] == -1 and r["exposed_hits"] == -1
             continue
-        assert (r["count"], r["exposed"]) == (want[0], want[3]), r
+        assert (r["count"], r["exposed"], r["exposed_hits"]) == (want[0], want[3], want[4]), r
+        assert r["exposed_hits"] <= r["exposed"]
         partial += 0 < r["exposed"] < len(how.shifts)
     assert partial > 0
 

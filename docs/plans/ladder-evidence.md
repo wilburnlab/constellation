@@ -409,7 +409,12 @@ sweep's own kernels and rules, so they inherit its guarantees.
   floating point; `Channels.tolerance` stays, a general per-channel tolerance), and the purity's
   numerator is the precursor's points over its transmitted envelope, each once, not Σ I_k·T_k over
   the reporting channels (unknown where a transmitted isotope has no channel). MS1 shadows are
-  refused precursor-major.
+  refused precursor-major. After Codex's second and third reviews, two more: shadows are looked for
+  in each cell's own scan by a search of their own (`shadows.shadow_cells`), not by either kernel,
+  and a test holds it to `AnyWithin` through `match_group` (ties, NaNs, gaps, exact bounds); and each
+  cell carries the positions its scan acquired and the hits among them (`exposed`, `exposed_hits`),
+  the denominator a chance rate needs, beside the pilot's h. The bench is
+  `scripts/bench-ladder-ragged.py`.
 
 ## 2. Candidate space
 
