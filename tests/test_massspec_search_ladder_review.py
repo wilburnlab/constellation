@@ -322,10 +322,10 @@ def test_the_engine_is_each_rows_parameters_key(run, tmp_path):
     for both in ([a.table(E), c], [c, a.table(E)]):
         out = ladder_precursor_scores(pa.concat_tables(both))
         got = dict(zip(out.column("acquisition_id").to_pylist(), out.column("engine").to_pylist(), strict=False))
-        assert got == {1: f"ladder-evidence:{p1.key()}", 2: f"ladder-evidence:{p2.key()}"}
+        assert got == {1: f"ladder-evidence/v3/pooled:{p1.key()}", 2: f"ladder-evidence/v3/pooled:{p2.key()}"}
     # The part on disk names its parameters itself.
     part = pq.read_table(a.parts[E][0])
-    assert set(ladder_precursor_scores(part).column("engine").to_pylist()) == {f"ladder-evidence:{p1.key()}"}
+    assert set(ladder_precursor_scores(part).column("engine").to_pylist()) == {f"ladder-evidence/v3/pooled:{p1.key()}"}
     with pytest.raises(ValueError, match="engine"):
         ladder_precursor_scores(part.drop_columns(["parameters"]))
 

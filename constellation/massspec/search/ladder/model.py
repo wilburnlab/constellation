@@ -1,5 +1,13 @@
 """The ladder-evidence model (ladder-evidence plan §3.1, §3.3): ion classes,
-bins, parameters and the per-ion log-likelihood ratio.
+bins, parameters and the per-ion log-likelihood ratio (LLR).
+
+The LLR is the model's, under its stated approximations: a selected chance
+point's error uniform on ±W, and the chance rate's plug-in estimate. E is
+therefore a ranking statistic, not calibrated log10 evidence, until the
+fit shows on held-out controls that the null is calibrated (plan §3.7, D39
+and D45: under the model's own Poisson null the per-ion LLR's expectation
+rises with local occupancy). Nothing may read E as a likelihood ratio or a
+posterior.
 
 For ion i of class c with residual error e (ppm), intensity I and
 within-scan percentile r:
@@ -42,10 +50,10 @@ a supported ablation.
 
 from __future__ import annotations
 
-import copy
-import json
 import math
+from collections.abc import Mapping
 from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import Any, Literal
 
 import numpy as np
@@ -54,6 +62,10 @@ import torch
 from constellation.massspec.peptide.ions import IonType
 
 __all__ = [
+    "check_number",
+    "freeze_json",
+    "thaw_json",
+    "frozen_array",
     "N_CLASSES",
     "INT_EDGES",
     "PCT_EDGES",
@@ -115,6 +127,67 @@ Q_CLIP = (1e-4, 0.98)
 PI_CLIP = (1e-3, 0.98)
 
 Configuration = Literal["parity", "production"]
+
+
+def check_number(name: str, value, *, positive: bool = False) -> float:
+    """A real number, exactly (plan §3.7, D43): an int or a float (NumPy's
+    too), never a bool or a string ("5" and True were read as 5.0 and 1.0),
+    finite, and with ``positive`` above 0; returned as a float without the
+    sign of a zero. The one check of every scalar of the ladder's settings
+    and parameters."""
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, float, np.integer, np.floating)):
+        raise ValueError(f"{name} must be a finite{' positive' if positive else ''} number, not {value!r}")
+    v = float(value)
+    if not math.isfinite(v) or (positive and not v > 0):
+        raise ValueError(f"{name} must be a finite{' positive' if positive else ''} number, not {value!r}")
+    return v + 0.0
+
+
+def frozen_array(values, dtype=np.float64) -> np.ndarray:
+    """A read-only copy of ``values`` that cannot be made writable again
+    (its memory is an immutable ``bytes``; plan §3.7, D40), zeros without a
+    sign. Pickled, it is rebuilt through its owner's constructor."""
+    a = np.array(values, dtype, copy=True)
+    if a.dtype.kind == "f":
+        a = a + 0.0
+    return np.frombuffer(np.ascontiguousarray(a).tobytes(), a.dtype).reshape(a.shape)
+
+
+def freeze_json(value, what: str = "the value"):
+    """``value`` as canonical, immutable JSON data (plan §3.7, D41): a
+    mapping with string keys becomes a read-only mapping, a list, tuple or
+    array a tuple (whole, never a truncated print), a NumPy scalar its
+    Python value, a zero its unsigned 0. Anything JSON cannot hold exactly
+    (a non-string key, a path, an object) is refused, not printed."""
+    if isinstance(value, Mapping):
+        out = {}
+        for k, v in value.items():
+            if not isinstance(k, str):
+                raise ValueError(f"{what}: a key must be a string, not {k!r}")
+            out[k] = freeze_json(v, what)
+        return MappingProxyType(out)
+    if isinstance(value, np.ndarray):
+        return tuple(freeze_json(v, what) for v in value.tolist())
+    if isinstance(value, (list, tuple)):
+        return tuple(freeze_json(v, what) for v in value)
+    if isinstance(value, np.generic):
+        value = value.item()
+    if value is None or isinstance(value, (bool, str)):
+        return value
+    if isinstance(value, int):
+        return int(value)
+    if isinstance(value, float):
+        return value + 0.0
+    raise ValueError(f"{what}: {type(value).__name__} {value!r} is not JSON data")
+
+
+def thaw_json(value):
+    """A :func:`freeze_json` value as plain, mutable JSON data."""
+    if isinstance(value, Mapping):
+        return {k: thaw_json(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [thaw_json(v) for v in value]
+    return value
 
 
 def terminal_residue(sequence: str) -> int:
@@ -279,15 +352,15 @@ class LadderParameters:
     note: str = ""
     extra: dict = field(default_factory=dict)
 
-    def __setstate__(self, state: dict) -> None:
-        # Unpickled arrays are writable under protocol 4 (Codex's second
-        # re-review of PR A, B): made read-only again, as constructed.
-        for k, v in state.items():
-            object.__setattr__(self, k, v)
-        for name in ("a", "beta", "kappa", "f_real", "f_null", "sigma", "lam"):
-            v = getattr(self, name, None)
-            if isinstance(v, np.ndarray):
-                v.setflags(write=False)
+    def __reduce__(self):
+        # Rebuilt through the constructor, so a copy in a worker is frozen
+        # and checked as the original was (Codex's second re-review of PR
+        # A, B: protocol 4 made the arrays writable; plan §3.7, D40).
+        return (_rebuild_parameters, (self._fields(),))
+
+    def _fields(self) -> dict[str, Any]:
+        return {k: getattr(self, k) for k in ("a", "beta", "kappa", "f_real", "f_null", "mu", "sigma", "window_ppm",
+                                              "g", "objective", "lam", "note")} | {"extra": thaw_json(self.extra)}  # fmt: skip
 
     @property
     def density(self) -> str:
@@ -299,24 +372,36 @@ class LadderParameters:
         return "pilot" if self.objective == "parity" else "selected"
 
     def __post_init__(self) -> None:
+        # The arrays are the parameters' own copies, which cannot be made
+        # writable (D40): a caller's array changed after construction, or
+        # this one changed in place, would change E under the key already
+        # taken (Codex's re-review of PR A, #6). Zeros carry no sign (D41).
+        for name in ("a", "beta", "kappa", "f_real", "f_null", "sigma"):
+            object.__setattr__(self, name, frozen_array(getattr(self, name)))
+        if self.lam is not None:
+            object.__setattr__(self, "lam", frozen_array(self.lam))
+        object.__setattr__(self, "extra", freeze_json(self.extra, "LadderParameters.extra"))
+        if not isinstance(self.note, str):
+            raise ValueError(f"LadderParameters.note must be a string, not {self.note!r}")
+        # Canonical scalars: an int 0 and a float 0.0 are one parameter set
+        # (and one key; Codex's review of PR A, M3); never a bool or a
+        # string (D43).
+        object.__setattr__(self, "window_ppm", check_number("window_ppm", self.window_ppm, positive=True))
+        object.__setattr__(self, "mu", check_number("mu", self.mu))  # -0.0 is 0 (K)
+        self.check()
+
+    def check(self) -> None:
+        """The parameters' invariants (shapes, domains, the objective's
+        rules), checked when they are made and again by a scorer before it
+        scores a batch (D40)."""
         n_g = N_G_PURITY if self.g == "purity" else N_G
-        # The arrays are the parameters' own, read-only copies: a caller's
-        # array changed after construction (or this one changed in place)
-        # would change E under the key already taken (Codex's re-review of
-        # PR A, #6), past the checks below.
         for name, size in (("a", N_CLASSES), ("beta", n_g), ("kappa", N_CLASSES), ("f_real", N_PCT),
                            ("f_null", N_PCT), ("sigma", N_INT)):  # fmt: skip
-            value = np.array(getattr(self, name), np.float64, copy=True)
+            value = getattr(self, name)
+            if not isinstance(value, np.ndarray) or value.flags.writeable:
+                raise ValueError(f"LadderParameters.{name} is not the parameters' own frozen array")
             if value.shape != (size,):
                 raise ValueError(f"LadderParameters.{name} must have {size} values; got shape {value.shape}")
-            value.setflags(write=False)
-            object.__setattr__(self, name, value)
-        if self.lam is not None:
-            lam = np.array(self.lam, np.float64, copy=True)
-            lam.setflags(write=False)
-            object.__setattr__(self, "lam", lam)
-        object.__setattr__(self, "extra", copy.deepcopy(dict(self.extra)))
-        object.__setattr__(self, "note", str(self.note))
         if self.g not in ("scan", "purity"):
             raise ValueError(f"g must be 'scan' or 'purity', got {self.g!r}")
         if self.objective not in ("parity", "production"):
@@ -324,10 +409,6 @@ class LadderParameters:
         if self.objective == "parity" and self.g == "purity":
             raise ValueError("the parity objective is the prototype's, whose g is the scan's supply: a purity g is "
                              "production's")  # fmt: skip
-        # Canonical scalars: an int 0 and a float 0.0 are one parameter set
-        # (and one key; Codex's review of PR A, M3).
-        object.__setattr__(self, "window_ppm", float(self.window_ppm))
-        object.__setattr__(self, "mu", float(self.mu) + 0.0)  # -0.0 is 0 (Codex's second re-review, K)
         if not (math.isfinite(self.window_ppm) and self.window_ppm > 0):
             raise ValueError("window_ppm must be finite and positive")
         if not math.isfinite(self.mu):
@@ -358,7 +439,7 @@ class LadderParameters:
         out = {k: (getattr(self, k).tolist() if isinstance(getattr(self, k), np.ndarray) else getattr(self, k))
                for k in ("a", "beta", "kappa", "f_real", "f_null", "mu", "sigma", "window_ppm", "g", "objective",
                          "lam", "note")}  # fmt: skip
-        out["extra"] = json.loads(json.dumps(self.extra, default=str))
+        out["extra"] = thaw_json(self.extra)
         return out
 
     @classmethod
@@ -367,6 +448,10 @@ class LadderParameters:
                    window_ppm=float(d.get("window_ppm", 20.0)), g=d.get("g", "scan"),
                    objective=d.get("objective", "parity"), lam=d.get("lam"), note=d.get("note", ""),
                    extra=d.get("extra", {}))  # fmt: skip
+
+
+def _rebuild_parameters(fields: dict[str, Any]) -> LadderParameters:
+    return LadderParameters(**fields)
 
 
 def ion_llr(
@@ -382,7 +467,9 @@ def ion_llr(
     mu: float | np.ndarray | None = None,
     exposed: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Each in-range ion's log-likelihood ratio (nats), elementwise: matched
+    """Each in-range ion's log-likelihood ratio under the model (nats; a
+    ranking statistic's terms, not calibrated evidence: module docstring),
+    elementwise: matched
     (``matched``, its residual ``error`` in ppm, the selected point's
     ``intensity`` and ``percentile``, the cell's chance count) or not.
     ``mu`` is the error's mean (the parameters' by default). Under the

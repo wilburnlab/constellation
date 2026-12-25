@@ -54,13 +54,20 @@ from constellation.massspec.search.ladder.model import (
     SHADOW_SPACING,
     TIGHT_PPM,
     Configuration,
+    check_number,
     ion_classes,
     ion_llr,
     purity_supply_bins,
     supply_bins,
     terminal_residue,
 )
-from constellation.massspec.search.ladder.parameters import ALL_FOLDS, ParameterSet, check_fold, mode_key
+from constellation.massspec.search.ladder.parameters import (
+    ALL_FOLDS,
+    ParameterSet,
+    check_fold,
+    check_ms1_tolerance,
+    mode_key,
+)
 
 __all__ = [
     "LadderContext",
@@ -88,15 +95,9 @@ _LADDER_FRAGMENTS = {"ion_types": ["B", "Y"], "max_fragment_charge": 2, "fragmen
 
 
 def _finite_positive(name: str, value) -> float:
-    if isinstance(value, (bool, np.bool_)):
-        raise ValueError(f"{name} must be a finite positive number, not {value!r}")
-    try:
-        v = float(value)
-    except (TypeError, ValueError):
-        raise ValueError(f"{name} must be a finite positive number, not {value!r}") from None
-    if not (math.isfinite(v) and v > 0):
-        raise ValueError(f"{name} must be a finite positive number, not {value!r}")
-    return v
+    """A finite positive number (``model.check_number``: never a bool or a
+    string, D43)."""
+    return check_number(name, value, positive=True)
 
 
 @lru_cache(maxsize=1 << 16)  # the last 65,536 distinct strings; others are parsed again
@@ -128,12 +129,11 @@ class ParityOffset:
         # other (Codex's review of PR A, M2: two knots reversed gave 0, 0).
         # A zero without its sign (Codex's second re-review of PR A, K: -0.0
         # and 0.0 gave two stage keys for one correction).
-        rt = tuple(float(x) + 0.0 for x in self.rt)
-        offset = tuple(float(x) + 0.0 for x in self.offset)
+        # Each knot a finite number, never a bool or a string (D43).
+        rt = tuple(check_number("a parity offset's RT knot", x) for x in self.rt)
+        offset = tuple(check_number("a parity offset's knot", x) for x in self.offset)
         if not rt or len(rt) != len(offset):
             raise ValueError("a parity offset needs one offset per RT knot, at least one")
-        if not (all(math.isfinite(x) for x in rt) and all(math.isfinite(x) for x in offset)):
-            raise ValueError("a parity offset's knots must be finite")
         if any(b <= a for a, b in zip(rt, rt[1:])):
             raise ValueError("a parity offset's RT knots must increase strictly")
         object.__setattr__(self, "rt", rt)
@@ -183,10 +183,7 @@ class LadderContext:
         if self.window is not None:
             object.__setattr__(self, "window", _finite_positive("the matching window", self.window))
         if self.mu_run is not None:
-            mu = float(self.mu_run)
-            if not math.isfinite(mu):
-                raise ValueError("mu_run must be finite")
-            object.__setattr__(self, "mu_run", mu + 0.0)  # -0.0 is 0 (K)
+            object.__setattr__(self, "mu_run", check_number("mu_run", self.mu_run))  # -0.0 is 0 (K); no bool (D43)
         # One exact check of a fold (Codex's second re-review of PR A, E).
         object.__setattr__(self, "fold", check_fold(self.fold))
         p = self.parameters
@@ -436,10 +433,13 @@ def check_sweep(batch, ctx: LadderContext) -> None:
         if settings.rule_for(1).name != "nearest":
             raise ValueError(f"a purity g is of each MS1 channel's nearest point: match MS1 by 'nearest', not "
                              f"{settings.rule_for(1).name!r}")  # fmt: skip
-        value, unit = settings.tolerance(1)
-        _finite_positive("the sweep's MS1 tolerance", value)
-        if str(unit) not in ("ppm", "Da"):
-            raise ValueError(f"the sweep's MS1 tolerance is in ppm or Da, not {unit!r}")
+        tol = check_ms1_tolerance(settings.tolerance(1))
+        # The purity a set's g was fitted on is at its MS1 tolerance (plan
+        # §3.7, D44: 10 and 30 ppm gave purity bins 0 and 2, E 36.0 and 39.0,
+        # under one parameters key).
+        if ctx.parameters is not None and tol != ctx.parameters.ms1_tolerance:
+            raise ValueError(f"the sweep's MS1 tolerance {tol} is not the one these parameters' purity g was fitted "
+                             f"at {ctx.parameters.ms1_tolerance}: sweep MS1 at theirs")  # fmt: skip
     _check_channels(batch.plan, channels=False)
 
 
@@ -518,6 +518,13 @@ def _ladder_cells(batch, ctx: LadderContext, *, co_isolation=None, queries: np.n
         resolved = {m: ctx.parameters.resolve(m, ctx.fold) for m in dict.fromkeys(pair_mode.tolist())}
         param_mode = np.array([resolved[m][0] for m in pair_mode.tolist()], dtype=object)
         resolved_by_name = {name: prm for name, prm in resolved.values()}
+        # One window, g and objective for every mode a pair is scored by,
+        # the context's (D40): the cells' hits are tested at W, each LLR is
+        # of its mode's parameters, and the two must be one.
+        for name, prm in resolved_by_name.items():
+            if (prm.window_ppm, prm.g, prm.objective) != (W, ctx.g, ctx.configuration):
+                raise ValueError(f"mode {name}'s parameters ({prm.window_ppm} ppm, g {prm.g!r}, {prm.objective}) are "
+                                 f"not the set's ({W} ppm, g {ctx.g!r}, {ctx.configuration})")  # fmt: skip
     else:
         param_mode = np.full(n_pairs, None, dtype=object)
 

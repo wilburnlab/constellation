@@ -691,7 +691,7 @@ def test_precursor_scores_take_each_querys_best_scan(planted):
         best[r["precursor_id"]] = max(best.get(r["precursor_id"], -np.inf), r["evidence"])
     for r in out.to_pylist():
         assert r["score"] == best[r["precursor_id"]]
-        assert r["engine"].startswith("ladder-evidence:")
+        assert r["engine"].startswith("ladder-evidence/v3/pooled:")
         assert r["qvalue"] is None and r["pep"] is None
     assert {r["precursor_id"]: r["is_decoy"] for r in out.to_pylist()} == {11: False, 12: True}
 
