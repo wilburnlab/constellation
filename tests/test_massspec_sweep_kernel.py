@@ -351,3 +351,55 @@ def test_any_takes_the_most_intense_finite_point_beside_a_nan(kernel):
     # A cell of NaNs alone takes its first point.
     row = _all_rows(got)[1]
     assert row[:4] == (0, 1, 3, 2) and np.isnan(row[5])
+
+
+# ── Codex's second review of §1.5 ─────────────────────────────────────
+
+
+def test_channels_of_tolerances_that_differ_are_matched_channel_driven():
+    """Codex's second review: one channel of 9 Da among 0.0001 Da ones
+    widened every point's lookup, so point-driven made every (point,
+    channel) pair a candidate: 4.5, 18.0 and 72.1 MB for 250, 500 and 1,000
+    channels, against 0.08 to 0.29 channel-driven. ``auto`` now takes the
+    channel-driven kernel when tolerances differ; the rows are the same."""
+    import tracemalloc
+
+    peak = {}
+    for n in (250, 1000):
+        mz = np.linspace(400.0, 408.0, n)
+        tol = np.full(n, 0.0001)
+        tol[0] = 9.0
+        tracemalloc.start()
+        got = match_group(mz, np.ones(n), np.array([0, n]), np.array([0]), mz, rule_named("any"), tol, "Da",
+                          max_elements=5000)  # fmt: skip
+        peak[n] = tracemalloc.get_traced_memory()[1]
+        tracemalloc.stop()
+        point = match_group(mz, np.ones(n), np.array([0, n]), np.array([0]), mz, rule_named("any"), tol, "Da",
+                            kernel="point", max_elements=5000)  # fmt: skip
+        for f in ("row", "channel", "point", "n_points"):
+            np.testing.assert_array_equal(getattr(got, f), getattr(point, f), err_msg=f)
+        assert got.n == n
+    assert peak[1000] < 2e6 and peak[1000] < 6 * peak[250], peak
+
+
+@pytest.mark.parametrize("rule", ["nearest", "all", "sum", "any"])
+@pytest.mark.parametrize("points", [[100.0, np.nan], [100.0, 100.001, np.nan], [100.0, np.nan, 100.001],
+                                    [np.nan, 100.0], [np.nan, np.nan]])
+def test_a_point_of_no_m_z_is_never_a_match_and_hides_none(rule, points):
+    """Codex's second review: a NaN m/z broke the channel-driven kernel's
+    sorted search, so [100, NaN] matched nothing channel-driven and point 0
+    point-driven, and [100, NaN, 100.001] matched 1 point against 2. A
+    point of no m/z is dropped before either kernel, keeping every other
+    point's id."""
+    mz = np.array(points)
+    intensity = np.arange(mz.size, dtype=float) + 1
+    offsets = np.array([0, mz.size])
+    a = match_by_channel(mz, intensity, offsets, np.array([0]), np.array([100.0]), rule_named(rule),
+                         np.array([20.0]), "ppm")  # fmt: skip
+    b = match_by_point(mz, intensity, offsets, np.array([0]), np.array([100.0]), rule_named(rule),
+                       np.array([20.0]), "ppm")  # fmt: skip
+    for f in ("row", "channel", "point", "n_points"):
+        np.testing.assert_array_equal(getattr(a, f), getattr(b, f), err_msg=f)
+    finite = np.flatnonzero(np.isfinite(mz) & (np.abs(mz - 100.0) <= 100.0 * 20e-6))
+    assert set(a.point[a.point >= 0].tolist()) <= set(finite.tolist())
+    assert int(a.n_points.sum()) == (finite.size if rule != "nearest" else min(finite.size, 1))

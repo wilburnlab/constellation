@@ -177,6 +177,13 @@ class SweepSettings:
     #: at the channel's m/z moved along the mass lattice. None by default,
     #: and then nothing is matched for them.
     shadows: Mapping[int, ShadowSettings | Mapping | bool] = field(default_factory=dict)
+    #: A digest of the m/z curve's values (``MzAxis.content_digest``), set by
+    #: :func:`sweep` where it resolves ``mz_axis`` to the curve's key, so what
+    #: was made on one curve is known from what was made on another saved
+    #: under the same key (``sweep.windows.WindowTotals.check``). Not a
+    #: setting: whatever a caller gives is replaced. Kept here, not on the
+    #: ledger, because the curve is how this sweep reads the run, not the run.
+    _mz_axis_digest: str | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         from constellation.massspec.sweep.features import normalize
@@ -289,6 +296,10 @@ class _Block:
     #: The point features the sweep carries at any level (``sweep.features``),
     #: one float64 per point in the block's order.
     features: Mapping[str, np.ndarray] = field(default_factory=dict)
+    #: The ledger the scans are rows of, and each scan's row in it: what a
+    #: scan acquired (``Ledger.acquired``), which a shadow is judged by.
+    ledger: Ledger | None = None
+    ledger_rows: np.ndarray | None = None
 
 
 def _carried(settings: SweepSettings, levels: Iterable[int] | None) -> tuple[str, ...]:
@@ -471,21 +482,59 @@ def _scan_metadata(bundle: Path, window: tuple[int, int] | None = None) -> Ledge
     return ledger
 
 
+#: The file beside a bundle's points where its run identity is kept, with
+#: the name, size and modification time of each file it was read from.
+RUN_IDENTITY_FILE = ".run_identity.json"
+_RUN_IDENTITY_VERSION = 2
+
+
 def run_identity(bundle: Path) -> str:
-    """The run a bundle's scans are of, as far as a join by scan number
-    needs to know (``Ledger.source``): an xxh3-128 digest of its scan
-    metadata's bytes and its peak parts' names and sizes. Two peak lists of
-    one ``.raw`` differ in their scans' peak counts and centroiders, so
-    they are two runs to it; reading every peak's bytes, as the
-    precursor-major layout's key does, would cost a sweep seconds."""
+    """The run a bundle's scans are of (``Ledger.source``): an xxh3-128
+    digest over the content digests (``precursor_major.content_digest``,
+    every byte) of its peak parts and scan metadata, so two bundles are one
+    run only when their points and scans are. Kept beside the bundle in
+    ``.run_identity.json`` (written atomically) with each file's name, size
+    and modification time, and read again from there while none of them
+    has changed, so a sweep hashes the bundle once, not every time.
+
+    Until Codex's second review of §1.5 it digested the peak parts' names
+    and sizes only (to spare a sweep the hashing): two peak lists of equal
+    size and scan metadata, intensities [100, 21, 79] and [100, 22, 78],
+    were one run, and one's window totals gave the other a share of 0.955
+    where its own gave 1."""
+    import os
+
     import xxhash
 
     from constellation.massspec.precursor_major import content_digest
 
     bundle = Path(bundle)
-    described = json.dumps({"scan_metadata": content_digest(bundle / "scan_metadata.parquet"),
-                            "peaks": [[p.name, p.stat().st_size] for p in peak_paths(bundle)]})  # fmt: skip
-    return xxhash.xxh3_128_hexdigest(described.encode())
+    files = [*peak_paths(bundle), bundle / "scan_metadata.parquet"]
+
+    def stamp(path: Path) -> list:
+        st = path.stat()
+        return [path.relative_to(bundle).as_posix(), int(st.st_size), int(st.st_mtime_ns)]
+
+    stamps = [stamp(f) for f in files]
+    cache = bundle / RUN_IDENTITY_FILE
+    try:
+        kept = json.loads(cache.read_text())
+        if kept.get("version") == _RUN_IDENTITY_VERSION and kept.get("files") == stamps:
+            return str(kept["identity"])
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        pass
+    described = json.dumps({"files": [[s[0], content_digest(f)] for s, f in zip(stamps, files, strict=True)]})
+    identity = xxhash.xxh3_128_hexdigest(described.encode())
+    # The files as they were hashed: one changed meanwhile is hashed again
+    # next time, never cached under the old stamp.
+    if [stamp(f) for f in files] == stamps:
+        tmp = bundle / f".{RUN_IDENTITY_FILE}.{os.getpid()}.tmp"
+        try:
+            tmp.write_text(json.dumps({"version": _RUN_IDENTITY_VERSION, "identity": identity, "files": stamps}))
+            os.replace(tmp, cache)
+        except OSError:  # a bundle one cannot write to is hashed each time
+            tmp.unlink(missing_ok=True)
+    return identity
 
 
 def _parent_rows(scan: np.ndarray, level: np.ndarray, recorded, cv) -> np.ndarray:
@@ -505,7 +554,11 @@ def _sorted_within_scans(offsets: np.ndarray, mz: np.ndarray) -> np.ndarray | No
     when they already are."""
     if mz.size < 2:
         return None
-    down = np.flatnonzero(np.diff(mz) < 0)
+    # Not ascending, a NaN among them included (NaN sorts last): a NaN
+    # compared as never less, so [500, NaN, 400] was taken as sorted and
+    # its finite points left out of order (Codex's second review of §1.5).
+    with np.errstate(invalid="ignore"):
+        down = np.flatnonzero(~(np.diff(mz) >= 0))
     if down.size == 0:
         return None
     starts = offsets[1:-1]
@@ -602,6 +655,8 @@ def _make_block(meta: Ledger, at: np.ndarray, scan: np.ndarray, offsets: np.ndar
         intensity=intensity,
         point_index=point_index,
         features=computed,
+        ledger=meta,
+        ledger_rows=np.asarray(at, np.int64),
     )
 
 
@@ -671,6 +726,8 @@ def _table_blocks(table: pa.Table, block_rows: int, levels: Sequence[int],
                                          intensity[a:z], {c: v[a:z] for c, v in columns.items()},
                                          np.full(s1 - s0, np.nan), np.full(s1 - s0, np.nan))
                 if features else {},  # fmt: skip
+                ledger=ledger,
+                ledger_rows=np.arange(s0, s1, dtype=np.int64),
             )
         )
         s0 = s1
@@ -753,10 +810,9 @@ def _map_block_parts(block: _Block, plan: QueryPlan, settings: SweepSettings, *,
             # leave every scan of the level in the block unmatched.
             continue
         tolerance, unit = settings.tolerance(level)
+        # A gate over channels of their own tolerances is refused before any
+        # layout reads a scan (``_check_gate``).
         own_tolerance = channels.tolerance is not None
-        if own_tolerance and gate is not None and (level > 1 or gate.min_isotopes is not None):
-            raise ValueError(f"MS{level}'s channels have tolerances of their own, which the evidence gate "
-                             "does not count by: sweep them without a gate")  # fmt: skip
         rule = settings.rule_for(level)
         counts = channels.counts()
         rt_lo, rt_hi = plan.rt_bounds(level)
@@ -852,7 +908,8 @@ def _group_shadows(block, rows, channel_mz, charge, channel_query, ordinal, m, e
     expanded to its channels a chunk of ``max_elements`` cells at a time:
     until Codex's review of §1.5 every scan of the group was paired with
     every channel first (1.6 GB of indices for 1,000 scans and 100,000
-    channels) and held to eligibility after."""
+    channels) and held to eligibility after. Each cell is matched in its own
+    scan alone (:func:`_shadow_rows`)."""
     if shadowed.cells == "matched":
         if m is None or m.n == 0:
             return Shadows.empty()
@@ -896,31 +953,51 @@ def _group_shadows(block, rows, channel_mz, charge, channel_query, ordinal, m, e
 
 
 def _shadow_budget(shadowed: ShadowSettings, kw) -> int:
-    """Cells per call of :func:`shadow_cells`: each is matched at every
-    shift, so a call's positions stay within the kernel's elements."""
+    """Cells per call of :func:`shadow_cells`: each is looked for at every
+    shift, and a call holds about :data:`_SHADOW_ARRAYS` arrays of its
+    positions at once (the binary search's bounds, targets and steps), so
+    all of them together stay within the kernel's elements."""
     per_cell = 1 if shadowed.count == "points" else len(shadowed.shifts)
-    return max(int(kw.get("max_elements") or (1 << 21)) // per_cell, 1)
+    return max(int(kw.get("max_elements") or (1 << 21)) // (per_cell * _SHADOW_ARRAYS), 1)
+
+
+#: How many position-sized arrays :func:`shadows.shadow_cells` holds at once.
+_SHADOW_ARRAYS = 8
 
 
 def _shadow_rows(block, rows, channel_mz, charge, channel_query, ordinal, cell_row, cell_channel,
                  shadowed: ShadowSettings, level: int, kw) -> Shadows:  # fmt: skip
     """The shadows of the cells (``cell_row``, ``cell_channel``) that have
-    any, a bounded chunk of them at a time, each chunk matched in its own
-    scans alone."""
+    any, a bounded chunk of them at a time, each cell's positions matched in
+    its own scan alone (``shadows.shadow_cells``). A cell whose channel its
+    scan did not acquire (``Ledger.acquired``, as the cell view judges it)
+    is given none (Codex's second review of §1.5 found a shadow row for one
+    the cell view did not have). Each row carries how many of its positions
+    the scan acquired (``exposed``)."""
+    from constellation.massspec.sweep.shadows import exposure
+
     budget = _shadow_budget(shadowed, kw)
+    ledger = getattr(block, "ledger", None)
+    ledger_rows = getattr(block, "ledger_rows", None)
     out = []
     for a in range(0, cell_row.size, budget):
         cr, cc = cell_row[a : a + budget], cell_channel[a : a + budget]
-        used_rows, local = np.unique(cr, return_inverse=True)
-        local = local.reshape(-1)
-        at, count, intensity, hits = shadow_cells(block.mz, block.intensity, block.offsets, rows[used_rows],
-                                                  channel_mz, charge, local, cc, shadowed, **kw)  # fmt: skip
+        if ledger is not None and ledger_rows is not None:
+            seen = ledger.acquired(ledger_rows[rows[cr]], channel_mz[cc])
+            if not seen.all():
+                cr, cc = cr[seen], cc[seen]
+        at, count, intensity, hits = shadow_cells(block.mz, block.intensity, block.offsets, rows, channel_mz,
+                                                  charge, cr, cc, shadowed)  # fmt: skip
         if at.size == 0:
             continue
         c = cc[at]
+        row = rows[cr[at]]
+        exposed = exposure(ledger if ledger_rows is not None else None,
+                           ledger_rows[row] if ledger_rows is not None else row, channel_mz[c], charge[c],
+                           shadowed)  # fmt: skip
         out.append(Shadows(query=channel_query[c], level=np.full(at.size, level, np.int8),
-                           scan=block.scan[rows[used_rows[local[at]]]], channel=ordinal[c], count=count,
-                           intensity=intensity, hits=hits))  # fmt: skip
+                           scan=block.scan[row], channel=ordinal[c], count=count, intensity=intensity, hits=hits,
+                           exposed=exposed))  # fmt: skip
     return Shadows.concat(out)
 
 
@@ -1050,8 +1127,20 @@ def _check_gate(plan: QueryPlan, settings: SweepSettings) -> None:
     passes nothing (until 2026-11-09 a top 5 passed 0 of 1,756 targets
     with no word)."""
     gate = settings.gate
+    if gate is None:
+        return
+    # The gate counts by each level's tolerance, not a channel's own. Asked
+    # here, before either layout reads anything: inside the map, a sweep
+    # refused it only where a block held a scan of the level, so the
+    # precursor-major one accepted what the scan-major one refused (Codex's
+    # second review of §1.5).
+    for level in plan.levels:
+        channels = plan.channels_for_level(level)
+        if channels is not None and channels.tolerance is not None and (level > 1 or gate.min_isotopes is not None):
+            raise ValueError(f"MS{level}'s channels have tolerances of their own, which the evidence gate "
+                             "does not count by: sweep them without a gate")  # fmt: skip
     top = getattr(plan.settings, "top_fragments", None)
-    if gate is None or top is None or not any(level > 1 for level in plan.levels):
+    if top is None or not any(level > 1 for level in plan.levels):
         return
     if top < gate.min_fragments:
         raise ValueError(
@@ -1133,7 +1222,12 @@ def sweep(
         # name the same curve. Scan-major resolved ``latest`` again in each
         # worker, so a curve saved mid-sweep was named on a result corrected
         # with the older one (until 2026-11-11; review E10).
-        settings = replace(settings, mz_axis=axis.key)
+        # And its contents: a curve saved again under its key holds other
+        # values, which totals made on the earlier one must not be taken for
+        # (``sweep.windows``; Codex's second review of §1.5).
+        settings = replace(settings, mz_axis=axis.key, _mz_axis_digest=axis.content_digest())
+    elif settings.mz_axis is None:
+        settings = replace(settings, _mz_axis_digest=None)
     if layout == "precursor_major":
         from constellation.massspec.sweep.precursor_major import sweep_precursor_major
 
@@ -1153,8 +1247,12 @@ def sweep(
 
         stamp[b"x.massspec.sweep.point_features"] = json.dumps(describe(settings.point_features)).encode()
     if settings.rules:
-        # A level's own rule (§1.5); a sweep of one rule is stamped as before.
-        stamp[b"x.massspec.sweep.rules"] = json.dumps({str(lv): r.name for lv, r in sorted(settings.rules.items())}).encode()
+        # A level's own rule (§1.5): the rule every level swept was matched
+        # by, the default's included (only the levels given were, until
+        # Codex's second review of §1.5, so a changed default left the
+        # stamp alone); a sweep of one rule is stamped as before.
+        stamp[b"x.massspec.sweep.rules"] = json.dumps(
+            {str(lv): settings.rule_for(lv).name for lv in sorted(set(plan.levels))}).encode()  # fmt: skip
     if settings.shadows:
         stamp[b"x.massspec.sweep.shadows"] = json.dumps(
             {str(lv): sh.describe() for lv, sh in sorted(settings.shadows.items())}).encode()  # fmt: skip
