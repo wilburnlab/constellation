@@ -74,6 +74,7 @@ from constellation.massspec.search.ladder.scorer import (
     _co_isolation,
     _evidence_rows,
     _ion_rows,
+    _check_unchanged,
     _ladder_run,
     _ladder_setup,
     _plan_digest,
@@ -376,7 +377,12 @@ class LadderCompetitor:
             raise ValueError("competition scores with parameters")
         object.__setattr__(self, "max_queries", _check_max_queries(self.max_queries))
         object.__setattr__(self, "k", _check_k(self.k))
-        object.__setattr__(self, "_key", self.context.parameters.key())
+        # The reducer's own copy of the parameters and its key, checked again
+        # before every batch, as LadderScorer does (Codex's second re-review
+        # of PR A, B; D36).
+        snapshot = self.context.parameters.snapshot()
+        object.__setattr__(self, "context", replace(self.context, parameters=snapshot))
+        object.__setattr__(self, "_key", snapshot.key())
         if self.context.g == "purity" and self.totals is None:
             raise ValueError("these parameters' g is the purity's: give the run's window totals (totals=...)")
 
@@ -386,6 +392,7 @@ class LadderCompetitor:
                 "ladder_scored_queries": LADDER_SCORED_QUERY_TABLE}  # fmt: skip
 
     def reduce(self, batch) -> dict[str, pa.Table]:
+        _check_unchanged(self.context.parameters, self._key)
         check_sweep(batch, self.context)
         kept, counts, queries = [], [], []
         # Each chunk on a batch of its own, as LadderScorer scores (Codex's
@@ -660,7 +667,12 @@ class LadderLocalizer:
         if self.context.parameters is None:
             raise ValueError("competition scores with parameters")
         object.__setattr__(self, "max_queries", _check_max_queries(self.max_queries))
-        object.__setattr__(self, "_key", self.context.parameters.key())
+        # The reducer's own copy of the parameters and its key, checked again
+        # before every batch, as LadderScorer does (Codex's second re-review
+        # of PR A, B; D36).
+        snapshot = self.context.parameters.snapshot()
+        object.__setattr__(self, "context", replace(self.context, parameters=snapshot))
+        object.__setattr__(self, "_key", snapshot.key())
         if self.context.g == "purity" and self.totals is None:
             raise ValueError("these parameters' g is the purity's: give the run's window totals (totals=...)")
         object.__setattr__(self, "_groups", np.unique(_pairs(self.group_scan, self.group_family)))
@@ -671,6 +683,7 @@ class LadderLocalizer:
         return {"ladder_localization": LADDER_PARTIAL_TABLE, "ladder_leader_ions": LADDER_ION_TABLE}
 
     def reduce(self, batch) -> dict[str, pa.Table]:
+        _check_unchanged(self.context.parameters, self._key)
         check_sweep(batch, self.context)
         rows, ions = [], []
         for sub in _chunks(batch, self.max_queries):

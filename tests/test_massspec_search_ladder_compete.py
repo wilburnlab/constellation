@@ -550,3 +550,24 @@ def test_real_families_carry_their_population_into_the_stamp(library_run):
     bundle, targets, families, ps = library_run
     comp = C.compete_ladder(bundle, targets, families, ps, mu_run=0.0, layout="scan_major", k=1)
     assert _stamped_population(comp.candidates) == family_population(families) is not None
+
+
+def test_competition_reducers_refuse_parameters_changed_under_their_key(run):
+    """Both passes' reducers score with their own copy of the parameters and
+    refuse a change made through them (Codex's second re-review of PR A, B,
+    applied to competition)."""
+    bundle, targets, families, ps, _ = run
+    index = C.FamilyIndex.of(targets, families)
+    from constellation.massspec.search.ladder.evidence import LadderContext
+
+    ctx = LadderContext(parameters=ps, configuration=ps.objective, mu_run=0.0)
+    for red in (C.LadderCompetitor(context=ctx, families=index, totals=None, acquisition_id=0, k=1),
+                C.LadderLocalizer(context=ctx, families=index, totals=None, acquisition_id=0,
+                                  group_scan=np.zeros(0, np.int64), group_family=np.zeros(0, np.int64),
+                                  leader_scan=np.zeros(0, np.int64), leader_target=np.zeros(0, np.int64))):  # fmt: skip
+        assert red.context.parameters is not ps
+        mode = next(iter(red.context.parameters.params))
+        p = red.context.parameters.params[mode]
+        red.context.parameters.params[mode] = dataclasses.replace(p, a=np.full_like(p.a, 5.0))
+        with pytest.raises(ValueError, match="changed after it took their key"):
+            red.reduce(None)
