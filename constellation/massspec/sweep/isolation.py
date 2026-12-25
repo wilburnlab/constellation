@@ -192,8 +192,14 @@ class IsolationEnvelope:
     def n_queries(self) -> int:
         return int(self.truncated.size)
 
-    def counts(self) -> np.ndarray:
-        return np.diff(self.offsets)
+    def counts(self, queries: np.ndarray | None = None) -> np.ndarray:
+        """Each query's count, or that of ``queries`` alone (their offsets
+        subtracted, not the whole plan's diffed and indexed: Codex's
+        re-review of §1.3 found that done for every window group)."""
+        if queries is None:
+            return np.diff(self.offsets)
+        queries = np.asarray(queries, np.int64)
+        return self.offsets[queries + 1] - self.offsets[queries]
 
     def query_of(self) -> np.ndarray:
         """Each isotope's query."""
@@ -201,7 +207,7 @@ class IsolationEnvelope:
 
     def take(self, queries: np.ndarray) -> IsolationEnvelope:
         queries = np.asarray(queries, np.int64)
-        n = self.counts()[queries]
+        n = self.counts(queries)
         at = ragged_arange(self.offsets[queries], n)
         offsets = np.zeros(queries.size + 1, np.int64)
         np.cumsum(n, out=offsets[1:])

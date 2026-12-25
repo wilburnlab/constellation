@@ -459,49 +459,89 @@ def reference_offsets(counts: np.ndarray) -> np.ndarray:
     return counts @ _reference_offsets()
 
 
+def _single_atom(e: int, n_terms: int) -> tuple[np.ndarray, np.ndarray] | None:
+    """Element ``e`` (``ELEMENT_SYMBOLS`` order) as one atom: its normalized
+    abundance polynomial P_e (bin 0 its lightest natural isotope) and
+    Q_e(x) = Σ_j p_j·d_j·x^j, each isotope weighed by its defect d_j (its
+    exact mass less the lightest's and less j·``ISOTOPE_MASS_DIFF``), both
+    float64 from the exact abundances and cut at ``n_terms``; None for an
+    element of one natural isotope (nothing to place)."""
+    natural = [i for i in ELEMENTS[ELEMENT_SYMBOLS[e]].isotopes if i.abundance > 0]
+    if len(natural) < 2:
+        return None
+    base = min(natural, key=lambda i: i.mass_number)
+    p = np.zeros(n_terms)
+    q = np.zeros(n_terms)
+    total = sum(i.abundance for i in natural)
+    for i in natural:
+        j = i.mass_number - base.mass_number
+        if j < n_terms:
+            p[j] = i.abundance / total
+            q[j] = i.abundance / total * (i.exact_mass - base.exact_mass - j * ISOTOPE_MASS_DIFF)
+    return p, q
+
+
+def _truncated_product(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """The first ``K`` coefficients of a·b for ``(..., K)`` series, each
+    coefficient summed over j in increasing order, one elementwise step a
+    term: a row's value depends on its own coefficients alone, whatever
+    else is in the array (no matrix product, whose blocking changes the
+    rounding with the batch: Codex's re-review of ladder-evidence §1.3)."""
+    k = a.shape[-1]
+    out = np.zeros(np.broadcast_shapes(a.shape, b.shape))
+    for i in range(k):
+        acc = out[..., i]
+        for j in range(i + 1):
+            acc += a[..., j] * b[..., i - j]
+    return out
+
+
+@functools.lru_cache(maxsize=1 << 14)
+def _atoms_series(e: int, count: int, n_terms: int) -> tuple[np.ndarray, np.ndarray]:
+    """``count`` atoms of element ``e``: P_e^count and its first mass
+    moment M = count·Q_e·P_e^(count−1) (the coefficient of x^k the summed
+    defect of the bin's isotopologues, weighed by their probability), both
+    cut at ``n_terms``, by squaring with the product rule (M(P·R) = M_P·R +
+    P·M_R). Every term of P is a product of non-negative numbers, so a far
+    bin is computed to its own relative precision and a bin no
+    isotopologue reaches is exactly 0. Read-only."""
+    def times(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+        return np.convolve(a, b)[:n_terms]
+
+    one = _single_atom(e, n_terms)
+    p_out = np.zeros(n_terms)
+    p_out[0] = 1.0
+    m_out = np.zeros(n_terms)
+    if one is not None and count:
+        p, m = one
+        n = int(count)
+        while n:
+            if n & 1:
+                p_out, m_out = times(p_out, p), times(m_out, p) + times(p_out, m)
+            n >>= 1
+            if n:
+                p, m = times(p, p), 2.0 * times(m, p)
+    p_out.setflags(write=False)
+    m_out.setflags(write=False)
+    return p_out, m_out
+
+
 @functools.lru_cache(maxsize=None)
-def _moment_series(n_terms: int) -> tuple[np.ndarray, np.ndarray]:
-    """Per element (rows in ``ELEMENT_SYMBOLS`` order), the first
-    ``n_terms`` coefficients of log P_e(x) and of Q_e(x) / P_e(x), in
-    float64 from the exact abundances: P_e is the element's normalized
-    abundance polynomial (bin 0 its lightest natural isotope) and
-    Q_e(x) = Σ_j p_j·d_j·x^j weighs each isotope by its defect d_j, its
-    exact mass less the lightest's and less j·``ISOTOPE_MASS_DIFF``. NaN
-    rows for an element whose lightest natural isotope is not its
-    monoisotopic one (``reference_offsets``)."""
-    logs = np.zeros((len(ELEMENT_SYMBOLS), n_terms), dtype=np.float64)
-    ratios = np.zeros((len(ELEMENT_SYMBOLS), n_terms), dtype=np.float64)
-    offsets = _reference_offsets()
-    for e, symbol in enumerate(ELEMENT_SYMBOLS):
-        natural = [i for i in ELEMENTS[symbol].isotopes if i.abundance > 0]
-        if len(natural) < 2:
+def _defect_per_neutron() -> float:
+    """The largest |d_j| / j over every natural isotope of every element:
+    no isotopologue's summed defect at shift k exceeds k times it, so no
+    bin's mean does (the physical bound :func:`isotope_mass_defects`
+    holds its values to)."""
+    out = 0.0
+    for e in range(len(ELEMENT_SYMBOLS)):
+        one = _single_atom(e, 64)
+        if one is None:
             continue
-        if offsets[e]:
-            logs[e] = ratios[e] = np.nan
-            continue
-        base = min(natural, key=lambda i: i.mass_number)
-        size = max(max(i.mass_number for i in natural) - base.mass_number + 1, n_terms)
-        p_e = np.zeros(size)
-        q_e = np.zeros(size)
-        for i in natural:
-            j = i.mass_number - base.mass_number
-            p_e[j] = i.abundance
-            q_e[j] = i.abundance * (i.exact_mass - base.exact_mass - j * ISOTOPE_MASS_DIFF)
-        total = p_e.sum()
-        p_e, q_e = p_e / total, q_e / total
-        # Q/P by long division, log P from (log P)' = P'/P.
-        ratio = np.zeros(n_terms)
-        log = np.zeros(n_terms)
-        log[0] = np.log(p_e[0])
-        for i in range(n_terms):
-            ratio[i] = (q_e[i] - sum(p_e[j] * ratio[i - j] for j in range(1, i + 1))) / p_e[0]
-        for i in range(1, n_terms):
-            # i·L_i = i·p_i/p_0 − Σ_{k=1}^{i−1} k·L_k·p_{i−k}/p_0
-            log[i] = (i * p_e[i] - sum(k * log[k] * p_e[i - k] for k in range(1, i))) / (i * p_e[0])
-        logs[e], ratios[e] = log, ratio
-    logs.setflags(write=False)
-    ratios.setflags(write=False)
-    return logs, ratios
+        p, q = one
+        j = np.flatnonzero(p[1:] > 0) + 1
+        if j.size:
+            out = max(out, float(np.max(np.abs(q[j] / p[j]) / j)))
+    return out
 
 
 def isotope_mass_defects(counts: np.ndarray, n_peaks: int) -> np.ndarray:
@@ -512,34 +552,58 @@ def isotope_mass_defects(counts: np.ndarray, n_peaks: int) -> np.ndarray:
     seen at this mean). For PEPTIDEMK's y2 ion (C₁₁H₂₃N₃O₃S) M+2 is
     −0.0086 Da off the ladder, mostly ³⁴S: 31 ppm at 280 Th.
 
-    The bin's first mass moment is the coefficient of x^k in P(x) · S(x),
-    S = Σ_e n_e·Q_e/P_e (Q_e weighing each isotope of element e by its
-    defect), and P = exp(Σ_e n_e·log P_e), all as power series truncated
-    at ``n_peaks`` terms in float64 from the exact abundances: the moment
-    of a far bin is a difference of much larger terms, so P is not taken
-    from :func:`isotope_distributions`, whose float32 abundances moved a
-    bin of 10⁻¹⁰ by 10⁻⁶ Da. NaN where :func:`reference_offsets` is not 0
-    (bin 0 is not the monoisotopic isotopologue), and 0 in a bin holding
-    nothing (no isotopologue reaches it)."""
+    A bin's probability P_k and first mass moment M_k (the sum over its
+    isotopologues of probability times summed defect) are the coefficients
+    of x^k in Π_e P_e^{n_e} and in its product-rule moment, each element's
+    pair taken once per (element, count) by squaring (``_atoms_series``),
+    and the elements multiplied in ``ELEMENT_SYMBOLS`` order, row by row,
+    as series cut at ``n_peaks`` terms in float64 from the exact
+    abundances; the mean is M_k / P_k. Every P term is a sum of products of
+    non-negative numbers, so a far bin keeps its own relative precision,
+    and a bin no isotopologue reaches is exactly 0 (its defect 0: the
+    nominal spacing). Each row's value is its own composition's, bit for
+    bit, whatever else is in the call.
+
+    Until Codex's re-review of ladder-evidence §1.3 the moments were a
+    power series exp(Σ n_e log P_e) through two matrix products: a far
+    bin was a difference of much larger terms, so PEPTIDEMK's b2 M+26 and
+    M+27 ran backwards, ``A[Formula:Br]K``'s b1 M+33 came out at
+    −2.9 × 10²⁶ Th, and the products' blocking changed with the batch, so
+    one target's M+6 moved with what it was compiled beside and a point
+    matched in one chunking and not in another.
+
+    NaN where :func:`reference_offsets` is not 0 (bin 0 is not the
+    monoisotopic isotopologue)."""
     counts = np.asarray(counts, dtype=np.int64)
+    if counts.ndim != 2 or counts.shape[1] != len(ELEMENT_SYMBOLS):
+        raise ValueError(f"counts must be (N, {len(ELEMENT_SYMBOLS)}); got {counts.shape}")
+    if (counts < 0).any():
+        raise ValueError("a composition's atom counts are >= 0")
     n = counts.shape[0]
-    logs, ratios = _moment_series(n_peaks)
-    c = counts.astype(np.float64)
-    b = c @ np.nan_to_num(logs)
-    s = c @ np.nan_to_num(ratios)
-    # exp of the series, its constant term taken out (it cancels): a_0 = 1,
-    # i·a_i = Σ_{k=1}^{i} k·b_k·a_{i−k}.
-    a = np.zeros((n, n_peaks))
-    a[:, 0] = 1.0
-    for i in range(1, n_peaks):
-        a[:, i] = sum(k * b[:, k] * a[:, i - k] for k in range(1, i + 1)) / i
-    moment = np.zeros((n, n_peaks))
-    for k in range(n_peaks):
-        moment[:, k] = (a[:, : k + 1] * s[:, k::-1]).sum(axis=1)
+    k = int(n_peaks)
+    out = np.zeros((n, k))
+    if n == 0 or k == 0:
+        return out
+    shifted = reference_offsets(counts) != 0
+    p = np.zeros((n, k))
+    p[:, 0] = 1.0
+    m = np.zeros((n, k))
+    for e in np.flatnonzero((counts > 0).any(axis=0)).tolist():
+        if _single_atom(e, 1) is None:
+            continue
+        column = counts[:, e]
+        values, which = np.unique(column, return_inverse=True)
+        series = [_atoms_series(e, int(v), k) for v in values.tolist()]
+        pe = np.stack([s[0] for s in series])[which.reshape(-1)]
+        me = np.stack([s[1] for s in series])[which.reshape(-1)]
+        p, m = _truncated_product(p, pe), _truncated_product(m, pe) + _truncated_product(p, me)
     with np.errstate(invalid="ignore", divide="ignore"):
-        out = np.where(a > 0, moment / np.where(a > 0, a, 1.0), 0.0)
+        out = np.where(p > 0, m / np.where(p > 0, p, 1.0), 0.0)
     out[:, 0] = 0.0
-    out[reference_offsets(counts) != 0] = np.nan
+    bound = np.arange(k) * _defect_per_neutron() * (1 + 1e-9) + 1e-12
+    if not (np.abs(out) <= bound[None, :]).all():
+        raise RuntimeError("an isotope bin's mean mass fell outside what its isotopes allow: a numerical fault")
+    out[shifted] = np.nan
     return out
 
 

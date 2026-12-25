@@ -60,12 +60,19 @@ def _expand_parens(formula: str) -> str:
             return formula
         inner = m.group(1)
         mult = int(m.group(2)) if m.group(2) else 1
+        # The whole group read as a formula of its own before it is
+        # expanded: until Codex's re-review of ladder-evidence §1.3 only its
+        # tokens were, so ``(H-)2`` became H2, ``([13C2])2H4`` C4H4 and
+        # ``(C!H)2`` C2H2.
+        if _FORMULA_RE.fullmatch(inner) is None:
+            raise ValueError(f"cannot parse formula group {m.group(0)!r}: element symbols with optional (signed) "
+                             "counts are read; isotopes in brackets and other characters are not")  # fmt: skip
         # Multiply each element count inside the group.
         expanded_parts = []
         for sym, count in _TOKEN_RE.findall(inner):
             if not sym:
                 continue
-            n = int(count) if count not in ("", "-") else 1
+            n = int(count) if count else 1
             expanded_parts.append(f"{sym}{n * mult}")
         formula = formula[: m.start()] + "".join(expanded_parts) + formula[m.end() :]
 

@@ -21,7 +21,7 @@ that is not a b or y ion without a loss.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -121,11 +121,18 @@ class FragmentEnvelopeRows:
 
 
 def fragment_envelope_rows(batch: QueryBatch, level: int = 2, queries: np.ndarray | None = None) -> FragmentEnvelopeRows:
-    """:meth:`QueryBatch.fragment_envelope` (module docstring)."""
+    """:meth:`QueryBatch.fragment_envelope` (module docstring). It builds an
+    entry for every eligible cell, so the batch must be sized by its cells
+    (a reducer declaring ``zero_fills``) and ``queries`` a strictly
+    ascending subset of the batch's: checked here, the exported entry point
+    (until Codex's re-review of §1.3 only the method checked, and this
+    function built 288 entries for a batch sized by matches alone)."""
     from constellation.massspec.sweep.queries import _peptides, _peptidoform
 
     if level < 2:
         raise ValueError(f"a fragment envelope is a fragment level's (MS2 and above), not MS{level}'s")
+    batch._check_sized_for_cells("fragment_envelope")
+    queries = batch._subset(queries, "fragment_envelope")
     plan = batch.plan
     channels = plan.channels_for_level(level)
     if channels is None:
@@ -134,8 +141,9 @@ def fragment_envelope_rows(batch: QueryBatch, level: int = 2, queries: np.ndarra
     env = plan.isolation_envelope
     n_pairs = t.query.size
     qs = np.unique(t.query)
-    # The ions: every fragment channel of the queries with a pair.
-    n_ch = channels.counts()[qs]
+    # The ions: every fragment channel of the queries with a pair (their
+    # counts gathered: the whole plan's were made for each call).
+    n_ch = channels.counts(qs)
     ion_start = np.zeros(qs.size + 1, np.int64)
     np.cumsum(n_ch, out=ion_start[1:])
     ch_at = ragged_arange(channels.offsets[qs], n_ch)
@@ -143,22 +151,31 @@ def fragment_envelope_rows(batch: QueryBatch, level: int = 2, queries: np.ndarra
     modelled_q = env.modelled[qs]
     _, distinct, peptide = _peptides(plan.targets.column("modified_sequence").take(pa.array(qs)))
     parsed = [_peptidoform(m) for m in distinct]
-    ion_peptide = np.repeat(np.where(modelled_q, peptide, -1), n_ch)
-    ion_width = np.where(ion_peptide >= 0, env.counts()[ion_q], 0)
+    # A query whose precursor envelope is not modelled has no fragment
+    # envelope. Why is the composition's reason where it has one (selenium:
+    # ``isotope_reference``, an impossible substitution:
+    # ``composition_unknown``), found for queries that have a sequence and a
+    # charge under an envelope of isotopes; ``no_envelope`` otherwise (a bare
+    # m/z, an ``Isolation(envelope="monoisotopic")`` plan). Until Codex's
+    # re-review of §1.3 the sweep said ``no_envelope`` where the pure API
+    # said ``isotope_reference``.
+    explain = ~modelled_q & (peptide >= 0) & (plan.precursor_charge[qs] >= 1) & (plan.isolation.envelope != "monoisotopic")
+    ion_peptide = np.repeat(np.where(modelled_q | explain, peptide, -1), n_ch)
+    ion_modelled = np.repeat(modelled_q, n_ch)
+    ion_width = np.where(ion_peptide >= 0, env.counts(ion_q), 0)
     # Each distinct ion (peptide, series, bond, loss, width) once: one ion
     # recurs at every isotope channel and in every query of its peptide
     # (Codex's review: compositions and distributions were made for each).
     key = np.column_stack([ion_peptide, channels.ion_type[ch_at].astype(np.int64),
                            channels.position[ch_at].astype(np.int64), channels.loss[ch_at].astype(np.int64),
-                           ion_width])  # fmt: skip
+                           ion_width, ion_modelled.astype(np.int64)])  # fmt: skip
     ions, ion_of = _distinct_rows(key)
     compositions = fragment_compositions(parsed, ions[:, 0], ions[:, 1], ions[:, 2], ions[:, 3])
     reason = compositions.reason.copy()
-    # A query whose precursor envelope is not modelled has no fragment envelope.
-    reason[ions[:, 0] < 0] = NO_ENVELOPE
+    # No envelope where the query has none and its composition says no more.
+    reason[(ions[:, 0] < 0) | ((ions[:, 5] == 0) & (reason == MODELLED))] = NO_ENVELOPE
     width = np.where(reason == MODELLED, ions[:, 4], 0)
-    envelopes = fragment_envelopes(type(compositions)(compositions.fragment, compositions.complement, reason), width,
-                                   tail=plan.isolation.tail)  # fmt: skip
+    envelopes = fragment_envelopes(replace(compositions, reason=reason), width, tail=plan.isolation.tail)
 
     # One entry per (pair, channel of its query).
     pq = np.searchsorted(qs, t.query)

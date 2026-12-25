@@ -156,12 +156,15 @@ class _Cells:
 
 @pytest.mark.parametrize("layout", _LAYOUTS)
 def test_h9_a_cell_on_a_curve_has_its_shadows_and_their_exposure(tmp_path, layout):
-    """A channel and its +4 shadow stored 0.003 Th above their theoretical
-    m/z, the scan starting 0.001 above the channel: on the curve's axis the
-    channel and every shadow position is acquired, at MS1 and MS2 (it was
-    count and exposure −1)."""
+    """A channel and a shadow (+4 at MS2, +8 at MS1) stored 0.003 Th above
+    their theoretical m/z, the scan starting 0.001 above the channel: on the
+    curve's axis the channel and every shadow position is acquired, at MS1
+    and MS2 (it was count and exposure −1). At MS1 the plan's isotope
+    channels reach M+7, so +4 to +7 are the precursor's own isotopes, not
+    chance, and are not exposed (M7, Codex's re-review of §1.3): 16 of the
+    20 positions above the channel."""
     y, z = float(_PLAN.fragments.mz[5]), int(_PLAN.fragments.fragment_charge[5])
-    s = _scans([_X + 0.003, _X + 0.003 + 4 * MASS_CLUSTER_SPACING / 2], [25.0, 25.0], start=_X + 0.001)
+    s = _scans([_X + 0.003, _X + 0.003 + 8 * MASS_CLUSTER_SPACING / 2], [25.0, 25.0], start=_X + 0.001)
     s[1].update(mz=np.array([y + 0.003, y + 0.003 + 4 * MASS_CLUSTER_SPACING / z]), intensity=np.ones(2),
                 scan_window_lower=y + 0.001)  # fmt: skip
     b = _on_axis(tmp_path, "shift", s, w._axis("a", 0.003))
@@ -172,7 +175,9 @@ def test_h9_a_cell_on_a_curve_has_its_shadows_and_their_exposure(tmp_path, layou
           layout=layout)  # fmt: skip
     for level in levels:
         got = _Cells.seen[level]
-        assert got["matched"] == [True] and got["shadow_count"] == [1] and got["shadow_exposed"] == [20], (level, got)
+        exposed = {1: 16, 2: 20}[level]
+        assert got["matched"] == [True] and got["shadow_count"] == [1] and got["shadow_exposed"] == [exposed], \
+            (level, got)  # fmt: skip
         assert got["shadow_exposed_hits"] == [1]
 
 

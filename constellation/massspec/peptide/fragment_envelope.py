@@ -44,7 +44,7 @@ from dataclasses import dataclass, replace
 
 import numpy as np
 
-from constellation.core.chem.elements import ELEMENTS
+from constellation.core.chem.elements import ELEMENT_SYMBOLS, ELEMENTS
 from constellation.core.chem.isotopes import isotope_distributions, isotope_mass_defects, reference_offsets
 from constellation.core.chem.modifications import UNIMOD, ModVocab
 from constellation.core.sequence.proforma import Peptidoform, TaggedMod, parse_isotope_label
@@ -63,6 +63,8 @@ __all__ = [
     "fragment_envelopes",
     "joint_shares",
     "isotope_defects",
+    "isotope_reach",
+    "substitution_deficits",
 ]
 
 #: Why an ion has no model, as a code into this tuple (0: it has one).
@@ -86,22 +88,48 @@ _REFUSED_LABEL_ELEMENTS = frozenset({"H", "O"})
 @dataclass(frozen=True)
 class FragmentCompositions:
     """Per ion, the neutral natural-abundance element counts of its
-    fragment and its complement (``(n, E)`` int64, ``ELEMENT_SYMBOLS``
-    order; zero where not modelled) and why it is not modelled
-    (``reason``, a code into :data:`REASONS`; 0 where it is)."""
+    fragment and its complement and why it is not modelled (``reason``, a
+    code into :data:`REASONS`; 0 where it is). The counts are held for the
+    elements any ion holds alone (``columns``, indices into
+    ``ELEMENT_SYMBOLS``; ``fragment_counts`` and ``complement_counts``,
+    ``(n, len(columns))`` int64, zero where not modelled): until Codex's
+    re-review of §1.3 they were ``(n, E)``, 118 columns an ion, 1.1 GB
+    each for 1.2 million ions. :attr:`fragment` and :attr:`complement` give
+    the ``(n, E)`` arrays."""
 
-    fragment: np.ndarray
-    complement: np.ndarray
+    columns: np.ndarray
+    fragment_counts: np.ndarray
+    complement_counts: np.ndarray
     reason: np.ndarray
 
     @property
     def modelled(self) -> np.ndarray:
         return self.reason == MODELLED
 
+    def _full(self, part: np.ndarray) -> np.ndarray:
+        out = np.zeros((part.shape[0], len(ELEMENTS)), np.int64)
+        out[:, self.columns] = part
+        return out
+
+    @property
+    def fragment(self) -> np.ndarray:
+        """``(n, E)`` int64, ``ELEMENT_SYMBOLS`` order."""
+        return self._full(self.fragment_counts)
+
+    @property
+    def complement(self) -> np.ndarray:
+        """``(n, E)`` int64, ``ELEMENT_SYMBOLS`` order."""
+        return self._full(self.complement_counts)
+
     @property
     def precursor(self) -> np.ndarray:
         """F + C: the precursor's natural composition, for every modelled ion."""
-        return self.fragment + self.complement
+        return self._full(self.fragment_counts + self.complement_counts)
+
+    def take(self, rows) -> FragmentCompositions:
+        """These ions' rows (an index or a slice)."""
+        return FragmentCompositions(self.columns, self.fragment_counts[rows], self.complement_counts[rows],
+                                    self.reason[rows])  # fmt: skip
 
 
 @dataclass(frozen=True)
@@ -202,9 +230,11 @@ def fragment_compositions(
     a neutral loss; ``composition_unknown`` for a peptide with a bare mass
     delta where it applies (a fixed one placed first: ``<[+57]@C>PEPTIDEK``
     is modelled, having no C), or with a residue whose isotopic
-    substitution names atoms it lacks (``G[Label:13C(6)15N(2)]``: the
-    clamp took them from the rest of the peptide); ``isotope_reference``
-    for a peptide holding an element whose lightest isotope is not its
+    substitution or loss names atoms the residue does not have in the
+    chain (:func:`substitution_deficits`: ``G[Label:13C(6)15N(2)]``, and
+    an internal ``G[Label:18O(2)]``, glycine holding one oxygen in a chain
+    though two as a peptide of its own); ``isotope_reference`` for a
+    peptide holding an element whose lightest isotope is not its
     monoisotopic one (:data:`REASONS`). Refused (``ValueError``): a global
     label on H or O, and a peptidoform the linear fragment ladder refuses."""
     peptide = np.asarray(peptide, np.int64)
@@ -217,8 +247,6 @@ def fragment_compositions(
     if loss is not None:
         reason[(np.asarray(loss) > 0) & (reason == MODELLED)] = NEUTRAL_LOSS
     reason[peptide < 0] = NO_PEPTIDE
-    fragment = np.zeros((n, n_el), np.int64)
-    complement = np.zeros((n, n_el), np.int64)
 
     used = np.unique(peptide[reason == MODELLED])
     placed: list[Peptidoform] = []
@@ -251,29 +279,12 @@ def fragment_compositions(
 
     # Each known peptide's units, every distinct one composed once.
     known = np.flatnonzero(why == MODELLED)
-    unit_of, units = _units([placed[u] for u in known.tolist()])
-    natural = (natural_abundance_compositions(units, vocab=vocab, clamp=False).numpy().astype(np.int64)
-               if units else np.zeros((0, n_el), np.int64))  # fmt: skip
-    water = np.zeros(n_el, np.int64)
-    water[ELEMENTS.index("H")] = 2
-    water[ELEMENTS.index("O")] = 1
-    # The elements any unit holds: the sums run over them alone.
-    cols = np.union1d(np.flatnonzero((natural != 0).any(axis=0)), np.flatnonzero(water))
-    starts = np.zeros(known.size + 1, np.int64)
-    np.cumsum(lengths[known], out=starts[1:])
-    cum = np.zeros((int(starts[-1]) + 1, cols.size), np.int64)
-    if unit_of.size:
-        np.cumsum(natural[unit_of][:, cols], axis=0, out=cum[1:])
-    # A peptide one of whose units is negative: a substitution naming atoms
-    # its residue lacks.
-    bad_unit = np.zeros(known.size, bool)
-    if unit_of.size:
-        neg = (natural[unit_of] < 0).any(axis=1)
-        bad_unit = np.add.reduceat(neg.astype(np.int64), starts[:-1]) > 0 if known.size else bad_unit
-    w = water[cols]
+    table = _UnitTable.of([placed[u] for u in known.tolist()], vocab)
+    cols, cum, starts, w = table.columns, table.cum, table.starts, table.water
     whole_k = cum[starts[1:]] - cum[starts[:-1]] - (lengths[known] - 1)[:, None] * w
     whole_full = np.zeros((known.size, n_el), np.int64)
     whole_full[:, cols] = whole_k
+    bad_unit = table.deficit()
     why[known[bad_unit]] = COMPOSITION_UNKNOWN
     shifted = known[~bad_unit]
     why[shifted[reference_offsets(np.maximum(whole_full[~bad_unit], 0)) != 0]] = ISOTOPE_REFERENCE
@@ -281,8 +292,10 @@ def fragment_compositions(
     if used.size and at.size:
         reason[at] = why[which[at]]
     at = np.flatnonzero(reason == MODELLED)
+    fragment = np.zeros((n, cols.size), np.int64)
+    complement = np.zeros((n, cols.size), np.int64)
     if at.size == 0:
-        return FragmentCompositions(fragment, complement, reason)
+        return FragmentCompositions(cols, fragment, complement, reason)
     row = np.searchsorted(known, which[at])  # each ion's peptide among the known
     pos = position[at]
     whole = whole_k[row]
@@ -293,10 +306,83 @@ def fragment_compositions(
     c = whole - f
     negative = (f < 0).any(axis=1) | (c < 0).any(axis=1)
     keep = at[~negative]
-    fragment[keep[:, None], cols[None, :]] = f[~negative]
-    complement[keep[:, None], cols[None, :]] = c[~negative]
+    fragment[keep] = f[~negative]
+    complement[keep] = c[~negative]
     reason[at[negative]] = COMPOSITION_UNKNOWN
-    return FragmentCompositions(fragment, complement, reason)
+    return FragmentCompositions(cols, fragment, complement, reason)
+
+
+@dataclass(frozen=True)
+class _UnitTable:
+    """Peptides cut into units (:func:`_units`), each distinct unit
+    composed once, unclamped: ``natural`` (distinct units, E), each residue's
+    unit (``unit_of``, concatenated in peptide order) and each peptide's
+    first residue (``starts``, with the end); ``columns`` the elements any
+    unit or water holds, ``cum`` the residues' cumulative compositions over
+    them (a row of zeros first) and ``water`` H₂O over them."""
+
+    natural: np.ndarray
+    unit_of: np.ndarray
+    starts: np.ndarray
+    columns: np.ndarray
+    cum: np.ndarray
+    water: np.ndarray
+
+    @classmethod
+    def of(cls, placed: Sequence[Peptidoform], vocab: ModVocab) -> _UnitTable:
+        n_el = len(ELEMENTS)
+        unit_of, units = _units(placed)
+        natural = (natural_abundance_compositions(units, vocab=vocab, clamp=False).numpy().astype(np.int64)
+                   if units else np.zeros((0, n_el), np.int64))  # fmt: skip
+        water = np.zeros(n_el, np.int64)
+        water[ELEMENTS.index("H")] = 2
+        water[ELEMENTS.index("O")] = 1
+        cols = np.union1d(np.flatnonzero((natural != 0).any(axis=0)), np.flatnonzero(water))
+        lengths = np.fromiter((len(pf.sequence) for pf in placed), np.int64, len(placed))
+        starts = np.zeros(len(placed) + 1, np.int64)
+        np.cumsum(lengths, out=starts[1:])
+        cum = np.zeros((int(starts[-1]) + 1, cols.size), np.int64)
+        if unit_of.size:
+            np.cumsum(natural[unit_of][:, cols], axis=0, out=cum[1:])
+        return cls(natural, unit_of, starts, cols, cum, water[cols])
+
+    def deficit(self) -> np.ndarray:
+        """Per peptide, whether one of its residues holds fewer of an
+        element in the chain than its modifications take: a unit is a
+        one-residue peptide, a residue and a water, and in the chain an
+        internal residue holds the residue alone, the first one an H more
+        (the N terminus) and the last an OH more (the C terminus). Until
+        Codex's re-review of §1.3 the unit was judged with its water, so
+        ``AAAG[Label:18O(2)]K`` (an internal glycine holds one oxygen) and
+        ``[Label:2H(4)]`` on it (three hydrogens) were modelled."""
+        n_pep = self.starts.size - 1
+        if self.unit_of.size == 0:
+            return np.zeros(n_pep, bool)
+        h, o = np.flatnonzero(self.columns == ELEMENTS.index("H"))[0], np.flatnonzero(self.columns == ELEMENTS.index("O"))[0]
+        chain = self.natural[self.unit_of][:, self.columns] - self.water
+        first, last = self.starts[:-1], self.starts[1:] - 1
+        chain[first, h] += 1
+        chain[last, h] += 1
+        chain[last, o] += 1
+        neg = (chain < 0).any(axis=1).astype(np.int64)
+        return np.add.reduceat(neg, first) > 0
+
+
+def substitution_deficits(peptidoforms: Sequence[Peptidoform], *, vocab: ModVocab = UNIMOD) -> np.ndarray:
+    """Per peptidoform (fixed modifications placed where they apply), whether
+    a residue's modifications take atoms it does not hold in the chain
+    (``_UnitTable.deficit``): its composition is then not known, for the
+    precursor as for its fragments (``peptide.envelope.neutral_envelopes``
+    reads it, so ``G[Label:13C(6)15N(2)]K``'s precursor is not modelled
+    either; until Codex's re-review of §1.3 only a negative whole was).
+    A peptidoform without modifications has none, and is not cut."""
+    out = np.zeros(len(peptidoforms), bool)
+    modified = [i for i, pf in enumerate(peptidoforms)
+                if pf.residue_mods or pf.n_term_mods or pf.c_term_mods or pf.fixed_mods]  # fmt: skip
+    if modified:
+        table = _UnitTable.of([_placed(peptidoforms[i]) for i in modified], vocab)
+        out[np.asarray(modified)] = table.deficit()
+    return out
 
 
 def _units(peptidoforms: Sequence[Peptidoform]) -> tuple[np.ndarray, list[Peptidoform]]:
@@ -381,9 +467,15 @@ def isotope_defects(
     out = np.zeros((m, n))
     if m == 0 or n <= 1:
         return out
-    for p in np.unique(peptide[peptide >= 0]).tolist():
-        if any(parse_isotope_label(label)[1] in _REFUSED_LABEL_ELEMENTS for label in peptidoforms[p].global_isotopes):
-            peptide[peptide == p] = -1
+    # Peptides labelled on H or O, judged once each and masked in one step
+    # (until Codex's re-review of §1.3 the whole array was scanned again for
+    # each such peptide).
+    used = np.unique(peptide[peptide >= 0])
+    refused = np.fromiter((any(parse_isotope_label(label)[1] in _REFUSED_LABEL_ELEMENTS
+                               for label in peptidoforms[p].global_isotopes) for p in used.tolist()),
+                          bool, used.size)  # fmt: skip
+    if refused.any():
+        peptide[np.isin(peptide, used[refused])] = -1
     key = np.column_stack([peptide, np.asarray(ion_type, np.int64), np.asarray(position, np.int64),
                            np.zeros(m, np.int64) if loss is None else np.asarray(loss, np.int64)])  # fmt: skip
     ions, ion_of = _distinct_rows(key)
@@ -391,9 +483,44 @@ def isotope_defects(
     ok = comp.modelled
     defects = np.zeros((ions.shape[0], n))
     if ok.any():
-        frags, frag_of = _distinct_rows(comp.fragment[ok])
-        defects[ok] = isotope_mass_defects(frags, n)[frag_of]
+        frags, frag_of = _distinct_rows(comp.fragment_counts[ok])
+        full = np.zeros((frags.shape[0], len(ELEMENTS)), np.int64)
+        full[:, comp.columns] = frags
+        defects[ok] = isotope_mass_defects(full, n)[frag_of]
     return np.nan_to_num(defects, nan=0.0)[ion_of]
+
+
+#: Per element (``ELEMENTS`` order), how many bins its heaviest natural
+#: isotope lies above its lightest: the most extra neutrons an atom of it
+#: can carry, 0 for an element of one natural isotope.
+def _spans() -> np.ndarray:
+    out = np.zeros(len(ELEMENTS), np.int64)
+    for e, symbol in enumerate(ELEMENT_SYMBOLS):
+        natural = [i.mass_number for i in ELEMENTS[symbol].isotopes if i.abundance > 0]
+        if natural:
+            out[e] = max(natural) - min(natural)
+    return out
+
+
+_SPANS = _spans()
+
+
+def isotope_reach(compositions: FragmentCompositions) -> tuple[np.ndarray, np.ndarray]:
+    """Per ion, the most extra neutrons its fragment and its complement can
+    carry (int64; -1 where not modelled): its natural atoms' spans summed.
+    P_F(i) is 0 past the fragment's reach, and J_F(i) =
+    P_F(i) · Σ_k T_k · P_C(k − i) is 0 unless some transmitted precursor
+    isotope k lies in [i, i + the complement's reach]: what the evidence
+    gate holds a fragment isotope channel to (``sweep.evidence.
+    possible_channels``; Codex's re-review of §1.3 found b1 M+9 of
+    G + 24 W + K, whose glycine can carry eight, counted as evidence). The
+    reach is structural, never a computed share compared with 0: the
+    transform leaves noise of 10⁻¹⁸ where the share is exactly 0."""
+    spans = _SPANS[compositions.columns]
+    ok = compositions.modelled
+    f = np.where(ok, compositions.fragment_counts @ spans, -1).astype(np.int64)
+    c = np.where(ok, compositions.complement_counts @ spans, -1).astype(np.int64)
+    return f, c
 
 
 def _compute_width(width: np.ndarray) -> np.ndarray:
@@ -443,13 +570,13 @@ def fragment_envelopes(
     computed = _compute_width(k)
     # Every fragment and complement row with its computing width, each
     # distinct one computed once.
-    pooled = np.concatenate([compositions.fragment[rows], compositions.complement[rows]])
-    cols = np.flatnonzero((pooled != 0).any(axis=0))
-    keyed = np.column_stack([np.concatenate([computed, computed]), pooled[:, cols]])
+    pooled = np.concatenate([compositions.fragment_counts[rows], compositions.complement_counts[rows]])
+    held = np.flatnonzero((pooled != 0).any(axis=0))
+    keyed = np.column_stack([np.concatenate([computed, computed]), pooled[:, held]])
     distinct, inverse = _distinct_rows(keyed)
     dist_w = distinct[:, 0]
-    counts = np.zeros((distinct.shape[0], compositions.fragment.shape[1]), np.int64)
-    counts[:, cols] = distinct[:, 1:]
+    counts = np.zeros((distinct.shape[0], len(ELEMENTS)), np.int64)
+    counts[:, compositions.columns[held]] = distinct[:, 1:]
     tables: dict[int, tuple[np.ndarray, np.ndarray]] = {}
     for wv in np.unique(dist_w).tolist():
         sel = np.flatnonzero(dist_w == wv)

@@ -160,17 +160,25 @@ def neutral_envelopes(
     A row whose binned envelope cannot be put on this ladder
     (:func:`unbinnable`: an element whose lightest isotope is not its
     monoisotopic one, as selenium's and iron's are not, or an isotopic
-    substitution naming atoms the peptide lacks) has NaN shares, not
-    modelled; until Codex's review of ladder-evidence §1.3 a
+    substitution naming atoms the peptide lacks, judged residue by residue
+    in the chain: ``peptide.fragment_envelope.substitution_deficits``) has
+    NaN shares, not modelled; until Codex's review of ladder-evidence §1.3 a
     selenomethionine peptide's M0 was given the share of its ⁷⁴Se bin,
     0.0077 where it holds 0.43."""
     n = len(peptidoforms)
     if n == 0:
         return np.zeros((0, n_peaks)), np.zeros((0, n_peaks))
+    from constellation.massspec.peptide.fragment_envelope import substitution_deficits
+
     # Labelled atoms and a modification's heavy atoms are one isotope each:
     # no variance, only mass.
     natural = natural_abundance_compositions(peptidoforms, vocab=vocab, clamp=False).numpy().astype(np.int64)
-    unknown = unbinnable(natural)
+    # A residue whose modifications take atoms it does not hold in the chain
+    # (``G[Label:13C(6)15N(2)]K``, an internal ``G[Label:18O(2)]``) is as
+    # unknown as a negative whole: the fragment envelope's own rule, one
+    # mask for the precursor and its fragments (Codex's re-review of §1.3:
+    # such a precursor was still modelled where its fragments were not).
+    unknown = unbinnable(natural) | substitution_deficits(peptidoforms, vocab=vocab)
     counts = np.maximum(natural, 0)
     element_mono = np.array([ELEMENTS[s].monoisotopic_mass for s in ELEMENT_SYMBOLS], dtype=np.float64)
     # sum(n * m for each element present) as Python 3.12 sums floats

@@ -834,8 +834,7 @@ class QueryBatch:
         ascending subset of the batch's."""
         from constellation.massspec.sweep.fragment_envelope import fragment_envelope_rows
 
-        self._check_sized_for_cells("fragment_envelope")
-        return fragment_envelope_rows(self, level, self._subset(queries, "fragment_envelope"))
+        return fragment_envelope_rows(self, level, queries)
 
     def _subset(self, queries: np.ndarray | None, what: str) -> np.ndarray | None:
         """``queries`` checked as a strictly ascending subset of the batch's
@@ -968,7 +967,7 @@ class QueryBatch:
         an unmatched cell was given none (-1, NaN, 0, -1), nor was a cell
         whose channel its scan did not acquire (a match there is kept as a
         cell, but no shadow is judged around a channel never measured)."""
-        from constellation.massspec.sweep.shadows import exposure
+        from constellation.massspec.sweep.shadows import exposure, own_positions
 
         shadowed = self.settings.shadows_for(cells.level)
         if shadowed is None:
@@ -991,8 +990,9 @@ class QueryBatch:
         if rest.size:
             kind = "fragment_charge" if cells.level > 1 else "precursor_charge"
             idx = cells.channel_index[rest]
+            own = own_positions(cells.channels.isotope[idx], self.plan.isotope_top(cells.level)[idx], shadowed)
             exposed[rest] = exposure(self.scans, cells.row[rest], cells.channels.mz[idx],
-                                     getattr(cells.channels, kind)[idx], shadowed)  # fmt: skip
+                                     getattr(cells.channels, kind)[idx], shadowed, own=own)  # fmt: skip
         return replace(cells, shadow_count=count, shadow_intensity=intensity, shadow_hits=hits,
                        shadow_exposed=exposed, shadow_exposed_hits=exposed_hits)  # fmt: skip
 

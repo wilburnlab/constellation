@@ -75,6 +75,8 @@ __all__ = [
     "shadow_cells",
     "positions",
     "exposure",
+    "isotope_tops",
+    "own_positions",
     "MAX_CAP",
 ]
 
@@ -240,16 +242,62 @@ def positions(channel_mz: np.ndarray, channel_charge: np.ndarray, settings: Shad
     return mz[:, None] + shifts[None, :] * (settings.spacing / charge[:, None])
 
 
+def isotope_tops(channels) -> np.ndarray:
+    """Per channel, the highest isotope its plan places for the channel's
+    ion: for fragments, of the ion's block of isotope channels (each ion's
+    isotopes 0..n−1 in a row, as the plan is checked to hold them; 0 with
+    none), and for MS1 channels the highest of the query's. -1 where an ion
+    has no isotope at or above 0."""
+    from constellation.massspec.peptide.channels import FRAGMENTS
+
+    iso = np.asarray(channels.isotope, np.int64)
+    if iso.size == 0:
+        return np.zeros(0, np.int64)
+    if channels.kind == FRAGMENTS:
+        start = np.flatnonzero(np.r_[True, iso[1:] <= iso[:-1]])
+    else:
+        counts = np.diff(np.asarray(channels.offsets, np.int64))
+        start = np.asarray(channels.offsets[:-1], np.int64)[counts > 0]
+    top = np.maximum.reduceat(iso, start)
+    return np.repeat(np.maximum(top, -1), np.diff(np.r_[start, iso.size]))
+
+
+def own_positions(isotope: np.ndarray, top: np.ndarray, settings: ShadowSettings) -> np.ndarray:
+    """Per cell, a bit mask over the shifts: bit j where the j-th position
+    lies on one of the cell's ion's own isotopes, ``0 <= isotope + k_j <=
+    top`` (``top`` from :func:`isotope_tops`). Such a position is the ion
+    itself, not chance, and is neither a hit nor exposed (M7, Codex's
+    review of §1.3: y8⁺ of PEPTIDEMK in five isotopes, its M0 and M+4 each
+    counted the other as background, at 100 and 100,000). With isotopes up
+    to M+3 there is none (the shifts begin at |k| = 4), so a plan without
+    fragment isotopes, or with up to four, is given what it was. Under
+    ``count="points"`` (one position, the channel's own) none."""
+    isotope = np.asarray(isotope, np.int64)
+    if settings.count == "points" or isotope.size == 0:
+        return np.zeros(isotope.size, np.int64)
+    shifts = np.asarray(settings.shifts, np.int64)
+    at = isotope[:, None] + shifts[None, :]
+    own = (at >= 0) & (at <= np.asarray(top, np.int64)[:, None])
+    return (own.astype(np.int64) << np.arange(shifts.size, dtype=np.int64)[None, :]).sum(axis=1)
+
+
+def _bits(mask: np.ndarray, k: int) -> np.ndarray:
+    """``[cells, k]`` bool from an int64 bit mask per cell."""
+    return ((np.asarray(mask, np.int64)[:, None] >> np.arange(k, dtype=np.int64)[None, :]) & 1).astype(bool)
+
+
 #: The most (position, gap) comparisons :func:`exposure` makes at once.
 EXPOSURE_ELEMENTS = 1 << 18
 
 
 def exposure(ledger, rows: np.ndarray, channel_mz: np.ndarray, channel_charge: np.ndarray,
-             settings: ShadowSettings, *, mask: bool = False, budget: int = EXPOSURE_ELEMENTS):  # fmt: skip
+             settings: ShadowSettings, *, mask: bool = False, budget: int = EXPOSURE_ELEMENTS,
+             own: np.ndarray | None = None):  # fmt: skip
     """How many of each cell's positions (:func:`positions`) its scan
     (ledger ``rows``) acquired, by ``Ledger.acquired`` at each position's
     m/z; every one where there is no ledger (a scan with no recorded range
-    acquired everything). With ``mask``, also which (bit j for the j-th
+    acquired everything). A position on the cell's ion's own isotopes
+    (``own``, :func:`own_positions`) is never exposed. With ``mask``, also which (bit j for the j-th
     position). Cells are taken a chunk at a time, sized so that a chunk's
     positions times the most gaps any of its scans has stays within
     ``budget`` (a fixed chunk of 65,536 cells held 258 MB with one gap,
@@ -258,9 +306,11 @@ def exposure(ledger, rows: np.ndarray, channel_mz: np.ndarray, channel_charge: n
     n = rows.size
     k = 1 if settings.count == "points" else len(settings.shifts)
     full = np.int64((1 << k) - 1)
+    own = np.zeros(n, np.int64) if own is None else np.asarray(own, np.int64)
     if ledger is None:
-        count = np.full(n, k, np.int64)
-        return (count, np.full(n, full, np.int64)) if mask else count
+        bits = full & ~own
+        count = k - _bits(own, k).sum(axis=1).astype(np.int64)
+        return (count, bits) if mask else count
     gaps = (np.diff(ledger.gap_offsets)[rows] if ledger.gap_offsets is not None and n
             else np.zeros(n, np.int64))  # fmt: skip
     per_cell = k * (1 + gaps)
@@ -273,7 +323,7 @@ def exposure(ledger, rows: np.ndarray, channel_mz: np.ndarray, channel_charge: n
         done = int(ends[a - 1]) if a else 0
         b = max(int(np.searchsorted(ends, done + budget, side="right")), a + 1)
         pos = positions(channel_mz[a:b], channel_charge[a:b], settings)
-        seen = ledger.acquired(rows[a:b, None], pos)
+        seen = ledger.acquired(rows[a:b, None], pos) & ~_bits(own[a:b], k)
         out[a:b] = seen.sum(axis=1)
         if mask:
             bits[a:b] = (seen.astype(np.int64) * weights[None, :]).sum(axis=1)
@@ -293,6 +343,7 @@ def shadow_cells(
     settings: ShadowSettings,
     *,
     finite: bool = False,
+    own: np.ndarray | None = None,
     **kernel,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """The shadows of cells ``(rows[cell_row], cell_channel)`` of one window
@@ -306,7 +357,9 @@ def shadow_cells(
     half <= a <= q + half``, ``half`` from ``core.signal.tolerance_window``,
     as both kernels have it), the most intense of them taken by ``fmax`` (a
     NaN intensity never wins). So the work is the cells' positions, never
-    the chunk's scans times its channels. A point of non-finite m/z is never
+    the chunk's scans times its channels. A position on the cell's ion's own
+    isotopes (``own``, per cell, :func:`own_positions`) is never a hit. A
+    point of non-finite m/z is never
     a hit; ``finite`` says the caller has dropped them (a sweep's blocks
     have none), so the group's points are not looked over again for each
     call. ``kernel`` is accepted and not needed: the rows are the
@@ -329,6 +382,8 @@ def shadow_cells(
     b = _segment_search(points_mz, start, end, q + half, right=True)
     n = b - a
     hit = n > 0
+    if own is not None and settings.count != "points":
+        hit &= ~_bits(own, k).ravel()
     if not hit.any():
         return none
     if settings.count == "points":

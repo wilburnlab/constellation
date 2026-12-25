@@ -355,7 +355,7 @@ def dense_view(batch: QueryBatch, level: int, *, queries: np.ndarray | None = No
     n_s = int(per_query.max()) if n_q and per_query.size else 0
     slot = ragged_arange(np.zeros(n_q, np.int64), per_query)
     # The channel axis.
-    counts = channels.counts()[qs] if n_q else np.zeros(0, np.int64)
+    counts = channels.counts(qs) if n_q else np.zeros(0, np.int64)
     n_c = int(counts.max()) if n_q else 0
     first = channels.offsets[qs] if n_q else np.zeros(0, np.int64)
     c_idx = first[:, None] + np.arange(n_c)[None, :]
@@ -500,7 +500,7 @@ def _shadows(batch, level, qs, qpos, pr, slot, n_s, n_c, matched, measured, valu
     whose channel its scan acquired, ``measured``, and under
     ``cells="matched"`` matched) 0, NaN and its exposure, then each shadow
     row laid onto its cell."""
-    from constellation.massspec.sweep.shadows import exposure
+    from constellation.massspec.sweep.shadows import exposure, own_positions
 
     shadowed = batch.settings.shadows_for(level)
     if shadowed is None:
@@ -516,7 +516,10 @@ def _shadows(batch, level, qs, qpos, pr, slot, n_s, n_c, matched, measured, valu
     if gq.size:
         channels = batch.plan.channels_for_level(level)
         charge = per_channel(channels.fragment_charge if level > 1 else channels.precursor_charge, 0, np.int64)
-        exposed[gq, gs, gc] = exposure(batch.scans, row[gq, gs], mz[gq, gc], charge[gq, gc], shadowed)
+        isotope = per_channel(channels.isotope, 0, np.int64)
+        top = per_channel(batch.plan.isotope_top(level), -1, np.int64)
+        own = own_positions(isotope[gq, gc], top[gq, gc], shadowed)
+        exposed[gq, gs, gc] = exposure(batch.scans, row[gq, gs], mz[gq, gc], charge[gq, gc], shadowed, own=own)
     sh = batch.shadows_of(level, qs)
     if sh.n:
         order = batch.scan_order
@@ -544,7 +547,7 @@ def _transmission(plan, scans, qs: np.ndarray, row: np.ndarray, valid: np.ndarra
 
     env = plan.isolation_envelope
     n_q, n_s = row.shape
-    k = env.counts()[qs] if n_q else np.zeros(0, np.int64)
+    k = env.counts(qs) if n_q else np.zeros(0, np.int64)
     n_k = int(k.max()) if k.size else 0
     k_valid = np.arange(n_k)[None, :] < k[:, None]
     at = np.where(k_valid, env.offsets[qs][:, None] + np.arange(n_k)[None, :], 0)
@@ -595,7 +598,7 @@ def dense_chunks(batch: QueryBatch, max_cells: int, levels: Sequence[int] | None
     if qs.size == 0:
         return
     scans_at = [batch.eligible_counts(lv) for lv in levels] if levels else []
-    chans_at = [plan.channels_for_level(lv).counts()[qs] for lv in levels]
+    chans_at = [plan.channels_for_level(lv).counts(qs) for lv in levels]
     start = 0
     widest = [(0, 0)] * len(levels)
     for i in range(qs.size):

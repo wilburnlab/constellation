@@ -145,7 +145,12 @@ class KlScorer:
     zero_fills: ClassVar[bool] = True
 
     def reduce(self, batch) -> dict[str, pa.Table]:
-        _refuse_fragment_isotopes(batch.plan.settings, batch.plan.fragments)
+        # The settings alone: a plan's channels are held to its settings
+        # where it is made or read (``QueryPlan.__post_init__``) and are not
+        # writable after, so the channels are not scanned again for every
+        # reduction (Codex's re-review of §1.3: 1.84 s for a hundred over
+        # 52.6 million).
+        _refuse_fragment_isotopes(batch.plan.settings)
         candidates, fragments = [], []
         for chunk in batch.dense_chunks(self.settings.max_cells, levels=[self.level]):
             d = batch.dense(self.level, queries=chunk, dtype=torch.float64)

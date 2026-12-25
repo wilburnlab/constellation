@@ -884,6 +884,9 @@ def _map_block_parts(block: _Block, plan: QueryPlan, settings: SweepSettings, *,
         carried = settings.features_for(level)
         shadowed = settings.shadows_for(level) if want_matches else None
         charge_of = channels.fragment_charge if channels.kind == FRAGMENTS else channels.precursor_charge
+        # Each channel's isotope and its ion's highest (M7: a shadow on the
+        # ion's own isotopes is neither a hit nor exposed).
+        isotope_top = plan.isotope_top(level) if shadowed is not None else None
 
         def features_of(row: np.ndarray, point: np.ndarray) -> dict[str, np.ndarray]:
             """The level's point features of each match's point; NaN where a
@@ -922,9 +925,10 @@ def _map_block_parts(block: _Block, plan: QueryPlan, settings: SweepSettings, *,
                         claims.append(find_claims(level, block.scan[row], point, query, channel,
                                                   m.mz[sel], m.intensity[sel]))  # fmt: skip
             if shadowed is not None:
+                own = (channels.isotope[channel_at].astype(np.int64), isotope_top[channel_at])
                 shadows_out.append(_group_shadows(block, g.rows, channel_mz, charge_of[channel_at], channel_query,
                                                   channel_at - channels.offsets[channel_query], m, eligible,
-                                                  shadowed, level, kw, (rt_lo, rt_hi), assigned))  # fmt: skip
+                                                  shadowed, level, kw, (rt_lo, rt_hi), assigned, own))  # fmt: skip
             if want_matches and settings.claims and rule.name in WINDOW_RULES:
                 # A sum (or any) is one match per window; its claims are the window's points.
                 a = match_group(block.mz, block.intensity, block.offsets, g.rows, channel_mz,
@@ -957,7 +961,8 @@ def _map_block_parts(block: _Block, plan: QueryPlan, settings: SweepSettings, *,
 
 def _group_shadows(block, rows, channel_mz, charge, channel_query, ordinal, m, eligible, shadowed: ShadowSettings,
                    level: int, kw, bounds: tuple[np.ndarray, np.ndarray],
-                   assigned: np.ndarray | None = None) -> Shadows:  # fmt: skip
+                   assigned: np.ndarray | None = None,
+                   own: tuple[np.ndarray, np.ndarray] | None = None) -> Shadows:  # fmt: skip
     """One window group's shadows (``sweep.shadows``): of its matched cells
     (``m``, the level's matches, held to eligibility), or of every eligible
     cell, matched or not. Eligible cells are found from each query's
@@ -981,7 +986,7 @@ def _group_shadows(block, rows, channel_mz, charge, channel_query, ordinal, m, e
             keep = np.r_[True, (cell_row[1:] != cell_row[:-1]) | (cell_channel[1:] != cell_channel[:-1])]
             cell_row, cell_channel = cell_row[keep], cell_channel[keep]
         return _shadow_rows(block, rows, channel_mz, charge, channel_query, ordinal, cell_row, cell_channel,
-                            shadowed, level, kw)  # fmt: skip
+                            shadowed, level, kw, own)  # fmt: skip
     if channel_query.size == 0 or rows.size == 0:
         return Shadows.empty()
     # The group's queries, each with its channels together.
@@ -1004,7 +1009,7 @@ def _group_shadows(block, rows, channel_mz, charge, channel_query, ordinal, m, e
             n = n_ch[q]
             out.append(_shadow_rows(block, rows, channel_mz, charge, channel_query, ordinal,
                                     np.repeat(pair_row[at:stop], n), ragged_arange(start[q], n), shadowed, level,
-                                    kw))  # fmt: skip
+                                    kw, own))  # fmt: skip
             done, at = int(ends[stop - 1]), stop
 
     fixed = np.zeros(queries.size, bool) if assigned is None else assigned[queries] >= 0
@@ -1051,7 +1056,8 @@ _SHADOW_ARRAYS = 8
 
 
 def _shadow_rows(block, rows, channel_mz, charge, channel_query, ordinal, cell_row, cell_channel,
-                 shadowed: ShadowSettings, level: int, kw) -> Shadows:  # fmt: skip
+                 shadowed: ShadowSettings, level: int, kw,
+                 own: tuple[np.ndarray, np.ndarray] | None = None) -> Shadows:  # fmt: skip
     """The shadows of the cells (``cell_row``, ``cell_channel``) that have
     any, a bounded chunk of them at a time, each cell's positions matched in
     its own scan alone (``shadows.shadow_cells``). A cell whose channel its
@@ -1062,8 +1068,10 @@ def _shadow_rows(block, rows, channel_mz, charge, channel_query, ordinal, cell_r
     (``exposed_hits``: a hit at a position not acquired, from a point within
     the tolerance of it but inside the range, is in the pilot's ``count``
     and not in a rate over ``exposed``; Codex's third review of §1.5 found
-    40 hits over 39 exposed)."""
-    from constellation.massspec.sweep.shadows import exposure
+    40 hits over 39 exposed). A position on the cell's ion's own isotopes
+    (``own``: each channel's isotope and its ion's highest,
+    ``shadows.own_positions``) is neither (M7)."""
+    from constellation.massspec.sweep.shadows import exposure, own_positions
 
     budget = _shadow_budget(shadowed, kw)
     ledger = getattr(block, "ledger", None)
@@ -1075,15 +1083,16 @@ def _shadow_rows(block, rows, channel_mz, charge, channel_query, ordinal, cell_r
             seen = ledger.acquired(ledger_rows[rows[cr]], channel_mz[cc])
             if not seen.all():
                 cr, cc = cr[seen], cc[seen]
+        mine = None if own is None else own_positions(own[0][cc], own[1][cc], shadowed)
         at, count, intensity, hits = shadow_cells(block.mz, block.intensity, block.offsets, rows, channel_mz,
-                                                  charge, cr, cc, shadowed, finite=True)  # fmt: skip
+                                                  charge, cr, cc, shadowed, finite=True, own=mine)  # fmt: skip
         if at.size == 0:
             continue
         c = cc[at]
         row = rows[cr[at]]
         exposed, acquired = exposure(ledger if ledger_rows is not None else None,
                                      ledger_rows[row] if ledger_rows is not None else row, channel_mz[c], charge[c],
-                                     shadowed, mask=True)  # fmt: skip
+                                     shadowed, mask=True, own=None if mine is None else mine[at])  # fmt: skip
         out.append(Shadows(query=channel_query[c], level=np.full(at.size, level, np.int8),
                            scan=block.scan[row], channel=ordinal[c], count=count, intensity=intensity, hits=hits,
                            exposed=exposed, exposed_hits=_exposed_hits(shadowed, count, hits, acquired)))  # fmt: skip
@@ -1152,7 +1161,7 @@ def _batch(plan, queries, out: _MapOut, ledger, order, settings, shared, *, pres
         return batch
     frag = _fragment_level(plan)
     has = (
-        plan.fragments.counts()[queries] > 0
+        plan.fragments.counts(queries) > 0
         if plan.fragments is not None and frag is not None
         else np.zeros(queries.size, dtype=bool)
     )

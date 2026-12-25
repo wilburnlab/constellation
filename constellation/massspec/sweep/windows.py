@@ -704,7 +704,9 @@ def co_isolation(batch, totals: WindowTotals, *, level: int = 2, queries: np.nda
     brackets (a plan widened by :func:`with_ms1_brackets`), matched by a
     rule that names their points (``nearest`` or ``all``), with a channel
     for every isotope of the share's set; where a bracket or an isotope is
-    missing, the query's own MS1 there is unknown. The work is the batch's
+    missing, or the query's envelope is not known (under
+    ``envelope="isotopes"``), the query's own MS1 there is unknown. Under
+    ``envelope="monoisotopic"`` the share's set is M0 alone, by design. The work is the batch's
     queries' (their channels, cells and pairs), never the whole plan's."""
     from constellation.massspec.sweep.kernel import _half
     from constellation.massspec.sweep.reduce import _find_cells
@@ -758,6 +760,14 @@ def co_isolation(batch, totals: WindowTotals, *, level: int = 2, queries: np.nda
     # it). Unknown, not 0.
     covered = need_mask != 0
     covered[pair[found < 0]] = False
+    # A query whose envelope is not known (selenium, whose lightest isotope is
+    # not its monoisotopic one: M0 alone, share 1, not modelled) has isotopes
+    # beside M0 that no channel can be asked for, so how much of its MS1 the
+    # window took is unknown (Codex's re-review of §1.3: purity 0.5, not
+    # partial, from M0 alone). A plan gated on M0 alone (``envelope=
+    # "monoisotopic"``) asks for M0's share by design, and is given it.
+    if plan.isolation.envelope != "monoisotopic":
+        covered &= env.modelled[q]
     req_pair = pair[found >= 0]
     req_ch = ch[found[found >= 0]]
     req_mz = iso.mz[req_ch]

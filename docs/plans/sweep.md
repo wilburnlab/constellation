@@ -1351,6 +1351,18 @@ whose sum over i is the transmitted share S.
   (the retired indexed mode's) drops a fragment's isotope, and nothing calls it.
 - **Unmeasured:** what n > 1 costs a sweep (n times the fragment channels, cells and shadows), and
   what `fragment_envelope` costs a batch on a real run.
+- **After Codex's re-review (2026-12-25; the ladder-evidence plan's §1.3 decisions 12–18):** a plan
+  records its chemistry revision (`x.massspec.sweep.chemistry`, 2) and a plan of another is refused, a
+  plan from before is read only where nothing since changes it; `read` holds a plan's files to the
+  digest `write` records (`x.massspec.sweep.plan_digest`, and `…isolation_envelope_digest` for a
+  stored envelope), and a given envelope is held to it or to the one its queries give; the channel
+  table's values are cast safely, in order, and one ion per isotope block; targets match their
+  queries' charges; a plan's checked arrays are read-only. Isotope channel masses are each
+  composition's own, bit for bit, whatever they are compiled beside. The gate holds a fragment
+  isotope channel to what its ion and complement can carry. A shadow on the ion's own isotopes is
+  neither a hit nor exposed (M7, `shadows.own_positions`), in the map, cells and the dense view; with
+  isotopes to M+3 nothing changes. The co-isolation share of a query whose envelope is not known is
+  unknown. No sweep schema version moved: no table's columns changed.
 
 ## Still to do
 

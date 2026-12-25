@@ -382,8 +382,9 @@ Supersedes GE-4's text in [`global-extraction.md`](global-extraction.md).
      280.16000, 31 ppm off, and `<13C>RK`'s b1 M+1 (¹⁵N, carbon being labelled) 33 ppm off. Channel i
      is now at m/z + (i · Δ + δ_i) / z_f, δ_i being the bin's abundance-weighted mean mass less
      the spacing, from the fragment's natural composition (`peptide.fragment_envelope.isotope_defects`
-     over `core.chem.isotopes.isotope_mass_defects`, a float64 power series P · Σ_e n_e Q_e / P_e,
-     equal to an atom-by-atom sum of isotopologues to 10⁻¹⁴ Da up to 3,800 atoms). An ion with no
+     over `core.chem.isotopes.isotope_mass_defects`, equal to an atom-by-atom sum of isotopologues to
+     10⁻¹² Da; built as a float64 power series and rebuilt as a truncated convolution after the
+     re-review, decision 13). An ion with no
      model there (another series, a loss, an unknown composition, selenium, a peptide labelled on H
      or O) keeps the spacing. The mean is where a bin is seen when its fine structure is not
      resolved; at resolving powers that split it (³⁴S from ¹³C₂ at 280 Th needs about 26,000) it lies
@@ -419,7 +420,8 @@ Supersedes GE-4's text in [`global-extraction.md`](global-extraction.md).
      would hide the deficit in a prefix (`AAAG[Label:13C(6)]K`). For the precursor, `neutral_envelopes`
      marks a negative unclamped whole as not modelled; a deficit hidden by other residues is not
      looked for there (the precursor's total atoms are those stated).
-  8. **Plans hold their settings and channels to agree (M8, L2).** `QueryPlan` refuses fragment
+  8. **Plans hold their settings and channels to agree (M8, L2; revised after the re-review, below:
+     a chemistry revision is now recorded, decision 12).** `QueryPlan` refuses fragment
      channels that are not those of its `fragment_isotopes` (each ion's isotopes 0..n − 1 in order);
      `from_tables` refuses a null fragment isotope in a plan that makes them, and targets whose
      `target_id` or `modified_sequence` differ from the query table's, row by row; the KL scorer
@@ -440,12 +442,125 @@ Supersedes GE-4's text in [`global-extraction.md`](global-extraction.md).
       `A[Formula:H-2]K` had six hydrogens on b1 where three are left; counts are now signed (ProForma
       2.0 writes losses so), and a formula with anything else (an isotope in brackets, `[13C2]`) is
       refused instead of being misread.
-  11. **Declined here: shadows over a fragment's own isotopes (M7).** With five or more fragment
-      isotopes, the M+4 channel's shadow at −4 lands on the ion's own M0 (counts [1, 1], background
-      100,000 for an isolated ion). The fix belongs in `sweep.shadows` (leave out shadow positions
-      that fall on the ion's own isotope channels at its charge, and count the usable positions for
-      the chance rate), which §1.5 rewrote in its fix commit; making it here would conflict with that
-      work, so it is left to §1.5 or a follow-up.
+  11. **Shadows over a fragment's own isotopes (M7): declined at first, made here after the
+      re-review (decision 18).** With five or more fragment isotopes, the M+4 channel's shadow at −4
+      lands on the ion's own M0 (counts [1, 1], background 100,000 for an isolated ion). It was left
+      to §1.5, which rewrote `sweep.shadows`; with §1.5 merged into this branch, this branch now owns
+      it.
+
+- **Revised after Codex's re-review (2026-12-25).** Codex re-reviewed ca22613 (85d9744 with §1.5
+  merged) and found two high, nine medium and two low findings, among them decisions 2, 3, 7, 8 and
+  9 to be revised or extended and M7 still open; it confirmed decisions 1, 5, 6 and 10. Each fix has
+  a test in `tests/test_massspec_fragment_envelope.py` (section "Codex's re-review of §1.3") that
+  fails on ca22613, except one control that says so. The earlier section's header claimed every test
+  in it failed on 766f510; two do not (the prefix-equivalence check and the 0.7 Th window's positive
+  control are controls), and the header now says so.
+  12. **A plan records its chemistry (H4; revises decision 8).** Plans written by 766f510 read
+      under ca22613 mixed chemistries: `A[Formula:H-2]K/2` kept its old precursor m/z (110.0825 Th,
+      now 108.5708) with a conditional M0 share of 1.000345, a selenium plan kept its ⁷⁴Se-binned
+      envelope as modelled (M0 0.0077), and PEPTIDEMK's isotope channels kept their spacing. A plan
+      now records `x.massspec.sweep.chemistry` (`CHEMISTRY_REVISION`, 2) and a plan of another
+      revision is refused, to be compiled again. A plan written before revisions were recorded is
+      read only where nothing since changes it, else refused (`queries._check_legacy`): one with
+      fragment isotope channels (placed otherwise then), one with a formula holding a sign, a
+      bracket or a group (read otherwise then), and one whose fragment channels are not distinct
+      ions (an older reader rewrites an expanded plan's isotopes as null). A stored envelope that
+      is not the one computed now from the plan's queries is refused (the selenium case); a default
+      plan reads as it was, and Codex found ordinary default plans, cells, traces, claims and KL
+      keys byte-identical across revisions. Decision 8's "no format marker" stands for readers from
+      before §1.3, which ignore it; readers from now on check it.
+  13. **Isotope masses do not depend on what they are compiled beside (H5, M1's high bins).**
+      `isotope_mass_defects` was a power series through two matrix products: their blocking changed
+      with the batch, so GK's b1 M+1 moved by 2 × 10⁻¹⁴ Da between chunkings and a point on that
+      boundary matched in one and not the other; and a far bin was a difference of much larger terms
+      (PEPTIDEMK's b2 M+26 and M+27 ran backwards, `A[Formula:Br]K`'s M+33 was −2.9 × 10²⁶ Th). It is
+      now the abundance polynomial and its first mass moment, each element's (element, count) pair
+      taken once by squaring (`np.convolve` and the product rule), the elements multiplied in
+      `ELEMENT_SYMBOLS` order by an elementwise truncated product: every probability term is a sum
+      of products of non-negative numbers, a bin no isotopologue reaches is exactly 0 (its channel at
+      the nominal spacing), and each row is its own composition's bit for bit. Every mean is held to
+      its physical bound (k times the largest defect a neutron can add, any element's) and a value
+      outside it is a fault raised, not a channel placed. Tested: singleton chunks against one call,
+      byte for byte, with the boundary point, and monotone channels within the bound to M+27 and M+33.
+  14. **A fragment isotope its ion cannot carry is no evidence (H2 again; extends decision 2).** The
+      window-only rule let six M+20 channels of ions that can carry at most 19 extra neutrons (their
+      atoms and their complements' together) pass the gate. `QueryPlan.fragment_reach` (computed
+      once per plan, for the ions of its isotope channels) gives each fragment channel the most
+      neutrons its fragment and its complement can carry (`peptide.fragment_envelope.isotope_reach`,
+      from the elements' isotopes); a channel at isotope i is possible only if i ≤ the fragment's
+      reach and the window transmits some k in [i, i + the complement's reach]. Where the reach is not
+      known the earlier window rule holds, and an unmodelled envelope keeps every channel.
+  15. **Internal H and O are counted in the chain (M6 again; extends decision 7).** A unit's
+      composition held a whole residue's water, so `AAAG[Label:18O(2)]K` and `AAAG[Label:2H(4)]K`
+      (an internal glycine holds one O and three H in the chain) were modelled. A unit is now judged
+      in the chain (its residue less the water, plus the N-terminal H on the first and the C-terminal
+      OH on the last), for fragments (`composition_unknown`) and for the precursor envelope
+      (`peptide.fragment_envelope.substitution_deficits`, which `neutral_envelopes` now reads: NaN).
+  16. **Plan integrity covers what is read (M8, L2 again; extends decision 8).** `QueryPlan` now
+      also refuses targets of another charge than their query's; channels of a kind out of query
+      order or not numbered 0, 1, … in each query (the channels are read by position: two M+1 rows
+      swapped gave evidence keys 0, 7, 0); an isotope block whose rows are not one ion (type,
+      position, charge, loss, evidence key and precursor charge the same, m/z rising); a channel
+      value that does not fit its schema's type (an isotope of 256 was narrowed to 0); and an
+      envelope that is not the plan's own (WWWWWWWW's anchored at PEPTIDEK's m/z gave a conditional
+      share of 1.69): a given envelope is held to the digest `write` records with it, or else to the
+      one its queries give now. `read` also holds a plan's files to a digest over the query and
+      channel tables and their metadata, so files of two plans are not read as one; tables handed
+      to `from_tables` may have been edited, and are checked for what they hold. A per-query digest
+      of target id, sequence and charge (`QueryPlan.source_digest`, xxh64 per distinct sequence)
+      refuses targets swapped in memory. Checked arrays are read-only once a plan is made, so the KL
+      scorer checks the plan's settings alone and no longer rescans every fragment isotope a
+      reduction (1.84 s for a hundred checks over 52.6M entries).
+  17. **The share is unknown where the envelope is (purity), the reason is kept, and costs are the
+      batch's (M2, M9, M10, L; extends decisions 3 and 9).** A selenium query, its envelope M0
+      alone and not modelled, read a co-isolation share of 0.5, not partial; its isotopes beside M0
+      are not known, so under `envelope="isotopes"` the share is unknown (under `"monoisotopic"` it is
+      M0's by design, as before). The sweep says why a selenium fragment is not modelled
+      (`isotope_reference`, as the pure function does, not `no_envelope`), from the compositions it
+      already builds for unmodelled envelopes. `fragment_envelope_rows`, exported, refuses a batch not
+      sized by its cells itself (only the method did). `Channels.counts` and
+      `IsolationEnvelope.counts` take the queries asked for, so an evidence window and one query's
+      envelope cost their queries (one query in a plan of 100,000 held 0.8 MB of counts). Compositions
+      hold the elements their ions hold (`FragmentCompositions.fragment_counts` /
+      `complement_counts` over `columns`; `fragment` / `complement` / `precursor` give the 118-column
+      arrays): 20,000 ions peak at 7.6 MB, from 43.8. And a formula group is read whole or refused:
+      `(H-)2`, `([13C2])2H4` and `(C!H)2` had been read as H₂, C₄H₄ and a modelled envelope.
+  18. **An ion's own isotopes are not its shadows (M7, made here).** A shadow position on one of the
+      ion's own isotopes, `0 ≤ isotope + k ≤` the highest isotope the plan places for that ion (its
+      fragment block, or the query's MS1 channels; `sweep.shadows.isotope_tops`,
+      `QueryPlan.isotope_top`), is neither a hit nor exposed (`sweep.shadows.own_positions`), in the
+      map, the cell view and the dense view: PEPTIDEMK's y8⁺ in five isotopes now gives its M0 and
+      M+4 39 exposed positions and no hits, not one each. With isotopes up to M+3 nothing changes (the
+      shifts begin at |k| = 4), so a default plan's shadows are as they were; an MS1 plan of more
+      than four isotope channels now leaves its own isotopes out (`n_isotopes=8` leaves +4 to +7 out
+      of M0's, and a §1.5 test planted at +4 was moved to +8). Its ion's isotopes past the plan's
+      channels (a large fragment's real M+4 seen from a plan of one isotope) still count; the pilot's
+      |k| ≥ 4 is kept for parity.
+  - **Open questions for the PI** (behaviour kept as it is; Codex's tables and recommendations).
+    - **Decision 2, partial transmission.** The gate is a permissive physical screen: a channel
+      counts wherever its isotope can have been sent at all. Codex reran the eight-y-ion example
+      with the M+1 transmission set by hand:
+
+      | M+1 transmission | Best evidence | Default gate | M+1 joint shares |
+      |---:|---:|---|---|
+      | 0 | 0 | Fail | 0 |
+      | 10⁻¹² | 8 | Pass | 4.0 × 10⁻¹⁴ to 2.6 × 10⁻¹³ |
+      | 0.5 | 8 | Pass | 0.020–0.131 |
+      | 1 | 8 | Pass | 0.040–0.262 |
+
+      The arithmetic scales correctly; the gate treats arbitrarily weak transmission as full
+      evidence. Should it stay a physical screen, or should evidence strength depend on
+      detectability under the transmission model? Codex recommends keeping the screen, with the
+      structural support now repaired (decision 14), and calibrating strength separately.
+    - **Decision 4, resolution and overlapping channels.** Channels sit at their bin's mean mass.
+      HK's b1 M+1 is 39.23 ppm from its resolved ¹⁵N component; a window ending at PEPTIDEMK's
+      M0 + 1.000 Th includes the real ³⁴S isotopologue at 531.252880 Th but not the modelled M+2 at
+      531.258337, so the gate gives no evidence; and at a tolerance of 0.3 Da one point midway
+      between y2²⁺'s channels at 139.580283 and 140.081636 Th matched both (the gate counted one
+      key). Which instrument resolutions and quadrupole-edge assumptions justify the centroid
+      approximation? Codex recommends establishing them before quantitative scoring relies on it,
+      and that quantitative consumers reconcile shared point identities before summing
+      intensities.
 
 ### 1.4 Point features
 

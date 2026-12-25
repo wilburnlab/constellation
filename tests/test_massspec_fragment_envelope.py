@@ -242,7 +242,7 @@ def test_batched_envelopes_equal_one_at_a_time_whatever_the_widths():
     width = np.resize([5, 12, 60], pep.size)
     batch = fragment_envelopes(c, width)
     for j in range(pep.size):
-        one = fragment_envelopes(type(c)(c.fragment[j:j + 1], c.complement[j:j + 1], c.reason[j:j + 1]), width[j:j + 1])
+        one = fragment_envelopes(c.take(slice(j, j + 1)), width[j:j + 1])
         w = int(width[j])
         np.testing.assert_array_equal(one.fragment[0], batch.fragment[j, :w])
         np.testing.assert_array_equal(one.complement[0], batch.complement[j, :w])
@@ -606,7 +606,13 @@ def test_the_gate_counts_one_ion_once_whichever_isotopes_are_seen(tmp_path):
 
 
 # ── Codex's review of §1.3 ───────────────────────────────────────────
-# Each test below fails on the branch as reviewed (766f510).
+# Regressions for the review of 766f510. Not every test below failed on
+# 766f510 (Codex's re-review counted 28 of 30): the prefix-equivalence
+# check (``test_unit_compositions_equal_the_prefix_peptides_own``) and the
+# 0.7 Th window of ``test_a_fragment_isotope_its_window_could_not_send_is_no_evidence``
+# are controls that pass on both; the reference-offset and mass-defect
+# tests fail there at import, of functions that did not exist; and the
+# fragment-isotope count of 0 failed there only on its message.
 
 from collections import Counter  # noqa: E402
 from dataclasses import replace  # noqa: E402
@@ -970,3 +976,371 @@ def test_mass_defects_equal_an_isotopologue_sum():
         ok = share > 1e-12
         np.testing.assert_allclose(got[i][ok], want[ok], atol=1e-12, rtol=0)
     assert np.isnan(got[-1]).all()
+
+
+# ── Codex's re-review of §1.3 ────────────────────────────────────────
+# Each test below fails on the branch as re-reviewed (ca22613), except the
+# controls, which say so: they hold what is to stay as it was.
+
+import pyarrow.compute as pc  # noqa: E402
+import pyarrow.parquet as pq  # noqa: E402
+
+_CHEMISTRY = b"x.massspec.sweep.chemistry"
+_DIGESTS = (b"x.massspec.sweep.plan_digest", b"x.massspec.sweep.isolation_envelope_digest")
+
+
+def _as_legacy(directory: Path) -> Path:
+    """A plan written as before chemistry revisions were recorded: its
+    channel table without the revision and digests, as 766f510 and ca22613
+    wrote it."""
+    path = directory / "channels.parquet"
+    t = pq.read_table(path)
+    meta = {k: v for k, v in t.schema.metadata.items() if k not in (_CHEMISTRY, *_DIGESTS)}
+    pq.write_table(t.replace_schema_metadata(meta), path)
+    return directory
+
+
+def test_a_plan_of_another_chemistry_revision_is_refused(tmp_path):
+    """H4: a plan records the chemistry it was compiled under, and a plan of
+    another revision is refused, to be compiled again."""
+    p = _one("PEPTIDEK")
+    p.write(tmp_path / "p")
+    path = tmp_path / "p" / "channels.parquet"
+    t = pq.read_table(path)
+    pq.write_table(t.replace_schema_metadata({**t.schema.metadata, _CHEMISTRY: b"1"}), path)
+    with pytest.raises(ValueError, match="chemistry revision 1"):
+        QueryPlan.read(tmp_path / "p")
+
+
+@pytest.mark.parametrize("sequence, n, match", [
+    ("A[Formula:H-2]K", 1, "formula"),  # read otherwise before: H2, not H-2
+    ("PEPTIDEMK", 3, "fragment isotope"),  # placed on the ¹³C spacing, then batch-dependent
+])  # fmt: skip
+def test_a_legacy_plan_the_chemistry_changed_is_refused(tmp_path, sequence, n, match):
+    """H4: a plan written before revisions were recorded (766f510 wrote
+    ``A[Formula:H-2]K/2`` at 110.0825 Th, now 108.5708, and HEAD read it
+    with a conditional M0 share of 1.000345) is read only where nothing
+    since changes it."""
+    _one(sequence, n=n).write(tmp_path / "p")
+    with pytest.raises(ValueError, match=match):
+        QueryPlan.read(_as_legacy(tmp_path / "p"))
+
+
+def test_a_legacy_plan_s_stored_envelope_is_held_to_the_one_computed_now(tmp_path):
+    """H4: a saved selenium plan kept its ⁷⁴Se-binned envelope (M0 share
+    0.0077, modelled). A stored envelope of a legacy plan that is not the
+    one computed now from its queries is refused."""
+    _one("PEPTIDEK", n=1).write(tmp_path / "p")
+    d = _as_legacy(tmp_path / "p")
+    path = d / "isolation.parquet"
+    t = pq.read_table(path)
+    share = t.column("share").to_numpy().copy()
+    share[1] *= 0.5
+    pq.write_table(t.set_column(t.schema.get_field_index("share"), "share", pa.array(share)), path)
+    with pytest.raises(ValueError, match="isolation envelope"):
+        QueryPlan.read(d)
+
+
+def test_a_legacy_plan_of_the_defaults_is_read_as_it_was(tmp_path):
+    """Control (passes on ca22613 too): a legacy plan the changes do not
+    touch is read, the same plan."""
+    p = _one("PEPTIDEK", n=1)
+    p.write(tmp_path / "p")
+    got = QueryPlan.read(_as_legacy(tmp_path / "p"))
+    np.testing.assert_array_equal(got.fragments.mz, p.fragments.mz)
+    np.testing.assert_array_equal(got.isolation_envelope.share, p.isolation_envelope.share)
+
+
+def test_files_of_a_plan_not_written_together_are_refused(tmp_path):
+    """H4: a written plan's query and channel tables are bound by a digest,
+    so another plan's query table is not read as this one's."""
+    p = _one("PEPTIDEK")
+    p.write(tmp_path / "p")
+    q = pq.read_table(tmp_path / "p" / "queries.parquet")
+    q = q.set_column(q.schema.get_field_index("rt_hi"), "rt_hi", pa.array([1.0]))
+    pq.write_table(q, tmp_path / "p" / "queries.parquet")
+    with pytest.raises(ValueError, match="written together"):
+        QueryPlan.read(tmp_path / "p")
+
+
+def test_an_isotope_channel_s_mass_does_not_depend_on_its_batch():
+    """H5: compiled one target at a time or all at once, GK's b1 M+1 was
+    64.0446256 Th in one and not the other, by 2e-14, and a point there
+    matched one plan alone. Every channel is the same bit for bit, and so
+    is every mass defect of a composition alone and in a batch."""
+    from constellation.core.chem.isotopes import isotope_mass_defects
+    from constellation.massspec.sweep.kernel import match_group
+    from constellation.massspec.sweep.rules import Nearest
+
+    t = _targets([("GK", 2), ("AK", 2), ("PEPTIDEMK", 2), ("[Acetyl]-PEPC[Carbamidomethyl]TIDEK", 3)])
+    ch = ChannelSettings(fragment_isotopes=7, ion_types=(IonType.B, IonType.Y), max_fragment_charge=2)
+    a, b = [compile_queries(t, levels=[2], channels=ch, chunk_targets=k).fragments.mz for k in (1, None)]
+    np.testing.assert_array_equal(a.view(np.uint64), b.view(np.uint64))
+
+    def hits(m):
+        return match_group(np.array([64.04462560515915]), np.array([10.0]), np.array([0, 1]), np.array([0]), m,
+                           Nearest(), 20.0, "ppm").n  # fmt: skip
+
+    assert hits(a) == hits(b)
+    rows = np.zeros((4, len(ELEMENT_SYMBOLS)), np.int64)
+    for i, f in enumerate([dict(C=2, H=5, N=1, O=1), dict(C=11, H=23, N=3, O=3, S=1), dict(C=60, H=98, N=16, O=20),
+                           dict(C=4, H=4, Br=1)]):  # fmt: skip
+        for e, n in f.items():
+            rows[i, ELEMENT_SYMBOLS.index(e)] = n
+    whole = isotope_mass_defects(rows, 12)
+    for i in range(4):
+        np.testing.assert_array_equal(isotope_mass_defects(rows[i:i + 1], 12)[0].view(np.uint64),
+                                      whole[i].view(np.uint64))  # fmt: skip
+
+
+@pytest.mark.parametrize("sequence, n", [("PEPTIDEMK", 28), ("A[Formula:Br]K", 34)])
+def test_high_isotope_channels_rise_within_their_physical_bounds(sequence, n):
+    """M1's series at high bins: PEPTIDEMK's b2⁺ M+26 and M+27 ran backwards
+    (255.096, 254.193 Th) and A[Formula:Br]K's M+33 was −2.9e26 Th. Each
+    ion's channels rise, each bin's mean within its physical bounds (a bin
+    k neutrons up is k times the most and least any neutron can add off the
+    ¹³C spacing away), and past the composition's reach a bin is empty, at
+    the spacing."""
+    # The most an added neutron moves a mass off the ¹³C spacing, of any
+    # isotope of any element, from its element's monoisotopic one.
+    bound = max(abs((i.exact_mass - e.monoisotopic_mass) / (i.mass_number - mono) - ISOTOPE_MASS_DIFF)
+                for e in (ELEMENTS[s] for s in ELEMENT_SYMBOLS) if e.isotopes
+                for mono in [next((j.mass_number for j in e.isotopes
+                                   if abs(j.exact_mass - e.monoisotopic_mass) < 1e-9), None)]
+                if mono is not None
+                for i in e.isotopes if i.abundance and i.mass_number != mono)  # fmt: skip
+    p = _one(sequence, n)
+    m = p.fragments.mz.reshape(-1, n)
+    assert (m > 0).all() and (np.diff(m, axis=1) > 0).all()
+    z = p.fragments.fragment_charge.reshape(-1, n)[:, :1].astype(np.float64)
+    defect = (m - m[:, :1]) * z - np.arange(n) * ISOTOPE_MASS_DIFF
+    assert (np.abs(defect) <= np.arange(n) * bound + 1e-9).all()
+
+
+def test_a_fragment_isotope_its_ion_cannot_carry_is_no_evidence(tmp_path):
+    """H2 again: six b and y ions of ≤ 3 residues of a ¹³C¹⁵N-labelled
+    PEPTIDE-like peptide at M+20, more neutrons than their atoms and their
+    complements' can carry together in the window, passed the gate over
+    three scans. A channel is evidence only where its ion can carry its
+    isotope."""
+    p = _one("<13C><15N>GGG" + "M" * 40 + "GGG", 21)
+    c = p.fragments
+    pick = (c.isotope == 20) & (c.fragment_charge == 1) & (((c.ion_type == B) & (c.position < 3))
+                                                         | ((c.ion_type == Y) & (c.position >= 42)))  # fmt: skip
+    m = np.sort(c.mz[pick])
+    assert m.size == 6
+    scans = [dict(scan=i + 2, level=2, rt=i + 1.0, mz=m, intensity=np.full(m.size, 500.0),
+                  isolation_lower=np.nan, isolation_upper=np.nan, precursor_mz=p.precursor_mz[0],
+                  activation_type="hcd", scan_window_lower=20.0, scan_window_upper=2000.0) for i in range(3)]  # fmt: skip
+    bundle = write_bundle_manifest(write_bundle(tmp_path, "no", scans))
+    t = sweep(bundle, p, SweepSettings(tolerances={2: (20.0, "ppm")}, gate=EvidenceGate()), reducers=[_Gate()])
+    t = t.table("g")
+    assert t["best"][0].as_py() == 0 and not t["passed"][0].as_py()
+
+
+@pytest.mark.parametrize("label", ["18O(2)", "2H(4)"])
+def test_a_label_on_atoms_inside_the_chain_its_residue_lacks_is_not_modelled(label):
+    """M6 again: an internal glycine holds one oxygen and three hydrogens in
+    the chain; its unit's water had hidden the deficit, so AAAG[Label:18O(2)]K
+    and AAAG[Label:2H(4)]K were modelled at every bond and in the precursor
+    envelope. Neither is; the label on the C-terminal residue, which holds
+    the chain's terminal water, is."""
+    from constellation.massspec.peptide.envelope import neutral_envelopes
+
+    c = fragment_compositions([_pf(f"AAAG[Label:{label}]K"), _pf(f"AAAGK[Label:{label}]")], [0, 1], [B, B], [3, 3])
+    assert not c.modelled[0] and c.reason[0] == COMPOSITION_UNKNOWN
+    _, shares = neutral_envelopes([_pf(f"AAAG[Label:{label}]K")], n_peaks=5)
+    assert np.isnan(shares[0]).all()
+
+
+def test_a_plan_s_channels_moved_between_ions_are_refused():
+    """M8 again: the M+1 rows of two ions swapped kept isotopes 0, 1, 2 in
+    each block and gave the evidence keys 0, 7, 0."""
+    q, c = _one("PEPTIDEK").to_tables()
+    idx = np.arange(c.num_rows)
+    idx[1], idx[7] = 7, 1
+    with pytest.raises(ValueError, match="moved"):
+        QueryPlan.from_tables(q, c.take(pa.array(idx)))
+    # The identity of one row of a block changed, its place kept.
+    pos = c.column("position").to_numpy().copy()
+    pos[1] += 1
+    with pytest.raises(ValueError, match="one ion's per block"):
+        QueryPlan.from_tables(q, c.set_column(c.schema.get_field_index("position"), "position", pa.array(pos)))
+
+
+def test_a_channel_value_beyond_its_type_is_refused_not_narrowed():
+    """M8 again: an int64 isotope column raised by 256 read as the same
+    channels (narrowed to int8)."""
+    q, c = _one("PEPTIDEK").to_tables()
+    iso = c.column("isotope").cast(pa.int64()).to_numpy(zero_copy_only=False).copy()
+    iso[1] += 256
+    with pytest.raises(ValueError, match="does not fit"):
+        QueryPlan.from_tables(q, c.set_column(c.schema.get_field_index("isotope"), "isotope", pa.array(iso)))
+
+
+def test_targets_of_another_charge_are_refused():
+    """L2 again: a charge-3 target was taken for a charge-2 query."""
+    q, c = _one("PEPTIDEK").to_tables()
+    with pytest.raises(ValueError, match="charge"):
+        QueryPlan.from_tables(q, c, _targets([("PEPTIDEK", 3)]))
+
+
+def test_an_envelope_of_another_peptide_is_refused():
+    """L2 again: WWWWWWWW's envelope anchored at PEPTIDEK's precursor m/z
+    gave a conditional share of 1.69."""
+    p = _one("PEPTIDEK")
+    q, c = p.to_tables()
+    e = _one("WWWWWWWW").isolation_envelope.table()
+    shift = float(p.precursor_mz[0]) - e.column("mz")[0].as_py()
+    e = e.set_column(e.schema.get_field_index("mz"), "mz", pc.add(e.column("mz"), shift))
+    with pytest.raises(ValueError, match="isolation envelope"):
+        QueryPlan.from_tables(q, c, envelope=e)
+
+
+def test_a_plan_s_arrays_cannot_be_changed_once_checked():
+    """M8 and the KL scorer: channels are checked where a plan is made, and
+    the scorer trusts that (it rescanned every fragment isotope of the plan
+    each reduction); so they cannot be written after."""
+    p = _one("PEPTIDEK")
+    for a in (p.fragments.isotope, p.fragments.mz, p.isolation_envelope.share, p.precursor_mz):
+        with pytest.raises(ValueError, match="read-only"):
+            a[0] = a[0]
+
+
+def test_one_query_s_envelope_costs_its_query_not_the_plan(tmp_path):
+    """M9: every evidence window counted the channels and isotopes of the
+    whole plan (``counts()[queries]``): one query's fragment envelope in a
+    plan of 100,000 held 0.8 MB of counts, against 0.16 MB in all now."""
+    import tracemalloc
+
+    p = _one("PEPTIDEK")
+    bundle = _bundle(tmp_path, p)
+    big = p.take(np.zeros(100_000, np.int64))
+    big.isolation_points  # once per plan, not per batch
+    b = _batch(big, bundle, queries=np.array([0]))
+    tracemalloc.start()
+    f = b.fragment_envelope()
+    peak = tracemalloc.get_traced_memory()[1]
+    tracemalloc.stop()
+    assert f.row.size and peak < 500_000, peak
+
+
+def test_compositions_hold_the_elements_their_ions_hold():
+    """M10: compositions were held as 118 columns an ion (1.1 GB each for
+    1.2 million ions; a full-ladder compile of 8,192 queries at three
+    isotopes went from 784 to 1,283 MiB). They hold the elements present:
+    20,000 ions' compositions peak below one array of 118 columns."""
+    import tracemalloc
+
+    peptides = [_pf(s) for s in _MODIFIED]
+    pep, it, pos = _all_ions(peptides)
+    reps = 20_000 // pep.size + 1
+    pep, it, pos = (np.tile(a, reps) for a in (pep, it, pos))
+    tracemalloc.start()
+    c = fragment_compositions(peptides, pep, it, pos)
+    peak = tracemalloc.get_traced_memory()[1]
+    tracemalloc.stop()
+    # 43.8 MB on ca22613, 7.6 MB now; one (n, 118) int64 array is 18.9 MB.
+    assert peak < pep.size * len(ELEMENTS) * 8, peak
+    assert c.fragment_counts.shape[1] <= 8
+
+
+def test_the_exported_envelope_function_needs_a_batch_sized_by_cells(tmp_path):
+    """M2 again: ``fragment_envelope_rows`` called directly on a batch not
+    sized by cells built its rows; only the method refused."""
+    from constellation.massspec.sweep.fragment_envelope import fragment_envelope_rows
+
+    p = _one("PEPTIDEK")
+    b = _batch(p, _bundle(tmp_path, p))
+    with pytest.raises(ValueError, match="zero_fills"):
+        fragment_envelope_rows(replace(b, sized_for_cells=False))
+
+
+@pytest.mark.parametrize("formula", ["(H-)2", "([13C2])2H4", "(C!H)2"])
+def test_a_malformed_formula_group_is_refused(formula):
+    """L (formula groups): ``(H-)2`` read as H₂, ``([13C2])2H4`` as C₄H₄ and
+    ``A[Formula:(C!H)2]K`` was modelled; a group is read whole or refused,
+    in a formula and in a peptide (by ProForma's grammar or by the formula
+    reader)."""
+    from constellation.core.chem.composition import parse_formula
+    from constellation.core.sequence.proforma import ProFormaError
+
+    with pytest.raises(ValueError):
+        parse_formula(formula)
+    with pytest.raises((ValueError, ProFormaError)):
+        fragment_compositions([_pf(f"A[Formula:{formula}]K")], [0], [B], [0])
+
+
+def test_the_sweep_says_why_a_selenium_fragment_is_not_modelled(tmp_path):
+    """L (reasons): a selenium peptide's fragments are ``isotope_reference``
+    in the pure function and were ``no_envelope`` in the sweep."""
+    base = _one("PEPTIDEK")
+    t = _targets([("M[UNIMOD:162]K", 2), ("PEPTIDEK", 2)])
+    t = t.set_column(t.schema.get_field_index("precursor_mz"), "precursor_mz",
+                     pa.array([base.precursor_mz[0]] * 2))  # fmt: skip
+    p = compile_queries(t, levels=[2], channels=base.settings, derive_precursor_mz=False)
+    f = _batch(p, _bundle(tmp_path, base)).fragment_envelope()
+    se = f.global_query[f.pair_of()] == 0
+    assert se.any() and (f.reason[se] == _reason("isotope_reference")).all()
+    assert np.isnan(f.joint[se]).all()
+
+
+def test_the_co_isolation_share_of_an_unknown_envelope_is_unknown(tmp_path):
+    """Purity: a selenium query (envelope M0 alone, not modelled) with M0's
+    channel alone read 0.5, not partial; the isotopes it holds beside M0 are
+    unknown, so the share is. Gated on M0 alone (``envelope=
+    "monoisotopic"``) the share is M0's by design, 0.5 (a control: so it
+    was)."""
+    from test_massspec_sweep_windows import _COVER, _purity, _two_brackets
+
+    rows = [dict(target_id=0, modified_sequence="M[UNIMOD:162]PEPTIDEK", precursor_charge=2)]
+    t = pa.Table.from_pylist(rows, schema=XIC_TARGET_TABLE)
+    for isolation, want in ((Isolation(), None), (Isolation(envelope="monoisotopic"), 0.5)):
+        plan = compile_queries(t, levels=[1, 2], channels=_COVER, isolation=isolation)
+        x = float(plan.isotopes.mz[plan.isotopes.offsets[0]])
+        r = _purity(tmp_path, plan, _two_brackets(plan, [x, x + 5.0], [25.0, 25.0]),
+                    name=f"se-{isolation.envelope}")[(0, 2)]  # fmt: skip
+        assert r["purity"] == (want if want is None else pytest.approx(want, abs=1e-12)), r
+
+
+class _ShadowCells:
+    name, gated, zero_fills = "sh", False, True
+    schema = pa.schema([("isotope", pa.int64()), ("count", pa.int64()), ("exposed", pa.int64()),
+                        ("exposed_hits", pa.int64()), ("dense_exposed", pa.float64())])  # fmt: skip
+    pick: tuple = ()
+
+    def reduce(self, batch):
+        c = batch.cells(2)
+        d = batch.dense(2)
+        iso = c.channels.isotope[c.channel_index].astype(np.int64)
+        keep = np.isin(c.channel_index, self.pick) & (c.shadow_count >= 0)
+        # One query, one MS2 scan: the dense view's slot (0, 0).
+        dense = d.shadow_exposed.numpy()[0, 0, c.channel[keep]].astype(np.float64)
+        return pa.table({"isotope": iso[keep], "count": c.shadow_count[keep], "exposed": c.shadow_exposed[keep],
+                         "exposed_hits": c.shadow_exposed_hits[keep], "dense_exposed": dense}, schema=self.schema)
+
+
+def test_an_ion_s_own_isotopes_are_not_its_shadows(tmp_path):
+    """M7: with five fragment isotopes, PEPTIDEMK's y8⁺ M0 and M+4 each
+    counted the other as background (counts 1 and 1, means 100,000 and
+    100). A shadow on the ion's own isotopes is neither a hit nor exposed:
+    each has 39 positions, and a point at M0 + 5 steps is one hit of M0's."""
+    from constellation.massspec.sweep.shadows import MASS_CLUSTER_SPACING
+
+    p = _one("PEPTIDEMK", n=5)
+    ch = p.fragments
+    y8 = np.flatnonzero((ch.ion_type == Y) & (ch.position == 0) & (ch.fragment_charge == 1))
+    m0, m4 = float(ch.mz[y8[0]]), float(ch.mz[y8[4]])
+    for name, extra, counts in (("own", [], [0, 0]), ("other", [m0 + 5 * MASS_CLUSTER_SPACING], [1, 0])):
+        mz = np.array(sorted([m0, m4] + extra))
+        scans = [dict(scan=2, level=2, rt=1.0, mz=mz, intensity=np.where(mz == m0, 1e5, 100.0),
+                      isolation_lower=np.nan, isolation_upper=np.nan, precursor_mz=p.precursor_mz[0],
+                      activation_type="hcd", scan_window_lower=100.0, scan_window_upper=2000.0)]  # fmt: skip
+        bundle = write_bundle_manifest(write_bundle(tmp_path, name, scans))
+        reducer = _ShadowCells()
+        reducer.pick = (y8[0], y8[4])
+        t = sweep(bundle, p, SweepSettings(tolerances={2: (20.0, "ppm")}, shadows={2: True}),
+                  reducers=[reducer]).table("sh").sort_by("isotope")  # fmt: skip
+        assert t["isotope"].to_pylist() == [0, 4]
+        assert t["count"].to_pylist() == counts and t["exposed_hits"].to_pylist() == counts, (name, t)
+        assert t["exposed"].to_pylist() == [39, 39] and t["dense_exposed"].to_pylist() == [39.0, 39.0]

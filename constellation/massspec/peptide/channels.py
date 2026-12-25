@@ -275,8 +275,14 @@ class Channels:
     def n(self) -> int:
         return int(self.mz.size)
 
-    def counts(self) -> np.ndarray:
-        return np.diff(self.offsets)
+    def counts(self, queries: np.ndarray | None = None) -> np.ndarray:
+        """Each query's count, or that of ``queries`` alone (their offsets
+        subtracted, not the whole plan's diffed and indexed: Codex's
+        re-review of §1.3 found that done for every window group)."""
+        if queries is None:
+            return np.diff(self.offsets)
+        queries = np.asarray(queries, np.int64)
+        return self.offsets[queries + 1] - self.offsets[queries]
 
     def query_of(self) -> np.ndarray:
         """The query each channel belongs to."""
@@ -290,7 +296,7 @@ class Channels:
         """The channels of ``queries`` (positions, in the order given), as
         queries 0, 1, ... of a new set."""
         queries = np.asarray(queries, dtype=np.int64)
-        counts = self.counts()[queries]
+        counts = self.counts(queries)
         rows = _ragged(self.offsets[queries], counts)
         return replace(
             self,
