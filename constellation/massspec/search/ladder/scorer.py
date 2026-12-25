@@ -24,6 +24,7 @@ from typing import Any, ClassVar
 import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
+import pyarrow.parquet as pq
 
 from constellation.massspec.search.ladder.evidence import LadderCells, LadderContext, ladder_cells
 from constellation.massspec.search.ladder.model import N_SHIFTS, SHADOW_PPM
@@ -155,6 +156,7 @@ def _ion_rows(batch, lc: LadderCells, acquisition_id: int, *, candidates: bool, 
         "query": pa.array(plan.global_query(q).astype(np.int64)),
         "target_id": plan.targets.column("target_id").take(pa.array(q)),
         "scan": pa.array(scans.scan[lc.row[pair]].astype(np.int64)),
+        "mode": pa.array([None if m == "*" else m for m in lc.mode[pair].tolist()], pa.string()),
         "channel": pa.array(lc.cell_channel[cell].astype(np.int32)),
         "ion_type": pa.array(ch.ion_type[chi].astype(np.int8)),
         "ion_number": pa.array(lc.cell_ion_number[cell].astype(np.int16)),
@@ -387,6 +389,77 @@ def score_ladder(
     for name in scorer.outputs:
         result.metadata[name] = {**result.metadata.get(name, {}), **stamp}
     return result
+
+
+def ladder_ion_rows(
+    bundle: Path | str,
+    targets: pa.Table,
+    out: Path | str,
+    *,
+    acquisition_id: int = 0,
+    raw_ppm: float = DEFAULT_RAW_PPM,
+    window_ppm: float = 20.0,
+    supply: str = "scan",
+    channels=None,
+    rt_window: float | None = None,
+    isolation=None,
+    layout: str = "precursor_major",
+    workers: int = 1,
+    work_dir: Path | str | None = None,
+    spill_dir: Path | str | None = None,
+    ms1_tolerance: tuple[float, str] = (10.0, "ppm"),
+) -> Path:
+    """The ion rows a fit reads (``fit.fit_ladder``): sweep ``bundle`` for
+    ``targets`` with :class:`LadderIonReducer` (every candidate within
+    ``raw_ppm``, MS2 shadows on every eligible cell) and write them to
+    ``out/part-00000.parquet``, stamped as :func:`score_ladder` stamps its
+    outputs. Returns the file. ``raw_ppm`` must exceed ``window_ppm`` by the
+    largest offset the fit may find (R − W)."""
+    from constellation.core.stages import stage_key
+    from constellation.massspec.peptide.channels import ChannelSettings
+    from constellation.massspec.sweep import compile_queries
+    from constellation.massspec.sweep.engine import sweep
+    from constellation.massspec.sweep.windows import window_totals, with_ms1_brackets
+
+    _check_targets(targets)
+    if not float(raw_ppm) > float(window_ppm):
+        raise ValueError(f"raw_ppm ({raw_ppm}) must exceed the window ({window_ppm} ppm): a run's offset lives in ±(R − W)")
+    ctx = LadderContext(parameters=None, configuration="production", window=float(window_ppm), supply=supply)
+    purity = supply == "purity"
+    channels = channels or ChannelSettings.for_ladder()
+    plan = compile_queries(targets, levels=[1, 2] if purity else [2], channels=channels, rt_window=rt_window,
+                           isolation=isolation)  # fmt: skip
+    totals = None
+    if purity:
+        plan = with_ms1_brackets(plan, Path(bundle))
+        totals = window_totals(bundle, isolation=plan.isolation)
+    settings = ladder_sweep_settings(raw_ppm=raw_ppm, acquisition_id=acquisition_id, purity=purity,
+                                     ms1_tolerance=ms1_tolerance, shadow_cells="eligible")  # fmt: skip
+    reducer = LadderIonReducer(context=ctx, totals=totals, acquisition_id=acquisition_id)
+    result = sweep(bundle, plan, settings, reducers=[reducer], layout=layout, workers=workers, work_dir=work_dir,
+                   spill_dir=spill_dir)  # fmt: skip
+    record = {
+        "feature_set": FEATURE_SET,
+        "context": ctx.describe(),
+        "channels": channels.as_dict() if hasattr(channels, "as_dict") else repr(channels),
+        "raw_ppm": float(raw_ppm),
+        "ms1_tolerance": list(ms1_tolerance) if purity else None,
+        "window_totals": None if totals is None else totals.key,
+        "isolation": plan.isolation.describe(),
+        "rt_window": rt_window,
+    }
+    stamp = {
+        b"x.massspec.feature_set": json.dumps(FEATURE_SET).encode(),
+        b"x.massspec.ladder": json.dumps(record, default=str).encode(),
+        b"x.massspec.ladder.key": stage_key(**json.loads(json.dumps(record, default=str))).encode(),
+    }
+    result.metadata[reducer.name] = {**result.metadata.get(reducer.name, {}), **stamp}
+    table = result.table(reducer.name)
+    out = Path(out)
+    out.mkdir(parents=True, exist_ok=True)
+    path = out / "part-00000.parquet"
+    pq.write_table(table, path)
+    return path
 
 
 def ladder_precursor_scores(evidence: pa.Table, *, engine: str | None = None) -> pa.Table:

@@ -1043,6 +1043,48 @@ caller's rule (the pilot: in-pool with s ≥ 4; offsets anchored on s ≥ 8).
   - folds by hash, with refusals;
   - the same parameters from one fragment, from many, and from shuffled fragment order.
 
+### 3.9 The production fit as built (2026-12-25, for the PI's review)
+
+`search.ladder.fit` implements §3.8's production half. Where it departs from §3.8, and why:
+
+- **F1. μ_run's M-step is the exact truncated likelihood, not a precision-weighted mean.** The real
+  candidate's density is a Gaussian about μ_run truncated to ±R. Its normalizer moves with μ_run, so
+  the weighted mean is not the M-step. μ_run is a bounded scalar solve on the per-(fit, intensity bin)
+  sufficient statistics, so the calibration is exact ECM and its objective, Beta(2, 2) and
+  Dirichlet(2) priors included, cannot fall (tested).
+- **F2. Offsets start at the mode of the raw errors.** μ = 0 leaves an offset of several ppm beyond
+  the reach of a narrow σ, and the held-out E-step (the other fold's σ, often under 1 ppm) never
+  found a +4 ppm run; a test failed on the code before. The start is a smoothed histogram mode within
+  ±(R − W). The held-out E-step starts from the joint calibration's μ_run, which is that run's own
+  offset on its own cells.
+- **F3. The selected model's objective may dip.** π's hierarchy shrinks the 120 and 360 classes
+  toward their parents with pseudo-channels, which is not an exact M-step. A dip is counted in each
+  parameter's `extra` (`objective_dips`, `objective_max_dip`), and is an error only under `strict`.
+  On synthetic data the dips are at the 1e-7 relative level once converged.
+- **F4. π's hierarchy runs on (class × supply bin) counts.** It reads Σr and the channel count per
+  (class, bin), not per-channel arrays. It equals parity's `_fit_pi` on the channels the counts
+  stand for, to 1e-9 (tested). That is what makes streaming possible.
+- **F5. The ion table gains `mode`, not `rt`.** Production's offset is one value per run and
+  analyzer, so the fit reads no RT. `rt` can be added when an RT-dependent offset is wanted.
+- **F6. `fit_offsets` gives runs the fit never saw their offsets** (protostar's 4,200 runs). It uses
+  the calibration the parameters keep (`lam`, `extra["calibration"]`), refuses parameters without
+  one or of another R or W, and returns the parameter set with those runs added. A run too weak for
+  an offset is returned by name and scored with μ_run = 0 (`mu_source` "none").
+- **F7. `ladder_ion_rows(bundle, targets, out)`** is the sweep that writes a fit's rows: eligible
+  shadows, the same stamps as `score_ladder`. An end-to-end test runs two planted runs of opposite
+  folds through ion rows, the fit, held-out offsets and `score_ladder`.
+- **F8. Rules not written in §3.8.**
+  - A pair's rows must be in one input file; one seen in two is refused.
+  - A pair cannot be both `train` and `null`.
+  - Every run of one fold is refused, since cross-fitting needs both.
+  - A mode with no reference is skipped rather than given one.
+  - R must exceed W.
+- **Not done in PR B.**
+  - The bench against protostar's `params.json` (`scripts/bench-ladder-fit.py`) needs the full
+    local DDA set and is left for the PI's protostar run.
+  - Run identity is `sweep.engine.run_identity` as it stands. The §1.5 fix replaces it with a
+    content digest, and the runs table's `source` follows whatever that gives.
+
 ## 4. The Counter's joint MS1+MS2 fit
 
 Planned in a new Counter revision plan, to be written, which supersedes the MS2 parts (CR-D3) of

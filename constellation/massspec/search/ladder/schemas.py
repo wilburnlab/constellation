@@ -84,6 +84,8 @@ LADDER_ION_TABLE: pa.Schema = pa.schema(
         pa.field("query", pa.int64(), nullable=False),
         pa.field("target_id", pa.int64(), nullable=False),
         pa.field("scan", pa.int64(), nullable=False),
+        # The scan's fragmentation mode (null where its scan records none).
+        pa.field("mode", pa.string(), nullable=True),
         pa.field("channel", pa.int32(), nullable=False),
         pa.field("ion_type", pa.int8(), nullable=False),
         pa.field("ion_number", pa.int16(), nullable=False),

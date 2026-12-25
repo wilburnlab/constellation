@@ -13,6 +13,7 @@ from pathlib import Path
 
 import numpy as np
 import pyarrow as pa
+import pyarrow.parquet  # noqa: F401
 import pytest
 
 from _massspec_fixtures import with_scan_stats, write_bundle, write_bundle_manifest
@@ -610,3 +611,44 @@ def test_a_purity_g_is_the_purity_times_the_scans_supply(tmp_path):
             assert x["g_bin"] >= 6
     # A purity g needs the window totals: a scan-g parameter set never reads MS1.
     assert r.table("ladder_evidence").num_rows == 4
+
+
+def test_ion_rows_fit_and_score_end_to_end(tmp_path):
+    """Two runs of different folds, their ladders planted +4 and −3 ppm
+    off: ion rows from the sweep, the production fit over them, and the
+    fitted parameters scoring each run with its held-out offset."""
+    from constellation.massspec.search.ladder import fit as F
+    from constellation.massspec.search.ladder.scorer import ladder_ion_rows
+    from constellation.massspec.sweep.engine import run_identity
+
+    groups, i = {}, 0
+    while len(groups) < 2:
+        groups.setdefault(F.fold_of(f"pool{i}"), f"pool{i}")
+        i += 1
+    planted = (4.0, -3.0)
+    bundles, files, runs = [], [], []
+    for r, ppm in enumerate(planted):
+        scans, pmz = _run(np.random.default_rng(20 + r), planted_ppm=ppm, skip=())
+        b = _bundle(tmp_path / f"b{r}", scans, name=f"run{r}")
+        bundles.append(b)
+        files.append(ladder_ion_rows(b, _targets(pmz), tmp_path / f"ions{r}", acquisition_id=r, layout="scan_major"))
+        runs.append({"acquisition_id": r, "group": groups[r], "source": run_identity(b), "analyzer": "FTMS"})
+    ions = pa.concat_tables([pa.parquet.read_table(f) for f in files])
+    assert ions.column("chance_count").null_count == 0
+    assert set(ions.column("mode").to_pylist()) == {MODE}
+    key = {(a, q, s, t) for a, q, s, t in zip(*(ions.column(c).to_pylist() for c in
+                                                   ("acquisition_id", "query", "scan", "target_id")), strict=True)}  # fmt: skip
+    pairs = pa.Table.from_pylist([{"acquisition_id": a, "query": q, "scan": s, "role": "train" if t == 1 else "null"}
+                                  for a, q, s, t in sorted(key) if t == 2 or s == 2])  # fmt: skip
+    settings = F.FitSettings(min_train_pairs=1, min_null_cells=1, min_kappa_cells=1, min_anchors=3.0, max_iter=60)
+    fit = F.fit_ladder(files, pairs, pa.Table.from_pylist(runs), settings=settings, work_dir=tmp_path / "work")
+    ps = fit.parameters
+    for r, ppm in enumerate(planted):
+        assert ps.offset(runs[r]["source"], "FTMS") == pytest.approx(ppm, abs=0.2)
+    for r, b in enumerate(bundles):
+        _, pmz = _run(np.random.default_rng(20 + r), planted_ppm=planted[r], skip=())
+        ev = _get(score_ladder(b, _targets(pmz), ps, fold=F.fold_of(groups[r]), layout="scan_major"),
+                  "ladder_evidence").to_pylist()  # fmt: skip
+        assert {e["mu_source"] for e in ev} == {"fitted"}
+        best = {t: max(e["evidence"] for e in ev if e["target_id"] == t) for t in (1, 2)}
+        assert best[1] > best[2] + 3
