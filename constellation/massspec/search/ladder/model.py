@@ -1,0 +1,334 @@
+"""The ladder-evidence model (ladder-evidence plan §3.1, §3.3): ion classes,
+bins, parameters and the per-ion log-likelihood ratio.
+
+For ion i of class c with residual error e (ppm), intensity I and
+within-scan percentile r:
+
+- **present**: matched with probability π_{c,g} = sigmoid(a_c + β_g), the
+  error ~ N(μ, σ(I)) and the percentile ~ f_R(r); otherwise a chance point
+  may sit in the window with probability q;
+- **absent**: a chance point with probability q, its error uniform on ±W,
+  its percentile ~ f_N(r).
+
+q = 1 − exp(−κ_c λ), where λ = −ln(1 − (h + 0.5)/41)·W/20 comes from the
+ion's chance count h (the shadow positions holding a point, ``sweep.shadows``).
+A matched ion scores log[π N f_R + (1 − π) q f_N / 2W] − log[q f_N / 2W]; an
+unmatched ion scores log(1 − π); an ion outside its scan's acquired range
+scores 0. E = Σ LLR / ln 10.
+
+The constants, the class layout and the arithmetic are the prototype's
+(protostar ``pool_dda_frag_score.py``, ``pool_confident_replicate.py``),
+re-derived and held to them by tests. The arithmetic runs in torch float64
+(invariant 4).
+"""
+
+from __future__ import annotations
+
+import json
+import math
+from dataclasses import dataclass, field
+from typing import Any, Literal
+
+import numpy as np
+import torch
+
+from constellation.massspec.peptide.ions import IonType
+
+__all__ = [
+    "N_CLASSES",
+    "INT_EDGES",
+    "PCT_EDGES",
+    "G_EDGES",
+    "N_SHIFTS",
+    "TIGHT_PPM",
+    "Configuration",
+    "LadderParameters",
+    "ion_classes",
+    "terminal_residue",
+    "intensity_bins",
+    "percentile_bins",
+    "supply_bins",
+    "purity_supply_bins",
+    "chance_rate",
+    "q_prob",
+    "pi_prob",
+    "ion_llr",
+    "ladder_s",
+]
+
+#: Terminal basic residue (3) × b/y (2) × fragment charge 1–2 (2) ×
+#: precursor charge 1–5+ (5) × position (6).
+N_CLASSES = 360
+#: The coarse classes the π hierarchy starts from: (b/y × fragment charge) ×
+#: position, and the middle: each class pooled over its terminal residue.
+N_COARSE = 24
+N_MIDDLE = 120
+#: Quarter edges of n/L for the position classes past ion 2; searched on the
+#: left, so the quarters are right-closed (ion 3 of 12 is in the first).
+POS_EDGES = np.array([0.25, 0.5, 0.75])
+#: log10 intensity bin edges for σ(I): 11 bins.
+INT_EDGES = np.arange(2.5, 7.01, 0.5)
+N_INT = INT_EDGES.size + 1
+#: Percentile bin edges for f_R and f_N: 10 bins on [0, 1].
+PCT_EDGES = np.linspace(0.0, 1.0, 11)
+N_PCT = PCT_EDGES.size - 1
+#: log10 supply edges for β_g: 6 bins; a missing g is bin 2.
+G_EDGES = np.array([4.3, 4.7, 5.0, 5.3, 5.6])
+N_G = G_EDGES.size + 1
+G_MISSING_BIN = 2
+#: Production's purity g: bins 0..5 of log10(purity·TIC·iit) where the
+#: purity is certain, and 6..11 of the scan's own log10(TIC·iit) where it is
+#: not (missing, partial or incomplete): a fallback with coefficients of its
+#: own, never pooled with the purity's bins (Codex's design review, M3).
+N_G_PURITY = 2 * N_G
+#: The pilot's shadow positions, which λ's formula assumes.
+N_SHIFTS = 40
+#: The chance count's own window (ppm) that λ is scaled from.
+SHADOW_PPM = 20.0
+#: The ladder score's tight window (ppm, raw error).
+TIGHT_PPM = 10.0
+Q_CLIP = (1e-4, 0.98)
+PI_CLIP = (1e-3, 0.98)
+
+Configuration = Literal["parity", "production"]
+
+
+def terminal_residue(sequence: str) -> int:
+    """0 for a C-terminal K/R, 1 for an N-terminal K/R, 2 for neither (the
+    unmodified sequence)."""
+    if not sequence:
+        return 2
+    if sequence[-1] in "KR":
+        return 0
+    if sequence[0] in "KR":
+        return 1
+    return 2
+
+
+def ion_classes(
+    term: np.ndarray,
+    ion_type: np.ndarray,
+    fragment_charge: np.ndarray,
+    precursor_charge: np.ndarray,
+    position: np.ndarray,
+    length: np.ndarray,
+) -> np.ndarray:
+    """Each ion's class (0..359), elementwise: ``term`` per ion
+    (:func:`terminal_residue`), ``ion_type`` (b or y), ``fragment_charge``
+    (1 or 2), the precursor's charge (clipped to 1..5), ``position`` the bond
+    index as the ladder has it (b holds residues 0..position) and ``length``
+    the peptide's. The ion number n is position + 1 for b and L − 1 −
+    position for y; the position class is 0 for ion 1, 1 for ion 2, else
+    2 + the right-closed quarter of n/L."""
+    ion_type = np.asarray(ion_type)
+    is_y = ion_type == int(IonType.Y)
+    is_b = ion_type == int(IonType.B)
+    if not np.all(is_b | is_y):
+        raise ValueError("the ladder model has classes for b and y ions only")
+    fz = np.asarray(fragment_charge, np.int64)
+    if np.any((fz < 1) | (fz > 2)):
+        raise ValueError("the ladder model has classes for fragment charges 1 and 2 only")
+    position = np.asarray(position, np.int64)
+    length = np.asarray(length, np.int64)
+    n = np.where(is_y, length - 1 - position, position + 1)
+    rel = n / np.maximum(length, 1)
+    pos = np.where(n == 1, 0, np.where(n == 2, 1, 2 + np.searchsorted(POS_EDGES, rel)))
+    qz = np.clip(np.asarray(precursor_charge, np.int64), 1, 5)
+    t = is_y.astype(np.int64)
+    return (np.asarray(term, np.int64) * 120 + ((t * 2 + (fz - 1)) * 5 + (qz - 1)) * 6 + pos).astype(np.int16)
+
+
+def coarse_class(c: np.ndarray) -> np.ndarray:
+    """A class's coarse class (0..23): (b/y × fragment charge) × position."""
+    c = np.asarray(c, np.int64)
+    return ((c % 120) // 30) * 6 + (c % 6)
+
+
+def middle_class(c: np.ndarray) -> np.ndarray:
+    """A class pooled over its terminal residue (0..119)."""
+    return np.asarray(c, np.int64) % 120
+
+
+def intensity_bins(intensity: np.ndarray) -> np.ndarray:
+    """σ's bin of each intensity (0..10). The logarithm is taken in the
+    intensity's own precision: float32 intensities (the prototype's ion
+    rows) take a float32 log10, as the prototype does."""
+    intensity = np.asarray(intensity)
+    if intensity.dtype != np.float32:
+        intensity = intensity.astype(np.float64)
+    x = np.log10(np.maximum(intensity, intensity.dtype.type(1.0)))
+    return np.clip(np.searchsorted(INT_EDGES, x), 0, INT_EDGES.size).astype(np.int16)
+
+
+def percentile_bins(percentile: np.ndarray) -> np.ndarray:
+    """f_R's and f_N's bin of each percentile (0..9), compared in the
+    percentile's own precision against the float64 edges."""
+    percentile = np.asarray(percentile)
+    if percentile.dtype != np.float32:
+        percentile = percentile.astype(np.float64)
+    return np.clip(np.searchsorted(PCT_EDGES, percentile, side="right") - 1, 0, N_PCT - 1).astype(np.int16)
+
+
+def supply_bins(g: np.ndarray) -> np.ndarray:
+    """β's bin of each supply covariate (0..5); a non-finite g (missing, or
+    an infinite TIC) is bin 2, as the prototype's ``strength_bin``."""
+    g = np.asarray(g, np.float64)
+    finite = np.isfinite(g)
+    return np.where(finite, np.searchsorted(G_EDGES, np.where(finite, g, 0.0)), G_MISSING_BIN).astype(np.int16)
+
+
+def purity_supply_bins(g_purity: np.ndarray, certain: np.ndarray, g_scan: np.ndarray) -> np.ndarray:
+    """Production's purity g bins (:data:`N_G_PURITY`): the purity's bin
+    where it is ``certain``, else ``N_G`` + the scan supply's bin."""
+    return np.where(np.asarray(certain, bool), supply_bins(g_purity), N_G + supply_bins(g_scan)).astype(np.int16)
+
+
+def chance_rate(h: np.ndarray, window_ppm: float) -> np.ndarray:
+    """λ for each chance count h (0..40): the rate a Poisson would give the
+    shadow positions' hit share, scaled from their ±20 ppm to ±W."""
+    p = (np.asarray(h, np.float64) + 0.5) / (N_SHIFTS + 1)
+    return -np.log1p(-p) * float(window_ppm) / SHADOW_PPM
+
+
+def q_prob(rate: np.ndarray | torch.Tensor, kappa: np.ndarray | torch.Tensor) -> torch.Tensor:
+    rate, kappa = torch.as_tensor(rate, dtype=torch.float64), torch.as_tensor(kappa, dtype=torch.float64)
+    return torch.clamp(1.0 - torch.exp(-kappa * rate), *Q_CLIP)
+
+
+def pi_prob(a: np.ndarray | torch.Tensor, beta: np.ndarray | torch.Tensor) -> torch.Tensor:
+    a, beta = torch.as_tensor(a, dtype=torch.float64), torch.as_tensor(beta, dtype=torch.float64)
+    return torch.clamp(1.0 / (1.0 + torch.exp(-(a + beta))), *PI_CLIP)
+
+
+@dataclass(frozen=True)
+class LadderParameters:
+    """One fragmentation mode's parameters (§3.1, §3.2): the class logits
+    ``a`` (360) and supply shifts ``beta`` (6) of π, the chance factors
+    ``kappa`` (360), the percentile densities ``f_real`` and ``f_null`` (10,
+    densities on [0, 1]), the error's mean ``mu`` and widths ``sigma`` (11,
+    ppm, by intensity bin), the matching window ``window_ppm`` (W), the
+    supply covariate's definition (``g``: ``scan`` for log10(TIC·iit), the
+    prototype's; ``purity`` for log10(purity·TIC·iit)) and the objective it
+    was fitted under. ``lam`` (the EM's per-class mixing weights) is kept
+    for the record and for μ_run's E-step; scoring does not read it."""
+
+    a: np.ndarray
+    beta: np.ndarray
+    kappa: np.ndarray
+    f_real: np.ndarray
+    f_null: np.ndarray
+    mu: float
+    sigma: np.ndarray
+    window_ppm: float = 20.0
+    g: Literal["scan", "purity"] = "scan"
+    objective: Configuration = "parity"
+    lam: np.ndarray | None = None
+    note: str = ""
+    extra: dict = field(default_factory=dict)
+
+    @property
+    def density(self) -> str:
+        """The matched ion's error densities: ``pilot`` (the prototype's: an
+        unnormalized Gaussian about μ against a uniform 1/2W) for parity;
+        ``selected`` (a zero-centred Gaussian normalized on ±W against the
+        same uniform, the selected-channel model of Codex's design review,
+        H6) for production."""
+        return "pilot" if self.objective == "parity" else "selected"
+
+    def __post_init__(self) -> None:
+        n_g = N_G_PURITY if self.g == "purity" else N_G
+        for name, size in (("a", N_CLASSES), ("beta", n_g), ("kappa", N_CLASSES), ("f_real", N_PCT),
+                           ("f_null", N_PCT), ("sigma", N_INT)):  # fmt: skip
+            value = np.asarray(getattr(self, name), np.float64)
+            if value.shape != (size,):
+                raise ValueError(f"LadderParameters.{name} must have {size} values; got shape {value.shape}")
+            object.__setattr__(self, name, value)
+        if self.lam is not None:
+            object.__setattr__(self, "lam", np.asarray(self.lam, np.float64))
+        if self.g not in ("scan", "purity"):
+            raise ValueError(f"g must be 'scan' or 'purity', got {self.g!r}")
+        if self.objective not in ("parity", "production"):
+            raise ValueError(f"objective must be 'parity' or 'production', got {self.objective!r}")
+        if not self.window_ppm > 0:
+            raise ValueError("window_ppm must be positive")
+        if self.objective == "production" and self.mu != 0.0:
+            raise ValueError("production fixes the residual error's mean at 0 (the run's offset carries it)")
+        for name in ("a", "beta", "kappa", "f_real", "f_null", "sigma"):
+            if not np.all(np.isfinite(getattr(self, name))):
+                raise ValueError(f"LadderParameters.{name} has non-finite values")
+
+    def as_dict(self) -> dict[str, Any]:
+        out = {k: (getattr(self, k).tolist() if isinstance(getattr(self, k), np.ndarray) else getattr(self, k))
+               for k in ("a", "beta", "kappa", "f_real", "f_null", "mu", "sigma", "window_ppm", "g", "objective",
+                         "lam", "note")}  # fmt: skip
+        out["extra"] = json.loads(json.dumps(self.extra, default=str))
+        return out
+
+    @classmethod
+    def from_dict(cls, d: dict[str, Any]) -> LadderParameters:
+        return cls(**{k: d[k] for k in ("a", "beta", "kappa", "f_real", "f_null", "mu", "sigma")},
+                   window_ppm=float(d.get("window_ppm", 20.0)), g=d.get("g", "scan"),
+                   objective=d.get("objective", "parity"), lam=d.get("lam"), note=d.get("note", ""),
+                   extra=d.get("extra", {}))  # fmt: skip
+
+
+def ion_llr(
+    params: LadderParameters,
+    *,
+    cls: np.ndarray,
+    g_bin: np.ndarray,
+    matched: np.ndarray,
+    error: np.ndarray,
+    intensity: np.ndarray,
+    percentile: np.ndarray,
+    chance_count: np.ndarray,
+    mu: float | np.ndarray | None = None,
+) -> np.ndarray:
+    """Each in-range ion's log-likelihood ratio (nats), elementwise: matched
+    (``matched``, its residual ``error`` in ppm, the selected point's
+    ``intensity`` and ``percentile``, the cell's ``chance_count``) or not.
+    ``mu`` is the error's mean (the parameters' by default). Under the
+    ``pilot`` density, the prototype's ``llr``; under ``selected``, the
+    Gaussian is normalized on ±W. Intensity and percentile are binned in
+    their own precision (:func:`intensity_bins`)."""
+    W = float(params.window_ppm)
+    matched = np.asarray(matched, bool)
+    cls = np.asarray(cls, np.int64)
+    g_bin = np.asarray(g_bin, np.int64)
+    pi = pi_prob(params.a[cls], params.beta[g_bin])
+    out = torch.log1p(-pi)
+    if not matched.any():
+        return out.numpy()
+    at = np.flatnonzero(matched)
+    c = cls[at]
+    h = np.asarray(chance_count)[at]
+    if np.any(h < 0):
+        raise ValueError("a matched ion has no chance count: the sweep must give matched cells shadows")
+    q = q_prob(chance_rate(h, W), params.kappa[c])
+    ib = intensity_bins(np.asarray(intensity)[at])
+    pb = percentile_bins(np.asarray(percentile)[at])
+    sig = torch.as_tensor(params.sigma[ib], dtype=torch.float64)
+    f_r = torch.as_tensor(params.f_real[pb], dtype=torch.float64)
+    f_n = torch.as_tensor(params.f_null[pb], dtype=torch.float64)
+    m = params.mu if mu is None else mu
+    m = torch.as_tensor(np.broadcast_to(np.asarray(m, np.float64), matched.shape)[at], dtype=torch.float64)
+    e = torch.as_tensor(np.asarray(error, np.float64)[at], dtype=torch.float64)
+    norm = torch.exp(-0.5 * ((e - m) / sig) ** 2) / (math.sqrt(2 * math.pi) * sig)
+    if params.density == "selected":
+        # Normalized on ±W: the selected real point's error is the
+        # Gaussian's conditioned on |e| ≤ W.
+        norm = norm / torch.erf(W / (math.sqrt(2.0) * sig))
+    null = q / (2 * W) * f_n
+    alt = pi[at] * norm * f_r + (1 - pi[at]) * null
+    out[at] = torch.log(alt) - torch.log(null)
+    return out.numpy()
+
+
+def ladder_s(n_tight: np.ndarray, n_channels: np.ndarray, p0: float) -> np.ndarray:
+    """The ladder score s = −log10 P(X ≥ n_tight | n_channels, p0), clipped
+    at 1e-300 (the prototype's ``ms2_targeted``)."""
+    from scipy.stats import binom
+
+    n_tight = np.asarray(n_tight, np.int64)
+    n_channels = np.asarray(n_channels, np.int64)
+    return -np.log10(np.clip(binom.sf(n_tight - 1, n_channels, float(p0)), 1e-300, 1.0))

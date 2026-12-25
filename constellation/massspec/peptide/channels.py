@@ -128,6 +128,21 @@ class ChannelSettings:
             top_fragments=10,
         )
 
+    @classmethod
+    def for_ladder(cls, n_isotopes: int = 6) -> ChannelSettings:
+        """The channels the ladder scorer sees (ladder-evidence plan §3.6):
+        every b and y ion, no losses, fragment charges 1..min(2, max(1,
+        z − 1)) (the prototype's), no m/z floor, no precursor exclusion, no
+        top N; and at MS1, for the co-isolation share, the isotopes M+0 to
+        M+``n_isotopes − 1``, enough to give a channel to every isotope a
+        window transmits a share of (the share is incomplete otherwise)."""
+        return cls(
+            n_isotopes=n_isotopes,
+            ion_types=(IonType.B, IonType.Y),
+            max_fragment_charge=2,
+            fragment_charge_below_precursor=1,
+        )
+
     def __post_init__(self) -> None:
         if self.isotope_offsets is not None and self.top_isotopes is not None:
             raise ValueError("give isotope_offsets or top_isotopes, not both")

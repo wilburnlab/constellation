@@ -1,0 +1,108 @@
+"""Parity: the ported model on the prototype's own frozen rows (ladder-
+evidence plan §6.1; Codex's design review of §3.6, H1–H5).
+
+The prototype's E per (query, scan) depends on a pair population, scan
+bounds, ranks, folds and modes that a sweep does not reproduce: its pairs
+came from an older XIC producer, its scan bounds and percentiles are
+float32, its ties follow NumPy's sort, its folds are a pool's index in a
+sorted list and its modes an injection name. Parity is therefore held here,
+on those frozen inputs, to 1e-6; the sweep path (``evidence``,
+``scorer``) is production, and its ``parity`` configuration only applies
+the prototype's rules (raw nearest, float32 offset and bins, unimputed
+injection times) for measuring the departures.
+
+Inputs, the pilot's columns (``pool_dda_frag_ions.py``):
+
+- ``pairs``: ``run``, ``pair``, ``modified_sequence``, ``L``, ``qz``,
+  ``tic``, ``iit_s``, ``win_lo``, ``win_hi`` (float32), ``mode``, ``fold``
+  (the fold the pair is scored in);
+- ``ions``: ``run``, ``pair``, ``ion_type``, ``ion_number``, ``frag_z``,
+  ``mz``, ``err``, ``inten``, ``pct`` (float32), ``shift_hits`` and
+  ``offset`` (the run's float32 offset at the pair's RT).
+"""
+
+from __future__ import annotations
+
+import math
+import re
+
+import numpy as np
+import pyarrow as pa
+
+from constellation.massspec.search.ladder.model import ion_classes, ion_llr, supply_bins
+from constellation.massspec.search.ladder.parameters import ParameterSet
+
+__all__ = ["replay_pilot", "pilot_terminal"]
+
+#: The prototype strips modifications with this pattern only.
+_PILOT_TOKEN = re.compile(r"\[[^\]]*\]")
+
+
+def pilot_terminal(modified_sequence: str) -> int:
+    """The prototype's terminal class: its own bracket stripping, then 0 for
+    a C-terminal K/R, 1 for an N-terminal K/R, 2 for neither."""
+    res = _PILOT_TOKEN.sub("", modified_sequence)
+    return 0 if res[-1:] in ("K", "R") and res else (1 if res[:1] in ("K", "R") and res else 2)
+
+
+def _np(table: pa.Table, name: str, dtype=None) -> np.ndarray:
+    values = table.column(name).to_numpy(zero_copy_only=False)
+    return values if dtype is None else values.astype(dtype)
+
+
+def replay_pilot(pairs: pa.Table, ions: pa.Table, parameters: ParameterSet) -> np.ndarray:
+    """E of every row of ``pairs`` (module docstring), in ``pairs`` order:
+    the prototype's arithmetic, step for step, with the ported model."""
+    if parameters.objective != "parity":
+        raise ValueError("the pilot's rows are replayed with parameters fitted under the parity objective")
+    W = parameters.window_ppm
+    # Pair index of every ion, by (run, pair).
+    p_run = pairs.column("run").to_pylist()
+    p_pair = _np(pairs, "pair", np.int64)
+    index = {(r, int(p)): i for i, (r, p) in enumerate(zip(p_run, p_pair, strict=True))}
+    if len(index) != pairs.num_rows:
+        raise ValueError("pairs repeat a (run, pair)")
+    i_run = ions.column("run").to_pylist()
+    i_pair = _np(ions, "pair", np.int64)
+    try:
+        g = np.fromiter((index[(r, int(p))] for r, p in zip(i_run, i_pair, strict=True)), np.int64, ions.num_rows)
+    except KeyError as exc:
+        raise ValueError(f"an ion row has no pair: {exc}") from None
+
+    # The scan window, compared in float32 with NaN never outside.
+    mz = _np(ions, "mz", np.float32)
+    lo = _np(pairs, "win_lo", np.float32)[g]
+    hi = _np(pairs, "win_hi", np.float32)[g]
+    inwin = ~((mz < lo) | (mz > hi))
+    # e = float32(err) − float32(offset), widened; non-finite is a miss.
+    e = (_np(ions, "err", np.float32) - _np(ions, "offset", np.float32)).astype(np.float64)
+    e = np.where(np.isfinite(e), e, np.inf)
+    e = np.where(inwin, e, np.inf)
+    matched = np.abs(e) <= W
+
+    # Classes from the pilot's own sequence handling and its ion numbers.
+    L = _np(pairs, "L", np.int64)[g]
+    term = np.array([pilot_terminal(s) for s in pairs.column("modified_sequence").to_pylist()], np.int64)[g]
+    ion_type = _np(ions, "ion_type", np.int64)
+    number = _np(ions, "ion_number", np.int64)
+    position = np.where(ion_type == 4, L - 1 - number, number - 1)
+    cls = ion_classes(term, ion_type, _np(ions, "frag_z", np.int64), _np(pairs, "qz", np.int64)[g], position, L)
+
+    # g: log10 of the raw supply, a non-finite one in bin 2.
+    with np.errstate(invalid="ignore"):
+        log_ions = np.log10(np.maximum(_np(pairs, "tic", np.float64) * _np(pairs, "iit_s", np.float64), 1.0))
+    gb = supply_bins(log_ions)[g]
+
+    llr = np.zeros(ions.num_rows)
+    mode = np.asarray(pairs.column("mode").to_pylist(), dtype=object)[g]
+    fold = _np(pairs, "fold", np.int64)[g]
+    inten = _np(ions, "inten", np.float32)
+    pct = _np(ions, "pct", np.float32)
+    h = _np(ions, "shift_hits", np.int64)
+    for m, f in sorted({(str(a), int(b)) for a, b in zip(mode, fold, strict=True)}):
+        at = np.flatnonzero((mode == m) & (fold == f))
+        _, prm = parameters.resolve(m, f)
+        llr[at] = ion_llr(prm, cls=cls[at], g_bin=gb[at], matched=matched[at], error=e[at], intensity=inten[at],
+                          percentile=pct[at], chance_count=h[at])  # fmt: skip
+    llr[~inwin] = 0.0
+    return np.bincount(g, llr, pairs.num_rows) / math.log(10)

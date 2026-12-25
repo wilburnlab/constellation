@@ -1,0 +1,56 @@
+{
+ "protostar_commit": "bd9c2eaf4272d1e1eb01d3b6ad036c9e846d20a3",
+ "pilot_code": {
+  "pipelines/experiments/pilots/pool_dda_frag_score.py": "dd47d62130baa5ff5345d52b9c0f632dde2e7f22f49ff0ccb337c60006b95e46",
+  "pipelines/experiments/pilots/pool_confident_replicate.py": "df39ace54d275f3edfe224be9e812a7d4d242586ff3bd01b24894b080e843a15"
+ },
+ "parameters": {
+  "params.json": "4185bc99b38ea336c67db048d95ca4e5841e5a84a4e64fb31aae1e2c2d7856e2",
+  "replicate.parquet": "3a089f07249823e8c6339b88c398ed4a8c28fa1c63613f5fa7331678b4cd23e1"
+ },
+ "data": {
+  "frag/pairs/03036a_BA3-TUM_HLA2_99_01_01-DDA-1h-R1.parquet": "ee609bccdf17689bf40c9ca5de1750bee49d4184a0795cb67d45cd6a8a01b3a6",
+  "frag/ions/03036a_BA3-TUM_HLA2_99_01_01-DDA-1h-R1.parquet": "1b19964c5f7d6f80e244f83ba35eaefc3fb50e3465796c04c499c068b84798eb",
+  "ms2scans/03036a_BA3-TUM_HLA2_99_01_01-DDA-1h-R1.parquet": "56515d72b3f4d7401727cb5154ff38ae39d89a1c11bfa62cf72316b9be49451f",
+  "frag/pairs/01640c_BD3-Thermo_SRM_Pool_20_01_01-DDA-1h-R2.parquet": "db1f58ac21a0533a542d7747fb5f88a5557fb17c6f710c9a38280a86a7d5950c",
+  "frag/ions/01640c_BD3-Thermo_SRM_Pool_20_01_01-DDA-1h-R2.parquet": "d6340015b54ea2cb4ff4fd19df04ba364ed9f7a9ac6347546eb86b54b0e11c6c",
+  "ms2scans/01640c_BD3-Thermo_SRM_Pool_20_01_01-DDA-1h-R2.parquet": "e0a54fa47622f925821f4e0e0c8f5e7576cdb2211a2e054582166e82410e12ba"
+ },
+ "runs": [
+  "03036a_BA3-TUM_HLA2_99_01_01-DDA-1h-R1",
+  "01640c_BD3-Thermo_SRM_Pool_20_01_01-DDA-1h-R2"
+ ],
+ "pools": [
+  "HLA2_25",
+  "HLA2_99",
+  "HLA_85",
+  "HLA_94",
+  "SRM_Pool_20",
+  "SRM_Pool_65",
+  "aspn_4",
+  "first_pool_108",
+  "first_pool_126",
+  "first_pool_89",
+  "isoform_70",
+  "isoform_71",
+  "isoform_87",
+  "lysn_25",
+  "missing_first_1",
+  "second_addon_15",
+  "second_addon_24",
+  "second_pool_107",
+  "second_pool_42"
+ ],
+ "selection": {
+  "pairs_per_run": 110,
+  "seed": 20261225,
+  "best": 30,
+  "forced": [
+   [
+    "03036a_BA3-TUM_HLA2_99_01_01-DDA-1h-R1",
+    3780
+   ]
+  ]
+ },
+ "window_ppm": 20.0
+}

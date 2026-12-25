@@ -847,6 +847,71 @@ steps where it has them.
 - **`LADDER_CANDIDATE_TABLE`**, with ties broken by content id. A losing candidate seeds no proposal
   unless its identity margin passes a gate.
 
+### 3.7 Decisions after Codex's design review (2026-12-24, for the PI's review)
+
+Codex reviewed §3.6 before code (8 High, 8 Medium, 2 Low; "Request changes"; its report and probes
+are kept with the session's notes). The PI had delegated departures from the design to a judgement made
+with Codex and recorded here. Each decision below follows Codex's recommendation unless it says
+otherwise.
+
+- **D1. Parity is held on the prototype's frozen rows, not through a sweep** (H1, H2, H4, H5).
+  - Why: a sweep cannot reproduce the prototype's E at 1e-6. The prototype's pairs came from an older
+    XIC producer (isolation copies M0–M+2, the lowest surviving copy, FTMS scans of mixed runs,
+    header matching regardless of scan dependency). Its scan bounds and percentiles are float32, its
+    percentile ties follow NumPy's sort, its folds are a pool's index in a sorted list, its modes an
+    injection name with ties-to-even rounding, and it skips modes with too few training pairs.
+  - What was built: `search.ladder.replay.replay_pilot` applies the ported model to the prototype's own
+    pair and ion rows. `scripts/freeze-ladder-pilot-fixture.py` freezes 281 pairs and 11,372 ion rows
+    of two DDA runs, one per fold, from protostar's pilot data (read-only) into `tests/data/ladder_pilot/`
+    (155 KB). The fixture carries the E the pilot's own `calibrate`, `ion_class`, `strength_bin` and
+    `llr` gave, each checked against the pilot's exported winners (within 7e-14).
+  - Result: the replay agrees to under 1e-9. The pair Codex found moved by a float64 percentile is
+    included.
+  - The sweep path keeps a `parity` configuration of the prototype's rules (raw nearest, float32 offset
+    subtraction, float32 bins, unimputed injection times), for measuring departures. It makes no 1e-6
+    claim.
+  - Still owed by §6.1: the fit's parity (B), and the raw extraction's population (ranks, pair keys)
+    against frozen pilot inputs.
+- **D2. Production's matched-ion density is normalized on ±W** (H6, H7).
+  - Production's real-point error is a zero-centred Gaussian conditioned on |e| ≤ W (`erf`
+    normalization), against the chance density 1/(2W), which stays a working approximation to be
+    checked on null rows. A miss scores log(1 − π). That is Codex's selected-channel model:
+    P₁(miss) = (1 − π)(1 − q), P₀(miss) = 1 − q.
+  - Production's residual mean is fixed at 0: the run's offset μ_run carries it, so a mode mean and a
+    run mean are not both free (H7).
+  - The fit (B) separates the offset calibration on raw ±R candidate groups from the selected-channel
+    model, as Codex proposes (its replacement text, "Proposed production model").
+- **D3. An uncertain purity takes supply bins of its own** (M3).
+  - Production's purity g has 12 bins: 0–5 for log10(purity·TIC·iit) where the purity is certain
+    (known, windows acquired whole, every transmitted isotope given a channel); 6–11 for the scan's own
+    log10(TIC·iit) where it is not.
+  - `g_source` says which, and why (`scan:unknown`, `scan:partial`, `scan:incomplete`).
+  - Before this, a partial purity was used as it was (an upper bound), and a missing one fell back to
+    the scan's supply in the same bins.
+  - Not chosen: one "missing" bin (it loses the scan's supply), or modelling censored purity (left for
+    the PI's dedicated discussion).
+- **D4. A cell is in range by the theoretical m/z, matched or not** (H3).
+  - `Ledger.acquired` is applied to every cell. The sweep keeps a matched row whose point lies inside
+    the range for a channel just outside it (the XIC trace's rule, which is left alone). The scorer does
+    not count such a match. The synthetic test caught exactly this: y1 at 147 Th, below a 150 Th scan.
+- **D5. Every §1.2-eligible pair is scored and written**, with its header flag. The `header`
+  eligibility filter is gone, because the ladder score's p0 needs the off-target pairs (M1). A consumer
+  wanting the prototype's population filters on `header_match`.
+- **D6. R ≥ W + |μ_run|, or the scorer refuses** (H7): a point at raw R + ε could otherwise be the
+  window's match.
+- **D7. Inputs.**
+  - Every target needs a sequence, a positive charge and a non-null `is_decoy` (L1).
+  - Precursor scores are grouped by acquisition, pass, role and query.
+  - The ion table's chance count is null where the sweep gave the cell none, never −1 as a count (M5).
+- **Left for B and C**, from the same review:
+  - the fit streams sufficient statistics over bounded batches, with no in-memory working set (H8);
+  - folds hash a canonical group key with support checks and recorded membership (M4);
+  - κ counts every in-range null cell once, from eligible shadows (M5);
+  - stage keys chain the offsets, the folds and the totals, and the stamp reaches the on-disk
+    partitions (M6, shared with the KL scorer);
+  - competition reads MS1 only at the brackets of eligible MS2 scans (M7);
+  - a deletion with several parents has a relation per parent (M8, with §2's review).
+
 ## 4. The Counter's joint MS1+MS2 fit
 
 Planned in a new Counter revision plan, to be written, which supersedes the MS2 parts (CR-D3) of

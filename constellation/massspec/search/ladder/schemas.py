@@ -1,0 +1,134 @@
+"""The ladder scorer's tables (ladder-evidence plan §3.4, §3.6): evidence per
+(query, MS2 scan), ion rows, and the parameters a scorer reads."""
+
+from __future__ import annotations
+
+import pyarrow as pa
+
+from constellation.core.io.schemas import register_schema
+
+__all__ = [
+    "LADDER_EVIDENCE_TABLE",
+    "LADDER_ION_TABLE",
+    "LADDER_PARAMETER_TABLE",
+]
+
+_IDENTITY = [
+    pa.field("acquisition_id", pa.int64(), nullable=False),
+    pa.field("query", pa.int64(), nullable=False),
+    pa.field("target_id", pa.int64(), nullable=False),
+    pa.field("precursor_id", pa.int64(), nullable=True),
+    pa.field("peptide_id", pa.int64(), nullable=True),
+    pa.field("modified_sequence", pa.string(), nullable=True),
+    pa.field("precursor_charge", pa.int8(), nullable=True),
+    pa.field("is_decoy", pa.bool_(), nullable=True),
+    pa.field("decoy_set", pa.int16(), nullable=True),
+    pa.field("pass", pa.int8(), nullable=False),
+    pa.field("role", pa.string(), nullable=False),
+]
+
+#: One row per eligible (query, MS2 scan): E and what it was made from.
+LADDER_EVIDENCE_TABLE: pa.Schema = pa.schema(
+    [
+        *_IDENTITY,
+        pa.field("scan", pa.int64(), nullable=False),
+        pa.field("rt", pa.float64(), nullable=False),
+        # The scan's fragmentation mode (analyzer/activation/energy) and the
+        # parameters' mode it was scored with (a fallback where they differ).
+        pa.field("mode", pa.string(), nullable=True),
+        pa.field("parameter_mode", pa.string(), nullable=True),
+        pa.field("fold", pa.int8(), nullable=True),
+        # E = Σ LLR / ln 10 over the ions in range (0 with none).
+        pa.field("evidence", pa.float64(), nullable=False),
+        # The ladder's ions, those with a cell (in the scan's acquired range),
+        # those matched (|e| ≤ W), those within the ladder score's tight raw
+        # window (|x| ≤ 10 ppm), and those whose point another ion of the
+        # query took in the scan (each still counted, as the prototype does).
+        pa.field("n_ions", pa.int32(), nullable=False),
+        pa.field("n_in_range", pa.int32(), nullable=False),
+        pa.field("n_matched", pa.int32(), nullable=False),
+        pa.field("n_tight", pa.int32(), nullable=False),
+        pa.field("n_shared", pa.int32(), nullable=False),
+        # The share of the precursor the window transmitted (§1.2).
+        pa.field("transmitted_share", pa.float64(), nullable=True),
+        # The co-isolation share (§1.5): as used (clipped), unclipped, and
+        # whether a total covered part of its window; null without MS1.
+        pa.field("purity", pa.float64(), nullable=True),
+        pa.field("purity_unclipped", pa.float64(), nullable=True),
+        pa.field("purity_partial", pa.bool_(), nullable=True),
+        # The header flag (§1.2): 1 names the query, 0 another, null unknown;
+        # the isotope it names.
+        pa.field("header_match", pa.int8(), nullable=True),
+        pa.field("header_isotope", pa.int8(), nullable=True),
+        # The supply covariate g (log10), its bin, and what it was made from:
+        # "scan" (TIC·iit), "purity" (purity·TIC·iit), or under a purity g
+        # "scan:unknown" / "scan:partial" / "scan:incomplete", the scan's
+        # own supply in the fallback bins where the purity is uncertain.
+        pa.field("g", pa.float64(), nullable=True),
+        pa.field("g_bin", pa.int8(), nullable=False),
+        pa.field("g_source", pa.string(), nullable=False),
+        # The run's offset the errors were corrected by (ppm) and where it came
+        # from: "fitted", "given", "parity" (an offset function of RT), "none".
+        pa.field("mu_run", pa.float64(), nullable=True),
+        pa.field("mu_source", pa.string(), nullable=False),
+    ],
+    metadata={b"schema_name": b"LadderEvidenceTable", b"schema_version": b"1"},
+)
+
+#: One row per (query, MS2 scan, ion) with a cell; for the ion-row reducer,
+#: one per candidate point within the sweep's raw tolerance, and one for an
+#: in-range cell with none.
+LADDER_ION_TABLE: pa.Schema = pa.schema(
+    [
+        pa.field("acquisition_id", pa.int64(), nullable=False),
+        pa.field("query", pa.int64(), nullable=False),
+        pa.field("target_id", pa.int64(), nullable=False),
+        pa.field("scan", pa.int64(), nullable=False),
+        pa.field("channel", pa.int32(), nullable=False),
+        pa.field("ion_type", pa.int8(), nullable=False),
+        pa.field("ion_number", pa.int16(), nullable=False),
+        pa.field("fragment_charge", pa.int8(), nullable=False),
+        pa.field("ion_class", pa.int16(), nullable=False),
+        pa.field("mz_theoretical", pa.float64(), nullable=False),
+        # The candidate: its point (null for a cell with none), raw error x
+        # (ppm), intensity and percentile; ``selected`` where it is the cell's
+        # (all rows of the scorer's per-ion output are).
+        pa.field("point_index", pa.int32(), nullable=True),
+        pa.field("mz_observed", pa.float64(), nullable=True),
+        pa.field("error_raw", pa.float64(), nullable=True),
+        pa.field("intensity", pa.float64(), nullable=True),
+        pa.field("percentile", pa.float64(), nullable=True),
+        pa.field("selected", pa.bool_(), nullable=False),
+        # The residual e (ppm, after the offset) and whether |e| ≤ W.
+        pa.field("error", pa.float64(), nullable=True),
+        pa.field("matched", pa.bool_(), nullable=False),
+        pa.field("shared", pa.bool_(), nullable=False),
+        # The cell's chance count h; null where the sweep gave the cell none
+        # (an empty cell under matched shadows: not a count of 0).
+        pa.field("chance_count", pa.int16(), nullable=True),
+        pa.field("g_bin", pa.int8(), nullable=False),
+        # The ion's LLR (nats); null in the ion-row reducer's rows.
+        pa.field("llr", pa.float64(), nullable=True),
+    ],
+    metadata={b"schema_name": b"LadderIonTable", b"schema_version": b"1"},
+)
+
+#: Long form: one row per (mode, fold, parameter, index). Metadata holds the
+#: windows, edges, objective, fallbacks, run offsets and provenance
+#: (``search.ladder.parameters``).
+LADDER_PARAMETER_TABLE: pa.Schema = pa.schema(
+    [
+        pa.field("mode", pa.string(), nullable=False),
+        # The fold whose pairs the parameters score (they were fitted on the
+        # other); -1 for parameters fitted on every fold.
+        pa.field("fold", pa.int8(), nullable=False),
+        pa.field("parameter", pa.string(), nullable=False),
+        pa.field("index", pa.int32(), nullable=False),
+        pa.field("value", pa.float64(), nullable=False),
+    ],
+    metadata={b"schema_name": b"LadderParameterTable", b"schema_version": b"1"},
+)
+
+register_schema("LadderEvidenceTable", LADDER_EVIDENCE_TABLE)
+register_schema("LadderIonTable", LADDER_ION_TABLE)
+register_schema("LadderParameterTable", LADDER_PARAMETER_TABLE)
