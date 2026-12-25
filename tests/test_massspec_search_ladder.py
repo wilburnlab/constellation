@@ -638,7 +638,8 @@ def test_ion_rows_fit_and_score_end_to_end(tmp_path):
     assert set(ions.column("mode").to_pylist()) == {MODE}
     key = {(a, q, s, t) for a, q, s, t in zip(*(ions.column(c).to_pylist() for c in
                                                    ("acquisition_id", "query", "scan", "target_id")), strict=True)}  # fmt: skip
-    pairs = pa.Table.from_pylist([{"acquisition_id": a, "query": q, "scan": s, "role": "train" if t == 1 else "null"}
+    pairs = pa.Table.from_pylist([{"acquisition_id": a, "query": q, "scan": s, "target_id": t,
+                                   "role": "train" if t == 1 else "null"}
                                   for a, q, s, t in sorted(key) if t == 2 or s == 2])  # fmt: skip
     settings = F.FitSettings(min_train_pairs=1, min_null_cells=1, min_kappa_cells=1, min_anchors=3.0, max_iter=60)
     fit = F.fit_ladder(files, pairs, pa.Table.from_pylist(runs), settings=settings, work_dir=tmp_path / "work")
