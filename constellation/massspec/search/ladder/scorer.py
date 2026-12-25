@@ -754,7 +754,9 @@ def _ladder_run(bundle, setup: _Setup, reducer, *, layout, workers, work_dir, sp
         "analyzer": analyzer,
         "offset": applied,
         "scoring_fold": parameters.scoring_fold(ctx.fold, scans.source, analyzer),
-        "sweep": _sweep_record(setup.settings, result.metadata.get(reducer.name, {})),
+        # The sweep's stamps are kept per output (a reducer's name is not one:
+        # Codex's re-review of PR A, #15).
+        "sweep": _sweep_record(setup.settings, result.metadata.get(next(iter(names)), {})),
         "outputs": {name: schema.metadata[b"schema_version"].decode() for name, schema in names.items()},
         **extra,
     }
