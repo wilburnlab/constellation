@@ -762,6 +762,13 @@ Codex re-reviewed `f3834a3` (3 High, 5 Medium, 5 Low; request changes;
       population and −1 over the pair.
     - Prevalence in a random 20,000-peptide pool: 196 of 982,548 peptide rows join more than one
       explanation, and none more than two. Experimental pools are unmeasured.
+    - Codex's qualification (third review): those 196 count members of multi-explanation components,
+      not indirect competitions. The same pool has 112 such components (72 with one localization, 34
+      with two, six with three), and **only six unordered localization pairs share no explanation**:
+      six actual indirect competitions. And the closure depends on the population boundary, not only
+      on the pool: a predictor refusing one bridging peptide (`ACDEK` between `CADEK` and `CDAEK`)
+      splits a family, and z = 2-only and z = 3-only populations have one peptide mapping but are not
+      one search.
     - Options:
       - **(a) Keep the transitive closure** (one id per candidate; PR C's exact partition merge holds).
         Add a population fingerprint so that families computed over different populations are never
@@ -772,6 +779,14 @@ Codex re-reviewed `f3834a3` (3 High, 5 Medium, 5 Low; request changes;
         would compute both margins exactly for the candidates that matter.
     - **Recommendation: (a) now, and measure the prevalence on a real pool (ProteomeTools) before §3.5's
       margins gate proposals; take up (b) only if multi-explanation families are common there.**
+    - Codex's recommendation (third review), adopted as the rule until the PI decides: the closure
+      is for **exploratory use with a frozen global mapping**: families computed once over the
+      search's whole candidate population, stamped, and checked against that stamp wherever they are
+      used (decision 22). Margins over closed families **do not gate proposals** until the PI has
+      approved the population boundary (including whether a candidate a predictor refused still
+      bridges) and the indirect-competition rule. To inform that decision, report direct and closure
+      margins side by side, and measure, on actual top-scoring queries, how often an indirect
+      competitor is the runner-up and whether margins change sign, by target and decoy class.
     - Built: `PEPTIDE_FAMILY_TABLE`'s schema metadata carries `x.constellation.family_population`, an
       xxh3-128 over the scheme and every peptide's id, form, namespace and deletion parents (order-free).
       Functions: `family_population(table)`, `check_family_population(*tables)` (refuses none or
@@ -823,7 +838,9 @@ Codex re-reviewed `f3834a3` (3 High, 5 Medium, 5 Low; request changes;
       `Oxidation@M:max=3` with `max_variable=4`, gives 15 forms, four of them triples.
 
 **Still for the PI** (Codex's two questions):
-- Decision 14's option (a) or (b), above.
+- Decision 14's option (a) or (b), above, and the population boundary: which candidates are the
+  population families are closed over (every candidate of the search, or those a predictor kept).
+  Until then, closed-family margins are exploratory and gate nothing (decision 14).
 - Whether the molecular exclusion of target deletions (a label or terminal modification that changes
   the molecule keeps it) beside the sequence-level exclusion of a reversed protein's deletions
   (I = L, as decoys colliding with targets are) leaves an appropriate decoy population. Codex
@@ -842,7 +859,7 @@ peptides and 808,815 deletion rows; build 69.6 s against 74.1 s on `f3834a3`, fa
 19.3 s (the fingerprint and the batched chemistry), peak RSS 3.39 GB against 3.23 GB. One run each, with
 the test suite running beside the second.
 
-**For PR C:**
+**For PR C** (as of the second review; the third changes the stamp's form, decision 22):
 - The family table now carries its population fingerprint (schema metadata key
   `x.constellation.family_population`; read it with `families.family_population`).
 - Competition should call `check_family_population` on the family tables it is given (every partition's
@@ -850,6 +867,79 @@ the test suite running beside the second.
   per partition.
 - Columns, versions and `FAMILY_SCHEME` are unchanged. `cast_to_schema` keeps the key; a table rebuilt
   from bare columns or Python rows under `PEPTIDE_FAMILY_TABLE` would not, so keep the table's own schema.
+
+### §2 after Codex's third review (2026-12-25)
+
+Codex reviewed `f50a2b7` (2 High, 6 Medium, 3 Low; request changes;
+`/var/tmp/ladder-codex/s2third/review.md`). Its audit of the second round: all 39 of that round's tests
+pass at `f50a2b7` and exactly 33 fail on `f3834a3`, as recorded; every deletions-off, non-reverse-protein
+configuration matched main byte for byte (732 files); the sweep agreed across every layout tested. Each
+finding is fixed with a test in `tests/test_search_space_deletions_third_review.py` (and two budget
+tests rewritten), which fail on `f50a2b7` except where a test's comment says it pins what did not
+change. Codex's seven adversarial tests (`test_third.py`) and its six earlier ones pass.
+
+**Decisions**
+
+21. **Every labelled space's key holds its labels' file bindings** (H7). Which labels each input's name
+    binds entered the key in the first review (L1) only where one did, so a space main made from a file
+    whose name a label bound (main's key held no binding) had the key a byte-identical file of another
+    name has now, and `--resume` took it: every protein labelled, where a fresh build labels the one
+    whose accession the label names. The binding vector, even when empty, is now in the key of every
+    space with a label; a space with no label keeps main's key and bytes. A fourth fixture
+    (`label-7a7674b`, main's code, 44 KB) is resumed from a file of either name and rebuilt both ways.
+    Consequence: a labelled space made by any earlier code is rebuilt once on `--resume`, and
+    `test_without_deletions_the_output_is_mains` now expects `labelled_windowed`'s key to differ from
+    main's (its tables and metadata are main's).
+22. **A family table's fingerprint is of its families, and its rows are checked against it** (H8, M14).
+    - `f50a2b7`'s fingerprint was of the population alone, so families of one population computed
+      under another vocabulary (without UNIMOD, Cys->Dha's sulfur loss is unknown and the heavy form is
+      another identity) carried the same one and were accepted together.
+    - Now `v2.<population>.<mapping>`: the population digest as before, and an xxh3-128 of the table's
+      own rows in peptide-id order (identity, localization, deletion flag, explanation count; nulls and
+      repeated peptides refused). `stamp_families(table, population)` makes it; `peptide_families`
+      stamps with `population_fingerprint(library)`, and a table made otherwise (by hand in a test)
+      names its population. `FAMILY_FINGERPRINT_VERSION` = 2.
+    - `check_family_population(*tables, expected=None)` (name and positional signature unchanged) now
+      also recomputes each table's row digest and refuses a table whose rows are not those it records:
+      a slice, a concatenation (which keeps the first table's metadata: Codex's mixed partition passed
+      before) or an edit. `expected` checks against a fingerprint got elsewhere. A schema is compared
+      by its fingerprint only.
+    - Arrow is not made to carry the stamp through joins (it cannot; a join drops it). The rule is
+      documented instead: a family table is used whole, as computed; check it, then join it by
+      `peptide_id`; a table cut into partitions is checked before it is cut. Codex's checked
+      join-and-merge helper was not built: the table is never merged from parts in this design.
+    - Cost: stamping or checking 2M rows takes about 1.1 s each (sort and hash in Arrow and NumPy).
+23. **A generated space's deletion decoys carry their whole provenance** (M15). In a search space,
+    every spanless deletion row (a deletion decoy's) must name its decoy protein, its `decoy_of` and its
+    decoy set; a null in any of them passed every comparison below it, and a protein subset then lost
+    the decoy or its family took another namespace. An absent source row after a subset is still
+    accepted (`decoy_of` is a record), and generic libraries keep their nullable fields.
+24. **A label beside unknown chemistry is kept; impossible chemistry is refused** (M16). A
+    modification of no known composition (a bare mass, a glycan) leaves the label in place: the
+    chemistry, computed in mass mode, counted a bare mass as no atoms and let `<34S>PEP[+12.3]TIDEK`
+    lose its label. A chain left with negative atoms of a labelled element (two Cys->Dha on one
+    cysteine) is refused as no molecule, distinct from a valid removal to zero.
+25. **An `INFO:` note does not hold a site against a fixed modification** (M17), in
+    `core.sequence.protein` (masses and compositions: `occupies_site`) and in the families' own
+    expansion. `<[Carbamidomethyl]@C>AC[INFO:note]DEK` had 564.22 Da against 621.24 Da without the note.
+26. **The `.dlib` warning compares every form, in Arrow** (M18). Each form's accessions as the file will
+    hold them (an unmapped form's own `UNMAPPED_` one) are compared, only for sequences held by more
+    than one form. A mapped and an unmapped form of one sequence now warn. On Codex's 100,000-edge
+    probe the writer's traced Python allocations peak at 15.0 MB, against 116.5 MB at `f50a2b7` and
+    37.3 MB before the warning (Arrow's own buffers are not traced). The rows written are as before.
+27. **Charges the queries can hold; integer rule limits** (M19). A charge is at most 127
+    (`MAX_CHARGE`: `XIC_TARGET_TABLE.precursor_charge` is int8; 128 built and then failed in
+    `targets_from_library`). The CLI checks `--min-charge`..`--max-charge` before making the range.
+    `ModRule` refuses a non-integer `max_per_peptide` (1.5 and True were a limit of one) and a kind
+    other than fixed or variable.
+28. **Smaller fixes:**
+    - L11: every deletion's string is made in `_deleted`, below the iterator; the two budget tests
+      count those, so an iterator over a list made whole first (Codex's mutation) fails them.
+    - L12: the deletion table's comment no longer says both one row per deletion row and one per
+      distinct protein, parent and run; the second-review test file no longer claims every test failed
+      before.
+    - L13: an ambiguity group declaring its modification on two members is refused, as core refuses
+      its mass; before, the family counted two.
 
 ## 3. The E scorer
 

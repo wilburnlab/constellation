@@ -410,56 +410,68 @@ UNMAPPED_ACCESSION_PREFIX = "UNMAPPED_"
 
 
 def _write_peptidetoprotein(con: Any, library: Library) -> None:
-    accession_for = dict(
-        zip(
-            library.proteins.column("protein_id").to_pylist(),
-            library.proteins.column("accession").to_pylist(),
-            strict=True,
-        )
+    peptides = library.peptides.select(["peptide_id", "sequence"])
+    mapped = (
+        library.protein_peptide.select(["protein_id", "peptide_id"])
+        .join(library.proteins.select(["protein_id", "accession"]), keys="protein_id", join_type="inner")
+        .join(peptides, keys="peptide_id", join_type="inner")
+        .select(["peptide_id", "sequence", "accession"])
     )
-    seq_for = dict(
-        zip(
-            library.peptides.column("peptide_id").to_pylist(),
-            library.peptides.column("sequence").to_pylist(),
-            strict=True,
-        )
+    unmapped = peptides.filter(
+        pc.invert(pc.is_in(peptides.column("peptide_id"), value_set=mapped.column("peptide_id").combine_chunks()))
     )
-    mapped_peptide_ids = set(library.protein_peptide.column("peptide_id").to_pylist())
-    pairs = list(
-        zip(
-            library.protein_peptide.column("protein_id").to_pylist(),
-            library.protein_peptide.column("peptide_id").to_pylist(),
-            strict=True,
-        )
+    unmapped = unmapped.append_column(
+        "accession", pc.binary_join_element_wise(UNMAPPED_ACCESSION_PREFIX, unmapped.column("sequence"), "")
     )
-    rows = {(seq_for[k], False, accession_for[p]) for p, k in pairs}
-    # The table maps a sequence, not a form: where forms of one sequence come
-    # from different proteins (an acetylated protein N-terminus's deletion
-    # beside an internal span of that sequence), each is read back on the
-    # union of them (Codex's second review of §2, M12).
-    proteins_of: dict[int, set[str]] = {}
-    for p, k in pairs:
-        proteins_of.setdefault(k, set()).add(accession_for[p])
-    forms_of: dict[str, set[frozenset[str]]] = {}
-    for k, accessions in proteins_of.items():
-        forms_of.setdefault(seq_for[k], set()).add(frozenset(accessions))
-    divergent = sorted(seq for seq, sets in forms_of.items() if len(sets) > 1)
-    if divergent:
+    # Every form's accessions as the file will hold them (an unmapped form's
+    # its UNMAPPED_ one).
+    columns = pa.schema([("peptide_id", pa.int64()), ("sequence", pa.string()), ("accession", pa.string())])
+    forms = pa.concat_tables([mapped.cast(columns), unmapped.select(columns.names).cast(columns)])
+    _warn_divergent_forms(forms)
+    rows = forms.select(["sequence", "accession"]).group_by(["sequence", "accession"]).aggregate([])
+    _sql.insert_many(
+        con,
+        "peptidetoprotein",
+        ("PeptideSeq", "isDecoy", "ProteinAccession"),
+        sorted(zip(rows.column("sequence").to_pylist(), [False] * rows.num_rows,
+                   rows.column("accession").to_pylist(), strict=True)),  # fmt: skip
+    )
+
+
+def _warn_divergent_forms(forms: pa.Table) -> None:
+    """Warn where forms of one sequence have different accessions: the
+    table maps a sequence, not a form, so each is read back on the union of
+    them (an acetylated protein N-terminus's deletion beside an internal
+    span of that sequence; Codex's second review of §2, M12). Every form
+    is compared, an unmapped one by its own ``UNMAPPED_`` accession (until
+    2026-12-25 only mapped forms were, so a mapped form and an unmapped one
+    of one sequence went by without a word), and only sequences held by
+    more than one form, compared in Arrow (the Python sets of every
+    peptide's accessions had tripled the writer's memory; third review,
+    M18)."""
+    per_sequence = forms.group_by("sequence").aggregate([("peptide_id", "count_distinct")])
+    repeated = per_sequence.filter(pc.greater(per_sequence.column("peptide_id_count_distinct"), 1))
+    if not repeated.num_rows:
+        return
+    shared = forms.join(repeated.select(["sequence"]), keys="sequence", join_type="left semi")
+    shared = shared.take(
+        pc.sort_indices(shared, sort_keys=[("sequence", "ascending"), ("peptide_id", "ascending"),
+                                           ("accession", "ascending")])  # fmt: skip
+    )
+    per_form = shared.group_by(["sequence", "peptide_id"], use_threads=False).aggregate([("accession", "list")])
+    per_form = per_form.append_column(
+        "accessions", pc.binary_join(per_form.column("accession_list"), "\x1f")
+    )
+    kinds = per_form.group_by("sequence").aggregate([("accessions", "count_distinct")])
+    divergent = kinds.filter(pc.greater(kinds.column("accessions_count_distinct"), 1)).column("sequence")
+    if len(divergent):
         warnings.warn(
-            f"{len(divergent)} sequence(s) have forms from different proteins (e.g. {divergent[0]}); the "
-            "file maps proteins by sequence, so read back each form maps to every protein of its sequence: "
+            f"{len(divergent)} sequence(s) have forms from different proteins (e.g. {min(divergent.to_pylist())}); "
+            "the file maps proteins by sequence, so read back each form maps to every protein of its sequence: "
             "keep the Parquet library for protein inference",
             UserWarning,
-            stacklevel=3,
+            stacklevel=4,
         )
-    rows |= {
-        (seq, False, f"{UNMAPPED_ACCESSION_PREFIX}{seq}")
-        for pid, seq in seq_for.items()
-        if pid not in mapped_peptide_ids
-    }
-    _sql.insert_many(
-        con, "peptidetoprotein", ("PeptideSeq", "isDecoy", "ProteinAccession"), sorted(rows)
-    )
 
 
 # ──────────────────────────────────────────────────────────────────────

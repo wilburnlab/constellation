@@ -323,6 +323,25 @@ class Library:
 
         if SEARCH_SPACE_METADATA_KEY not in self.metadata_extras:
             return
+        # A search space makes every such row with its decoy protein, the
+        # deletion it was made from and its set: a row missing one passed
+        # every check below that compares it (a null protein, decoy_of or
+        # set is not compared), and a protein subset then lost the decoy or
+        # its family took another namespace (Codex's third review of §2,
+        # M15). Where the deletion itself was subset away, its id is still
+        # recorded (a record, not a link).
+        unspanned = joined.filter(pc.invert(joined.column("spanned")))
+        for column, what in (
+            ("protein_id", "the decoy protein it is on"),
+            ("decoy_of", "the deletion it was made from (decoy_of)"),
+            ("decoy_set", "its decoy set"),
+        ):
+            if unspanned.column(column).null_count:
+                sample = unspanned.filter(pc.is_null(unspanned.column(column))).column("peptide_id")
+                raise ValueError(
+                    f"a search space's deletion decoys name {what} in every row; "
+                    f"{sample.unique().slice(0, 3).to_pylist()} do not"
+                )
         rows = joined.filter(pc.and_(pc.invert(joined.column("spanned")), pc.is_valid(joined.column("protein_id"))))
         if not rows.num_rows:
             return
