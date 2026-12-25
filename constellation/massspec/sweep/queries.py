@@ -110,6 +110,36 @@ class QueryPlan:
     ms1_rt_hi: np.ndarray | None = None
 
     def __post_init__(self) -> None:
+        # A NaN ordinary bound bounds nothing, as ``compile_queries`` reads a
+        # target's (``_rt_bounds``): a plan built or read with one gave its
+        # query no scan scan-major and made a precursor-major unit's span
+        # NaN, which took every other query's MS1 with it (Codex's third
+        # review of §1.5).
+        for name, unbounded in (("rt_lo", -np.inf), ("rt_hi", np.inf)):
+            values = np.asarray(getattr(self, name), np.float64)
+            if np.isnan(values).any():
+                object.__setattr__(self, name, np.where(np.isnan(values), unbounded, values))
+        # One envelope for every path: a plan with a fragment level and no
+        # envelope has it computed here, as a plan read from disk had it
+        # computed (its precursor m/z alone, M0, in memory and from the
+        # sequence on disk: a share of 0.1 in memory was 1 on disk, Codex's
+        # third review of §1.5). M0 alone only where the isolation says so.
+        if self.envelope is None and any(int(level) >= 2 for level in self.levels):
+            object.__setattr__(self, "envelope", _plan_envelope(
+                self.targets.column("modified_sequence"), np.asarray(self.precursor_charge),
+                np.asarray(self.precursor_mz, np.float64), self.isolation))  # fmt: skip
+        # Both MS1 bounds or neither, a time for every query: a NaN made a
+        # precursor-major unit's span NaN, so it read no MS1 (Codex's second
+        # review of §1.5).
+        if (self.ms1_rt_lo is None) != (self.ms1_rt_hi is None):
+            raise ValueError("a plan's MS1 bounds are given together (ms1_rt_lo and ms1_rt_hi) or not at all")
+        if self.ms1_rt_lo is not None:
+            lo, hi = np.asarray(self.ms1_rt_lo, np.float64), np.asarray(self.ms1_rt_hi, np.float64)
+            if lo.shape != self.rt_lo.shape or hi.shape != self.rt_lo.shape:
+                raise ValueError("a plan's MS1 bounds have one value per query")
+            if np.isnan(lo).any() or np.isnan(hi).any():
+                raise ValueError("a plan's MS1 bounds hold NaN: give every query a time (its own rt_lo / rt_hi "
+                                 "where it has no MS1 interval of its own)")  # fmt: skip
         _check_fragment_isotope_channels(self.fragments, self.settings)
 
     @property
@@ -500,6 +530,18 @@ def _channels_from_table(kind: int, rows: pa.Table, n_queries: int, loss_ids: tu
                          f"{pc.unique(names.filter(unknown)).to_pylist()[:5]}")  # fmt: skip
     loss = found.fill_null(-1).to_numpy(zero_copy_only=False).astype(np.int16) + 1
     own = "tolerance" in rows.column_names and rows.num_rows > 0 and rows.column("tolerance").null_count == 0
+    if "tolerance" in rows.column_names and rows.num_rows:
+        tol, unit = rows.column("tolerance"), rows.column("tolerance_unit")
+        # A tolerance and its unit, row by row; and a kind's channels all
+        # with one or all without. A table with some was read as having
+        # none, so an explicit 0.7 Da became the level's 20 ppm (Codex's
+        # second review of §1.5).
+        if pc.any(pc.xor(tol.is_null(), unit.is_null())).as_py():
+            raise ValueError("a channel's tolerance and its unit are set together or not at all")
+        if 0 < tol.null_count < rows.num_rows:
+            raise ValueError(f"{rows.num_rows - tol.null_count} of {rows.num_rows} channels of one kind have "
+                             "tolerances of their own and the rest none: give every channel of the kind one, "
+                             "or none")  # fmt: skip
     units = pc.unique(rows.column("tolerance_unit")).to_pylist() if own else []
     if len(units) > 1:
         raise ValueError(f"channels of one kind with tolerances in several units: {units}")
@@ -842,11 +884,36 @@ def _join_plans(t: pa.Table, order: np.ndarray, plans: list[QueryPlan]) -> Query
 
 
 def _ms1_bounds(queries: pa.Table) -> dict[str, np.ndarray | None]:
-    """A plan's own MS1 bounds as written (null for none)."""
-    if "ms1_rt_lo" not in queries.column_names or queries.column("ms1_rt_lo").null_count == queries.num_rows:
+    """A plan's own MS1 bounds as written, a null taking the row's ``rt_lo``
+    / ``rt_hi`` (what the schema says a null is). The two are set together
+    or not at all, row by row, and a NaN is refused: until Codex's second
+    review of §1.5 a null became NaN, and a precursor-major unit's span of
+    MS1 times (a min and max over its queries) was NaN with it, so it read
+    no MS1 at all (a share of 1 scan-major read 0 precursor-major)."""
+    have = {"ms1_rt_lo", "ms1_rt_hi"} & set(queries.column_names)
+    if len(have) == 1:
+        # One column alone is a bound half given, not none (Codex's third
+        # review of §1.5: an ``ms1_rt_hi`` column alone read as unbounded).
+        raise ValueError(f"a query table's MS1 bounds are two columns, ms1_rt_lo and ms1_rt_hi: it has "
+                         f"{next(iter(have))} alone")  # fmt: skip
+    if not have:
         return {}
-    return {name: queries.column(name).fill_null(np.nan).to_numpy().astype(np.float64)
-            for name in ("ms1_rt_lo", "ms1_rt_hi")}  # fmt: skip
+    lo, hi = queries.column("ms1_rt_lo"), queries.column("ms1_rt_hi")
+    if lo.null_count == queries.num_rows and hi.null_count == queries.num_rows:
+        return {}
+    unpaired = pc.xor(lo.is_null(), hi.is_null())
+    if pc.any(unpaired).as_py():
+        raise ValueError("a query's MS1 bounds (ms1_rt_lo, ms1_rt_hi) are set together or not at all: "
+                         f"{pc.sum(unpaired).as_py()} rows set one")  # fmt: skip
+    out = {}
+    for name, column, fallback in (("ms1_rt_lo", lo, "rt_lo"), ("ms1_rt_hi", hi, "rt_hi")):
+        given = column.to_numpy(zero_copy_only=False)
+        values = np.asarray(given, np.float64)
+        if np.isnan(values[~np.asarray(column.is_null().to_numpy(zero_copy_only=False), bool)]).any():
+            raise ValueError(f"{name} holds NaN: an MS1 bound is a time, or null for the query's own")
+        own = queries.column(fallback).to_numpy().astype(np.float64)
+        out[name] = np.where(np.asarray(column.is_null().to_numpy(zero_copy_only=False), bool), own, values)
+    return out
 
 
 def _merge_report(into: dict[str, Any], part: dict[str, Any]) -> None:

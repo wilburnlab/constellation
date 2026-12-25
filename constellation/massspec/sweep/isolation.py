@@ -272,7 +272,37 @@ class IsolationEnvelope:
         mz = self.mz[keep]
         by = np.argsort(mz, kind="stable")
         none = np.flatnonzero(self.counts() == 0)
-        return q[by], mz[by], none
+        return _Points((q[by], mz[by], none), self, epsilon)
+
+    def points_of(self, queries: np.ndarray, epsilon: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """:meth:`points` of ``queries`` (ascending) alone, gathered from
+        their own isotopes: the same arrays, in the same order (by m/z,
+        then query, then isotope), at the cost of ``queries``, not the
+        plan."""
+        queries = np.asarray(queries, np.int64)
+        n = self.offsets[queries + 1] - self.offsets[queries]
+        at = ragged_arange(self.offsets[queries], n)
+        q = np.repeat(queries, n)
+        keep = self.share[at] >= epsilon
+        q, mz = q[keep], self.mz[at][keep]
+        by = np.argsort(mz, kind="stable")
+        return q[by], mz[by], queries[n == 0]
+
+
+class _Points(tuple):
+    """:meth:`IsolationEnvelope.points`, a ``(query, mz, none)`` tuple that
+    remembers its envelope, so a subset of queries is gathered from their
+    own isotopes (:func:`_restrict`) rather than found by a mask over every
+    query's (one byte per isotope of the plan for every batch, until Codex's
+    third review of §1.5)."""
+
+    def __new__(cls, parts, envelope: IsolationEnvelope, epsilon: float):
+        out = super().__new__(cls, parts)
+        out.envelope, out.epsilon = envelope, epsilon
+        return out
+
+    def __reduce__(self):
+        return (_Points, (tuple(self), self.envelope, self.epsilon))
 
 
 def isolation_envelopes(
@@ -361,6 +391,9 @@ def _restrict(points, queries: np.ndarray):
     pt_q, pt_mz, none = points
     if queries.size == 0:
         return pt_q[:0], pt_mz[:0], none[:0]
+    envelope = getattr(points, "envelope", None)
+    if envelope is not None and queries.size * 8 < envelope.n_queries:
+        return envelope.points_of(queries, points.epsilon)
     top = max(int(queries.max()), int(pt_q.max()) if pt_q.size else -1, int(none.max()) if none.size else -1) + 1
     wanted = np.zeros(top, bool)
     wanted[queries] = True
@@ -575,7 +608,9 @@ def transmission(
     without bounds transmits everything (T = 1); a query with no
     precursor m/z has no isotopes and S = 1."""
     queries = np.asarray(queries, np.int64)
-    k = envelope.counts()[queries]
+    # The queries' own counts, gathered (the whole plan's were made for each
+    # call until Codex's third review of §1.5).
+    k = envelope.offsets[queries + 1] - envelope.offsets[queries]
     offsets = np.zeros(queries.size + 1, np.int64)
     np.cumsum(k, out=offsets[1:])
     at = ragged_arange(envelope.offsets[queries], k)

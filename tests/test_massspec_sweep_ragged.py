@@ -79,11 +79,11 @@ class _CellRows:
 
     def reduce(self, batch):
         c = batch.cells(2)
-        mz = c.mz_theoretical
-        with np.errstate(invalid="ignore"):
-            err = (c.mz_observed - mz) / mz * 1e6
-        return pa.table({"query": c.global_query, "scan": c.scans.scan[c.row], "channel": c.channel, "mz": mz,
-                         "matched": c.matched, "point": c.point_index, "error_ppm": err}, schema=_CELLS)  # fmt: skip
+        # The cells' own error (the test planted -1 and +7 ppm), not one
+        # worked out here (Codex's second review of §1.5).
+        return pa.table({"query": c.global_query, "scan": c.scans.scan[c.row], "channel": c.channel,
+                         "mz": c.mz_theoretical, "matched": c.matched, "point": c.point_index,
+                         "error_ppm": c.mz_error_ppm}, schema=_CELLS)  # fmt: skip
 
 
 def _cells(bundle, plan, settings, layout, workers, tmp_path) -> pa.Table:
@@ -214,7 +214,7 @@ def _shadow_plan():
     return compile_queries(pa.Table.from_pylist(rows, schema=XIC_TARGET_TABLE), levels=[1, 2])
 
 
-def _shadow_bundle(tmp_path: Path, plan, seed: int = 0) -> Path:
+def _shadow_bundle(tmp_path: Path, plan, seed: int = 0, ms2_lower: float = 100.0) -> Path:
     """MS2 scans with a dense background, half the channels matched, and
     points planted at some of each matched channel's shadow positions
     (inside 20 ppm), several at one position."""
@@ -240,15 +240,16 @@ def _shadow_bundle(tmp_path: Path, plan, seed: int = 0) -> Path:
                           intensity=np.round(rng.uniform(1e2, 1e5, pts.size), -2),
                           isolation_lower=float(plan.precursor_mz.min()) - 50.0,
                           isolation_upper=float(plan.precursor_mz.max()) + 50.0, precursor_scan=float(n),
-                          scan_window_lower=100.0, scan_window_upper=2000.0))  # fmt: skip
-    bundle = write_bundle_manifest(write_bundle(tmp_path, f"shadows{seed}", scans))
+                          scan_window_lower=ms2_lower, scan_window_upper=2000.0))  # fmt: skip
+    bundle = write_bundle_manifest(write_bundle(tmp_path, f"shadows{seed}-{ms2_lower:g}", scans))
     build_precursor_major(bundle)
     return bundle, {s["scan"]: (s["mz"], s["intensity"]) for s in scans if s["level"] == 2}
 
 
 _SHADOW_CELLS = pa.schema([("query", pa.int64()), ("scan", pa.int64()), ("channel", pa.int64()),
                            ("mz", pa.float64()), ("charge", pa.int64()), ("matched", pa.bool_()),
-                           ("count", pa.int64()), ("intensity", pa.float64()), ("hits", pa.int64())])  # fmt: skip
+                           ("count", pa.int64()), ("intensity", pa.float64()), ("hits", pa.int64()),
+                           ("exposed", pa.int64()), ("exposed_hits", pa.int64())])  # fmt: skip
 
 
 class _ShadowRows:
@@ -262,39 +263,77 @@ class _ShadowRows:
 
     def reduce(self, batch):
         c = batch.cells(2)
-        d = batch.dense(2)
         if c.shadow_count is not None:
-            # The dense view lays out the same values, NaN where not given.
-            q = np.searchsorted(d.queries, c.query)
-            got = d.shadow_count.numpy().astype(np.float64)
-            for i in range(c.n):
-                s = int(np.flatnonzero(d.row.numpy()[q[i]] == c.row[i])[0])
-                v = got[q[i], s, c.channel[i]]
-                assert (np.isnan(v) and c.shadow_count[i] < 0) or v == c.shadow_count[i]
+            # The dense view lays out the same values, NaN where not given:
+            # the count, the mean intensity (NaN where no position hit, as
+            # in the cells), the positions acquired and those hit. Given,
+            # each is the cell's; not given, each is NaN, never the cells'
+            # -1 (Codex's third review of §1.5: an assertion of either
+            # passed a view that wrote -1). For the whole batch, and for
+            # its queries after the first (a subset not starting at 0).
+            subsets = [None] + ([batch.queries[1:]] if batch.queries.size > 1 else [])
+            for subset in subsets:
+                d = batch.dense(2, queries=subset)
+                count = d.shadow_count.numpy().astype(np.float64)
+                mean = d.shadow_intensity.numpy().astype(np.float64)
+                exposed = d.shadow_exposed.numpy().astype(np.float64)
+                exposed_hits = d.shadow_exposed_hits.numpy().astype(np.float64)
+                laid = np.zeros(count.shape, bool)
+                for i in np.flatnonzero(np.isin(c.query, d.queries)):
+                    q = int(np.searchsorted(d.queries, c.query[i]))
+                    s = int(np.flatnonzero(d.row.numpy()[q] == c.row[i])[0])
+                    at = (q, s, c.channel[i])
+                    laid[at] = True
+                    if c.shadow_count[i] >= 0:
+                        assert count[at] == c.shadow_count[i] and exposed[at] == c.shadow_exposed[i]
+                        assert exposed_hits[at] == c.shadow_exposed_hits[i]
+                    else:
+                        assert np.isnan(count[at]) and np.isnan(exposed[at]) and np.isnan(exposed_hits[at])
+                    assert np.isnan(mean[at]) == np.isnan(c.shadow_intensity[i])
+                    if not np.isnan(mean[at]):
+                        assert mean[at] == np.float32(c.shadow_intensity[i])
+                # Padding (slots and channels a query does not have) is NaN.
+                for values in (count, mean, exposed, exposed_hits):
+                    assert np.isnan(values[~laid]).all()
         none = np.full(c.n, -9)
         return pa.table({"query": c.global_query, "scan": c.scan, "channel": c.channel, "mz": c.mz_theoretical,
                          "charge": c._of("fragment_charge"), "matched": c.matched,
                          "count": none if c.shadow_count is None else c.shadow_count,
                          "intensity": np.full(c.n, np.nan) if c.shadow_intensity is None else c.shadow_intensity,
-                         "hits": none if c.shadow_hits is None else c.shadow_hits}, schema=_SHADOW_CELLS)  # fmt: skip
+                         "hits": none if c.shadow_hits is None else c.shadow_hits,
+                         "exposed": none if c.shadow_exposed is None else c.shadow_exposed,
+                         "exposed_hits": none if c.shadow_exposed_hits is None else c.shadow_exposed_hits},
+                        schema=_SHADOW_CELLS)  # fmt: skip
 
 
-def _brute_shadows(points, mz, charge, how: ShadowSettings):
-    """(count, mean intensity, hits) of one cell by a loop over its scan's points."""
+#: The MS2 scans' acquired range in ``_shadow_bundle``.
+_MS2_RANGE = (100.0, 2000.0)
+
+
+def _brute_shadows(points, mz, charge, how: ShadowSettings, acquired=_MS2_RANGE):
+    """(count, mean intensity, hits, positions acquired, positions acquired
+    and hit) of one cell by a loop over its scan's points; None for a cell
+    whose channel its scan did not acquire, which has no shadows (Codex's
+    second review of §1.5)."""
     pmz, pint = points
+    lo, hi = acquired
+    if not lo <= mz <= hi:
+        return None
     if how.count == "points":
         n = int(((pmz >= mz - how.tolerance_ppm * mz * 1e-6) & (pmz <= mz + how.tolerance_ppm * mz * 1e-6)).sum())
-        return min(n, how.cap), float("nan"), 0
-    count, tops, hits = 0, [], 0
+        return min(n, how.cap), float("nan"), 0, 1, min(n, how.cap)
+    count, tops, hits, exposed, exposed_hits = 0, [], 0, 0, 0
     for j, k in enumerate(how.shifts):
         pos = mz + k * (how.spacing / max(abs(charge), 1))
+        exposed += lo <= pos <= hi
         half = how.tolerance_ppm * pos * 1e-6
         inside = (pmz >= pos - half) & (pmz <= pos + half)
         if inside.any():
             count += 1
             tops.append(pint[inside].max())
             hits |= 1 << j
-    return count, (float(np.sum(tops)) / count if count else float("nan")), hits
+            exposed_hits += lo <= pos <= hi
+    return count, (float(np.sum(tops)) / count if count else float("nan")), hits, exposed, exposed_hits
 
 
 def _shadow_table(bundle, plan, settings, layout, workers, tmp_path, gated=False) -> pa.Table:
@@ -316,16 +355,21 @@ def test_a_cells_chance_count_is_a_brute_force_count(tmp_path, count, cells):
     settings = SweepSettings(tolerances=_TOL, shadows={2: how})
     rows = _shadow_table(bundle, plan, settings, "scan_major", 1, tmp_path).to_pylist()
     assert sum(r["matched"] for r in rows) > 20 and sum(not r["matched"] for r in rows) > 20
-    hit = 0
+    hit = outside = 0
     for r in rows:
-        if cells == "matched" and not r["matched"]:
-            assert (r["count"], r["hits"]) == (-1, 0) and r["intensity"] is None
+        want = _brute_shadows(points[r["scan"]], r["mz"], r["charge"], how)
+        if (cells == "matched" and not r["matched"]) or want is None:
+            # A matched channel outside the scan's range (b1 at 98 Th, its
+            # point planted below the scan's 100 Th) is given no shadows.
+            assert (r["count"], r["hits"], r["exposed"], r["exposed_hits"]) == (-1, 0, -1, -1)
+            assert r["intensity"] is None
+            outside += want is None
             continue
-        n, mean, hits = _brute_shadows(points[r["scan"]], r["mz"], r["charge"], how)
-        assert (r["count"], r["hits"]) == (n, hits), r
+        n, mean, hits, exposed, exposed_hits = want
+        assert (r["count"], r["hits"], r["exposed"], r["exposed_hits"]) == (n, hits, exposed, exposed_hits), r
         assert (r["intensity"] is None) if np.isnan(mean) else r["intensity"] == pytest.approx(mean, rel=1e-12)
         hit += n > 0
-    assert hit > 10
+    assert hit > 10 and outside > 0
     if count == "positions":
         assert max(r["count"] for r in rows) >= 6
 
@@ -347,6 +391,33 @@ def test_shadows_are_the_same_in_every_layout_and_worker_count(tmp_path, cells):
         else:
             got = _shadow_table(bundle, plan, settings, layout, workers, tmp_path)
         assert got.equals(want), (layout, workers)
+    # Cut small, so that several shards, units and batches are made
+    # (Codex's second review: the defaults made one of each here), and
+    # each path is seen to have made them.
+    from dataclasses import replace
+
+    from constellation.massspec.bundle import scan_range_shards
+    from constellation.massspec.sweep.engine import _scan_metadata
+    from constellation.massspec.sweep.precursor_major import _tasks, _units_and_groups
+
+    small = replace(settings, block_rows=800, shard_rows=1000, unit_cells=1, batch_cells=1, reduce_rows=1,
+                    run_rows=130, run_row_group_rows=15, kernel_elements=1000)  # fmt: skip
+    ledger = _scan_metadata(bundle)
+    ledger.n_points[:] = ledger.peak_count
+    assert len(scan_range_shards(bundle, target_rows=1000)) > 1
+    assert len(_tasks(_units_and_groups(plan, ledger, 1)[1], 2)) > 1
+    for layout, workers in (("scan_major", 2), ("precursor_major", 1), ("precursor_major", 2)):
+        work = tmp_path / f"small-{layout}{workers}"
+        res = sweep(bundle, plan, small, reducers=[_ShadowRows()], layout=layout, workers=workers, work_dir=work)
+        assert len(res.parts.get("shadow_rows", [])) > 1, (layout, workers)
+        if layout == "scan_major":
+            assert len(list((res.work / "shadows").glob("*"))) > 1
+        t = res.table("shadow_rows")
+        t = t.take(pa.array(np.lexsort([t.column(c).to_numpy() for c in ("channel", "scan", "query")])))
+        v = t.column("intensity").to_numpy()
+        t = t.replace_schema_metadata(None).set_column(t.schema.get_field_index("intensity"), "intensity",
+                                                       pa.array(v, pa.float64(), mask=np.isnan(v)))  # fmt: skip
+        assert t.equals(want), (layout, workers, "small")
     # A gated sweep (the gate decided first precursor-major) gives what passed the same shadows.
     gate = EvidenceGate(min_fragments=1, top_peaks=None, min_consecutive=1)
     gated = SweepSettings(tolerances=_TOL, gate=gate, shadows={2: ShadowSettings(cells=cells)})
@@ -462,17 +533,216 @@ def test_shadow_rows_are_counted_when_reduce_buckets_are_sized(tmp_path):
     plan = _shadow_plan()
     bundle, _ = _shadow_bundle(tmp_path, plan, seed=4)
     ledger = _scan_metadata(bundle)
+    # A sweep's ledger knows each scan's points (a scan without any is not
+    # eligible); a bare one counts none, which made every eligible count 0
+    # and this test vacuous (Codex's second review of §1.5).
+    ledger.n_points[:] = ledger.peak_count
     matches = np.array([7, 3], np.int64)
 
     class Plain:
         name, zero_fills = "plain", False
 
-    def weights(shadows=None):
-        settings = SweepSettings(tolerances=_TOL, shadows=shadows or {})
-        return _reduce_weights(plan, ledger, settings, [Plain()], matches)
+    class Fills:
+        name, zero_fills = "fills", True
 
-    cells = sum(eligible_counts(plan, ledger, lv, np.arange(2)) * plan.channels_for_level(lv).counts()
-                for lv in (2,))  # fmt: skip
+    def weights(shadows=None, reducer=Plain):
+        settings = SweepSettings(tolerances=_TOL, shadows=shadows or {})
+        return _reduce_weights(plan, ledger, settings, [reducer()], matches)
+
+    assert eligible_counts(plan, ledger, 2, np.arange(2)).tolist() == [4, 4]
+    assert eligible_counts(plan, ledger, 1, np.arange(2)).tolist() == [4, 4]
+    ms2 = 4 * plan.fragments.counts()
+    ms1 = 4 * plan.isotopes.counts()
     assert weights().tolist() == matches.tolist()
     assert weights({2: ShadowSettings()}).tolist() == (2 * matches).tolist()
-    assert weights({2: ShadowSettings(cells="eligible")}).tolist() == (matches + cells).tolist()
+    assert weights({2: ShadowSettings(cells="eligible")}).tolist() == (matches + ms2).tolist() == [135, 163]
+    # A zero-filling reducer builds every cell of both levels, and eligible
+    # shadows a row more for each MS2 cell.
+    assert weights(reducer=Fills).tolist() == (matches + ms1 + ms2).tolist()
+    assert weights({2: ShadowSettings(cells="eligible")}, Fills).tolist() == (matches + ms1 + 2 * ms2).tolist()
+
+
+# ── Codex's second review of §1.5 ─────────────────────────────────────
+
+
+def test_shadows_of_cells_sharing_points_grow_with_the_cells():
+    """Codex's second review: each chunk matched its scans against all its
+    channels and kept the cells asked, so N cells of one m/z, one in each
+    of N scans, cost N² (9.9, 39.1 and 155.2 MB for 250, 500 and 1,000).
+    Each cell is looked for in its own scan, so the cost is linear."""
+    import tracemalloc
+    from types import SimpleNamespace
+
+    from constellation.massspec.sweep.engine import _group_shadows
+
+    peak = {}
+    for n in (250, 500, 1000):
+        row = np.arange(n)
+        rt = row.astype(float)
+        block = SimpleNamespace(mz=np.full(n, 500 + 4 * MASS_CLUSTER_SPACING), intensity=np.ones(n),
+                                offsets=np.arange(n + 1), rt=rt, scan=row + 1)  # fmt: skip
+        tracemalloc.start()
+        got = _group_shadows(block, row, np.full(n, 500.0), np.ones(n), row, row * 0, None, lambda q, r: q == r,
+                             ShadowSettings(cells="eligible"), 2, dict(kernel="auto", max_elements=1 << 21),
+                             (rt, rt))  # fmt: skip
+        peak[n] = tracemalloc.get_traced_memory()[1]
+        tracemalloc.stop()
+        assert got.n == n and set(got.count.tolist()) == {1}
+    assert peak[500] < 2.6 * peak[250] and peak[1000] < 2.6 * peak[500], peak
+
+
+def _one_ion_scans(plan, mz: float, intensity, **ms2) -> list[dict]:
+    """``_scans`` with every MS2 scan's points replaced."""
+    scans = _scans(plan)
+    for s in scans:
+        if s["level"] == 2:
+            s.update(dict(mz=np.asarray(mz, float), intensity=np.asarray(intensity, float)), **ms2)
+    return scans
+
+
+class _ShadowsSeen:
+    """Every shadow row of a batch and every MS2 cell it has."""
+
+    name, gated, zero_fills = "seen", False, True
+    schema = pa.schema([("kind", pa.string()), ("query", pa.int64()), ("scan", pa.int64()), ("channel", pa.int64()),
+                        ("count", pa.int64())])  # fmt: skip
+
+    def reduce(self, batch):
+        sh, c = batch.shadows, batch.cells(2)
+        n = sh.n
+        return pa.table({"kind": ["shadow"] * n + ["cell"] * c.n,
+                         "query": np.r_[batch.plan.global_query(sh.query), c.global_query],
+                         "scan": np.r_[sh.scan, c.scan], "channel": np.r_[sh.channel, c.channel],
+                         "count": np.r_[sh.count, np.full(c.n, -1)]}, schema=self.schema)  # fmt: skip
+
+
+@pytest.mark.parametrize("layout", ["scan_major", "precursor_major"])
+def test_a_shadow_count_past_what_is_stored_is_refused(tmp_path, layout):
+    """Codex's second review: a cap of 40,000 stored 33,000 points as an
+    int16, -32,536, on disk (33,000 in memory). The cap is at most 32,767."""
+    with pytest.raises(ValueError, match="at most 32767"):
+        ShadowSettings(count="points", cap=40_000)
+    plan = _plan()
+    _, shared, _ = _ions(plan)
+    scans = _one_ion_scans(plan, np.full(33_000, shared), np.ones(33_000))
+    bundle = write_bundle_manifest(write_bundle(tmp_path, "crowded", scans))
+    build_precursor_major(bundle)
+    how = ShadowSettings(count="points", cap=32_767)
+    for kw in ({}, dict(workers=2, work_dir=tmp_path / f"disk-{layout}")):
+        t = sweep(bundle, plan, SweepSettings(tolerances=_TOL, rules={2: "any"}, shadows={2: how}),
+                  reducers=[_ShadowsSeen()], layout=layout, **kw).table("seen")  # fmt: skip
+        counts = [r["count"] for r in t.to_pylist() if r["kind"] == "shadow"]
+        assert counts and max(counts) == 32_767 and min(counts) > 0, kw
+
+
+@pytest.mark.parametrize("layout", ["scan_major", "precursor_major"])
+def test_a_shadow_is_of_a_cell_its_scan_acquired(tmp_path, layout):
+    """Codex's second review: a channel below its scan's range, its fourth
+    shadow position inside it and holding a point, had a shadow row the cell
+    view did not have a cell for. A channel its scan did not acquire has no
+    shadows; every shadow row is a cell's."""
+    plan = _plan()
+    ch = plan.fragments
+    c = int(ch.offsets[0]) + 5
+    mz, z = float(ch.mz[c]), int(max(ch.fragment_charge[c], 1))
+    # And a shadow of an ion the scan acquired, so that some row is made.
+    _, shared, _ = _ions(plan)
+    zs = int(max(ch.fragment_charge[ch.offsets[0] + np.argmin(np.abs(ch.mz[ch.offsets[0]:ch.offsets[1]] - shared))], 1))
+    pts = np.sort([mz + 4 * MASS_CLUSTER_SPACING / z, shared + 5 * MASS_CLUSTER_SPACING / zs])
+    assert shared > mz + 1.0
+    scans = _one_ion_scans(plan, pts, [1.0, 1.0], scan_window_lower=mz + 1.0)
+    bundle = write_bundle_manifest(write_bundle(tmp_path, "edge", scans))
+    build_precursor_major(bundle)
+    t = sweep(bundle, plan, SweepSettings(tolerances=_TOL, shadows={2: ShadowSettings(cells="eligible")}),
+              reducers=[_ShadowsSeen()], layout=layout).table("seen").to_pylist()  # fmt: skip
+    cells = {(r["query"], r["scan"], r["channel"]) for r in t if r["kind"] == "cell"}
+    shadows = {(r["query"], r["scan"], r["channel"]) for r in t if r["kind"] == "shadow"}
+    assert shadows and shadows <= cells
+    assert not any(q == 0 and k == 5 for q, _, k in shadows) and not any(q == 0 and k == 5 for q, _, k in cells)
+
+
+@pytest.mark.parametrize("layout", ["scan_major", "precursor_major"])
+def test_a_shadows_exposure_is_the_positions_its_scan_acquired(tmp_path, layout):
+    """Codex's second review: a channel near its scan's edge was counted
+    out of its 40 positions with as many lying outside the scan (h = 20 of
+    20 read λ 0.69). Each shadow row says how many of its positions the
+    scan acquired (``exposed``), so a chance rate can be taken over those."""
+    plan = _shadow_plan()
+    bundle, points = _shadow_bundle(tmp_path, plan, seed=5, ms2_lower=130.0)
+    how = ShadowSettings(cells="eligible")
+    rows = _shadow_table(bundle, plan, SweepSettings(tolerances=_TOL, shadows={2: how}), layout, 1,
+                         tmp_path).to_pylist()  # fmt: skip
+    partial = 0
+    for r in rows:
+        want = _brute_shadows(points[r["scan"]], r["mz"], r["charge"], how, acquired=(130.0, 2000.0))
+        if want is None:
+            assert r["count"] == -1 and r["exposed"] == -1 and r["exposed_hits"] == -1
+            continue
+        assert (r["count"], r["exposed"], r["exposed_hits"]) == (want[0], want[3], want[4]), r
+        assert r["exposed_hits"] <= r["exposed"]
+        partial += 0 < r["exposed"] < len(how.shifts)
+    assert partial > 0
+
+
+@pytest.mark.parametrize("layout", ["scan_major", "precursor_major"])
+def test_a_point_of_no_m_z_hides_no_match_in_a_sweep(tmp_path, layout):
+    """Codex's second review: an MS2 scan of [ion, NaN] matched nothing
+    channel-driven and the ion point-driven."""
+    plan = _plan()
+    _, shared, _ = _ions(plan)
+    bundle = write_bundle_manifest(write_bundle(tmp_path, "nan", _one_ion_scans(plan, [shared, np.nan], [3.0, 5.0])))
+    build_precursor_major(bundle)
+    seen = {}
+    for kernel in ("channel", "point"):
+        t = _cells(bundle, plan, SweepSettings(tolerances=_TOL, rules={2: "any"}, kernel=kernel), layout, 1,
+                   tmp_path).to_pylist()  # fmt: skip
+        seen[kernel] = sorted((r["query"], r["scan"], r["channel"], r["point"]) for r in t if r["matched"])
+    assert seen["channel"] == seen["point"] and len(seen["channel"]) == 6
+    assert {p for *_, p in seen["channel"]} == {0}
+
+
+@pytest.mark.parametrize("layout", ["scan_major", "precursor_major"])
+def test_a_gate_with_tolerances_per_channel_is_refused_before_either_layout(tmp_path, layout):
+    """Codex's second review: the refusal sat in the scan-major map, so a
+    window holding no query (800–805 Th) passed precursor-major. It is now
+    checked with the gate, before the layout is chosen."""
+    from dataclasses import replace
+
+    plan = _plan()
+    ch = plan.fragments
+    per_channel = replace(plan, fragments=replace(ch, tolerance=np.full(ch.n, 0.5), tolerance_unit="Da"))
+    scans = _scans(plan)
+    for s in scans:
+        if s["level"] == 2:
+            s["isolation_lower"], s["isolation_upper"] = 800.0, 805.0
+    bundle = write_bundle_manifest(write_bundle(tmp_path, "far", scans))
+    build_precursor_major(bundle)
+    with pytest.raises(ValueError, match="tolerances of their own"):
+        sweep(bundle, per_channel, SweepSettings(tolerances=_TOL, gate=EvidenceGate(min_fragments=1)),
+              layout=layout, reducers=[QuerySummaryReducer()])  # fmt: skip
+
+
+def test_the_rules_stamped_are_every_levels_own():
+    """Codex's second review: with only MS2's rule given, the stamp said
+    {"2": "any"} whatever MS1 matched by (nearest, 25 per point, or sum,
+    100). Every swept level's rule is stamped, the default's too."""
+    import tempfile
+
+    from constellation.massspec.quant.chromatogram import XicTraceReducer
+
+    plan = _plan()
+    with tempfile.TemporaryDirectory() as tmp:
+        scans = _scans(plan)
+        iso = plan.isotopes
+        m0 = float(iso.mz[iso.offsets[0]])
+        for s in scans:
+            if s["level"] == 1:
+                s.update(mz=np.array([m0, m0 + 0.002]), intensity=np.array([25.0, 75.0]))
+        bundle = write_bundle_manifest(write_bundle(Path(tmp), "stamp", scans))
+        stamps = {}
+        for rule in ("nearest", "sum"):
+            t = sweep(bundle, plan, SweepSettings(tolerances={1: (10.0, "ppm"), 2: (30.0, "ppm")}, rule=rule,
+                                                  rules={2: "any"}),
+                      reducers=[XicTraceReducer()]).table("xic_trace")  # fmt: skip
+            stamps[rule] = t.schema.metadata[b"x.massspec.sweep.rules"]
+    assert stamps == {"nearest": b'{"1": "nearest", "2": "any"}', "sum": b'{"1": "sum", "2": "any"}'}

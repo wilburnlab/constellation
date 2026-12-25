@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import shutil
 import tempfile
 import uuid
@@ -54,6 +55,7 @@ from constellation.massspec.sweep.evidence import Evidence, EvidenceGate, count_
 from constellation.massspec.sweep.kernel import match_group
 from constellation.massspec.sweep.queries import FRAGMENTS, QueryPlan
 from constellation.massspec.sweep.reduce import (
+    AXIS_DIGEST_KEY,
     RUN_KEY,
     Ledger,
     Matches,
@@ -177,6 +179,23 @@ class SweepSettings:
     #: at the channel's m/z moved along the mass lattice. None by default,
     #: and then nothing is matched for them.
     shadows: Mapping[int, ShadowSettings | Mapping | bool] = field(default_factory=dict)
+    #: A digest of the m/z curve's values (``MzAxis.content_digest``), set by
+    #: :func:`sweep` where it resolves ``mz_axis`` to the curve's key, so what
+    #: was made on one curve is known from what was made on another saved
+    #: under the same key (``sweep.windows.WindowTotals.check``). Not a
+    #: setting: whatever a caller gives is replaced. Kept here, not on the
+    #: ledger, because the curve is how this sweep reads the run, not the run.
+    _mz_axis_digest: str | None = field(default=None, repr=False)
+    #: The curve itself, as :func:`sweep` read it once: every reader of
+    #: either layout, workers included, corrects by this copy and never
+    #: loads the curve again by its key, which a curve saved meanwhile under
+    #: that key would have changed under the digest (Codex's third review of
+    #: §1.5: 0.25 read 0). Not a setting, as the digest.
+    _mz_axis_curve: object | None = field(default=None, repr=False, compare=False)
+    #: The run the sweep reads (``run_identity``), hashed once by
+    #: :func:`sweep` and handed to every reader (each shard hashed the bundle
+    #: again, until Codex's third review of §1.5). Not a setting.
+    _run: str | None = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         from constellation.massspec.sweep.features import normalize
@@ -289,6 +308,10 @@ class _Block:
     #: The point features the sweep carries at any level (``sweep.features``),
     #: one float64 per point in the block's order.
     features: Mapping[str, np.ndarray] = field(default_factory=dict)
+    #: The ledger the scans are rows of, and each scan's row in it: what a
+    #: scan acquired (``Ledger.acquired``), which a shadow is judged by.
+    ledger: Ledger | None = None
+    ledger_rows: np.ndarray | None = None
 
 
 def _carried(settings: SweepSettings, levels: Iterable[int] | None) -> tuple[str, ...]:
@@ -399,10 +422,18 @@ def _refuse_several_voltages(where: str, cv: np.ndarray | None) -> None:
         )
 
 
-def _scan_metadata(bundle: Path, window: tuple[int, int] | None = None) -> Ledger:
+#: ``_scan_metadata``'s default: hash the bundle for its run identity.
+_HASH = object()
+
+
+def _scan_metadata(bundle: Path, window: tuple[int, int] | None = None, *, source=_HASH, axis=None) -> Ledger:
     """The bundle's scans as a ledger, with no points counted yet; a scan
     outside ``window`` (the half-open scan range a sweep reads) is marked
-    not read."""
+    not read. ``source`` is the run's identity when the caller has it (a
+    sweep's parent hashes the bundle once and hands it on, Codex's third
+    review of §1.5), None where nothing will join by it; by default it is
+    hashed here. With ``axis`` (an ``MzAxis``) the acquired ranges are on
+    its corrected m/z (``Ledger.on_axis``)."""
     path = bundle / "scan_metadata.parquet"
     context = [c for c in _SCAN_CONTEXT if c in pq.read_schema(path).names]
     t = pq.read_table(path, columns=["scan", "level", "rt", "isolation_lower", "isolation_upper", *context]).sort_by("scan")
@@ -466,26 +497,69 @@ def _scan_metadata(bundle: Path, window: tuple[int, int] | None = None) -> Ledge
         precursor_charge=charge,
         monoisotopic_mz=monoisotopic,
         dependent=dependent,
-        source=run_identity(bundle),
+        source=run_identity(bundle) if source is _HASH else source,
     )
-    return ledger
+    return ledger if axis is None else ledger.on_axis(axis)
+
+
+#: A file earlier sweeps kept beside a bundle's points, holding its run
+#: identity under each file's name, size and modification time. No longer
+#: read or written (Codex's third review of §1.5): a stat cannot say that a
+#: file's bytes are the ones hashed.
+RUN_IDENTITY_FILE = ".run_identity.json"
 
 
 def run_identity(bundle: Path) -> str:
-    """The run a bundle's scans are of, as far as a join by scan number
-    needs to know (``Ledger.source``): an xxh3-128 digest of its scan
-    metadata's bytes and its peak parts' names and sizes. Two peak lists of
-    one ``.raw`` differ in their scans' peak counts and centroiders, so
-    they are two runs to it; reading every peak's bytes, as the
-    precursor-major layout's key does, would cost a sweep seconds."""
+    """The run a bundle's scans are of (``Ledger.source``): an xxh3-128
+    digest over the content digests (``precursor_major.content_digest``,
+    every byte) of its peak parts and scan metadata, so two bundles are one
+    run only when their points and scans are. A sweep asks once, in its
+    parent, and hands its workers the identity. Hashed afresh unless this
+    process hashed the same files before with every one's device, inode,
+    size, modification and change time (``st_ctime_ns``, which setting a
+    file's times back does not restore) unchanged before and after it read
+    them (:data:`_IDENTITIES`); nothing is kept on disk. On RF30 (4.5 GB of
+    peaks) a hash is 4 to 20 s by the machine's load.
+
+    Until Codex's second review of §1.5 it digested the peak parts' names
+    and sizes only: two peak lists of equal size and scan metadata,
+    intensities [100, 21, 79] and [100, 22, 78], were one run, and one's
+    window totals gave the other a share of 0.955 where its own gave 1.
+    Until its third review the digest was kept in ``.run_identity.json``
+    and read again while each file's name, size and modification time were
+    unchanged: points replaced by others of the same size, their times set
+    back, kept the old identity and took the old run's totals (22/21 =
+    1.048 unclipped), and a bundle one could not write to was hashed again
+    by every shard."""
     import xxhash
 
     from constellation.massspec.precursor_major import content_digest
 
     bundle = Path(bundle)
-    described = json.dumps({"scan_metadata": content_digest(bundle / "scan_metadata.parquet"),
-                            "peaks": [[p.name, p.stat().st_size] for p in peak_paths(bundle)]})  # fmt: skip
-    return xxhash.xxh3_128_hexdigest(described.encode())
+    files = [*peak_paths(bundle), bundle / "scan_metadata.parquet"]
+    stamp = _stamp(files)
+    if stamp in _IDENTITIES:
+        return _IDENTITIES[stamp]
+    described = json.dumps({"files": [[f.relative_to(bundle).as_posix(), content_digest(f)] for f in files]})
+    identity = xxhash.xxh3_128_hexdigest(described.encode())
+    if _stamp(files) == stamp:
+        while len(_IDENTITIES) >= _KEPT_IDENTITIES:
+            _IDENTITIES.pop(next(iter(_IDENTITIES)))
+        _IDENTITIES[stamp] = identity
+    return identity
+
+
+#: The identities this process has hashed, by :func:`_stamp` of their files.
+_IDENTITIES: dict[tuple, str] = {}
+_KEPT_IDENTITIES = 16
+
+
+def _stamp(files) -> tuple:
+    out = []
+    for f in files:
+        st = os.stat(f)
+        out.append((str(f), st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns))
+    return tuple(out)
 
 
 def _parent_rows(scan: np.ndarray, level: np.ndarray, recorded, cv) -> np.ndarray:
@@ -505,7 +579,11 @@ def _sorted_within_scans(offsets: np.ndarray, mz: np.ndarray) -> np.ndarray | No
     when they already are."""
     if mz.size < 2:
         return None
-    down = np.flatnonzero(np.diff(mz) < 0)
+    # Not ascending, a NaN among them included (NaN sorts last): a NaN
+    # compared as never less, so [500, NaN, 400] was taken as sorted and
+    # its finite points left out of order (Codex's second review of §1.5).
+    with np.errstate(invalid="ignore"):
+        down = np.flatnonzero(~(np.diff(mz) >= 0))
     if down.size == 0:
         return None
     starts = offsets[1:-1]
@@ -556,6 +634,26 @@ def _fill_floors(meta: Ledger, at: np.ndarray, offsets: np.ndarray, intensity: n
     meta.fill_floor(at[has], lowest)
 
 
+def _placed(offsets: np.ndarray, mz: np.ndarray, intensity: np.ndarray, point_index: np.ndarray,
+            columns: Mapping[str, np.ndarray]):  # fmt: skip
+    """A block's points without those of non-finite m/z, each kept point
+    with its stored position (``point_index``): a point with no m/z is no
+    measurement, so it takes no part in anything a sweep does with a scan's
+    points, among them choosing its most intense (the evidence gate's top
+    peaks), ranking them (``percentile``) and matching. Until Codex's third
+    review of §1.5 only the kernels dropped them, after the gate had ranked
+    them: a NaN of intensity 2 put the one valid fragment out of the top
+    peak, and the query failed the gate."""
+    finite = np.isfinite(mz)
+    if finite.all():
+        return offsets, mz, intensity, point_index, columns
+    n_scans = offsets.size - 1
+    scan_of = np.repeat(np.arange(n_scans, dtype=np.int64), np.diff(offsets))
+    kept = np.zeros(n_scans + 1, np.int64)
+    np.cumsum(np.bincount(scan_of[finite], minlength=n_scans), out=kept[1:])
+    return kept, mz[finite], intensity[finite], point_index[finite], {c: v[finite] for c, v in columns.items()}
+
+
 def _make_block(meta: Ledger, at: np.ndarray, scan: np.ndarray, offsets: np.ndarray, mz: np.ndarray,
                 intensity: np.ndarray, point_index: np.ndarray, axis,
                 levels: Sequence[int] | None = None, *, features: Mapping[int, Sequence[str]] | None = None,
@@ -580,8 +678,9 @@ def _make_block(meta: Ledger, at: np.ndarray, scan: np.ndarray, offsets: np.ndar
                 continue
             sel = point_level == lvl
             mz[sel] = axis.corrected(int(lvl), mz[sel])
-    perm = _sorted_within_scans(offsets, mz)
     columns = dict(columns or {})
+    offsets, mz, intensity, point_index, columns = _placed(offsets, mz, intensity, point_index, columns)
+    perm = _sorted_within_scans(offsets, mz)
     if perm is not None:
         mz, intensity, point_index = mz[perm], intensity[perm], point_index[perm]
         columns = {c: v[perm] for c, v in columns.items()}
@@ -602,6 +701,8 @@ def _make_block(meta: Ledger, at: np.ndarray, scan: np.ndarray, offsets: np.ndar
         intensity=intensity,
         point_index=point_index,
         features=computed,
+        ledger=meta,
+        ledger_rows=np.asarray(at, np.int64),
     )
 
 
@@ -656,6 +757,9 @@ def _table_blocks(table: pa.Table, block_rows: int, levels: Sequence[int],
         s1 = int(np.searchsorted(offsets, offsets[s0] + block_rows, side="left"))
         s1 = min(max(s1, s0 + 1), starts.size)
         a, z = offsets[s0], offsets[s1]
+        b_offsets, b_mz, b_intensity, b_point, b_columns = _placed(
+            offsets[s0 : s1 + 1] - a, mz[a:z], intensity[a:z], point_index[a:z],
+            {c: v[a:z] for c, v in columns.items()})  # fmt: skip
         blocks.append(
             _Block(
                 scan=ledger.scan[s0:s1],
@@ -663,14 +767,15 @@ def _table_blocks(table: pa.Table, block_rows: int, levels: Sequence[int],
                 rt=ledger.rt[s0:s1],
                 lower=ledger.lower[s0:s1],
                 upper=ledger.upper[s0:s1],
-                offsets=offsets[s0 : s1 + 1] - a,
-                mz=mz[a:z],
-                intensity=intensity[a:z],
-                point_index=point_index[a:z],
-                features=_block_features(features, ledger.level[s0:s1], offsets[s0 : s1 + 1] - a,
-                                         intensity[a:z], {c: v[a:z] for c, v in columns.items()},
+                offsets=b_offsets,
+                mz=b_mz,
+                intensity=b_intensity,
+                point_index=b_point,
+                features=_block_features(features, ledger.level[s0:s1], b_offsets, b_intensity, b_columns,
                                          np.full(s1 - s0, np.nan), np.full(s1 - s0, np.nan))
                 if features else {},  # fmt: skip
+                ledger=ledger,
+                ledger_rows=np.arange(s0, s1, dtype=np.int64),
             )
         )
         s0 = s1
@@ -753,10 +858,9 @@ def _map_block_parts(block: _Block, plan: QueryPlan, settings: SweepSettings, *,
             # leave every scan of the level in the block unmatched.
             continue
         tolerance, unit = settings.tolerance(level)
+        # A gate over channels of their own tolerances is refused before any
+        # layout reads a scan (``_check_gate``).
         own_tolerance = channels.tolerance is not None
-        if own_tolerance and gate is not None and (level > 1 or gate.min_isotopes is not None):
-            raise ValueError(f"MS{level}'s channels have tolerances of their own, which the evidence gate "
-                             "does not count by: sweep them without a gate")  # fmt: skip
         rule = settings.rule_for(level)
         counts = channels.counts()
         rt_lo, rt_hi = plan.rt_bounds(level)
@@ -820,7 +924,7 @@ def _map_block_parts(block: _Block, plan: QueryPlan, settings: SweepSettings, *,
             if shadowed is not None:
                 shadows_out.append(_group_shadows(block, g.rows, channel_mz, charge_of[channel_at], channel_query,
                                                   channel_at - channels.offsets[channel_query], m, eligible,
-                                                  shadowed, level, kw, (rt_lo, rt_hi)))  # fmt: skip
+                                                  shadowed, level, kw, (rt_lo, rt_hi), assigned))  # fmt: skip
             if want_matches and settings.claims and rule.name in WINDOW_RULES:
                 # A sum (or any) is one match per window; its claims are the window's points.
                 a = match_group(block.mz, block.intensity, block.offsets, g.rows, channel_mz,
@@ -852,15 +956,21 @@ def _map_block_parts(block: _Block, plan: QueryPlan, settings: SweepSettings, *,
 
 
 def _group_shadows(block, rows, channel_mz, charge, channel_query, ordinal, m, eligible, shadowed: ShadowSettings,
-                   level: int, kw, bounds: tuple[np.ndarray, np.ndarray]) -> Shadows:  # fmt: skip
+                   level: int, kw, bounds: tuple[np.ndarray, np.ndarray],
+                   assigned: np.ndarray | None = None) -> Shadows:  # fmt: skip
     """One window group's shadows (``sweep.shadows``): of its matched cells
     (``m``, the level's matches, held to eligibility), or of every eligible
     cell, matched or not. Eligible cells are found from each query's
-    interval (``bounds``, its retention-time bounds at the level) and
-    expanded to its channels a chunk of ``max_elements`` cells at a time:
-    until Codex's review of §1.5 every scan of the group was paired with
-    every channel first (1.6 GB of indices for 1,000 scans and 100,000
-    channels) and held to eligibility after."""
+    interval (``bounds``, its retention-time bounds at the level), or for a
+    query with an assigned scan (``assigned``, fragments) from that scan
+    alone, and expanded to its channels a chunk of ``max_elements`` cells at
+    a time: until Codex's review of §1.5 every scan of the group was paired
+    with every channel first (1.6 GB of indices for 1,000 scans and 100,000
+    channels) and held to eligibility after, and until its third review a
+    query with an assigned scan was paired with every scan of its interval
+    first (132 MB for 2,000 such queries over one window). The (query, scan)
+    pairs are built a budget of them at a time too. Each cell is matched in
+    its own scan alone (:func:`_shadow_rows`)."""
     if shadowed.cells == "matched":
         if m is None or m.n == 0:
             return Shadows.empty()
@@ -878,68 +988,135 @@ def _group_shadows(block, rows, channel_mz, charge, channel_query, ordinal, m, e
     start = np.flatnonzero(np.r_[True, channel_query[1:] != channel_query[:-1]])
     n_ch = np.diff(np.r_[start, channel_query.size])
     queries = channel_query[start]
-    # Each query's scans by its interval, then held to the whole rule.
-    rt = block.rt[rows]
-    by_rt = np.argsort(rt, kind="stable")  # NaN last, never inside an interval
-    rt_sorted = rt[by_rt]
-    lo, hi = bounds
-    first = np.searchsorted(rt_sorted, lo[queries], side="left")
-    n_rows = np.maximum(np.searchsorted(rt_sorted, hi[queries], side="right") - first, 0)
-    pair_q = np.repeat(np.arange(queries.size, dtype=np.int64), n_rows)
-    pair_row = by_rt[ragged_arange(first, n_rows)]
-    ok = eligible(queries[pair_q], rows[pair_row])
-    pair_q, pair_row = pair_q[ok], pair_row[ok]
-    # Expanded to cells a chunk at a time, never all at once.
     budget = _shadow_budget(shadowed, kw)
-    ends = np.cumsum(n_ch[pair_q])
-    out, done, at = [], 0, 0
-    while at < pair_q.size:
-        stop = max(int(np.searchsorted(ends, done + budget, side="right")), at + 1)
-        q = pair_q[at:stop]
-        n = n_ch[q]
-        out.append(_shadow_rows(block, rows, channel_mz, charge, channel_query, ordinal, np.repeat(pair_row[at:stop], n),
-                                ragged_arange(start[q], n), shadowed, level, kw))  # fmt: skip
-        done, at = int(ends[stop - 1]), stop
+    out: list[Shadows] = []
+
+    def emit(pair_q: np.ndarray, pair_row: np.ndarray) -> None:
+        """The cells of (query, row) pairs, held to the whole rule, a chunk
+        of the budget at a time."""
+        ok = eligible(queries[pair_q], rows[pair_row])
+        pair_q, pair_row = pair_q[ok], pair_row[ok]
+        ends = np.cumsum(n_ch[pair_q])
+        done, at = 0, 0
+        while at < pair_q.size:
+            stop = max(int(np.searchsorted(ends, done + budget, side="right")), at + 1)
+            q = pair_q[at:stop]
+            n = n_ch[q]
+            out.append(_shadow_rows(block, rows, channel_mz, charge, channel_query, ordinal,
+                                    np.repeat(pair_row[at:stop], n), ragged_arange(start[q], n), shadowed, level,
+                                    kw))  # fmt: skip
+            done, at = int(ends[stop - 1]), stop
+
+    fixed = np.zeros(queries.size, bool) if assigned is None else assigned[queries] >= 0
+    if fixed.any():
+        # A query with an assigned scan has that scan's row of the group, or none.
+        f = np.flatnonzero(fixed)
+        scans = block.scan[rows]
+        by_scan = np.argsort(scans, kind="stable")
+        want = assigned[queries[f]]
+        at = np.minimum(np.searchsorted(scans[by_scan], want), max(rows.size - 1, 0))
+        hit = scans[by_scan[at]] == want
+        emit(f[hit].astype(np.int64), by_scan[at[hit]].astype(np.int64))
+    free = np.flatnonzero(~fixed)
+    if free.size:
+        # Each query's scans by its interval, a budget of pairs at a time.
+        rt = block.rt[rows]
+        by_rt = np.argsort(rt, kind="stable")  # NaN last, never inside an interval
+        rt_sorted = rt[by_rt]
+        lo, hi = bounds
+        first = np.searchsorted(rt_sorted, lo[queries[free]], side="left")
+        n_rows = np.maximum(np.searchsorted(rt_sorted, hi[queries[free]], side="right") - first, 0)
+        cum = np.cumsum(n_rows)
+        a = 0
+        while a < free.size:
+            done = int(cum[a - 1]) if a else 0
+            b = max(int(np.searchsorted(cum, done + budget, side="right")), a + 1)
+            k = n_rows[a:b]
+            emit(np.repeat(free[a:b], k).astype(np.int64), by_rt[ragged_arange(first[a:b], k)])
+            a = b
     return Shadows.concat(out)
 
 
 def _shadow_budget(shadowed: ShadowSettings, kw) -> int:
-    """Cells per call of :func:`shadow_cells`: each is matched at every
-    shift, so a call's positions stay within the kernel's elements."""
+    """Cells per call of :func:`shadow_cells`: each is looked for at every
+    shift, and a call holds about :data:`_SHADOW_ARRAYS` arrays of its
+    positions at once (the binary search's bounds, targets and steps), so
+    all of them together stay within the kernel's elements."""
     per_cell = 1 if shadowed.count == "points" else len(shadowed.shifts)
-    return max(int(kw.get("max_elements") or (1 << 21)) // per_cell, 1)
+    return max(int(kw.get("max_elements") or (1 << 21)) // (per_cell * _SHADOW_ARRAYS), 1)
+
+
+#: How many position-sized arrays :func:`shadows.shadow_cells` holds at once.
+_SHADOW_ARRAYS = 8
 
 
 def _shadow_rows(block, rows, channel_mz, charge, channel_query, ordinal, cell_row, cell_channel,
                  shadowed: ShadowSettings, level: int, kw) -> Shadows:  # fmt: skip
     """The shadows of the cells (``cell_row``, ``cell_channel``) that have
-    any, a bounded chunk of them at a time, each chunk matched in its own
-    scans alone."""
+    any, a bounded chunk of them at a time, each cell's positions matched in
+    its own scan alone (``shadows.shadow_cells``). A cell whose channel its
+    scan did not acquire (``Ledger.acquired``, as the cell view judges it)
+    is given none (Codex's second review of §1.5 found a shadow row for one
+    the cell view did not have). Each row carries how many of its positions
+    the scan acquired (``exposed``) and how many of those were hit
+    (``exposed_hits``: a hit at a position not acquired, from a point within
+    the tolerance of it but inside the range, is in the pilot's ``count``
+    and not in a rate over ``exposed``; Codex's third review of §1.5 found
+    40 hits over 39 exposed)."""
+    from constellation.massspec.sweep.shadows import exposure
+
     budget = _shadow_budget(shadowed, kw)
+    ledger = getattr(block, "ledger", None)
+    ledger_rows = getattr(block, "ledger_rows", None)
     out = []
     for a in range(0, cell_row.size, budget):
         cr, cc = cell_row[a : a + budget], cell_channel[a : a + budget]
-        used_rows, local = np.unique(cr, return_inverse=True)
-        local = local.reshape(-1)
-        at, count, intensity, hits = shadow_cells(block.mz, block.intensity, block.offsets, rows[used_rows],
-                                                  channel_mz, charge, local, cc, shadowed, **kw)  # fmt: skip
+        if ledger is not None and ledger_rows is not None:
+            seen = ledger.acquired(ledger_rows[rows[cr]], channel_mz[cc])
+            if not seen.all():
+                cr, cc = cr[seen], cc[seen]
+        at, count, intensity, hits = shadow_cells(block.mz, block.intensity, block.offsets, rows, channel_mz,
+                                                  charge, cr, cc, shadowed, finite=True)  # fmt: skip
         if at.size == 0:
             continue
         c = cc[at]
+        row = rows[cr[at]]
+        exposed, acquired = exposure(ledger if ledger_rows is not None else None,
+                                     ledger_rows[row] if ledger_rows is not None else row, channel_mz[c], charge[c],
+                                     shadowed, mask=True)  # fmt: skip
         out.append(Shadows(query=channel_query[c], level=np.full(at.size, level, np.int8),
-                           scan=block.scan[rows[used_rows[local[at]]]], channel=ordinal[c], count=count,
-                           intensity=intensity, hits=hits))  # fmt: skip
+                           scan=block.scan[row], channel=ordinal[c], count=count, intensity=intensity, hits=hits,
+                           exposed=exposed, exposed_hits=_exposed_hits(shadowed, count, hits, acquired)))  # fmt: skip
     return Shadows.concat(out)
 
 
+def _exposed_hits(shadowed: ShadowSettings, count: np.ndarray, hits: np.ndarray, acquired: np.ndarray) -> np.ndarray:
+    """The hits at positions acquired: the bits of ``hits`` in ``acquired``,
+    or under ``points`` (one position, the channel's own) the count where it
+    was acquired."""
+    if shadowed.count == "points":
+        return np.where(acquired & 1, count, 0).astype(np.int64)
+    both = np.ascontiguousarray(hits & acquired, np.int64)
+    if hasattr(np, "bitwise_count"):  # numpy 2
+        return np.bitwise_count(both).astype(np.int64)
+    return np.unpackbits(both.view(np.uint8)).reshape(-1, 64).sum(axis=1).astype(np.int64)
 def _load_axis(bundle: Path, settings: SweepSettings):
+    """The m/z curve a sweep corrects by: the copy :func:`sweep` read
+    (``_mz_axis_curve``) where it has one, else read from the bundle, and
+    refused if its values are not the ones the sweep resolved
+    (``_mz_axis_digest``)."""
     if settings.mz_axis is None:
         return None
+    if settings._mz_axis_curve is not None:
+        return settings._mz_axis_curve
     from constellation.massspec.mz_axis import load_mz_axis
 
     axis = load_mz_axis(bundle, settings.mz_axis)
     if axis is None:
         raise ValueError(f"{bundle.name} has no measured m/z axis to apply")
+    if settings._mz_axis_digest is not None and axis.content_digest() != settings._mz_axis_digest:
+        raise ValueError(f"{bundle.name}: m/z axis {settings.mz_axis!r} was saved again during the sweep "
+                         "(its values are not the ones the sweep resolved)")  # fmt: skip
     return axis
 
 
@@ -1058,8 +1235,20 @@ def _check_gate(plan: QueryPlan, settings: SweepSettings) -> None:
     passes nothing (until 2026-11-09 a top 5 passed 0 of 1,756 targets
     with no word)."""
     gate = settings.gate
+    if gate is None:
+        return
+    # The gate counts by each level's tolerance, not a channel's own. Asked
+    # here, before either layout reads anything: inside the map, a sweep
+    # refused it only where a block held a scan of the level, so the
+    # precursor-major one accepted what the scan-major one refused (Codex's
+    # second review of §1.5).
+    for level in plan.levels:
+        channels = plan.channels_for_level(level)
+        if channels is not None and channels.tolerance is not None and (level > 1 or gate.min_isotopes is not None):
+            raise ValueError(f"MS{level}'s channels have tolerances of their own, which the evidence gate "
+                             "does not count by: sweep them without a gate")  # fmt: skip
     top = getattr(plan.settings, "top_fragments", None)
-    if gate is None or top is None or not any(level > 1 for level in plan.levels):
+    if top is None or not any(level > 1 for level in plan.levels):
         return
     if top < gate.min_fragments:
         raise ValueError(
@@ -1141,7 +1330,14 @@ def sweep(
         # name the same curve. Scan-major resolved ``latest`` again in each
         # worker, so a curve saved mid-sweep was named on a result corrected
         # with the older one (until 2026-11-11; review E10).
-        settings = replace(settings, mz_axis=axis.key)
+        # And its contents: a curve saved again under its key holds other
+        # values, which totals made on the earlier one must not be taken for
+        # (``sweep.windows``; Codex's second review of §1.5).
+        settings = replace(settings, mz_axis=axis.key, _mz_axis_digest=axis.content_digest(), _mz_axis_curve=axis)
+    elif settings.mz_axis is None:
+        settings = replace(settings, _mz_axis_digest=None, _mz_axis_curve=None)
+    # The run, hashed once here for every reader (none for a table of points).
+    settings = replace(settings, _run=None if isinstance(source, pa.Table) else run_identity(Path(source)))
     if layout == "precursor_major":
         from constellation.massspec.sweep.precursor_major import sweep_precursor_major
 
@@ -1161,8 +1357,12 @@ def sweep(
 
         stamp[b"x.massspec.sweep.point_features"] = json.dumps(describe(settings.point_features)).encode()
     if settings.rules:
-        # A level's own rule (§1.5); a sweep of one rule is stamped as before.
-        stamp[b"x.massspec.sweep.rules"] = json.dumps({str(lv): r.name for lv, r in sorted(settings.rules.items())}).encode()
+        # A level's own rule (§1.5): the rule every level swept was matched
+        # by, the default's included (only the levels given were, until
+        # Codex's second review of §1.5, so a changed default left the
+        # stamp alone); a sweep of one rule is stamped as before.
+        stamp[b"x.massspec.sweep.rules"] = json.dumps(
+            {str(lv): settings.rule_for(lv).name for lv in sorted(set(plan.levels))}).encode()  # fmt: skip
     if settings.shadows:
         stamp[b"x.massspec.sweep.shadows"] = json.dumps(
             {str(lv): sh.describe() for lv, sh in sorted(settings.shadows.items())}).encode()  # fmt: skip
@@ -1221,7 +1421,7 @@ def _sweep(source, plan, settings, reducers, workers, work_dir, progress, window
     read_bundle_manifest(bundle)
     if workers <= 1 and work_dir is None:
         axis = _load_axis(bundle, settings)
-        ledger = _scan_metadata(bundle, window)
+        ledger = _scan_metadata(bundle, window, source=settings._run, axis=axis)
         emit_start(progress, "sweep", total=0, message=bundle.name)
         parts, held, matched_cells = [], 0, 0
         stream = (
@@ -1612,6 +1812,7 @@ def _read_ledger(path: Path) -> Ledger:
         monoisotopic_mz=_f64(t.column("monoisotopic_mz_override").fill_null(np.nan)),
         dependent=np.asarray(t.column("dependent").cast(pa.int8()).fill_null(-1).to_numpy(), np.int8),
         source=(t.schema.metadata or {}).get(RUN_KEY, b"").decode() or None,
+        mz_axis_digest=(t.schema.metadata or {}).get(AXIS_DIGEST_KEY, b"").decode() or None,
     )
     for column, codes, vocabulary in (("centroider", "centroider", "centroiders"), ("analyzer", "analyzer", "analyzers"),
                                       ("activation_type", "activation", "activations")):  # fmt: skip
@@ -1672,8 +1873,11 @@ def _map_shard(bundle: str, work: str, index: int, scan_range: tuple[int, int], 
     sorted runs of at most ``settings.run_rows`` matches, and the scans it
     read. Returns the number of matches."""
     b, w = Path(bundle), Path(work)
-    meta = _scan_metadata(b)
     axis = _load_axis(b, settings)
+    # The map writes no ledger of its own (the parent's is the run's), so it
+    # needs no identity: a shard hashed the whole bundle until Codex's third
+    # review of §1.5.
+    meta = _scan_metadata(b, source=None, axis=axis)
     plan = _worker_plan(w)
     blocks = iter_scan_blocks(
         b, **_point_kw(_carried(settings, plan.levels)), block_rows=settings.block_rows,
@@ -2018,7 +2222,7 @@ def _sweep_on_disk(bundle, plan, settings, reducers, workers, work: Path, progre
     axis = _load_axis(bundle, settings)
     # Read (and checked: a multi-CV run is refused) before any worker starts;
     # its point counts are the shards', filled in after the map.
-    ledger = _scan_metadata(bundle, window)
+    ledger = _scan_metadata(bundle, window, source=settings._run, axis=axis)
     # A range is cut into shards of its own (until 2026-11-09 the whole run's
     # shards were trimmed to it, so a range inside one shard ran in one process).
     shards = (
