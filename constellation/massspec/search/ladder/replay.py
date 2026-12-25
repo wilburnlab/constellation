@@ -94,12 +94,15 @@ def replay_pilot(pairs: pa.Table, ions: pa.Table, parameters: ParameterSet) -> n
     gb = supply_bins(log_ions)[g]
 
     llr = np.zeros(ions.num_rows)
-    mode = np.asarray(pairs.column("mode").to_pylist(), dtype=object)[g]
+    # A pair whose mode is unknown (null) is mode "*", grouped and resolved
+    # as one (Codex's review of PR A, M1: ``str(None)`` was grouped and then
+    # compared with None, and its pairs scored 0).
+    mode = np.asarray(["*" if m is None else str(m) for m in pairs.column("mode").to_pylist()], dtype=object)[g]
     fold = _np(pairs, "fold", np.int64)[g]
     inten = _np(ions, "inten", np.float32)
     pct = _np(ions, "pct", np.float32)
     h = _np(ions, "shift_hits", np.int64)
-    for m, f in sorted({(str(a), int(b)) for a, b in zip(mode, fold, strict=True)}):
+    for m, f in sorted({(a, int(b)) for a, b in zip(mode, fold, strict=True)}):
         at = np.flatnonzero((mode == m) & (fold == f))
         _, prm = parameters.resolve(m, f)
         llr[at] = ion_llr(prm, cls=cls[at], g_bin=gb[at], matched=matched[at], error=e[at], intensity=inten[at],

@@ -472,9 +472,10 @@ For ion i of class c, with residual error e, intensity I and within-scan percent
   in the prototype). **E = Σ LLR / ln 10** over the ladder.
 - **Selecting a point.** From the cell's ragged candidates (§1.5): in production, the nearest after the
   offset correction, then the ±W test; in parity, the nearest on the raw error, ties to the lower m/z,
-  then the ±W test on the corrected error. A setting, measured against the default, sums the likelihood
-  over every candidate within ±W instead. Two ions served by one point (by point id) are each counted,
-  as in the prototype, and flagged.
+  then the ±W test on the corrected error (among points of one m/z, the last below the theoretical m/z
+  or the first above it, as the pilot's `searchsorted`; D18). A setting that sums the likelihood over
+  every candidate within ±W is deferred until a multiplicity model exists (D25). Two ions that select
+  one point (by point id) are each counted, as in the prototype, and both flagged, matched or not (D24).
 - **Ions: a ladder preset**, `ChannelSettings.for_ladder()` (new), not `for_scoring()`. `for_scoring()`
   drops fragments below 200 Th and within ±10 Th of the precursor and keeps a library's top 10, which
   loses y1 of a K-terminal peptide near 147 Th even in a scan starting at 100 Th. The ladder preset is
@@ -903,6 +904,111 @@ otherwise.
   - Every target needs a sequence, a positive charge and a non-null `is_decoy` (L1).
   - Precursor scores are grouped by acquisition, pass, role and query.
   - The ion table's chance count is null where the sweep gave the cell none, never −1 as a count (M5).
+- **Decisions after Codex's review of PR A's code** (2026-12-25; 8 High, 13 Medium, 4 Low, "Request
+  changes"; every finding fixed with a test that fails on the code before, in
+  `tests/test_massspec_search_ladder_review.py`, except M12, M13 and L3, which are about the tests).
+- **D8. One analyzer, on every path** (H1). Every reducer checks the run's MS2 analyzers
+  (`Ledger.one_analyzer`) before it picks an offset or a mode. This covers the scorer, the fit's
+  reducer, parity and a given offset; before, only the lookup of a fitted offset checked. A run naming
+  its analyzer on some scans only is refused too. The frozen replay is exempt (D1).
+- **D9. A sequence's length and terminal class come from `parse_proforma`** (H2). Before, a regex
+  read them, and `KM[Oxidation|INFO:x/y]PEPTIDEK` lost residues to the slash. Each distinct string is
+  parsed once per process (`evidence.sequence_facts`). The replay keeps the pilot's bracket rule.
+- **D10. MS1 isotopes cover the co-isolation set** (H3). `score_ladder` with its default channels
+  compiles as many isotopes as the widest envelope has above the isolation's ε, recompiling only when
+  six are too few. A caller's narrower plan is scored as given, and its pairs say so:
+  `purity_complete` false and `g_source` `scan:incomplete`, even where the purity is null.
+- **D11. The supply's logarithm and its reasons** (M7).
+  - Production takes log10(TIC·iit) with no floor: a subunit supply keeps its value, and a measured 0
+    is −inf in bin 0 (scan and purity g alike). Parity keeps the prototype's floor at 1.
+  - A missing TIC or injection time is `g_source` "missing": g null, the missing bin.
+  - "scan:incomplete" means an isotope without a channel or not acquired. "scan:unknown" means no
+    bracket, or no total.
+  - The parity objective with a purity g is refused (`LadderParameters`, `LadderContext`).
+    Production with the scan's g stays, as a documented ablation.
+- **D12. The stage key covers what makes the rows** (H4).
+  - The targets: every column and null, plus the compiled charges, m/z, RT intervals, assigned scans
+    and MS1 brackets.
+  - The acquisition id, the run's identity, its analyzer and the offset applied (given, fitted or 0).
+  - The sweep's tolerances, rules, point features, shadows, m/z axis and its digest, and the sweep's
+    own stamps; the channels by `to_dict()`.
+  - The outputs written and their schema versions; the totals key, isolation, RT window, pass, role,
+    fold and parameters.
+  - Still deferred, as in M6 of the design review: chaining the keys of upstream stages.
+- **D13. Precursor scores take the destination's key** (H5, H6, M4, M10).
+  - Rows are grouped by `search.PRECURSOR_SCORE_KEY` (sequence, charge, acquisition, engine,
+    population, decoy set, pass, role), not by query. Query numbers are a plan's, so two independently
+    scored plans both had a query 0 and one was dropped. Two RT windows of one precursor now give one
+    score, their best.
+  - Refused: a key naming two `precursor_id`s, a row with `is_decoy` null, and rows that name no
+    parameters when no `engine` is given.
+  - The engine is read row by row from the new `parameters` column of `LADDER_EVIDENCE_TABLE` (v2),
+    so tables of two parameter sets are never relabelled as one.
+  - The roll-up streams record batches of a table, a dataset or a path, keeping one row per key. Ties
+    go to the earlier scan.
+  - Codex suggested checking that each source query maps to one identity. Not done: across
+    concatenated plans the query number is not an identity. The destination key is checked instead.
+- **D14. Populations are checked where rows are made** (H6). Both reducers check, for each batch they
+  are given: the sequence parses to residues, the charge is positive, `is_decoy` is not null, and the
+  ladder has at least one channel. The wrapper still checks first, and refuses an empty string.
+- **D15. The raw window** (H7, D6 tightened). R must be finite, in ppm, and at least
+  max(10 ppm tight window, W + |μ|), with no slack. Per-channel tolerances in a plan are refused.
+  This is checked in `ladder_cells` itself, the public feature entry point.
+- **D16. Parameters are probabilities** (H8). Refused: σ ≤ 0, κ ≤ 0, a non-finite W or μ, f_R or f_N
+  negative or not integrating to 1 (to 1e-6), f_N zero anywhere, and λ of the wrong shape or outside
+  [0, 1]. Production's `ion_llr` refuses a non-zero `mu` (its density is centred at 0). A non-finite
+  LLR or E raises.
+- **D17. Fallbacks resolve per fold; an unknown mode is "*"** (M1). Candidates are the mode, then
+  `fallbacks[mode]`, then `fallbacks["*"]`. Each is tried in the scoring fold, then for every fold. A
+  null mode is `"*"` in the scorer and the replay alike. The replay of skipped modes is PR B's.
+- **D18. Parity's offset is a grid of values; the pilot's nearest for duplicates** (M2).
+  `parity_offset` must be a `ParityOffset`, which is nonempty, finite and strictly increasing in RT,
+  and is pickled and hashed by value. A function is refused: it broke two workers and the key. Among
+  points of one m/z, parity takes the last below the theoretical m/z and the first at or above it, as
+  the pilot's `searchsorted` does.
+- **D19. The parameter table is read whole or refused** (M3).
+  - Refused: another schema version, other bin edges, a row given twice, an index missing or an
+    unknown name.
+  - Scalars are canonical floats before the key, so `mu=0` and `mu=0.0` are one set.
+  - `meta` is an open provenance block inside the key. `fit_ladder` (PR B) writes the code version,
+    settings, trace key, membership digest, stamps (R among them), folds, groups and runs. Scoring
+    reads none of it but `skipped`.
+- **D20. Ion rows carry their pair's identity and covariates** (M5): the precursor, the population,
+  pass and role, the mode (as PR B's v2), the fold, `g_source` and the offset applied. Ppm columns say
+  so in their field metadata. `LADDER_ION_TABLE` is v2.
+- **D21. The ladder and the shadows are the model's** (M6). Refused: shadows other than the pilot's
+  40 positions at 1.000495/z and ±20 ppm, counted by position (frozen in `model.SHADOW_SHIFTS` /
+  `SHADOW_SPACING`); fragment channels other than `ChannelSettings.for_ladder()`'s (series, charges, no
+  losses, floor, exclusion or top N); and a query whose ladder compiles to no channel. Keying another
+  model to such overrides waits until one is fitted.
+- **D22. An unmeasured point is no candidate** (M8). A point whose intensity is not finite and above 0
+  is dropped before selection, in both configurations, as the pilot's upstream required. A cell left
+  with none is an empty cell.
+- **D23. A chunk is scored on a plan of its own** (M9, M11).
+  - Each chunk of `max_queries` becomes a batch on `QueryPlan.take` of its queries, with its matches
+    and shadows sliced and renumbered. The sweep's per-call work is then the chunk's.
+  - Measured on Codex's probe at the reducer (one query; plan of 1 / 10⁴ / 10⁵): 7.3 / 7.6 / 17.1 ms
+    and 0.04 / 0.27 / 2.4 MB peak before; 7.3 / 8.9 / 9.7 ms and 0.04 / 0.09 / 0.8 MB after.
+  - What remains is in `sweep/*`, which this PR does not touch: `QueryPlan.take` itself, and
+    `eligible()` built three times per chunk (transmission, header, cells) plus once for co-isolation.
+    So are a budget by cells and candidates, and a pair-aligned split of a long trace.
+  - `max_queries` must be an integer ≥ 1 in both reducers. A purity fit reducer needs its totals.
+- **D24. Offsets as applied; shared as selected** (L1, L2).
+  - `mu_run` records the offset applied, 0 under "none", never null. A `mu_run` given with
+    `mu_source` "none" or "parity" is refused.
+  - `shared` flags every point two ions of a pair selected, matched or not: a statistic of the
+    selection. A fit's anchor ownership is B's.
+- **D25. Deferred** (L3, L4).
+  - The replay gained pinned edge cases: |e| = W, an infinite error, a NaN window bound, a borrowed
+    mode. Frozen pilot inputs for rank ties and sibling modes wait for the fixture's regeneration.
+  - Summing over candidates (§3.1) is not offered. It waits for a multiplicity model.
+  - `scripts/bench-ladder-scorer.py` measures both reducers (time, peak RSS, output bytes). On RF30
+    (ITMS DIA), 2,000 random targets ± 2 min, precursor-major, one worker, on a machine shared with
+    other suites: the scorer 732 s, 1.79 GB, 193,419 evidence rows in 5.9 MB; with ion rows 790 s,
+    1.93 GB, 5.8M ion rows, 40.8 MB in all; the fit reducer alone 779 s, 1.94 GB, 32.5 MB. At 50
+    targets the sweep's reads took about 35 s of the scorer's 41 s.
+  - The torch/NumPy boundary is documented in `model.py`: bins, λ and E's sum in NumPy, for float32
+    parity.
 - **Left for B and C**, from the same review:
   - the fit streams sufficient statistics over bounded batches, with no in-memory working set (H8);
   - folds hash a canonical group key with support checks and recorded membership (M4);

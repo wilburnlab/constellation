@@ -41,8 +41,14 @@ class ParameterSet:
     """Parameters by (mode key, fold); ``fallbacks`` maps a mode key to the
     mode whose parameters it takes (the fit's < 500 training pairs rule);
     ``run_offsets`` maps a run (``sweep.engine.run_identity``) to its μ_run
-    per analyzer (ppm); ``meta`` is the fit's provenance (training and null
-    digests, the fold rule, the code version, the trace's key)."""
+    per analyzer (ppm); ``meta`` is the provenance, an open block, JSON,
+    inside the key (Codex's review of PR A, M3). A fitted set
+    (``fit.fit_ladder``, PR B) writes its code version, settings, the
+    trace's key, the membership digest, the stamps of the ion rows it read
+    (raw R among them), the fold rule, the folds, the groups and the runs;
+    the pilot's frozen set (``fit_pilot``, the parity fixture) says what it
+    was frozen from. A hand-made set may hold none: scoring reads no meta
+    but ``skipped`` (B's replay)."""
 
     params: dict[tuple[str, int], LadderParameters]
     fallbacks: dict[str, str] = field(default_factory=dict)
@@ -73,22 +79,32 @@ class ParameterSet:
     def objective(self) -> str:
         return next(iter(self.params.values())).objective
 
-    def resolve(self, mode: str, fold: int = ALL_FOLDS) -> tuple[str, LadderParameters]:
-        """The parameters that score a pair of ``mode`` in ``fold``: the mode's
-        own, else its fallback's, else the fallback of every other mode
-        (``fallbacks["*"]``, which also scores a scan whose mode is unknown,
-        ``mode="*"``); the fold's (fitted on the other), else those fitted on
-        every fold. Raises for a mode with none of them."""
-        to = mode if any(k[0] == mode for k in self.params) else self.fallbacks.get(mode)
-        if to is None and mode != "*":
-            to = self.fallbacks.get("*")
-        if to is None:
-            known = sorted({k[0] for k in self.params})
+    def resolve(self, mode: str | None, fold: int = ALL_FOLDS) -> tuple[str, LadderParameters]:
+        """The parameters that score a pair of ``mode`` in ``fold``. The
+        candidates, in order: the mode itself, its fallback
+        (``fallbacks[mode]``), the fallback of every other mode
+        (``fallbacks["*"]``, which also scores a scan whose mode is unknown:
+        ``mode`` None or ``"*"``); the first with parameters for the fold
+        (fitted on the other), else for every fold, is taken. The fold is
+        resolved per candidate (Codex's review of PR A, M1): a mode fitted
+        in one fold only borrows its fallback's in the other. Raises for a
+        mode with none of them."""
+        mode = "*" if mode is None else str(mode)
+        fold = int(fold)
+        chain = [mode, self.fallbacks.get(mode), self.fallbacks.get("*") if mode != "*" else None]
+        seen = []
+        for to in chain:
+            if to is None or to in seen:
+                continue
+            seen.append(to)
+            for f in (fold, ALL_FOLDS):
+                if (to, f) in self.params:
+                    return to, self.params[(to, f)]
+        known = sorted({k[0] for k in self.params})
+        if not any(any(k[0] == m for k in self.params) for m in seen):
             raise KeyError(f"no ladder parameters for mode {mode!r} and no fallback for it (modes: {known})")
-        for f in (int(fold), ALL_FOLDS):
-            if (to, f) in self.params:
-                return to, self.params[(to, f)]
-        raise KeyError(f"no ladder parameters for mode {to!r} in fold {fold} nor for every fold")
+        raise KeyError(f"no ladder parameters for mode {mode!r} (or its fallbacks {seen[1:]}) in fold {fold} nor "
+                       f"for every fold")  # fmt: skip
 
     def offset(self, run: str | None, analyzer: str | None) -> float | None:
         if run is None or analyzer is None:
@@ -99,16 +115,16 @@ class ParameterSet:
     def describe(self) -> dict[str, Any]:
         """Everything but the arrays, as plain data: what the metadata holds."""
         return {
-            "window_ppm": self.window_ppm,
+            "window_ppm": float(self.window_ppm),
             "g": self.g,
             "objective": self.objective,
             "edges": {"intensity": INT_EDGES.tolist(), "percentile": PCT_EDGES.tolist(), "supply": G_EDGES.tolist(),
                       "position": POS_EDGES.tolist()},  # fmt: skip
-            "mu": {f"{m}|{f}": p.mu for (m, f), p in sorted(self.params.items())},
+            "mu": {f"{m}|{f}": float(p.mu) for (m, f), p in sorted(self.params.items())},
             "notes": {f"{m}|{f}": p.note for (m, f), p in sorted(self.params.items()) if p.note},
             "extra": {f"{m}|{f}": p.extra for (m, f), p in sorted(self.params.items()) if p.extra},
             "fallbacks": dict(sorted(self.fallbacks.items())),
-            "run_offsets": {r: dict(sorted(v.items())) for r, v in sorted(self.run_offsets.items())},
+            "run_offsets": {r: {a: float(x) for a, x in sorted(v.items())} for r, v in sorted(self.run_offsets.items())},
             "meta": self.meta,
         }
 
@@ -157,17 +173,42 @@ class ParameterSet:
 
     @classmethod
     def from_table(cls, table: pa.Table) -> ParameterSet:
-        raw = (table.schema.metadata or {}).get(_META_KEY)
+        """The set a :meth:`table` holds. Refused (Codex's review of PR A,
+        M3): another schema version, edges other than this code's (a model
+        binned otherwise would be read as this one), a row given twice, and
+        an array with an index missing or one it has no name for."""
+        meta = table.schema.metadata or {}
+        raw = meta.get(_META_KEY)
         if raw is None:
             raise ValueError("not a ladder parameter table: its metadata has no parameter description")
+        version = meta.get(b"schema_version")
+        if version != LADDER_PARAMETER_TABLE.metadata[b"schema_version"]:
+            raise ValueError(f"a ladder parameter table of schema version {version!r}; this code reads "
+                             f"{LADDER_PARAMETER_TABLE.metadata[b'schema_version']!r}")  # fmt: skip
         d = json.loads(raw)
+        ours = {"intensity": INT_EDGES.tolist(), "percentile": PCT_EDGES.tolist(), "supply": G_EDGES.tolist(),
+                "position": POS_EDGES.tolist()}  # fmt: skip
+        if d.get("edges") != ours:
+            raise ValueError(f"the table's bin edges {d.get('edges')} are not this code's {ours}: its parameters "
+                             "were fitted on other bins")  # fmt: skip
         rows = table.to_pydict()
         arrays: dict[tuple[str, int], dict[str, dict[int, float]]] = {}
         for m, f, name, i, v in zip(rows["mode"], rows["fold"], rows["parameter"], rows["index"], rows["value"],
                                     strict=True):  # fmt: skip
-            arrays.setdefault((m, int(f)), {}).setdefault(name, {})[int(i)] = float(v)
+            if name not in _ARRAYS:
+                raise ValueError(f"the table names an unknown parameter {name!r} ({m}, fold {f})")
+            got = arrays.setdefault((m, int(f)), {}).setdefault(name, {})
+            if int(i) in got:
+                raise ValueError(f"the table gives {name}[{i}] of ({m}, fold {f}) twice")
+            got[int(i)] = float(v)
         params = {}
         for (m, f), by_name in arrays.items():
+            for name, by_index in by_name.items():
+                if sorted(by_index) != list(range(len(by_index))):
+                    raise ValueError(f"the table's {name} of ({m}, fold {f}) misses indices")
+            missing = [n for n in _ARRAYS if n != "lam" and n not in by_name]
+            if missing:
+                raise ValueError(f"the table's ({m}, fold {f}) has no {', '.join(missing)}")
             vals = {name: np.array([by_name[name][i] for i in range(len(by_name[name]))]) for name in by_name}
             k = f"{m}|{f}"
             params[(m, f)] = LadderParameters(

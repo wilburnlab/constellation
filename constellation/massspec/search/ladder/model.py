@@ -18,8 +18,21 @@ scores 0. E = Σ LLR / ln 10.
 
 The constants, the class layout and the arithmetic are the prototype's
 (protostar ``pool_dda_frag_score.py``, ``pool_confident_replicate.py``),
-re-derived and held to them by tests. The arithmetic runs in torch float64
-(invariant 4).
+re-derived and held to them by tests.
+
+Where the arithmetic runs (Codex's review of PR A, L4): the LLR itself
+(π, q, the densities and their logarithms) runs in torch float64
+(invariant 4). The bins, the chance rate λ and the sum of LLRs into E run
+in NumPy, because the prototype's bins are taken in the precision of its
+float32 rows (``intensity_bins``, ``percentile_bins``) and a float32
+comparison has to stay one; they are lookups and one ``log1p``, not
+numerics an optimizer differentiates.
+
+The supply shift β has :data:`N_G` values for the scan's g (log10 TIC·iit,
+the prototype's) and :data:`N_G_PURITY` (12) for production's purity g
+(``purity_supply_bins``). The parity objective is the prototype's and has
+no purity g (Codex's review of PR A, M7); production with the scan's g is
+a supported ablation.
 """
 
 from __future__ import annotations
@@ -85,6 +98,11 @@ N_G_PURITY = 2 * N_G
 N_SHIFTS = 40
 #: The chance count's own window (ppm) that λ is scaled from.
 SHADOW_PPM = 20.0
+#: The pilot's shadow positions (steps of :data:`SHADOW_SPACING` / z, its
+#: ``SHIFTS``) and step: the chance rate's calibration assumes exactly these
+#: (Codex's review of PR A, M6). Frozen here, not read from the sweep.
+SHADOW_SHIFTS = tuple(range(-23, -3)) + tuple(range(4, 24))
+SHADOW_SPACING = 1.000495
 #: The ladder score's tight window (ppm, raw error).
 TIGHT_PPM = 10.0
 Q_CLIP = (1e-4, 0.98)
@@ -170,11 +188,14 @@ def percentile_bins(percentile: np.ndarray) -> np.ndarray:
 
 
 def supply_bins(g: np.ndarray) -> np.ndarray:
-    """β's bin of each supply covariate (0..5); a non-finite g (missing, or
-    an infinite TIC) is bin 2, as the prototype's ``strength_bin``."""
+    """β's bin of each supply covariate (0..5). A missing g (NaN) or an
+    infinite TIC (+inf) is bin 2, as the prototype's ``strength_bin``; a
+    measured zero supply (g = −inf, which the prototype's floor at 1 never
+    made) is the lowest bin, 0 (Codex's review of PR A, M7)."""
     g = np.asarray(g, np.float64)
     finite = np.isfinite(g)
-    return np.where(finite, np.searchsorted(G_EDGES, np.where(finite, g, 0.0)), G_MISSING_BIN).astype(np.int16)
+    binned = np.searchsorted(G_EDGES, np.where(finite, g, 0.0))
+    return np.where(finite, binned, np.where(g == -np.inf, 0, G_MISSING_BIN)).astype(np.int16)
 
 
 def purity_supply_bins(g_purity: np.ndarray, certain: np.ndarray, g_scan: np.ndarray) -> np.ndarray:
@@ -203,7 +224,8 @@ def pi_prob(a: np.ndarray | torch.Tensor, beta: np.ndarray | torch.Tensor) -> to
 @dataclass(frozen=True)
 class LadderParameters:
     """One fragmentation mode's parameters (§3.1, §3.2): the class logits
-    ``a`` (360) and supply shifts ``beta`` (6) of π, the chance factors
+    ``a`` (360) and supply shifts ``beta`` of π (6 for the scan g, 12 for the
+    purity g), the chance factors
     ``kappa`` (360), the percentile densities ``f_real`` and ``f_null`` (10,
     densities on [0, 1]), the error's mean ``mu`` and widths ``sigma`` (11,
     ppm, by intensity bin), the matching window ``window_ppm`` (W), the
@@ -249,13 +271,38 @@ class LadderParameters:
             raise ValueError(f"g must be 'scan' or 'purity', got {self.g!r}")
         if self.objective not in ("parity", "production"):
             raise ValueError(f"objective must be 'parity' or 'production', got {self.objective!r}")
-        if not self.window_ppm > 0:
-            raise ValueError("window_ppm must be positive")
+        if self.objective == "parity" and self.g == "purity":
+            raise ValueError("the parity objective is the prototype's, whose g is the scan's supply: a purity g is "
+                             "production's")  # fmt: skip
+        # Canonical scalars: an int 0 and a float 0.0 are one parameter set
+        # (and one key; Codex's review of PR A, M3).
+        object.__setattr__(self, "window_ppm", float(self.window_ppm))
+        object.__setattr__(self, "mu", float(self.mu))
+        if not (math.isfinite(self.window_ppm) and self.window_ppm > 0):
+            raise ValueError("window_ppm must be finite and positive")
+        if not math.isfinite(self.mu):
+            raise ValueError("mu must be finite")
         if self.objective == "production" and self.mu != 0.0:
             raise ValueError("production fixes the residual error's mean at 0 (the run's offset carries it)")
         for name in ("a", "beta", "kappa", "f_real", "f_null", "sigma"):
             if not np.all(np.isfinite(getattr(self, name))):
                 raise ValueError(f"LadderParameters.{name} has non-finite values")
+        # Probabilities that are probabilities (Codex's review of PR A, H8).
+        if not np.all(self.sigma > 0):
+            raise ValueError("LadderParameters.sigma must be positive (a width)")
+        if not np.all(self.kappa > 0):
+            raise ValueError("LadderParameters.kappa must be positive (a chance factor)")
+        for name in ("f_real", "f_null"):
+            f = getattr(self, name)
+            if np.any(f < 0) or abs(float(f.mean()) - 1.0) > 1e-6:
+                raise ValueError(f"LadderParameters.{name} must be a density on [0, 1]: non-negative, its "
+                                 f"{N_PCT} bins of width {1 / N_PCT} integrating to 1")  # fmt: skip
+        if not np.all(self.f_null > 0):
+            raise ValueError("LadderParameters.f_null must be positive in every bin: a chance point can sit anywhere")
+        if self.lam is not None:
+            if self.lam.shape != (N_CLASSES,) or not np.all(np.isfinite(self.lam)) or np.any(self.lam < 0) or \
+                    np.any(self.lam > 1):  # fmt: skip
+                raise ValueError(f"LadderParameters.lam must be {N_CLASSES} mixing weights in [0, 1]")
 
     def as_dict(self) -> dict[str, Any]:
         out = {k: (getattr(self, k).tolist() if isinstance(getattr(self, k), np.ndarray) else getattr(self, k))
@@ -298,7 +345,10 @@ def ion_llr(
     pi = pi_prob(params.a[cls], params.beta[g_bin])
     out = torch.log1p(-pi)
     if not matched.any():
-        return out.numpy()
+        out = out.numpy()
+        if not np.all(np.isfinite(out)):
+            raise ValueError("an ion's LLR is not finite: the parameters are out of their domain")
+        return out
     at = np.flatnonzero(matched)
     c = cls[at]
     h = np.asarray(chance_count)[at]
@@ -310,6 +360,12 @@ def ion_llr(
     sig = torch.as_tensor(params.sigma[ib], dtype=torch.float64)
     f_r = torch.as_tensor(params.f_real[pb], dtype=torch.float64)
     f_n = torch.as_tensor(params.f_null[pb], dtype=torch.float64)
+    if params.density == "selected" and mu is not None and np.any(np.asarray(mu, np.float64) != 0.0):
+        # Production's density is normalized about 0 on ±W: a mean elsewhere
+        # would score a density that does not integrate to 1 (Codex's
+        # review of PR A, H8). The run's offset is taken out of the error.
+        raise ValueError("production's error density is centred at 0: correct the error by the run's offset "
+                         "instead of passing mu")  # fmt: skip
     m = params.mu if mu is None else mu
     m = torch.as_tensor(np.broadcast_to(np.asarray(m, np.float64), matched.shape)[at], dtype=torch.float64)
     e = torch.as_tensor(np.asarray(error, np.float64)[at], dtype=torch.float64)
@@ -321,7 +377,10 @@ def ion_llr(
     null = q / (2 * W) * f_n
     alt = pi[at] * norm * f_r + (1 - pi[at]) * null
     out[at] = torch.log(alt) - torch.log(null)
-    return out.numpy()
+    out = out.numpy()
+    if not np.all(np.isfinite(out)):
+        raise ValueError("an ion's LLR is not finite: the parameters or the ion's values are out of their domain")
+    return out
 
 
 def ladder_s(n_tight: np.ndarray, n_channels: np.ndarray, p0: float) -> np.ndarray:
