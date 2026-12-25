@@ -449,6 +449,129 @@ adds what it lacks.
   every example above; a run of one residue gives one candidate; a deletion equal to a target is absent;
   the counts on the prototype's pools match protostar's, apart from listed, intended differences.
 
+### Design (2026-12-24)
+
+**Deletions.**
+- **A setting, off by default.** `SearchSpaceSettings.deletions` is `None` or
+  `Deletions(min_parent_length=6)`; `min_parent_length` is at least 2. `as_dict()` holds no `deletions`
+  key when it is `None`, so the settings recorded in the metadata and the stage key
+  (`search_space_key`) are those of a search space made before. `SEARCH_SPACE_LAYOUT` stays 2: what a
+  space without deletions holds is unchanged.
+- **Where they enter: spans, before modification.** Every span of length ≥ `min_parent_length`, of a
+  target or a decoy protein, gives one deletion per maximal run of one residue: the run's first position
+  and its length are recorded, so `PPP` gives one candidate. Each deletion sequence is enumerated with
+  the same rules, the same label states and the same enumeration call as a span's sequence, and its
+  forms share the form index (content id) with every other form. Modification placement, masses,
+  precursors and decoys need nothing new.
+- **Termini.** A deletion keeps its parent span's protein-terminal context. The deletion is a change
+  inside the molecule, and the molecule's ends are still its protein's ends. Licensing that depends on
+  a residue (pyro-Glu from an N-terminal Q, any `Protein N-term` rule's residue) is judged on the
+  deletion's own first and last residue, as `enumerate_modforms` does for any sequence. Deleting the
+  first residue of a protein-N-terminal span therefore keeps `Acetyl@Protein N-term` licensed. A
+  deletion of an internal span never gets a Protein N-term modification. Neither the protease rule nor
+  `Digestion.min_length` applies to a deletion: `min_parent_length` bounds it.
+- **A deletion equal to a target is dropped.** Equal means equal to a target span's sequence with I
+  and L made one. Same sequence means same molecule, and an I/L twin has the target's masses and
+  fragments. Counted as `deletions_equal_to_target` (distinct sequences). A deletion of a decoy
+  protein's span (`reverse-protein`) is dropped when it equals any span's sequence in that sense.
+  Deletions of two I/L-twin parents are kept, as I/L-twin targets are.
+- **Collapse by content id.** One deletion sequence from several spans or parents is one peptidoform
+  per modification state, with a provenance row for each (span, run).
+- **Provenance: `PEPTIDE_DELETION_TABLE`** (new, `schema_version` 1), one row per (peptidoform, parent
+  span, deleted run), as `SPAN_PEPTIDE_EDGE` is per peptidoform. Columns: `peptide_id`; `protein_id`,
+  `start`, `end` (the parent span, keyed as in `PEPTIDE_SPAN_TABLE`); `parent_sequence`; `position`
+  (0-based in the parent, the run's first residue); `run_length`; `residue`. A parent span is written to
+  `PEPTIDE_SPAN_TABLE` even when it makes no kept peptidoform (all its forms outside the m/z range).
+  `Library` validates the rows. In every row the run is maximal and of `residue`. A row with a span
+  must name a span that exists with `parent_sequence` as its sequence, and removing `position` from
+  the parent must give the peptide's sequence. A row without a span is allowed only on a decoy.
+  `PROTEIN_PEPTIDE_EDGE` is now the projection of the span edges and of the deletion rows. The
+  subsets, `with_content_ids` and the Parquet directory carry the table. Written only when it has rows,
+  so other libraries' directories are unchanged.
+- **Marking.** A deletion is a peptide with rows in `PEPTIDE_DELETION_TABLE`. It is a hypothesis, not a
+  decoy, so `is_decoy` is false and `decoy_set` is null. `PEPTIDE_TABLE` gains no column, because a
+  column there would change every library's bytes. Consumers read `is_deletion` from the family table
+  (below), beside `is_decoy`, to tell target, deletion and decoy apart.
+- **Decoys of deletions: yes, their own, under the same decoy settings.** Decoys measure what the
+  searched population finds by chance. A deletion stage multiplies the candidates about L-fold per
+  parent. A decoy population sized to the targets alone would leave the deletions' chance matches
+  unmeasured.
+  - Peptide-level methods: one `peptide_decoys` call over targets and deletions together. The call is
+    settled in sorted order, so the result is deterministic. It is deduplicated by I/L against every
+    span and deletion sequence. With deletions on, a target's decoy can therefore differ from the
+    deletions-off one where its first candidate is a deletion.
+  - A decoy of a deletion inherits its deletion's provenance rows with a null span: the same parent
+    sequence, position, run and residue. This is a record of what it was made from, as its permuted
+    modification rows are. It takes no span or protein of its own, because its parent's coordinates
+    belong to the decoy of the parent. `subset_proteins` keeps it with its deletion by `decoy_of`, the
+    rule that already holds for decoys without protein edges.
+  - `reverse-protein`: deletions are made from the decoy proteins' spans as from the targets'. Decoy
+    forms that equal (I/L) a target or a target deletion are dropped, as decoy forms equal to targets
+    already were.
+- **Budgets and counts.** Deletion forms are counted by `count_modforms` into `peptidoforms_planned`
+  before any is built. Their precursors, and their decoys' precursors, count towards `max_precursors`.
+  The new counts are written only when deletions are on: `deletions` (rows before collapse),
+  `deletion_parents_too_short`, `deletion_sequences`, `deletions_equal_to_target`,
+  `deletion_peptidoforms`, `deletion_precursors` and `decoy_deletion_peptidoforms`. `peptidoforms` and
+  `precursors` still count targets only; decoys of deletions are in `decoy_peptidoforms` and
+  `decoy_precursors`.
+- **Older code** reading a space with deletions does not read `peptide_deletions.parquet`. Its
+  validation then refuses the library (`PROTEIN_PEPTIDE_EDGE` is not the projection of the span edges),
+  so the space is not silently misread.
+- **CLI.** `--deletions` and `--deletion-min-parent-length N` (default 6). The second is refused
+  without the first, and values below 2 are refused. `--count` prints the deletion counts.
+
+**Family keys.**
+- **Computed, not stored:** `massspec.library.families.peptide_families(library) -> PEPTIDE_FAMILY_TABLE`.
+  Its columns are `peptide_id`, `is_deletion`, `identity_family` and `localization_family`, and the
+  table is new (`schema_version` 1). The keys are functions of the library's own tables: the peptide's
+  modified sequence, its decoy columns and its deletion rows.
+  - A library without deletions therefore stays byte-identical.
+  - Any library, a `.dlib` included, has keys.
+  - The table joins by `peptide_id` to `XIC_TARGET_TABLE` and the sweep's queries, which carry it.
+  - The recipe is versioned (`FAMILY_SCHEME = "family-v1"`, inside every key string). Ids are
+    `core.ids.content_id` (xxh64) of the strings.
+- **Identity family.** The string is `family-v1|NAMESPACE|PARENT|EDITS`:
+  - NAMESPACE is `target`, or `decoy:SET` for a decoy. A peptide whose `is_decoy` is null is in the
+    target namespace.
+  - PARENT is the peptide's own sequence, or for a deletion (and a decoy made from one) its
+    `parent_sequence`, with I and L made one.
+  - EDITS is the sorted multiset of edits by type. Modifications are named by canonical accession,
+    terminal and side-chain alike, so positions are dropped; a global label counts as `label:13C`, a
+    deletion as `del:E`.
+  - A deletion that several parents explain takes the smallest of its identity strings, and its
+    provenance keeps every parent. This is conservative: its localization siblings from another parent
+    then count against its identity margin rather than its localization margin.
+- **Localization family:** the identity string, then `|`, then the peptidoform's own canonical key
+  (`canonical_peptide_key`) with I and L made one in its residues. Within an identity family it names
+  the exact positions of the edits. The deletion sequence names the deleted run once the parent is
+  fixed. I/L twins share both keys, so they are not each other's competitors of either kind.
+- **Charge** is not in either key. The family is a peptide property, and a precursor gets it through
+  `peptide_id`.
+- **A decoy's keys** follow the same rule in the decoy's namespace.
+  - A plain decoy's parent is its own sequence, so decoys relate to each other as their targets do:
+    I/L-twin targets get I/L-twin decoys, which form one family, and Met-ox placements move with their
+    residues, giving one identity with different localizations.
+  - A decoy of a deletion inherits its deletion's parent and edit, so two decoys of deletions of one
+    residue type from one parent are one family, as the deletions are.
+  - A decoy never shares a family with a target, so it competes with every target on the identity
+    margin, as a population.
+- **Examples, each tested:**
+  - `PEPTLDEK` and `PEPTIDEK`: one identity family and one localization family.
+  - Two placements of one Met-ox: one identity family, different localization.
+  - A deletion and its parent: different identity families.
+  - Deletions of E at two positions of one parent: one identity family, different localization.
+  - A permutation of the same residues: a different identity family.
+  - The precursors of one peptide at charges 2 and 3: one family.
+- **Not here:** the prototype's pool counts (§2's last test) need protostar's pools and are left to the
+  E scorer's parity work (§6.1). §2's "reuse across runs" is GE-8's.
+- Built: `library.search_space` (`Deletions`, `deletions_of`), `library.families` (`peptide_families`,
+  `FAMILY_SCHEME`), `PEPTIDE_DELETION_TABLE` and `PEPTIDE_FAMILY_TABLE` (both v1), `Library.peptide_deletions`,
+  `--deletions` / `--deletion-min-parent-length` ([search-space.md](search-space.md), "Single-residue
+  deletions and family keys"; tests in `tests/test_search_space_deletions.py`). The three configurations
+  of the byte-identity test give main's tables and stage keys exactly. Unmeasured: build time and size
+  on a pool of ProteomeTools' size, and any proteome-scale run.
+
 ## 3. The E scorer
 
 A port of the prototype, held to it by parity (§6.1), with departures decided above: eligibility is

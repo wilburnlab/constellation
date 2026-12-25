@@ -138,6 +138,9 @@ _OPTIONAL_TABLES = (
     "peptide_spans",
     "span_peptide",
     "peptide_modifications",
+    # Single-residue deletions (2026-12-24): only when a search space was
+    # asked for them.
+    "peptide_deletions",
 )
 
 

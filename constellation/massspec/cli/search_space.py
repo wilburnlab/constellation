@@ -85,6 +85,18 @@ def _build_search_space_parser(subs: argparse._SubParsersAction) -> None:
                         "first set competes with the targets, the rest are extra (entrapment) "
                         "sets; sets=N makes N of them. Repeatable.")
 
+    g = p.add_argument_group("single-residue deletions")
+    g.add_argument("--deletions", action="store_true",
+                   help="Also hold every single-residue deletion of each span, a hypothesis beside the "
+                        "targets (not a decoy): one per run of one residue (PPP gives one), enumerated "
+                        "with the same modification rules under the parent span's protein-terminal "
+                        "context, dropped where it equals a target sequence (I = L), with decoys of its "
+                        "own from the same decoy sets. Recorded in peptide_deletions.parquet. Off by "
+                        "default.")
+    g.add_argument("--deletion-min-parent-length", type=int, default=None, metavar="N",
+                   help="Make deletions only of spans at least N residues long (default 6; needs "
+                        "--deletions).")
+
     g = p.add_argument_group("budget")
     g.add_argument("--max-peptidoforms", type=int, default=5_000_000,
                    help="Refuse (before building any) past this many peptidoforms; 0 for no limit.")
@@ -123,6 +135,7 @@ def _decoy_sets(specs: list[str] | None):
 
 def _settings(args: argparse.Namespace):
     from constellation.massspec.library.search_space import (
+        Deletions,
         Digestion,
         ModRule,
         SearchSpaceSettings,
@@ -130,7 +143,15 @@ def _settings(args: argparse.Namespace):
         parse_protein_terminus,
     )
 
+    if args.deletion_min_parent_length is not None and not args.deletions:
+        raise ValueError("--deletion-min-parent-length needs --deletions")
+    deletions = None
+    if args.deletions:
+        deletions = (
+            Deletions() if args.deletion_min_parent_length is None else Deletions(args.deletion_min_parent_length)
+        )
     return SearchSpaceSettings(
+        deletions=deletions,
         digestion=Digestion(
             protease=args.enzyme,
             missed_cleavages=args.missed_cleavages,
@@ -166,6 +187,16 @@ def _print_counts(counts: dict) -> None:
         ("decoy peptidoforms", counts["decoy_peptidoforms"]),
         ("decoy precursors", counts["decoy_precursors"]),
     ]
+    if "deletions" in counts:
+        rows += [
+            ("deletions (span x run)", counts["deletions"]),
+            ("deletion parents too short", counts["deletion_parents_too_short"]),
+            ("deletion sequences", counts["deletion_sequences"]),
+            ("deletions equal to a target", counts["deletions_equal_to_target"]),
+            ("deletion peptidoforms", counts["deletion_peptidoforms"]),
+            ("deletion precursors", counts["deletion_precursors"]),
+            ("decoy deletion peptidoforms", counts["decoy_deletion_peptidoforms"]),
+        ]
     width = max(len(name) for name, _ in rows)
     for name, value in rows:
         print(f"  {name:<{width}}  {value:>12,}" if isinstance(value, int) else f"  {name:<{width}}  {value:>12}")
