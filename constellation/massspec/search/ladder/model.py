@@ -215,12 +215,25 @@ def chance_rate(h: np.ndarray, window_ppm: float, exposed: np.ndarray | None = N
     positions' hit share, scaled from their ±20 ppm to ±W. Without
     ``exposed``, the pilot's share (h + 0.5)/41 of its 40 positions; with
     it, (h + 0.5)/(exposed + 1) of the positions the scan acquired, ``h``
-    then the hits among those (D26). Neither may exceed its positions."""
+    then the hits among those (D26). Neither may exceed its positions.
+
+    Both are counts of positions, so finite whole numbers, of one shape;
+    the window finite and positive (Codex's second re-review of PR A, L:
+    NaN counts gave NaN rates and h = 0.5 a rate of its own)."""
     h = np.asarray(h, np.float64)
+    window_ppm = float(window_ppm)
+    if not (math.isfinite(window_ppm) and window_ppm > 0):
+        raise ValueError(f"the window must be finite and positive, not {window_ppm}")
+    if not np.all(np.isfinite(h)) or np.any(h != np.round(h)):
+        raise ValueError("a chance count is a whole number of positions")
     if exposed is None:
         n = np.full(h.shape, float(N_SHIFTS))
     else:
         n = np.asarray(exposed, np.float64)
+        if n.shape != h.shape:
+            raise ValueError(f"the chance counts ({h.shape}) and the exposures ({n.shape}) must have one shape")
+        if not np.all(np.isfinite(n)) or np.any(n != np.round(n)):
+            raise ValueError("an exposure is a whole number of positions")
         if np.any(n < 0) or np.any(n > N_SHIFTS):
             raise ValueError(f"a cell's exposure is 0..{N_SHIFTS} positions")
     if np.any(h < 0) or np.any(h > n):
@@ -266,6 +279,16 @@ class LadderParameters:
     note: str = ""
     extra: dict = field(default_factory=dict)
 
+    def __setstate__(self, state: dict) -> None:
+        # Unpickled arrays are writable under protocol 4 (Codex's second
+        # re-review of PR A, B): made read-only again, as constructed.
+        for k, v in state.items():
+            object.__setattr__(self, k, v)
+        for name in ("a", "beta", "kappa", "f_real", "f_null", "sigma", "lam"):
+            v = getattr(self, name, None)
+            if isinstance(v, np.ndarray):
+                v.setflags(write=False)
+
     @property
     def density(self) -> str:
         """The matched ion's error densities: ``pilot`` (the prototype's: an
@@ -304,7 +327,7 @@ class LadderParameters:
         # Canonical scalars: an int 0 and a float 0.0 are one parameter set
         # (and one key; Codex's review of PR A, M3).
         object.__setattr__(self, "window_ppm", float(self.window_ppm))
-        object.__setattr__(self, "mu", float(self.mu))
+        object.__setattr__(self, "mu", float(self.mu) + 0.0)  # -0.0 is 0 (Codex's second re-review, K)
         if not (math.isfinite(self.window_ppm) and self.window_ppm > 0):
             raise ValueError("window_ppm must be finite and positive")
         if not math.isfinite(self.mu):

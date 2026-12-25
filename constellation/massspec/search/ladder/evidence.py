@@ -19,7 +19,12 @@ Selection, per cell, among its candidates within R:
   prototype's.
 
 Either way a point whose intensity is not finite and above 0 is no
-candidate, nor a shadow hit (``ShadowSettings.measured``). An ion is matched
+candidate, nor a shadow hit (``ShadowSettings.measured``). A shadow position
+s is hit by such a point in the m/z interval [s − h, s + h], h = 20·s·10⁻⁶
+in float64, the sweep's interval (``core.signal.matching.tolerance_window``);
+the pilot's ``|ppm| ≤ 20`` can differ from it at the last bit (Codex's
+second re-review of PR A, M), which the frozen replay never meets, since it
+reads the pilot's own counts. An ion is matched
 when |e| ≤ W, and R ≥ max(10 ppm, W + |μ|) is required (under parity with
 room for float32's roundings). Two ions of one query that select one point
 in a scan are each counted and both flagged (``shared``, matched or not), as
@@ -55,7 +60,7 @@ from constellation.massspec.search.ladder.model import (
     supply_bins,
     terminal_residue,
 )
-from constellation.massspec.search.ladder.parameters import ALL_FOLDS, ParameterSet, mode_key
+from constellation.massspec.search.ladder.parameters import ALL_FOLDS, ParameterSet, check_fold, mode_key
 
 __all__ = [
     "LadderContext",
@@ -94,7 +99,7 @@ def _finite_positive(name: str, value) -> float:
     return v
 
 
-@lru_cache(maxsize=1 << 16)
+@lru_cache(maxsize=1 << 16)  # the last 65,536 distinct strings; others are parsed again
 def sequence_facts(modified_sequence: str) -> tuple[int, int]:
     """(length, terminal class) of a ProForma string's residues, as the
     compiler parses it (``parse_proforma``): every annotation, label and
@@ -121,8 +126,10 @@ class ParityOffset:
         # the stage key by its values), nonempty, of finite knots at
         # strictly increasing times: ``np.interp`` silently misreads any
         # other (Codex's review of PR A, M2: two knots reversed gave 0, 0).
-        rt = tuple(float(x) for x in self.rt)
-        offset = tuple(float(x) for x in self.offset)
+        # A zero without its sign (Codex's second re-review of PR A, K: -0.0
+        # and 0.0 gave two stage keys for one correction).
+        rt = tuple(float(x) + 0.0 for x in self.rt)
+        offset = tuple(float(x) + 0.0 for x in self.offset)
         if not rt or len(rt) != len(offset):
             raise ValueError("a parity offset needs one offset per RT knot, at least one")
         if not (all(math.isfinite(x) for x in rt) and all(math.isfinite(x) for x in offset)):
@@ -179,12 +186,9 @@ class LadderContext:
             mu = float(self.mu_run)
             if not math.isfinite(mu):
                 raise ValueError("mu_run must be finite")
-            object.__setattr__(self, "mu_run", mu)
-        if isinstance(self.fold, (bool, np.bool_)) or int(self.fold) != self.fold:
-            raise ValueError(f"fold must be an integer, not {self.fold!r}")
-        object.__setattr__(self, "fold", int(self.fold))
-        if self.fold != ALL_FOLDS and self.fold < 0:
-            raise ValueError(f"fold {self.fold}: a fold is >= 0, or ALL_FOLDS ({ALL_FOLDS}) for pooled parameters")
+            object.__setattr__(self, "mu_run", mu + 0.0)  # -0.0 is 0 (K)
+        # One exact check of a fold (Codex's second re-review of PR A, E).
+        object.__setattr__(self, "fold", check_fold(self.fold))
         p = self.parameters
         if p is not None:
             if self.configuration != p.objective:
@@ -429,6 +433,12 @@ def check_sweep(batch, ctx: LadderContext) -> None:
     if ctx.g == "purity":
         if 1 not in settings.tolerances:
             raise ValueError("a purity g needs MS1: sweep level 1")
+        # The purity the model was fitted on is of each MS1 channel's nearest
+        # point (the ladder preset's rule; Codex's second re-review of PR A,
+        # D: by "all", six points within tolerance gave purity 1 for 1/6).
+        if settings.rule_for(1).name != "nearest":
+            raise ValueError(f"a purity g is of each MS1 channel's nearest point: match MS1 by 'nearest', not "
+                             f"{settings.rule_for(1).name!r}")  # fmt: skip
         value, unit = settings.tolerance(1)
         _finite_positive("the sweep's MS1 tolerance", value)
         if str(unit) not in ("ppm", "Da"):

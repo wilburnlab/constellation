@@ -87,18 +87,25 @@ def _check_role(pass_, role) -> tuple[int, str]:
 
 
 def _check_acquisition(value) -> int | None:
+    """An acquisition id, exactly: an integer (not a bool, not a float)
+    within int64 (Codex's second re-review of PR A, E: 1.7 and True were
+    written as acquisition 1)."""
     if value is None:
         return None
     if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)):
         raise ValueError(f"acquisition_id must be an integer; got {value!r}")
-    return int(value)
+    v = int(value)
+    if not -(1 << 63) <= v < (1 << 63):
+        raise ValueError(f"acquisition_id {v} does not fit int64")
+    return v
 
 
 def _acquisition(batch, given: int | None) -> int:
     """The acquisition id of a batch's rows: the sweep's own (what its claims
     carry), which a reducer's, when given, must equal (Codex's re-review of
-    PR A, #1: a sweep of acquisition 72 wrote fit rows of acquisition 0)."""
-    swept = int(batch.settings.acquisition_id)
+    PR A, #1: a sweep of acquisition 72 wrote fit rows of acquisition 0).
+    The sweep's is checked as exactly (E)."""
+    swept = _check_acquisition(batch.settings.acquisition_id)
     if given is not None and given != swept:
         raise ValueError(f"the reducer's acquisition_id ({given}) is not the sweep's ({swept}): one acquisition, one "
                          "id")  # fmt: skip
@@ -155,6 +162,7 @@ def _evidence_rows(batch, lc: LadderCells, ctx: LadderContext, acquisition_id: i
         "mu_run": pa.array(np.asarray(lc.mu_run, np.float64)),
         "mu_source": pa.array([lc.mu_source] * n, pa.string()),
         "parameters": pa.array([parameters] * n, pa.string()),
+        "feature_version": pa.array(np.full(n, FEATURE_SET["version"], np.int16)),
     }  # fmt: skip
     return pa.table({f.name: col[f.name] for f in LADDER_EVIDENCE_TABLE}, schema=LADDER_EVIDENCE_TABLE)
 
@@ -291,6 +299,19 @@ def _chunks(batch, size: int):
         yield _sub_batch(batch, queries[start : start + size], found)
 
 
+def _check_unchanged(parameters: ParameterSet | None, key: str) -> None:
+    """Refuse parameters that are no longer those a reducer took the key of
+    (Codex's second re-review of PR A, B): the snapshot's mappings are a
+    frozen dataclass's ordinary dicts, and an array's read-only flag does
+    not survive a protocol-4 pickle, so a value replaced through the
+    reducer, or in a worker's copy, changed E under the old key. The key is
+    taken again before every batch is scored: a change is refused, never
+    scored."""
+    if parameters is not None and parameters.key() != key:
+        raise ValueError("the reducer's parameters changed after it took their key: E would be written under a "
+                         "key that is not its parameters'; make a new reducer")  # fmt: skip
+
+
 def _co_isolation(sub, totals):
     if totals is None:
         return None
@@ -347,6 +368,7 @@ class LadderScorer:
         return out
 
     def reduce(self, batch) -> dict[str, pa.Table]:
+        _check_unchanged(self.context.parameters, self._key)
         check_sweep(batch, self.context)
         acq = _acquisition(batch, self.acquisition_id)
         evidence, ions = [], []
@@ -379,6 +401,7 @@ class LadderIonReducer:
     schema: ClassVar[pa.Schema] = LADDER_ION_TABLE
     gated: ClassVar[bool] = False
     zero_fills: ClassVar[bool] = True
+    _key: str = field(default="", init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         from dataclasses import replace as _replace
@@ -391,9 +414,12 @@ class LadderIonReducer:
         if self.context.g == "purity" and self.totals is None:
             raise ValueError("a purity g needs the run's window totals (totals=...)")
         if self.context.parameters is not None:
-            object.__setattr__(self, "context", _replace(self.context, parameters=self.context.parameters.snapshot()))
+            snapshot = self.context.parameters.snapshot()
+            object.__setattr__(self, "context", _replace(self.context, parameters=snapshot))
+            object.__setattr__(self, "_key", snapshot.key())
 
     def reduce(self, batch) -> pa.Table:
+        _check_unchanged(self.context.parameters, self._key)
         check_sweep(batch, self.context)
         if batch.settings.shadows_for(2).cells != "eligible":
             raise ValueError("the ion rows of a fit need a chance count on every cell: MS2 shadows with "
@@ -435,6 +461,7 @@ def ladder_sweep_settings(
     from constellation.massspec.sweep.engine import SweepSettings
     from constellation.massspec.sweep.shadows import ShadowSettings
 
+    acquisition_id = _check_acquisition(acquisition_id)
     tolerances = {2: (_finite_positive("raw_ppm", raw_ppm), "ppm")}
     rules = {2: "all"}
     if purity:
@@ -635,6 +662,9 @@ def score_ladder(
 
     configuration = configuration or parameters.objective
     _check_targets(targets)
+    acquisition_id = _check_acquisition(acquisition_id)
+    if acquisition_id is None:
+        raise ValueError("score_ladder needs the acquisition's id")
     ctx = LadderContext(parameters=parameters, configuration=configuration, mu_run=mu_run, mu_source=mu_source,
                         parity_offset=parity_offset, fold=ALL_FOLDS if fold is None else fold)  # fmt: skip
     raw_ppm = _finite_positive("raw_ppm", raw_ppm)
@@ -661,7 +691,7 @@ def score_ladder(
         if mu is None:
             mu = ctx.parameters.offset(scans.source, analyzer)
             source = "fitted" if mu is not None else "none"
-        applied = {"mu_run": 0.0 if mu is None else float(mu), "mu_source": source}
+        applied = {"mu_run": 0.0 if mu is None else float(mu) + 0.0, "mu_source": source}
     record = {
         "feature_set": FEATURE_SET,
         "context": ctx.describe(),
@@ -809,7 +839,11 @@ def ladder_ion_rows(
 
 
 _SCORE_COLUMNS = ("acquisition_id", "pass", "role", "precursor_id", "modified_sequence", "precursor_charge",
-                  "is_decoy", "decoy_set", "evidence", "scan")  # fmt: skip
+                  "is_decoy", "decoy_set", "evidence", "scan", "fold", "feature_version")  # fmt: skip
+#: What a precursor score's rows must agree on beyond its key (Codex's
+#: second re-review of PR A, A): the fold they were scored in (held-out k,
+#: or pooled -1) and the feature definition's version.
+_REGIME = ["fold", "feature_version"]
 
 
 def _batches(evidence, columns: list[str], max_rows: int):
@@ -826,10 +860,15 @@ def _batches(evidence, columns: list[str], max_rows: int):
     absent = [c for c in columns if c not in evidence.schema.names]
     if absent == ["parameters"]:
         raise ValueError("the evidence rows name no parameters (no 'parameters' column): give engine=")
+    if "feature_version" in absent or "fold" in absent:
+        raise ValueError("evidence rows without the fold and feature version of each row (LadderEvidenceTable v3): "
+                         "rows of another feature definition or fold cannot be told apart, so are not reduced")  # fmt: skip
     if absent:
         raise ValueError(f"not ladder evidence rows: no {', '.join(absent)}")
     if isinstance(evidence, pa.Table):
-        source = evidence.select(columns).to_batches(max_chunksize=max_rows)
+        # A reader, not ``to_batches`` (a list of every batch at once: Codex's
+        # second re-review of PR A, J).
+        source = evidence.select(columns).to_reader(max_chunksize=max_rows)
     else:
         source = evidence.to_batches(columns=columns, batch_size=max_rows)
     for b in source:
@@ -856,6 +895,38 @@ def _best_per_key(t: pa.Table, keys: list[str]) -> pa.Table:
     return t.filter(pa.array(first))
 
 
+def _check_score_rows(t: pa.Table) -> None:
+    """Refuse evidence rows no precursor score can be written from (Codex's
+    review of PR A, H5, H6; its re-review, #14; its second re-review, F: a
+    null sequence or charge passed the reduction and failed the Parquet
+    write, and a role of None and a pass of 0 survived): every field the
+    destination requires, and the row's regime, valid."""
+    if t.column("is_decoy").null_count:
+        raise ValueError("an evidence row has no population (is_decoy null): a score belongs to targets or to "
+                         "decoys")  # fmt: skip
+    ev = t.column("evidence")
+    if ev.null_count or not pc.all(pc.is_finite(ev)).as_py():
+        raise ValueError("an evidence row's E is null or not finite: no score is made of it")
+    for name in ("acquisition_id", "modified_sequence", "precursor_charge", "pass", "role", "fold",
+                 "feature_version"):  # fmt: skip
+        if t.column(name).null_count:
+            raise ValueError(f"an evidence row has no {name}: no precursor score is written of it")
+    if pc.any(pc.equal(pc.utf8_length(t.column("modified_sequence")), 0)).as_py():
+        raise ValueError("an evidence row's modified_sequence is empty")
+    if pc.any(pc.less(t.column("precursor_charge"), 1)).as_py():
+        raise ValueError("an evidence row's precursor charge is not positive")
+    p = t.column("pass")
+    if pc.any(pc.or_(pc.less(p, 1), pc.greater(p, 127))).as_py():
+        raise ValueError("an evidence row's pass is not in 1..127")
+    if pc.any(pc.equal(pc.utf8_length(t.column("role")), 0)).as_py():
+        raise ValueError("an evidence row names no role")
+    f = t.column("fold")
+    if pc.any(pc.or_(pc.less(f, -1), pc.greater(f, 127))).as_py():
+        raise ValueError("an evidence row's fold is not -1 (pooled) or 0..127")
+    if pc.any(pc.less(t.column("feature_version"), 1)).as_py():
+        raise ValueError("an evidence row's feature version is not positive")
+
+
 def ladder_precursor_scores(evidence, *, engine: str | None = None, max_rows: int = 1 << 20) -> pa.Table:
     """``PRECURSOR_SCORE_TABLE`` rows from :data:`LADDER_EVIDENCE_TABLE` rows
     (a table, a dataset, or a Parquet file or directory, streamed by record
@@ -875,7 +946,15 @@ def ladder_precursor_scores(evidence, *, engine: str | None = None, max_rows: in
     parameter sets are never relabelled as one (M4). Refused (H5, H6, #14):
     a row of unknown population, an E that is not finite, rows lacking the
     ``parameters`` column with no ``engine``, an empty parameters key or
-    engine, and one key that names two precursors."""
+    engine, and one key that names two precursors.
+
+    One key's rows are of one regime (Codex's second re-review of PR A, A):
+    one fold (a held-out k, or pooled deployment) and one feature version,
+    across every batch and file; rows of another are refused, never reduced
+    with them (a pooled 31.1 had replaced a held-out 23.6). Rows of different
+    acquisitions may be of different folds: the acquisition is in the key.
+    Every field the destination requires is checked before any row is
+    sorted (F)."""
     from constellation.massspec.search.schemas import PRECURSOR_SCORE_TABLE
     from constellation.massspec.search.search import PRECURSOR_SCORE_KEY
 
@@ -892,19 +971,18 @@ def ladder_precursor_scores(evidence, *, engine: str | None = None, max_rows: in
     n_held = 0
     reduced = 0
 
+    # Rows are reduced per key, precursor and regime, so a key's rows of two
+    # regimes both survive to the end, where they are refused.
+    per = keys + ["precursor_id"] + _REGIME
+
     def reduce_held() -> pa.Table:
-        return _best_per_key(pa.concat_tables(held), keys + ["precursor_id"])
+        return _best_per_key(pa.concat_tables(held), per)
 
     for b in _batches(evidence, columns, max_rows):
         t = pa.Table.from_batches([b])
         if t.num_rows == 0:
             continue
-        if t.column("is_decoy").null_count:
-            raise ValueError("an evidence row has no population (is_decoy null): a score belongs to targets or to "
-                             "decoys")  # fmt: skip
-        ev = t.column("evidence")
-        if ev.null_count or not pc.all(pc.is_finite(ev)).as_py():
-            raise ValueError("an evidence row's E is null or not finite: no score is made of it")
+        _check_score_rows(t)
         if engine is not None:
             eng = pa.array([engine] * t.num_rows, pa.string())
         else:
@@ -913,14 +991,19 @@ def ladder_precursor_scores(evidence, *, engine: str | None = None, max_rows: in
                 raise ValueError("an evidence row names no parameters (null or empty): give engine=")
             eng = pc.binary_join_element_wise(FEATURE_SET["name"], params, ":")
         t = t.append_column("engine", eng).drop_columns([c for c in ("parameters",) if c in t.column_names])
-        held.append(_best_per_key(t, keys + ["precursor_id"]))
+        held.append(_best_per_key(t, per))
         n_held += held[-1].num_rows
         if n_held > max(max_rows, 2 * reduced):
             held = [reduce_held()]
             n_held = reduced = held[0].num_rows
     if not held:
         return PRECURSOR_SCORE_TABLE.empty_table()
-    per_precursor = reduce_held()
+    per_regime = reduce_held()
+    per_precursor = _best_per_key(per_regime, keys + ["precursor_id"])
+    if per_precursor.num_rows != per_regime.num_rows:
+        raise ValueError("one precursor score key (sequence, charge, acquisition, engine, population, pass, role) "
+                         "holds rows of several folds or feature versions (a held-out fold's and pooled "
+                         "deployment's, or two feature definitions'): reduce them apart")  # fmt: skip
     best = _best_per_key(per_precursor, keys)
     if best.num_rows != per_precursor.num_rows:
         raise ValueError("one precursor score key (sequence, charge, acquisition, engine, population, pass, role) "

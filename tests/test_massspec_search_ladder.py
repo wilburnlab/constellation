@@ -393,7 +393,11 @@ def _expected_e(scan: dict, seq: str, z: int, params: LadderParameters, mu_run: 
         j = cand[np.lexsort((mz[cand], np.abs(x[cand] - mu_run)))[0]]
         e = x[j] - mu_run
         sh = theo[k] + SHIFTS * SPACING / fz[k]
-        hit = np.array([bool(np.any(np.abs((mz[measured] - s) / s * 1e6) <= 20.0)) for s in sh])
+        # A position s is hit by a point in [s − h, s + h], h = 20·s·1e-6,
+        # the sweep's m/z interval (the pilot's |ppm| ≤ 20 can differ at
+        # its last bit: Codex's second re-review of PR A, M).
+        hit = np.array([bool(np.any((mz[measured] >= s - 20.0 * s * 1e-6) & (mz[measured] <= s + 20.0 * s * 1e-6)))
+                        for s in sh])  # fmt: skip
         inside = (sh >= lo) & (sh <= hi)
         hits = int((hit & inside).sum()) if production else int(hit.sum())
         total += float(_proto_llr(np.array([inten[j]]), np.array([pct[j]]), np.array([hits]), np.array([e]),
@@ -924,3 +928,13 @@ def test_ion_rows_are_written_part_by_part_each_with_the_full_stamp(tmp_path, mo
     assert len(keys) == 1
     # Other targets under the same queries are another extraction.
     assert pa.parquet.read_schema(next(other.glob("part-*.parquet"))).metadata[b"x.massspec.ladder.key"] not in keys
+
+
+def test_scoring_fold_takes_a_fold_exactly():
+    """A run's fold is checked as resolve checks it (Codex's second re-review
+    of PR A, E): a float or bool fold is refused, not truncated."""
+
+    ps = _params_set(np.random.default_rng(5))
+    for bad in (0.99, True, 1.5):
+        with pytest.raises((TypeError, ValueError)):
+            ps.scoring_fold(bad, "run", "FTMS")

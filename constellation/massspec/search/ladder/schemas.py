@@ -21,9 +21,13 @@ _IDENTITY = [
     pa.field("target_id", pa.int64(), nullable=False),
     pa.field("precursor_id", pa.int64(), nullable=True),
     pa.field("peptide_id", pa.int64(), nullable=True),
-    pa.field("modified_sequence", pa.string(), nullable=True),
-    pa.field("precursor_charge", pa.int8(), nullable=True),
-    pa.field("is_decoy", pa.bool_(), nullable=True),
+    # The sequence, charge and population a precursor score is written
+    # under (``PRECURSOR_SCORE_TABLE`` requires them): never null from v3
+    # (Codex's second re-review of PR A, F: a null one passed the roll-up
+    # and failed its Parquet write).
+    pa.field("modified_sequence", pa.string(), nullable=False),
+    pa.field("precursor_charge", pa.int8(), nullable=False),
+    pa.field("is_decoy", pa.bool_(), nullable=False),
     pa.field("decoy_set", pa.int16(), nullable=True),
     pa.field("pass", pa.int8(), nullable=False),
     pa.field("role", pa.string(), nullable=False),
@@ -39,7 +43,9 @@ LADDER_EVIDENCE_TABLE: pa.Schema = pa.schema(
         # parameters' mode it was scored with (a fallback where they differ).
         pa.field("mode", pa.string(), nullable=True),
         pa.field("parameter_mode", pa.string(), nullable=True),
-        pa.field("fold", pa.int8(), nullable=True),
+        # The fold the pair was scored in: k (≥ 0) by the parameters held
+        # out of it, -1 pooled (deployment). Never null from v3.
+        pa.field("fold", pa.int8(), nullable=False),
         # E = Σ LLR / ln 10 over the ions in range (0 with none).
         pa.field("evidence", pa.float64(), nullable=False),
         # The ladder's ions, those with a cell (in the scan's acquired range),
@@ -85,10 +91,18 @@ LADDER_EVIDENCE_TABLE: pa.Schema = pa.schema(
         # what a precursor score names its engine by, row by row, so rows of
         # several parameter sets are never relabelled (Codex's review, M4).
         pa.field("parameters", pa.string(), nullable=False),
+        # The version of the feature definition the row's E is of
+        # (``scorer.FEATURE_SET``), row by row: a precursor score reduces
+        # rows of one version only, whatever file they came from (Codex's
+        # second re-review of PR A, A: rows of feature sets 1 and 2 under one
+        # parameters key were reduced as one).
+        pa.field("feature_version", pa.int16(), nullable=False),
     ],
     # v2 (Codex's review of PR A): ``purity_complete``, ``parameters``, and
-    # ``mu_run`` the offset applied (0, not null, under "none").
-    metadata={b"schema_name": b"LadderEvidenceTable", b"schema_version": b"2"},
+    # ``mu_run`` the offset applied (0, not null, under "none"). v3 (its
+    # second re-review, A and F): ``feature_version``; the sequence, charge,
+    # population and fold never null.
+    metadata={b"schema_name": b"LadderEvidenceTable", b"schema_version": b"3"},
 )
 
 #: One row per (query, MS2 scan, ion) with a cell; for the ion-row reducer,
@@ -162,7 +176,8 @@ LADDER_ION_TABLE: pa.Schema = pa.schema(
 #: windows, edges, objective, fallbacks, run offsets and provenance
 #: (``search.ladder.parameters``), and from v2 a digest of the rows, so a
 #: table that lost a group or an array is refused (Codex's re-review of PR
-#: A, #2).
+#: A, #2); from v3 the set's whole key, so one whose description was edited
+#: is refused too (its second re-review, G).
 LADDER_PARAMETER_TABLE: pa.Schema = pa.schema(
     [
         pa.field("mode", pa.string(), nullable=False),
@@ -173,7 +188,7 @@ LADDER_PARAMETER_TABLE: pa.Schema = pa.schema(
         pa.field("index", pa.int32(), nullable=False),
         pa.field("value", pa.float64(), nullable=False),
     ],
-    metadata={b"schema_name": b"LadderParameterTable", b"schema_version": b"2"},
+    metadata={b"schema_name": b"LadderParameterTable", b"schema_version": b"3"},
 )
 
 register_schema("LadderEvidenceTable", LADDER_EVIDENCE_TABLE)

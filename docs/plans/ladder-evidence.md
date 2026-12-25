@@ -920,8 +920,10 @@ otherwise.
   reducer, parity and a given offset; before, only the lookup of a fitted offset checked. A run naming
   its analyzer on some scans only is refused too. The frozen replay is exempt (D1).
 - **D9. A sequence's length and terminal class come from `parse_proforma`** (H2). Before, a regex
-  read them, and `KM[Oxidation|INFO:x/y]PEPTIDEK` lost residues to the slash. Each distinct string is
-  parsed once per process (`evidence.sequence_facts`). The replay keeps the pilot's bracket rule.
+  read them, and `KM[Oxidation|INFO:x/y]PEPTIDEK` lost residues to the slash. `evidence.sequence_facts`
+  caches the last 65,536 distinct strings per process (an LRU: a search of more distinct sequences parses
+  some again; corrected after Codex's second re-review, which counted the misses). The replay keeps the
+  pilot's bracket rule.
 - **D10. MS1 isotopes cover the co-isolation set** (H3). `score_ladder` with its default channels
   compiles as many isotopes as the widest envelope has above the isolation's ε, recompiling only when
   six are too few. A caller's narrower plan is scored as given, and its pairs say so:
@@ -1019,9 +1021,13 @@ otherwise.
   - The torch/NumPy boundary is documented in `model.py`: bins, λ and E's sum in NumPy, for float32
     parity.
 - **Decisions after Codex's re-review of PR A** (2026-12-25; 4 High, 10 Medium, 4 Low, "Request
-  changes"; every finding fixed with a test that fails on c6251b2, in
-  `tests/test_massspec_search_ladder_rereview.py`, beside the changes to existing tests the rules
-  below make).
+  changes"; every finding fixed, with its tests in `tests/test_massspec_search_ladder_rereview.py`
+  beside the changes to existing tests the rules below make). Coverage as Codex's second re-review
+  measured it, not as first claimed: of the 28 new tests, 26 fail on c6251b2 with the old helpers and
+  24 with HEAD's (`T`, `V` copied back); the four that pass there (the fitted-offset selection test,
+  the fixture-winners test, and the two oracle tests for equal points at one m/z and a measured zero
+  supply) are mutation and oracle coverage of behaviour that was right, not defects found. #17's
+  bench was checked by hand; there is no red/green test of it.
 - **D26. Production's chance rate is over the shadow positions the scan acquired** (#4; **for the PI's
   review**: it changes the science).
   - What was wrong: λ came from h out of the pilot's 40 positions however many the scan acquired. A
@@ -1044,9 +1050,14 @@ otherwise.
   positions raised h from 20 to 40, exactly as twenty real ones. The sweep's shadows gained `measured`
   (`ShadowSettings.measured`, in its `describe()` and so the stage key): under it a point whose
   intensity is not finite and above 0 is no hit, its scans compacted once per window group. The ladder's
-  settings set it, and every reducer refuses shadows without it. It applies to parity too: the pilot's
-  upstream had no such points, so its h was always of measured points. The percentile's whole-scan
-  ranking is unchanged (Codex: independent of this).
+  settings set it, and every reducer refuses shadows without it. It applies to parity too. The claim
+  first made here, that the pilot's upstream had no such points, is qualified (Codex's second
+  re-review): the pilot's `pool_dda_frag_ions.py` takes the nearest on the scan's m/z with no intensity
+  predicate, so a zero-intensity point at a shadow position is a hit there and none here (its case 2:
+  parity LLR 4.696328 there, 5.791893 here). The pilot's controls had no such central selection, and
+  whether its raw scans held any such point is unconfirmed. D1's frozen replay is unaffected: it reads
+  the pilot's stored counts. A raw-extraction parity run would need the historical policy back as an
+  explicit setting. The percentile's whole-scan ranking is unchanged (Codex: independent of this).
 - **D28. Held-out folds and pooled deployment are kept apart** (#3; supersedes D17's fold order).
   - What was wrong: D17 tried each candidate in the fold, then for every fold. With a mode's pooled
     parameters (fitted on every fold) and its fallback's held-out ones, scoring fold 1 took the pooled
@@ -1070,7 +1081,7 @@ otherwise.
     been truncated), groups other than those the description's μ map names (a group removed whole had
     been read as its fallback's), and rows whose digest differs (an optional `lam` removed whole had
     passed). The frozen pilot fixture's `parameters.parquet` was rewritten as v2 from the v1 file; its
-    key is unchanged (8227247b…).
+    key is unchanged (8227247b…). Both protections were incomplete (D36, D37).
 - **D30. Rows name their ladder and their acquisition** (#1, #13). `LADDER_ION_TABLE` v3 carries
   `modified_sequence` and `precursor_charge` (two peptides without library ids had given equal
   32-row tables). A reducer's `acquisition_id` is the sweep's own (`SweepSettings.acquisition_id`, the
@@ -1131,6 +1142,86 @@ otherwise.
     partitions (M6, shared with the KL scorer);
   - competition reads MS1 only at the brackets of eligible MS2 scans (M7);
   - a deletion with several parents has a relation per parent (M8, with §2's review).
+- **Decisions after Codex's second re-review of PR A** (2026-12-25; 2 High, 7 Medium, 5 Low, "Request
+  changes"; A–N, with tests in `tests/test_massspec_search_ladder_second_rereview.py`: 42 of its 49
+  fail on 0ee7d96. Of the seven that pass there, two pin H's arithmetic, which was right; replacing the
+  acquired hits with the pilot's count, Codex's surviving mutation, now fails both. One pins M's
+  interval convention, which is unchanged. The other four are the permissions and positive controls
+  around refusals: different folds for different acquisitions, fold −2 refused, a Parquet round trip,
+  and h > n refused.)
+- **D35. One regime per precursor score** (A). `ladder_precursor_scores` dropped the fold before it
+  reduced. So a held-out score and a pooled one under one parameters key were reduced as one, and the
+  pooled 31.14 replaced the held-out 23.56. Two feature definitions under one key were reduced as one
+  too.
+  - `LADDER_EVIDENCE_TABLE` v3 carries `feature_version` on every row, not only in a file's metadata,
+    since a dataset's first schema cannot certify its other fragments. Its sequence, charge, population
+    and fold are never null.
+  - The roll-up groups by key, precursor and regime (fold, feature version), so rows of two regimes
+    survive to the end. There a key holding two is refused, across batches and files. Rows of
+    different acquisitions may be of different folds, because the acquisition is in the key.
+  - Evidence rows without `fold` and `feature_version` (v2 files) are refused, not reduced. Refusing was
+    chosen over putting the fold in the engine's name. A table holding both a held-out and a pooled
+    score of one acquisition is more likely a mistake than a wish, and keeping both remains possible:
+    reduce them apart.
+- **D36. A reducer's parameters are checked against its key before every batch** (B). The snapshot of
+  D29 was held in a frozen dataclass's ordinary dicts. Codex replaced a mode's parameters through
+  `red.context.parameters.params` and E moved from 20.76 to 24.81 under the old key. A protocol-4
+  pickle also made the arrays writable again.
+  - Both reducers now take the key again before each batch and refuse a change. Read-only mappings
+    were not chosen: they do not pickle, and the recheck covers every route, nested dicts and
+    deserialized copies alike.
+  - `LadderParameters.__setstate__` makes the arrays read-only again after unpickling.
+  - The cost is one key per batch: hashing a few thousand values and the description, small beside the
+    batch's sweep.
+- **D37. The parameter table carries its whole key** (G). The rows digest of D29 missed edits to the
+  description: a window changed from 20 to 5 was read as 5, and E moved. Fallbacks or run offsets
+  dropped changed resolution in the same way.
+  - `LADDER_PARAMETER_TABLE` v3 stores `ParameterSet.key()`, and `from_table` refuses a table whose
+    recomputed key differs, or that has none. The specific structural errors stay.
+  - Run offsets must be finite even for runs never scored, and a −0.0 offset is 0.
+  - The pilot fixture was rewritten as v3 from the v2 file, its key unchanged (8227247b…).
+- **D38. Smaller fixes**:
+  - **C:** a window group's measured points are compacted once, and every chunk of its eligible
+    shadows reuses them. Before, each budgeted chunk compacted the whole group again: 10, 20 and 40
+    passes at 200, 400 and 800 scans.
+  - **D:** a purity g requires MS1 matched by `nearest`, the ladder preset's rule. By `all`, six points
+    within tolerance gave purity 1 where 1/6 was right.
+  - **E:** a fold is checked exactly by `parameters.check_fold`: an integer, not a bool and not a
+    float, −1 or 0..127. The check applies in `ParameterSet`, `resolve`, `LadderContext` and the
+    replay's fold column. An acquisition id is an integer within int64 (`ladder_sweep_settings`,
+    `score_ladder`, and the sweep's own, checked by the reducers).
+  - **F:** the roll-up checks every field `PRECURSOR_SCORE_TABLE` requires before it sorts: sequence,
+    charge ≥ 1, pass 1..127, role, acquisition, and fold and feature version.
+  - **J:** a table is read through `to_reader`, so its batches are no longer listed all at once.
+  - **K:** a −0.0 offset is 0 in `LadderContext.mu_run`, `ParityOffset`, `LadderParameters.mu`, run
+    offsets and the stamp's applied offset.
+  - **L:** `chance_rate` takes whole, finite counts of one shape and a finite positive window.
+  - **M:** the interval convention is documented in `evidence`'s module docstring: a shadow position
+    s is hit within [s − 20·s·10⁻⁶, s + 20·s·10⁻⁶] in float64, the sweep's. The E oracle now uses that
+    interval rather than the pilot's ppm predicate, and a test pins a point on the edge as a hit and
+    one 10⁻⁶ Th past it as none.
+  - **N** and D9: the coverage claims and the cache's documentation are corrected above.
+- **D39. E is a ranking statistic until production controls validate its null** (I and the D26
+  science; **a deployment gate, for the PI's review**). Nothing in the model changes here.
+  - **The null's error density.** Production scores a selected null point's error as uniform on ±W.
+    For a Poisson background that is wrong. Conditional on a hit, the nearest null's |e| follows
+    P(|e| ≤ t | hit) = (1 − e^{−rt/W}) / (1 − e^{−r}), with r = κλ. In Codex's simulation (W = 20,
+    κ = 1, h_a = n_a = 20) 31.9 % of selected nulls lay within 2 ppm, against 10 % uniform (31.95 %
+    analytically). A dense null therefore looks too much like signal near zero, and a scalar κ fitted
+    to hit counts cannot correct the shape.
+  - **D26's zero-exposure prior.** p = ½ at n_a = 0 gives q = 1 − 2^{−κW/20}: 50 % at W = 20, κ = 1. Its
+    plug-in transformation is not the posterior expectation (0.75 against 0.625 at κW/20 = 2). Codex
+    refitted κ on 789,910 pilot control ions under the pilot's selection, with exposure reconstructed.
+    D26 improved held-out log loss overall (0.15111 to 0.15094), and more at partial exposure (0.271 to
+    0.257 below 40, 0.737 to 0.658 at exactly 20). But its aggregate prediction at partial exposure
+    moved further from what was observed (8.9 % predicted against 6.8 % observed), and no control had
+    an exposure below 20.
+  - **The gate.** Until the fit (B) shows, on production's selection and on held-out controls, that
+    the selected-error density and the low-exposure rates are calibrated, E is a ranking statistic
+    under a stated approximation, not calibrated evidence. B is to check, by occupancy and by range:
+    reliability plots and log loss, a properly normalized nearest-point null, and an explicit
+    missing-exposure stratum. Codex's list of what B must estimate is with this review. Parity
+    (pilot replay) is unaffected.
 
 ### 3.8 Design for the fit, PR B (2026-12-25)
 
