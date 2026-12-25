@@ -693,6 +693,160 @@ request, since it fits per window.
   - on one real run, rank-1 calls match the prototype's (protostar supplies `percand`) apart from
     listed, intended differences.
 
+### 3.6 Design for the implementation (2026-12-24)
+
+Written before coding, as the process at the end of this plan asks. Three PRs, stacked on §1.5:
+**A**, the scorer (§3.1, §3.3, §3.4); **B**, the fit and its trace (§3.2); **C**, competition
+(§3.5). The prototype was re-read for it (`pool_dda_frag_score.py`, `pool_confident_replicate.py`,
+`pool_dda_frag_ions.py`, `pool_dda_features.py`, `pool_ms2_ms1.py`); where it and the text above
+differ, the prototype's rule is listed under parity and the text's under production.
+
+**Package.** `massspec.search.ladder`:
+- `model.py`: the constants, the ion classes, `LadderParameters` and the per-ion LLR;
+- `evidence.py`: the one feature function, from a batch's cells to per-ion rows;
+- `schemas.py`: `LADDER_EVIDENCE_TABLE`, `LADDER_ION_TABLE` and `LADDER_PARAMETER_TABLE`;
+- `scorer.py`: the reducers and `score_ladder`;
+- `fit.py` (B) and `compete.py` (C).
+
+The arithmetic is torch float64 (invariant 4); the parity path reproduces the prototype's float32
+steps where it has them.
+
+**A. The scorer.**
+- **The sweep a scorer runs.**
+  - `ChannelSettings.for_ladder()`: b and y, no losses, `max_fragment_charge` 2 with
+    `fragment_charge_below_precursor` 1 (charges 1..min(2, max(1, z − 1))), no floor, no exclusion,
+    no top-N, unmodelled abundance.
+  - MS2 matched by `all` at a raw tolerance R (30 ppm by default), shadows on MS2 with
+    `cells="matched"` (the pilot's 40-shift count at ±20 ppm), and the point feature `percentile` at
+    MS2.
+  - Production adds MS1 (`nearest`, isotope channels covering the isolation envelope, widened by
+    `with_ms1_brackets`) for purity, and the window totals.
+  - A run measuring MS2 with several analyzers is refused (`Ledger.one_analyzer`).
+- **The one feature function** (`ion_rows(batch, config)`) turns the batch's MS2 cells into one row
+  per (query, scan, channel) that has a cell, plus the selected candidate where one is selected.
+  - **Production:** the candidate nearest after the offset, |x − μ_run|; ties go to the lower
+    observed m/z, then the lower point index.
+  - **Parity:** the candidate nearest on the raw error |x| (the prototype's `nearest`: ties to the
+    lower m/z); then e = float64(float32(x) − float32(offset)), the prototype's float32 rows and
+    subtraction.
+  - In both, an ion is matched when |e| ≤ W. The row carries x, e, intensity, the percentile, the
+    cell's chance count h and the point id, and is flagged where the point serves two of the query's
+    ions in that scan.
+  - A channel with no cell (outside the scan's acquired range) contributes LLR 0 and is counted as
+    out of range; a cell with no candidate within R is unmatched.
+- **Classes**, as §3.1 and the prototype's `ion_class`: `term·120 + ((t·2 + (z_f − 1))·5 + (clip(z,
+  1, 5) − 1))·6 + pos`.
+  - term is 0 for a C-terminal K/R, 1 for an N-terminal K/R, 2 for neither, read from the unmodified
+    sequence.
+  - t is 1 for y.
+  - pos is 0 for ion 1, 1 for ion 2, else 2 + searchsorted([¼, ½, ¾], n/L) (left, so the quarters are
+    right-closed).
+  - A fragment charge above 2 is refused.
+- **Bins.**
+  - Intensity: `clip(searchsorted(arange(2.5, 7.01, 0.5), log10(max(I, 1))), 0, 10)`.
+  - Percentile: `clip(searchsorted(linspace(0, 1, 11), r, right) − 1, 0, 9)`.
+  - Supply: `searchsorted([4.3, 4.7, 5.0, 5.3, 5.6], g)`, a NaN g in bin 2.
+- **The LLR**, as §3.1 with the prototype's arithmetic:
+  - λ = −log1p(−(h + 0.5)/41)·W/20, q = clip(1 − exp(−κ_c λ), 1e-4, 0.98) and π = clip(sigmoid(a_c +
+    β_g), 1e-3, 0.98);
+  - matched: log(π·N(e; μ, σ_b)·f_R + (1 − π)·q·f_N/(2W)) − log(q·f_N/(2W));
+  - unmatched: log1p(−π);
+  - E = Σ/ln 10.
+  - In parity μ is the mode's μ; in production e is already corrected and μ is 0.
+- **The supply covariate g** (§3.3).
+  - Parity: log10(max(TIC·iit_s, 1)).
+  - Production: log10(purity·TIC·iit_s), where purity is `co_isolation`'s value as used (clipped).
+    It is −inf (bin 0) at purity 0, and falls back to the parity g with `g_source = "scan"` where
+    purity is null.
+  - A `partial` purity is used as it is and flagged on the row.
+- **Eligibility.**
+  - Production: every §1.2-eligible pair.
+  - Parity (`eligibility="header"`): only pairs whose header flag matches at 10 ppm (M0, M+1 or M+2,
+    the charge equal or unknown), as the prototype's `ms2_targeted`. Its FTMS-only rule is the
+    one-analyzer refusal above.
+- **Parameters.** `LadderParameters` per fragmentation mode: a_c (360), β_g (6), κ_c (360), f_R and
+  f_N (10), μ, σ (11), W, the g definition and the objective.
+  - Written long-form to `LADDER_PARAMETER_TABLE`: (mode, fold, parameter, index, value), with
+    metadata for edges, W, R, the objective, the fallback each mode took, the run offsets μ_run, the
+    digests of the training and null sets, and the code version.
+  - A `core.stages` key is taken over all of it.
+  - Scoring looks a scan's mode up in the table. A mode the table lacks is refused unless the table
+    names a fallback mode for it (B writes those). A run's μ_run comes from the table, keyed by the
+    run identity (`engine.run_identity`), or is given; with neither it is 0, with
+    `mu_source = "none"` on every row.
+  - Parity takes an offset function of RT per run (the prototype's grid of medians, `np.interp`,
+    flat beyond the ends) and a fold per pair, supplied with its fixtures.
+- **Outputs.**
+  - `LADDER_EVIDENCE_TABLE`, one row per eligible (query, MS2 scan), a pair with no channel in range
+    included (E = 0):
+    - identity: the query's identity columns as `CANDIDATE_TABLE` has them, with `pass` / `role`;
+    - the scan: `scan`, `rt`, the mode, `fold`;
+    - the score: E, the ions expected, in range, matched (|e| ≤ W), tight (|x| ≤ 10 ppm raw: the
+      ladder score's n_tight) and shared;
+    - the scan's covariates: S, purity (used, unclipped, partial), the header flag and its isotope,
+      g and its bin and source;
+    - the offset: μ_run and `mu_source`.
+  - The ladder score s is not computed at scoring time: p0 is a fit quantity. `n_tight` and
+    `n_in_range` are kept so s can be computed later from any p0 (`ladder_s`).
+  - With `per_ion=True`, `LADDER_ION_TABLE` holds each ion's selected row and its LLR. The ion-row
+    reducer (`LadderIonReducer`) writes every candidate within R and every empty in-range cell,
+    which is what B's fitting sweep reads; it needs `cells="eligible"` shadows.
+  - `ladder_precursor_scores(evidence)` gives `PRECURSOR_SCORE_TABLE` rows: score = max E over the
+    precursor's scans, engine `"ladder-evidence:<parameter key>"`, q-value and PEP null.
+  - `score_ladder(bundle, targets, parameters, …)` compiles, sweeps and stamps the outputs with the
+    feature set, the configuration (parity or production), the sweep and channel settings, the
+    isolation and the parameter key, under a `core.stages` key, as `score_acquisition` does.
+- **Tests.**
+  - The LLR against a direct NumPy transcription of the prototype's `llr` on random rows.
+  - Classes at the quartile boundary (ion 3 of 12).
+  - Selection under both configurations, including the −1 / +7 ppm case and a shared point.
+  - E on a synthetic bundle with a planted ladder and a known point density: exact rows, empty cells
+    included, and E separating the planted ladder from chance.
+  - Identical outputs across layouts and worker counts.
+  - g's S-invariance and its 0.7 / 0.3 case.
+  - Mode lookup, a missing mode refused, a mixed-analyzer run refused.
+
+**B. The fit** (§3.2).
+- Reads the ion rows of a fitting sweep (A's ion-row reducer) as a partitioned `pa.dataset`. It keeps
+  the compact working set the EM iterates over in memory: per candidate, int16 class and bins and
+  float32 or float64 errors, for the training and null pairs only. It is never a concatenation of a
+  run's tables.
+- Training and null pairs are given by the caller as tables of (acquisition_id, query, scan), with a
+  grouping key per acquisition. The fold is `xxh64(group key) & 1`.
+- **Parity** is the prototype's `fit`, line for line:
+  - the chance model from the null ions (κ by bisection, f_N);
+  - 60 EM iterations on matched training ions, with the non-M-step μ;
+  - the hierarchical π (24 classes with β_g, four alternations of 50 bisection steps, +0.5 on the
+    targets; then 120 and 360, each shrunk toward its parent with `prior_k` 100);
+  - the fallbacks (fewer than 500 training pairs: the reference mode's parameters; fewer than 50,000
+    null ions: its κ and f_N).
+- **Production:**
+  - the fixed objective §3.2 states (every candidate within ±R, at most one real per ion, chance
+    uniform on ±R);
+  - the exact M-step (μ weighted by r/σ²);
+  - iteration to a relative-change tolerance under a cap;
+  - μ_run per (run, analyzer) by an E-step with the mode's parameters fixed and an M-step for μ
+    alone over that run's anchor points, each point once;
+  - a minimum number of anchors, below which μ_run is 0 and flagged.
+- **`core.stats.fit_trace`**: `FIT_TRACE_TABLE` (fit, stage, iteration, parameter, index, value,
+  objective, max_rel_change, converged, n_iter, stop_reason), registered and versioned. Every EM
+  iteration and every bisection solve writes rows. `LADDER_PARAMETER_TABLE`'s key covers the trace's.
+- **The ladder score s** for choosing training pairs: `ladder_s(n_tight, n, p0)` (scipy's binom.sf),
+  and p0 from the null set's evidence rows (fallback: off-target pairs below 1,000 null channels, or
+  a given pooled p0).
+
+**C. Competition** (§3.5): a reducer over each spectrum's candidates.
+- Margins:
+  - **identity margin:** best of another identity family;
+  - **localization margin:** best of the same family at other positions;
+  - both under §2's family keys, null with a reason when there is no competitor.
+- **Exactness across partitions:** each partition keeps its top K per spectrum, the best of each of
+  its two best identity families, and its best decoy; a merge by spectrum gives the exact global top
+  K and identity margins.
+- **Localization margins** come from a second, targeted pass.
+- **`LADDER_CANDIDATE_TABLE`**, with ties broken by content id. A losing candidate seeds no proposal
+  unless its identity margin passes a gate.
+
 ## 4. The Counter's joint MS1+MS2 fit
 
 Planned in a new Counter revision plan, to be written, which supersedes the MS2 parts (CR-D3) of
