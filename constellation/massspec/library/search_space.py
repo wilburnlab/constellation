@@ -23,9 +23,10 @@ holds every single-residue deletion of its spans as a hypothesis beside
 the targets (``docs/plans/ladder-evidence.md`` §2): one per run of one
 residue, enumerated with the same rules under its parent span's
 protein-terminal context, recorded in ``PEPTIDE_DELETION_TABLE``
-(parent span, position, run length, residue), dropped where it equals a
-target sequence (I and L made one), and given decoys of its own by the
-same decoy sets. Its family keys are
+(parent span, position, run length, residue), dropped where it is a
+target's molecule (I and L made one, and a global label that changes no
+atom of the chain as its modifications leave it dropped), and given
+decoys of its own by the same decoy sets. Its family keys are
 ``massspec.library.families.peptide_families``.
 
 A molecule appears once, under its content-derived id
@@ -56,7 +57,7 @@ from __future__ import annotations
 import itertools
 import math
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal
@@ -93,6 +94,7 @@ __all__ = [
     "Deletions",
     "Digestion",
     "ModRule",
+    "MODE_REVISIONS",
     "SEARCH_SPACE_LAYOUT",
     "SEARCH_SPACE_METADATA_KEY",
     "SearchSpaceBudgetError",
@@ -105,6 +107,7 @@ __all__ = [
     "parse_label",
     "parse_protein_terminus",
     "rules_from_mapping",
+    "search_space_revisions",
 ]
 
 #: The library metadata key under which a search space records how it was made.
@@ -136,6 +139,39 @@ SEARCH_SPACE_METADATA_KEY = "x.constellation.search_space"
 #: and the key covers the protease and element tables.
 SEARCH_SPACE_LAYOUT = 2
 
+#: Revisions of what a search space made in one mode holds, beside
+#: :data:`SEARCH_SPACE_LAYOUT`: bumped when only spaces made in that mode
+#: change for the same FASTA files and settings, so that those are rebuilt
+#: on ``--resume`` (and warned about when read) while every other space
+#: keeps its key and its bytes. Recorded in the key and in the metadata
+#: only for a space made in the mode (:func:`search_space_revisions`).
+#: Until 2026-12-25 there were none, so a space made by older code in
+#: these modes passed ``--resume`` and kept the defects their fixes removed
+#: (Codex's second review of §2, H4).
+#:
+#: ``deletions`` 1 (2026-12-25, Codex's reviews of §2): decoys of
+#: deletions on decoy proteins, ``PEPTIDE_DELETION_TABLE`` v2, deletions
+#: compared with the targets as molecules (a label a modification leaves
+#: no atom of is no edit).
+#:
+#: ``reverse_protein`` 1 (2026-12-25, Codex's review of §2, H2): a target's
+#: form that a reversed protein also makes is not the decoy protein's.
+MODE_REVISIONS: Mapping[str, int] = {"deletions": 1, "reverse_protein": 1}
+
+
+def search_space_revisions(settings: SearchSpaceSettings | Mapping[str, Any]) -> dict[str, int]:
+    """The :data:`MODE_REVISIONS` of the modes a search space made with
+    ``settings`` (the dataclass, or its :meth:`~SearchSpaceSettings.as_dict`
+    as a space's metadata records it) is made in; empty for none."""
+    if isinstance(settings, SearchSpaceSettings):
+        settings = settings.as_dict()
+    out: dict[str, int] = {}
+    if settings.get("deletions") is not None:
+        out["deletions"] = MODE_REVISIONS["deletions"]
+    if any(isinstance(d, Mapping) and d.get("method") == "reverse-protein" for d in settings.get("decoys") or ()):
+        out["reverse_protein"] = MODE_REVISIONS["reverse_protein"]
+    return out
+
 
 def search_space_key(fasta: Sequence[Path | str], settings: SearchSpaceSettings) -> str:
     """The stage key of a search space built from ``fasta`` with
@@ -159,6 +195,9 @@ def search_space_key(fasta: Sequence[Path | str], settings: SearchSpaceSettings)
     bound = [sorted({t for t, _iso in settings.labels if t in (str(f), Path(f).name)}) for f in fasta]
     if any(bound):
         extra["file_labels"] = bound
+    revisions = search_space_revisions(settings)
+    if revisions:
+        extra["revisions"] = revisions
     return stage_key(
         settings=settings.as_dict(),
         inputs=[file_sha256(Path(f)) for f in fasta],
@@ -196,18 +235,30 @@ def check_search_space_layout(library: Library) -> None:
     ``.dlib``) is not warned about. Until 2026-11-11 the layout was only in
     the resume key, so ``predict-library --from-library`` and
     ``subset_proteins`` took an old space without a word (review of
-    2026-11-10, B8)."""
+    2026-11-10, B8). A space made in a mode with a revision
+    (:data:`MODE_REVISIONS`) that records an older one, or none, is warned
+    about too (Codex's second review of §2, H4)."""
     import warnings
 
     record = library.metadata.get(SEARCH_SPACE_METADATA_KEY)
     if not isinstance(record, Mapping):
         return
     layout = record.get("layout")
-    if isinstance(layout, int) and layout >= SEARCH_SPACE_LAYOUT:
+    settings = record.get("settings")
+    wanted = search_space_revisions(settings) if isinstance(settings, Mapping) else {}
+    held = record.get("revisions") if isinstance(record.get("revisions"), Mapping) else {}
+    stale = sorted(
+        mode for mode, revision in wanted.items() if not (isinstance(held.get(mode), int) and held[mode] >= revision)
+    )
+    if isinstance(layout, int) and layout >= SEARCH_SPACE_LAYOUT and not stale:
         return
-    found = "records no layout" if layout is None else f"has layout {layout!r}"
+    if stale:
+        found = f"was made in {', '.join(stale)} mode by older code (revision {dict(held) or 'none'})"
+    else:
+        found = "records no layout" if layout is None else f"has layout {layout!r}"
     warnings.warn(
-        f"this search space {found}, and the current layout is {SEARCH_SPACE_LAYOUT}: it was made by "
+        f"this search space {found}, and the current layout is {SEARCH_SPACE_LAYOUT} "
+        f"(revisions {wanted or 'none'}): it was made by "
         "older code, and what it holds (decoys, their proteins, provenance) is not what this code "
         "builds; rebuild it with `massspec search-space`",
         UserWarning,
@@ -291,15 +342,18 @@ def deletions_of(sequence: str) -> list[tuple[int, int, str]]:
     """The single-residue deletions of ``sequence``, one per maximal run of
     one residue: (the run's first position, its length, the sequence less
     one of its residues), in position order."""
-    out: list[tuple[int, int, str]] = []
+    return list(_iter_deletions(sequence))
+
+
+def _iter_deletions(sequence: str) -> Iterator[tuple[int, int, str]]:
+    """:func:`deletions_of`, made one at a time."""
     i, n = 0, len(sequence)
     while i < n:
         j = i + 1
         while j < n and sequence[j] == sequence[i]:
             j += 1
-        out.append((i, j - i, sequence[:i] + sequence[i + 1 :]))
+        yield i, j - i, sequence[:i] + sequence[i + 1 :]
         i = j
-    return out
 
 
 @dataclass(frozen=True, slots=True)
@@ -509,6 +563,21 @@ def _check_fixed_rules(rules: Sequence[ModRule]) -> None:
                         )
 
 
+_INT32_MAX = 2**31 - 1
+
+
+def _integer(name: str, value: Any, minimum: int, maximum: int | None) -> int:
+    """``value`` as a Python int, refused unless it is an integer (not a
+    bool, not a float) in [minimum, maximum]."""
+    if isinstance(value, bool) or not isinstance(value, (int, np.integer)):
+        raise TypeError(f"{name} must be an integer, got {value!r}")
+    value = int(value)
+    if value < minimum or (maximum is not None and value > maximum):
+        bound = f"at least {minimum}" + ("" if maximum is None else f" and at most {maximum}")
+        raise ValueError(f"{name} must be {bound}, got {value}")
+    return value
+
+
 @dataclass(frozen=True, slots=True)
 class SearchSpaceSettings:
     """Everything a search space depends on besides its FASTA files."""
@@ -533,8 +602,18 @@ class SearchSpaceSettings:
     deletions: Deletions | None = None
 
     def __post_init__(self) -> None:
-        if not self.charges or any(int(z) < 1 for z in self.charges):
+        # Integers in their columns' range, None only for no budget: charge
+        # 2.9 was read as 2, 2**31 failed in Arrow after the build, and a NaN
+        # budget turned its check off (Codex's second review of §2, M13).
+        charges = tuple(_integer("a charge", z, 1, _INT32_MAX) for z in self.charges)
+        if not charges:
             raise ValueError(f"charges must be positive, got {self.charges}")
+        object.__setattr__(self, "charges", charges)
+        object.__setattr__(self, "max_variable", _integer("max_variable", self.max_variable, 0, None))
+        for name in ("max_peptidoforms", "max_precursors"):
+            value = getattr(self, name)
+            if value is not None:
+                object.__setattr__(self, name, _integer(name, value, 0, None))
         if math.isnan(self.min_mz) or math.isnan(self.max_mz):
             # A NaN bound kept every m/z out, and the space came out empty
             # without a word (Codex's review of §2, L4).
@@ -854,18 +933,25 @@ def build_search_space(
     # Ladder-evidence §2.
     if s.deletions is not None:
         any_il = {il_key(sp.sequence) for _pi, sp in span_rows}
+        # A parent's runs are made one at a time, each planned (and the
+        # budget checked) before the next is made, and cached only once
+        # all of them are: until 2026-12-25 all of a parent's deletion
+        # strings were made first (8,000 of 8,000 residues, 64 MB, before a
+        # budget of 1 was refused; Codex's second review of §2, M11).
         runs_of: dict[str, list[tuple[int, int, str]]] = {}
         too_short = 0
         for si, (pi, sp) in enumerate(span_rows):
             if len(sp.sequence) < s.deletions.min_parent_length:
                 too_short += 1
                 continue
-            runs = runs_of.get(sp.sequence)
-            if runs is None:
-                runs = runs_of[sp.sequence] = deletions_of(sp.sequence)
+            cached = runs_of.get(sp.sequence)
+            runs = cached if cached is not None else _iter_deletions(sp.sequence)
+            made: list[tuple[int, int, str]] | None = [] if cached is None else None
             decoy_span = proteins[pi].is_decoy
             pn, pc_ = sp.n_term == "protein", sp.c_term == "protein"
             for position, run, dseq in runs:
+                if made is not None:
+                    made.append((position, run, dseq))
                 if decoy_span and il_key(dseq) in any_il:
                     continue
                 di = len(del_rows)
@@ -876,6 +962,8 @@ def build_search_space(
                         group = del_groups[(dseq, pn, pc_, state)] = []
                         plan(dseq, pn, pc_)
                     group.append(di)
+            if made is not None:
+                runs_of[sp.sequence] = made
         del runs_of, any_il
         counts["deletions"] = len(del_rows)
         counts["deletion_parents_too_short"] = too_short
@@ -973,15 +1061,25 @@ def build_search_space(
         else:
             from_target_deletion[k] = True
     # A target deletion that is a target's molecule (one form, or I/L twins,
-    # or forms that differ only by a label changing no atom) is dropped, as
-    # the same candidate; compared as peptidoforms, so a label or a terminal
-    # modification that does change the molecule keeps it (Codex's review of
-    # §2, M3 and M4).
-    from constellation.massspec.library.families import observable_key
-
-    target_molecules = {observable_key(keys[k], forms[k].sequence) for k in np.flatnonzero(from_target)}
+    # or forms that differ only by a label changing no atom of the chain as
+    # its modifications leave it) is dropped, as the same candidate; compared
+    # as peptidoforms, so a label or a terminal modification that does
+    # change the molecule keeps it (Codex's review of §2, M3 and M4; the
+    # label's effect from the chain's atoms, its second review, H5). The
+    # targets' molecules are made only when there is a deletion to compare
+    # (L9: with deletions off, every target's key was made again).
     candidates = np.flatnonzero(from_target_deletion & ~from_target)
-    equal = [k for k in candidates if observable_key(keys[k], forms[k].sequence) in target_molecules]
+    equal: list[int] = []
+    if len(candidates):
+        from constellation.massspec.library.families import observable_keys
+
+        targets_k = np.flatnonzero(from_target)
+        target_molecules = set(
+            observable_keys([keys[k] for k in targets_k], [forms[k] for k in targets_k], vocab=vocab)
+        )
+        molecules = observable_keys([keys[k] for k in candidates], [forms[k] for k in candidates], vocab=vocab)
+        equal = [int(k) for k, m in zip(candidates, molecules, strict=True) if m in target_molecules]
+        del target_molecules, molecules
     from_deletion = from_target_deletion & ~from_target
     from_deletion[equal] = False
     if s.deletions is not None:
@@ -1295,6 +1393,7 @@ def build_search_space(
         ID_SCHEME_METADATA_KEY: ID_SCHEME,
         SEARCH_SPACE_METADATA_KEY: {
             "layout": SEARCH_SPACE_LAYOUT,
+            **({"revisions": revisions} if (revisions := search_space_revisions(s)) else {}),
             "settings": s.as_dict(),
             "inputs": inputs,
             "counts": counts,

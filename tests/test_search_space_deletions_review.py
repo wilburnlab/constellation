@@ -268,22 +268,24 @@ def test_a_protein_subset_limits_a_deletion_decoys_parents(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "changes",
+    ("changes", "error"),
     [
-        dict(protein_id=None, start=100),
-        dict(protein_id=None, end=999),
-        dict(start=1),  # a decoy's row with half a span
-        dict(end=9),
-        dict(position=None),
-        dict(parent_sequence="WWWWW", position=0, residue="W", run_length=5),  # not the decoy's parent
+        (dict(protein_id=None, start=100), "names part of a span"),
+        (dict(protein_id=None, end=999), "names part of a span"),
+        (dict(start=1), "names part of a span"),  # a decoy's row with half a span
+        (dict(end=9), "names part of a span"),
+        (dict(position=None), "no position"),
+        (dict(parent_sequence="WWWWW", position=0, residue="W", run_length=5), "is not a deletion of the run"),
     ],
 )
-def test_validation_refuses_an_impossible_decoy_row(tmp_path, changes):
+def test_validation_refuses_an_impossible_decoy_row(tmp_path, changes, error):
+    # Each refused for its own reason (Codex's second review of §2, L10:
+    # dropping the protein could be refused by the projection check alone).
     lib = only_decoy(tmp_path)
     t = lib.peptide_deletions
     rows = t.to_pylist()
     rows[0].update(changes)
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match=error):
         replace(lib, peptide_deletions=pa.Table.from_pylist(rows, schema=t.schema))
 
 
@@ -349,21 +351,22 @@ def test_a_space_over_budget_is_refused_before_its_deletions_are_made(tmp_path, 
         digestion=Digestion(missed_cleavages=0, min_length=5), charges=(2,), min_mz=0, max_mz=1e6, decoys=()
     )
     targets_only = count_search_space([path], base)["peptidoforms_planned"]
-    calls = Counter()
-    real = search_space_module.deletions_of
+    made = Counter()
+    real = search_space_module._iter_deletions
 
     def counting(sequence):
-        calls[sequence] += 1
-        return real(sequence)
+        for deletion in real(sequence):  # counts each deletion made, not each call (second review, L10)
+            made[sequence] += 1
+            yield deletion
 
-    monkeypatch.setattr(search_space_module, "deletions_of", counting)
+    monkeypatch.setattr(search_space_module, "_iter_deletions", counting)
     with pytest.raises(SearchSpaceBudgetError):
         build_search_space([path], replace(base, deletions=Deletions(), max_peptidoforms=targets_only))
-    assert sum(calls.values()) == 1  # refused at the first deletion over budget
-    calls.clear()
+    assert sum(made.values()) == 1  # refused at the first deletion over budget
+    made.clear()
     with pytest.raises(SearchSpaceBudgetError):
         build_search_space([path], replace(base, deletions=Deletions(), max_peptidoforms=targets_only - 1))
-    assert not calls  # the targets alone are over: no deletion is made
+    assert not made  # the targets alone are over: no deletion is made
 
 
 # ── L1: a label bound by a file's name is in the key ───────────────────

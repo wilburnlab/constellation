@@ -425,14 +425,33 @@ def _write_peptidetoprotein(con: Any, library: Library) -> None:
         )
     )
     mapped_peptide_ids = set(library.protein_peptide.column("peptide_id").to_pylist())
-    rows = {
-        (seq_for[k], False, accession_for[p])
-        for p, k in zip(
+    pairs = list(
+        zip(
             library.protein_peptide.column("protein_id").to_pylist(),
             library.protein_peptide.column("peptide_id").to_pylist(),
             strict=True,
         )
-    }
+    )
+    rows = {(seq_for[k], False, accession_for[p]) for p, k in pairs}
+    # The table maps a sequence, not a form: where forms of one sequence come
+    # from different proteins (an acetylated protein N-terminus's deletion
+    # beside an internal span of that sequence), each is read back on the
+    # union of them (Codex's second review of §2, M12).
+    proteins_of: dict[int, set[str]] = {}
+    for p, k in pairs:
+        proteins_of.setdefault(k, set()).add(accession_for[p])
+    forms_of: dict[str, set[frozenset[str]]] = {}
+    for k, accessions in proteins_of.items():
+        forms_of.setdefault(seq_for[k], set()).add(frozenset(accessions))
+    divergent = sorted(seq for seq, sets in forms_of.items() if len(sets) > 1)
+    if divergent:
+        warnings.warn(
+            f"{len(divergent)} sequence(s) have forms from different proteins (e.g. {divergent[0]}); the "
+            "file maps proteins by sequence, so read back each form maps to every protein of its sequence: "
+            "keep the Parquet library for protein inference",
+            UserWarning,
+            stacklevel=3,
+        )
     rows |= {
         (seq, False, f"{UNMAPPED_ACCESSION_PREFIX}{seq}")
         for pid, seq in seq_for.items()

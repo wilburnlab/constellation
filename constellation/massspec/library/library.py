@@ -116,6 +116,7 @@ class Library:
             "protein_peptide",
             cast_to_schema(self.protein_peptide, PROTEIN_PEPTIDE_EDGE),
         )
+        _refuse_old_deletion_table(self.peptide_deletions)
         for name, schema in (
             ("peptide_spans", PEPTIDE_SPAN_TABLE),
             ("span_peptide", SPAN_PEPTIDE_EDGE),
@@ -231,12 +232,22 @@ class Library:
             raise ValueError(
                 "a PEPTIDE_DELETION_TABLE row names part of a span: start and end go together, and with a protein"
             )
-        peptides = self.peptides.select(["peptide_id", "sequence", "is_decoy"])
+        # A peptide a span makes is that span's, never also a deletion: with
+        # both, it was a deletion or not depending on which protein a subset
+        # kept (Codex's second review of §2, M10).
+        if self.span_peptide.num_rows:
+            both = pc.is_in(rows.column("peptide_id"), value_set=self.span_peptide.column("peptide_id").combine_chunks())
+            if pc.any(both).as_py():
+                sample = rows.filter(both).column("peptide_id").unique().slice(0, 3).to_pylist()
+                raise ValueError(f"peptides both made by a span and recorded as deletions: {sample}")
+        peptides = self.peptides.select(["peptide_id", "sequence", "is_decoy", "decoy_of", "decoy_set"])
         proteins = self.proteins.select(["protein_id", "is_decoy"]).rename_columns(["protein_id", "protein_is_decoy"])
+        sources = self.peptides.select(["peptide_id", "sequence"]).rename_columns(["decoy_of", "source_sequence"])
         joined = (
             rows.append_column("spanned", spanned)
             .join(peptides, keys="peptide_id", join_type="left outer")
             .join(proteins, keys="protein_id", join_type="left outer")
+            .join(sources, keys="decoy_of", join_type="left outer")
         )
         peptide_decoy = pc.fill_null(joined.column("is_decoy"), False)
         unspanned = pc.invert(joined.column("spanned"))
@@ -269,16 +280,14 @@ class Library:
                 sample = joined_spans.filter(differ).select(["parent_sequence", "span_sequence"]).slice(0, 3).to_pylist()
                 raise ValueError(f"a deletion's parent_sequence is not its span's sequence: {sample}")
         # The edit itself, once per distinct (parent, run, peptide sequence,
-        # spanned).
-        edits = (
-            joined.select(["parent_sequence", "position", "run_length", "residue", "sequence", "spanned"])
-            .group_by(["parent_sequence", "position", "run_length", "residue", "sequence", "spanned"])
-            .aggregate([])
-        )
-        for parent, position, run, residue, sequence, has_span in zip(
-            *(edits.column(c).to_pylist()
-              for c in ("parent_sequence", "position", "run_length", "residue", "sequence", "spanned")),
-            strict=True,
+        # spanned, source sequence). A decoy's row without a span is its
+        # deletion's: where that deletion is held, the parent less the run's
+        # residue is its sequence exactly, not only a permutation of the
+        # decoy's (M10: a decoy of PPTIDEK could name EPTPIDEK less its E).
+        columns = ["parent_sequence", "position", "run_length", "residue", "sequence", "spanned", "source_sequence"]
+        edits = joined.select(columns).group_by(columns).aggregate([])
+        for parent, position, run, residue, sequence, has_span, source in zip(
+            *(edits.column(c).to_pylist() for c in columns), strict=True
         ):  # fmt: skip
             end = position + run
             less = parent[:position] + parent[position + 1 :] if 0 <= position < len(parent) else None
@@ -290,13 +299,72 @@ class Library:
                 and (end == len(parent) or parent[end] != residue)
                 and sequence is not None
                 and (sequence == less if has_span else sorted(sequence) == sorted(less))
+                and (has_span or source is None or source == less)
             ):
                 raise ValueError(
                     f"a PEPTIDE_DELETION_TABLE row is not a deletion of the run of {residue!r} at {position} "
                     f"(length {run}) of {parent!r} giving {sequence!r}"
-                    + ("" if has_span else " (or a permutation of it, for a decoy)")
+                    + ("" if has_span else " (or a permutation of it, for a decoy, whose deletion it is when held)")
                 )
+        self._validate_decoy_deletion_proteins(joined)
         return rows.filter(has_protein).select(["protein_id", "peptide_id"]).cast(_PAIRS)
+
+    def _validate_decoy_deletion_proteins(self, joined: pa.Table) -> None:
+        """In a search space (whose decoy proteins are named
+        ``DECOY_<accession>``, ``DECOY<n>_<accession>`` for set n), a decoy's
+        deletion row without a span names a decoy protein of the decoy's own
+        set, made from a protein its deletion has a row on, with the same
+        parent and run, wherever that protein and that deletion are held
+        (where either was subset away, there is nothing to compare). Until
+        2026-12-25 a set-0 decoy's row moved to ``DECOY1_B`` or to another
+        target protein's decoy was accepted, and a protein subset then lost
+        the decoy (Codex's second review of §2, M10)."""
+        from constellation.massspec.library.search_space import SEARCH_SPACE_METADATA_KEY
+
+        if SEARCH_SPACE_METADATA_KEY not in self.metadata_extras:
+            return
+        rows = joined.filter(pc.and_(pc.invert(joined.column("spanned")), pc.is_valid(joined.column("protein_id"))))
+        if not rows.num_rows:
+            return
+        accession_of = self.proteins.select(["protein_id", "accession"])
+        rows = rows.join(accession_of, keys="protein_id", join_type="left outer")
+        cols = ["accession", "decoy_set", "decoy_of", "parent_sequence", "position", "run_length", "residue"]
+        distinct = rows.select(cols).group_by(cols).aggregate([])
+        targets = self.proteins.filter(pc.invert(pc.fill_null(self.proteins.column("is_decoy"), False)))
+        targets = targets.select(["accession", "protein_id"]).rename_columns(["source_accession", "source_protein"])
+        key = ["decoy_of", "source_protein", "parent_sequence", "position", "run_length", "residue"]
+        held = self.peptide_deletions.filter(pc.is_valid(self.peptide_deletions.column("start")))
+        held = held.select(["peptide_id", "protein_id", "parent_sequence", "position", "run_length", "residue"])
+        held = held.rename_columns(key).group_by(key).aggregate([])
+        held_peptides = self.peptides.column("peptide_id").combine_chunks()
+        for decoy_set in distinct.column("decoy_set").unique().to_pylist():
+            of_set = distinct.filter(
+                pc.is_null(distinct.column("decoy_set")) if decoy_set is None
+                else pc.equal(distinct.column("decoy_set"), decoy_set)
+            )  # fmt: skip
+            prefix = "DECOY_" if not decoy_set else f"DECOY{decoy_set}_"
+            named = pc.fill_null(pc.starts_with(of_set.column("accession"), prefix), False)
+            if not pc.all(named).as_py():
+                sample = of_set.filter(pc.invert(named)).column("accession").slice(0, 3).to_pylist()
+                raise ValueError(
+                    f"decoys of decoy set {decoy_set} have deletion rows on proteins {sample}, which are not "
+                    f"decoy proteins of their set ({prefix}<accession>)"
+                )
+            of_set = of_set.append_column(
+                "source_accession", pc.utf8_slice_codeunits(of_set.column("accession"), len(prefix))
+            )
+            # Where the source protein and the deletion are held, the row is one of the deletion's.
+            compared = of_set.join(targets, keys="source_accession", join_type="inner").filter(
+                pc.is_in(pc.field("decoy_of"), value_set=held_peptides)
+            )
+            if not compared.num_rows:
+                continue
+            missing = compared.select(key).join(held, keys=key, join_type="left anti")
+            if missing.num_rows:
+                raise ValueError(
+                    "decoys' deletion rows name runs their deletions have no row of on the source protein: "
+                    f"{missing.slice(0, 3).to_pylist()}"
+                )
 
     # ── views ───────────────────────────────────────────────────────
     @property
@@ -556,8 +624,21 @@ def attach_predictions(source: Library, predicted: Library) -> tuple[Library, di
     # source has not (until 2026-12-25 every key of the prediction replaced
     # the source's, so a search space's record described the prediction's
     # own input; Codex's review of §2, L3).
+    # The id scheme and the search-space record describe the source's own
+    # ids and how they were made, so they are the source's whether it has
+    # them or not: a prediction's were taken where the source had none, and
+    # a sequentially numbered source then read as content-keyed (Codex's
+    # second review of §2, M9).
+    from constellation.massspec.library.ids import ID_SCHEME_METADATA_KEY
+    from constellation.massspec.library.search_space import SEARCH_SPACE_METADATA_KEY
+
+    source_owned = {ID_SCHEME_METADATA_KEY, SEARCH_SPACE_METADATA_KEY}
     merged = {
-        **{k: v for k, v in predicted.metadata_extras.items() if k not in source.metadata_extras},
+        **{
+            k: v
+            for k, v in predicted.metadata_extras.items()
+            if k not in source.metadata_extras and k not in source_owned
+        },
         **source.metadata_extras,
         **{k: v for k, v in predicted.metadata_extras.items() if k.startswith(_PREDICTION_METADATA_PREFIX)},
     }
@@ -571,6 +652,31 @@ _PREDICTION_METADATA_PREFIX = "x.massspec.prediction."
 # ──────────────────────────────────────────────────────────────────────
 # Validation helpers
 # ──────────────────────────────────────────────────────────────────────
+
+
+def _refuse_old_deletion_table(table: pa.Table) -> None:
+    """Refuse a deletion table that says it is an older version than
+    ``PEPTIDE_DELETION_TABLE``'s. Version 1 (2026-12-24 to 25, never on
+    main) gave a decoy of a deletion no protein and ``run_length`` int16:
+    cast to version 2 it read as version 2 without the decoy proteins that
+    keep such a decoy through ``subset_proteins`` (Codex's second review of
+    §2, H4). A table that names no version (made in memory) is cast."""
+    from constellation.massspec.library.schemas import PEPTIDE_DELETION_SCHEMA_VERSION
+
+    meta = table.schema.metadata or {}
+    if meta.get(b"schema_name") != b"PeptideDeletionTable" or b"schema_version" not in meta:
+        return
+    try:
+        version = int(meta[b"schema_version"])
+    except ValueError:
+        version = -1
+    if version != PEPTIDE_DELETION_SCHEMA_VERSION:
+        raise ValueError(
+            f"this library's PEPTIDE_DELETION_TABLE is version {meta[b'schema_version'].decode(errors='replace')}, "
+            f"and this code reads version {PEPTIDE_DELETION_SCHEMA_VERSION}: it was made by other code, and "
+            "what it holds (the decoy proteins of deletion decoys) is not what this code builds; rebuild it "
+            "with `massspec search-space`"
+        )
 
 
 def _check_unique(table: pa.Table, column: str) -> None:
