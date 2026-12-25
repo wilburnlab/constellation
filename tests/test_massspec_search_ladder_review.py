@@ -393,7 +393,7 @@ def test_production_refuses_a_mean_and_a_non_finite_llr():
     with pytest.raises(ValueError, match="centred at 0"):
         ion_llr(p, error=np.array([1.0]), mu=5.0, **one)
     with pytest.raises(ValueError, match="not finite"):
-        ion_llr(p, error=np.array([np.nan]), **one)
+        ion_llr(p, error=np.array([np.nan]), exposed=np.array([40]), **one)
 
 
 # ── M1: fallbacks per fold, unknown modes ───────────────────────────────
@@ -406,7 +406,7 @@ def test_a_mode_borrows_its_fallback_in_the_fold_it_lacks():
     assert ps.resolve("X", 0) == ("X", p)
     assert ps.resolve("X", 1) == ("DDA/28", q)
     every = ParameterSet({("DDA/28", ALL_FOLDS): q}, fallbacks={"*": "DDA/28"})
-    assert every.resolve(None, 0) == ("DDA/28", q)
+    assert every.resolve(None, ALL_FOLDS) == ("DDA/28", q)
 
 
 def test_the_replay_scores_pairs_of_no_mode_by_the_wildcard():
@@ -546,13 +546,13 @@ def test_each_chunk_is_scored_on_a_plan_of_its_own(run, monkeypatch):
 
     bundle, scans, pmz = run
     seen = []
-    real = scorer.ladder_cells
+    real = scorer._ladder_cells
 
     def spy(batch, ctx, **kw):
         seen.append(batch.plan.n_queries)
         return real(batch, ctx, **kw)
 
-    monkeypatch.setattr(scorer, "ladder_cells", spy)
+    monkeypatch.setattr(scorer, "_ladder_cells", spy)
     from constellation.massspec.sweep import ChannelSettings, compile_queries
     from constellation.massspec.sweep.engine import sweep
 
@@ -607,7 +607,8 @@ def test_pinned_replay_cases_at_the_edges():
 
     rng = np.random.default_rng(35)
     p = _random_params(rng, objective="parity", mu=0.0)
-    ps = ParameterSet({("DDA/28", ALL_FOLDS): p}, fallbacks={"*": "DDA/28"})
+    # Held-out folds score with their own parameters only (D28).
+    ps = ParameterSet({("DDA/28", 0): p, ("DDA/28", 1): p}, fallbacks={"*": "DDA/28"})
     W = p.window_ppm
     seq = "PEPTIDEK"
     pairs = pa.table({"run": ["r", "r", "r"], "pair": [0, 1, 2], "modified_sequence": [seq] * 3, "L": [8, 8, 8],
@@ -616,20 +617,27 @@ def test_pinned_replay_cases_at_the_edges():
                       "win_hi": pa.array([1500.0, 1500.0, 1500.0], pa.float32()),
                       "mode": ["DDA/28", "DDA/28", "DDA/30"], "fold": [0, 1, 0]})  # fmt: skip
     # pair 0: |e| = W exactly (matched), and an infinite error (a miss);
-    # pair 1: a NaN lower window bound (never outside); pair 2: its mode borrowed.
+    # pair 1: a NaN lower window bound (never outside); pair 2: its mode
+    # borrowed, and an intensity whose float32 log10 is 4.0 exactly (σ's bin
+    # 3) where float64's is past it (bin 4), under unequal σ: widening the
+    # replay's intensity is caught (Codex's re-review, #16).
+    from constellation.massspec.search.ladder.model import intensity_bins
+
+    inten = np.array([1e4, 1e4, 2e4, 10000.001], np.float32)
+    assert intensity_bins(inten[3:]).tolist() == [3] and intensity_bins(inten[3:].astype(np.float64)).tolist() == [4]
+    assert p.sigma[3] != p.sigma[4]
     err = np.array([W, np.inf, 3.0, -4.0], np.float32)
     ions = pa.table({"run": ["r"] * 4, "pair": [0, 0, 1, 2], "ion_type": [4, 4, 1, 4], "ion_number": [3, 4, 2, 5],
                      "frag_z": [1, 1, 1, 1], "mz": pa.array([400.0, 500.0, 120.0, 600.0], pa.float32()),
-                     "err": pa.array(err), "inten": pa.array([1e4, 1e4, 2e4, 3e4], pa.float32()),
+                     "err": pa.array(err), "inten": pa.array(inten, pa.float32()),
                      "pct": pa.array([0.5, 0.6, 0.7, 0.8], pa.float32()), "shift_hits": [2, 3, 4, 5],
                      "offset": pa.array([0.0] * 4, pa.float32())})  # fmt: skip
     got = replay_pilot(pairs, ions, ps)
     cls = _proto_class([seq] * 4, np.full(4, 8), np.full(4, 2), np.array([4, 4, 1, 4]), np.array([3, 4, 2, 5]),
                        np.ones(4, np.int64))  # fmt: skip
     gb = np.full(4, np.searchsorted(np.array([4.3, 4.7, 5.0, 5.3, 5.6]), np.log10(5e4)))  # frozen edges
-    llr = _proto_llr(np.array([1e4, 1e4, 2e4, 3e4], np.float32), np.array([0.5, 0.6, 0.7, 0.8], np.float32),
+    llr = _proto_llr(inten, np.array([0.5, 0.6, 0.7, 0.8], np.float32),
                      np.array([2, 3, 4, 5]), err.astype(np.float64), cls, gb, W, _proto_params(p))  # fmt: skip
     want = np.array([llr[0] + llr[1], llr[2], llr[3]]) / np.log(10)
     np.testing.assert_allclose(got, want, rtol=0, atol=1e-12)
     assert llr[0] > np.log1p(-0.98)  # |e| = W is a match, not a miss
-

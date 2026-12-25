@@ -52,7 +52,9 @@ is an error.
 **Stage 2, selection and chance** (per training fold). With the offsets
 frozen, every cell selects its nearest candidate after the offset and tests
 |e| ≤ W, as production scoring does, once. Null cells give κ (Σ q = hits,
-per class with at least ``min_kappa_cells`` cells, +0.5, else one κ) and
+per class with at least ``min_kappa_cells`` cells, +0.5, else one κ; each
+cell's chance rate production's, from the hits among the shadow positions
+its scan acquired, ``shadow_exposed_hits`` of ``shadow_exposed``: D26) and
 f_N (their hits' percentiles). The chance model a fit uses is resolved
 before its EM: its own with ``min_null_cells`` null cells; else the
 reference mode's (same training fold); else its own if it has any null hit;
@@ -118,17 +120,33 @@ from constellation.massspec.search.ladder.model import (
     N_PCT,
     N_SHIFTS,
     PCT_EDGES,
+    Q_CLIP,
     LadderParameters,
     chance_rate,
     intensity_bins,
     percentile_bins,
 )
 from constellation.massspec.search.ladder.parameters import ParameterSet
+from constellation.massspec.search.ladder.scorer import FEATURE_SET
 
 __all__ = ["FitSettings", "LadderFit", "fold_of", "fit_ladder", "fit_offsets", "ladder_p0", "run_fold"]
 
 _NI = INT_EDGES.size + 1
 _NH = N_SHIFTS + 1
+#: Chance codes: a cell's (hits h, exposed positions n), 0 ≤ h ≤ n ≤ 40, as
+#: n(n + 1)/2 + h (D26; §3.9 F25): 861 codes.
+_NC = _NH * (_NH + 1) // 2
+
+
+def _chance_code(h: np.ndarray, n: np.ndarray) -> np.ndarray:
+    return n * (n + 1) // 2 + h
+
+
+def _code_rates(window_ppm: float) -> np.ndarray:
+    """Production's chance rate λ of every chance code (D26)."""
+    n = np.repeat(np.arange(_NH), np.arange(1, _NH + 1))
+    h = np.arange(_NC) - n * (n + 1) // 2
+    return chance_rate(h, float(window_ppm), n)
 _SIG_BOUNDS = (0.25, 15.0)
 _LOG_KAPPA = (-6.0, 6.0)
 _WIDTH = np.diff(PCT_EDGES)
@@ -229,11 +247,11 @@ class _Problems:
 # ── inputs ─────────────────────────────────────────────────────────────
 
 _IN_COLS = ["acquisition_id", "query", "target_id", "scan", "mode", "channel", "ion_class", "g_bin", "point_index",
-            "error_raw", "intensity", "percentile", "chance_count"]  # fmt: skip
+            "error_raw", "intensity", "percentile", "shadow_exposed", "shadow_exposed_hits"]  # fmt: skip
 #: Columns every row must have (an empty cell has no point, error, intensity or percentile).
 _NOT_NULL = ("acquisition_id", "query", "target_id", "scan", "mode", "channel", "ion_class", "g_bin")
 _INTEGER = ("acquisition_id", "query", "target_id", "scan", "channel", "ion_class", "g_bin", "point_index",
-            "chance_count")  # fmt: skip
+            "shadow_exposed", "shadow_exposed_hits")  # fmt: skip
 #: The marker a fit's working directory carries: discovery never reads below it.
 _MARKER = ".constellation-ladder-work"
 
@@ -278,15 +296,19 @@ _STAMP_FIELDS = (("raw_ppm", ()), ("window_ppm", ("context",)), ("g", ("context"
 
 def _stamps(sources: list[Path], s: FitSettings, unverified: bool) -> tuple[list[str], int]:
     """The ladder stamps of the inputs (their keys), each complete and
-    checked against the settings; and the count of unstamped files, which
-    only ``unverified`` admits."""
+    checked against the settings and the feature set the fit models (D26's
+    chance rate is version 2's: rows of another version mean another
+    quantity under the same column names); and the count of unstamped
+    files, which only ``unverified`` admits."""
     keys: set[str] = set()
     unstamped = 0
     for src in sources:
         schema = pq.read_schema(src)
         missing = set(_IN_COLS) - set(schema.names)
         if missing:
-            hint = " (LADDER_ION_TABLE v1 rows have no mode: extract them again)" if "mode" in missing else ""
+            hint = (" (LADDER_ION_TABLE v1 rows have no mode: extract them again)" if "mode" in missing else
+                    " (LADDER_ION_TABLE rows before v3 have no shadow exposure, which production's chance rate is "
+                    "over (D26): extract them again)" if missing & {"shadow_exposed", "shadow_exposed_hits"} else "")  # fmt: skip
             raise ValueError(f"{src}: ion rows without {sorted(missing)}{hint}")
         for name in _INTEGER:
             if not pa.types.is_integer(schema.field(name).type):
@@ -316,6 +338,11 @@ def _stamps(sources: list[Path], s: FitSettings, unverified: bool) -> tuple[list
             if not same:
                 label = "supply" if name == "g" else name
                 raise ValueError(f"{src} was extracted with {label} = {v!r}; the fit asks {want!r}")
+        raw_fs = schema.metadata.get(b"x.massspec.feature_set")
+        fs = json.loads(raw_fs) if raw_fs is not None else rec.get("feature_set")
+        if fs != FEATURE_SET:
+            raise ValueError(f"{src} holds ion rows of feature set {fs!r}; the fit models {FEATURE_SET!r} (its chance "
+                             "rate is over the positions each scan acquired, D26): extract the rows again")  # fmt: skip
         keys.add(schema.metadata[_STAMP_KEY].decode())
     return sorted(keys), unstamped
 
@@ -504,17 +531,19 @@ def _project(sources, member: pa.Table, runs: _Runs, s: FitSettings, work: Path,
         # One run's rows as NumPy columns; the Arrow pieces are dropped as
         # they are read.
         cols: dict[str, list] = {k: [] for k in ("query", "scan", "channel", "point_index", "has", "_role",
-                                                 "ion_class", "g_bin", "chance_count", "mode", "error_raw",
+                                                 "ion_class", "g_bin", "shadow_exposed", "shadow_exposed_hits",
+                                                 "mode", "error_raw",
                                                  "intensity", "percentile")}  # fmt: skip
         for path in sorted(d.glob("*.parquet")):
             t = pq.read_table(path)
-            if t.column("chance_count").null_count:
-                raise ValueError("a cell has no chance count: fit from a sweep with MS2 shadows on every cell "
+            if t.column("shadow_exposed").null_count or t.column("shadow_exposed_hits").null_count:
+                raise ValueError("a cell has no shadow exposure: fit from a sweep with MS2 shadows on every cell "
                                  "(cells='eligible')")  # fmt: skip
             cols["has"].append(~t.column("point_index").is_null().to_numpy(zero_copy_only=False))
             cols["point_index"].append(pc.fill_null(t.column("point_index"), -1).to_numpy().astype(np.int64))
             cols["mode"].append(pc.index_in(t.column("mode"), value_set=mode_names).to_numpy().astype(np.int64))
-            for k in ("query", "scan", "channel", "_role", "ion_class", "g_bin", "chance_count"):
+            for k in ("query", "scan", "channel", "_role", "ion_class", "g_bin", "shadow_exposed",
+                      "shadow_exposed_hits"):
                 cols[k].append(t.column(k).to_numpy().astype(np.int64))
             for k in ("error_raw", "intensity", "percentile"):
                 cols[k].append(t.column(k).to_numpy(zero_copy_only=False).astype(np.float64))
@@ -540,12 +569,16 @@ def _project(sources, member: pa.Table, runs: _Runs, s: FitSettings, work: Path,
         if (n_rows[cell[~has]] > 1).any():
             raise ValueError(f"acquisition {acq}: a cell has both an empty row and candidates")
         role = col["_role"].astype(np.int8)
-        cls, gb, h, mode = col["ion_class"], col["g_bin"], col["chance_count"], col["mode"]
-        for name, v, hi in (("ion_class", cls, N_CLASSES), ("g_bin", gb, n_g), ("chance_count", h, _NH)):
+        cls, gb, mode = col["ion_class"], col["g_bin"], col["mode"]
+        h, n = col["shadow_exposed_hits"], col["shadow_exposed"]
+        for name, v, hi in (("ion_class", cls, N_CLASSES), ("g_bin", gb, n_g), ("shadow_exposed", n, _NH)):
             if ((v < 0) | (v >= hi)).any():
                 raise ValueError(f"acquisition {acq}: {name} outside [0, {hi})"
                                  + (" (a purity g_bin under supply 'scan'?)" if name == "g_bin" else ""))  # fmt: skip
-        for name, v in (("class", cls), ("supply bin", gb), ("chance count", h), ("mode", mode)):
+        if ((h < 0) | (h > n)).any():
+            raise ValueError(f"acquisition {acq}: shadow_exposed_hits outside [0, shadow_exposed]")
+        for name, v in (("class", cls), ("supply bin", gb), ("shadow exposure", n), ("shadow hits", h),
+                        ("mode", mode)):  # fmt: skip
             if (same_cell[1:] & (v[1:] != v[:-1])).any():
                 raise ValueError(f"acquisition {acq}: the rows of one cell disagree on its {name}")
         x, inten, pct = col["error_raw"], col["intensity"], col["percentile"]
@@ -587,7 +620,7 @@ def _project(sources, member: pa.Table, runs: _Runs, s: FitSettings, work: Path,
             "ib": pa.array(ib.astype(np.int8)),
             "pb": pa.array(pb.astype(np.int8)),
             "x": pa.array(np.where(has, x, 0.0)),
-            "h": pa.array(h.astype(np.int16)),
+            "h": pa.array(_chance_code(h, n).astype(np.int16)),  # the chance code
             "has": pa.array(has),
             "shared": pa.array(shared),
         })  # fmt: skip
@@ -626,7 +659,8 @@ def _dirichlet_prior(f_real: np.ndarray) -> np.ndarray:
 
 
 def _qprob(rate, kappa):
-    return np.clip(1 - np.exp(-kappa * rate), 1e-4, 0.98)
+    """The scorer's q, clipped as ``model.q_prob`` clips it."""
+    return np.clip(1 - np.exp(-kappa * rate), *Q_CLIP)
 
 
 def _offset_start(x: np.ndarray, s: FitSettings) -> float:
@@ -885,11 +919,12 @@ def _selected(w, mu: float):
 
 @dataclass
 class _Selection:
-    h_counts: np.ndarray  # [fit, class, h]: null cells
+    h_counts: np.ndarray  # [fit, class, chance code]: null cells
     hits: np.ndarray  # [fit, class]: null hits
     null_pct: np.ndarray  # [fit, N_PCT]: null hits' percentiles
     n_null: np.ndarray  # [fit]
-    miss: np.ndarray  # [fit, class, g, h]: training misses
+    miss_g: np.ndarray  # [fit, class, g]: training misses
+    miss_h: np.ndarray  # [fit, class, chance code]: training misses
     exposure: np.ndarray  # [fit, class, g]: training cells
     hit_parts: list[tuple[Path, np.ndarray]]  # each run's training hits and the fits they hold
 
@@ -897,8 +932,12 @@ class _Selection:
 def _select(data: _Data, cal: _Calibration, weak: np.ndarray, s: FitSettings, n_g: int, work: Path) -> _Selection:
     W = float(s.window_ppm)
     n_fit = data.n_fit
-    sel = _Selection(h_counts=np.zeros((n_fit, N_CLASSES, _NH)), hits=np.zeros((n_fit, N_CLASSES)),
-                     null_pct=np.zeros((n_fit, N_PCT)), n_null=np.zeros(n_fit), miss=np.zeros((n_fit, N_CLASSES, n_g, _NH)),
+    # The misses as two margins, not [fit, class, g, code]: the objective
+    # reads only Σ_code (for π) and Σ_g (for q). Per fit 360 × 861 × 8 B =
+    # 2.5 MB each for h_counts and miss_h (F25).
+    sel = _Selection(h_counts=np.zeros((n_fit, N_CLASSES, _NC)), hits=np.zeros((n_fit, N_CLASSES)),
+                     null_pct=np.zeros((n_fit, N_PCT)), n_null=np.zeros(n_fit),
+                     miss_g=np.zeros((n_fit, N_CLASSES, n_g)), miss_h=np.zeros((n_fit, N_CLASSES, _NC)),
                      exposure=np.zeros((n_fit, N_CLASSES, n_g)), hit_parts=[])  # fmt: skip
     (work / "hits").mkdir(parents=True, exist_ok=True)
     for r, part in enumerate(data.parts):
@@ -915,7 +954,8 @@ def _select(data: _Data, cal: _Calibration, weak: np.ndarray, s: FitSettings, n_
         tr = role == 0
         sel.exposure += _acc(sel.exposure.shape, (f[tr], cls[tr], gb[tr]))
         m = tr & ~hit
-        sel.miss += _acc(sel.miss.shape, (f[m], cls[m], gb[m], h[m]))
+        sel.miss_g += _acc(sel.miss_g.shape, (f[m], cls[m], gb[m]))
+        sel.miss_h += _acc(sel.miss_h.shape, (f[m], cls[m], h[m]))
         th = tr & hit
         if th.any():
             path = work / "hits" / f"run-{r:06d}.parquet"
@@ -925,7 +965,7 @@ def _select(data: _Data, cal: _Calibration, weak: np.ndarray, s: FitSettings, n_
 
 
 def _kappa_solve(counts_h: np.ndarray, hits: float, rate: np.ndarray) -> tuple[float, float, float]:
-    """log κ in [−6, 6] making Σ_h counts·q(h) = hits (60 bisections); its
+    """log κ in [−6, 6] making Σ_code counts·q(code) = hits (60 bisections); its
     residual and final bracket width."""
     lo, hi = _LOG_KAPPA
     for _ in range(60):
@@ -944,32 +984,73 @@ class _Chance:
     f_null: np.ndarray  # [fit, 10], resolved
     source: np.ndarray  # [fit]: the fit whose chance model it uses, −1 none
     notes: dict
+    diagnostics: dict = field(default_factory=dict)  # fit → its own κ solve's record
+
+
+#: How the fit's κ is made, recorded with every fit (Codex's second
+#: re-review of PR A, "Fit requirements" 3–4; plan §3.9 F25).
+_CHANCE_MODEL = {
+    "null_cells": "every acquired null cell once (empty cells and misses included), its nearest measured point "
+                  "after the run's offset, a hit within ±W",
+    "rate": "D26: -log1p(-(h_a + 1/2)/(n_a + 1)) * W/20, h_a shadow_exposed_hits of n_a shadow_exposed",
+    "prior": "Jeffreys Beta(1/2, 1/2) on a position's occupancy; n_a = 0 gives 1/2",
+    "kappa": "moment calibration sum q_i(kappa) = sum hits_i (+1/2 in a class of its own), 60 bisections on "
+             "log kappa in [-6, 6]",
+    "q_clip": list(Q_CLIP),
+    "deployment_gates": ["low exposure (n_a < 40, n_a = 0) against held-out null cells",
+                         "the selected-error density against production controls"],
+}  # fmt: skip
 
 
 def _chance(sel: _Selection, data: _Data, ref: int | None, s: FitSettings, trace: FitTrace, names: list[str],
             problems: _Problems) -> _Chance:  # fmt: skip
     """Each fit's own κ and f_N where its null cells have a hit, then the
     chance model each fit's EM uses (module docstring)."""
-    rate = chance_rate(np.arange(_NH), float(s.window_ppm))
+    rate = _code_rates(float(s.window_ppm))
     n_fit = data.n_fit
     kappa = np.zeros((n_fit, N_CLASSES))
     f_null = np.zeros((n_fit, N_PCT))
     supported = (sel.n_null > 0) & (sel.hits.sum(1) > 0)
+    n_of_code = np.repeat(np.arange(_NH), np.arange(1, _NH + 1))
+    diagnostics: dict[int, dict] = {}
+
+    def pinned(lk, br):  # the target was out of reach: κ saturated at a bracket end
+        return min(lk - _LOG_KAPPA[0], _LOG_KAPPA[1] - lk) <= br
+
     for fi in np.flatnonzero(supported):
         lk, res, br = _kappa_solve(sel.h_counts[fi].sum(0), sel.hits[fi].sum(), rate)
         trace.solve("chance", names[fi], 0, "log_kappa", lk, residual=res, bracket=br, lower=_LOG_KAPPA[0],
                     upper=_LOG_KAPPA[1])  # fmt: skip
-        if min(lk - _LOG_KAPPA[0], _LOG_KAPPA[1] - lk) <= br:
+        if pinned(lk, br):
             problems(f"{names[fi]}: the global κ is pinned at a bracket end (log κ = {lk:.3f})")
         kappa[fi] = math.exp(lk)
+        own, own_pinned = [], []
         for c in range(N_CLASSES):
             if sel.h_counts[fi, c].sum() >= s.min_kappa_cells:
                 lk_c, res_c, br_c = _kappa_solve(sel.h_counts[fi, c], sel.hits[fi, c] + 0.5, rate)
                 kappa[fi, c] = math.exp(lk_c)
+                own.append(c)
+                if pinned(lk_c, br_c):
+                    own_pinned.append(c)
                 trace.solve("chance", names[fi], 0, f"log_kappa[{c}]", lk_c, residual=res_c, bracket=br_c,
                             lower=_LOG_KAPPA[0], upper=_LOG_KAPPA[1])  # fmt: skip
         f_null[fi] = _dirichlet_density(sel.null_pct[fi])
         trace.record("chance", names[fi], 0, kappa=kappa[fi], n_null=sel.n_null[fi], hits=sel.hits[fi].sum())
+        # What a reader needs to judge this κ (Codex's second re-review of
+        # PR A, "Fit requirements" 3–4): the solves out of reach, the null
+        # cells whose q sits at a clip bound, and how many null cells had
+        # little or no exposure, where D26's ½ prior carries the rate.
+        q = _qprob(rate[None, :], kappa[fi][:, None])  # [class, code]
+        cells = sel.h_counts[fi]
+        by_n = np.bincount(n_of_code, cells.sum(0), _NH)
+        diagnostics[int(fi)] = {
+            "null_cells": int(sel.n_null[fi]), "null_hits": int(sel.hits[fi].sum()),
+            "global_log_kappa": float(lk), "global_residual": float(res), "global_pinned": bool(pinned(lk, br)),
+            "classes_own": len(own), "classes_global": N_CLASSES - len(own), "classes_pinned": own_pinned,
+            "q_clipped_low": int(cells[q <= Q_CLIP[0]].sum()), "q_clipped_high": int(cells[q >= Q_CLIP[1]].sum()),
+            "exposure_0": int(by_n[0]), "exposure_below_20": int(by_n[:20].sum()),
+            "exposure_below_40": int(by_n[:_NH - 1].sum()),
+        }  # fmt: skip
     source = np.full(n_fit, -1)
     notes = {}
     for fi in range(n_fit):
@@ -986,7 +1067,7 @@ def _chance(sel: _Selection, data: _Data, ref: int | None, s: FitSettings, trace
         else:
             notes[fi] = f"no null hit in {int(sel.n_null[fi])} null cells and no reference chance model"
     use = np.maximum(source, 0)
-    return _Chance(kappa=kappa[use], f_null=f_null[use], source=source, notes=notes)
+    return _Chance(kappa=kappa[use], f_null=f_null[use], source=source, notes=notes, diagnostics=diagnostics)
 
 
 # ── stage 3: the selected-channel model ───────────────────────────────
@@ -1019,10 +1100,10 @@ def _evaluate(theta: _Theta, sel: _Selection, chance: _Chance, active: np.ndarra
     cells + the f_R prior) and the E-step's statistics, at ``theta``."""
     W = float(s.window_ppm)
     n_fit = theta.a.shape[0]
-    rate = chance_rate(np.arange(_NH), W)
+    rate = _code_rates(W)
     pi_cg = _pi(theta)
-    q_ch = _qprob(rate[None, None, :], chance.kappa[:, :, None])  # [fit, class, h]
-    obj = (sel.miss.sum(-1) * np.log1p(-pi_cg)).sum((1, 2)) + (sel.miss.sum(2) * np.log1p(-q_ch)).sum((1, 2))
+    q_ch = _qprob(rate[None, None, :], chance.kappa[:, :, None])  # [fit, class, chance code]
+    obj = (sel.miss_g * np.log1p(-pi_cg)).sum((1, 2)) + (sel.miss_h * np.log1p(-q_ch)).sum((1, 2))
     obj = obj + _dirichlet_prior(theta.f_real)
     st = {"r_cg": np.zeros((n_fit, N_CLASSES, n_g)), "s0": np.zeros((n_fit, _NI)), "s2": np.zeros((n_fit, _NI)),
           "r_pct": np.zeros((n_fit, N_PCT))}  # fmt: skip
@@ -1476,6 +1557,7 @@ def fit_ladder(ions, pairs: pa.Table, runs: pa.Table, *, settings: FitSettings |
                 objective="production", lam=cal.lam[u], note=note,
                 extra={"trained_on_fold": t, "fitted_as": modes[u // 2],
                        "chance_from": modes[int(chance.source[u]) // 2],
+                       "chance": chance.diagnostics.get(int(chance.source[u])),
                        "n_train_pairs": int(data.n_pairs[u]), "n_train_cells": float(sel.exposure[u].sum()),
                        "n_null_cells": float(sel.n_null[u]), "converged": bool(info[u]["converged"]),
                        "iterations": int(info[u]["iterations"]), "objective": info[u]["objective"],
@@ -1498,6 +1580,9 @@ def fit_ladder(ions, pairs: pa.Table, runs: pa.Table, *, settings: FitSettings |
             "trace": trace_key(table),
             "membership": _membership_digest(member),
             "ion_rows": {"stamps": stamp_keys, "unstamped": bool(unstamped), "unverified": bool(unverified)},
+            "feature_set": FEATURE_SET,
+            "chance_model": _CHANCE_MODEL | {"class_plus_half_min_cells": int(s.min_kappa_cells),
+                                             "borrow_below_null_cells": int(s.min_null_cells)},
             "fold_rule": f"xxh64('{s.namespace}:<group>', seed 0) & 1; parameters of fold k trained on the other",
             "folds": {str(int(a)): int(f) for a, f in zip(rs.acq, rs.fold, strict=True)},
             "groups": {str(int(a)): str(g) for a, g in zip(rs.acq, rs.group, strict=True)},

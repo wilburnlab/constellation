@@ -75,6 +75,7 @@ __all__ = [
     "shadow_cells",
     "positions",
     "exposure",
+    "measured_points",
     "MAX_CAP",
 ]
 
@@ -113,12 +114,24 @@ class ShadowSettings:
     #: table stores a count as (a larger count was stored negative on disk
     #: and whole in memory, until Codex's second review of §1.5).
     cap: int = 40
+    #: Only a point of measured intensity (finite and above 0) is a hit:
+    #: what the ladder scorer takes as a candidate, so its chance rate is of
+    #: the event it scores (Codex's re-review of the ladder scorer, #5: 20
+    #: zero-intensity points at empty positions counted as 20 hits).
+    measured: bool = False
 
     def __post_init__(self) -> None:
         if self.count not in ("positions", "points"):
             raise ValueError(f"shadow count must be 'positions' or 'points', got {self.count!r}")
         if self.cells not in ("matched", "eligible"):
             raise ValueError(f"shadow cells must be 'matched' or 'eligible', got {self.cells!r}")
+        # Whole steps (a fractional one was truncated: (4.9,) became (4,), a
+        # position 0.9 periods from the one asked; Codex's fourth review of
+        # §1.5).
+        for k in self.shifts:
+            if isinstance(k, (bool, np.bool_)) or not isinstance(k, (int, np.integer, float, np.floating)) \
+                    or not np.isfinite(k) or float(k) != int(k):  # fmt: skip
+                raise ValueError(f"shadow shifts are whole lattice steps, not {k!r}")
         shifts = tuple(int(k) for k in self.shifts)
         if not shifts or 0 in shifts or len(set(shifts)) != len(shifts) or len(shifts) > 63:
             raise ValueError("shadow shifts must be 1 to 63 distinct steps, none of them 0")
@@ -138,11 +151,15 @@ class ShadowSettings:
             raise ValueError(f"a shadow count's cap is at most {MAX_CAP}, what the shadow table stores a count as "
                              f"(int16), and at least 1, not {cap}")  # fmt: skip
         object.__setattr__(self, "cap", int(cap))
+        if not isinstance(self.measured, (bool, np.bool_)):
+            raise ValueError(f"a shadow's measured must be True or False, not {self.measured!r}")
+        object.__setattr__(self, "measured", bool(self.measured))
 
     def describe(self) -> dict:
         """The settings as plain data, for an output's metadata."""
         return {"count": self.count, "cells": self.cells, "tolerance_ppm": self.tolerance_ppm,
-                "shifts": list(self.shifts), "spacing": self.spacing, "cap": self.cap}  # fmt: skip
+                "shifts": list(self.shifts), "spacing": self.spacing, "cap": self.cap,
+                "measured": self.measured}  # fmt: skip
 
 
 def normalize(shadows) -> dict[int, ShadowSettings]:
@@ -171,9 +188,10 @@ class Shadows:
     intensity: np.ndarray  # float64; NaN counted as points
     hits: np.ndarray  # int64 bit mask over the shifts
     exposed: np.ndarray  # int64, the cell's positions its scan acquired
-    #: int64: the positions hit among those acquired (``count`` under
-    #: ``points``, where the one position is the acquired channel's own):
-    #: what a chance rate puts over ``exposed``.
+    #: int64: the positions hit among those acquired (under ``points``, 1
+    #: where the one position, the acquired channel's own, holds any point,
+    #: whatever ``count`` is: Codex's fourth review of §1.5): what a chance
+    #: rate puts over ``exposed``, so it is at most 1.
     exposed_hits: np.ndarray
 
     @property
@@ -261,7 +279,9 @@ def exposure(ledger, rows: np.ndarray, channel_mz: np.ndarray, channel_charge: n
     if ledger is None:
         count = np.full(n, k, np.int64)
         return (count, np.full(n, full, np.int64)) if mask else count
-    gaps = (np.diff(ledger.gap_offsets)[rows] if ledger.gap_offsets is not None and n
+    # The asked rows' gap counts alone (a diff over the whole ledger was 8 MB
+    # for one cell of a million-scan run; Codex's fourth review of §1.5).
+    gaps = (ledger.gap_offsets[rows + 1] - ledger.gap_offsets[rows] if ledger.gap_offsets is not None and n
             else np.zeros(n, np.int64))  # fmt: skip
     per_cell = k * (1 + gaps)
     ends = np.cumsum(per_cell)
@@ -293,6 +313,7 @@ def shadow_cells(
     settings: ShadowSettings,
     *,
     finite: bool = False,
+    measured: bool = False,
     **kernel,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """The shadows of cells ``(rows[cell_row], cell_channel)`` of one window
@@ -309,16 +330,23 @@ def shadow_cells(
     the chunk's scans times its channels. A point of non-finite m/z is never
     a hit; ``finite`` says the caller has dropped them (a sweep's blocks
     have none), so the group's points are not looked over again for each
-    call. ``kernel`` is accepted and not needed: the rows are the
-    kernels'."""
+    call. Under ``settings.measured`` a point whose intensity is not finite
+    and above 0 is no hit either; ``measured`` says the caller has dropped
+    those too (:func:`measured_points`). ``kernel`` is accepted and not
+    needed: the rows are the kernels'."""
     from constellation.massspec.sweep.kernel import _finite_points, _half
 
     none = (np.empty(0, np.int64), np.empty(0, np.int64), np.empty(0, np.float64), np.empty(0, np.int64))
     if cell_row.size == 0:
         return none
-    compact = None if finite else _finite_points(points_mz, points_intensity, offsets, rows)
+    if settings.measured and not measured:
+        compact = measured_points(points_mz, points_intensity, offsets, rows)
+    elif not (finite or measured):
+        compact = _finite_points(points_mz, points_intensity, offsets, rows)
+    else:
+        compact = None
     if compact is not None:
-        points_mz, points_intensity, offsets, rows, _ = compact
+        points_mz, points_intensity, offsets, rows = compact[:4]
     pos = positions(channel_mz[cell_channel], channel_charge[cell_channel], settings)
     n_cells, k = pos.shape
     q = pos.ravel()
@@ -337,13 +365,7 @@ def shadow_cells(
                 np.zeros(cell.size, np.int64))  # fmt: skip
     top = np.zeros(q.size)
     at = np.flatnonzero(hit)
-    # The most intense point of each hit position: fmax over its points,
-    # gathered (until Codex's third review of §1.5 the block's intensities
-    # were copied whole, padded, for every chunk).
-    from constellation.massspec.sweep.schedule import ragged_arange
-
-    gathered = np.asarray(points_intensity, np.float64)[ragged_arange(a[at], n[at])]
-    top[at] = np.fmax.reduceat(gathered, np.r_[0, np.cumsum(n[at])[:-1]])
+    top[at] = _interval_max(points_intensity, a[at], b[at])
     hit2, top2 = hit.reshape(n_cells, k), top.reshape(n_cells, k)
     count = hit2.sum(axis=1).astype(np.int64)
     cell = np.flatnonzero(count > 0)
@@ -351,6 +373,62 @@ def shadow_cells(
     intensity = np.where(hit2[cell], top2[cell], 0.0).sum(axis=1) / count
     hits = (hit2[cell].astype(np.int64) << np.arange(k, dtype=np.int64)[None, :]).sum(axis=1)
     return cell, count, intensity, hits
+
+
+def measured_points(points_mz: np.ndarray, points_intensity: np.ndarray, offsets: np.ndarray, rows: np.ndarray):
+    """The scans ``rows`` without their points of non-finite m/z or of an
+    intensity that is not finite and above 0: (m/z, intensity, offsets,
+    rows), the rows renumbered 0.. in the order given, or None when every
+    point is kept. Kept points stay in their scan's order."""
+    from constellation.massspec.sweep.kernel import _scan_points
+
+    flat, row_of, _ = _scan_points(offsets, rows)
+    inten = points_intensity[flat]
+    with np.errstate(invalid="ignore"):
+        keep = np.isfinite(points_mz[flat]) & np.isfinite(inten) & (inten > 0)
+    if keep.all():
+        return None
+    flat, row_of = flat[keep], row_of[keep]
+    new_offsets = np.zeros(rows.size + 1, np.int64)
+    np.cumsum(np.bincount(row_of, minlength=rows.size), out=new_offsets[1:])
+    return points_mz[flat], points_intensity[flat], new_offsets, np.arange(rows.size, dtype=np.int64)
+
+
+#: The most points :func:`_interval_max` gathers at once.
+INTERVAL_POINTS = 1 << 20
+
+
+def _interval_max(intensity: np.ndarray, start: np.ndarray, stop: np.ndarray, *,
+                  budget: int = INTERVAL_POINTS) -> np.ndarray:  # fmt: skip
+    """``fmax`` of ``intensity[start:stop]`` for each (nonempty) interval:
+    each distinct interval once, and their points gathered a bounded batch
+    at a time. Until Codex's fourth review of §1.5 every position's points
+    were gathered together, and N channels sharing one m/z in a scan of N
+    points within the tolerance of their one hit position gathered N²
+    (69 MB at N = 2,000, for N rows of output)."""
+    from constellation.massspec.sweep.schedule import order_by, ragged_arange
+
+    start, stop = np.asarray(start, np.int64), np.asarray(stop, np.int64)
+    if start.size == 0:
+        return np.empty(0, np.float64)
+    by = order_by(start, stop)
+    s, e = start[by], stop[by]
+    new = np.r_[True, (s[1:] != s[:-1]) | (e[1:] != e[:-1])]
+    first = np.flatnonzero(new)
+    which = np.empty(start.size, np.int64)
+    which[by] = np.cumsum(new) - 1
+    us, un = s[first], e[first] - s[first]
+    values = np.asarray(intensity, np.float64)
+    tops = np.empty(us.size, np.float64)
+    ends = np.cumsum(un)
+    i = 0
+    while i < us.size:
+        done = int(ends[i - 1]) if i else 0
+        j = max(int(np.searchsorted(ends, done + budget, side="right")), i + 1)
+        gathered = values[ragged_arange(us[i:j], un[i:j])]
+        tops[i:j] = np.fmax.reduceat(gathered, np.r_[0, np.cumsum(un[i:j])[:-1]])
+        i = j
+    return tops[which]
 
 
 def _segment_search(values: np.ndarray, start: np.ndarray, end: np.ndarray, target: np.ndarray, *,

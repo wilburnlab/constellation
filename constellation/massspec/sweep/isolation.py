@@ -201,7 +201,7 @@ class IsolationEnvelope:
 
     def take(self, queries: np.ndarray) -> IsolationEnvelope:
         queries = np.asarray(queries, np.int64)
-        n = self.counts()[queries]
+        n = self.offsets[queries + 1] - self.offsets[queries]  # the taken queries' only
         at = ragged_arange(self.offsets[queries], n)
         offsets = np.zeros(queries.size + 1, np.int64)
         np.cumsum(n, out=offsets[1:])

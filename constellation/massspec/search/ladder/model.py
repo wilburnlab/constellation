@@ -10,8 +10,13 @@ within-scan percentile r:
 - **absent**: a chance point with probability q, its error uniform on ±W,
   its percentile ~ f_N(r).
 
-q = 1 − exp(−κ_c λ), where λ = −ln(1 − (h + 0.5)/41)·W/20 comes from the
-ion's chance count h (the shadow positions holding a point, ``sweep.shadows``).
+q = 1 − exp(−κ_c λ), where λ = −ln(1 − p)·W/20 comes from the share p of
+the ion's shadow positions holding a point (``sweep.shadows``): the pilot's
+p = (h + 0.5)/41 under parity, h out of its 40 positions; under production
+p = (h_a + 0.5)/(n_a + 1), the h_a positions hit among the n_a its scan
+acquired (Codex's re-review of PR A, #4; plan §3.7, D26), which is the
+pilot's where every position was acquired. A cell with no position acquired
+(n_a = 0) has p = 1/2, the estimator's prior: no local evidence either way.
 A matched ion scores log[π N f_R + (1 − π) q f_N / 2W] − log[q f_N / 2W]; an
 unmatched ion scores log(1 − π); an ion outside its scan's acquired range
 scores 0. E = Σ LLR / ln 10.
@@ -37,6 +42,7 @@ a supported ablation.
 
 from __future__ import annotations
 
+import copy
 import json
 import math
 from dataclasses import dataclass, field
@@ -204,10 +210,35 @@ def purity_supply_bins(g_purity: np.ndarray, certain: np.ndarray, g_scan: np.nda
     return np.where(np.asarray(certain, bool), supply_bins(g_purity), N_G + supply_bins(g_scan)).astype(np.int16)
 
 
-def chance_rate(h: np.ndarray, window_ppm: float) -> np.ndarray:
-    """λ for each chance count h (0..40): the rate a Poisson would give the
-    shadow positions' hit share, scaled from their ±20 ppm to ±W."""
-    p = (np.asarray(h, np.float64) + 0.5) / (N_SHIFTS + 1)
+def chance_rate(h: np.ndarray, window_ppm: float, exposed: np.ndarray | None = None) -> np.ndarray:
+    """λ for each chance count: the rate a Poisson would give the shadow
+    positions' hit share, scaled from their ±20 ppm to ±W. Without
+    ``exposed``, the pilot's share (h + 0.5)/41 of its 40 positions; with
+    it, (h + 0.5)/(exposed + 1) of the positions the scan acquired, ``h``
+    then the hits among those (D26). Neither may exceed its positions.
+
+    Both are counts of positions, so finite whole numbers, of one shape;
+    the window finite and positive (Codex's second re-review of PR A, L:
+    NaN counts gave NaN rates and h = 0.5 a rate of its own)."""
+    h = np.asarray(h, np.float64)
+    window_ppm = float(window_ppm)
+    if not (math.isfinite(window_ppm) and window_ppm > 0):
+        raise ValueError(f"the window must be finite and positive, not {window_ppm}")
+    if not np.all(np.isfinite(h)) or np.any(h != np.round(h)):
+        raise ValueError("a chance count is a whole number of positions")
+    if exposed is None:
+        n = np.full(h.shape, float(N_SHIFTS))
+    else:
+        n = np.asarray(exposed, np.float64)
+        if n.shape != h.shape:
+            raise ValueError(f"the chance counts ({h.shape}) and the exposures ({n.shape}) must have one shape")
+        if not np.all(np.isfinite(n)) or np.any(n != np.round(n)):
+            raise ValueError("an exposure is a whole number of positions")
+        if np.any(n < 0) or np.any(n > N_SHIFTS):
+            raise ValueError(f"a cell's exposure is 0..{N_SHIFTS} positions")
+    if np.any(h < 0) or np.any(h > n):
+        raise ValueError("a chance count exceeds the positions it is counted over")
+    p = (h + 0.5) / (n + 1)
     return -np.log1p(-p) * float(window_ppm) / SHADOW_PPM
 
 
@@ -248,6 +279,16 @@ class LadderParameters:
     note: str = ""
     extra: dict = field(default_factory=dict)
 
+    def __setstate__(self, state: dict) -> None:
+        # Unpickled arrays are writable under protocol 4 (Codex's second
+        # re-review of PR A, B): made read-only again, as constructed.
+        for k, v in state.items():
+            object.__setattr__(self, k, v)
+        for name in ("a", "beta", "kappa", "f_real", "f_null", "sigma", "lam"):
+            v = getattr(self, name, None)
+            if isinstance(v, np.ndarray):
+                v.setflags(write=False)
+
     @property
     def density(self) -> str:
         """The matched ion's error densities: ``pilot`` (the prototype's: an
@@ -259,14 +300,23 @@ class LadderParameters:
 
     def __post_init__(self) -> None:
         n_g = N_G_PURITY if self.g == "purity" else N_G
+        # The arrays are the parameters' own, read-only copies: a caller's
+        # array changed after construction (or this one changed in place)
+        # would change E under the key already taken (Codex's re-review of
+        # PR A, #6), past the checks below.
         for name, size in (("a", N_CLASSES), ("beta", n_g), ("kappa", N_CLASSES), ("f_real", N_PCT),
                            ("f_null", N_PCT), ("sigma", N_INT)):  # fmt: skip
-            value = np.asarray(getattr(self, name), np.float64)
+            value = np.array(getattr(self, name), np.float64, copy=True)
             if value.shape != (size,):
                 raise ValueError(f"LadderParameters.{name} must have {size} values; got shape {value.shape}")
+            value.setflags(write=False)
             object.__setattr__(self, name, value)
         if self.lam is not None:
-            object.__setattr__(self, "lam", np.asarray(self.lam, np.float64))
+            lam = np.array(self.lam, np.float64, copy=True)
+            lam.setflags(write=False)
+            object.__setattr__(self, "lam", lam)
+        object.__setattr__(self, "extra", copy.deepcopy(dict(self.extra)))
+        object.__setattr__(self, "note", str(self.note))
         if self.g not in ("scan", "purity"):
             raise ValueError(f"g must be 'scan' or 'purity', got {self.g!r}")
         if self.objective not in ("parity", "production"):
@@ -277,7 +327,7 @@ class LadderParameters:
         # Canonical scalars: an int 0 and a float 0.0 are one parameter set
         # (and one key; Codex's review of PR A, M3).
         object.__setattr__(self, "window_ppm", float(self.window_ppm))
-        object.__setattr__(self, "mu", float(self.mu))
+        object.__setattr__(self, "mu", float(self.mu) + 0.0)  # -0.0 is 0 (Codex's second re-review, K)
         if not (math.isfinite(self.window_ppm) and self.window_ppm > 0):
             raise ValueError("window_ppm must be finite and positive")
         if not math.isfinite(self.mu):
@@ -330,15 +380,29 @@ def ion_llr(
     percentile: np.ndarray,
     chance_count: np.ndarray,
     mu: float | np.ndarray | None = None,
+    exposed: np.ndarray | None = None,
 ) -> np.ndarray:
     """Each in-range ion's log-likelihood ratio (nats), elementwise: matched
     (``matched``, its residual ``error`` in ppm, the selected point's
-    ``intensity`` and ``percentile``, the cell's ``chance_count``) or not.
+    ``intensity`` and ``percentile``, the cell's chance count) or not.
     ``mu`` is the error's mean (the parameters' by default). Under the
-    ``pilot`` density, the prototype's ``llr``; under ``selected``, the
-    Gaussian is normalized on ±W. Intensity and percentile are binned in
-    their own precision (:func:`intensity_bins`)."""
+    ``pilot`` density, the prototype's ``llr``, its chance count h out of 40
+    positions; under ``selected``, the Gaussian is normalized on ±W, and
+    ``chance_count`` is the hits among the ``exposed`` positions the scan
+    acquired (D26), which production needs for every matched ion.
+    Intensity and percentile are binned in their own precision
+    (:func:`intensity_bins`)."""
     W = float(params.window_ppm)
+    # Refused before anything is scored, matched or not (Codex's re-review
+    # of PR A, #18: an all-miss call returned before the check).
+    if params.density == "selected" and mu is not None and np.any(np.asarray(mu, np.float64) != 0.0):
+        # Production's density is normalized about 0 on ±W: a mean elsewhere
+        # would score a density that does not integrate to 1 (Codex's
+        # review of PR A, H8). The run's offset is taken out of the error.
+        raise ValueError("production's error density is centred at 0: correct the error by the run's offset "
+                         "instead of passing mu")  # fmt: skip
+    if params.density == "pilot" and exposed is not None:
+        raise ValueError("the pilot's chance count is out of its 40 positions: parity takes no exposure")
     matched = np.asarray(matched, bool)
     cls = np.asarray(cls, np.int64)
     g_bin = np.asarray(g_bin, np.int64)
@@ -354,18 +418,21 @@ def ion_llr(
     h = np.asarray(chance_count)[at]
     if np.any(h < 0):
         raise ValueError("a matched ion has no chance count: the sweep must give matched cells shadows")
-    q = q_prob(chance_rate(h, W), params.kappa[c])
+    if params.density == "selected":
+        if exposed is None:
+            raise ValueError("production's chance rate is over the positions the scan acquired: give exposed")
+        n_exposed = np.asarray(exposed)[at]
+        if np.any(n_exposed < 0):
+            raise ValueError("a matched ion has no shadow exposure: the sweep must give matched cells shadows")
+        rate = chance_rate(h, W, n_exposed)
+    else:
+        rate = chance_rate(h, W)
+    q = q_prob(rate, params.kappa[c])
     ib = intensity_bins(np.asarray(intensity)[at])
     pb = percentile_bins(np.asarray(percentile)[at])
     sig = torch.as_tensor(params.sigma[ib], dtype=torch.float64)
     f_r = torch.as_tensor(params.f_real[pb], dtype=torch.float64)
     f_n = torch.as_tensor(params.f_null[pb], dtype=torch.float64)
-    if params.density == "selected" and mu is not None and np.any(np.asarray(mu, np.float64) != 0.0):
-        # Production's density is normalized about 0 on ±W: a mean elsewhere
-        # would score a density that does not integrate to 1 (Codex's
-        # review of PR A, H8). The run's offset is taken out of the error.
-        raise ValueError("production's error density is centred at 0: correct the error by the run's offset "
-                         "instead of passing mu")  # fmt: skip
     m = params.mu if mu is None else mu
     m = torch.as_tensor(np.broadcast_to(np.asarray(m, np.float64), matched.shape)[at], dtype=torch.float64)
     e = torch.as_tensor(np.asarray(error, np.float64)[at], dtype=torch.float64)

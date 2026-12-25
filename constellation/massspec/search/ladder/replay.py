@@ -31,7 +31,7 @@ import numpy as np
 import pyarrow as pa
 
 from constellation.massspec.search.ladder.model import ion_classes, ion_llr, supply_bins
-from constellation.massspec.search.ladder.parameters import ParameterSet
+from constellation.massspec.search.ladder.parameters import ParameterSet, check_fold
 
 __all__ = ["PilotRows", "pilot_rows", "replay_pilot", "pilot_terminal"]
 
@@ -107,6 +107,13 @@ def pilot_rows(pairs: pa.Table, ions: pa.Table) -> PilotRows:
     with np.errstate(invalid="ignore"):
         log_ions = np.log10(np.maximum(_np(pairs, "tic", np.float64) * _np(pairs, "iit_s", np.float64), 1.0))
     gb = supply_bins(log_ions)[g]
+    # A fold exactly (Codex's second re-review of PR A, E: a float fold of
+    # 0.99 was truncated to fold 0).
+    if not pa.types.is_integer(pairs.schema.field("fold").type) or pairs.column("fold").null_count:
+        raise ValueError(f"the pairs' fold must be an integer column without nulls, not "
+                         f"{pairs.schema.field('fold').type}")  # fmt: skip
+    for f in np.unique(_np(pairs, "fold", np.int64)).tolist():
+        check_fold(f, "a pair's fold")
     return PilotRows(
         g=g, inwin=inwin, e=e, cls=cls.astype(np.int64), gb=gb.astype(np.int64), inten=_np(ions, "inten", np.float32),
         pct=_np(ions, "pct", np.float32), h=_np(ions, "shift_hits", np.int64),

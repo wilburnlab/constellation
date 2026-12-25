@@ -851,12 +851,16 @@ def _ms1_bounds(queries: pa.Table) -> dict[str, np.ndarray | None]:
         raise ValueError("a query's MS1 bounds (ms1_rt_lo, ms1_rt_hi) are set together or not at all: "
                          f"{pc.sum(unpaired).as_py()} rows set one")  # fmt: skip
     out = {}
-    for name, column, fallback in (("ms1_rt_lo", lo, "rt_lo"), ("ms1_rt_hi", hi, "rt_hi")):
+    for name, column, fallback, unbounded in (("ms1_rt_lo", lo, "rt_lo", -np.inf), ("ms1_rt_hi", hi, "rt_hi", np.inf)):
         given = column.to_numpy(zero_copy_only=False)
         values = np.asarray(given, np.float64)
         if np.isnan(values[~np.asarray(column.is_null().to_numpy(zero_copy_only=False), bool)]).any():
             raise ValueError(f"{name} holds NaN: an MS1 bound is a time, or null for the query's own")
-        own = queries.column(fallback).to_numpy().astype(np.float64)
+        # The row's own bound, a NaN of it unbounded as the plan reads it
+        # (Codex's fourth review of §1.5: a null MS1 bound beside a NaN own
+        # bound was refused as an MS1 NaN when another row had one given).
+        own = queries.column(fallback).to_numpy(zero_copy_only=False).astype(np.float64)
+        own = np.where(np.isnan(own), unbounded, own)
         out[name] = np.where(np.asarray(column.is_null().to_numpy(zero_copy_only=False), bool), own, values)
     return out
 

@@ -31,13 +31,17 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from constellation.massspec.search.ladder.evidence import (
+    _LADDER_FRAGMENTS,
     LadderCells,
     LadderContext,
-    check_raw_tolerance,
+    _check_channels,
+    _finite_positive,
+    _ladder_cells,
+    check_population,
+    check_sweep,
     ladder_cells,
-    sequence_facts,
 )
-from constellation.massspec.search.ladder.model import N_SHIFTS, SHADOW_PPM, SHADOW_SHIFTS, SHADOW_SPACING
+from constellation.massspec.search.ladder.model import SHADOW_PPM, SHADOW_SHIFTS, SHADOW_SPACING
 from constellation.massspec.search.ladder.parameters import ParameterSet
 from constellation.massspec.search.ladder.schemas import LADDER_EVIDENCE_TABLE, LADDER_ION_TABLE
 
@@ -45,104 +49,67 @@ __all__ = [
     "FEATURE_SET",
     "LadderScorer",
     "LadderIonReducer",
+    "check_population",
+    "check_sweep",
+    "ladder_cells",
+    "ladder_plan",
     "ladder_sweep_settings",
     "score_ladder",
     "ladder_precursor_scores",
 ]
 
-FEATURE_SET = {"name": "ladder-evidence", "version": 1}
+#: The feature definition the rows are of. v2 (Codex's re-review of PR A,
+#: #4 and #5): production's chance rate is over the shadow positions the
+#: scan acquired, and only a point of measured intensity is a shadow hit.
+FEATURE_SET = {"name": "ladder-evidence", "version": 2}
 #: The sweep's raw MS2 tolerance by default (ppm): the prototype's nearest
 #: window, wider than any scoring window so an offset can be applied after.
 DEFAULT_RAW_PPM = 30.0
 _IDENTITY_COLUMNS = ("target_id", "precursor_id", "peptide_id", "modified_sequence", "is_decoy", "decoy_set")
-#: What the ladder's channels are (``ChannelSettings.for_ladder``): the
-#: model's classes are of b and y ions without losses at fragment charges
-#: 1..min(2, max(1, z − 1)), every one of them (Codex's review of PR A, M6).
-_LADDER_FRAGMENTS = {"ion_types": ["B", "Y"], "max_fragment_charge": 2, "fragment_charge_below_precursor": 1,
-                     "neutral_losses": None, "top_fragments": None, "min_fragment_mz": None,
-                     "precursor_exclusion_th": None}  # fmt: skip
-
-
-def _check_channels(plan, *, channels: bool = True) -> None:
-    """Refuse a plan whose fragment channels are not the ladder the model
-    was fitted on (M6): other series, losses (which took the intact ions'
-    classes), a floor, an exclusion or a top N (which removed ions the
-    model scores as misses), per-channel tolerances (H7). ``channels``
-    checks the channels themselves too (a pass over them: a chunk's plan,
-    never the whole plan per batch)."""
-    d = plan.settings.to_dict()
-    got = {k: (sorted(d[k]) if k == "ion_types" else d[k]) for k in _LADDER_FRAGMENTS}
-    if got != _LADDER_FRAGMENTS:
-        diff = {k: got[k] for k in got if got[k] != _LADDER_FRAGMENTS[k]}
-        raise ValueError(f"the ladder model scores the b/y ladder of ChannelSettings.for_ladder(); this plan's "
-                         f"fragments differ: {diff}")  # fmt: skip
-    fr = plan.fragments
-    if fr is None:
-        raise ValueError("the ladder scorer needs fragment channels: compile MS2")
-    if fr.tolerance is not None:
-        raise ValueError("the ladder scorer matches every fragment at the sweep's one raw tolerance: the plan "
-                         "gives its channels tolerances of their own")  # fmt: skip
-    if channels and fr.n and (np.any(fr.loss != 0) or not np.all((fr.ion_type == 1) | (fr.ion_type == 4))):
-        raise ValueError("the ladder's channels are b and y ions without losses")
-
-
-def check_sweep(batch, ctx: LadderContext) -> None:
-    """Refuse a sweep the model was not built for (module docstring), before
-    anything is chosen: its MS2 analyzers (H1), its raw tolerance (H7), its
-    rule, point features and shadows (M6), and its channels (M6)."""
-    settings = batch.settings
-    batch.scans.one_analyzer(2, "the ladder scorer")
-    tol = settings.tolerances.get(2) if hasattr(settings, "tolerances") else None
-    if tol is None:
-        raise ValueError("the ladder scorer needs MS2: sweep level 2")
-    check_raw_tolerance(batch, ctx.window_ppm, np.zeros(1), ctx.tight_ppm)
-    rule = settings.rule_for(2)
-    if rule.name != "all":
-        raise ValueError(f"the ladder scorer selects among every point within the tolerance: match MS2 by 'all', "
-                         f"not {rule.name!r}")  # fmt: skip
-    if "percentile" not in settings.features_for(2):
-        raise ValueError("the ladder scorer needs the MS2 point feature 'percentile' (SweepSettings.point_features)")
-    sh = settings.shadows_for(2)
-    if sh is None:
-        raise ValueError("the ladder scorer needs MS2 shadows (SweepSettings.shadows)")
-    if (sh.count != "positions" or tuple(sh.shifts) != SHADOW_SHIFTS or float(sh.spacing) != SHADOW_SPACING
-            or float(sh.tolerance_ppm) != SHADOW_PPM):  # fmt: skip
-        raise ValueError(f"the ladder model's chance rate assumes the pilot's shadows ({N_SHIFTS} positions at "
-                         f"steps {SHADOW_SHIFTS[0]}..{SHADOW_SHIFTS[-1]} of {SHADOW_SPACING}/z, ±{SHADOW_PPM} ppm, "
-                         f"counted by position)")  # fmt: skip
-    _check_channels(batch.plan, channels=False)
-
-
-def check_population(plan, queries: np.ndarray) -> None:
-    """Refuse queries of no population or no ladder (Codex's review of PR A,
-    H6, M6), at reduce time, so a reducer used directly holds the wrapper's
-    rule: a sequence that parses to residues, a positive charge, a non-null
-    ``is_decoy`` (an unknown is never made a target), and at least one
-    channel."""
-    if not queries.size:
-        return
-    _check_channels(plan, channels=plan.n_queries == queries.size)
-    t = plan.targets.take(pa.array(queries))
-    for name in ("modified_sequence", "precursor_charge", "is_decoy"):
-        if t.column(name).null_count:
-            raise ValueError(f"every ladder target needs {name!r}: a b/y ladder is a sequence's at a charge, and "
-                             f"a score belongs to targets or to decoys")  # fmt: skip
-    if np.any(plan.precursor_charge[queries] < 1):
-        raise ValueError("every ladder target needs a positive precursor charge")
-    for seq in dict.fromkeys(t.column("modified_sequence").to_pylist()):
-        if not seq or sequence_facts(seq)[0] < 1:
-            raise ValueError(f"a ladder target's sequence {seq!r} has no residues")
-    offsets = plan.fragments.offsets
-    empty = np.flatnonzero(offsets[queries + 1] == offsets[queries])
-    if empty.size:
-        tid = t.column("target_id")[int(empty[0])].as_py()
-        raise ValueError(f"target {tid}: its ladder compiled to no channel, so nothing could score it")
+assert _LADDER_FRAGMENTS  # re-exported for the fit and competition
 
 
 def _check_max_queries(value) -> int:
     if isinstance(value, bool) or not isinstance(value, (int, np.integer)) or int(value) < 1:
         raise ValueError(f"max_queries must be an integer >= 1; got {value!r}")
     return int(value)
+
+
+def _check_role(pass_, role) -> tuple[int, str]:
+    """A row's pass and role, refused unless a pass ≥ 1 and a named role
+    (Codex's re-review of PR A, #13: a role of None was written in memory
+    and refused on disk)."""
+    if isinstance(pass_, (bool, np.bool_)) or not isinstance(pass_, (int, np.integer)) or not 1 <= int(pass_) <= 127:
+        raise ValueError(f"pass_ must be an integer in 1..127; got {pass_!r}")
+    if not isinstance(role, str) or not role:
+        raise ValueError(f"role must name the rows' role; got {role!r}")
+    return int(pass_), role
+
+
+def _check_acquisition(value) -> int | None:
+    """An acquisition id, exactly: an integer (not a bool, not a float)
+    within int64 (Codex's second re-review of PR A, E: 1.7 and True were
+    written as acquisition 1)."""
+    if value is None:
+        return None
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)):
+        raise ValueError(f"acquisition_id must be an integer; got {value!r}")
+    v = int(value)
+    if not -(1 << 63) <= v < (1 << 63):
+        raise ValueError(f"acquisition_id {v} does not fit int64")
+    return v
+
+
+def _acquisition(batch, given: int | None) -> int:
+    """The acquisition id of a batch's rows: the sweep's own (what its claims
+    carry), which a reducer's, when given, must equal (Codex's re-review of
+    PR A, #1: a sweep of acquisition 72 wrote fit rows of acquisition 0).
+    The sweep's is checked as exactly (E)."""
+    swept = _check_acquisition(batch.settings.acquisition_id)
+    if given is not None and given != swept:
+        raise ValueError(f"the reducer's acquisition_id ({given}) is not the sweep's ({swept}): one acquisition, one "
+                         "id")  # fmt: skip
+    return swept
 
 
 def _identity(plan, local: np.ndarray, acquisition_id: int, pass_: int, role: str) -> dict[str, pa.Array]:
@@ -195,6 +162,7 @@ def _evidence_rows(batch, lc: LadderCells, ctx: LadderContext, acquisition_id: i
         "mu_run": pa.array(np.asarray(lc.mu_run, np.float64)),
         "mu_source": pa.array([lc.mu_source] * n, pa.string()),
         "parameters": pa.array([parameters] * n, pa.string()),
+        "feature_version": pa.array(np.full(n, FEATURE_SET["version"], np.int16)),
     }  # fmt: skip
     return pa.table({f.name: col[f.name] for f in LADDER_EVIDENCE_TABLE}, schema=LADDER_EVIDENCE_TABLE)
 
@@ -236,6 +204,8 @@ def _ion_rows(batch, lc: LadderCells, ctx: LadderContext, acquisition_id: int, p
     chi = lc.cell_channel_index[cell]
     has = point >= 0
     chance = np.asarray(lc.cell_chance_count)[cell]
+    exposed = np.asarray(lc.cell_exposed)[cell]
+    exposed_hits = np.asarray(lc.cell_exposed_hits)[cell]
     ident = _identity(plan, q, acquisition_id, pass_, role)
     col = {
         **ident,
@@ -257,6 +227,9 @@ def _ion_rows(batch, lc: LadderCells, ctx: LadderContext, acquisition_id: int, p
         "matched": pa.array(np.asarray(matched, bool)),
         "shared": pa.array(np.asarray(shared, bool)),
         "chance_count": pa.array(np.where(chance < 0, 0, chance).astype(np.int16), mask=chance < 0),
+        "shadow_exposed": pa.array(np.where(exposed < 0, 0, exposed).astype(np.int16), mask=exposed < 0),
+        "shadow_exposed_hits": pa.array(np.where(exposed_hits < 0, 0, exposed_hits).astype(np.int16),
+                                        mask=exposed_hits < 0),  # fmt: skip
         "g_bin": pa.array(lc.g_bin[pair].astype(np.int8)),
         "g_source": pa.array(lc.g_source[pair].tolist(), pa.string()),
         "fold": pa.array(np.full(cell.size, lc.fold, np.int8)),
@@ -266,34 +239,54 @@ def _ion_rows(batch, lc: LadderCells, ctx: LadderContext, acquisition_id: int, p
     return pa.table({f.name: col[f.name] for f in LADDER_ION_TABLE}, schema=LADDER_ION_TABLE)
 
 
-def _sub_batch(batch, chunk: np.ndarray):
+class _RowsByQuery:
+    """The rows of a column of query numbers, found a chunk of queries at a
+    time with the work of the chunk only (Codex's re-review of PR A, #12:
+    each chunk took a whole-column ``diff``, 100 chunks of one query 100
+    passes over every match). Whether the column is sorted is decided once;
+    an unsorted one is ordered once (stably), so each chunk is two binary
+    searches and its rows."""
+
+    def __init__(self, query: np.ndarray) -> None:
+        query = np.asarray(query, np.int64)
+        self.order = None
+        if query.size > 1 and not bool((query[1:] >= query[:-1]).all()):
+            self.order = np.argsort(query, kind="stable")
+            query = query[self.order]
+        self.sorted = query
+
+    def rows(self, chunk: np.ndarray) -> np.ndarray:
+        from constellation.massspec.sweep.schedule import ragged_arange
+
+        if self.sorted.size == 0:
+            return np.empty(0, np.int64)
+        lo = np.searchsorted(self.sorted, chunk, side="left")
+        hi = np.searchsorted(self.sorted, chunk, side="right")
+        at = ragged_arange(lo, hi - lo)
+        if self.order is None:
+            return at
+        return np.sort(self.order[at])  # the rows in their stored order, as a whole-column mask gives them
+
+
+def _sub_batch(batch, chunk: np.ndarray, found=None):
     """``batch`` narrowed to ``chunk`` (an ascending subset of its queries)
     on a plan taken for it (``QueryPlan.take``), its matches and shadows
     renumbered: what a chunk is scored on, so the sweep's per-call work is
     the chunk's and not the whole plan's (Codex's review of PR A, M9). The
-    outputs name queries by ``plan.global_query``, as before."""
+    outputs name queries by ``plan.global_query``, as before. ``found`` is
+    the (matches, shadows) :class:`_RowsByQuery` of the batch, made once."""
     from dataclasses import replace as _replace
 
     from constellation.massspec.sweep.reduce import QueryBatch
-    from constellation.massspec.sweep.schedule import ragged_arange
 
     if chunk.size == batch.plan.n_queries:
         return batch
-
-    def rows_of(query: np.ndarray) -> np.ndarray:
-        if query.size == 0:
-            return np.empty(0, np.int64)
-        if bool((np.diff(query) >= 0).all()):
-            lo = np.searchsorted(query, chunk, side="left")
-            hi = np.searchsorted(query, chunk, side="right")
-            return ragged_arange(lo, hi - lo)
-        return np.flatnonzero(np.isin(query, chunk))
-
-    m = batch.matches
-    mt = m.take(rows_of(m.query))
+    m, sh = batch.matches, batch.shadows
+    if found is None:
+        found = (_RowsByQuery(m.query), _RowsByQuery(sh.query))
+    mt = m.take(found[0].rows(chunk))
     mt = _replace(mt, query=np.searchsorted(chunk, mt.query).astype(np.int64))
-    sh = batch.shadows
-    st = sh.take(rows_of(sh.query))
+    st = sh.take(found[1].rows(chunk))
     st = _replace(st, query=np.searchsorted(chunk, st.query).astype(np.int64))
     return QueryBatch(plan=batch.plan.take(chunk), queries=np.arange(chunk.size, dtype=np.int64), matches=mt,
                       scans=batch.scans, scan_order=batch.scan_order, settings=batch.settings,
@@ -302,10 +295,28 @@ def _sub_batch(batch, chunk: np.ndarray):
 
 def _chunks(batch, size: int):
     """The batch's queries in runs of at most ``size``, each as a batch of
-    its own (:func:`_sub_batch`)."""
+    its own (:func:`_sub_batch`); the batch's rows are indexed by query
+    once, not per chunk."""
     queries = batch.queries
+    if queries.size <= size and queries.size == batch.plan.n_queries:
+        yield batch
+        return
+    found = (_RowsByQuery(batch.matches.query), _RowsByQuery(batch.shadows.query))
     for start in range(0, queries.size, size):
-        yield _sub_batch(batch, queries[start : start + size])
+        yield _sub_batch(batch, queries[start : start + size], found)
+
+
+def _check_unchanged(parameters: ParameterSet | None, key: str) -> None:
+    """Refuse parameters that are no longer those a reducer took the key of
+    (Codex's second re-review of PR A, B): the snapshot's mappings are a
+    frozen dataclass's ordinary dicts, and an array's read-only flag does
+    not survive a protocol-4 pickle, so a value replaced through the
+    reducer, or in a worker's copy, changed E under the old key. The key is
+    taken again before every batch is scored: a change is refused, never
+    scored."""
+    if parameters is not None and parameters.key() != key:
+        raise ValueError("the reducer's parameters changed after it took their key: E would be written under a "
+                         "key that is not its parameters'; make a new reducer")  # fmt: skip
 
 
 def _co_isolation(sub, totals):
@@ -325,7 +336,7 @@ class LadderScorer:
 
     context: LadderContext
     totals: Any = None
-    acquisition_id: int = 0
+    acquisition_id: int | None = None
     pass_: int = 1
     role: str = "search"
     per_ion: bool = False
@@ -337,12 +348,24 @@ class LadderScorer:
     _key: str = field(default="", init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
+        from dataclasses import replace as _replace
+
         if self.context.parameters is None:
             raise ValueError("the ladder scorer scores with parameters; LadderIonReducer writes rows for a fit")
         if self.context.g == "purity" and self.totals is None:
             raise ValueError("these parameters' g is the purity's: give the run's window totals (totals=...)")
         object.__setattr__(self, "max_queries", _check_max_queries(self.max_queries))
-        object.__setattr__(self, "_key", self.context.parameters.key())
+        object.__setattr__(self, "acquisition_id", _check_acquisition(self.acquisition_id))
+        pass_, role = _check_role(self.pass_, self.role)
+        object.__setattr__(self, "pass_", pass_)
+        object.__setattr__(self, "role", role)
+        # The scorer's own copy of the parameters, read back from their table
+        # (checked whole), and the key of that copy: what scores is what the
+        # rows name, whatever the caller changes afterwards (Codex's
+        # re-review of PR A, #6).
+        snapshot = self.context.parameters.snapshot()
+        object.__setattr__(self, "context", _replace(self.context, parameters=snapshot))
+        object.__setattr__(self, "_key", snapshot.key())
 
     @property
     def outputs(self) -> dict[str, pa.Schema]:
@@ -352,16 +375,16 @@ class LadderScorer:
         return out
 
     def reduce(self, batch) -> dict[str, pa.Table]:
+        _check_unchanged(self.context.parameters, self._key)
         check_sweep(batch, self.context)
+        acq = _acquisition(batch, self.acquisition_id)
         evidence, ions = [], []
         for sub in _chunks(batch, self.max_queries):
             check_population(sub.plan, sub.queries)
-            lc = ladder_cells(sub, self.context, co_isolation=_co_isolation(sub, self.totals))
-            evidence.append(_evidence_rows(sub, lc, self.context, self.acquisition_id, self.pass_, self.role,
-                                           self._key))  # fmt: skip
+            lc = _ladder_cells(sub, self.context, co_isolation=_co_isolation(sub, self.totals))
+            evidence.append(_evidence_rows(sub, lc, self.context, acq, self.pass_, self.role, self._key))
             if self.per_ion:
-                ions.append(_ion_rows(sub, lc, self.context, self.acquisition_id, self.pass_, self.role,
-                                      candidates=False))  # fmt: skip
+                ions.append(_ion_rows(sub, lc, self.context, acq, self.pass_, self.role, candidates=False))
         out = {"ladder_evidence": pa.concat_tables(evidence) if evidence else LADDER_EVIDENCE_TABLE.empty_table()}
         if self.per_ion:
             out["ladder_ions"] = pa.concat_tables(ions) if ions else LADDER_ION_TABLE.empty_table()
@@ -377,7 +400,7 @@ class LadderIonReducer:
 
     context: LadderContext
     totals: Any = None
-    acquisition_id: int = 0
+    acquisition_id: int | None = None
     max_queries: int = 2048
     pass_: int = 1
     role: str = "search"
@@ -385,24 +408,50 @@ class LadderIonReducer:
     schema: ClassVar[pa.Schema] = LADDER_ION_TABLE
     gated: ClassVar[bool] = False
     zero_fills: ClassVar[bool] = True
+    _key: str = field(default="", init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
+        from dataclasses import replace as _replace
+
         object.__setattr__(self, "max_queries", _check_max_queries(self.max_queries))
+        object.__setattr__(self, "acquisition_id", _check_acquisition(self.acquisition_id))
+        pass_, role = _check_role(self.pass_, self.role)
+        object.__setattr__(self, "pass_", pass_)
+        object.__setattr__(self, "role", role)
         if self.context.g == "purity" and self.totals is None:
             raise ValueError("a purity g needs the run's window totals (totals=...)")
+        if self.context.parameters is not None:
+            snapshot = self.context.parameters.snapshot()
+            object.__setattr__(self, "context", _replace(self.context, parameters=snapshot))
+            object.__setattr__(self, "_key", snapshot.key())
 
     def reduce(self, batch) -> pa.Table:
+        _check_unchanged(self.context.parameters, self._key)
         check_sweep(batch, self.context)
         if batch.settings.shadows_for(2).cells != "eligible":
             raise ValueError("the ion rows of a fit need a chance count on every cell: MS2 shadows with "
                              "cells='eligible'")  # fmt: skip
+        acq = _acquisition(batch, self.acquisition_id)
         parts = []
         for sub in _chunks(batch, self.max_queries):
             check_population(sub.plan, sub.queries)
-            lc = ladder_cells(sub, self.context, co_isolation=_co_isolation(sub, self.totals))
-            parts.append(_ion_rows(sub, lc, self.context, self.acquisition_id, self.pass_, self.role,
-                                   candidates=True))  # fmt: skip
+            lc = _ladder_cells(sub, self.context, co_isolation=_co_isolation(sub, self.totals))
+            parts.append(_ion_rows(sub, lc, self.context, acq, self.pass_, self.role, candidates=True))
         return pa.concat_tables(parts) if parts else LADDER_ION_TABLE.empty_table()
+
+
+def _check_ms1_tolerance(ms1_tolerance) -> tuple[float, str]:
+    """An MS1 tolerance (value, unit): finite and positive, in ppm or Da
+    (Codex's re-review of PR A, #8: NaN and −1 ppm read every purity as
+    unknown, and changed E without an error)."""
+    try:
+        value, unit = ms1_tolerance
+    except (TypeError, ValueError):
+        raise ValueError(f"ms1_tolerance must be (value, unit), not {ms1_tolerance!r}") from None
+    value = _finite_positive("the MS1 tolerance", value)
+    if str(unit) not in ("ppm", "Da"):
+        raise ValueError(f"the MS1 tolerance is in ppm or Da, not {unit!r}")
+    return value, str(unit)
 
 
 def ladder_sweep_settings(
@@ -414,29 +463,33 @@ def ladder_sweep_settings(
     shadow_cells: str = "matched",
     **extra,
 ):
-    """The ``SweepSettings`` a ladder scorer reads (module docstring)."""
+    """The ``SweepSettings`` a ladder scorer reads (module docstring): its
+    shadows count only points of measured intensity (``measured``, D27)."""
     from constellation.massspec.sweep.engine import SweepSettings
     from constellation.massspec.sweep.shadows import ShadowSettings
 
-    tolerances = {2: (float(raw_ppm), "ppm")}
+    acquisition_id = _check_acquisition(acquisition_id)
+    tolerances = {2: (_finite_positive("raw_ppm", raw_ppm), "ppm")}
     rules = {2: "all"}
     if purity:
-        tolerances[1] = tuple(ms1_tolerance)
+        tolerances[1] = _check_ms1_tolerance(ms1_tolerance)
         rules[1] = "nearest"
-    shadows = ShadowSettings(cells=shadow_cells, shifts=SHADOW_SHIFTS, spacing=SHADOW_SPACING, tolerance_ppm=SHADOW_PPM)
+    shadows = ShadowSettings(cells=shadow_cells, shifts=SHADOW_SHIFTS, spacing=SHADOW_SPACING,
+                             tolerance_ppm=SHADOW_PPM, measured=True)  # fmt: skip
     return SweepSettings(tolerances=tolerances, rules=rules, point_features={2: ("percentile",)},
                          shadows={2: shadows}, acquisition_id=acquisition_id, **extra)  # fmt: skip
 
 
 def _check_targets(targets: pa.Table) -> None:
-    """A ladder needs a sequence and a charge, and a precursor score needs a
-    population: refuse targets without them (Codex's design review, L1; an
-    empty sequence too, its review of PR A, H6). The reducers check again,
-    on each batch's parsed sequences."""
-    for name in ("modified_sequence", "precursor_charge", "is_decoy"):
+    """A ladder needs a sequence and a charge, a row its target, and a
+    precursor score a population: refuse targets without them (Codex's
+    design review, L1; an empty sequence too, its review of PR A, H6; a
+    null target id, its re-review, #13). The reducers check again, on each
+    batch's parsed sequences."""
+    for name in ("target_id", "modified_sequence", "precursor_charge", "is_decoy"):
         if name not in targets.column_names or targets.column(name).null_count:
-            raise ValueError(f"every ladder target needs {name!r}: a b/y ladder is a sequence's at a charge, and "
-                             f"a score belongs to targets or to decoys")  # fmt: skip
+            raise ValueError(f"every ladder target needs {name!r}: a b/y ladder is a sequence's at a charge, a "
+                             f"row names its target, and a score belongs to targets or to decoys")  # fmt: skip
     if pc.any(pc.less(targets.column("precursor_charge"), 1)).as_py():
         raise ValueError("every ladder target needs a positive precursor charge")
     if pc.any(pc.equal(pc.utf8_length(targets.column("modified_sequence")), 0)).as_py():
@@ -491,10 +544,18 @@ def _plan_digest(plan) -> str:
     return h.hexdigest()
 
 
+#: Stamps of a sweep's output that say how it was laid out, not what its
+#: rows are: kept out of the ladder's stage key, which is the same for
+#: either layout (Codex's re-review of PR A, #15).
+_PHYSICAL_STAMPS = (b"x.massspec.sweep.layout",)
+
+
 def _sweep_record(settings, metadata: dict) -> dict:
     """The sweep's settings that make its rows (H4): tolerances, rules,
     point features, shadows, the m/z axis and its digest, and the stamps it
-    put on its outputs (scan and RT range among them)."""
+    put on the output (``metadata``, the scorer's evidence output's: until
+    Codex's re-review of PR A, #15, the reducer's name was looked up, which
+    is no output, and the stamps were always empty), less those of layout."""
     from constellation.massspec.sweep.features import describe
 
     return {
@@ -506,8 +567,66 @@ def _sweep_record(settings, metadata: dict) -> dict:
         "gate": None if settings.gate is None else repr(settings.gate),
         "mz_axis": settings.mz_axis,
         "mz_axis_digest": getattr(settings, "_mz_axis_digest", None),
-        "stamps": {k.decode(): v.decode() for k, v in sorted(metadata.items()) if k.startswith(b"x.massspec.sweep.")},
+        "stamps": {k.decode(): v.decode() for k, v in sorted(metadata.items())
+                   if k.startswith(b"x.massspec.sweep.") and k not in _PHYSICAL_STAMPS},  # fmt: skip
     }
+
+
+@dataclass(frozen=True)
+class LadderPlan:
+    """What :func:`ladder_plan` compiled: the plan, the channels it was
+    compiled with, the run's window totals (a purity g), and its isotopes:
+    how many the co-isolation sets need, how many the channels have, and
+    whether the caller gave the channels (a narrower plan then marks its
+    pairs ``purity_complete`` false, D10)."""
+
+    plan: Any
+    channels: Any
+    totals: Any
+    isotopes: dict
+
+
+def ladder_plan(bundle: Path | str, targets: pa.Table, *, supply: str = "scan", channels=None,
+                rt_window: float | None = None, isolation=None) -> LadderPlan:  # fmt: skip
+    """The plan a ladder scorer or a fit sweeps one acquisition with, made
+    one way for both (Codex's re-review of PR A, #10: the fit's documented
+    preset compiled six isotopes where the scorer widened them, so one pair
+    took purity bin 3 to score and the incomplete bin 10 to fit): MS2 with
+    ``channels`` (``ChannelSettings.for_ladder()`` by default); for a
+    ``supply`` of ``"purity"`` also MS1, with as many isotopes as the widest
+    envelope's co-isolation set needs unless ``channels`` are given, each
+    query's MS1 interval widened to its MS2 scans' brackets, and the run's
+    window totals. ``rt_window`` is a finite positive half-width (s)."""
+    from constellation.massspec.peptide.channels import ChannelSettings
+    from constellation.massspec.sweep import compile_queries
+    from constellation.massspec.sweep.windows import window_totals, with_ms1_brackets
+
+    if supply not in ("scan", "purity"):
+        raise ValueError(f"supply must be 'scan' or 'purity', got {supply!r}")
+    if rt_window is not None:
+        rt_window = _finite_positive("rt_window", rt_window)
+    _check_targets(targets)
+    purity = supply == "purity"
+    given = channels is not None
+    channels = channels or ChannelSettings.for_ladder()
+    levels = [1, 2] if purity else [2]
+    # Every ion of the ladder is a channel (no top N, so no acquired ranges):
+    # one outside its scan's range has no cell and scores 0.
+    plan = compile_queries(targets, levels=levels, channels=channels, rt_window=rt_window, isolation=isolation)
+    need = None
+    if purity:
+        need = _isotopes_needed(plan)
+        if not given and need > len(channels.offsets()):
+            channels = ChannelSettings.for_ladder(n_isotopes=need)
+            plan = compile_queries(targets, levels=levels, channels=channels, rt_window=rt_window,
+                                   isolation=isolation)  # fmt: skip
+    _check_channels(plan)
+    totals = None
+    if purity:
+        plan = with_ms1_brackets(plan, Path(bundle))
+        totals = window_totals(bundle, isolation=plan.isolation)
+    isotopes = {"given": given, "needed": need, "compiled": len(channels.offsets()) if purity else None}
+    return LadderPlan(plan=plan, channels=channels, totals=totals, isotopes=isotopes)
 
 
 def score_ladder(
@@ -535,25 +654,23 @@ def score_ladder(
     ms1_tolerance: tuple[float, str] = (10.0, "ppm"),
 ):
     """Score ``targets`` in one acquisition with ``parameters`` (module
-    docstring): compile their MS2 queries with ``channels``
-    (``ChannelSettings.for_ladder()`` by default), and their MS1 isotopes
-    with each query's MS1 interval widened to its MS2 scans' brackets where
-    the parameters' g is the purity's (by default with as many isotopes as
-    the widest envelope's co-isolation set needs; a plan given fewer marks
-    its pairs ``purity_complete`` false); sweep ``bundle`` with
-    :class:`LadderScorer`; return the ``SweepResult`` whose outputs carry
-    the feature set, the configuration, the parameters' key and the sweep's
-    settings (and a ``core.stages`` key over them, the targets, the run, its
-    analyzer, the offset applied and the scoring fold: Codex's review of
-    PR A, H4) in their metadata. ``configuration`` is the parameters'
-    objective by default."""
+    docstring): compile their queries (:func:`ladder_plan`, the plan a fit
+    makes too); sweep ``bundle`` with :class:`LadderScorer`; return the
+    ``SweepResult`` whose outputs carry the feature set, the configuration,
+    the parameters' key and the sweep's settings (and a ``core.stages`` key
+    over them, the targets, the run, its analyzer, the offset applied and the
+    scoring fold: Codex's review of PR A, H4) in their metadata.
+    ``configuration`` is the parameters' objective by default. ``fold`` is
+    the fold the run's pairs are held out of (scored by the parameters fitted
+    without it); None, the default, is pooled deployment (``ALL_FOLDS``,
+    D28)."""
     setup = _ladder_setup(bundle, targets, parameters, configuration=configuration, acquisition_id=acquisition_id,
                           raw_ppm=raw_ppm, channels=channels, rt_window=rt_window, isolation=isolation, mu_run=mu_run,
                           mu_source=mu_source, parity_offset=parity_offset, fold=fold, ms1_tolerance=ms1_tolerance)  # fmt: skip
-    scorer = LadderScorer(context=setup.context, totals=setup.totals, acquisition_id=acquisition_id, pass_=pass_,
-                          role=role, per_ion=per_ion)  # fmt: skip
+    scorer = LadderScorer(context=setup.context, totals=setup.totals, acquisition_id=setup.acquisition_id,
+                          pass_=pass_, role=role, per_ion=per_ion)  # fmt: skip
     return _ladder_run(bundle, setup, scorer, layout=layout, workers=workers, work_dir=work_dir, spill_dir=spill_dir,
-                       extra={"pass": pass_, "role": role})  # fmt: skip
+                       extra={"pass": scorer.pass_, "role": scorer.role})  # fmt: skip
 
 
 @dataclass(frozen=True)
@@ -562,6 +679,7 @@ class _Setup:
     plan: Any
     totals: Any
     settings: Any
+    acquisition_id: int
     record: dict
 
 
@@ -571,65 +689,52 @@ def _ladder_setup(bundle, targets, parameters, *, configuration, acquisition_id,
     provenance record known before the sweep, for a scoring sweep of
     ``targets`` in ``bundle`` (shared by :func:`score_ladder` and
     ``compete.compete_ladder``)."""
-    from constellation.massspec.peptide.channels import ChannelSettings
     from constellation.massspec.search.ladder.parameters import ALL_FOLDS
-    from constellation.massspec.sweep import compile_queries
-    from constellation.massspec.sweep.windows import window_totals, with_ms1_brackets
 
     configuration = configuration or parameters.objective
     _check_targets(targets)
+    acquisition_id = _check_acquisition(acquisition_id)
+    if acquisition_id is None:
+        raise ValueError("score_ladder needs the acquisition's id")
     ctx = LadderContext(parameters=parameters, configuration=configuration, mu_run=mu_run, mu_source=mu_source,
-                        parity_offset=parity_offset, fold=ALL_FOLDS if fold is None else int(fold))  # fmt: skip
-    raw_ppm = float(raw_ppm)
-    if not (np.isfinite(raw_ppm) and raw_ppm >= max(ctx.window_ppm, ctx.tight_ppm)):
+                        parity_offset=parity_offset, fold=ALL_FOLDS if fold is None else fold)  # fmt: skip
+    raw_ppm = _finite_positive("raw_ppm", raw_ppm)
+    if raw_ppm < max(ctx.window_ppm, ctx.tight_ppm):
         raise ValueError(f"raw_ppm ({raw_ppm}) must be finite and at least the matching window ({ctx.window_ppm} "
                          f"ppm) and the tight window ({ctx.tight_ppm} ppm)")  # fmt: skip
     purity = ctx.g == "purity"
-    given = channels is not None
-    channels = channels or ChannelSettings.for_ladder()
-    levels = [1, 2] if purity else [2]
-    # Every ion of the ladder is a channel (no top N, so no acquired ranges):
-    # one outside its scan's range has no cell and scores 0.
-    plan = compile_queries(targets, levels=levels, channels=channels, rt_window=rt_window, isolation=isolation)
-    if purity and not given:
-        need = _isotopes_needed(plan)
-        if need > len(channels.offsets()):
-            channels = ChannelSettings.for_ladder(n_isotopes=need)
-            plan = compile_queries(targets, levels=levels, channels=channels, rt_window=rt_window,
-                                   isolation=isolation)  # fmt: skip
-    _check_channels(plan)
-    totals = None
-    if purity:
-        plan = with_ms1_brackets(plan, Path(bundle))
-        totals = window_totals(bundle, isolation=plan.isolation)
+    ms1_tolerance = _check_ms1_tolerance(ms1_tolerance)
+    lp = ladder_plan(bundle, targets, supply=ctx.g, channels=channels, rt_window=rt_window, isolation=isolation)
+    plan, channels, totals = lp.plan, lp.channels, lp.totals
     settings = ladder_sweep_settings(raw_ppm=raw_ppm, acquisition_id=acquisition_id, purity=purity,
                                      ms1_tolerance=ms1_tolerance)  # fmt: skip
     record = {
         "feature_set": FEATURE_SET,
-        "context": ctx.describe(),
         "acquisition_id": int(acquisition_id),
         "targets": _plan_digest(plan),
         "channels": channels.to_dict(),
+        "isotopes": lp.isotopes,
         "raw_ppm": raw_ppm,
         "ms1_tolerance": list(ms1_tolerance) if purity else None,
         "window_totals": None if totals is None else totals.key,
         "isolation": plan.isolation.describe(),
-        "rt_window": rt_window,
+        "rt_window": None if rt_window is None else float(rt_window),
     }
-    return _Setup(ctx, plan, totals, settings, record)
+    return _Setup(ctx, plan, totals, settings, acquisition_id, record)
 
 
 def _ladder_run(bundle, setup: _Setup, reducer, *, layout, workers, work_dir, spill_dir, extra: dict):
     """Sweep ``bundle`` with ``reducer`` and stamp its outputs with the
-    feature set, the record completed by what the sweep read (the run, its
-    analyzer, the offset applied, the scoring fold, the sweep's settings and
-    stamps, the outputs' versions), ``extra``, and a ``core.stages`` key."""
+    feature set, the record completed by what the sweep read (the context as
+    the reducer holds it, the run, its analyzer, the offset applied, the
+    scoring fold, the sweep's settings and stamps, the outputs' versions),
+    ``extra``, and a ``core.stages`` key."""
     from constellation.core.stages import stage_key
     from constellation.massspec.sweep.engine import sweep
 
     result = sweep(bundle, setup.plan, setup.settings, reducers=[reducer], layout=layout, workers=workers,
                    work_dir=work_dir, spill_dir=spill_dir)  # fmt: skip
-    ctx = setup.context
+    ctx = getattr(reducer, "context", setup.context)
     parameters = ctx.parameters
     scans = result.scans
     analyzer = scans.one_analyzer(2, "the ladder scorer")
@@ -640,10 +745,11 @@ def _ladder_run(bundle, setup: _Setup, reducer, *, layout, workers, work_dir, sp
         if mu is None:
             mu = parameters.offset(scans.source, analyzer)
             source = "fitted" if mu is not None else "none"
-        applied = {"mu_run": 0.0 if mu is None else float(mu), "mu_source": source}
+        applied = {"mu_run": 0.0 if mu is None else float(mu) + 0.0, "mu_source": source}
     names = reducer.outputs if hasattr(reducer, "outputs") else {reducer.name: reducer.schema}
     record = {
         **setup.record,
+        "context": ctx.describe(),
         "run": scans.source,
         "analyzer": analyzer,
         "offset": applied,
@@ -778,12 +884,18 @@ def ladder_ion_rows(
 
 
 _SCORE_COLUMNS = ("acquisition_id", "pass", "role", "precursor_id", "modified_sequence", "precursor_charge",
-                  "is_decoy", "decoy_set", "evidence", "scan")  # fmt: skip
+                  "is_decoy", "decoy_set", "evidence", "scan", "fold", "feature_version")  # fmt: skip
+#: What a precursor score's rows must agree on beyond its key (Codex's
+#: second re-review of PR A, A): the fold they were scored in (held-out k,
+#: or pooled -1) and the feature definition's version.
+_REGIME = ["fold", "feature_version"]
 
 
-def _batches(evidence, columns: list[str]):
+def _batches(evidence, columns: list[str], max_rows: int):
     """Record batches of ``evidence``: a table, a dataset, or a path to a
-    Parquet file or directory, read column-projected (M10)."""
+    Parquet file or directory, read column-projected (M10), none longer than
+    ``max_rows`` (Codex's re-review of PR A, #11: a table went through
+    whole)."""
     import pyarrow.dataset as ds
 
     if isinstance(evidence, (str, Path)):
@@ -793,12 +905,20 @@ def _batches(evidence, columns: list[str]):
     absent = [c for c in columns if c not in evidence.schema.names]
     if absent == ["parameters"]:
         raise ValueError("the evidence rows name no parameters (no 'parameters' column): give engine=")
+    if "feature_version" in absent or "fold" in absent:
+        raise ValueError("evidence rows without the fold and feature version of each row (LadderEvidenceTable v3): "
+                         "rows of another feature definition or fold cannot be told apart, so are not reduced")  # fmt: skip
     if absent:
         raise ValueError(f"not ladder evidence rows: no {', '.join(absent)}")
     if isinstance(evidence, pa.Table):
-        yield from evidence.select(columns).to_batches()
+        # A reader, not ``to_batches`` (a list of every batch at once: Codex's
+        # second re-review of PR A, J).
+        source = evidence.select(columns).to_reader(max_chunksize=max_rows)
     else:
-        yield from evidence.to_batches(columns=columns)
+        source = evidence.to_batches(columns=columns, batch_size=max_rows)
+    for b in source:
+        for start in range(0, b.num_rows, max_rows):
+            yield b.slice(start, max_rows)
 
 
 def _best_per_key(t: pa.Table, keys: list[str]) -> pa.Table:
@@ -820,52 +940,115 @@ def _best_per_key(t: pa.Table, keys: list[str]) -> pa.Table:
     return t.filter(pa.array(first))
 
 
+def _check_score_rows(t: pa.Table) -> None:
+    """Refuse evidence rows no precursor score can be written from (Codex's
+    review of PR A, H5, H6; its re-review, #14; its second re-review, F: a
+    null sequence or charge passed the reduction and failed the Parquet
+    write, and a role of None and a pass of 0 survived): every field the
+    destination requires, and the row's regime, valid."""
+    if t.column("is_decoy").null_count:
+        raise ValueError("an evidence row has no population (is_decoy null): a score belongs to targets or to "
+                         "decoys")  # fmt: skip
+    ev = t.column("evidence")
+    if ev.null_count or not pc.all(pc.is_finite(ev)).as_py():
+        raise ValueError("an evidence row's E is null or not finite: no score is made of it")
+    for name in ("acquisition_id", "modified_sequence", "precursor_charge", "pass", "role", "fold",
+                 "feature_version"):  # fmt: skip
+        if t.column(name).null_count:
+            raise ValueError(f"an evidence row has no {name}: no precursor score is written of it")
+    if pc.any(pc.equal(pc.utf8_length(t.column("modified_sequence")), 0)).as_py():
+        raise ValueError("an evidence row's modified_sequence is empty")
+    if pc.any(pc.less(t.column("precursor_charge"), 1)).as_py():
+        raise ValueError("an evidence row's precursor charge is not positive")
+    p = t.column("pass")
+    if pc.any(pc.or_(pc.less(p, 1), pc.greater(p, 127))).as_py():
+        raise ValueError("an evidence row's pass is not in 1..127")
+    if pc.any(pc.equal(pc.utf8_length(t.column("role")), 0)).as_py():
+        raise ValueError("an evidence row names no role")
+    f = t.column("fold")
+    if pc.any(pc.or_(pc.less(f, -1), pc.greater(f, 127))).as_py():
+        raise ValueError("an evidence row's fold is not -1 (pooled) or 0..127")
+    if pc.any(pc.less(t.column("feature_version"), 1)).as_py():
+        raise ValueError("an evidence row's feature version is not positive")
+
+
 def ladder_precursor_scores(evidence, *, engine: str | None = None, max_rows: int = 1 << 20) -> pa.Table:
     """``PRECURSOR_SCORE_TABLE`` rows from :data:`LADDER_EVIDENCE_TABLE` rows
     (a table, a dataset, or a Parquet file or directory, streamed by record
-    batch and reduced to one row per key as it is read; M10): one per
-    ``search.PRECURSOR_SCORE_KEY``, its score the best E over its rows (ties
-    to the earlier scan), q-value and PEP null. A query whose every pair is
-    out of range still has E = 0.
+    batches of at most ``max_rows`` and reduced to one row per key as it is
+    read; M10): one per ``search.PRECURSOR_SCORE_KEY``, its score the best E
+    over its rows (ties to the earlier scan), q-value and PEP null. A query
+    whose every pair is out of range still has E = 0.
+
+    The rows held are reduced again whenever they reach twice what the last
+    reduction left (and at least ``max_rows``), so each row is sorted a
+    bounded number of times however many keys there are (Codex's re-review
+    of PR A, #11: past ``max_rows`` keys every batch re-sorted every winner,
+    quadratic in the keys).
 
     The engine is ``ladder-evidence:<parameters' key>``, read row by row from
     the ``parameters`` column, or ``engine`` when given: rows of several
-    parameter sets are never relabelled as one (M4). Refused (H5, H6): a
-    row of unknown population, rows lacking the ``parameters`` column with
-    no ``engine``, and one key that names two precursors."""
+    parameter sets are never relabelled as one (M4). Refused (H5, H6, #14):
+    a row of unknown population, an E that is not finite, rows lacking the
+    ``parameters`` column with no ``engine``, an empty parameters key or
+    engine, and one key that names two precursors.
+
+    One key's rows are of one regime (Codex's second re-review of PR A, A):
+    one fold (a held-out k, or pooled deployment) and one feature version,
+    across every batch and file; rows of another are refused, never reduced
+    with them (a pooled 31.1 had replaced a held-out 23.6). Rows of different
+    acquisitions may be of different folds: the acquisition is in the key.
+    Every field the destination requires is checked before any row is
+    sorted (F)."""
     from constellation.massspec.search.schemas import PRECURSOR_SCORE_TABLE
     from constellation.massspec.search.search import PRECURSOR_SCORE_KEY
 
+    if isinstance(max_rows, bool) or not isinstance(max_rows, (int, np.integer)) or int(max_rows) < 1:
+        raise ValueError(f"max_rows must be an integer >= 1; got {max_rows!r}")
+    max_rows = int(max_rows)
+    if engine is not None and (not isinstance(engine, str) or not engine):
+        raise ValueError("engine must name the engine; got an empty one")
     keys = ["modified_sequence", "precursor_charge", "acquisition_id", "engine", "is_decoy", "decoy_set", "pass",
             "role"]  # fmt: skip
     assert len(keys) == len(PRECURSOR_SCORE_KEY)
     columns = list(_SCORE_COLUMNS) + ([] if engine is not None else ["parameters"])
     held: list[pa.Table] = []
     n_held = 0
+    reduced = 0
+
+    # Rows are reduced per key, precursor and regime, so a key's rows of two
+    # regimes both survive to the end, where they are refused.
+    per = keys + ["precursor_id"] + _REGIME
 
     def reduce_held() -> pa.Table:
-        return _best_per_key(pa.concat_tables(held), keys + ["precursor_id"])
+        return _best_per_key(pa.concat_tables(held), per)
 
-    for b in _batches(evidence, columns):
+    for b in _batches(evidence, columns, max_rows):
         t = pa.Table.from_batches([b])
         if t.num_rows == 0:
             continue
-        if t.column("is_decoy").null_count:
-            raise ValueError("an evidence row has no population (is_decoy null): a score belongs to targets or to "
-                             "decoys")  # fmt: skip
-        eng = (pa.array([engine] * t.num_rows, pa.string()) if engine is not None else
-               pc.binary_join_element_wise(FEATURE_SET["name"], t.column("parameters"), ":"))  # fmt: skip
-        if eng.null_count:
-            raise ValueError("an evidence row names no parameters: give engine=")
+        _check_score_rows(t)
+        if engine is not None:
+            eng = pa.array([engine] * t.num_rows, pa.string())
+        else:
+            params = t.column("parameters")
+            if params.null_count or pc.any(pc.equal(pc.utf8_length(params), 0)).as_py():
+                raise ValueError("an evidence row names no parameters (null or empty): give engine=")
+            eng = pc.binary_join_element_wise(FEATURE_SET["name"], params, ":")
         t = t.append_column("engine", eng).drop_columns([c for c in ("parameters",) if c in t.column_names])
-        held.append(_best_per_key(t, keys + ["precursor_id"]))
+        held.append(_best_per_key(t, per))
         n_held += held[-1].num_rows
-        if n_held > max_rows:
+        if n_held > max(max_rows, 2 * reduced):
             held = [reduce_held()]
-            n_held = held[0].num_rows
+            n_held = reduced = held[0].num_rows
     if not held:
         return PRECURSOR_SCORE_TABLE.empty_table()
-    per_precursor = reduce_held()
+    per_regime = reduce_held()
+    per_precursor = _best_per_key(per_regime, keys + ["precursor_id"])
+    if per_precursor.num_rows != per_regime.num_rows:
+        raise ValueError("one precursor score key (sequence, charge, acquisition, engine, population, pass, role) "
+                         "holds rows of several folds or feature versions (a held-out fold's and pooled "
+                         "deployment's, or two feature definitions'): reduce them apart")  # fmt: skip
     best = _best_per_key(per_precursor, keys)
     if best.num_rows != per_precursor.num_rows:
         raise ValueError("one precursor score key (sequence, charge, acquisition, engine, population, pass, role) "
