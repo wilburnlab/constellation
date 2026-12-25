@@ -36,6 +36,8 @@ ALPHABET = list("ACDEFGHILMNPQSTVWY")
 
 
 def random_targets(bundle: Path, n: int, family_size: int, seed: int = 0):
+    from constellation.massspec.library.families import stamp_families
+
     import pyarrow as pa
     import pyarrow.parquet as pq
 
@@ -53,7 +55,7 @@ def random_targets(bundle: Path, n: int, family_size: int, seed: int = 0):
                      "precursor_charge": int(rng.integers(2, 4)), "is_decoy": bool(f % 2),
                      "rt_center": float(rng.uniform(lo, hi))})  # fmt: skip
         fam.append({"peptide_id": 10_000 + i, "identity_family": f, "localization_family": i})
-    return pa.Table.from_pylist(rows, schema=XIC_TARGET_TABLE), pa.Table.from_pylist(fam)
+    return pa.Table.from_pylist(rows, schema=XIC_TARGET_TABLE), stamp_families(pa.Table.from_pylist(fam), "bench-random")
 
 
 def synthetic_bundle(out: Path, n_scans: int, seed: int = 0) -> Path:
