@@ -319,8 +319,10 @@ def shadow_cells(
     the chunk's scans times its channels. A point of non-finite m/z is never
     a hit; ``finite`` says the caller has dropped them (a sweep's blocks
     have none), so the group's points are not looked over again for each
-    call. ``kernel`` is accepted and not needed: the rows are the
-    kernels'."""
+    call. Of ``kernel``, ``max_elements`` bounds the points gathered at once
+    for the most intense of each position (:func:`_interval_max`; the
+    Claude review of §1.5: the caller's budget did not reach it), the rest
+    not needed: the rows are the kernels'."""
     from constellation.massspec.sweep.kernel import _finite_points, _half
 
     none = (np.empty(0, np.int64), np.empty(0, np.int64), np.empty(0, np.float64), np.empty(0, np.int64))
@@ -347,7 +349,8 @@ def shadow_cells(
                 np.zeros(cell.size, np.int64))  # fmt: skip
     top = np.zeros(q.size)
     at = np.flatnonzero(hit)
-    top[at] = _interval_max(points_intensity, a[at], b[at])
+    top[at] = _interval_max(points_intensity, a[at], b[at],
+                            budget=int(kernel.get("max_elements") or INTERVAL_POINTS))  # fmt: skip
     hit2, top2 = hit.reshape(n_cells, k), top.reshape(n_cells, k)
     count = hit2.sum(axis=1).astype(np.int64)
     cell = np.flatnonzero(count > 0)

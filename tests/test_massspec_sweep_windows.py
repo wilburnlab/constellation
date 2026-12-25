@@ -331,6 +331,7 @@ def _purity_scans(plan, ms1: list[dict[int, list[float]]], others: list[float], 
 class _Purity:
     name, gated, zero_fills = "purity", False, True
     schema = CO_ISOLATION_TABLE
+    joins_by_run = True  # it joins window totals by scan number
 
     def __init__(self, totals):
         self.totals = totals
