@@ -282,6 +282,11 @@ def _widened(a: np.ndarray, tolerance: float, unit: ToleranceUnit) -> tuple[np.n
     raise ValueError(f"unit must be 'ppm' or 'Da', got {unit!r}")
 
 
+#: The most distinct channel tolerances :func:`match_by_point` matches a
+#: set at a time; a group with more is matched channel-driven.
+POINT_TOLERANCE_SETS = 16
+
+
 def match_by_point(
     points_mz: np.ndarray,
     points_intensity: np.ndarray,
@@ -299,9 +304,27 @@ def match_by_point(
     rule's exact test. Rows by (row, channel, point), or for ``nearest``
     in no particular order with ``sort=False`` (a caller that sorts its
     matches itself, as the sweep does). ``tolerance``: one number, or one
-    per channel, widened by the largest."""
+    per channel. Channels of different tolerances are matched a tolerance
+    at a time, each set widened by its own: widened by the largest, one
+    9 Da channel among 0.0001 Da ones made a candidate of every (point,
+    channel) pair (72 MB for 1,000 channels; Codex's third review of §1.5).
+    Past :data:`POINT_TOLERANCE_SETS` distinct tolerances the group is
+    matched channel-driven, which gives the same rows."""
     if rows.size == 0 or channel_mz.size == 0:
         return GroupMatches.empty()
+    tol = np.asarray(tolerance, np.float64)
+    if tol.ndim and tol.size and float(tol.max()) != float(tol.min()):
+        values, of = np.unique(tol, return_inverse=True)
+        if values.size > POINT_TOLERANCE_SETS:
+            return match_by_channel(points_mz, points_intensity, offsets, rows, channel_mz, rule, tolerance, unit)
+        parts = []
+        for i in range(values.size):
+            sel = np.flatnonzero(of == i)
+            m = match_by_point(points_mz, points_intensity, offsets, rows, channel_mz[sel], rule, float(values[i]),
+                               unit, sort=sort)  # fmt: skip
+            parts.append(GroupMatches(m.row, sel[m.channel], m.point, m.n_points, m.mz, m.intensity))
+        out = _concat(parts)
+        return _sorted(out) if sort or rule.name != "nearest" else out
     compact = _finite_points(points_mz, points_intensity, offsets, rows)
     if compact is not None:
         m = match_by_point(*compact[:4], channel_mz, rule, tolerance, unit, sort=sort)

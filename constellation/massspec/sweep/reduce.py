@@ -81,7 +81,12 @@ def _decode(codes: np.ndarray, vocabulary: tuple[str, ...]) -> pa.Array:
 def gaps_from_windows(windows: list) -> tuple[np.ndarray | None, np.ndarray, np.ndarray]:
     """``Ledger`` gaps (offsets, lower, upper) from each scan's list of
     ``(lower, upper)`` ranges (None, or a list of one, for a scan of one
-    range): None offsets when no scan has several."""
+    range): None offsets when no scan has several. A gap is what no range
+    covers between the lowest and the highest: the ranges are merged first
+    (by the highest upper bound so far), so a range inside another makes no
+    gap (Codex's third review of §1.5: [-2, 5], [-1, 1], [6, 8] made a gap
+    from 1 to 6 and a coverage of 0.5 where it was 0.9). The gaps are
+    disjoint and in order."""
     if not any(w is not None and len(w) > 1 for w in windows):
         return None, np.empty(0), np.empty(0)
     offsets = [0]
@@ -91,15 +96,24 @@ def gaps_from_windows(windows: list) -> tuple[np.ndarray | None, np.ndarray, np.
         if w is not None and len(w) > 1:
             ranges = sorted((float(r["lower"] if isinstance(r, dict) else r[0]),
                              float(r["upper"] if isinstance(r, dict) else r[1])) for r in w)  # fmt: skip
-            for (_, hi), (lo, _) in zip(ranges[:-1], ranges[1:]):
-                if lo > hi:
-                    lower.append(hi)
+            reach = ranges[0][1]
+            for lo, hi in ranges[1:]:
+                if lo > reach:
+                    lower.append(reach)
                     upper.append(lo)
+                reach = max(reach, hi)
         offsets.append(len(lower))
     return np.asarray(offsets, np.int64), np.asarray(lower, np.float64), np.asarray(upper, np.float64)
 
 #: The run a ledger's table is of (``Ledger.source``), in its schema metadata.
 RUN_KEY = b"x.massspec.sweep.run"
+#: The m/z curve a ledger's acquired ranges are on (``Ledger.mz_axis_digest``).
+AXIS_DIGEST_KEY = b"x.massspec.sweep.ledger_mz_axis_digest"
+
+#: The steepest a curve's shift may rise between knots, in Th per Th, for
+#: its correction to keep the order of m/z values (``Ledger.on_axis``): a
+#: measured curve moves by hundredths of a Th over tens of Th.
+_STEEPEST_SHIFT = 0.5
 
 
 @dataclass(frozen=True)
@@ -190,6 +204,10 @@ class Ledger:
     #: totals) is never joined to another's by scan number; None for a
     #: table of points.
     source: str | None = None
+    #: The m/z curve (``MzAxis.content_digest``) the acquired ranges
+    #: (``scan_lower`` / ``scan_upper`` and the gaps) are on, None for the
+    #: m/z the instrument stored (:meth:`on_axis`).
+    mz_axis_digest: str | None = None
     #: Built on first use: each level's WindowIndex (eligibility is
     #: decided on it at every call, so it is built once, not regrouped).
     _cache: dict = field(default_factory=dict, compare=False, repr=False)
@@ -409,9 +427,12 @@ class Ledger:
             },
             schema=SWEEP_SCAN_TABLE,
         )
-        if self.source is None:
-            return table
-        return table.replace_schema_metadata({**(table.schema.metadata or {}), RUN_KEY: self.source.encode()})
+        meta = dict(table.schema.metadata or {})
+        if self.source is not None:
+            meta[RUN_KEY] = self.source.encode()
+        if self.mz_axis_digest is not None:
+            meta[AXIS_DIGEST_KEY] = self.mz_axis_digest.encode()
+        return table.replace_schema_metadata(meta)
 
     def _windows_column(self) -> pa.Array:
         """Each scan's ranges when it has several (null otherwise), from its
@@ -429,6 +450,52 @@ class Ledger:
                      self.scan_upper[i]]  # fmt: skip
             out.append([{"lower": float(lo), "upper": float(hi)} for lo, hi in zip(edges[0::2], edges[1::2])])
         return pa.array(out, windows_type)
+
+    def on_axis(self, axis) -> Ledger:
+        """This ledger with its scans' acquired ranges (the scan range and
+        the gaps between ranges) taken through ``axis``'s correction at each
+        scan's level, so that a corrected point, a theoretical channel and
+        a shadow position are judged against the range on the axis they are
+        on (Codex's third review of §1.5: coverage, channels and shadows
+        were judged corrected against stored bounds, and a point's stored
+        m/z recovered from its corrected one by a fixed point that lost a
+        point on a bound by 1.9e-12 Th). A level whose curve is undetermined
+        keeps its stored ranges (a sweep refuses to correct it). The curve
+        must keep the order of m/z values (its shift rising by less than
+        half a Th per Th), so a corrected point lies inside a corrected range
+        exactly where its stored m/z lies inside the stored one, up to a
+        tie within one floating step of a bound; and the point and the bound
+        go through the same arithmetic, so a point on a bound stays on it.
+        The ranges recorded are those of the ledger given, never corrected
+        twice."""
+        if self.mz_axis_digest is not None:
+            raise ValueError("this ledger's acquired ranges are already on an m/z axis")
+        levels = [int(lv) for lv in np.unique(self.level) if axis.is_determined(int(lv))]
+        for lv in levels:
+            xs, ys = axis.knots(lv)
+            if xs.size > 1:
+                with np.errstate(divide="ignore", invalid="ignore"):
+                    slope = np.diff(ys) / np.diff(xs)
+                if not (np.all(np.diff(xs) > 0) and np.all(slope < _STEEPEST_SHIFT)):
+                    raise ValueError(f"m/z axis {axis.key!r}: its MS{lv} curve does not keep the order of m/z values "
+                                     f"(knots out of order, or a shift rising by {_STEEPEST_SHIFT} Th per Th or more)")  # fmt: skip
+        lower, upper = self.scan_lower.copy(), self.scan_upper.copy()
+        gap_lower = None if self.gap_lower is None else self.gap_lower.copy()
+        gap_upper = None if self.gap_upper is None else self.gap_upper.copy()
+        gap_level = (np.repeat(self.level, np.diff(self.gap_offsets)) if self.gap_offsets is not None
+                     else np.empty(0, self.level.dtype))  # fmt: skip
+        for lv in levels:
+            at = self.level == lv
+            for values in (lower, upper):
+                known = at & ~np.isnan(values)
+                values[known] = axis.corrected(lv, values[known])
+            if self.gap_offsets is not None:
+                g = gap_level == lv
+                gap_lower[g] = axis.corrected(lv, gap_lower[g])
+                gap_upper[g] = axis.corrected(lv, gap_upper[g])
+        out = replace(self, scan_lower=lower, scan_upper=upper, gap_lower=gap_lower, gap_upper=gap_upper,
+                      mz_axis_digest=axis.content_digest(), _cache={})  # fmt: skip
+        return out
 
     def acquired(self, rows: np.ndarray, mz: np.ndarray) -> np.ndarray:
         """Whether each m/z lies inside its scan's (ledger ``rows``)
@@ -587,7 +654,10 @@ def _eligible_ranges(plan: QueryPlan, s: Ledger, level: int, queries: np.ndarray
     index = s.window_index(level)
     fragments = level > 1
     assigned = plan.assigned_scan if fragments else None
-    scan_rows = s.scan_rows(plan.assigned_scan) if fragments and (plan.assigned_scan >= 0).any() else None
+    # Each query's assigned scan as a ledger row, looked up for the pairs
+    # that need it (the whole plan's were, for every batch, until Codex's
+    # third review of §1.5).
+    scan_rows = (lambda qs: s.scan_rows(plan.assigned_scan[qs])) if fragments else None
     rt_lo, rt_hi = plan.rt_bounds(level)
     q, start, count = eligible_pairs(index, queries, plan.isolation_points if fragments else None, rt_lo,
                                      rt_hi, assigned, gate=fragments, isolation=plan.isolation,
@@ -873,8 +943,10 @@ class QueryBatch:
         intensity = np.where(found, sh.intensity[src] if sh.n else np.nan, np.nan)
         hits = np.where(found, sh.hits[src] if sh.n else 0, 0).astype(np.int64)
         exposed = np.full(cells.n, -1, np.int64)
+        exposed_hits = np.where(defined & ~found, 0, -1).astype(np.int64)
         if found.any():
             exposed[found] = sh.exposed[src[found]]
+            exposed_hits[found] = sh.exposed_hits[src[found]]
         rest = np.flatnonzero(defined & ~found)
         if rest.size:
             kind = "fragment_charge" if cells.level > 1 else "precursor_charge"
@@ -882,7 +954,7 @@ class QueryBatch:
             exposed[rest] = exposure(self.scans, cells.row[rest], cells.channels.mz[idx],
                                      getattr(cells.channels, kind)[idx], shadowed)  # fmt: skip
         return replace(cells, shadow_count=count, shadow_intensity=intensity, shadow_hits=hits,
-                       shadow_exposed=exposed)  # fmt: skip
+                       shadow_exposed=exposed, shadow_exposed_hits=exposed_hits)  # fmt: skip
 
     def _cells(self, level: int, *, fill: bool = True, queries: np.ndarray | None = None) -> Cells:
         channels = self.plan.channels_for_level(level)
@@ -1068,6 +1140,12 @@ class Cells:
     #: chance model divides ``shadow_count`` by, which is out of every
     #: position, the pilot's (Codex's second review of §1.5).
     shadow_exposed: np.ndarray | None = None
+    #: How many of those acquired positions were hit (-1 for a cell not
+    #: given shadows): a chance rate is ``shadow_exposed_hits /
+    #: shadow_exposed``, and there is none where ``shadow_exposed`` is 0
+    #: (Codex's third review of §1.5: ``shadow_count`` counts a position its
+    #: scan did not acquire when a point within its tolerance was).
+    shadow_exposed_hits: np.ndarray | None = None
 
     @property
     def n(self) -> int:

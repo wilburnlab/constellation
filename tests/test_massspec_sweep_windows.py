@@ -91,7 +91,14 @@ def _brute_totals(scans) -> dict[int, tuple]:
         def coverage(m):
             if hi == lo:
                 return float(any(a <= lo <= z for a, z in ranges(m)))
-            return sum(max(min(hi, z) - max(lo, a), 0.0) for a, z in ranges(m)) / (hi - lo)
+            # Ranges merged first: one nested in another is acquired once.
+            merged = []
+            for a, z in sorted(ranges(m)):
+                if merged and a <= merged[-1][1]:
+                    merged[-1][1] = max(merged[-1][1], z)
+                else:
+                    merged.append([a, z])
+            return sum(max(min(hi, z) - max(lo, a), 0.0) for a, z in merged) / (hi - lo)
 
         def total(m):
             if coverage(m) == 0:
@@ -529,17 +536,21 @@ def test_two_runs_of_one_size_are_two_runs(tmp_path):
     assert pair is not None, "no two runs of one size to compare"
     a, b = (tmp_path / str(j) for j in pair)
     assert run_identity(a) != run_identity(b)
-    assert (a / RUN_IDENTITY_FILE).exists() and run_identity(a) == run_identity(a)
+    # Hashed each time it is asked, never kept beside the bundle (Codex's
+    # third review of §1.5: a kept identity was read again by a stat).
+    assert run_identity(a) == run_identity(a) and not (a / RUN_IDENTITY_FILE).exists()
     theirs = window_totals(b, store=False)
     assert window_totals(a, store=False).key != theirs.key
     with pytest.raises(ValueError, match="another run"):
         _purity(tmp_path, plan, None, name=str(pair[0]), totals=theirs)
-    # A file changed under the cache is read again: a's peaks replaced by b's.
+    # A file changed is read again: a's peaks replaced by b's (with their
+    # times set back, as Codex's third review did: the kept identity held).
     import shutil
 
     for mine, other in zip(peak_paths(a), peak_paths(b), strict=True):
+        st = mine.stat()
         shutil.copyfile(other, mine)
-        os.utime(mine, ns=(mine.stat().st_mtime_ns + 10**9,) * 2)
+        os.utime(mine, ns=(st.st_atime_ns, st.st_mtime_ns))
     assert run_identity(a) == run_identity(b)
 
 

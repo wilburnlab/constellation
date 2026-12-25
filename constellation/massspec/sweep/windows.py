@@ -9,11 +9,14 @@ One rule decides which MS1 points are counted, in the total and in the
 query's own alike (Codex's second review of §1.5):
 
 - **acquired**: the point lies inside its scan's recorded range and not in
-  a gap between its ranges (``Ledger.acquired``), judged on the m/z the
-  instrument stored, which the range was recorded on. Where the sweep
-  corrects the m/z axis, the stored m/z is the corrected one taken back
-  through the curve (to within rounding), the same function of the same
-  value in both sums, so the query's own is always part of the total;
+  a gap between its ranges (``Ledger.acquired``). Where the sweep corrects
+  the m/z axis, the ranges are corrected with the points
+  (``Ledger.on_axis``), and a corrected point is judged against them: the
+  same arithmetic on the same stored values, so a point on a bound stays on
+  it and the query's own is always part of the total (until Codex's third
+  review of §1.5 a point's stored m/z was recovered from its corrected one,
+  and the window's coverage, a channel and a shadow position were judged
+  corrected against stored bounds);
 - **transmitted**: the window's filter gives the point's corrected m/z a
   weight above 0 (the rectangle: inside the window's own bounds);
 - and its intensity is a measurement: a counted point whose intensity is
@@ -91,8 +94,9 @@ ledger, which a search shares with sweeps that never ask for them.
 from __future__ import annotations
 
 import json
+import os
+import warnings
 from dataclasses import dataclass, field, replace
-from functools import cached_property
 from pathlib import Path
 
 import numpy as np
@@ -122,7 +126,12 @@ __all__ = [
 #: with a counted point of no measured intensity is null; keyed by the
 #: run's bytes and the curve's values. The share gained ``status``,
 #: ``weight_next``, ``coverage_prev`` / ``coverage_next`` and ``complete``.
-WINDOW_TOTALS_VERSION = 4
+#: 5 (Codex's third review of §1.5): acquisition, coverage included, judged
+#: on the m/z axis the points are on (the scans' ranges corrected,
+#: ``Ledger.on_axis``), and nested ranges merged; a share with no
+#: precursor m/z to anchor its envelope, or a channel off the envelope's
+#: mass, is unknown and not ``complete``.
+WINDOW_TOTALS_VERSION = 5
 
 WINDOW_TOTAL_TABLE: pa.Schema = pa.schema(
     [
@@ -220,10 +229,14 @@ def with_ms1_brackets(plan, ledger):
 
         bundle = Path(ledger)
         require_scans(read_bundle_manifest(bundle), bundle, "MS1 brackets")
-        ledger = _scan_metadata(bundle)
+        ledger = _scan_metadata(bundle, source=None)
     rows, prev, nxt = ms1_brackets(ledger.scan, ledger.level, ledger.rt)
     lo, hi = plan.rt_lo.astype(np.float64), plan.rt_hi.astype(np.float64)
-    ms1_lo, ms1_hi = lo.copy(), hi.copy()
+    # Widened from the MS1 interval the plan has (its own where it has one):
+    # a union, never narrower (Codex's third review of §1.5: an interval of
+    # [-10, 40] became the brackets' [0, 10]).
+    have_lo, have_hi = (np.asarray(b, np.float64) for b in plan.rt_bounds(1))
+    ms1_lo, ms1_hi = have_lo.copy(), have_hi.copy()
     if rows.size:
         rt2 = ledger.rt[rows]  # ascending: the rows come in acquisition order
         prev_rt = np.where(prev >= 0, ledger.rt[np.maximum(prev, 0)], np.nan)
@@ -232,33 +245,22 @@ def with_ms1_brackets(plan, ledger):
         last = np.searchsorted(rt2, hi, side="right") - 1
         has = (first <= last) & (first < rt2.size) & (last >= 0)
         f, la = np.minimum(first, rt2.size - 1), np.maximum(last, 0)
-        ms1_lo = np.where(has & ~np.isnan(prev_rt[f]), np.fmin(lo, prev_rt[f]), lo)
-        ms1_hi = np.where(has & ~np.isnan(next_rt[la]), np.fmax(hi, next_rt[la]), hi)
+        ms1_lo = np.where(has & ~np.isnan(prev_rt[f]), np.fmin(have_lo, prev_rt[f]), have_lo)
+        ms1_hi = np.where(has & ~np.isnan(next_rt[la]), np.fmax(have_hi, next_rt[la]), have_hi)
     return replace(plan, ms1_rt_lo=ms1_lo, ms1_rt_hi=ms1_hi)
 
 
 # ── which points are counted ─────────────────────────────────────────
 
 
-def _stored_mz(axis, mz: np.ndarray) -> np.ndarray:
-    """The m/z the instrument stored for a point of corrected MS1 m/z
-    ``mz``: itself without a curve; with one, the curve's correction taken
-    back by a fixed point (``s = c + shift(s)``; the shift is interpolated
-    between knots and changes slowly, so a few steps reach rounding). The
-    one function both sums judge acquisition by."""
-    mz = np.asarray(mz, np.float64)
-    if axis is None or mz.size == 0:
-        return mz
-    stored = mz.copy()
-    for _ in range(4):
-        stored = mz + axis.shift(1, stored)
-    return stored
-
-
-def _counted(ledger, rows: np.ndarray, mz: np.ndarray, axis) -> np.ndarray:
+def _counted(ledger, rows: np.ndarray, mz: np.ndarray) -> np.ndarray:
     """Whether each MS1 point (corrected m/z ``mz``, of scans ``rows``) was
-    acquired: its stored m/z inside its scan's range and not in a gap."""
-    return ledger.acquired(rows, _stored_mz(axis, mz))
+    acquired: inside its scan's range and not in a gap, both on the axis
+    the points are on (``Ledger.on_axis``). Until Codex's third review of
+    §1.5 a point's stored m/z was recovered from its corrected one by four
+    steps of a fixed point, which put a point on its scan's first m/z
+    1.9e-12 Th below it, and out of the query's own (own 0, total 75)."""
+    return ledger.acquired(rows, mz)
 
 
 def _measured(intensity: np.ndarray) -> np.ndarray:
@@ -276,14 +278,13 @@ def _check_filter(isolation) -> None:
                          f"rectangle filter only, not {name!r}: a smooth filter needs a weighted sum")  # fmt: skip
 
 
-def _totals_key(bundle: Path, isolation, axis_key: str | None, axis_digest: str | None) -> str:
+def _totals_key(source: str, isolation, axis_key: str | None, axis_digest: str | None) -> str:
     from constellation.core import stages
-    from constellation.massspec.sweep.engine import run_identity
 
     return stages.stage_key(
         stage="window_totals", version=WINDOW_TOTALS_VERSION, rule="sum",
         transmission=isolation.transmission.identity(), mz_axis=axis_key, mz_axis_digest=axis_digest,
-        run=run_identity(bundle),
+        run=source,
     )  # fmt: skip
 
 
@@ -321,18 +322,25 @@ def window_totals(bundle, *, isolation=None, mz_axis: str | None = None, store: 
         axis.check_level(1)
     axis_key = None if axis is None else axis.key
     axis_digest = None if axis is None else axis.content_digest()
-    key = _totals_key(bundle, isolation, axis_key, axis_digest)
+    # The run's bytes, hashed once for the key and the totals (Codex's third
+    # review of §1.5: three times, and again by every shard of a sweep).
+    source = run_identity(bundle)
+    key = _totals_key(source, isolation, axis_key, axis_digest)
     where = bundle / "window_totals" / key
     transmission = isolation.transmission.identity()
     if stages.is_done(where, key):
         table = pq.read_table(where / "totals.parquet")
         meta = table.schema.metadata or {}
-        return WindowTotals(table, key, source=meta[_SOURCE_KEY].decode(), mz_axis=axis_key,
-                            transmission=json.loads(meta[_TRANSMISSION_KEY]), mz_axis_digest=axis_digest,
-                            axis=axis)  # fmt: skip
-    ledger = _scan_metadata(bundle)
+        return _kept(WindowTotals(table, key, source=meta[_SOURCE_KEY].decode(), mz_axis=axis_key,
+                                  transmission=json.loads(meta[_TRANSMISSION_KEY]), mz_axis_digest=axis_digest,
+                                  axis=axis), where / "totals.parquet")  # fmt: skip
+    ledger = _scan_metadata(bundle, source=source, axis=axis)
     table = _assemble(bundle, ledger, axis, block_rows)
-    source = run_identity(bundle)
+    if store and not os.access(bundle, os.W_OK):
+        # A bundle one cannot write to: the totals are made and not kept.
+        warnings.warn(f"{bundle} is not writable: its window totals are not kept", stacklevel=2)
+        store = False
+    path = None
     if store:
 
         def build(tmp: Path) -> None:
@@ -347,8 +355,14 @@ def window_totals(bundle, *, isolation=None, mz_axis: str | None = None, store: 
                            tmp / "totals.parquet")  # fmt: skip
 
         stages.stamped_build(where, key, build)
-    return WindowTotals(table, key, source=source, mz_axis=axis_key, transmission=transmission,
-                        mz_axis_digest=axis_digest, axis=axis)  # fmt: skip
+        path = where / "totals.parquet"
+    return _kept(WindowTotals(table, key, source=source, mz_axis=axis_key, transmission=transmission,
+                              mz_axis_digest=axis_digest, axis=axis), path)  # fmt: skip
+
+
+def _kept(totals: WindowTotals, path: Path | None) -> WindowTotals:
+    object.__setattr__(totals, "path", path)
+    return totals
 
 
 def _window_coverage(ledger, rows: np.ndarray, lower: np.ndarray, upper: np.ndarray) -> np.ndarray:
@@ -365,6 +379,8 @@ def _window_coverage(ledger, rows: np.ndarray, lower: np.ndarray, upper: np.ndar
     if ledger.gap_offsets is not None and rows.size:
         from constellation.massspec.sweep.schedule import ragged_arange
 
+        # The gaps are disjoint (``gaps_from_windows`` merges the ranges), so
+        # their cuts add up.
         count = ledger.gap_offsets[rows + 1] - ledger.gap_offsets[rows]
         element = np.repeat(np.arange(rows.size), count)
         gap = ragged_arange(ledger.gap_offsets[rows], count)
@@ -400,7 +416,7 @@ def _window_sums(bundle: Path, ledger, axis, ms1: np.ndarray, lower: np.ndarray,
             intensity = np.asarray(b.columns["intensity"][a:z], np.float64)
             if axis is not None:
                 mz = axis.corrected(1, mz)
-            seen = _counted(ledger, np.full(mz.size, rows[i], np.int64), mz, axis)
+            seen = _counted(ledger, np.full(mz.size, rows[i], np.int64), mz)
             by = np.argsort(mz, kind="stable")
             mz, intensity, seen = mz[by], intensity[by], seen[by]
             value = np.where(seen, intensity, 0.0)
@@ -466,8 +482,13 @@ class WindowTotals:
     by scan, the stage key they were made under, and what they are of: the
     run (``engine.run_identity``), the resolved m/z curve (its key, None for
     none, and its values' digest) and the transmission filter. ``axis`` is
-    the curve itself, which the share needs to judge a point's stored m/z
-    as the totals did."""
+    the curve itself; ``path`` the file they are kept in, when they are.
+
+    Sent to a worker process (a reducer holding them is sent with every
+    task), totals kept in a file travel as its path and are read once per
+    process, checked by their key; until Codex's third review of §1.5 each
+    task carried the whole table again (842 kB for 10,000 MS2 scans, 1.56 MB
+    with the arrays a lookup makes) and made its arrays again."""
 
     table: pa.Table
     key: str = ""
@@ -476,12 +497,28 @@ class WindowTotals:
     transmission: dict | None = None
     mz_axis_digest: str | None = None
     axis: object | None = field(default=None, compare=False, repr=False)
+    #: Set by :func:`window_totals` alone, so a copy with another table
+    #: (``dataclasses.replace``) has none and travels whole.
+    path: Path | None = field(default=None, init=False, compare=False, repr=False)
+
+    def __getstate__(self) -> dict:
+        state = {f: getattr(self, f) for f in ("key", "source", "mz_axis", "transmission", "mz_axis_digest",
+                                                 "axis", "path")}  # fmt: skip
+        state["table"] = None if self.path is not None else self.table
+        return state
+
+    def __setstate__(self, state: dict) -> None:
+        if state["table"] is None:
+            state = {**state, "table": _kept_table(Path(state["path"]), state["key"])}
+        for name, value in state.items():
+            object.__setattr__(self, name, value)
 
     def check(self, batch) -> None:
         """Refuse a batch these totals are not of: another run, which a
         join by scan number would take for this one when its scans are
         numbered alike, another m/z curve (by key or by its values: a curve
-        saved again under its key), or another filter."""
+        saved again under its key), a ledger whose acquired ranges are on
+        another curve, or another filter."""
         if self.source is None or batch.scans.source is None or self.source != batch.scans.source:
             raise ValueError("these window totals are of another run (or of none recorded) than the sweep's: "
                              "a join by scan number would take one run's windows for another's")  # fmt: skip
@@ -493,29 +530,32 @@ class WindowTotals:
             raise ValueError(f"these window totals are on another curve than the sweep's m/z axis "
                              f"{self.mz_axis!r} (its values differ: it was saved again under its key): make them "
                              "again on the curve the sweep read")  # fmt: skip
-        if self.mz_axis is not None and self.axis is None:
-            raise ValueError("these window totals do not hold their m/z curve: make them with window_totals()")
+        if batch.scans.mz_axis_digest != self.mz_axis_digest:
+            raise ValueError("the sweep's ledger states its acquired ranges on another m/z curve than these "
+                             "window totals were made on")  # fmt: skip
         mine = batch.plan.isolation.transmission.identity()
         if self.transmission is not None and self.transmission != mine:
             raise ValueError(f"these window totals are under the filter {self.transmission} and the plan "
                              f"under {mine}")  # fmt: skip
 
-    @cached_property
+    @property
     def _columns(self) -> dict[str, np.ndarray]:
-        """The table's columns as arrays, made once (every lookup made each
-        one again until Codex's second review of §1.5)."""
-        t = self.table
-
-        def col(name, fill, dtype):
-            return t.column(name).fill_null(fill).to_numpy().astype(dtype)
-
-        return {"scan": col("scan", -1, np.int64),
-                "prev_scan": col("prev_scan", -1, np.int64), "next_scan": col("next_scan", -1, np.int64),
-                "prev_rt": col("prev_rt", np.nan, np.float64), "next_rt": col("next_rt", np.nan, np.float64),
-                "prev_total": col("prev_total", np.nan, np.float64),
-                "next_total": col("next_total", np.nan, np.float64),
-                "prev_coverage": col("prev_coverage", np.nan, np.float64),
-                "next_coverage": col("next_coverage", np.nan, np.float64)}  # fmt: skip
+        """The table's columns as arrays, made once per process for totals
+        kept in a file (by their path and key), else once per object (every
+        lookup made each one again until Codex's second review of §1.5)."""
+        if self.path is not None:
+            token = (str(self.path), self.key)
+            found = _COLUMNS.get(token)
+            if found is None:
+                found = _COLUMNS[token] = _columns_of(self.table)
+                while len(_COLUMNS) > _KEPT:
+                    _COLUMNS.pop(next(iter(_COLUMNS)))
+            return found
+        found = self.__dict__.get("_own_columns")
+        if found is None:
+            found = _columns_of(self.table)
+            object.__setattr__(self, "_own_columns", found)
+        return found
 
     def lookup(self, scans: np.ndarray) -> dict[str, np.ndarray]:
         """The rows of MS2 ``scans``: brackets (-1 for none), their times and
@@ -534,6 +574,41 @@ class WindowTotals:
             fill = -1 if v.dtype.kind == "i" else np.nan
             out[name] = np.where(found, v[at_c], fill) if v.size else np.full(scans.size, fill, v.dtype)
         return out
+
+
+#: Per process: totals read from their files, and their arrays, by (path,
+#: key); a few runs at most.
+_TABLES: dict[tuple[str, str], pa.Table] = {}
+_COLUMNS: dict[tuple[str, str], dict[str, np.ndarray]] = {}
+_KEPT = 4
+
+
+def _kept_table(path: Path, key: str) -> pa.Table:
+    """Totals kept in ``path`` under ``key``, read once per process; a file
+    holding totals of another key is refused."""
+    token = (str(path), key)
+    found = _TABLES.get(token)
+    if found is None:
+        found = pq.read_table(path)
+        if (found.schema.metadata or {}).get(b"x.massspec.sweep.window_totals_key", b"").decode() != key:
+            raise ValueError(f"{path} holds window totals of another key than {key}")
+        _TABLES[token] = found
+        while len(_TABLES) > _KEPT:
+            _TABLES.pop(next(iter(_TABLES)))
+    return found
+
+
+def _columns_of(t: pa.Table) -> dict[str, np.ndarray]:
+    def col(name, fill, dtype):
+        return t.column(name).fill_null(fill).to_numpy().astype(dtype)
+
+    return {"scan": col("scan", -1, np.int64),
+            "prev_scan": col("prev_scan", -1, np.int64), "next_scan": col("next_scan", -1, np.int64),
+            "prev_rt": col("prev_rt", np.nan, np.float64), "next_rt": col("next_rt", np.nan, np.float64),
+            "prev_total": col("prev_total", np.nan, np.float64),
+            "next_total": col("next_total", np.nan, np.float64),
+            "prev_coverage": col("prev_coverage", np.nan, np.float64),
+            "next_coverage": col("next_coverage", np.nan, np.float64)}  # fmt: skip
 
 
 # ── the co-isolation share ────────────────────────────────────────────
@@ -596,6 +671,33 @@ class CoIsolation:
 _POINT_RULES = frozenset({"nearest", "all"})
 
 
+def _member(values: np.ndarray, sorted_ids: np.ndarray) -> np.ndarray:
+    """Whether each of ``values`` is one of ``sorted_ids`` (ascending,
+    unique), at the cost of the two."""
+    if sorted_ids.size == 0:
+        return np.zeros(values.size, bool)
+    at = np.minimum(np.searchsorted(sorted_ids, values), sorted_ids.size - 1)
+    return sorted_ids[at] == values
+
+
+def _check_unique_isotopes(iso, ch: np.ndarray, ch_query: np.ndarray) -> None:
+    """Refuse a query with two channels of one (charge, isotope): which of
+    them is the isotope's would be a guess, and both were counted (Codex's
+    third review of §1.5: an M+6 channel relabelled M0 added its 75 to the
+    query's own). Compiled plans never have one."""
+    if ch.size < 2:
+        return
+    from constellation.massspec.sweep.schedule import order_by
+
+    key = (ch_query, iso.precursor_charge[ch].astype(np.int64) + 128, iso.isotope[ch].astype(np.int64) + 128)
+    by = order_by(*key)
+    a, b, c = (x[by] for x in key)
+    same = (a[1:] == a[:-1]) & (b[1:] == b[:-1]) & (c[1:] == c[:-1])
+    if same.any():
+        raise ValueError("a query has two MS1 channels of one charge and isotope: the co-isolation share cannot "
+                         "say which is the isotope's")  # fmt: skip
+
+
 def co_isolation(batch, totals: WindowTotals, *, level: int = 2, queries: np.ndarray | None = None) -> CoIsolation:
     """The co-isolation share of every eligible (query, MS2 scan) pair of
     ``batch`` (module docstring). Needs the batch's MS1 cells at both
@@ -646,10 +748,15 @@ def co_isolation(batch, totals: WindowTotals, *, level: int = 2, queries: np.nda
         raise ValueError("the co-isolation share holds a query's isotopes M0 to M+62 at most")
     need_mask = np.zeros(n_pairs, np.int64)
     np.bitwise_or.at(need_mask, pair, np.left_shift(np.int64(1), k))
+    _check_unique_isotopes(iso, ch, ch_query)
     shift = max(0, -int(iso.isotope[ch].min())) if ch.size else 0  # keys are non-negative
     found = _find_cells((ch_query, iso.isotope[ch].astype(np.int64) + shift), (q[pair], k + shift)) if pair.size \
         else np.empty(0, np.int64)  # fmt: skip
-    covered = np.ones(n_pairs, bool)
+    # A pair with no isotope to count has nothing to anchor its share: a
+    # query without a precursor m/z has no envelope (Codex's third review
+    # of §1.5: own 0 of a total, "complete", where its channels had all of
+    # it). Unknown, not 0.
+    covered = need_mask != 0
     covered[pair[found < 0]] = False
     req_pair = pair[found >= 0]
     req_ch = ch[found[found >= 0]]
@@ -665,13 +772,19 @@ def co_isolation(batch, totals: WindowTotals, *, level: int = 2, queries: np.nda
     agrees = np.abs(req_mz - env_mz) <= _half(req_mz, tol, unit) if req_mz.size else np.ones(0, bool)
     convention = np.ones(n_pairs, bool)
     convention[req_pair[~agrees]] = False
+    # The channels a share counts: the one found for each isotope it needs,
+    # at the envelope's mass. A point matched by any other channel (another
+    # charge, M-1, an isotope the window does not need) is not counted.
+    # (Held as the sorted ids of the batch's channels, not a mask over the
+    # plan's: Codex's third review of §1.5.)
+    counted_ch = np.unique(req_ch[agrees])
 
     # The points matched to each query's channels, each once, with the
     # isotopes whose channels matched it (bit k for M+k; M-1 and the rest
     # below 0 are not the precursor's).
     cells = batch.cells(1, queries=mine)
     iso_of = iso.isotope[cells.channel_index].astype(np.int64)
-    matched = cells.matched & (iso_of >= 0) & (iso_of <= 62)
+    matched = cells.matched & (iso_of >= 0) & (iso_of <= 62) & _member(cells.channel_index, counted_ch)
     if np.any(cells.point_index[matched] < 0):
         raise ValueError("an MS1 match stands for several points: the co-isolation share needs each point")
     pq_, pr_, pp_ = cells.query[matched], cells.row[matched], cells.point_index[matched]
@@ -687,7 +800,7 @@ def co_isolation(batch, totals: WindowTotals, *, level: int = 2, queries: np.nda
     point_intensity = cells.intensity[matched][by][first]
     point_mz = cells.mz_observed[matched][by][first]
     point_row = pr_[first]
-    point_seen = _counted(scans, point_row, point_mz, totals.axis)
+    point_seen = _counted(scans, point_row, point_mz)
     lower, upper = scans.lower[r], scans.upper[r]
     transmission = plan.isolation.transmission
     # The pairs the query's MS1 was swept in.
@@ -752,7 +865,9 @@ def co_isolation(batch, totals: WindowTotals, *, level: int = 2, queries: np.nda
     status[usable & use_n & ~use_p] = "next"
     # Partial: a total used (of positive weight) covered part of its window.
     partial = usable & ((use_p & (w["prev_coverage"] < 1.0)) | (use_n & (w["next_coverage"] < 1.0)))
-    complete = covered & (use_p | use_n) & (~use_p | complete_p) & (~use_n | complete_n)
+    # A channel off the envelope's mass is not the isotope the share needs:
+    # not complete (Codex's third review of §1.5 found it null and complete).
+    complete = covered & convention & (use_p | use_n) & (~use_p | complete_p) & (~use_n | complete_n)
     return CoIsolation(query=q, row=r, prev_scan=w["prev_scan"], next_scan=w["next_scan"], own_prev=own_prev,
                        own_next=own_next, total_prev=w["prev_total"], total_next=w["next_total"],
                        purity_unclipped=raw, purity=np.minimum(raw, 1.0),

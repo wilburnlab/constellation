@@ -969,7 +969,8 @@ its settings name to every match and cell (`sweep.features`).
 
 Three inputs the ladder score needs that the sweep could not give: every candidate point of an ion,
 how crowded a scan is around an ion's m/z, and how much MS1 an isolation window let through. All
-three are matching, by the sweep's own kernels and rules.
+three are matching, by the sweep's own rules: ions by its kernels, and shadows by a search of their
+own held to the `any` rule (below).
 
 - **A rule per level.** `SweepSettings.rules` (`{level: rule or its name}`) beside the sweep-wide
   `rule`, read through `rule_for(level)`, so E's fragments are matched by `all` while MS1 keeps
@@ -1001,8 +1002,12 @@ three are matching, by the sweep's own kernels and rules.
   hit at eight bytes a cell, and nothing more is ever written. `SweepSettings.shadows` names the
   levels (`{level: ShadowSettings | dict | True}`) and `cells` says which get them: `matched` (a cell
   with a match, for scoring) or `eligible` (every eligible cell, matched or not, for fitting). They are
-  reduced in the map: the group's channels that some cell asks for are moved to their 40 positions,
-  matched against the group's scans, and counted per cell, one row a cell with a hit
+  reduced in the map: each cell's 40 positions are looked for in its own scan by a vectorised binary
+  search (`shadows.shadow_cells`, not either kernel: a cell's scan is known, so its positions need no
+  pairing with the group's scans), held by a test to `AnyWithin` through `match_group` at the same
+  positions and to a brute force for the top intensity, over ties, NaN m/z and intensity, points on the
+  tolerance's bounds and one float step past them, and empty scans
+  (`test_l20_the_shadow_search_is_the_any_rule`), and counted per cell, one row a cell with a hit
   (`SWEEP_SHADOW_TABLE`), which travels as the evidence counts do (in memory sliced by query, on disk
   as sorted runs under `shadows/`, precursor-major with the unit's matches, the gate decided first or
   not). `Cells.shadow_count` (−1 where a cell was not given shadows), `shadow_intensity`,
@@ -1010,8 +1015,10 @@ three are matching, by the sweep's own kernels and rules.
   (`[Q, S, C]`, NaN where not given). Since Codex's second review a cell whose channel its scan did not
   acquire gets no shadows (as it gets no cell), each cell's positions are looked for in its own scan
   only, and each row says how many of its positions the scan acquired (`exposed`, sweep schemas v11;
-  1 under `count="points"`), so a chance rate can be taken over the positions that could hold a point.
-  The count h is unchanged. None
+  1 under `count="points"`), and since its third review how many of its hits are among them
+  (`exposed_hits`, sweep schemas v12), so a chance rate is `exposed_hits / exposed`, at most 1, and
+  there is none where `exposed` is 0. The count h is unchanged (the pilot's, for parity: it counts a
+  hit whose position's centre the scan did not acquire, so h / exposed can pass 1). None
   asked matches nothing for them and gives the same matches. MS1 shadows are refused precursor-major,
   which reads MS1 by m/z slices 23 lattice steps too narrow. Outputs are stamped
   (`x.massspec.sweep.shadows`).
@@ -1029,12 +1036,15 @@ three are matching, by the sweep's own kernels and rules.
   the run has no MS1 there. (Codex's review asked for unknown where coverage is missing; the fix first
   nulled every window not acquired whole, which on RF30 lost the top window of all 2,340 cycles, whose
   MS1 stops at 1200 Th and whose window at 1200.8. A partial total is kept and marked instead; see the
-  decision below.) A point is counted where its scan acquired its stored m/z (inside a range, not in a
-  gap between ranges: `Ledger.acquired`) and the window transmits its corrected m/z, the rule the share
-  applies too; a total with a counted point of no measured intensity (NaN, or negative) is null. The
-  totals carry the run (`engine.run_identity`, also `Ledger.source`: since Codex's second review an
-  xxh3-128 digest of every byte of the peak parts and the scan metadata, cached in
-  `<bundle>/.run_identity.json` by each file's name, size and modification time), the resolved curve's
+  decision below.) Acquisition is judged on the sweep's m/z axis: the ledger's acquired ranges and gaps
+  are moved onto the curve with the points (`Ledger.on_axis`, by the same arithmetic, so a point on a
+  bound stays on it; since Codex's third review), and a point is counted where its scan acquired its
+  m/z (inside a range, not in a gap between ranges: `Ledger.acquired`) and the window transmits it, the
+  rule the share and the shadows' exposure apply too; a total with a counted point of no measured
+  intensity (NaN, or negative) is null. The totals carry the run (`engine.run_identity`, also
+  `Ledger.source`: an xxh3-128 digest of every byte of the peak parts and the scan metadata, hashed
+  once per sweep and kept only by the process that hashed it, while every file's device, inode, size,
+  modification and change times are unchanged; see the third review's decisions), the resolved curve's
   key and a digest of its values (`MzAxis.content_digest`, also in the key, so a curve saved again
   under its key makes another key), and the filter; `co_isolation` refuses totals of another run,
   curve or filter. They were first a sweep of one MS1
@@ -1143,8 +1153,10 @@ Codex reproduced each outside them):
 
 Six high, twelve medium and five low findings on de8fe15, each fixed with a test that fails on the
 code before. The "before" values are those of Codex's probes, run again on de8fe15, and of the new tests
-run against it (48 of them failed there: a few on the new API alone, the rest on values); "after" is
-this commit. The test-only findings (M11, Lows 2 to 5) are shown by a mutation of the fixed code that
+run against it; "after" is this commit. (This said that 48 failed there, "a few on the new API alone,
+the rest on values". Codex's third review counted: of the 48 failures, 16 stopped on a missing name or
+field and only 32 reached a check of values; 13 of the added cases already passed on de8fe15, the
+controls of H6 and M9 and eleven kernel cases.) The test-only findings (M11, Lows 2 to 5) are shown by a mutation of the fixed code that
 the old test let pass and the new one catches.
 
 | # | Finding | Fix | Before → after | Test |
@@ -1185,10 +1197,12 @@ Taken by the lead session with Codex's findings, for the PI's review:
   isotope is acquired at a bracket where its channel's theoretical m/z passes `Ledger.acquired`.
   Departure: the share recovers a point's stored m/z by inverting the curve (to rounding, four
   fixed-point steps) rather than carrying the stored value through the sweep, so that both sums apply
-  one function of the corrected m/z.
+  one function of the corrected m/z. (Superseded after Codex's third review: the ranges move onto the
+  curve instead, below.)
 - **Run identity (H1)** is the xxh3-128 `content_digest` of every peak part and the scan metadata,
   cached beside the bundle by (name, size, `mtime_ns`). A file rewritten with the same size and
-  modification time would keep the cached identity; that is the cache's limit.
+  modification time would keep the cached identity; that is the cache's limit. (Superseded after
+  Codex's third review, which did exactly that: no cache on disk, below.)
 - **Axis identity (H2)** is a digest of the resolved curve's values, resolved once in `sweep()` and
   carried on `SweepSettings._mz_axis_digest` (a field set by the sweep, not by callers), which the
   totals' check compares.
@@ -1212,6 +1226,88 @@ not acquired, which may hold anything, so it is no bound on the whole window's s
 text called it an upper bound, which Codex's second review showed it is not). A query whose
 transmitted isotope lies outside the acquired part is unknown (`complete` false). A consumer that
 wants the strict rule filters on `coverage == 1` or `partial`.
+
+### Codex's third review of §1.5 (2026-12-25)
+
+Eight high, eight medium and four low findings on 27f82fb (`r15c.out.md`), verdict "request changes".
+Every one is fixed; each has a test in `tests/test_massspec_sweep_review.py` (one per finding, from
+Codex's own probe) that fails on 27f82fb and passes here, except where said. Run against 27f82fb the
+file gives 27 failures and 5 passes: the passes are controls (`test_m11_a_subsets_isolation_points_
+are_the_plans_restricted`, the new gather against the mask it replaces; three of L17's seven settings,
+which 27f82fb already refused; and L20's comparison, which asked for a test, not a fix). Of the 27,
+two (H10, both layouts) stop on the new `shadow_exposed_hits`, which is the fix; the rest fail on
+values.
+
+| # | Finding | Fix | Before → after | Test |
+|---|---|---|---|---|
+| H7 | A plan built with no envelope was M0 alone in memory and the whole sequence envelope after a disk round trip: 0.1 against 1, and a row on one path and none on another | `QueryPlan.__post_init__` computes the envelope from the targets when a plan with a fragment level has none (`_plan_envelope`), so the plan in memory is the plan read back; M0 alone is `Isolation(envelope="monoisotopic")` only | memory / precursor-major 0.1, disk 1 → 1 on every path; narrow window: no row → 1 | `test_h7_a_plan_without_an_envelope_has_the_same_share_on_every_path` |
+| H8 | Compiled without its precursor m/z, a query had an empty envelope, so an empty set of isotopes was vacuously complete: own 0, purity 0, `complete` true for a pure signal | A query with no isotope to anchor its share is unknown and incomplete (`covered = need_mask != 0`) | 0 (complete) → null (incomplete) | `test_h8_a_query_with_no_isolation_anchor_is_unknown` |
+| H9 | Points were corrected and acquired ranges were not: the coverage, the required channel's centre and the shadow exposure compared corrected masses with stored bounds | The ledger's ranges and gaps move onto the sweep's axis by the points' own arithmetic (`Ledger.on_axis`, its curve's digest on `Ledger.mz_axis_digest` and in the ledger table's metadata), in every layout and the totals; everything then compares like with like | 0.003 Th curve: null → 0.25; centre not acquired: complete 0 → unknown; narrow window total null → 25; coverage 1 → 0.97 (`partial`); shadows count / exposure −1 / −1 → 1 / 20 at MS1 and MS2 | `test_h9_acquisition_is_judged_on_the_axis_the_points_are_matched_on`, `test_h9_a_cell_on_a_curve_has_its_shadows_and_their_exposure` |
+| H10 | h counts a hit whose position's centre the scan did not acquire, so 40 hits for 39 exposed, and 1 for 0 across a gap: no chance rate could be taken | `exposed_hits`, the hits among the exposed positions (a popcount of the hit mask and the exposure mask), on every shadow row (`SWEEP_SHADOW_TABLE`, sweep schemas v12), `Cells.shadow_exposed_hits`, `Dense.shadow_exposed_hits`; h kept for parity | 40 / 39 → 39 / 39; 1 / 0 → 0 / 0 (no rate) | `test_h10_a_shadow_rate_is_of_the_positions_its_scan_acquired`, ragged `_brute_shadows` |
+| H11 | Four fixed-point steps put a point on a bound of a varying curve 2e-12 Th below it, and lost it | Taken away with the inversion: the bound moves with the point (H9) | own 0, total 75, 0 → 25, 100, 0.25 | `test_h11_a_point_on_a_bound_of_a_varying_curve_is_acquired` |
+| H12 | `.run_identity.json` kept an identity while each file's size and mtime were unchanged: points replaced, their times restored, took the old run's totals (22/21 = 1.047) | The identity is hashed once per sweep from the bytes; no file on disk. A process keeps what it hashed while each file's device, inode, size, mtime and ctime are unchanged (ctime is not restored by setting times back) | stale identity → new one; old totals refused; 1.047 → 1 | `test_h12_points_changed_under_their_file_times_are_another_run`, windows `test_two_runs_of_one_size_are_two_runs` |
+| H13 | The sweep resolved a curve's digest but every reader loaded the curve again: saved again in between, workers used the new one under the old digest | The curve itself travels in `SweepSettings._mz_axis_curve` (in memory and to spawned workers); a reader without it compares its load's digest and refuses a change | 0.25 → 0 → 0.25 (memory, two workers, precursor-major) | `test_h13_a_curve_saved_again_during_a_sweep_is_not_read` |
+| H14 | Eligible shadows paired a query with every scan of its interval before applying its assigned scan: quadratic | A query with an assigned scan gets that scan's row by a search over the group's scans; free queries' pairs are built a budget at a time | 8.3 / 33.1 / 132.1 MB at 500 / 1,000 / 2,000 cells → 2.0 / 4.0 / 8.1 MB | `test_h14_shadows_of_assigned_scans_cost_their_cells` |
+| M9 | A NaN `rt_lo` in an Arrow plan poisoned another query's precursor-major unit (1 scan-major, 0 precursor-major); `ms1_rt_hi` without `ms1_rt_lo` was read as no bound | A NaN ordinary bound is canonicalised to ±inf (as `_rt_bounds` has it); one MS1 bound column alone is refused | 0 → 1; silently unbounded → refused | `test_m9_a_nan_rt_bound_is_unbounded_and_one_bound_alone_is_refused` |
+| M10 | Shadow chunks grew with gaps, exposure built (positions × gaps) at once, and every chunk compacted the whole group's points again | `exposure` works a budget of (position, gap) comparisons at a time (`EXPOSURE_ELEMENTS`); a sweep's blocks drop non-finite m/z once (`_placed`), so `shadow_cells(finite=True)` never compacts; the top intensity is gathered, not copied padded | 7 gaps: 77.4 → 26.6 MB (as with none); exposure of 65,536 cells with one gap 260 → 17 MB, with 32 gaps 2,965 → 13 MB; points visited 5.6 M → 0 for 0.8 M points | `test_m10_shadow_memory_is_bounded_by_the_group`, `test_m10_a_groups_points_are_looked_over_once` |
+| M11 | The share's work still followed the plan: a mask over every query's isolation points and over every channel per batch, the envelope's counts, cold totals columns in every reduce bucket, totals pickled with their table | A batch's isolation points are gathered from its own isotopes (`IsolationEnvelope.points_of`, the same arrays and order as the mask, tested); counted channels are a sorted id set; stored totals pickle by path and their columns are made once per process (`_COLUMNS`) | eligibility 0.60 → 0.008 MB, the assigned share 3.30 → 0.02 MB at 100,000 queries; columns made per bucket → once per process | `test_m11_the_share_of_an_assigned_batch_costs_its_batch`, `test_m11_stored_totals_travel_by_path_and_are_made_once_per_process`, `test_m11_a_subsets_isolation_points_are_the_plans_restricted` |
+| M12 | A NaN m/z point took the gate's top peak and halved a valid point's percentile | Non-finite m/z points are dropped where a block is built (stored point ids kept), before the gate, the features and both kernels | gate failed, percentile 0.5 → passed, 1 | `test_m12_a_point_of_no_mz_is_not_evidence` |
+| M13 | `complete` was true for a share made null by a precursor m/z 0.05 Th from the sequence's; a channel table naming M0 twice let the second add 75 units | `complete` includes the mass convention; only the validated channel per isotope is counted, and two channels of one (charge, isotope) are refused | complete true → false; 0.25 → 1 → refused | `test_m13_a_share_at_another_mass_is_not_complete` |
+| M14 | A read-only bundle could not keep `.run_identity.json`, so each call hashed every file again; storing totals there failed | Hashed once (H12); a bundle that cannot be written warns and the totals are returned unstored | 9 + 15 file hashes → 3 for the totals and the sweep together | `test_m14_a_read_only_bundle_is_read_once_per_identity` |
+| M15 | Nested acquired ranges made a gap: [−2, 5], [−1, 1], [6, 8] lost 1 to 5 | Ranges merged by running maximum before gaps are taken (`gaps_from_windows`); the totals' oracle merges too | coverage 0.5, total 25 → 0.9, 100; share 0.25 (Codex expected 0.25 from points at x + 2 and x + 4, but x + 2 is within 20 ppm of M+4, so 0.75 is right for those: the test moves them off the isotopes) | `test_m15_nested_acquired_ranges_are_merged`, windows `_brute_totals` |
+| M16 | The forced point-driven kernel widened every point by the largest tolerance | It matches each distinct tolerance's channels apart (past 16, channel-driven) and merges in order | 4.5 / 18.0 / 72.1 MB at 250 / 500 / 1,000 channels → 0.07 / 0.13 / 0.26 MB; same rows | `test_m16_forced_point_matching_of_mixed_tolerances_is_bounded` |
+| L17 | `cap=NaN` gave INT64_MIN in memory and 0 on disk; infinite spacing and ppm were taken | `ShadowSettings` refuses a cap that is not a whole number in [1, 32,767], and spacing and tolerance that are not finite and positive | → refused | `test_l17_shadow_settings_out_of_their_domain_are_refused` |
+| L18 | `with_ms1_brackets` replaced an MS1 interval, narrowing [−10, 40] to the brackets [0, 10] | It takes the union with `plan.rt_bounds(1)` | [0, 10] → [−10, 40] | `test_l18_brackets_widen_an_ms1_interval_and_never_narrow_it` |
+| L19 | The dense shadow test accepted the cell sentinel (−1) where NaN was required | `_ShadowRows` branches on whether a cell was given shadows, requires NaN otherwise, and checks a non-leading query subset and the padding | Codex's mutation, adapted to the new return line: passed → 6 failures | ragged `_ShadowRows` |
+| L20 | The log overstated the second review's tests; no bench script; the shadow search bypasses the kernels without saying so | The count is corrected above; `scripts/bench-ladder-ragged.py` (the §1.5 bench, runnable); the search is described and held to `AnyWithin` | — | `test_l20_the_shadow_search_is_the_any_rule` |
+
+### Decisions after Codex's third review (2026-12-25)
+
+Taken by the fork that fixed the review, for the PI:
+
+- **Acquisition on the sweep's axis (H9, H11; supersedes the second review's inversion).** The
+  ledger's acquired ranges and gaps are corrected with the points (`Ledger.on_axis`), so a point, a
+  channel centre, a shadow position and a window bound are all compared on one axis, and a point on a
+  bound stays on it because both went through the same arithmetic. This needs the curve to be
+  monotone (`on_axis` refuses a shift whose slope reaches 0.5 Th/Th; real curves are a few mTh over
+  100 Th), and a point within one floating-point step of a bound can still fall either side; the test
+  holds the exact-bound case. A level whose branch is undetermined keeps its stored ranges (its points
+  are not corrected either). A ledger is moved once; its curve's digest goes with it, and
+  `WindowTotals.check` refuses a ledger on another curve.
+- **Run identity (H12, M14; supersedes the second review's cache).** Hashed from the bytes once per
+  sweep in the parent and handed to its workers (and once by `window_totals`); nothing is written
+  beside the bundle. Within one process a hash is reused while every file's device, inode, size,
+  modification and change times are what they were before and after it was read; change time is set
+  by the kernel on any write and cannot be set back by a user, which is the hole Codex found in the
+  mtime cache. Cost: RF30's 4.5 GB of peaks take 4–20 s to hash by the machine's load, once per sweep
+  in a new process. `RUN_IDENTITY_FILE` stays as a name only, so code that removes the old file can.
+- **The curve travels with the sweep (H13).** The resolved curve, not only its digest, goes to every
+  reader in `SweepSettings._mz_axis_curve` (compared out of equality and repr); a reader that has to
+  load it refuses a digest that changed.
+- **Unanchored is unknown (H8).** A query with no isotope to anchor its share (no precursor m/z) is
+  null and incomplete, never a complete zero; §3.3's fallback, not its lowest bin.
+- **NaN retention-time bounds (M9)** are canonicalised to ±inf for ordinary bounds, as `_rt_bounds`
+  does, rather than refused (an Arrow plan carries them); one MS1 bound column alone is still refused,
+  and a NaN MS1 bound still is.
+- **Non-finite m/z points are dropped where a block is built (M12)**, keeping their stored point ids,
+  so the gate, the features, both kernels and the shadows see one population; the kernels still drop
+  them themselves for callers outside a sweep.
+- **The forced point-driven kernel (M16)** partitions channels by tolerance, falling back to
+  channel-driven past 16 distinct values; `auto` was already channel-driven for mixed tolerances.
+- **A read-only bundle (M14)**: its totals are computed and returned with a warning, not stored.
+- **Schema changes**, for the scorer stack (feat/ladder-e-scorer → fit → competition) and
+  feat/ladder-fragment-envelope, which read shadows, window totals, `CoIsolation` and `run_identity`:
+  sweep schemas v11 → v12 (`SWEEP_SHADOW_TABLE.exposed_hits`, int16, not null; the ledger table's
+  metadata gains `x.massspec.sweep.ledger_mz_axis_digest`; acquired ranges merged); window totals and
+  `CoIsolation` v4 → v5 (acquisition on the axis, merged ranges, `complete` including the mass
+  convention, unanchored queries null); `Cells.shadow_exposed_hits` and `Dense.shadow_exposed_hits`
+  are new fields; `Ledger.mz_axis_digest` is a new field after `source`; `run_identity` returns the
+  same digest as before for the same bytes, and no longer writes `.run_identity.json`; a plan built
+  without an envelope now has one.
+- **Not done, and why.** The timing refresh of the bench above: the workstation was shared (load 16
+  on 10 cores) while this was fixed, and times measured so would mean nothing; the script is in place
+  to rerun it. The second review's H5 bounds hold; the assigned-scan path (H14) is new and measured
+  only synthetically.
 
 ## Still to do
 

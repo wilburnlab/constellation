@@ -110,12 +110,15 @@ def _refuse(source, plan: QueryPlan, settings) -> PrecursorMajor:
     return layout
 
 
-def _ledger(bundle: Path, layout: PrecursorMajor, window: tuple[int, int] | None) -> Ledger:
+def _ledger(bundle: Path, layout: PrecursorMajor, window: tuple[int, int] | None, *, source=None,
+            axis=None) -> Ledger:  # fmt: skip
     """The scan-major sweep's ledger: every scan, with the points of those
-    the sweep reads (all levels, in the range when there is one)."""
-    from constellation.massspec.sweep.engine import _scan_metadata
+    the sweep reads (all levels, in the range when there is one), of the run
+    ``source`` (as the sweep's parent hashed it; hashed here when not
+    given), its acquired ranges on ``axis``."""
+    from constellation.massspec.sweep.engine import _HASH, _scan_metadata
 
-    ledger = _scan_metadata(bundle, window)
+    ledger = _scan_metadata(bundle, window, source=_HASH if source is None else source, axis=axis)
     counts = layout.scans()
     scan = counts.column("scan").to_numpy().astype(np.int64)
     n = counts.column("n_points").to_numpy().astype(np.int64)
@@ -552,8 +555,9 @@ def _worker_state(bundle: str, window, settings, sweep_id: str, layout: Precurso
         # since then has another key in its marker.
         if not stages.is_done(layout.root, layout.key):
             raise ValueError(f"{b}: its precursor-major layout changed during the sweep")
-        ledger = _ledger(b, layout, window)
-        _CACHE.update(sweep=sweep_id, ledger=ledger, order=ledger.order(), axis=_load_axis(b, settings))
+        axis = _load_axis(b, settings)
+        ledger = _ledger(b, layout, window, source=settings._run, axis=axis)
+        _CACHE.update(sweep=sweep_id, ledger=ledger, order=ledger.order(), axis=axis)
     return _CACHE["ledger"], _CACHE["order"], _CACHE["axis"]
 
 
@@ -675,7 +679,7 @@ def sweep_precursor_major(source, plan: QueryPlan, settings, reducers: Sequence,
     # what they read for this sweep only.
     settings = replace(settings, mz_axis=None if axis is None else axis.key)
     sweep_id = uuid.uuid4().hex
-    ledger = _ledger(bundle, layout, window)
+    ledger = _ledger(bundle, layout, window, source=settings._run, axis=axis)
     units, groups = _units_and_groups(plan, ledger, settings.unit_cells)
     tasks = _tasks(groups, workers)
     if work_dir is None:
