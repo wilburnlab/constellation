@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import math
 import re
+from dataclasses import dataclass
 
 import numpy as np
 import pyarrow as pa
@@ -32,7 +33,7 @@ import pyarrow as pa
 from constellation.massspec.search.ladder.model import ion_classes, ion_llr, supply_bins
 from constellation.massspec.search.ladder.parameters import ParameterSet
 
-__all__ = ["replay_pilot", "pilot_terminal"]
+__all__ = ["PilotRows", "pilot_rows", "replay_pilot", "pilot_terminal"]
 
 #: The prototype strips modifications with this pattern only.
 _PILOT_TOKEN = re.compile(r"\[[^\]]*\]")
@@ -50,13 +51,28 @@ def _np(table: pa.Table, name: str, dtype=None) -> np.ndarray:
     return values if dtype is None else values.astype(dtype)
 
 
-def replay_pilot(pairs: pa.Table, ions: pa.Table, parameters: ParameterSet) -> np.ndarray:
-    """E of every row of ``pairs`` (module docstring), in ``pairs`` order:
-    the prototype's arithmetic, step for step, with the ported model."""
-    if parameters.objective != "parity":
-        raise ValueError("the pilot's rows are replayed with parameters fitted under the parity objective")
-    W = parameters.window_ppm
-    # Pair index of every ion, by (run, pair).
+@dataclass(frozen=True)
+class PilotRows:
+    """The prototype's ion rows made ready for its arithmetic: each ion's
+    pair (``g``), in-window flag, residual (``inf`` for a miss or an ion out
+    of window), class, supply bin, float32 intensity and percentile, chance
+    count, and its pair's mode and fold."""
+
+    g: np.ndarray
+    inwin: np.ndarray
+    e: np.ndarray
+    cls: np.ndarray
+    gb: np.ndarray
+    inten: np.ndarray
+    pct: np.ndarray
+    h: np.ndarray
+    mode: np.ndarray
+    fold: np.ndarray
+
+
+def pilot_rows(pairs: pa.Table, ions: pa.Table) -> PilotRows:
+    """:class:`PilotRows` of the pilot's frozen ``pairs`` and ``ions``
+    (module docstring), step for step as the prototype makes them."""
     p_run = pairs.column("run").to_pylist()
     p_pair = _np(pairs, "pair", np.int64)
     index = {(r, int(p)): i for i, (r, p) in enumerate(zip(p_run, p_pair, strict=True))}
@@ -78,7 +94,6 @@ def replay_pilot(pairs: pa.Table, ions: pa.Table, parameters: ParameterSet) -> n
     e = (_np(ions, "err", np.float32) - _np(ions, "offset", np.float32)).astype(np.float64)
     e = np.where(np.isfinite(e), e, np.inf)
     e = np.where(inwin, e, np.inf)
-    matched = np.abs(e) <= W
 
     # Classes from the pilot's own sequence handling and its ion numbers.
     L = _np(pairs, "L", np.int64)[g]
@@ -92,17 +107,27 @@ def replay_pilot(pairs: pa.Table, ions: pa.Table, parameters: ParameterSet) -> n
     with np.errstate(invalid="ignore"):
         log_ions = np.log10(np.maximum(_np(pairs, "tic", np.float64) * _np(pairs, "iit_s", np.float64), 1.0))
     gb = supply_bins(log_ions)[g]
+    return PilotRows(
+        g=g, inwin=inwin, e=e, cls=cls.astype(np.int64), gb=gb.astype(np.int64), inten=_np(ions, "inten", np.float32),
+        pct=_np(ions, "pct", np.float32), h=_np(ions, "shift_hits", np.int64),
+        mode=np.asarray(pairs.column("mode").to_pylist(), dtype=object), fold=_np(pairs, "fold", np.int64),
+    )  # fmt: skip
 
+
+def replay_pilot(pairs: pa.Table, ions: pa.Table, parameters: ParameterSet) -> np.ndarray:
+    """E of every row of ``pairs`` (module docstring), in ``pairs`` order:
+    the prototype's arithmetic, step for step, with the ported model."""
+    if parameters.objective != "parity":
+        raise ValueError("the pilot's rows are replayed with parameters fitted under the parity objective")
+    W = parameters.window_ppm
+    rows = pilot_rows(pairs, ions)
+    matched = np.abs(rows.e) <= W
     llr = np.zeros(ions.num_rows)
-    mode = np.asarray(pairs.column("mode").to_pylist(), dtype=object)[g]
-    fold = _np(pairs, "fold", np.int64)[g]
-    inten = _np(ions, "inten", np.float32)
-    pct = _np(ions, "pct", np.float32)
-    h = _np(ions, "shift_hits", np.int64)
+    mode, fold = rows.mode[rows.g], rows.fold[rows.g]
     for m, f in sorted({(str(a), int(b)) for a, b in zip(mode, fold, strict=True)}):
         at = np.flatnonzero((mode == m) & (fold == f))
         _, prm = parameters.resolve(m, f)
-        llr[at] = ion_llr(prm, cls=cls[at], g_bin=gb[at], matched=matched[at], error=e[at], intensity=inten[at],
-                          percentile=pct[at], chance_count=h[at])  # fmt: skip
-    llr[~inwin] = 0.0
-    return np.bincount(g, llr, pairs.num_rows) / math.log(10)
+        llr[at] = ion_llr(prm, cls=rows.cls[at], g_bin=rows.gb[at], matched=matched[at], error=rows.e[at],
+                          intensity=rows.inten[at], percentile=rows.pct[at], chance_count=rows.h[at])  # fmt: skip
+    llr[~rows.inwin] = 0.0
+    return np.bincount(rows.g, llr, pairs.num_rows) / math.log(10)
