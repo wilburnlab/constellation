@@ -273,7 +273,9 @@ class Channels:
         """The channels of ``queries`` (positions, in the order given), as
         queries 0, 1, ... of a new set."""
         queries = np.asarray(queries, dtype=np.int64)
-        counts = self.counts()[queries]
+        # The taken queries' counts only, not every query's (Codex's
+        # re-review of the ladder scorer, #12: a chunk's take diffed them all).
+        counts = self.offsets[queries + 1] - self.offsets[queries]
         rows = _ragged(self.offsets[queries], counts)
         return replace(
             self,

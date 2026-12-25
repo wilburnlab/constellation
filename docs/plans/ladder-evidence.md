@@ -870,7 +870,10 @@ otherwise.
     pair and ion rows. `scripts/freeze-ladder-pilot-fixture.py` freezes 281 pairs and 11,372 ion rows
     of two DDA runs, one per fold, from protostar's pilot data (read-only) into `tests/data/ladder_pilot/`
     (155 KB). The fixture carries the E the pilot's own `calibrate`, `ion_class`, `strength_bin` and
-    `llr` gave, each checked against the pilot's exported winners (within 7e-14).
+    `llr` gave for every pair. 54 of the 281 pairs (26 and 28, one run each) are among the pilot's
+    exported winners and agree with them within 7e-14; the other 227 are held to the E the pilot's
+    functions gave, not to an export (Codex's re-review of PR A, #16; a test requires both runs to keep
+    at least 20 such pairs).
   - Result: the replay agrees to under 1e-9. The pair Codex found moved by a float64 percentile is
     included.
   - The sweep path keeps a `parity` configuration of the prototype's rules (raw nearest, float32 offset
@@ -964,7 +967,8 @@ otherwise.
   [0, 1]. Production's `ion_llr` refuses a non-zero `mu` (its density is centred at 0). A non-finite
   LLR or E raises.
 - **D17. Fallbacks resolve per fold; an unknown mode is "*"** (M1). Candidates are the mode, then
-  `fallbacks[mode]`, then `fallbacks["*"]`. Each is tried in the scoring fold, then for every fold. A
+  `fallbacks[mode]`, then `fallbacks["*"]`. Each is tried in the scoring fold, then for every fold
+  (superseded by D28: within the fold asked for only). A
   null mode is `"*"` in the scorer and the replay alike. The replay of skipped modes is PR B's.
 - **D18. Parity's offset is a grid of values; the pilot's nearest for duplicates** (M2).
   `parity_offset` must be a `ParityOffset`, which is nonempty, finite and strictly increasing in RT,
@@ -1014,6 +1018,111 @@ otherwise.
     targets the sweep's reads took about 35 s of the scorer's 41 s.
   - The torch/NumPy boundary is documented in `model.py`: bins, λ and E's sum in NumPy, for float32
     parity.
+- **Decisions after Codex's re-review of PR A** (2026-12-25; 4 High, 10 Medium, 4 Low, "Request
+  changes"; every finding fixed with a test that fails on c6251b2, in
+  `tests/test_massspec_search_ladder_rereview.py`, beside the changes to existing tests the rules
+  below make).
+- **D26. Production's chance rate is over the shadow positions the scan acquired** (#4; **for the PI's
+  review**: it changes the science).
+  - What was wrong: λ came from h out of the pilot's 40 positions however many the scan acquired. A
+    channel near the edge of a scan's range, every acquired position occupied, read 20 of 40 and scored
+    as a channel in the middle with half its positions occupied (both 2.137574 nats in Codex's probe).
+    A class-wide κ cannot recover a per-scan exposure from h.
+  - Production now takes p = (h_a + ½)/(n_a + 1): h_a the positions hit among the n_a the scan acquired
+    (`Cells.shadow_exposed_hits` / `shadow_exposed`, §1.5). At full exposure this is the pilot's
+    (h + ½)/41 exactly, so nothing changes away from range edges and gaps.
+  - Zero exposure (no position acquired, possible only across gaps or at a very narrow range) gives
+    p = ½: the estimator's own prior, no local evidence either way. Not chosen: refusing such a cell (it
+    loses a real match), or a class-average rate (no such quantity is fitted yet). The fit (B) should
+    check this prior against null cells of low exposure before κ is trusted there.
+  - Parity keeps the pilot's h/40 exactly; `ion_llr` refuses an exposure under the pilot's density and
+    requires one under production's.
+  - Both ion outputs carry `shadow_exposed` and `shadow_exposed_hits` (`LADDER_ION_TABLE` v3), so the
+    fit reads the same denominator the scorer uses. `FEATURE_SET` is version 2.
+- **D27. Only a point of measured intensity is a shadow hit** (#5). D22 dropped such points as
+  candidates, but the shadow count still counted them: twenty zero- or NaN-intensity points at empty
+  positions raised h from 20 to 40, exactly as twenty real ones. The sweep's shadows gained `measured`
+  (`ShadowSettings.measured`, in its `describe()` and so the stage key): under it a point whose
+  intensity is not finite and above 0 is no hit, its scans compacted once per window group. The ladder's
+  settings set it, and every reducer refuses shadows without it. It applies to parity too: the pilot's
+  upstream had no such points, so its h was always of measured points. The percentile's whole-scan
+  ranking is unchanged (Codex: independent of this).
+- **D28. Held-out folds and pooled deployment are kept apart** (#3; supersedes D17's fold order).
+  - What was wrong: D17 tried each candidate in the fold, then for every fold. With a mode's pooled
+    parameters (fitted on every fold) and its fallback's held-out ones, scoring fold 1 took the pooled
+    parameters, trained on fold 1 itself (E −4.578 against −6.464 held out).
+  - `ParameterSet.resolve(mode, k)` for a fold k ≥ 0 now searches the whole chain (mode, its fallback,
+    the wildcard's) within fold k only, and never takes pooled parameters. `fold=ALL_FOLDS` asks for
+    pooled deployment explicitly, and takes pooled parameters only. Either raises, naming the other,
+    where the fold asked for has none. The fold recorded on every row is the one used, which is now
+    always the one asked for.
+  - `score_ladder`'s default (`fold=None`) is deployment (`ALL_FOLDS`), as before. PR B's
+    `scoring_fold` gives a known run its own fold, so its pairs never reach pooled parameters. B's fit
+    stores per-fold parameters only, so its own replay is unaffected. Tests that scored a pooled-only
+    set at a fold now ask for `ALL_FOLDS`.
+- **D29. Parameters are snapshots; tables are checked whole** (#2, #6).
+  - `LadderParameters` copies its arrays and makes them read-only, and deep-copies `extra`.
+    `ParameterSet` copies its mappings and `meta`. Both scorers hold `parameters.snapshot()`, read back
+    from the set's own table, and take its key, so a caller who changes the set after making the scorer
+    changes neither what it scores nor what its rows name.
+  - `LADDER_PARAMETER_TABLE` is v2. Its metadata carries a digest of the rows (the one the key already
+    hashed). `from_table` refuses columns of other types or holding nulls (a float index of 0.7 had
+    been truncated), groups other than those the description's μ map names (a group removed whole had
+    been read as its fallback's), and rows whose digest differs (an optional `lam` removed whole had
+    passed). The frozen pilot fixture's `parameters.parquet` was rewritten as v2 from the v1 file; its
+    key is unchanged (8227247b…).
+- **D30. Rows name their ladder and their acquisition** (#1, #13). `LADDER_ION_TABLE` v3 carries
+  `modified_sequence` and `precursor_charge` (two peptides without library ids had given equal
+  32-row tables). A reducer's `acquisition_id` is the sweep's own (`SweepSettings.acquisition_id`, the
+  one its claims carry); a reducer given another refuses. Both reducers refuse a null `target_id`
+  (`check_population`, `score_ladder`), a `role` that is not a non-empty string and a pass outside
+  1..127, in memory as on disk.
+- **D31. One validator at the public boundary; one plan for scorer and fit** (#7, #8, #9, #10).
+  - `ladder_cells` checks the sweep and the batch's targets (`check_sweep`, `check_population`, now in
+    `evidence`) before it scores. Reducers check once per batch and call the unchecked
+    `_ladder_cells` per chunk. A nearest-only sweep or shadows at another spacing passed to it are refused.
+  - Widths are finite and positive: `tight_ppm`, `header_tolerance_ppm`, the window, the raw and MS1
+    tolerances, `rt_window`. The reducers check the MS1 tolerance of a purity sweep too. The tight
+    window stays a setting (10 ppm, the model's), recorded in the context and the key.
+  - Parity's raw window needs room for float32: R ≥ (W + |μ|)(1 + 2⁻²⁰). A raw +10.0000001 ppm rounds
+    to float32 10 and is matched under W = 10, so R = 10 had censored a match. Production keeps
+    R ≥ W + |μ| exactly.
+  - `ladder_plan` compiles the plan for both the scorer and a fit: MS2, and for a purity g MS1 with the
+    isotopes the co-isolation sets need, the brackets and the window totals. The fit's documented preset
+    had compiled six isotopes, so one pair took purity bin 3 to score and the incomplete bin 10 to fit.
+    The stamp records `isotopes` (needed, compiled, given), so a deliberately narrow plan is told apart
+    from the default.
+- **D32. The stage key hashes the output's own stamps and canonical scalars** (#15). The record looked
+  up the reducer's name, which is not an output, so its sweep stamps were always `{}`. It now takes the
+  evidence output's `x.massspec.sweep.*` stamps, less `x.massspec.sweep.layout`, so both layouts give
+  one key. `LadderContext` canonicalizes `mu_run`, the window and the tolerances to float and the fold
+  to int (`mu_run=0` and `0.0` gave two keys).
+- **D33. Bounded work in the roll-up and the chunks** (#11, #12, #14).
+  - `ladder_precursor_scores` reads batches of at most `max_rows` (a table went through whole), and
+    reduces what it holds again only when that has doubled since the last reduction. Each row is then
+    sorted a bounded number of times: 400 keys at `max_rows=4` sort under 8 rows per key, where the
+    re-sort of every winner per batch had been quadratic (80k). It refuses an E that is null or not
+    finite, an empty parameters key and an empty `engine=`.
+  - Chunks index the batch's matches and shadows by query once (a stable order if unsorted, then two
+    binary searches a chunk). Before, every chunk diffed the whole column: 100 chunks of one query took
+    100 passes. `Channels.take` and `IsolationEnvelope.take` count only the queries taken.
+- **D34. Tests and the bench** (#16, #17, #18).
+  - The E oracle ranks equal points at one m/z as the sweep documents (the earlier stored ranks above).
+    It puts a measured zero supply in bin 0, takes only measured points as candidates and shadow hits,
+    and computes production's exposure.
+  - The layout test asserts that its spill spilled and that its disk runs wrote several parts, and that
+    every fit cell has its chance count and exposure.
+  - A fitted offset that flips the selected point is held to the given one and to the oracle, which
+    catches Codex's mutation of ignoring fitted offsets in selection. The pinned replay holds a float32
+    intensity at a σ bin edge under unequal σ, which catches widening the replay's intensity. A finite
+    out-of-window error scores 0. A fold without parameters is refused.
+  - `scripts/bench-ladder-scorer.py` reports `peak_tree_rss_gb`, the most the process and its
+    workers held at once, sampled every 50 ms with psutil, beside each process's own high-water mark.
+    It times the sweep and the writing apart, and benches a purity run (`--supply purity`) through
+    `ladder_plan`.
+  - `ion_llr` refuses production's μ before its all-miss early return.
+  - The `residues` helper removed from `evidence` stays removed. It existed only on this unmerged
+    branch, so no released API broke; `sequence_facts` is the one parser.
 - **Left for B and C**, from the same review:
   - the fit streams sufficient statistics over bounded batches, with no in-memory working set (H8);
   - folds hash a canonical group key with support checks and recorded membership (M4);

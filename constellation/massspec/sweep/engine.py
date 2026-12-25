@@ -1055,11 +1055,16 @@ def _shadow_rows(block, rows, channel_mz, charge, channel_query, ordinal, cell_r
     the tolerance of it but inside the range, is in the pilot's ``count``
     and not in a rate over ``exposed``; Codex's third review of §1.5 found
     40 hits over 39 exposed)."""
-    from constellation.massspec.sweep.shadows import exposure
+    from constellation.massspec.sweep.shadows import exposure, measured_points
 
     budget = _shadow_budget(shadowed, kw)
     ledger = getattr(block, "ledger", None)
     ledger_rows = getattr(block, "ledger_rows", None)
+    # Points of no measured intensity are no hit under ``measured``: dropped
+    # from the group's scans once, not per chunk of cells.
+    points = (block.mz, block.intensity, block.offsets, rows)
+    if shadowed.measured:
+        points = measured_points(block.mz, block.intensity, block.offsets, rows) or points
     out = []
     for a in range(0, cell_row.size, budget):
         cr, cc = cell_row[a : a + budget], cell_channel[a : a + budget]
@@ -1067,8 +1072,8 @@ def _shadow_rows(block, rows, channel_mz, charge, channel_query, ordinal, cell_r
             seen = ledger.acquired(ledger_rows[rows[cr]], channel_mz[cc])
             if not seen.all():
                 cr, cc = cr[seen], cc[seen]
-        at, count, intensity, hits = shadow_cells(block.mz, block.intensity, block.offsets, rows, channel_mz,
-                                                  charge, cr, cc, shadowed, finite=True)  # fmt: skip
+        at, count, intensity, hits = shadow_cells(*points, channel_mz, charge, cr, cc, shadowed, finite=True,
+                                                  measured=shadowed.measured)  # fmt: skip
         if at.size == 0:
             continue
         c = cc[at]

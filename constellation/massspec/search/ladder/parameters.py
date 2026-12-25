@@ -6,6 +6,8 @@ metadata and a ``core.stages`` key over all of it (ladder-evidence plan
 
 from __future__ import annotations
 
+import copy
+import hashlib
 import json
 from dataclasses import dataclass, field
 from typing import Any
@@ -28,6 +30,10 @@ __all__ = ["ParameterSet", "mode_key", "ALL_FOLDS"]
 ALL_FOLDS = -1
 _ARRAYS = ("a", "beta", "kappa", "f_real", "f_null", "sigma", "lam")
 _META_KEY = b"x.massspec.ladder.parameters"
+#: The digest of a table's rows (Codex's re-review of PR A, #2): a table
+#: that lost a group, an array (``lam`` is optional, so its loss passed) or a
+#: value is refused, not read as another set.
+_DIGEST_KEY = b"x.massspec.ladder.parameters.digest"
 
 
 def mode_key(mode) -> str:
@@ -56,8 +62,21 @@ class ParameterSet:
     meta: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
+        # The set's own copies (Codex's re-review of PR A, #6): a caller's
+        # dict changed after construction would change what scores under the
+        # key already taken. Each LadderParameters holds read-only arrays.
+        object.__setattr__(self, "params", {(str(m), int(f)): p for (m, f), p in dict(self.params).items()})
+        object.__setattr__(self, "fallbacks", {str(k): str(v) for k, v in dict(self.fallbacks).items()})
+        object.__setattr__(self, "run_offsets", {str(r): {str(a): float(x) for a, x in dict(v).items()}
+                                                 for r, v in dict(self.run_offsets).items()})  # fmt: skip
+        object.__setattr__(self, "meta", copy.deepcopy(dict(self.meta)))
         if not self.params:
             raise ValueError("a parameter set needs at least one mode's parameters")
+        for (m, f), p in self.params.items():
+            if not isinstance(p, LadderParameters):
+                raise TypeError(f"({m}, fold {f}): parameters must be LadderParameters")
+            if f != ALL_FOLDS and f < 0:
+                raise ValueError(f"({m}, fold {f}): a fold is >= 0, or ALL_FOLDS ({ALL_FOLDS}) for pooled parameters")
         windows = {p.window_ppm for p in self.params.values()}
         gs = {p.g for p in self.params.values()}
         objectives = {p.objective for p in self.params.values()}
@@ -80,17 +99,23 @@ class ParameterSet:
         return next(iter(self.params.values())).objective
 
     def resolve(self, mode: str | None, fold: int = ALL_FOLDS) -> tuple[str, LadderParameters]:
-        """The parameters that score a pair of ``mode`` in ``fold``. The
-        candidates, in order: the mode itself, its fallback
-        (``fallbacks[mode]``), the fallback of every other mode
-        (``fallbacks["*"]``, which also scores a scan whose mode is unknown:
-        ``mode`` None or ``"*"``); the first with parameters for the fold
-        (fitted on the other), else for every fold, is taken. The fold is
-        resolved per candidate (Codex's review of PR A, M1): a mode fitted
-        in one fold only borrows its fallback's in the other. Raises for a
-        mode with none of them."""
+        """The parameters that score a pair of ``mode`` in ``fold``: the
+        first of the mode itself, its fallback (``fallbacks[mode]``) and the
+        fallback of every other mode (``fallbacks["*"]``, which also scores a
+        scan whose mode is unknown: ``mode`` None or ``"*"``) that has
+        parameters stored under ``fold`` exactly.
+
+        Cross-fitting and deployment are kept apart (Codex's re-review of PR
+        A, #3): a held-out fold k (≥ 0) is scored only by parameters fitted
+        without it, those stored under k, its whole chain searched within k;
+        never by pooled parameters (``ALL_FOLDS``), which were fitted on k
+        too. Pooled parameters score only when asked for, ``fold`` =
+        ``ALL_FOLDS`` (deployment), and then only pooled ones. Raises for a
+        mode with none in the fold."""
         mode = "*" if mode is None else str(mode)
         fold = int(fold)
+        if fold != ALL_FOLDS and fold < 0:
+            raise ValueError(f"fold {fold}: a fold is >= 0, or ALL_FOLDS ({ALL_FOLDS}) for pooled parameters")
         # A (mode, fold) the fit skipped is not scored by anything else: no
         # fallback stands in for it (Codex's re-review of PR B, #7).
         entry = (self.meta.get("plan") or {}).get(f"{mode}|{fold}")
@@ -103,14 +128,20 @@ class ParameterSet:
             if to is None or to in seen:
                 continue
             seen.append(to)
-            for f in (fold, ALL_FOLDS):
-                if (to, f) in self.params:
-                    return to, self.params[(to, f)]
+            if (to, fold) in self.params:
+                return to, self.params[(to, fold)]
         known = sorted({k[0] for k in self.params})
         if not any(any(k[0] == m for k in self.params) for m in seen):
             raise KeyError(f"no ladder parameters for mode {mode!r} and no fallback for it (modes: {known})")
-        raise KeyError(f"no ladder parameters for mode {mode!r} (or its fallbacks {seen[1:]}) in fold {fold} nor "
-                       f"for every fold")  # fmt: skip
+        folds = sorted({f for m, f in self.params if m in seen})
+        if fold != ALL_FOLDS and ALL_FOLDS in folds:
+            raise KeyError(f"no ladder parameters for mode {mode!r} (or its fallbacks {seen[1:]}) held out of fold "
+                           f"{fold}: its pooled parameters were fitted on every fold, fold {fold} among them; score "
+                           f"with fold=ALL_FOLDS to deploy them")  # fmt: skip
+        if fold == ALL_FOLDS:
+            raise KeyError(f"no pooled ladder parameters for mode {mode!r} (or its fallbacks {seen[1:]}): these were "
+                           f"fitted per fold ({folds}); give the fold the run's pairs are held out of")  # fmt: skip
+        raise KeyError(f"no ladder parameters for mode {mode!r} (or its fallbacks {seen[1:]}) in fold {fold}")
 
     def run_fold(self, source: str | None, analyzer: str | None) -> int | None:
         """The fold of a run the parameters know (``meta["runs"]``, by its
@@ -166,19 +197,22 @@ class ParameterSet:
         """A ``core.stages`` key over the arrays and everything else."""
         from constellation.core.stages import stage_key
 
-        t = self.table()
-        values = t.column("value").to_numpy()
-        import hashlib
-
-        digest = hashlib.blake2b(values.tobytes(), digest_size=16)
-        for name in ("mode", "parameter"):
-            digest.update("\x00".join(t.column(name).to_pylist()).encode())
-        digest.update(t.column("fold").to_numpy().tobytes())
-        digest.update(t.column("index").to_numpy().tobytes())
-        return stage_key(kind="ladder-parameters", values=digest.hexdigest(),
+        return stage_key(kind="ladder-parameters", values=_rows_digest(self._rows()),
                          describe=json.loads(json.dumps(self.describe(), default=str)))  # fmt: skip
 
+    def snapshot(self) -> ParameterSet:
+        """A copy of the set, read back from its own table: what a scorer
+        holds, so nothing a caller changes afterwards reaches it (#6)."""
+        return ParameterSet.from_table(self.table())
+
     def table(self) -> pa.Table:
+        t = self._rows()
+        meta = dict(t.schema.metadata or {})
+        meta[_META_KEY] = json.dumps(self.describe(), default=str, sort_keys=True).encode()
+        meta[_DIGEST_KEY] = _rows_digest(t).encode()
+        return t.replace_schema_metadata(meta)
+
+    def _rows(self) -> pa.Table:
         modes, folds, names, index, values = [], [], [], [], []
         for (m, f), p in sorted(self.params.items()):
             for name in _ARRAYS:
@@ -201,16 +235,18 @@ class ParameterSet:
             },
             schema=LADDER_PARAMETER_TABLE,
         )
-        meta = dict(t.schema.metadata or {})
-        meta[_META_KEY] = json.dumps(self.describe(), default=str, sort_keys=True).encode()
-        return t.replace_schema_metadata(meta)
+        return t
 
     @classmethod
     def from_table(cls, table: pa.Table) -> ParameterSet:
         """The set a :meth:`table` holds. Refused (Codex's review of PR A,
-        M3): another schema version, edges other than this code's (a model
-        binned otherwise would be read as this one), a row given twice, and
-        an array with an index missing or one it has no name for."""
+        M3, and its re-review, #2): another schema version; columns of other
+        types or holding nulls (a float index of 0.7 was truncated to 0);
+        edges other than this code's (a model binned otherwise would be read
+        as this one); a row given twice, an array with an index missing or
+        one it has no name for; groups other than those the description
+        names (a group removed whole was read as a fallback's); and rows
+        whose digest is not the one written (an optional array lost)."""
         meta = table.schema.metadata or {}
         raw = meta.get(_META_KEY)
         if raw is None:
@@ -219,6 +255,14 @@ class ParameterSet:
         if version != LADDER_PARAMETER_TABLE.metadata[b"schema_version"]:
             raise ValueError(f"a ladder parameter table of schema version {version!r}; this code reads "
                              f"{LADDER_PARAMETER_TABLE.metadata[b'schema_version']!r}")  # fmt: skip
+        for f in LADDER_PARAMETER_TABLE:
+            if f.name not in table.column_names:
+                raise ValueError(f"a ladder parameter table needs the column {f.name!r}")
+            got = table.schema.field(f.name).type
+            if got != f.type:
+                raise ValueError(f"a ladder parameter table's {f.name!r} is {got}, not {f.type}")
+            if table.column(f.name).null_count:
+                raise ValueError(f"a ladder parameter table's {f.name!r} holds nulls")
         d = json.loads(raw)
         ours = {"intensity": INT_EDGES.tolist(), "percentile": PCT_EDGES.tolist(), "supply": G_EDGES.tolist(),
                 "position": POS_EDGES.tolist()}  # fmt: skip
@@ -235,6 +279,12 @@ class ParameterSet:
             if int(i) in got:
                 raise ValueError(f"the table gives {name}[{i}] of ({m}, fold {f}) twice")
             got[int(i)] = float(v)
+        named = set((d.get("mu") or {}).keys())
+        present = {f"{m}|{f}" for m, f in arrays}
+        if named != present:
+            lost, extra = sorted(named - present), sorted(present - named)
+            raise ValueError(f"the table's groups are not those its description names: missing {lost}, unnamed "
+                             f"{extra}")  # fmt: skip
         params = {}
         for (m, f), by_name in arrays.items():
             for name, by_index in by_name.items():
@@ -251,9 +301,16 @@ class ParameterSet:
                 objective=d["objective"], lam=vals.get("lam"), note=d.get("notes", {}).get(k, ""),
                 extra=d.get("extra", {}).get(k, {}),
             )  # fmt: skip
-        return cls(params=params, fallbacks=dict(d.get("fallbacks", {})),
-                   run_offsets={r: {a: float(x) for a, x in v.items()} for r, v in d.get("run_offsets", {}).items()},
-                   meta=d.get("meta", {}))  # fmt: skip
+        out = cls(params=params, fallbacks=dict(d.get("fallbacks", {})),
+                  run_offsets={r: {a: float(x) for a, x in v.items()} for r, v in d.get("run_offsets", {}).items()},
+                  meta=d.get("meta", {}))  # fmt: skip
+        want = meta.get(_DIGEST_KEY)
+        if want is None:
+            raise ValueError("a ladder parameter table without the digest of its rows cannot be checked whole")
+        if _rows_digest(out._rows()).encode() != want:
+            raise ValueError("the table's rows are not the ones written (their digest differs): a group, an array "
+                             "or a value was lost or changed")  # fmt: skip
+        return out
 
     def save(self, path) -> None:
         import pyarrow.parquet as pq
@@ -265,3 +322,14 @@ class ParameterSet:
         import pyarrow.parquet as pq
 
         return cls.from_table(pq.read_table(path))
+
+
+def _rows_digest(t: pa.Table) -> str:
+    """BLAKE2b of a parameter table's rows: every value, its mode, fold,
+    parameter and index, in the table's canonical order."""
+    digest = hashlib.blake2b(t.column("value").to_numpy().tobytes(), digest_size=16)
+    for name in ("mode", "parameter"):
+        digest.update("\x00".join(t.column(name).to_pylist()).encode())
+    digest.update(t.column("fold").to_numpy().tobytes())
+    digest.update(t.column("index").to_numpy().tobytes())
+    return digest.hexdigest()
