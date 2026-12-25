@@ -40,12 +40,17 @@ OFFSETS = (3.0, -2.0, 5.0, 0.5)
 
 
 def _synthetic(seed=0, n_train=300, n_null=300, n_cells=24, pi=0.6, kappa=1.0, offsets=OFFSETS, prefix="run",
-               spec=None, acq0=100):  # fmt: skip
+               spec=None, acq0=100, exposure=(20, 41)):  # fmt: skip
     """Rows of planted runs; ``spec`` gives each run its (mode, training
-    pairs, null pairs) blocks (default: one block of MODE)."""
+    pairs, null pairs) blocks (default: one block of MODE). Each cell's scan
+    acquired n of the 40 shadow positions, n drawn from ``exposure`` (a
+    range, or one value), and its background is planted at production's
+    rate (h + ½)/(n + 1) (D26)."""
     rng = np.random.default_rng(seed)
+    rng_n = np.random.default_rng(seed + 10_000)
     rows = {k: [] for k in ("acquisition_id", "query", "target_id", "scan", "mode", "channel", "ion_class", "g_bin",
-                            "point_index", "error_raw", "intensity", "percentile", "chance_count")}  # fmt: skip
+                            "point_index", "error_raw", "intensity", "percentile", "chance_count",
+                            "shadow_exposed", "shadow_exposed_hits")}  # fmt: skip
     pairs = {"acquisition_id": [], "query": [], "scan": [], "target_id": [], "role": []}
     groups = _groups()
     blocks = [((MODE, n_train, n_null),)] * len(offsets) if spec is None else spec
@@ -67,7 +72,9 @@ def _synthetic(seed=0, n_train=300, n_null=300, n_cells=24, pi=0.6, kappa=1.0, o
         for c in range(n_cells):
             cls = c % 6
             h = int(rng.integers(0, 12))
-            rate = -np.log1p(-(h + 0.5) / (N_SHIFTS + 1)) * W / SHADOW_PPM
+            n_exp = int(exposure) if np.isscalar(exposure) else int(rng_n.integers(*exposure))
+            h = min(h, n_exp)
+            rate = -np.log1p(-(h + 0.5) / (n_exp + 1)) * W / SHADOW_PPM
             n_bg = rng.poisson(kappa * rate * R / W)
             cands = [
                 (rng.uniform(-R, R), 10 ** rng.uniform(3, 6), rng.uniform(0, 1))
@@ -96,6 +103,8 @@ def _synthetic(seed=0, n_train=300, n_null=300, n_cells=24, pi=0.6, kappa=1.0, o
                 rows["intensity"].append(inten)
                 rows["percentile"].append(pct)
                 rows["chance_count"].append(h)
+                rows["shadow_exposed"].append(n_exp)
+                rows["shadow_exposed_hits"].append(h)
     ions = pa.table({
         "acquisition_id": pa.array(rows["acquisition_id"], pa.int64()),
         "query": pa.array(rows["query"], pa.int64()),
@@ -110,6 +119,8 @@ def _synthetic(seed=0, n_train=300, n_null=300, n_cells=24, pi=0.6, kappa=1.0, o
         "intensity": pa.array(rows["intensity"], pa.float64()),
         "percentile": pa.array(rows["percentile"], pa.float64()),
         "chance_count": pa.array(rows["chance_count"], pa.int16()),
+        "shadow_exposed": pa.array(rows["shadow_exposed"], pa.int16()),
+        "shadow_exposed_hits": pa.array(rows["shadow_exposed_hits"], pa.int16()),
     })  # fmt: skip
     runs = pa.table({
         "acquisition_id": pa.array([acq0 + r for r in range(len(offsets))], pa.int64()),
@@ -273,10 +284,10 @@ def test_refusals(synthetic, tmp_path):
     with pytest.raises(ValueError, match="given twice"):
         _fit_ladder([d / "part-0.parquet", d / "part-0.parquet"], pairs, runs, settings=SETTINGS,
                      work_dir=tmp_path / "w3")  # fmt: skip
-    nulls = ions.set_column(ions.schema.get_field_index("chance_count"), "chance_count",
+    nulls = ions.set_column(ions.schema.get_field_index("shadow_exposed"), "shadow_exposed",
                             pa.nulls(ions.num_rows, pa.int16()))  # fmt: skip
     pq.write_table(nulls, tmp_path / "n.parquet")
-    with pytest.raises(ValueError, match="chance count"):
+    with pytest.raises(ValueError, match="shadow exposure"):
         _fit_ladder(
             tmp_path / "n.parquet",
             pairs,
@@ -416,13 +427,15 @@ def _independent_objective(ions, pairs, fit, mode, trained, settings):
     matched = np.abs(e) <= W
     cls = t.column("ion_class").to_numpy()[pick].astype(np.int64)
     gb = t.column("g_bin").to_numpy()[pick].astype(np.int64)
-    h = t.column("chance_count").to_numpy()[pick].astype(np.int64)
+    h = t.column("shadow_exposed_hits").to_numpy()[pick].astype(np.int64)
+    n = t.column("shadow_exposed").to_numpy()[pick].astype(np.int64)
     inten = t.column("intensity").to_numpy(zero_copy_only=False)[pick]
     pct = t.column("percentile").to_numpy(zero_copy_only=False)[pick]
     llr = ion_llr(p, cls=cls, g_bin=gb, matched=matched, error=np.where(matched, e, 0.0),
-                  intensity=np.where(matched, inten, 1.0), percentile=np.where(matched, pct, 0.5), chance_count=h)  # fmt: skip
-    assert h.max() <= _NS
-    q = np.clip(1 - np.exp(-p.kappa[cls] * chance_rate(h, W)), 1e-4, 0.98)
+                  intensity=np.where(matched, inten, 1.0), percentile=np.where(matched, pct, 0.5), chance_count=h,
+                  exposed=n)  # fmt: skip
+    assert h.max() <= n.max() <= _NS
+    q = np.clip(1 - np.exp(-p.kappa[cls] * chance_rate(h, W, n)), 1e-4, 0.98)
     pb = percentile_bins(np.where(matched, pct, 0.5))
     null = np.where(matched, np.log(q / (2 * W) * p.f_null[pb]), np.log1p(-q))
     return float(llr.sum() + null.sum() + np.sum(np.log(p.f_real * np.diff(PCT_EDGES))))
@@ -485,7 +498,7 @@ def _lone_point_rows(acq, n, *, x=5.0, scan=12, q0=500000, pct=None, empty=0):
                      "g_bin": 0, "point_index": 0 if has else None, "error_raw": x if has else None,
                      "intensity": 1e5 if has else None,
                      "percentile": (0.5 if pct is None else pct[i % len(pct)]) if has else None,
-                     "chance_count": 3})  # fmt: skip
+                     "chance_count": 3, "shadow_exposed": 40, "shadow_exposed_hits": 3})  # fmt: skip
         pairs.append({"acquisition_id": acq, "query": q, "scan": sc, "target_id": q, "role": "train"})
     return rows, pairs
 
@@ -523,7 +536,8 @@ def _one_cell_runs(data):
             pairs.append({"acquisition_id": r, "query": i, "scan": i, "target_id": i, "role": role})
             ions.append({"acquisition_id": r, "query": i, "target_id": i, "scan": i, "mode": MODE, "channel": 0, "ion_class": 0,
                          "g_bin": 0, "point_index": None if x is None else 0, "error_raw": x,
-                         "intensity": None if x is None else 1e4, "percentile": pct, "chance_count": 4})  # fmt: skip
+                         "intensity": None if x is None else 1e4, "percentile": pct, "chance_count": 4,
+                         "shadow_exposed": 40, "shadow_exposed_hits": 4})  # fmt: skip
     schema = _synthetic(n_train=1, n_null=0, n_cells=1, offsets=(0.0,))[0].schema
     return pa.Table.from_pylist(ions, schema=schema), pa.Table.from_pylist(pairs), pa.Table.from_pylist(runs)
 
@@ -666,7 +680,9 @@ def test_repeated_fits_in_one_work_directory(synthetic, tmp_path):
     assert not list((inp / "work").iterdir())
 
 
-@pytest.mark.parametrize("column,value,match", [("chance_count", -1, "chance_count"),
+@pytest.mark.parametrize("column,value,match", [("shadow_exposed_hits", -1, "shadow_exposed_hits"),
+                                                ("shadow_exposed", 41, "shadow_exposed"),
+                                                ("shadow_exposed_hits", 39, "shadow_exposed_hits"),
                                                 ("point_index", -1, "negative point"),
                                                 ("g_bin", -1, "g_bin"), ("ion_class", 400, "ion_class")])  # fmt: skip
 def test_out_of_domain_rows_are_refused(synthetic, tmp_path, column, value, match):
@@ -679,10 +695,27 @@ def test_out_of_domain_rows_are_refused(synthetic, tmp_path, column, value, matc
         _fit(tmp_path, _set(ions, column, col), pairs, runs)
 
 
-def test_the_ion_table_is_version_2():
+def test_the_ion_table_is_version_3():
     from constellation.massspec.search.ladder.schemas import LADDER_ION_TABLE
 
-    assert LADDER_ION_TABLE.metadata[b"schema_version"] == b"2"
+    assert LADDER_ION_TABLE.metadata[b"schema_version"] == b"3"
+
+
+def test_the_chance_model_is_fitted_over_the_positions_each_scan_acquired(tmp_path):
+    """F25 (D26): the same hits among fewer acquired positions are a higher
+    chance rate, so the κ that explains the same null hits is lower; a fit
+    that read only the hits (the pilot's h of 40) would give both one κ. And
+    rows from before the exposure was recorded (ion table v2) are refused."""
+    full, pairs, runs = _synthetic(seed=7, exposure=40)
+    half = full.set_column(full.schema.get_field_index("shadow_exposed"), "shadow_exposed",
+                           pa.array(np.maximum(full.column("shadow_exposed_hits").to_numpy(), 20).astype(np.int16)))  # fmt: skip
+    a = _fit(tmp_path, full, pairs, runs, name="a")
+    b = _fit(tmp_path, half, pairs, runs, name="b")
+    ka, kb = (f.parameters.params[(MODE, 0)].kappa for f in (a, b))
+    assert np.all(kb < ka)
+    old = full.drop_columns(["shadow_exposed", "shadow_exposed_hits"])
+    with pytest.raises(ValueError, match="no shadow exposure"):
+        _fit(tmp_path, old, pairs, runs, name="c")
 
 
 def test_p0_is_one_runs_rate():
@@ -926,11 +959,98 @@ def test_the_plan_says_how_each_mode_and_fold_is_scored(tmp_path):
 def test_hits_of_a_finished_fit_are_not_read(tmp_path):
     """Re-review 3: an E-step reads only the hit files of fits still
     iterating (it had decoded every file and then masked its rows)."""
-    sel = F._Selection(h_counts=np.zeros((2, 360, 41)), hits=np.zeros((2, 360)), null_pct=np.zeros((2, 10)),
-                       n_null=np.zeros(2), miss=np.zeros((2, 360, 6, 41)), exposure=np.zeros((2, 360, 6)),
+    sel = F._Selection(h_counts=np.zeros((2, 360, F._NC)), hits=np.zeros((2, 360)), null_pct=np.zeros((2, 10)),
+                       n_null=np.zeros(2), miss_g=np.zeros((2, 360, 6)), miss_h=np.zeros((2, 360, F._NC)),
+                       exposure=np.zeros((2, 360, 6)),
                        hit_parts=[(tmp_path / "absent.parquet", np.array([1]))])  # fmt: skip
     theta = F._Theta(a=np.zeros((2, 360)), beta=np.zeros((2, 6)), sigma=np.full((2, 11), 3.0),
                      f_real=np.ones((2, 10)))  # fmt: skip
     chance = F._Chance(kappa=np.ones((2, 360)), f_null=np.ones((2, 10)), source=np.array([0, 1]), notes={})
     obj, _ = F._evaluate(theta, sel, chance, np.array([True, False]), F.FitSettings(), 6)
     assert np.isfinite(obj[0])
+
+
+def test_chance_codes_are_productions_rates_and_the_pilots_at_full_exposure():
+    """F25: every (hits, exposed) code's rate is ``chance_rate``'s with the
+    exposure; at all 40 positions acquired, the pilot's (h + ½)/41."""
+    from constellation.massspec.search.ladder.model import chance_rate
+
+    W = 10.0
+    rates = F._code_rates(W)
+    assert rates.size == F._NC == 861
+    for n in (0, 1, 17, 40):
+        h = np.arange(n + 1)
+        np.testing.assert_array_equal(rates[F._chance_code(h, n)], chance_rate(h, W, np.full(h.size, n)))
+    h = np.arange(41)
+    np.testing.assert_allclose(rates[F._chance_code(h, 40)], chance_rate(h, W), rtol=0, atol=0)
+
+
+def test_rows_of_another_feature_set_are_refused(synthetic, tmp_path):
+    """F25: D26 changed what the chance columns mean, so stamped rows of
+    another feature set, or of none, are refused; the current one passes."""
+    import json
+
+    from constellation.massspec.search.ladder.scorer import FEATURE_SET
+
+    ions = synthetic[0]
+    rec = {"raw_ppm": SETTINGS.raw_ppm, "context": {"window_ppm": SETTINGS.window_ppm, "g": SETTINGS.supply}}
+    for fs, ok in ((None, False), ({"name": "ladder-evidence", "version": 1}, False), (FEATURE_SET, True)):
+        stamp = {b"x.massspec.ladder": json.dumps(rec).encode(), b"x.massspec.ladder.key": b"k"}
+        if fs is not None:
+            stamp[b"x.massspec.feature_set"] = json.dumps(fs).encode()
+        path = tmp_path / f"fs-{fs and fs['version']}.parquet"
+        pq.write_table(ions.slice(0, 10).replace_schema_metadata(stamp), path)
+        if ok:
+            assert F._stamps([path], SETTINGS, False) == (["k"], 0)
+        else:
+            with pytest.raises(ValueError, match="feature set"):
+                F._stamps([path], SETTINGS, False)
+
+
+def test_the_fit_records_its_chance_model_and_diagnostics(synthetic):
+    """F25 (Codex's second re-review of PR A, "Fit requirements" 3–4): the
+    fit says how κ was made and, per parameters, what its solve saw: null
+    cells and hits, the classes with a κ of their own, the cells whose q is
+    clipped, and how many null cells had less than full exposure."""
+    from constellation.massspec.search.ladder.scorer import FEATURE_SET
+
+    fit = synthetic[4]
+    meta = fit.parameters.meta
+    assert meta["feature_set"] == FEATURE_SET
+    cm = meta["chance_model"]
+    assert "D26" in cm["rate"] and cm["q_clip"] == [1e-4, 0.98]
+    assert cm["class_plus_half_min_cells"] == SETTINGS.min_kappa_cells
+    assert cm["borrow_below_null_cells"] == SETTINGS.min_null_cells
+    assert cm["deployment_gates"]
+    p = fit.parameters.params[(MODE, 0)]
+    d = p.extra["chance"]
+    assert d["null_cells"] == p.extra["n_null_cells"] > 0
+    assert 0 < d["null_hits"] < d["null_cells"]
+    assert d["classes_own"] + d["classes_global"] == 360 and d["classes_own"] >= 1
+    assert 0 < d["exposure_below_40"] <= d["null_cells"] and d["exposure_0"] == 0
+    sparse = np.isclose(np.log(p.kappa), d["global_log_kappa"], rtol=0, atol=1e-12)
+    assert int(sparse.sum()) >= d["classes_global"] > 0  # a sparse class takes the global κ
+
+
+def test_an_out_of_reach_class_kappa_is_recorded_as_pinned():
+    """F25: a class whose null cells are all hits cannot reach its target
+    under the 0.98 clip; its κ pins at the bracket and the record says so."""
+    from types import SimpleNamespace
+
+    from constellation.core.stats.fit_trace import FitTrace
+
+    h = np.zeros((1, 360, F._NC))
+    code = F._chance_code(np.array(5), np.array(40))
+    h[0, 0, code] = 3000  # class 0: every null cell hit
+    h[0, 1, code] = 3000  # class 1: one in ten
+    hits = np.zeros((1, 360))
+    hits[0, 0], hits[0, 1] = 3000, 300
+    sel = F._Selection(h_counts=h, hits=hits, null_pct=np.ones((1, 10)), n_null=np.array([6000.0]),
+                       miss_g=np.zeros((1, 360, 6)), miss_h=np.zeros((1, 360, F._NC)), exposure=np.zeros((1, 360, 6)),
+                       hit_parts=[])  # fmt: skip
+    data = SimpleNamespace(n_fit=1, modes=[MODE])
+    s = F.FitSettings(min_null_cells=1, min_kappa_cells=2000)
+    ch = F._chance(sel, data, None, s, FitTrace("t"), ["m"], F._Problems(False))
+    d = ch.diagnostics[0]
+    assert d["classes_own"] == 2 and d["classes_pinned"] == [0]
+    assert d["q_clipped_high"] == 3000 and not d["global_pinned"]

@@ -1437,6 +1437,51 @@ after nine high findings, each fixed here with a test that fails on the code bef
     file between stages). Its stamp is `score_ladder`'s: run, analyzer, acquisition, a digest of the
     compiled targets (each query's target id and the rest of its row), channels, sweep settings,
     output version, pass and role, under one key. Swapping a target and its decoy changes the key.
+- **F25. The fit adopts PR A's re-review: D26's chance rate and D28's folds** (merge of `0ee7d96`).
+  - The fit's chance model is production's: each cell's chance rate is (h + ½)/(n + 1), h its
+    `shadow_exposed_hits` among the n `shadow_exposed` positions its scan acquired (ion table v3), not
+    the pilot's `chance_count` of 40. Rows without the exposure (ion table before v3) are refused with
+    a hint to extract them again; a null exposure, n outside 0..40 or h > n is refused.
+  - κ's null-cell histograms and the training misses are indexed by a chance code n(n + 1)/2 + h, 861
+    codes, the rate of each from `chance_rate(h, W, n)`. The misses are kept as their two margins,
+    [fit, class, g] for π and [fit, class, code] for q (the objective reads nothing else), in place of
+    the [fit, class, g, h] array: per fit 2.5 MB each for the null histogram and the code margin, 17 kB
+    for the g margin (360 classes, 6 bins).
+  - At full exposure every code's rate is the pilot's (h + ½)/41 exactly, so the parity replay and the
+    pilot fixture are unchanged; a synthetic fit with half the positions acquired gives a lower κ for
+    the same hits (tested).
+  - Checked against Codex's second re-review of PR A, "D26 and what PR B must estimate" (its "Fit
+    requirements" 1–4):
+    - Adopted, as built before: folds by pool (xxh64 of the group) before any estimate, reference
+      modes borrowed only from the training fold, skipped folds recorded apart from missing ones; every
+      acquired null cell counted once, empty cells and misses included, its rows collapsed and checked
+      to agree (now on both exposure fields too), the nearest measured point after the run's offset
+      reselected with the stated ties, a hit within ±W; κ by moment calibration Σ q_i(κ) = Σ hits_i,
+      +½ in a class of at least `min_kappa_cells` (2,000) null cells, 60 bisections on log κ in
+      [−6, 6], the global κ for sparse classes, the reference mode's chance model below
+      `min_null_cells` (50,000); f_N refitted from the selected null hits.
+    - Added here: λ_i from `shadow_exposed_hits` and `shadow_exposed` (above); q clipped by the
+      scorer's own `Q_CLIP`; stamped ion rows of another feature set than `FEATURE_SET` (version 2,
+      D26's), or of none, refused; `meta["feature_set"]` and `meta["chance_model"]` (null cells, rate,
+      prior, κ rule, clip, thresholds, deployment gates); per parameters `extra["chance"]` from the
+      solve that made its κ: null cells and hits, the global log κ, its residual and whether it pinned,
+      the classes with a κ of their own, those pinned (a target out of reach under the clip), the null
+      cells whose q sits at either clip bound, and the null cells with exposure 0, below 20 and below
+      40. Each tested against `bff5379`.
+    - Deferred, recorded as deployment gates in `meta["chance_model"]` and not built: validating
+      low exposure (n_a < 40, and n_a = 0, where the Jeffreys ½ gives q = 1 − 2^(−κW/20)) against
+      held-out null cells, and the conditional selected-error density against production controls
+      (Codex's finding I). Codex's pilot-control comparison (D26 loss 0.15094 against the pilot's
+      0.15111 overall, 0.25731 against 0.27086 below full exposure, no cell below n = 20) supports D26
+      but cannot validate production selection or zero exposure; the alternatives it names (a
+      hierarchical prior by mode, local density and m/z; a missing-exposure stratum; q integrated over
+      the Beta posterior instead of plugged in) wait for that data. Also deferred to the scorer's side
+      (a separate fix of findings A–N): the provenance stamped on each ion-row partition, D27's
+      measured-point rule against the pilot's raw shadows, and the acquired numerator in A.
+  - D28: the fit stores per-fold parameters only; `scoring_fold` gives a known run its own fold, so
+    under `resolve`'s strict folds its pairs never reach pooled parameters, deployment asked for or
+    not. A run the parameters do not know, under per-fold parameters, still needs a fold or
+    `fit_offsets`. No change in behaviour, the docstring says so.
 - **Not done in PR B.**
   - The bench against protostar's `params.json` (`scripts/bench-ladder-fit.py`) needs the full
     local DDA set and is left for the PI's protostar run.

@@ -158,7 +158,10 @@ class ParameterSet:
         (``ALL_FOLDS`` asks for it) must not contradict, since another fold's
         parameters were trained on the run. A run they do not know is scored
         in ``fold``; parameters fitted per fold have none for ``ALL_FOLDS``,
-        so such a run needs a fold given or its offset added (``fit_offsets``)."""
+        so such a run needs a fold given or its offset added (``fit_offsets``).
+        With :meth:`resolve`'s strict folds (D28) a known run's pairs never
+        reach pooled parameters, which were fitted on it, even when
+        deployment (``ALL_FOLDS``) is asked for."""
         fold = int(fold)
         known = self.run_fold(source, analyzer)
         if known is None:
