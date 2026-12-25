@@ -224,7 +224,11 @@ def fit_pilot(
 ) -> PilotFit:
     """The prototype's per-mode, per-fold fit (module docstring) over the
     pilot's frozen rows; ``train`` and ``control`` mark pairs (the pilot:
-    in-pool pairs with s ≥ 4, and control pairs)."""
+    in-pool pairs with s ≥ 4, and control pairs). A skipped mode and fold
+    is recorded (``skipped``, ``meta["skipped"]``) and replays as E = 0;
+    when every one is skipped the fit is refused rather than returned (the
+    prototype would score every pair 0, and a parameter set holds at least
+    one mode's parameters)."""
     from constellation.core.stats.fit_trace import trace_key
 
     rows = pilot_rows(pairs, ions)

@@ -115,7 +115,8 @@ LADDER_ION_TABLE: pa.Schema = pa.schema(
         # The ion's LLR (nats); null in the ion-row reducer's rows.
         pa.field("llr", pa.float64(), nullable=True),
     ],
-    metadata={b"schema_name": b"LadderIonTable", b"schema_version": b"1"},
+    # v2: ``mode`` (the fit is keyed by it).
+    metadata={b"schema_name": b"LadderIonTable", b"schema_version": b"2"},
 )
 
 #: Long form: one row per (mode, fold, parameter, index). Metadata holds the

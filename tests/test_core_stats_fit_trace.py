@@ -44,3 +44,29 @@ def test_the_key_follows_values_not_row_order():
     d = FitTrace("f")
     d.record("em", "g", 0, objective=-10.0, mu=0.0)
     assert trace_key(c.table()) != trace_key(d.table())
+
+
+def test_shapes_the_trace_once_refused_or_mangled():
+    """Codex's review of PR B, L2: a 2-D parameter is recorded flattened, a
+    solve of two values with one residual broadcasts it, and a scalar
+    diagnostic given per value must have one per value."""
+    import pytest
+
+    t = FitTrace("f")
+    t.record("em", "g", 0, objective=1.0, sigma=np.arange(6.0).reshape(2, 3))
+    t.solve("pi", "g", 0, "a", [0.5, 11.99], residual=0.1, bracket=0.02, lower=-12.0, upper=12.0)
+    tab = t.table()
+    sig = tab.filter(pa.compute.equal(tab.column("parameter"), "sigma"))
+    assert sig.column("value").to_pylist() == [0.0, 1.0, 2.0, 3.0, 4.0, 5.0]
+    a = tab.filter(pa.compute.equal(tab.column("parameter"), "a"))
+    assert a.column("residual").to_pylist() == [0.1, 0.1] and a.column("pinned").to_pylist() == [False, True]
+    with pytest.raises(ValueError, match="broadcast|values for"):
+        t.solve("pi", "g", 0, "b", [0.5, 0.6], residual=[0.1, 0.2, 0.3], bracket=0.02, lower=-12.0, upper=12.0)
+
+
+def test_the_key_frames_its_strings():
+    """L2: ("a", "bc") and ("ab", "c") as (stage, group) differ."""
+    one, two = FitTrace("f"), FitTrace("f")
+    one.record("a", "bc", 0, objective=1.0)
+    two.record("ab", "c", 0, objective=1.0)
+    assert trace_key(one.table()) != trace_key(two.table())

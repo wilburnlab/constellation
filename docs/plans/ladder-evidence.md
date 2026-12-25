@@ -1168,45 +1168,95 @@ caller's rule (the pilot: in-pool with s ≥ 4; offsets anchored on s ≥ 8).
 
 ### 3.9 The production fit as built (2026-12-25, for the PI's review)
 
-`search.ladder.fit` implements §3.8's production half. Where it departs from §3.8, and why:
+`search.ladder.fit` implements §3.8's production half. Where it departs from §3.8, and why (revised
+after Codex's review of PR B, 2026-12-25: 9 high, 9 medium and 3 low findings, each fixed with a test
+that fails on the code before, except the statistical notes kept at the end):
 
 - **F1. μ_run's M-step is the exact truncated likelihood, not a precision-weighted mean.** The real
   candidate's density is a Gaussian about μ_run truncated to ±R. Its normalizer moves with μ_run, so
   the weighted mean is not the M-step. μ_run is a bounded scalar solve on the per-(fit, intensity bin)
   sufficient statistics, so the calibration is exact ECM and its objective, Beta(2, 2) and
-  Dirichlet(2) priors included, cannot fall (tested).
-- **F2. Offsets start at the mode of the raw errors.** μ = 0 leaves an offset of several ppm beyond
-  the reach of a narrow σ, and the held-out E-step (the other fold's σ, often under 1 ppm) never
-  found a +4 ppm run; a test failed on the code before. The start is a smoothed histogram mode within
-  ±(R − W). The held-out E-step starts from the joint calibration's μ_run, which is that run's own
-  offset on its own cells.
-- **F3. The selected model's objective may dip.** π's hierarchy shrinks the 120 and 360 classes
-  toward their parents with pseudo-channels, which is not an exact M-step. A dip is counted in each
-  parameter's `extra` (`objective_dips`, `objective_max_dip`), and is an error only under `strict`.
-  On synthetic data the dips are at the 1e-7 relative level once converged.
+  Dirichlet(2) priors included, cannot fall (tested). **No run is constrained during the ascent:** a
+  run is judged weak (Σw < `min_anchors`) once, at the end, and is then selected and scored at
+  μ_run = 0. Forcing a weak run's μ to 0 mid-fit had been no M-step, and Codex found the objective
+  falling 91 nats (H4).
+- **F2. Offsets start at the mode of the run's own raw errors.** μ = 0 leaves an offset of several
+  ppm beyond the reach of a narrow σ. The start is a smoothed histogram mode within ±(R − W) (a grid
+  that stays valid for R − W under the kernel's width, M1). The held-out solve starts there too,
+  from the run's own rows: it had started from the joint calibration, which other runs of its fold
+  move, and Codex moved a run's held-out offset from −2 to +2 ppm by changing another run (H1).
+- **F3. The selected model is generalized EM.** π's hierarchy is a proposal, not an M-step: a
+  proposal that lowers the penalized objective (the f_R prior included) is refused for that fit, and
+  the step keeps the old π with the new σ and f_R, an exact conditional M-step. The objective cannot
+  fall (tested); each parameter's `extra` counts the refusals (`pi_refused`). The trace records each
+  objective with the parameters that gave it, and the final parameters are evaluated once more (M5).
 - **F4. π's hierarchy runs on (class × supply bin) counts.** It reads Σr and the channel count per
   (class, bin), not per-channel arrays. It equals parity's `_fit_pi` on the channels the counts
-  stand for, to 1e-9 (tested). That is what makes streaming possible.
-- **F5. The ion table gains `mode`, not `rt`.** Production's offset is one value per run and
-  analyzer, so the fit reads no RT. `rt` can be added when an RT-dependent offset is wanted.
-- **F6. `fit_offsets` gives runs the fit never saw their offsets** (protostar's 4,200 runs). It uses
-  the calibration the parameters keep (`lam`, `extra["calibration"]`), refuses parameters without
-  one or of another R or W, and returns the parameter set with those runs added. A run too weak for
-  an offset is returned by name and scored with μ_run = 0 (`mu_source` "none").
+  stand for, to 1e-9 (tested). That is what makes streaming possible. **In production** a supply bin
+  or coarse class with no channels is not solved toward the bracket end (+12, π = 0.98, which had
+  scored a missing ion −3.9 nats, H6): the supply effects are centred (exposure-weighted mean 0, which
+  also fixes the a + β ambiguity), an unseen bin takes β = 0, and an unsupported coarse class the
+  pooled intercept. Solves left at a bracket end are counted (`pi_pinned`). Parity keeps the
+  prototype's arithmetic.
+- **F5. The ion table gains `mode`, not `rt`** (`LADDER_ION_TABLE` v2). Production's offset is one
+  value per run and analyzer, so the fit reads no RT.
+- **F6. `fit_offsets` gives runs the fit never saw their offsets** (protostar's 4,200 runs) by the
+  fit's own held-out solve, over the same calibration layout, so on the fit's own rows it gives the
+  fit's offsets bit for bit (tested). It resolves only the (mode, fold) its runs' training cells
+  need, refuses another fold namespace or a run moved to another group, records the new runs' folds
+  and groups, and appends to `offsets_added` (M2, M3).
 - **F7. `ladder_ion_rows(bundle, targets, out)`** is the sweep that writes a fit's rows: eligible
-  shadows, the same stamps as `score_ladder`. An end-to-end test runs two planted runs of opposite
-  folds through ion rows, the fit, held-out offsets and `score_ladder`.
-- **F8. Rules not written in §3.8.**
-  - A pair's rows must be in one input file; one seen in two is refused.
-  - A pair cannot be both `train` and `null`.
-  - Every run of one fold is refused, since cross-fitting needs both.
-  - A mode with no reference is skipped rather than given one.
-  - R must exceed W.
+  shadows, the same stamps as `score_ladder`, written part by part from a sweep on disk (it had read
+  the whole output into memory, against invariant 3, H7). The fit checks a stamp against its R, W
+  and supply covariate (M4).
+- **F8. The working set is canonical.** The fit re-partitions the training and null rows one file
+  per run, in acquisition-id order, sorted by (query, scan, channel, point), and sums in that order,
+  so any partition of the input, in any order, with the runs table in any order, gives the same
+  parameter key bit for bit (tested; Codex had changed a null hit and κ by reversing the file list,
+  H8). Rules this brings:
+  - a pair may span files; a row given twice is refused;
+  - a cell with both an empty row and candidates is refused, and so are out-of-domain values
+    (chance count outside 0–40, a negative point, a class or supply bin out of range, |x| > R); these
+    had been clipped, wrapped or read as candidates (L1);
+  - each fit runs in a directory of its own under `work_dir`, removed when it ends, and input
+    discovery skips `work_dir` (M9).
+- **F9. Every stage runs per training fold.** Calibration, selection and chance read only the runs of
+  their training fold and converge on their own, so nothing of a scored fold enters the parameters
+  that score it (H1's joint stopping test had leaked 5e-8).
+- **F10. Anchors are points.** A training candidate whose (scan, point) another training cell of the
+  run also holds (another channel or another query) leaves all those cells out of the calibration
+  (§3.2). Codex had made one centroid claimed by 100 queries into 100 anchors (H5).
+- **F11. The chance model and fallbacks are resolved before the EM.** A fit's κ and f_N are its own
+  with `min_null_cells` null cells; else the reference mode's (same training fold), as the
+  prototype borrows; else its own if it has a null hit; else none. The EM runs with the model the
+  parameters keep: it had fitted with its own κ and then been given the reference's (H2; tested by
+  rebuilding the trace's last objective through `ion_llr`). A (mode, scoring fold) without enough
+  training pairs or a chance model takes the reference's parameters as an entry of its own
+  (`extra["fitted_as"]`; `fallbacks` is no longer used by production); else it is skipped and
+  recorded. A scoring fold nothing can score is refused (H3, H9). A κ solve at a bracket end is a
+  warning (an error under `strict`).
+- **F12. Convergence is the plan's contract.** A stage converges when both the largest relative
+  parameter change and the objective's relative change are below `tolerance`; a stage that does
+  not is warned about, recorded in each parameter's `extra` and in the metadata's `warnings`, and
+  refused under `strict` (M6). The settings are checked when made.
+- **F13. Provenance.** The metadata holds the code version, the deduplicated membership's digest,
+  the ion rows' stamp keys, each run's anchors, calibration offset and weights, the skipped
+  assignments and the warnings.
+- **F14. Smaller fixes.** The pilot replay scores a skipped mode and fold 0, as the prototype does
+  (an all-skipped pilot fit is refused, documented; M8). `ladder_p0` refuses rows of several
+  acquisitions and a rate of 0 or 1 (L3). The fit trace flattens 2-D parameters, broadcasts a solve's
+  scalar diagnostics, and frames its strings in the key (L2).
 - **Not done in PR B.**
   - The bench against protostar's `params.json` (`scripts/bench-ladder-fit.py`) needs the full
     local DDA set and is left for the PI's protostar run.
   - Run identity is `sweep.engine.run_identity` as it stands. The §1.5 fix replaces it with a
     content digest, and the runs table's `source` follows whatever that gives.
+  - Codex's statistical notes kept as open questions for the PI: the selected-channel density is
+    uniform for chance points, while the nearest of a Poisson background is not (at t = 2 expected
+    points in ±W, 73 % fall in the inner half, not 50 %); and whether the percentile mark may be
+    modelled apart from intensity. σ's bounds are [0.25, 15] ppm (the prototype clips σ² to
+    [0.25, 100], σ in [0.5, 10]). The arithmetic is NumPy and SciPy (scalar bounded solves and
+    bincount reductions), not torch; a benchmark at §6.5's scale decides whether that changes.
 
 ### 3.10 Competition, PR C, as built (2026-12-25, for the PI's review)
 

@@ -118,3 +118,19 @@ def test_too_few_control_ions_borrow_the_references_chance_model(frozen):
         np.testing.assert_array_equal(got.kappa, ref.kappa)
         np.testing.assert_array_equal(got.f_null, ref.f_null)
         assert not np.array_equal(got.a, ref.a)
+
+
+def test_a_skipped_mode_replays_as_zero(frozen):
+    """Codex's review of PR B, M8: a mode and fold the fit skipped is
+    unscored, E = 0 as in the prototype (the replay had raised)."""
+    pairs, ions, expected, train, ctl = frozen
+    other = np.random.default_rng(1).random(pairs.num_rows) < 0.2
+    mode = np.where(other, "3xHCD/25", "DDA/28")
+    p2 = pairs.set_column(pairs.schema.get_field_index("mode"), "mode", pa.array(mode.tolist()))
+    fit = fit_pilot(p2, ions, train=train, control=ctl, min_train_pairs=100, reference_mode="ITMS/x")
+    assert fit.skipped
+    e = replay_pilot(p2, ions, fit.parameters)
+    fold = p2.column("fold").to_numpy()
+    skipped = np.array([(m, int(f)) in {(s[0], s[1]) for s in fit.skipped} for m, f in zip(mode, fold, strict=True)])
+    assert skipped.any() and (~skipped).any()
+    assert np.all(e[skipped] == 0) and np.all(np.isfinite(e))

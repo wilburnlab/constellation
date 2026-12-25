@@ -24,7 +24,6 @@ from typing import Any, ClassVar
 import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
-import pyarrow.parquet as pq
 
 from constellation.massspec.search.ladder.evidence import LadderCells, LadderContext, ladder_cells
 from constellation.massspec.search.ladder.model import N_SHIFTS, SHADOW_PPM
@@ -483,12 +482,11 @@ def ladder_ion_rows(
         b"x.massspec.ladder.key": stage_key(**json.loads(json.dumps(record, default=str))).encode(),
     }
     result.metadata[reducer.name] = {**result.metadata.get(reducer.name, {}), **stamp}
-    table = result.table(reducer.name)
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
-    path = out / "part-00000.parquet"
-    pq.write_table(table, path)
-    return path
+    # Part by part when the sweep ran on disk: never the whole output in
+    # memory between the sweep and the fit (invariant 3).
+    return result.write(reducer.name, out / "part-00000.parquet")
 
 
 def ladder_precursor_scores(evidence: pa.Table, *, engine: str | None = None) -> pa.Table:
