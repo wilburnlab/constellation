@@ -500,21 +500,24 @@ def test_m13_a_share_at_another_mass_is_not_complete(tmp_path):
 def test_m14_a_read_only_bundle_is_read_once_per_identity(tmp_path):
     """Read-only, the identity's cache could not be written, so every call
     read every file again: 9 file hashes for the totals, 15 for a sweep of
-    four shards. One per file for both now (the process keeps what it
-    hashed while no file's stat changes), and storing the totals warns."""
+    four shards. Since Codex's fourth review of §1.5 an operation reads its
+    files once for the identity and once more to check them before it
+    returns (nothing is kept between operations: a stat cannot say that a
+    file's bytes are the ones read), never once per shard; and storing the
+    totals warns."""
     import constellation.massspec.precursor_major as pm
 
     b = w._bundle(tmp_path, w._dia_scans(2), "ro")
     files = len(peak_paths(b)) + 1
     b.chmod(0o555)
     try:
-        with patch.object(pm, "content_digest", wraps=pm.content_digest) as h:
+        with patch.object(pm, "_content_digest", wraps=pm._content_digest) as h:
             totals = w.window_totals(b, store=False)
-            assert h.call_count == files
+            assert h.call_count == 2 * files
             res = sweep(b, _PLAN, SweepSettings(w._TOL, shard_rows=500), reducers=[w._Purity(totals)],
                         work_dir=tmp_path / "work")  # fmt: skip
             assert len(list((res.work / "scans").glob("*.parquet"))) > 1
-            assert h.call_count == files
+            assert h.call_count == 4 * files
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
             stored = w.window_totals(b)

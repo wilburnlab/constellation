@@ -298,6 +298,7 @@ def match_by_point(
     unit: ToleranceUnit,
     *,
     sort: bool = True,
+    max_elements: int = 1 << 21,
 ) -> GroupMatches:
     """Point-driven: every point of the group looked up in the channels
     sorted by m/z, giving (point, channel) candidates, then held to the
@@ -309,25 +310,30 @@ def match_by_point(
     9 Da channel among 0.0001 Da ones made a candidate of every (point,
     channel) pair (72 MB for 1,000 channels; Codex's third review of §1.5).
     Past :data:`POINT_TOLERANCE_SETS` distinct tolerances the group is
-    matched channel-driven, which gives the same rows."""
+    matched channel-driven, which gives the same rows, under the caller's
+    ``max_elements`` (which the point-driven lookup does not need: until
+    Codex's fourth review of §1.5 the fallback dropped it, and 800 scans by
+    800 channels went in one chunk of 640,000 cells against a budget of
+    4,000)."""
     if rows.size == 0 or channel_mz.size == 0:
         return GroupMatches.empty()
     tol = np.asarray(tolerance, np.float64)
     if tol.ndim and tol.size and float(tol.max()) != float(tol.min()):
         values, of = np.unique(tol, return_inverse=True)
         if values.size > POINT_TOLERANCE_SETS:
-            return match_by_channel(points_mz, points_intensity, offsets, rows, channel_mz, rule, tolerance, unit)
+            return match_by_channel(points_mz, points_intensity, offsets, rows, channel_mz, rule, tolerance, unit,
+                                    max_elements=max_elements)  # fmt: skip
         parts = []
         for i in range(values.size):
             sel = np.flatnonzero(of == i)
             m = match_by_point(points_mz, points_intensity, offsets, rows, channel_mz[sel], rule, float(values[i]),
-                               unit, sort=sort)  # fmt: skip
+                               unit, sort=sort, max_elements=max_elements)  # fmt: skip
             parts.append(GroupMatches(m.row, sel[m.channel], m.point, m.n_points, m.mz, m.intensity))
         out = _concat(parts)
         return _sorted(out) if sort or rule.name != "nearest" else out
     compact = _finite_points(points_mz, points_intensity, offsets, rows)
     if compact is not None:
-        m = match_by_point(*compact[:4], channel_mz, rule, tolerance, unit, sort=sort)
+        m = match_by_point(*compact[:4], channel_mz, rule, tolerance, unit, sort=sort, max_elements=max_elements)
         return _restore_points(m, compact)
     order = np.argsort(channel_mz, kind="stable")
     sorted_mz = channel_mz[order]
@@ -446,7 +452,7 @@ def match_group(
             kernel = "point" if channel_mz.size > crossover * max(mean_points, 1.0) else "channel"
     if kernel == "point":
         return match_by_point(points_mz, points_intensity, offsets, rows, channel_mz, rule, tolerance, unit,
-                              sort=sort)  # fmt: skip
+                              sort=sort, max_elements=max_elements)  # fmt: skip
     if kernel == "channel":
         return match_by_channel(
             points_mz, points_intensity, offsets, rows, channel_mz, rule, tolerance, unit,
