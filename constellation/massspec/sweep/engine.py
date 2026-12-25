@@ -22,6 +22,7 @@ each scan's first row, as the scan-major extractor took them. Terms
 
 from __future__ import annotations
 
+import json
 import logging
 import shutil
 import tempfile
@@ -78,6 +79,13 @@ _LOG = logging.getLogger(__name__)
 #: compressed, for the free-space check before a spill: about what a run
 #: file of matches measures (eight columns, two of them float64).
 SPILL_BYTES_PER_ROW = 48
+
+
+def _spill_bytes_per_row(settings: SweepSettings, levels: Iterable[int]) -> int:
+    """:data:`SPILL_BYTES_PER_ROW` and a float64 for each point feature the
+    matches carry, their columns being in every run (Codex's review B4;
+    feature values compress little, and an instrument's not at all)."""
+    return SPILL_BYTES_PER_ROW + 8 * len(_carried(settings, levels))
 
 #: How a sweep reads a bundle: ``scan_major`` (its scan-ordered peaks in
 #: scan ranges, every match written and shuffled to the reducers) or
@@ -148,6 +156,20 @@ class SweepSettings:
     #: queries it passed (the two-pass gate, in one pass over the points it
     #: has in memory). The outputs are the same either way.
     gate_first: bool = True
+    #: What each MS level's matches carry of their points beyond m/z and
+    #: intensity ({level: names}, ``sweep.features``; ladder-evidence §1.4):
+    #: instrument columns as stored and features derived from the point's
+    #: scan. None by default, and a feature not named is never read.
+    point_features: Mapping[int, Sequence[str]] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        from constellation.massspec.sweep.features import normalize
+
+        object.__setattr__(self, "point_features", normalize(self.point_features))
+
+    def features_for(self, level: int) -> tuple[str, ...]:
+        """The point features ``level``'s matches carry."""
+        return self.point_features.get(int(level), ())
 
     def tolerance(self, level: int) -> Tolerance:
         if level in self.tolerances:
@@ -234,6 +256,64 @@ class _Block:
     mz: np.ndarray  # per point, sorted within each scan
     intensity: np.ndarray
     point_index: np.ndarray  # each point's position in its scan's stored order
+    #: The point features the sweep carries at any level (``sweep.features``),
+    #: one float64 per point in the block's order.
+    features: Mapping[str, np.ndarray] = field(default_factory=dict)
+
+
+def _carried(settings: SweepSettings, levels: Iterable[int] | None) -> tuple[str, ...]:
+    """The point features any of ``levels`` carries (every level named in
+    the settings, when not given), in the registry's order."""
+    from constellation.massspec.sweep.features import POINT_FEATURES
+
+    wanted = {n for lv, names in settings.point_features.items() if levels is None or lv in set(levels)
+              for n in names}  # fmt: skip
+    return tuple(n for n in POINT_FEATURES if n in wanted)
+
+
+def _by_level(settings: SweepSettings, levels: Iterable[int] | None) -> dict[int, tuple[str, ...]]:
+    """The point features each of ``levels`` asks for (every level named,
+    when not given)."""
+    keep = None if levels is None else {int(lv) for lv in levels}
+    return {lv: names for lv, names in settings.point_features.items() if keep is None or lv in keep}
+
+
+def _block_features(by_level: Mapping[int, Sequence[str]], level: np.ndarray, offsets: np.ndarray,
+                    intensity: np.ndarray, columns: Mapping[str, np.ndarray], tic: np.ndarray,
+                    iit: np.ndarray) -> dict[str, np.ndarray]:  # fmt: skip
+    """Each level's point features over that level's scans of a block only,
+    NaN at the other points: until Codex's review B1 the union of every
+    level's features was computed over every scan (an MS2 percentile ranked
+    each MS1 scan too, and a bad MS1 TIC could stop a sweep of MS2)."""
+    from constellation.massspec.sweep.features import POINT_FEATURES, compute
+
+    n = int(offsets[-1] - offsets[0])
+    union = {name for names in by_level.values() for name in names}
+    out = {name: np.full(n, np.nan) for name in POINT_FEATURES if name in union}
+    counts = np.diff(offsets)
+    for lv, names in by_level.items():
+        sel = level == lv
+        if not names or not sel.any():
+            continue
+        if sel.all():
+            out.update(compute(names, offsets - offsets[0], intensity, columns, tic, iit))
+            continue
+        sub = counts[sel]
+        at = ragged_arange(offsets[:-1][sel] - offsets[0], sub)
+        got = compute(names, np.r_[0, np.cumsum(sub)], intensity[at], {c: v[at] for c, v in columns.items()},
+                      tic[sel], iit[sel])  # fmt: skip
+        for name, values in got.items():
+            out[name][at] = values
+    return out
+
+
+def _point_kw(names: Sequence[str]) -> dict:
+    """What a sweep reads of a bundle's points: m/z and intensity, and the
+    instrument columns ``names`` need, each peak part's where it has them
+    (NaN where not: a ``.dia`` import, another reader's part)."""
+    from constellation.massspec.sweep.features import columns_for
+
+    return dict(columns=("mz", "intensity"), optional=columns_for(names))
 
 
 def _f64(col: pa.ChunkedArray) -> np.ndarray:
@@ -393,8 +473,12 @@ def _bundle_blocks(
     bundle: Path, meta: Ledger, settings: SweepSettings, axis, *, blocks: Iterable[ScanBlock] | None = None,
     levels: Sequence[int] | None = None,
 ) -> Iterator[_Block]:
+    names = _carried(settings, levels)
     if blocks is None:
-        blocks = iter_scan_blocks(bundle, columns=("mz", "intensity"), block_rows=settings.block_rows)
+        blocks = iter_scan_blocks(bundle, **_point_kw(names), block_rows=settings.block_rows)
+    from constellation.massspec.sweep.features import columns_for
+
+    wanted = columns_for(names)
     for b in blocks:
         at = np.searchsorted(meta.scan, b.scan)
         at_c = np.minimum(at, meta.n - 1)
@@ -406,8 +490,11 @@ def _bundle_blocks(
         counts = np.diff(b.offsets)
         meta.n_points[at] = counts
         _fill_floors(meta, at, b.offsets, b.columns["intensity"])
+        n = int(b.offsets[-1])
+        columns = {c: b.columns[c] if c in b.columns else np.full(n, np.nan) for c in wanted}
         yield _make_block(meta, at, b.scan, b.offsets, b.columns["mz"], b.columns["intensity"],
-                          ragged_arange(np.zeros(b.n_scans, np.int64), counts), axis, levels)  # fmt: skip
+                          ragged_arange(np.zeros(b.n_scans, np.int64), counts), axis, levels,
+                          features=_by_level(settings, levels), columns=columns)  # fmt: skip
 
 
 def _fill_floors(meta: Ledger, at: np.ndarray, offsets: np.ndarray, intensity: np.ndarray) -> None:
@@ -423,13 +510,17 @@ def _fill_floors(meta: Ledger, at: np.ndarray, offsets: np.ndarray, intensity: n
 
 def _make_block(meta: Ledger, at: np.ndarray, scan: np.ndarray, offsets: np.ndarray, mz: np.ndarray,
                 intensity: np.ndarray, point_index: np.ndarray, axis,
-                levels: Sequence[int] | None = None) -> _Block:  # fmt: skip
+                levels: Sequence[int] | None = None, *, features: Mapping[int, Sequence[str]] | None = None,
+                columns: Mapping[str, np.ndarray] | None = None) -> _Block:  # fmt: skip
     """A block of whole scans (ledger rows ``at``), each scan's points in
     stored order: the m/z axis corrected and each scan's points sorted by
     the corrected m/z, each keeping its stored position. Only ``levels``
     (all, when not given) are corrected, the levels a plan matches: the
     others are never matched, and correcting them refused a sweep of MS2
-    whose curve could not be applied at MS1 (Codex, 2026-11-10)."""
+    whose curve could not be applied at MS1 (Codex, 2026-11-10).
+    ``features`` ({level: names}) are computed for each level's points once
+    its scans are sorted, from ``columns`` (the instrument columns they
+    read, in stored order) and the ledger's TIC and injection time."""
     mz = mz.astype(np.float64, copy=False)
     intensity = intensity.astype(np.float64, copy=False)
     level = meta.level[at]
@@ -442,8 +533,16 @@ def _make_block(meta: Ledger, at: np.ndarray, scan: np.ndarray, offsets: np.ndar
             sel = point_level == lvl
             mz[sel] = axis.corrected(int(lvl), mz[sel])
     perm = _sorted_within_scans(offsets, mz)
+    columns = dict(columns or {})
     if perm is not None:
         mz, intensity, point_index = mz[perm], intensity[perm], point_index[perm]
+        columns = {c: v[perm] for c, v in columns.items()}
+    computed = {}
+    if features:
+        n_scans = at.size
+        tic = meta.tic[at] if meta.tic is not None else np.full(n_scans, np.nan)
+        iit = meta.iit[at] if meta.iit is not None else np.full(n_scans, np.nan)
+        computed = _block_features(features, level, offsets, intensity, columns, tic, iit)
     return _Block(
         scan=scan,
         level=level,
@@ -454,10 +553,12 @@ def _make_block(meta: Ledger, at: np.ndarray, scan: np.ndarray, offsets: np.ndar
         mz=mz,
         intensity=intensity,
         point_index=point_index,
+        features=computed,
     )
 
 
-def _table_blocks(table: pa.Table, block_rows: int, levels: Sequence[int]) -> tuple[list[_Block], Ledger]:
+def _table_blocks(table: pa.Table, block_rows: int, levels: Sequence[int],
+                  features: Mapping[int, Sequence[str]] | None = None) -> tuple[list[_Block], Ledger]:  # fmt: skip
     names = set(table.column_names)
     # Only the levels matched are sorted: a scan of another level is never read.
     t = table.filter(pc.is_in(table.column("level"), pa.array(list(levels), table.schema.field("level").type)))
@@ -495,6 +596,12 @@ def _table_blocks(table: pa.Table, block_rows: int, levels: Sequence[int]) -> tu
     mz = _f64(t.column("mz"))
     intensity = _f64(t.column("intensity"))
     point_index = ragged_arange(np.zeros(starts.size, np.int64), np.diff(offsets))
+    from constellation.massspec.sweep.features import columns_for
+
+    # A table has no TIC or injection time: those features are null.
+    features = features or {}
+    columns = {c: _f64(t.column(c).cast(pa.float64()).fill_null(np.nan)) if c in names else nan
+               for c in columns_for([n for names_ in features.values() for n in names_])}  # fmt: skip
     blocks = []
     s0 = 0
     while s0 < starts.size:
@@ -512,6 +619,10 @@ def _table_blocks(table: pa.Table, block_rows: int, levels: Sequence[int]) -> tu
                 mz=mz[a:z],
                 intensity=intensity[a:z],
                 point_index=point_index[a:z],
+                features=_block_features(features, ledger.level[s0:s1], offsets[s0 : s1 + 1] - a,
+                                         intensity[a:z], {c: v[a:z] for c, v in columns.items()},
+                                         np.full(s1 - s0, np.nan), np.full(s1 - s0, np.nan))
+                if features else {},  # fmt: skip
             )
         )
         s0 = s1
@@ -609,6 +720,14 @@ def _map_block_parts(block: _Block, plan: QueryPlan, settings: SweepSettings, *,
             at = block.offsets[row] + np.maximum(point, 0)
             return np.where(point >= 0, block.point_index[at], -1)
 
+        carried = settings.features_for(level)
+
+        def features_of(row: np.ndarray, point: np.ndarray) -> dict[str, np.ndarray]:
+            """The level's point features of each match's point; NaN where a
+            rule aggregated several points."""
+            at = block.offsets[row] + np.maximum(point, 0)
+            return {name: np.where(point >= 0, block.features[name][at], np.nan) for name in carried}
+
         for g in groups:
             matches_out, evidence_out, claims = [], [], []
             n = counts[g.queries]
@@ -630,7 +749,8 @@ def _map_block_parts(block: _Block, plan: QueryPlan, settings: SweepSettings, *,
                     matches_out.append(
                         Matches(query=query, level=np.full(sel.size, level, np.int8),
                                 scan=block.scan[row], channel=channel, point_index=point, mz=m.mz[sel],
-                                intensity=m.intensity[sel], n_points=m.n_points[sel])  # fmt: skip
+                                intensity=m.intensity[sel], n_points=m.n_points[sel],
+                                features=features_of(row, m.point[sel]))  # fmt: skip
                     )
                     if settings.claims and settings.rule.name != "sum":
                         claims.append(find_claims(level, block.scan[row], point, query, channel,
@@ -683,6 +803,9 @@ def _batch(plan, queries, out: _MapOut, ledger, order, settings, shared, *, pres
     else:
         matches = out.matches.sorted(order[ledger.rows_of(out.matches.scan)])
         evidence = out.evidence.take(order_by(out.evidence.query, out.evidence.scan))
+    # Every feature the plan's levels carry, whichever levels matched here
+    # and whether the matches came from memory or from runs on disk.
+    matches = matches.with_features(_carried(settings, plan.levels))
     batch = QueryBatch(plan=plan, queries=queries, matches=matches, scans=ledger, scan_order=order,
                        settings=settings, evidence=evidence, shared=shared,
                        sized_for_cells=sized_for_cells)  # fmt: skip
@@ -864,10 +987,18 @@ def sweep(
                                        spill_dir=spill_dir)  # fmt: skip
     else:
         result = _sweep(source, plan, settings, reducers, workers, work_dir, progress, window, spill_dir=spill_dir)
+    stamp = {}
     if window is not None:
-        stamp = {b"x.massspec.sweep.scan_range": f"{window[0]},{window[1] - 1}".encode()}
+        stamp[b"x.massspec.sweep.scan_range"] = f"{window[0]},{window[1] - 1}".encode()
         if rt_range is not None:
             stamp[b"x.massspec.sweep.rt_range"] = f"{float(rt_range[0])!r},{float(rt_range[1])!r}".encode()
+    if settings.point_features:
+        # The features its reducers were given, level by level (§1.4); a
+        # sweep asking none is stamped as before.
+        from constellation.massspec.sweep.features import describe
+
+        stamp[b"x.massspec.sweep.point_features"] = json.dumps(describe(settings.point_features)).encode()
+    if stamp:
         for name in result.schemas:
             result.metadata[name] = {**result.metadata.get(name, {}), **stamp}
     return result
@@ -905,7 +1036,7 @@ def _sweep(source, plan, settings, reducers, workers, work_dir, progress, window
             raise ValueError("an m/z axis belongs to a bundle; a table of points has none to apply")
         if workers > 1 or work_dir is not None:
             raise ValueError("a table of points is swept in memory; give a bundle to use workers")
-        blocks, ledger = _table_blocks(source, settings.block_rows, plan.levels)
+        blocks, ledger = _table_blocks(source, settings.block_rows, plan.levels, _by_level(settings, plan.levels))
         parts, held = [], 0
         for part in _map_parts(blocks, plan, settings):
             parts.append(part)
@@ -926,7 +1057,8 @@ def _sweep(source, plan, settings, reducers, workers, work_dir, progress, window
         emit_start(progress, "sweep", total=0, message=bundle.name)
         parts, held, matched_cells = [], 0, 0
         stream = (
-            iter_scan_blocks(bundle, columns=("mz", "intensity"), block_rows=settings.block_rows, scan_range=window)
+            iter_scan_blocks(bundle, **_point_kw(_carried(settings, plan.levels)),
+                             block_rows=settings.block_rows, scan_range=window)
             if window is not None
             else None
         )
@@ -940,7 +1072,8 @@ def _sweep(source, plan, settings, reducers, workers, work_dir, progress, window
                 # Too much to hold: what is held becomes the first run of a
                 # sweep on disk, which carries on from the next window group
                 # (until 2026-11-10, from the next whole block).
-                need = _spill_estimate(bundle, ledger, held, window, matched_cells, plan)
+                need = _spill_estimate(bundle, ledger, held, window, matched_cells, plan,
+                                       per_row=_spill_bytes_per_row(settings, plan.levels))  # fmt: skip
                 emit_done(progress, "sweep", message=f"over {settings.memory_rows} rows; on disk")
                 return _on_temporary_disk(bundle, plan, settings, reducers, 1, progress,
                                           resume=(ledger, mapped, parts), window=window, spill_dir=spill_dir,
@@ -1018,18 +1151,18 @@ def _isotope_extents(plan: QueryPlan) -> tuple[np.ndarray, np.ndarray, np.ndarra
 
 
 def _spill_estimate(bundle: Path, ledger: Ledger, held: int, window, matched_cells: int | None = None,
-                    plan: QueryPlan | None = None) -> int:  # fmt: skip
+                    plan: QueryPlan | None = None, *, per_row: int = SPILL_BYTES_PER_ROW) -> int:  # fmt: skip
     """Bytes a spilled sweep is likely to write: the rows held so far, scaled
     by the cells the plan could match in the scans read (:func:`_cells_by_window`)
     against those of the window groups matched so far (``matched_cells``),
-    at :data:`SPILL_BYTES_PER_ROW`. An estimate for a free-space check, not
+    at ``per_row`` bytes (:func:`_spill_bytes_per_row`). An estimate for a free-space check, not
     a bound. Until 2026-11-11 it scaled by the points read, which a whole
     block counts before its window groups are matched and which include
     levels the plan does not match: a spill early in a block was estimated
     at 0.16 of what it wrote (review E9)."""
     if matched_cells and plan is not None:
         total = _cells_by_window(plan, ledger, ledger.read)
-        return int(held * max(total / matched_cells, 1.0) * SPILL_BYTES_PER_ROW)
+        return int(held * max(total / matched_cells, 1.0) * per_row)
     read = int(ledger.n_points.sum())
     total = None
     path = bundle / "scan_metadata.parquet"
@@ -1045,7 +1178,7 @@ def _spill_estimate(bundle: Path, ledger: Ledger, held: int, window, matched_cel
 
         total = sum(pq.read_metadata(p).num_rows for p in peak_paths(bundle))
     scale = max(total / max(read, 1), 1.0)
-    return int(held * scale * SPILL_BYTES_PER_ROW)
+    return int(held * scale * per_row)
 
 
 def _check_room_on_disk(work: Path, ledger: Ledger, shards, done: int, plan: QueryPlan) -> None:
@@ -1362,7 +1495,8 @@ def _map_shard(bundle: str, work: str, index: int, scan_range: tuple[int, int], 
     axis = _load_axis(b, settings)
     plan = _worker_plan(w)
     blocks = iter_scan_blocks(
-        b, columns=("mz", "intensity"), block_rows=settings.block_rows, scan_range=scan_range
+        b, **_point_kw(_carried(settings, plan.levels)), block_rows=settings.block_rows,
+        scan_range=scan_range,
     )
     parts = _map_parts(_bundle_blocks(b, meta, settings, axis, blocks=blocks, levels=plan.levels), plan, settings)
     return _map_stream(w, index, plan, meta, parts, settings)
@@ -1416,7 +1550,9 @@ def _map_stream(
         # Sorted runs of at most run_rows each (one window group can hold more).
         for start in range(0, max(m.n, 1), settings.run_rows):
             stop = min(start + settings.run_rows, m.n)
-            _write(m.take(np.arange(start, stop)).table(), w / "matches" / _run_name(index, run),
+            # Every run with the sweep's whole set of features: one schema.
+            _write(m.take(np.arange(start, stop)).table(_carried(settings, plan.levels)),
+                   w / "matches" / _run_name(index, run),
                    row_group_size=settings.run_row_group_rows)  # fmt: skip
             run += 1
         if settings.gate is not None:

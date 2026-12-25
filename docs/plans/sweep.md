@@ -885,6 +885,86 @@ scan) pair, a gate nowhere (`sweep.header`).
 - **Not checked on real DDA data here.** The scratch DDA bundle of #133 was deleted, and how many of
   a run's eligible pairs the flag passes is §3's parity measure, against the prototype's flags.
 
+## Point features (2026-12-24, `feat/ladder-point-features`, §1.4 of the ladder-evidence plan)
+
+A point is (m/z, intensity, features), named by its point id (`point_index`, its position in its
+scan's stored order, as before). The kernels still match on m/z alone; a sweep carries the features
+its settings name to every match and cell (`sweep.features`).
+
+- **Named and registered** (`POINT_FEATURES`). `SweepSettings.point_features` is `{level: names}`,
+  checked and put in the registry's order; a name not registered is refused, as is a bare string. A
+  feature nobody asks for is never read or computed: with none asked, a sweep reads the columns it
+  read before and its outputs are the same bytes. A sweep that asks stamps every output with what it
+  asked (`x.massspec.sweep.point_features`, `{"ms2": [...]}`); the scorer that reads them (§3 of the
+  plan) puts them in its key, as `score_acquisition` does its settings.
+- **Instrument features:** `peak_noise`, `peak_baseline`, `peak_resolution` (`PEAK_INSTRUMENT_COLUMNS`
+  in `massspec.schemas`), read as stored, float32 widened to float64. Null where the reader recorded
+  none (ion-trap and profile scans, `.dia` imports) or where a peak part has no such column.
+- **Derived features**, computed per scan once its points are read and sorted, never stored:
+  - `percentile`: (rank + 1) / n over every point of the scan, ascending, ties ranked as the evidence
+    gate ranks them (the lower m/z the more intense), so the gate's top k are exactly the points with
+    n − percentile·n < k (tested on random scans with ties);
+  - `tic_share`: I / TIC (the ledger's TIC, not the sum of the points);
+  - `intensity_x_iit`: I × injection time in seconds (the ledger's, imputed where it is);
+  - `snr`: (I − baseline) / noise, null where the noise is null or not above 0.
+- **Where they arrive:** `Matches.features` (float64 a match, NaN where the match's level carries none
+  or a rule summed several points, whose point id is −1), written and read as nullable
+  `feature_<name>` columns where matches go to disk, so a worker's runs keep them; `Cells.features`
+  (NaN for an empty cell); `Dense.features`, `[Q, S, C]` in the view's dtype, NaN where unmatched.
+  `Cells.table()` is unchanged.
+- **Whole-scan features need the whole scan.** Every MS2 scan is read whole in both layouts, so the
+  percentile is exact there. Precursor-major reads MS1 in m/z slices, so an MS1 `percentile` is
+  refused there (E needs it at MS2 only); the other features are per point and given at MS1 in both.
+- **The precursor-major layout copies the instrument columns** a peak part has (layout version 3), in
+  its own sort order, null as null. Its manifest records each column's compressed size
+  (`point_columns`) and `massspec precursor-major` prints it. On RF30 (ion trap, all null) the three
+  columns add 1.5 MB to 5.6 GB.
+- **Unmeasured: the cost where the columns hold values** (an Orbitrap centroid stream). The copy is made
+  for every converted run, asked for or not, so on such a run each layout grows by what the three
+  columns take in its `peaks/`: at most three float32s a point beside m/z and intensity's two float64s
+  before compression, so up to most of the layout's size again, less what noise and baseline
+  compress by. Spilled match runs grow by a float64 a feature a match (the spill estimate counts it).
+  No Orbitrap bundle was measured (PI, 2026-12-24); the footers of any converted one's `peaks/` give
+  the copy's size. Should it prove large, the copy can be made only when asked (a `convert` flag).
+- **Tests** (`tests/test_massspec_sweep_point_features.py`): every derived feature exact on a
+  synthetic scan with ties, zero noise and nulls; the percentile against the gate's own ranking; on
+  planted DIA and DDA runs with per-point instrument columns (nulls and zero noise among them), every
+  match's features and point id identical in scan-major, scan-major on two workers and
+  precursor-major, for the nearest, all and sum rules, and the derived ones against the fixture's own
+  scans; null instrument features and `snr` on a bundle whose columns are null and on one without
+  the columns at all; the layout's copied values against the peak list's; the MS1 percentile refused
+  precursor-major; cells and the dense view against the matches; no features asked giving the same
+  outputs, bit for bit, in both layouts.
+- **Codex's review (2026-12-24)** found seven defects, each fixed with a test that fails on the code
+  before: the match table put the features a run's own matches held first, so runs holding
+  different levels had different schemas and the reduce on disk failed (A1); the instrument columns
+  were taken from the first peak part, losing another part's values or failing on a part without
+  them (A2: `iter_scan_blocks(optional=)` now asks each part, by name); every level's features were
+  computed over every scan of a block, so an MS2 percentile ranked each MS1 scan (B1); a TIC of 0 gave
+  an infinite share (B2: a TIC, injection time or noise not finite and above 0 gives null); a batch's
+  matches held the features of the levels that matched in memory and every one asked on disk (B3:
+  `Matches.with_features`, exactly the features asked, at every batch); the spill estimate took 48
+  bytes a match whatever it held (B4); and default NaN arrays were made for every feature held (C1).
+- **Cost on RF30** (3,000 targets and decoys of 100 human proteins, MS2 only, every b/y channel,
+  0.35 Da, 4 workers, a query summary and, with features, a reducer that reads them; each run in a
+  fresh process, two rounds; main is `752e6e4` from a worktree, scan-major only, as its layout
+  version is 2). Every configuration made the same 359,494,851 matches.
+
+  | Code | Layout | Features | Wall (two rounds) | Largest worker |
+  |---|---|---|---|---|
+  | main | scan-major | none | 246, 301 s | 1.9 GB |
+  | branch | scan-major | none | 221, 291 s | 1.9–2.0 GB |
+  | branch | scan-major | all seven at MS2 | 649, 666 s | 3.1 GB |
+  | branch | precursor-major | none | 269, 281 s | 1.9–2.0 GB |
+  | branch | precursor-major | all seven at MS2 | 419, 440 s | 3.0 GB |
+
+  - **None asked costs today's time**: within the rounds' spread of main.
+  - **All seven asked costs much more:** 2.3× scan-major's time and 1.5× precursor-major's, and
+    1.1 GB more a worker. Scan-major writes every match to disk, and seven float64s a match are about
+    20 GB more than it wrote; precursor-major reduces where it reads and writes no match. Three of the
+    seven are null throughout on RF30, so this is the worst case, not what the scorer will ask (E
+    needs the MS2 percentile). What one feature costs is not measured here.
+
 ## Still to do
 
 - P7: the two-pass gate is built inside a precursor-major unit (`gate_first`, above); the scan-major

@@ -16,14 +16,17 @@ DDA, native windows or bins) has to be decided:
 
 - ``ms<L>/part-RRRRR.parquet`` for L ≥ 2: ``lower`` (the scan's isolation
   lower bound; -inf for a scan missing either bound, which the sweep
-  treats as unbounded), ``scan``, ``mz``, ``intensity``,
+  treats as unbounded), ``scan``, ``mz``, ``intensity``, and the
+  instrument's point columns the peak part has (``peak_noise``,
+  ``peak_baseline``, ``peak_resolution``: ``PEAK_INSTRUMENT_COLUMNS``),
   stably sorted by ``lower``, so each scan's points stay together and in
   stored order (a point's position among its scan's rows is its stored
   position). A row group closes where ``lower`` changes once it holds
   :data:`MIN_GROUP_ROWS`, and never holds more than :data:`MAX_GROUP_ROWS`,
   so a window's rows are a few row groups found by their statistics.
 - ``ms1/part-RRRRR.parquet``: ``mz``, ``intensity``, ``scan``, ``point``
-  (the stored position), stably sorted by ``mz``, row groups of
+  (the stored position) and the same instrument columns, stably sorted by
+  ``mz``, row groups of
   :data:`MAX_GROUP_ROWS`, so an m/z interval is a few row groups.
 - ``scans.parquet``: every scan's ``scan``, ``level`` and ``n_points``,
   scans without points included.
@@ -64,6 +67,7 @@ import pyarrow.parquet as pq
 from constellation.core import stages
 from constellation.massspec.bundle import MANIFEST_FILENAME as BUNDLE_MANIFEST
 from constellation.massspec.bundle import peak_paths, read_bundle_manifest, require_scans
+from constellation.massspec.schemas import PEAK_INSTRUMENT_COLUMNS
 
 __all__ = [
     "LAYOUT_VERSION",
@@ -88,7 +92,9 @@ MAX_BUILD_WORKERS = 4
 #: unbounded (``lower`` -inf), as the sweep treats it; version 1 kept a
 #: finite ``lower`` when only the upper bound was missing, and its points
 #: were never read for that scan's queries.
-LAYOUT_VERSION = 2
+#: 3 (2026-12-24, ladder-evidence §1.4): the instrument's point columns are
+#: copied, for the sweep's point features.
+LAYOUT_VERSION = 3
 MIN_GROUP_ROWS = 1 << 13
 MAX_GROUP_ROWS = 1 << 16
 SCANS_FILENAME = "scans.parquet"
@@ -181,6 +187,10 @@ class PrecursorMajorWriter:
             # Missing either bound is unbounded, as the sweep's schedule has it.
             "lower": np.where(np.isnan(lower) | np.isnan(upper), -np.inf, lower),
         }
+        # The instrument's point columns, null as NaN (written back as null).
+        for name in PEAK_INSTRUMENT_COLUMNS:
+            if name in peaks.column_names:
+                cols[name] = peaks.column(name).cast(pa.float32()).fill_null(np.nan).to_numpy()
         levels = np.unique(level)
         for lv in levels.tolist():
             sel = None if levels.size == 1 else level == lv
@@ -199,7 +209,7 @@ class PrecursorMajorWriter:
             if not parts:
                 continue
             # Whole scans of one part: what it holds since the last piece.
-            rows = {k: np.concatenate([p[k] for p in parts]) for k in ("scan", "mz", "intensity", "lower")}
+            rows = {k: np.concatenate([p[k] for p in parts]) for k in parts[0]}
             self._rows[level] = []
             path = self.root / level_dir(level) / name
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -253,6 +263,7 @@ def _write_fragments(rows: dict[str, np.ndarray], path: Path, types: dict[str, p
         "scan": pa.array(rows["scan"][order]),
         "mz": pa.array(rows["mz"][order], types.get("mz")),
         "intensity": pa.array(rows["intensity"][order], types.get("intensity")),
+        **_instrument_columns(rows, order),
     })  # fmt: skip
     cuts = _group_cuts(lower)
     _replace_into((table.slice(a, b - a) for a, b in zip(cuts[:-1], cuts[1:], strict=True)), path, table.schema)
@@ -285,8 +296,19 @@ def _write_ms1(rows: dict[str, np.ndarray], path: Path, types: dict[str, pa.Data
         "intensity": pa.array(rows["intensity"][order], types.get("intensity")),
         "scan": pa.array(scan[order]),
         "point": pa.array(point[order]),
+        **_instrument_columns(rows, order),
     })  # fmt: skip
     _replace_into([table], path, table.schema)
+
+
+def _instrument_columns(rows: dict[str, np.ndarray], order: np.ndarray) -> dict[str, pa.Array]:
+    """The instrument's point columns held, in ``order``, NaN written as null."""
+    out = {}
+    for name in PEAK_INSTRUMENT_COLUMNS:
+        if name in rows:
+            values = rows[name][order]
+            out[name] = pa.array(values, pa.float32(), mask=np.isnan(values))
+    return out
 
 
 # ── the whole layout ─────────────────────────────────────────────────
@@ -347,6 +369,8 @@ def finish_precursor_major(bundle: Path | str, counts: Iterable[pa.Table]) -> Pa
     manifest = {
         "kind": KIND,
         "layout_version": LAYOUT_VERSION,
+        # The instrument's point columns copied, with the bytes they add.
+        "point_columns": _column_bytes(root.glob("ms*/part-*.parquet")),
         "levels": levels,
         "parts": {level_dir(lv): sorted(p.name for p in (root / level_dir(lv)).glob("part-*.parquet")) for lv in levels},
         "rows": held,
@@ -360,6 +384,21 @@ def finish_precursor_major(bundle: Path | str, counts: Iterable[pa.Table]) -> Pa
     return root
 
 
+def _column_bytes(paths: Iterable[Path]) -> dict[str, int]:
+    """Compressed bytes of each instrument point column over ``paths``."""
+    out: dict[str, int] = {}
+    for path in paths:
+        meta = pq.read_metadata(path)
+        names = meta.schema.to_arrow_schema().names
+        for name in PEAK_INSTRUMENT_COLUMNS:
+            if name not in names:
+                continue
+            i = names.index(name)
+            size = sum(meta.row_group(g).column(i).total_compressed_size for g in range(meta.num_row_groups))
+            out[name] = out.get(name, 0) + int(size)
+    return out
+
+
 @dataclass(frozen=True)
 class PrecursorMajor:
     """A bundle's finished precursor-major layout."""
@@ -367,6 +406,8 @@ class PrecursorMajor:
     root: Path
     levels: tuple[int, ...]
     key: str
+    #: The instrument's point columns it holds (``PEAK_INSTRUMENT_COLUMNS``).
+    point_columns: tuple[str, ...] = ()
 
     def files(self, level: int) -> list[Path]:
         return sorted((self.root / level_dir(level)).glob("part-*.parquet"))
@@ -391,7 +432,9 @@ def find_precursor_major(bundle: Path | str) -> PrecursorMajor | None:
     manifest = json.loads((root / MANIFEST_FILENAME).read_text())
     if manifest.get("kind") != KIND or manifest.get("layout_version") != LAYOUT_VERSION:
         return None
-    return PrecursorMajor(root=root, levels=tuple(manifest["levels"]), key=key)
+    return PrecursorMajor(root=root, levels=tuple(manifest["levels"]), key=key,
+                          point_columns=tuple(c for c in PEAK_INSTRUMENT_COLUMNS
+                                              if c in manifest.get("point_columns", {})))  # fmt: skip
 
 
 # ── building one for an existing bundle ──────────────────────────────
@@ -406,7 +449,9 @@ BUILD_BATCH_ROWS = 1 << 20
 def _build_part(part: str, root: str, index: int) -> pa.Table:
     writer = PrecursorMajorWriter(root, index)
     f = pq.ParquetFile(part)
-    for batch in f.iter_batches(columns=_COLUMNS, batch_size=BUILD_BATCH_ROWS):
+    present = set(f.schema_arrow.names)
+    columns = [*_COLUMNS, *(c for c in PEAK_INSTRUMENT_COLUMNS if c in present)]
+    for batch in f.iter_batches(columns=columns, batch_size=BUILD_BATCH_ROWS):
         writer.write(pa.Table.from_batches([batch]))
     return writer.close()
 

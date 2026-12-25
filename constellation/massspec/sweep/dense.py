@@ -157,6 +157,11 @@ class Dense:
     header_error_ppm: torch.Tensor | None = None
     header_charge_agrees: torch.Tensor | None = None
     header_assigned: torch.Tensor | None = None
+    #: The level's point features (``SweepSettings.point_features``;
+    #: ``sweep.features``), each ``[Q, S, C]`` in the view's dtype: the
+    #: matched point's value, NaN where nothing matched (and in padding) or
+    #: a rule aggregated several points.
+    features: dict[str, torch.Tensor] = field(default_factory=dict)
 
     @property
     def shape(self) -> tuple[int, int, int]:
@@ -370,6 +375,8 @@ def dense_view(batch: QueryBatch, level: int, *, queries: np.ndarray | None = No
     error = np.full((n_q, n_s, n_c), np.nan, values)
     matched = np.zeros((n_q, n_s, n_c), bool)
     point = np.full((n_q, n_s, n_c), -1, np.int32)
+    names = batch.settings.features_for(level)
+    features = {name: np.full((n_q, n_s, n_c), np.nan, values) for name in names}
     if sel.size:
         mq = np.searchsorted(qs, m.query[sel])
         mr = scans.rows_of(m.scan[sel])
@@ -394,6 +401,9 @@ def dense_view(batch: QueryBatch, level: int, *, queries: np.ndarray | None = No
         error[mq, ms, mc] = m.mz[sel] - mz[mq, mc]
         matched[mq, ms, mc] = True
         point[mq, ms, mc] = m.point_index[sel]
+        for name in names:
+            if name in m.features:
+                features[name][mq, ms, mc] = m.features[name][sel]
 
     # Acquired: the cells the long view has (eligible; inside the scan's
     # range, or matched, which proves it was measured).
@@ -446,6 +456,7 @@ def dense_view(batch: QueryBatch, level: int, *, queries: np.ndarray | None = No
         centroiders=scans.centroiders,
         **(_transmission(plan, scans, qs, row, valid) if level > 1 else {}),
         **(_header(plan, scans, qs, row, valid) if level == 2 else {}),
+        features={name: t(v) for name, v in features.items()},
     )
 
 

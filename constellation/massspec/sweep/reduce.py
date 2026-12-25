@@ -16,7 +16,7 @@ same schedule the map used.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, NamedTuple, Protocol
 
@@ -431,6 +431,8 @@ class Ledger:
 
 
 _MATCH_FIELDS = ("query", "level", "scan", "channel", "point_index", "mz", "intensity", "n_points")
+#: A point feature's column in a table of matches (``sweep.features``).
+FEATURE_PREFIX = "feature_"
 
 
 @dataclass(frozen=True)
@@ -438,7 +440,9 @@ class Matches:
     """Matched cells, one row per (cell, point). ``channel`` is the channel's
     position among its query's channels of the level's kind; ``point_index``
     the point's position in its scan's stored order, -1 when a rule
-    aggregated several."""
+    aggregated several. ``features`` holds the point features the sweep
+    carries (``SweepSettings.point_features``), float64 per match, NaN
+    where the match's level carries none or a rule aggregated."""
 
     query: np.ndarray  # int64
     level: np.ndarray  # int8
@@ -448,6 +452,7 @@ class Matches:
     mz: np.ndarray  # float64
     intensity: np.ndarray  # float64
     n_points: np.ndarray  # int64
+    features: Mapping[str, np.ndarray] = field(default_factory=dict)
 
     @property
     def n(self) -> int:
@@ -460,15 +465,32 @@ class Matches:
 
     @classmethod
     def concat(cls, parts: list[Matches]) -> Matches:
+        """The parts one after another; a feature some part lacks is NaN
+        there (matches of a level that carries none)."""
         parts = [p for p in parts if p.n]
         if not parts:
             return cls.empty()
         if len(parts) == 1:
             return parts[0]
-        return cls(*(np.concatenate([getattr(p, f) for p in parts]) for f in _MATCH_FIELDS))
+        names = _feature_names(parts)
+        features = {name: np.concatenate([p.feature(name) for p in parts]) for name in names}
+        return cls(*(np.concatenate([getattr(p, f) for p in parts]) for f in _MATCH_FIELDS), features=features)
+
+    def feature(self, name: str) -> np.ndarray:
+        """A feature's values, NaN throughout when it is not held."""
+        return self.features[name] if name in self.features else np.full(self.n, np.nan)
+
+    def with_features(self, names: Sequence[str]) -> Matches:
+        """These matches holding exactly ``names``, in that order (NaN for
+        one not held): what a reducer gets whichever levels matched and
+        whether the sweep ran in memory or on disk (Codex's review B3)."""
+        if tuple(self.features) == tuple(names):
+            return self
+        return replace(self, features={name: self.feature(name) for name in names})
 
     def take(self, idx: np.ndarray) -> Matches:
-        return Matches(*(getattr(self, f)[idx] for f in _MATCH_FIELDS))
+        return Matches(*(getattr(self, f)[idx] for f in _MATCH_FIELDS),
+                       features={k: v[idx] for k, v in self.features.items()})  # fmt: skip
 
     def sorted(self, scan_order: np.ndarray) -> Matches:
         """Sorted by (query, level, scan order, channel, point); ``scan_order``
@@ -476,20 +498,31 @@ class Matches:
         by = order_by(self.query, self.level, scan_order, self.channel, self.point_index)
         return self.take(by)
 
-    def table(self) -> pa.Table:
-        return pa.table(
-            {
-                "query": pa.array(self.query.astype(np.int32)),
-                "level": pa.array(self.level.astype(np.int8)),
-                "scan": pa.array(self.scan.astype(np.int32)),
-                "channel": pa.array(self.channel.astype(np.int32)),
-                "point_index": pa.array(self.point_index.astype(np.int32), mask=self.point_index < 0),
-                "mz_observed": pa.array(self.mz),
-                "intensity": pa.array(self.intensity),
-                "n_points": pa.array(self.n_points.astype(np.int32)),
-            },
-            schema=SWEEP_MATCH_TABLE,
-        )
+    def table(self, features: Sequence[str] = ()) -> pa.Table:
+        """As ``SWEEP_MATCH_TABLE``, then a nullable float64 column
+        ``feature_<name>`` for each of ``features``, in that order, and
+        each other feature held (null where none): runs written with one
+        sweep's whole set of features have one schema whichever levels they
+        hold (until Codex's review A1 the features held came first, so a
+        run's columns were in the order its own matches gave them)."""
+        names = [*features, *(n for n in self.features if n not in features)]
+        schema = SWEEP_MATCH_TABLE
+        for name in names:
+            schema = schema.append(pa.field(FEATURE_PREFIX + name, pa.float64(), nullable=True))
+        columns = {
+            "query": pa.array(self.query.astype(np.int32)),
+            "level": pa.array(self.level.astype(np.int8)),
+            "scan": pa.array(self.scan.astype(np.int32)),
+            "channel": pa.array(self.channel.astype(np.int32)),
+            "point_index": pa.array(self.point_index.astype(np.int32), mask=self.point_index < 0),
+            "mz_observed": pa.array(self.mz),
+            "intensity": pa.array(self.intensity),
+            "n_points": pa.array(self.n_points.astype(np.int32)),
+        }
+        for name in names:
+            values = self.feature(name)
+            columns[FEATURE_PREFIX + name] = pa.array(values, pa.float64(), mask=np.isnan(values))
+        return pa.table(columns, schema=schema)
 
     @classmethod
     def from_table(cls, t: pa.Table) -> Matches:
@@ -508,7 +541,17 @@ class Matches:
             mz=col("mz_observed", np.float64),
             intensity=col("intensity", np.float64),
             n_points=col("n_points", np.int64),
+            features={name[len(FEATURE_PREFIX):]: col(name, np.float64, np.nan)
+                      for name in t.column_names if name.startswith(FEATURE_PREFIX)},  # fmt: skip
         )
+
+
+def _feature_names(parts: Sequence[Matches]) -> list[str]:
+    """The features any of ``parts`` holds, in first-seen order."""
+    names: list[str] = []
+    for p in parts:
+        names += [n for n in p.features if n not in names]
+    return names
 
 
 def _eligible_ranges(plan: QueryPlan, s: Ledger, level: int, queries: np.ndarray):
@@ -790,6 +833,10 @@ class QueryBatch:
         parts = dict(query=mq, row=mr, channel=mc, matched=np.ones(at.size, dtype=bool),
                      point_index=m.point_index[at], n_points=m.n_points[at], mz_observed=m.mz[at],
                      intensity=m.intensity[at])  # fmt: skip
+        # The level's point features ride with the rest, NaN for an empty cell.
+        for name in self.settings.features_for(level):
+            values = m.features.get(name)
+            parts[FEATURE_PREFIX + name] = values[at] if values is not None else np.full(at.size, np.nan)
         order = self.scan_order
         # Matches come sorted by (query, scan order, channel, point) and the
         # eligible cells by (query, scan order, channel): a cell key makes
@@ -829,16 +876,16 @@ class QueryBatch:
                     "n_points": np.concatenate([parts["n_points"], np.zeros(empty.size, np.int64)]),
                     "mz_observed": np.concatenate([parts["mz_observed"], np.full(empty.size, np.nan)]),
                     "intensity": np.concatenate([parts["intensity"], np.zeros(empty.size)]),
+                    **_unmatched_features(parts, empty.size),
                 }  # fmt: skip
-                return Cells(level=int(level), channels=channels, scans=self.scans, query_ids=self.plan.query_ids,
-                             **{k: np.asarray(v)[src] for k, v in columns.items()})  # fmt: skip
+                return _cells(level, channels, self.scans, self.plan.query_ids,
+                              {k: np.asarray(v)[src] for k, v in columns.items()})  # fmt: skip
             return self._cells_by_sort(level, channels, parts, cq, cr, ci)
         if in_order:
-            return Cells(level=int(level), channels=channels, scans=self.scans, query_ids=self.plan.query_ids,
-                         **{k: np.asarray(v) for k, v in parts.items()})  # fmt: skip
+            return _cells(level, channels, self.scans, self.plan.query_ids, {k: np.asarray(v) for k, v in parts.items()})
         by = order_by(parts["query"], order[parts["row"]], parts["channel"], parts["point_index"])
-        return Cells(level=int(level), channels=channels, scans=self.scans, query_ids=self.plan.query_ids,
-                     **{k: np.asarray(v)[by] for k, v in parts.items()})  # fmt: skip
+        return _cells(level, channels, self.scans, self.plan.query_ids,
+                      {k: np.asarray(v)[by] for k, v in parts.items()})  # fmt: skip
 
     def _cells_by_sort(self, level, channels, parts, cq, cr, ci) -> Cells:
         """:meth:`cells` by sorting, for matches out of order or keys too
@@ -865,15 +912,28 @@ class QueryBatch:
             "n_points": np.concatenate([parts["n_points"], np.zeros(take.size, np.int64)]),
             "mz_observed": np.concatenate([parts["mz_observed"], np.full(take.size, np.nan)]),
             "intensity": np.concatenate([parts["intensity"], np.zeros(take.size)]),
+            **_unmatched_features(parts, take.size),
         }  # fmt: skip
         by = order_by(parts["query"], order[parts["row"]], parts["channel"], parts["point_index"])
-        return Cells(level=int(level), channels=channels, scans=self.scans, query_ids=self.plan.query_ids,
-                     **{k: np.asarray(v)[by] for k, v in parts.items()})  # fmt: skip
+        return _cells(level, channels, self.scans, self.plan.query_ids,
+                      {k: np.asarray(v)[by] for k, v in parts.items()})  # fmt: skip
 
     def eligible_cells_of(self, level: int, queries: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """:meth:`eligible_cells` for ``queries``, an ascending subset."""
         q, r = self.eligible(level, queries)
         return self._acquired_cells(level, q, r)
+
+
+def _unmatched_features(parts: Mapping[str, np.ndarray], n: int) -> dict[str, np.ndarray]:
+    """The feature columns of ``parts`` extended by ``n`` empty cells (NaN)."""
+    return {k: np.concatenate([v, np.full(n, np.nan)]) for k, v in parts.items() if k.startswith(FEATURE_PREFIX)}
+
+
+def _cells(level: int, channels: Channels, scans: Ledger, query_ids, columns: Mapping[str, np.ndarray]) -> Cells:
+    """A :class:`Cells` from its columns, the feature columns gathered."""
+    features = {k[len(FEATURE_PREFIX):]: v for k, v in columns.items() if k.startswith(FEATURE_PREFIX)}
+    rest = {k: v for k, v in columns.items() if not k.startswith(FEATURE_PREFIX)}
+    return Cells(level=int(level), channels=channels, scans=scans, query_ids=query_ids, features=features, **rest)
 
 
 @dataclass(frozen=True)
@@ -899,6 +959,9 @@ class Cells:
     #: Each query's number in the whole plan, for a batch of a plan taken
     #: from it (``QueryPlan.query_ids``); None: the numbers are the plan's.
     query_ids: np.ndarray | None = None
+    #: The level's point features (``SweepSettings.point_features``), float64
+    #: per row, NaN for an empty cell or an aggregated match.
+    features: Mapping[str, np.ndarray] = field(default_factory=dict)
 
     @property
     def n(self) -> int:

@@ -474,6 +474,7 @@ def iter_scan_blocks(
     block_rows: int = 1 << 20,
     scan_range: tuple[int, int] | None = None,
     points: bool = False,
+    optional: Sequence[str] = (),
 ) -> Iterator[ScanBlock]:
     """A bundle's points as blocks of whole scans, in stored order.
 
@@ -484,9 +485,16 @@ def iter_scan_blocks(
     keeps scans ``lo <= scan < hi``, reading only the row groups whose footer
     statistics allow such scans. A scan with no points has none to yield.
     ``points=True`` reads a profile bundle's points as well as peaks.
+    ``optional`` are float columns read where a part has them, as float64
+    with NaN for null, and NaN throughout a part without them: each part is
+    asked on its own, and every column is read by name (Codex's review A2:
+    a sweep took them from the first part, losing the others' values or
+    failing on a part without them).
     """
     paths = point_paths(bundle_dir) if points else peak_paths(bundle_dir)
-    wanted = ["scan", *(c for c in columns if c != "scan")]
+    required = ["scan", *(c for c in columns if c != "scan")]
+    extra = [c for c in optional if c not in required]
+    wanted = [*required, *extra]
     lo, hi = scan_range if scan_range is not None else (None, None)
     carry: dict[str, np.ndarray] | None = None
 
@@ -509,8 +517,13 @@ def iter_scan_blocks(
         )
         if not groups:
             continue
-        for batch in file.iter_batches(batch_size=block_rows, row_groups=groups, columns=wanted):
-            rows = {c: batch.column(i).to_numpy(zero_copy_only=False) for i, c in enumerate(wanted)}
+        present = set(file.schema_arrow.names)
+        held = [c for c in extra if c in present]
+        for batch in file.iter_batches(batch_size=block_rows, row_groups=groups, columns=[*required, *held]):
+            rows = {c: batch.column(c).to_numpy(zero_copy_only=False) for c in required}
+            for c in extra:
+                rows[c] = (batch.column(c).cast(pa.float64()).fill_null(np.nan).to_numpy() if c in held
+                           else np.full(batch.num_rows, np.nan))  # fmt: skip
             if scan_range is not None:
                 scan = rows["scan"]
                 a, b = np.searchsorted(scan, lo, "left"), np.searchsorted(scan, hi, "left")
