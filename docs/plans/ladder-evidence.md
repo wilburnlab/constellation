@@ -318,6 +318,10 @@ Supersedes GE-4's text in [`global-extraction.md`](global-extraction.md).
     it at MS2 only, so the refusal comes first.
   - **Precursor-major copies the instrument columns** when the bundle has them (layout version bump),
     and the build reports what they add to its size.
+  - Built: `sweep.features`, `SweepSettings.point_features`, layout version 3 ([sweep.md](sweep.md),
+    "Point features"). A sweep that asks for features stamps its outputs with them; the stage key that
+    records them is the scorer's (§3.4). What the copied columns cost where they hold values (Orbitrap)
+    is unmeasured.
 - **Test:**
   - on a synthetic scan with known points, every derived feature is exact, including ties;
   - features and point ids are identical across layouts and worker counts;

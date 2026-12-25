@@ -93,6 +93,11 @@ MS_PEAK_TABLE: pa.Schema = pa.schema(
 
 register_schema("MSPeakTable", MS_PEAK_TABLE)
 
+#: A point's values beyond m/z and intensity that an instrument records
+#: (null where it records none): what the precursor-major layout copies and
+#: the sweep's instrument point features read (``sweep.features``).
+PEAK_INSTRUMENT_COLUMNS: tuple[str, ...] = ("peak_noise", "peak_baseline", "peak_resolution")
+
 
 # ──────────────────────────────────────────────────────────────────────
 # ScanMetadataTable — one row per scan. Ports cartographer SCAN_METADATA_SCHEMA.
@@ -459,6 +464,7 @@ register_schema("MSPeakIndex", MS_PEAK_INDEX_TABLE)
 
 
 __all__ = [
+    "PEAK_INSTRUMENT_COLUMNS",
     "ACQUISITION_METADATA_SCHEMA_VERSION",
     "ACQUISITION_METADATA_TABLE",
     "FRAGMENT_ION_TABLE",
