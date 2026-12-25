@@ -21,27 +21,30 @@ from constellation.massspec.quant.schemas import XIC_TARGET_TABLE
 from constellation.massspec.search.ladder import (
     ALL_FOLDS,
     LadderContext,
+    LadderIonReducer,
     LadderParameters,
+    LadderScorer,
     ParameterSet,
     ParityOffset,
     ion_classes,
     ion_llr,
     ladder_precursor_scores,
+    ladder_sweep_settings,
     score_ladder,
 )
-from constellation.massspec.search.ladder.model import (
-    G_EDGES,
-    INT_EDGES,
-    PCT_EDGES,
-    POS_EDGES,
-    supply_bins,
-)
+from constellation.massspec.search.ladder.model import supply_bins
 
 PEPTIDE = "LVNELTEFAK"
 DECOY = "LAFETLENVK"  # its interior reversed: the same mass
 MODE = "FTMS/hcd/28"
 SHIFTS = np.r_[-23:-3, 4:24].astype(np.float64)
 SPACING = 1.000495
+# The prototype's bin edges, frozen here rather than read from the code under
+# test (Codex's review of PR A, M12), and held to the code's by one test.
+INT_EDGES = np.array([2.5, 3.0, 3.5, 4.0, 4.5, 5.0, 5.5, 6.0, 6.5, 7.0])
+PCT_EDGES = np.linspace(0.0, 1.0, 11)  # the pilot's own expression: its 0.3 is 0.30000000000000004
+POS_EDGES = np.array([0.25, 0.5, 0.75])
+G_EDGES = np.array([4.3, 4.7, 5.0, 5.3, 5.6])
 
 
 # ── the prototype, transcribed ────────────────────────────────────────
@@ -144,8 +147,17 @@ def test_ion_3_of_12_is_in_the_first_quarter():
     assert (got % 6).tolist() == [2, 3]
 
 
-def test_supply_bins_put_a_non_finite_g_in_bin_2():
-    assert supply_bins(np.array([np.nan, np.inf, -np.inf, 0.0, 4.3, 4.31, 5.6, 9.0])).tolist() == [2, 2, 2, 0, 0, 1, 4,
+def test_the_models_edges_are_the_prototypes():
+    from constellation.massspec.search.ladder import model
+
+    for name in ("INT_EDGES", "PCT_EDGES", "POS_EDGES", "G_EDGES"):
+        np.testing.assert_array_equal(getattr(model, name), globals()[name], err_msg=name)
+
+
+def test_supply_bins_put_a_missing_g_in_bin_2_and_a_measured_zero_in_bin_0():
+    # NaN (missing) and +inf as the prototype's strength_bin; −inf is a
+    # measured zero supply, the lowest bin (Codex's review of PR A, M7).
+    assert supply_bins(np.array([np.nan, np.inf, -np.inf, 0.0, 4.3, 4.31, 5.6, 9.0])).tolist() == [2, 2, 0, 0, 0, 1, 4,
                                                                                                  5]  # fmt: skip
     assert G_EDGES.size == 5
 
@@ -312,15 +324,36 @@ def _bundle(tmp_path: Path, scans, name="run") -> Path:
                                               row_group_size=13))  # fmt: skip
 
 
-def _expected_e(scan: dict, seq: str, z: int, params: LadderParameters, mu_run: float, g_bin: int):
+def _oracle_g_bin(scan: dict) -> int:
+    """β's bin of a scan's supply, from its own TIC and injection time and
+    the frozen edges (production: no floor)."""
+    g = np.log10(scan["tic"] * scan["iit"] / 1000.0)
+    return int(np.searchsorted(G_EDGES, g)) if np.isfinite(g) else 2
+
+
+def _oracle_percentile(mz: np.ndarray, inten: np.ndarray) -> np.ndarray:
+    """(rank + 1) / n, ascending by intensity; of two equal intensities the
+    lower m/z ranks above (``sweep.features``' documented rule, recomputed
+    here by a sort of its own)."""
+    order = sorted(range(mz.size), key=lambda i: (inten[i], -mz[i]))
+    rank = np.empty(mz.size)
+    rank[order] = np.arange(mz.size)
+    return (rank + 1) / mz.size
+
+
+def _expected_e(scan: dict, seq: str, z: int, params: LadderParameters, mu_run: float, g_bin: int | None = None,
+                *, detail: bool = False):  # fmt: skip
     """E of ``seq`` in ``scan`` recomputed from the scan's own points, as the
     prototype's ion step and llr do it (nearest by |x − μ_run|, which is the
-    raw nearest when μ_run is 0)."""
+    raw nearest when μ_run is 0); with ``detail`` also each in-range ion's
+    (m/z, selected point or None, matched, tight)."""
     it, pos, num, fz, theo = _ladder(seq)
     mz, inten = scan["mz"], scan["intensity"]
     lo, hi = scan["scan_window_lower"], scan["scan_window_upper"]
-    pct = (np.argsort(np.argsort(inten, kind="stable"), kind="stable") + 1) / mz.size
+    pct = _oracle_percentile(mz, inten)
+    g_bin = _oracle_g_bin(scan) if g_bin is None else g_bin
     total = 0.0
+    ions = []
     W = params.window_ppm
     for k in range(theo.size):
         if theo[k] < lo or theo[k] > hi:
@@ -331,6 +364,7 @@ def _expected_e(scan: dict, seq: str, z: int, params: LadderParameters, mu_run: 
                            np.array([fz[k]]))  # fmt: skip
         if cand.size == 0:
             total += float(np.log1p(-np.clip(1 / (1 + np.exp(-(params.a[cls] + params.beta[g_bin]))), 1e-3, 0.98))[0])
+            ions.append((float(theo[k]), None, False, False))
             continue
         j = cand[np.lexsort((mz[cand], np.abs(x[cand] - mu_run)))[0]]
         e = x[j] - mu_run
@@ -339,7 +373,8 @@ def _expected_e(scan: dict, seq: str, z: int, params: LadderParameters, mu_run: 
         total += float(_proto_llr(np.array([inten[j]]), np.array([pct[j]]), np.array([hits]), np.array([e]),
                                   cls, np.array([g_bin]), W, {**_proto_params(params), "mu": 0.0},
                                   selected=params.objective == "production")[0])  # fmt: skip
-    return total / np.log(10)
+        ions.append((float(theo[k]), int(j), bool(abs(e) <= W), bool(np.min(np.abs(x[cand])) <= 10.0)))
+    return (total / np.log(10), ions) if detail else total / np.log(10)
 
 
 def _params_set(rng, **kw) -> ParameterSet:
@@ -382,10 +417,13 @@ def test_e_is_recomputed_from_the_runs_own_points(planted):
         assert r["mode"] == MODE and r["parameter_mode"] == MODE
         assert r["g_source"] == "scan" and r["mu_source"] == "given" and r["mu_run"] == 0.0
         s = scan_of[scan]
-        g = np.log10(max(s["tic"] * s["iit"] / 1000.0, 1.0))
+        g = np.log10(s["tic"] * s["iit"] / 1000.0)
         assert r["g"] == pytest.approx(g, abs=1e-12)
-        want = _expected_e(s, seq, 2, ps.params[(MODE, ALL_FOLDS)], 0.0, int(r["g_bin"]))
+        assert r["g_bin"] == _oracle_g_bin(s)
+        want, detail = _expected_e(s, seq, 2, ps.params[(MODE, ALL_FOLDS)], 0.0, detail=True)
         assert r["evidence"] == pytest.approx(want, abs=1e-9), (tid, scan)
+        assert r["n_in_range"] == len(detail)
+        assert r["n_matched"] == sum(d[2] for d in detail) and r["n_tight"] == sum(d[3] for d in detail)
     n_ions = _ladder(PEPTIDE)[-1].size
     target_hit = by[(1, 2)]
     assert target_hit["n_ions"] == n_ions and target_hit["n_in_range"] <= n_ions
@@ -394,6 +432,14 @@ def test_e_is_recomputed_from_the_runs_own_points(planted):
     assert target_hit["header_match"] == 1
     ions = _get(result, "ladder_ions")
     assert ions.num_rows == int(sum(r["n_in_range"] for r in rows))
+    # Each ion's selected point, by its id, and an empty cell's nulls.
+    for ion in ions.to_pylist():
+        seq = PEPTIDE if ion["target_id"] == 1 else DECOY
+        _, detail = _expected_e(scan_of[ion["scan"]], seq, 2, ps.params[(MODE, ALL_FOLDS)], 0.0, detail=True)
+        want = next(d for d in detail if abs(d[0] - ion["mz_theoretical"]) < 1e-9)
+        assert ion["point_index"] == want[1] and ion["matched"] == want[2]
+        if want[1] is None:
+            assert all(ion[k] is None for k in ("mz_observed", "error_raw", "intensity", "percentile", "error"))
     per = ions.group_by(["query", "scan"]).aggregate([("llr", "sum")]).to_pylist()
     for p in per:
         r = next(x for x in rows if x["query"] == p["query"] and x["scan"] == p["scan"])
@@ -415,26 +461,105 @@ def test_a_planted_ladder_stands_out_from_chance(planted):
     assert e[(1, 4)] < 0.0 and e[(2, 4)] < 0.0
 
 
-@pytest.mark.parametrize("workers", [1, 2])
-def test_every_layout_gives_the_same_rows(planted, tmp_path, workers):
+def test_e_is_recomputed_where_intensities_tie(tmp_path):
+    # Every planted ion and some noise at one intensity: the percentile's tie
+    # rule decides the bins (Codex's review of PR A, M12).
+    rng = np.random.default_rng(31)
+    scans, pmz = _run(rng)
+    for s in scans:
+        if s["level"] == 2:
+            s["intensity"] = np.where(np.arange(s["mz"].size) % 2 == 0, 2e4, s["intensity"])
+    bundle = _bundle(tmp_path, scans)
+    ps = _params_set(rng)
+    ev = score_ladder(bundle, _targets(pmz), ps, mu_run=0.0, layout="scan_major").table("ladder_evidence")
+    scan_of = {s["scan"]: s for s in scans}
+    for r in ev.to_pylist():
+        seq = PEPTIDE if r["target_id"] == 1 else DECOY
+        want = _expected_e(scan_of[r["scan"]], seq, 2, ps.params[(MODE, ALL_FOLDS)], 0.0)
+        assert r["evidence"] == pytest.approx(want, abs=1e-9)
+
+
+SHARED_SEQ = "FIEAYEYGYANWKKDE"  # its y and b ions at 1878.854 / 1878.870 Th, 8.1 ppm apart
+
+
+@pytest.fixture(scope="module")
+def layout_run(tmp_path_factory):
+    """Two copies of the planted run (MS2 isolating 250–850 Th, one scan
+    whose range excludes the ladder), each MS2 holding duplicate points near
+    an ion and a point two ions of ``SHARED_SEQ`` select: what the layouts,
+    workers, shards, spills and chunks must agree on."""
     from constellation.massspec.precursor_major import build_precursor_major
 
-    bundle, scans, pmz = planted
-    rng = np.random.default_rng(14)
-    ps = _params_set(rng)
-    want = None
-    try:
-        build_precursor_major(bundle)
-    except FileExistsError:
-        pass
-    for layout in ("scan_major", "precursor_major"):
-        r = score_ladder(bundle, _targets(pmz), ps, mu_run=0.5, layout=layout, workers=workers, per_ion=True,
-                         work_dir=tmp_path / f"{layout}-{workers}")  # fmt: skip
-        got = (_sorted(_get(r, "ladder_evidence")), _sorted(_get(r, "ladder_ions")))
-        if want is None:
-            want = got
-        else:
-            assert got[0].equals(want[0]) and got[1].equals(want[1]), layout
+    rng = np.random.default_rng(41)
+    scans, pmz = _run(rng)
+    scans = scans + [dict(s, scan=s["scan"] + 5, rt=s["rt"] + 3.0) for s in scans]
+    a = _ladder(PEPTIDE)[-1][6]
+    for s in scans:
+        if s["level"] == 2:
+            s["isolation_lower"], s["isolation_upper"] = 250.0, 850.0
+            s["scan_window_lower"] = 100.0 if s["scan"] != 9 else 1300.0
+            s["scan_window_upper"] = 2500.0
+            mz = np.r_[s["mz"], a, a, a + 4.00198, a * 1.000004, 1878.85447073438]
+            inten = np.r_[s["intensity"], 1e4, 2e4, 2e4, 2e4, 3e4]
+            o = np.argsort(mz, kind="stable")
+            s.update(mz=mz[o], intensity=inten[o])
+    root = tmp_path_factory.mktemp("layouts")
+    bundle = _bundle(root, scans)
+    build_precursor_major(bundle)
+    seqs = [PEPTIDE, "PEPTIDE", "PEPTIDEK", DECOY, "AAAPEPTIDEK", "AAAAGGGGGK", "KPEPTIDE", SHARED_SEQ, "GGPDEK",
+            "PEPTIDER", "ACDEEFGHK", "PEPTLDEK"]  # fmt: skip
+    targets = pa.Table.from_pylist(
+        [{"target_id": i, "modified_sequence": x, "precursor_charge": 3 if x == SHARED_SEQ else 2 + (i % 3 == 2),
+          "is_decoy": i % 2 == 1, "precursor_id": 100 + i} for i, x in enumerate(seqs)], schema=XIC_TARGET_TABLE)  # fmt: skip
+    return bundle, targets, root
+
+
+def test_every_layout_gives_the_same_rows(layout_run):
+    """One in-memory baseline; both layouts, one and two workers, a spill at
+    one row, many shards, units and reduce buckets, chunks of one query: the
+    scorer's and the fit's rows the same (Codex's review of PR A, M13)."""
+    from constellation.massspec.sweep import ChannelSettings, compile_queries
+    from constellation.massspec.sweep.engine import run_identity, sweep
+    from constellation.massspec.sweep.windows import window_totals, with_ms1_brackets
+
+    bundle, targets, root = layout_run
+    rng = np.random.default_rng(42)
+    p = _random_params(rng)
+    p = LadderParameters(**{**p.__dict__, "g": "purity", "beta": rng.normal(0, 0.5, 12)})
+    ps = ParameterSet({(MODE, ALL_FOLDS): p}, run_offsets={run_identity(bundle): {"FTMS": 2.0}})
+    plan = with_ms1_brackets(compile_queries(targets, levels=[1, 2], channels=ChannelSettings.for_ladder()), bundle)
+    totals = window_totals(bundle, isolation=plan.isolation)
+    configs = [("scan_major", 1, 1 << 30, False, 12), ("scan_major", 1, 1, False, 1),
+               ("scan_major", 2, 100000, True, 2), ("precursor_major", 1, 100000, True, 2),
+               ("precursor_major", 2, 100000, True, 1)]  # fmt: skip
+    for fit in (False, True):
+        base = None
+        for n, (layout, workers, memory_rows, disk, chunk) in enumerate(configs):
+            st = ladder_sweep_settings(purity=True, shadow_cells="eligible" if fit else "matched",
+                                       memory_rows=memory_rows, shard_rows=100, run_rows=55, run_row_group_rows=30,
+                                       reduce_rows=310 if disk or memory_rows == 1 else 100000, unit_cells=350,
+                                       batch_cells=250, block_rows=100)  # fmt: skip
+            if fit:
+                red = LadderIonReducer(LadderContext(window=20.0, supply="purity"), totals, max_queries=chunk)
+            else:
+                red = LadderScorer(LadderContext(parameters=ps), totals, per_ion=True, max_queries=chunk)
+            r = sweep(bundle, plan, st, reducers=[red], layout=layout, workers=workers,
+                      work_dir=root / f"w{int(fit)}{n}" if disk else None, spill_dir=root / f"s{int(fit)}{n}")  # fmt: skip
+            names = ["ladder_ions"] if fit else ["ladder_evidence", "ladder_ions"]
+            got = {name: _sorted(r.table(name)) for name in names}
+            if base is None:
+                base = got
+                if not fit:
+                    ev = got["ladder_evidence"]
+                    assert ev.num_rows > 10 and pa.compute.max(ev.column("n_shared")).as_py() >= 2
+                    assert set(ev.column("mu_run").to_pylist()) == {2.0}
+                else:
+                    assert got["ladder_ions"].column("llr").null_count == got["ladder_ions"].num_rows
+                continue
+            if disk:
+                assert r.work is not None
+            for name in names:
+                assert got[name].equals(base[name]), (fit, layout, workers, memory_rows, name)
 
 
 def test_selection_differs_between_parity_and_production(tmp_path):
@@ -496,7 +621,8 @@ def test_the_runs_offset_comes_from_the_parameters_when_not_given(planted):
     p = _random_params(rng)
     none = ParameterSet({(MODE, ALL_FOLDS): p})
     ev = _get(score_ladder(bundle, _targets(pmz), none, layout="scan_major"), "ladder_evidence").to_pylist()
-    assert {r["mu_source"] for r in ev} == {"none"} and all(r["mu_run"] is None for r in ev)
+    # No offset: the 0 applied is recorded as 0 (Codex's review of PR A, L1).
+    assert {r["mu_source"] for r in ev} == {"none"} and {r["mu_run"] for r in ev} == {0.0}
     fitted = ParameterSet({(MODE, ALL_FOLDS): p}, run_offsets={run_identity(bundle): {"FTMS": 2.5}})
     ev = _get(score_ladder(bundle, _targets(pmz), fitted, layout="scan_major"), "ladder_evidence").to_pylist()
     assert {r["mu_source"] for r in ev} == {"fitted"} and {r["mu_run"] for r in ev} == {2.5}
@@ -529,7 +655,7 @@ def test_precursor_scores_take_each_querys_best_scan(planted):
         assert r["score"] == best[r["precursor_id"]]
         assert r["engine"].startswith("ladder-evidence:")
         assert r["qvalue"] is None and r["pep"] is None
-    assert [r["is_decoy"] for r in out.to_pylist()] == [False, True]
+    assert {r["precursor_id"]: r["is_decoy"] for r in out.to_pylist()} == {11: False, 12: True}
 
 
 def test_the_outputs_are_stamped(planted):
@@ -570,7 +696,7 @@ def test_an_offset_past_the_raw_tolerance_is_refused(planted):
     bundle, scans, pmz = planted
     rng = np.random.default_rng(23)
     ps = _params_set(rng)
-    with pytest.raises(ValueError, match="narrower than the window plus the run's offset"):
+    with pytest.raises(ValueError, match="narrower than the tight window"):
         score_ladder(bundle, _targets(pmz), ps, mu_run=12.0, raw_ppm=30.0, layout="scan_major")
     score_ladder(bundle, _targets(pmz), ps, mu_run=12.0, raw_ppm=32.0, layout="scan_major")
 
@@ -675,3 +801,91 @@ def test_ion_rows_stream_from_a_sweep_on_disk(tmp_path, monkeypatch):
     keys = [(c, "ascending") for c in ("acquisition_id", "query", "scan", "channel", "point_index")]
     assert disk.sort_by(keys).equals(mem.sort_by(keys))
     assert disk.schema.metadata[b"x.massspec.ladder.key"] == mem.schema.metadata[b"x.massspec.ladder.key"]
+
+
+# ── Codex's re-review of PR B: the scorer's side (#6, #7, #9) ─────────
+
+
+def _two_folds(rng, **meta) -> ParameterSet:
+    return ParameterSet({(MODE, 0): _random_params(rng), (MODE, 1): _random_params(rng)}, meta=meta)
+
+
+def test_a_mode_the_fit_skipped_is_refused_not_borrowed(planted):
+    # The fit skipped FTMS/hcd/28 in fold 0 and every other mode falls back
+    # to FTMS/HCD/35: the skipped pairs are not scored by the fallback.
+    bundle, scans, pmz = planted
+    rng = np.random.default_rng(40)
+    other = "FTMS/HCD/35"
+    ps = ParameterSet({(other, 0): _random_params(rng), (other, 1): _random_params(rng)}, fallbacks={"*": other},
+                      meta={"plan": {f"{MODE}|0": {"status": "skipped", "fitted_as": None, "reason": "too few"}}})  # fmt: skip
+    with pytest.raises(KeyError, match="skipped"):
+        score_ladder(bundle, _targets(pmz), ps, mu_run=0.0, fold=0, layout="scan_major")
+    ev = _get(score_ladder(bundle, _targets(pmz), ps, mu_run=0.0, fold=1, layout="scan_major"), "ladder_evidence")
+    assert set(ev.column("parameter_mode").to_pylist()) == {other}
+
+
+def test_the_parameter_mode_reported_is_the_one_fitted(planted):
+    # A reference mode's parameters stand under the scan's mode, with
+    # extra["fitted_as"] naming the mode they were fitted as.
+    bundle, scans, pmz = planted
+    rng = np.random.default_rng(41)
+    ref = LadderParameters(**{**_random_params(rng).__dict__, "extra": {"fitted_as": "FTMS/HCD/35"}})
+    ps = ParameterSet({(MODE, ALL_FOLDS): ref})
+    ev = _get(score_ladder(bundle, _targets(pmz), ps, mu_run=0.0, layout="scan_major"), "ladder_evidence")
+    assert set(ev.column("mode").to_pylist()) == {MODE}
+    assert set(ev.column("parameter_mode").to_pylist()) == {"FTMS/HCD/35"}
+
+
+def test_a_known_run_is_scored_in_its_own_fold(planted):
+    from constellation.massspec.sweep.engine import run_identity
+
+    bundle, scans, pmz = planted
+    rng = np.random.default_rng(42)
+    runs = {"7": {"source": run_identity(bundle), "analyzer": "FTMS", "fold": 1}}
+    ps = _two_folds(rng, runs=runs)
+    implied = _get(score_ladder(bundle, _targets(pmz), ps, mu_run=0.0, layout="scan_major"), "ladder_evidence")
+    given = _get(score_ladder(bundle, _targets(pmz), ps, mu_run=0.0, fold=1, layout="scan_major"), "ladder_evidence")
+    assert set(implied.column("fold").to_pylist()) == {1}
+    assert implied.column("evidence").to_pylist() == given.column("evidence").to_pylist()
+    # Fold 0's parameters were trained on this run.
+    with pytest.raises(ValueError, match="is in fold 1"):
+        score_ladder(bundle, _targets(pmz), ps, mu_run=0.0, fold=0, layout="scan_major")
+    # A run the parameters do not know needs its fold.
+    stranger = _two_folds(rng, runs={"7": {"source": "another", "analyzer": "FTMS", "fold": 1}})
+    with pytest.raises(ValueError, match="unknown to these parameters"):
+        score_ladder(bundle, _targets(pmz), stranger, mu_run=0.0, layout="scan_major")
+    assert set(_get(score_ladder(bundle, _targets(pmz), stranger, mu_run=0.0, fold=0, layout="scan_major"),
+                    "ladder_evidence").column("fold").to_pylist()) == {0}  # fmt: skip
+
+
+def test_ion_rows_are_written_part_by_part_each_with_the_full_stamp(tmp_path, monkeypatch):
+    import json
+
+    from constellation.massspec.search.ladder.scorer import ladder_ion_rows
+    from constellation.massspec.sweep.engine import SweepResult, run_identity
+
+    scans, pmz = _run(np.random.default_rng(43), planted_ppm=4.0, skip=())
+    b = _bundle(tmp_path / "b", scans, name="run0")
+    swapped = _targets(pmz)
+    swapped = swapped.set_column(0, "target_id", pa.array([2, 1], swapped.column("target_id").type))
+    other = ladder_ion_rows(b, swapped, tmp_path / "swapped", layout="scan_major")
+
+    def one_file(self, name, path, **kw):
+        raise AssertionError("a sweep on disk was consolidated into one file")
+
+    monkeypatch.setattr(SweepResult, "write", one_file)
+    out = ladder_ion_rows(b, _targets(pmz), tmp_path / "ions", layout="scan_major", workers=2,
+                          work_dir=tmp_path / "work")  # fmt: skip
+    files = sorted(out.glob("part-*.parquet"))
+    assert files
+    keys = set()
+    for f in files:
+        meta = pa.parquet.read_schema(f).metadata
+        rec = json.loads(meta[b"x.massspec.ladder"])
+        assert rec["run"] == run_identity(b) and rec["analyzer"] == "FTMS" and rec["acquisition_id"] == 0
+        assert rec["context"]["window_ppm"] == 20.0 and rec["context"]["g"] == "scan" and rec["raw_ppm"] == 30.0
+        assert rec["targets"] and rec["channels"]["ion_types"]
+        keys.add(meta[b"x.massspec.ladder.key"])
+    assert len(keys) == 1
+    # Other targets under the same queries are another extraction.
+    assert pa.parquet.read_schema(next(other.glob("part-*.parquet"))).metadata[b"x.massspec.ladder.key"] not in keys

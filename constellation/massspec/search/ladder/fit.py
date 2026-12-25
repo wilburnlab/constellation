@@ -1547,10 +1547,7 @@ def run_fold(parameters: ParameterSet, source: str, analyzer: str) -> int | None
     """The fold of a run the parameters know (by its source and analyzer),
     whose pairs only the parameters stored under that fold may score; None
     for a run they do not know."""
-    for v in parameters.meta.get("runs", {}).values():
-        if v.get("source") == source and v.get("analyzer") == analyzer and "fold" in v:
-            return int(v["fold"])
-    return None
+    return parameters.run_fold(source, analyzer)
 
 
 def fit_offsets(ions, pairs: pa.Table, runs: pa.Table, parameters: ParameterSet, *,
