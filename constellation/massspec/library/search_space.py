@@ -18,6 +18,16 @@ keyed to the stage before, so nothing is collapsed on the way:
 - precursors (``PRECURSOR_TABLE``): each peptidoform at each charge whose
   m/z is in range.
 
+Asked for (:class:`Deletions`, off by default), the search space also
+holds every single-residue deletion of its spans as a hypothesis beside
+the targets (``docs/plans/ladder-evidence.md`` §2): one per run of one
+residue, enumerated with the same rules under its parent span's
+protein-terminal context, recorded in ``PEPTIDE_DELETION_TABLE``
+(parent span, position, run length, residue), dropped where it equals a
+target sequence (I and L made one), and given decoys of its own by the
+same decoy sets. Its family keys are
+``massspec.library.families.peptide_families``.
+
 A molecule appears once, under its content-derived id
 (``massspec.library.ids``), with an edge to every path that makes it: the
 only de-duplication is by identity. Fragments are not stored; the sweep
@@ -73,11 +83,12 @@ from constellation.core.sequence.protein import (
 from constellation.core.stages import file_sha256
 from constellation.massspec.library.decoys import DecoySet, il_key, peptide_decoys, reverse_protein
 from constellation.massspec.library.library import Library
-from constellation.massspec.library.schemas import LIBRARY_FRAGMENT_TABLE
+from constellation.massspec.library.schemas import LIBRARY_FRAGMENT_TABLE, PEPTIDE_DELETION_TABLE
 
 __all__ = [
     "DEFAULT_MAX_MZ",
     "DEFAULT_MIN_MZ",
+    "Deletions",
     "Digestion",
     "ModRule",
     "SEARCH_SPACE_LAYOUT",
@@ -87,6 +98,7 @@ __all__ = [
     "build_search_space",
     "check_search_space_layout",
     "count_search_space",
+    "deletions_of",
     "normalize_isotopes",
     "parse_label",
     "parse_protein_terminus",
@@ -235,6 +247,38 @@ class Digestion:
     min_length: int = 6
     max_length: int | None = 30
     excise_initiator_met: bool = True
+
+
+@dataclass(frozen=True, slots=True)
+class Deletions:
+    """Single-residue deletions of every span as a stage of their own
+    (``docs/plans/ladder-evidence.md`` §2): a span of at least
+    ``min_parent_length`` residues gives one deletion per maximal run of
+    one residue (``PPP`` gives one)."""
+
+    min_parent_length: int = 6
+
+    def __post_init__(self) -> None:
+        if int(self.min_parent_length) < 2:
+            raise ValueError(
+                f"min_parent_length must be at least 2 (a deletion of one residue leaves nothing), "
+                f"got {self.min_parent_length}"
+            )
+
+
+def deletions_of(sequence: str) -> list[tuple[int, int, str]]:
+    """The single-residue deletions of ``sequence``, one per maximal run of
+    one residue: (the run's first position, its length, the sequence less
+    one of its residues), in position order."""
+    out: list[tuple[int, int, str]] = []
+    i, n = 0, len(sequence)
+    while i < n:
+        j = i + 1
+        while j < n and sequence[j] == sequence[i]:
+            j += 1
+        out.append((i, j - i, sequence[:i] + sequence[i + 1 :]))
+        i = j
+    return out
 
 
 @dataclass(frozen=True, slots=True)
@@ -464,6 +508,8 @@ class SearchSpaceSettings:
     #: (an upper bound: a form two contexts make is counted twice).
     max_peptidoforms: int | None = 5_000_000
     max_precursors: int | None = 5_000_000
+    #: Single-residue deletions (None: none, the default).
+    deletions: Deletions | None = None
 
     def __post_init__(self) -> None:
         if not self.charges or any(int(z) < 1 for z in self.charges):
@@ -517,6 +563,11 @@ class SearchSpaceSettings:
         out["labels"] = [[t, list(i)] for t, i in self.labels]
         out["protein_termini"] = [list(t) for t in self.protein_termini]
         out["charges"] = list(self.charges)
+        # Absent, not null, when off: the settings (and so the stage key and
+        # the metadata) of a search space without deletions are those of one
+        # made before deletions existed.
+        if self.deletions is None:
+            del out["deletions"]
         return out
 
 
@@ -721,13 +772,55 @@ def build_search_space(
     counts["spans"] = len(span_rows)
     counts["spans_noncanonical_skipped"] = n_noncanonical
 
+    # ── single-residue deletions (off by default) ─────────────────────
+    # (span index, run's first position, run length, deletion sequence). A
+    # deletion keeps its parent span's protein-terminal context (it is a
+    # change inside the molecule, whose ends are still its protein's), and
+    # is dropped where it equals a target span's sequence with I and L made
+    # one (a deletion of a decoy protein's span: any span's). Ladder-evidence
+    # §2, "Design (2026-12-24)".
+    del_rows: list[tuple[int, int, int, str]] = []
+    if s.deletions is not None:
+        target_il = {il_key(sp.sequence) for pi, sp in span_rows if not proteins[pi].is_decoy}
+        any_il = target_il | {il_key(sp.sequence) for pi, sp in span_rows if proteins[pi].is_decoy}
+        runs_of: dict[str, list[tuple[int, int, str]]] = {}
+        too_short = 0
+        equal_to_target: set[str] = set()
+        for si, (pi, sp) in enumerate(span_rows):
+            if len(sp.sequence) < s.deletions.min_parent_length:
+                too_short += 1
+                continue
+            runs = runs_of.get(sp.sequence)
+            if runs is None:
+                runs = runs_of[sp.sequence] = deletions_of(sp.sequence)
+            exclude = any_il if proteins[pi].is_decoy else target_il
+            for position, run, dseq in runs:
+                if il_key(dseq) in exclude:
+                    if not proteins[pi].is_decoy:
+                        equal_to_target.add(dseq)
+                    continue
+                del_rows.append((si, position, run, dseq))
+        counts["deletions"] = len(del_rows)
+        counts["deletion_parents_too_short"] = too_short
+        counts["deletion_sequences"] = len({d for si, _p, _r, d in del_rows if not proteins[span_rows[si][0]].is_decoy})
+        counts["deletions_equal_to_target"] = len(equal_to_target)
+
     # ── groups: one enumeration per (sequence, protein-terminal context, label) ──
     fixed, variable, limits, rules_of = _enumeration_args(s.rules)
     groups: dict[tuple[str, bool, bool, tuple[str, ...]], list[int]] = {}
     for si, (pi, sp) in enumerate(span_rows):
         for state in proteins[pi].states:
             groups.setdefault((sp.sequence, sp.n_term == "protein", sp.c_term == "protein", state), []).append(si)
+    # Deletions in groups of their own, enumerated after every span's (so a
+    # target form's index is what it is without deletions).
+    del_groups: dict[tuple[str, bool, bool, tuple[str, ...]], list[int]] = {}
+    for di, (si, _position, _run, dseq) in enumerate(del_rows):
+        pi, sp = span_rows[si]
+        for state in proteins[pi].states:
+            del_groups.setdefault((dseq, sp.n_term == "protein", sp.c_term == "protein", state), []).append(di)
     counts["enumeration_groups"] = len(groups)
+    if s.deletions is not None:
+        counts["deletion_enumeration_groups"] = len(del_groups)
     kw = dict(
         fixed=fixed or None,
         variable=variable or None,
@@ -739,7 +832,7 @@ def build_search_space(
     planned = 0
     # one count per (sequence, context): the label does not change the forms
     counted: dict[tuple[str, bool, bool], int] = {}
-    for seq, pn, pc_, _state in groups:
+    for seq, pn, pc_, _state in [*groups, *del_groups]:
         c = counted.get((seq, pn, pc_))
         if c is None:
             c = counted[(seq, pn, pc_)] = count_modforms(seq, context=SiteContext(pn, pc_), **kw)
@@ -748,7 +841,9 @@ def build_search_space(
     if s.max_peptidoforms is not None and planned > s.max_peptidoforms:
         raise SearchSpaceBudgetError(
             f"the search space would hold up to {planned:,} peptidoforms, over the budget of "
-            f"{s.max_peptidoforms:,} (spans {len(span_rows):,}, enumeration groups {len(groups):,}); "
+            f"{s.max_peptidoforms:,} (spans {len(span_rows):,}, enumeration groups {len(groups) + len(del_groups):,}"
+            + (f", deletions {len(del_rows):,}" if s.deletions is not None else "")
+            + "); "
             "narrow the variable modifications, lower max_variable or the missed cleavages, "
             "or raise max_peptidoforms"
         )
@@ -776,8 +871,12 @@ def build_search_space(
         return found
 
     edges: list[tuple[int, int]] = []  # (span index, peptide index)
+    del_edges: list[tuple[int, int]] = []  # (deletion row, peptide index)
     enumerated: dict[tuple[str, bool, bool], list] = {}
-    for (seq, pn, pc_, state), span_ids in groups.items():
+    for is_deletion, ((seq, pn, pc_, state), span_ids) in [
+        *((False, g) for g in groups.items()),
+        *((True, g) for g in del_groups.items()),
+    ]:
         base = enumerated.get((seq, pn, pc_))
         if base is None:
             base = enumerated[(seq, pn, pc_)] = enumerate_modforms(
@@ -800,7 +899,7 @@ def build_search_space(
             for iso in state:
                 mod_rows[(k, None, None, iso, "label", ",".join(state))] = None
             for si in span_ids:
-                edges.append((si, k))
+                (del_edges if is_deletion else edges).append((si, k))
 
     # ── precursors ───────────────────────────────────────────────────
     masses = peptide_masses(forms, vocab=vocab).numpy() if forms else np.empty(0)
@@ -820,22 +919,37 @@ def build_search_space(
             decoy_set_of[k] = min(decoy_set_of[k], p.decoy_set)
         else:
             from_target[k] = True
-    # A reversed protein's peptide that is a target's with I and L made equal
-    # has the target's masses and fragments: it is dropped, as a
-    # peptide-level decoy colliding with a target is.
+    # A deletion of a target span is a hypothesis beside the targets, not a
+    # decoy; one of a decoy protein's span is a decoy of its set.
+    from_deletion = np.zeros(len(forms), dtype=bool)
+    has_deletion = np.zeros(len(forms), dtype=bool)
+    for di, k in del_edges:
+        has_deletion[k] = True
+        p = proteins[span_rows[del_rows[di][0]][0]]
+        if p.is_decoy:
+            decoy_set_of[k] = min(decoy_set_of[k], p.decoy_set)
+        else:
+            from_deletion[k] = True
+    hypothesis = from_target | from_deletion
+    # A reversed protein's peptide that is a target's (or a target
+    # deletion's) with I and L made equal has its masses and fragments: it
+    # is dropped, as a peptide-level decoy colliding with a target is.
     target_il = {il_key(sp.sequence) for pi, sp in span_rows if not proteins[pi].is_decoy}
+    target_il |= {il_key(d) for si, _p, _r, d in del_rows if not proteins[span_rows[si][0]].is_decoy}
     collides = np.array(
-        [not from_target[k] and il_key(forms[k].sequence) in target_il for k in range(len(forms))], dtype=bool
+        [not hypothesis[k] and il_key(forms[k].sequence) in target_il for k in range(len(forms))], dtype=bool
     )
     keep_peptide = in_range.any(axis=1) & ~collides
 
     # ── peptide-level decoys ─────────────────────────────────────────
-    target_peptides = [k for k in range(len(forms)) if keep_peptide[k] and from_target[k]]
+    # Targets, then deletions (whose forms come after every span's): a
+    # deletion gets decoys of its own, from the same sets.
+    target_peptides = [k for k in range(len(forms)) if keep_peptide[k] and hypothesis[k]]
     decoy_peptides: list[tuple[Peptidoform, str, int, int, list[int]]] = []  # (form, key, target, set, order)
     peptide_sets = [ds for ds in s.decoys if ds.level == "peptide"]
     decoy_counts: list[dict[str, Any]] = []
     if peptide_sets:
-        taken = {il_key(sp.sequence) for _pi, sp in span_rows}
+        taken = {il_key(sp.sequence) for _pi, sp in span_rows} | {il_key(d) for _si, _p, _r, d in del_rows}
         made_keys: set[str] = set(keys)
         for ds in peptide_sets:
             out = peptide_decoys(
@@ -858,7 +972,7 @@ def build_search_space(
             )
     for ds in s.decoys:
         if ds.level == "protein":
-            in_set = (~from_target) & (decoy_set_of == ds.index) & in_range.any(axis=1)
+            in_set = (~hypothesis) & (decoy_set_of == ds.index) & in_range.any(axis=1)
             decoy_counts.append(
                 {"set": ds.index, "method": ds.method, "seed": ds.seed,
                  "made": int((in_set & keep_peptide).sum()), "dropped": int((in_set & collides).sum())}
@@ -897,8 +1011,10 @@ def build_search_space(
     # too (until 2026-11-10 they were counted with the targets, and a
     # reverse-protein space showed no decoys at all).
     target_kept = keep_peptide & from_target
-    protein_decoys = keep_peptide & ~from_target
+    deletion_kept = keep_peptide & from_deletion
+    protein_decoys = keep_peptide & ~hypothesis
     n_target_precursors = int(in_range[target_kept].sum())
+    n_deletion_precursors = int(in_range[deletion_kept].sum())
     n_decoy_precursors = int(in_range[protein_decoys].sum()) + sum(
         int(in_range[t].sum()) for _f, _k, t, _s, _o in decoy_peptides
     )
@@ -907,11 +1023,19 @@ def build_search_space(
     counts["decoy_peptidoforms"] = int(protein_decoys.sum()) + len(decoy_peptides)
     counts["decoy_precursors"] = n_decoy_precursors
     counts["decoy_sets"] = decoy_counts
-    total_precursors = n_target_precursors + n_decoy_precursors
+    if s.deletions is not None:
+        counts["deletion_peptidoforms"] = int(deletion_kept.sum())
+        counts["deletion_precursors"] = n_deletion_precursors
+        counts["decoy_deletion_peptidoforms"] = int((protein_decoys & has_deletion).sum()) + sum(
+            1 for _f, _k, t, _s, _o in decoy_peptides if from_deletion[t]
+        )
+    total_precursors = n_target_precursors + n_deletion_precursors + n_decoy_precursors
     if s.max_precursors is not None and total_precursors > s.max_precursors:
         raise SearchSpaceBudgetError(
             f"the search space would hold {total_precursors:,} precursors ({n_target_precursors:,} from "
-            f"{counts['peptidoforms']:,} target peptidoforms, {n_decoy_precursors:,} decoys), over the budget "
+            f"{counts['peptidoforms']:,} target peptidoforms, "
+            + (f"{n_deletion_precursors:,} from deletions, " if s.deletions is not None else "")
+            + f"{n_decoy_precursors:,} decoys), over the budget "
             f"of {s.max_precursors:,}; narrow it or raise max_precursors"
         )
     if count_only:
@@ -927,10 +1051,10 @@ def build_search_space(
     peptide_ids = content_ids(pep_keys).to_numpy()
     n_kept = kept.size
     target_id_of = {int(k): int(peptide_ids[new_index[k]]) for k in kept}
-    is_decoy = np.concatenate([~from_target[kept], np.ones(len(decoy_peptides), dtype=bool)])
+    is_decoy = np.concatenate([~hypothesis[kept], np.ones(len(decoy_peptides), dtype=bool)])
     decoy_of = [None] * n_kept + [target_id_of[t] for _f, _k, t, _s, _o in decoy_peptides]
     decoy_set = [
-        (None if from_target[k] else int(decoy_set_of[k])) for k in kept
+        (None if hypothesis[k] else int(decoy_set_of[k])) for k in kept
     ] + [ds for _f, _k, _t, ds, _o in decoy_peptides]
     peptides = pa.table(
         {
@@ -970,7 +1094,15 @@ def build_search_space(
 
     # spans that make a kept peptidoform, and their edges
     kept_edges = [(si, int(new_index[k])) for si, k in edges if keep_peptide[k]]
-    used_spans = sorted({si for si, _ in kept_edges})
+    # A kept deletion's rows, each naming its parent span. A hypothesis (a
+    # target deletion) keeps only its rows from target proteins: a decoy
+    # protein's deletion of the same sequence gives way to it, as decoys
+    # give way to targets.
+    kept_deletions: dict[tuple[int, int], None] = {}  # (deletion row, new peptide index)
+    for di, k in del_edges:
+        if keep_peptide[k] and not (hypothesis[k] and proteins[span_rows[del_rows[di][0]][0]].is_decoy):
+            kept_deletions[(di, int(new_index[k]))] = None
+    used_spans = sorted({si for si, _ in kept_edges} | {del_rows[di][0] for di, _ in kept_deletions})
     # Target (and protein-level decoy) spans, then the peptide-level decoys'
     # spans on their decoy proteins: (protein index, span, its sequence).
     span_list = [(span_rows[si][0], span_rows[si][1], span_rows[si][1].sequence) for si in used_spans]
@@ -1004,8 +1136,14 @@ def build_search_space(
             "peptide_id": pa.array(peptide_ids[e_pep] if e_prot else [], pa.int64()),
         }
     )
-    pairs = list(dict.fromkeys(zip(span_peptide.column("protein_id").to_pylist(),
-                                   span_peptide.column("peptide_id").to_pylist(), strict=True)))
+    peptide_deletions = _deletion_table(
+        kept_deletions, del_rows, span_rows, decoy_peptides, new_index, n_kept, protein_ids, peptide_ids
+    )
+    with_span = peptide_deletions.filter(pc.is_valid(peptide_deletions.column("protein_id")))
+    pairs = list(dict.fromkeys(zip(span_peptide.column("protein_id").to_pylist()
+                                   + with_span.column("protein_id").to_pylist(),
+                                   span_peptide.column("peptide_id").to_pylist()
+                                   + with_span.column("peptide_id").to_pylist(), strict=True)))
     protein_peptide = pa.table(
         {
             "protein_id": pa.array([a for a, _ in pairs], pa.int64()),
@@ -1075,7 +1213,57 @@ def build_search_space(
         peptide_spans=peptide_spans,
         span_peptide=span_peptide,
         peptide_modifications=peptide_modifications,
+        peptide_deletions=peptide_deletions,
     )
+
+
+def _deletion_table(
+    kept: Mapping[tuple[int, int], None],
+    del_rows: Sequence[tuple[int, int, int, str]],
+    span_rows: Sequence[tuple[int, Any]],
+    decoy_peptides: Sequence[tuple],
+    new_index: np.ndarray,
+    n_kept: int,
+    protein_ids: np.ndarray,
+    peptide_ids: np.ndarray,
+) -> pa.Table:
+    """``PEPTIDE_DELETION_TABLE``: a row per kept (deletion peptidoform,
+    parent span, run), then a row per (decoy made from a deletion, parent,
+    run) with no span, its deletion's records inherited (as its
+    modification rows are): its parent's coordinates are the decoy of the
+    parent's. Sorted by (protein, start, end, peptide, parent, position),
+    rows without a span last."""
+    rows: dict[tuple, None] = {}
+    parents_of: dict[int, dict[tuple[str, int, int], None]] = {}  # new peptide index → (parent, position, run)
+    for di, k in kept:
+        si, position, run, _dseq = del_rows[di]
+        pi, sp = span_rows[si]
+        rows[(int(peptide_ids[k]), int(protein_ids[pi]), sp.start, sp.end, sp.sequence, position, run)] = None
+        parents_of.setdefault(k, {})[(sp.sequence, position, run)] = None
+    for j, (_f, _key, t, _s, _o) in enumerate(decoy_peptides):
+        for parent, position, run in parents_of.get(int(new_index[t]), {}):
+            rows[(int(peptide_ids[n_kept + j]), None, None, None, parent, position, run)] = None
+    columns = list(zip(*rows, strict=True)) if rows else [[] for _ in range(7)]
+    pep, prot, start, end, parent, position, run = columns
+    table = pa.table(
+        {
+            "peptide_id": pa.array(pep, pa.int64()),
+            "protein_id": pa.array(prot, pa.int64()),
+            "start": pa.array(start, pa.int32()),
+            "end": pa.array(end, pa.int32()),
+            "parent_sequence": pa.array(parent, pa.string()),
+            "position": pa.array(position, pa.int32()),
+            "run_length": pa.array(run, pa.int16()),
+            "residue": pa.array([seq[i] for seq, i in zip(parent, position, strict=True)], pa.string()),
+        },
+        schema=PEPTIDE_DELETION_TABLE,
+    )
+    order = pc.sort_indices(
+        table,
+        sort_keys=[(c, "ascending") for c in ("protein_id", "start", "end", "peptide_id", "parent_sequence", "position")],
+        null_placement="at_end",
+    )
+    return table.take(order)
 
 
 def count_search_space(
