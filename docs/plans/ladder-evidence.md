@@ -1626,36 +1626,98 @@ joined to targets by `peptide_id`).
   - the best member of each of its two best identity families;
   - its best decoy.
 
-  It writes the counts of what it scored to `LADDER_SCAN_COUNT_TABLE`.
+  It writes the counts of what it scored to `LADDER_SCAN_COUNT_TABLE`, and the queries it scored to
+  `LADDER_SCORED_QUERY_TABLE` (C8).
 - **Order** is E descending, then precursor id (null last), target id and query, all ascending. The
   same key decides every rank, in every partition and layout.
 - **`merge_partials`** gives `LADDER_CANDIDATE_TABLE`: the global top K per scan with their rank, the
   identity margin and its competitor (query, target, precursor, E, charge, Δ neutral mass, decoy or
   not), the scan's best decoy and its candidate and decoy counts. The merge is exact, for the reasons
   §3.5 gives. A property test splits random candidates, ties included, into random partitions and
-  compares the merge with brute force, and the rank-21 case has a test of its own.
-- **Pass 2** (`localization=True`) rescores the top-K candidates' identity families with
-  `LadderScorer` and keeps rows only at the scans where they were candidates. It gives each candidate
-  its localization margin over the best member of its family with another localization family at
-  that scan, with reason `none eligible` where there is none. It also gives `leader_ions`, the
-  rank-1 candidates' per-ion rows. Its E equal pass 1's, since it is one scorer with one setup.
+  compares the merge (and `localize`, on pass-2 rows split again) with brute force. The rank-21 case
+  has a test of its own, with the runner-up behind K rows of the leader's family in its own partition.
+- **Pass 2** (`localization=True`) is a reducer of its own, `LadderLocalizer`. It rescores the members
+  of the top-K candidates' identity families on the pass-1 plan narrowed to them (`QueryPlan.take`, so
+  every query keeps its pass-1 number). Per requested (scan, identity family), it keeps the best member
+  of each of the two best localization families; `localize` gives each candidate its localization
+  margin over the best member of its family with another localization family at that scan (reason
+  `none eligible` where there is none). It writes ion rows for the rank-1 candidates alone
+  (`leader_ions`), in the order scan, query, channel. Its E equal pass 1's, since it is one scorer
+  with one setup, and `localize` refuses a candidate whose group pass 2 did not score or whose E it
+  scored otherwise.
 - **Decisions.**
   - C1. The identity margin is taken over targets and decoys alike. A decoy is a candidate like any
-    other, which is the target–decoy convention. The best decoy is reported apart, so a margin over
-    targets alone can be derived.
+    other, which is the target–decoy convention. The best decoy is reported apart. *Revised after
+    Codex's review of PR C (M5):* a margin over targets alone cannot be derived from what is kept.
+    When a decoy is the best other family, the best target of another family may be anywhere below
+    it, and two searches that differ only there give the same row. No targets-only statistic is
+    added; if one is wanted, the partitions must keep the best members of the two best *target*
+    families as well, which is the same merge argument.
   - C2. Multi-parent deletions (§3.7, M8) need nothing here. A deletion and each of its parents are
     different identity families whichever parent names the deletion's family, so every parent
     competes with it. The deletion table keeps every parent.
   - C3. No proposal gate (a losing candidate seeding none) is built. Proposals are §5's.
-  - C4. Partials are merged in memory per acquisition. They are bounded by scans × partitions × (K +
-    3) rows, and §6's bench will say whether a by-scan streaming merge is needed.
+  - C4. *Revised after Codex's review (H2).* The merge is a stream, not a table. Keeping is
+    associative, so pass 1's partials are kept part by part as the driver reads them (`_Running`:
+    pieces held until they pass 2^20 rows or twice what was kept, then kept together). Counts are
+    summed the same way. Pass 2's rows are kept to two localization families per (scan, family).
+    Nothing is read through `SweepResult.table`, whose cache would hold a whole output. What is held
+    is bounded by the result (scans × (K + 3) rows), never by the partitions.
   - C5. No floor: the reason "none scored above the floor" waits for a floor setting the PI chooses.
   - C6. Sparse MS1 brackets (§3.7) are untouched; competition inherits the scorer's purity handling.
+  - C7. **Pass 2 keeps pass 1's query numbers** (H1). It runs on `setup.plan.take(members)` with the
+    pass-1 setup, not a plan compiled again from the filtered targets, whose queries were numbered
+    0.. in the filtered table. That renumbering had made every localization competitor's query, and
+    the leaders' ion rows, name another peptide on a library-backed search. The tests check every
+    query the output names against the scoring sweep's numbering, on §2's real families.
+  - C8. **The partitions are proved disjoint** (M3). Pass 1 writes `LADDER_SCORED_QUERY_TABLE`, one
+    row per query each reduce call scored. `merge_partials` takes it as a required argument and
+    refuses a query named twice; the driver checks it against a bitmap of the plan. A sweep reduces
+    each query whole, in one call, so ownership by query is exact. A query that every partition
+    discarded could otherwise be counted twice unseen.
+  - C9. **Counts are joined by (acquisition, scan) and checked** (M4). Refused: counts of another
+    acquisition, a counted scan with no partial rows, a scan with partial rows and no count, and a scan
+    with more kept rows or decoys than it counted.
+  - C10. **Families are checked** (M7). Refused: a null identity or localization family, an identity
+    family holding targets and decoys, and a localization family in two identity families. §2's
+    `peptide_families` never makes these, but the table is a public input.
+  - C11. **A non-finite E or precursor m/z is refused** (M8), in pass 1's rows, the merge and
+    `localize`. Parameters with a zero σ were already refused by `LadderParameters` on this branch,
+    since PR A's fixes.
+  - C12. **Ties put a null precursor id after every value** through a flag of its own (L1), not an
+    `INT64_MAX` sentinel that a real id can equal. The tests' oracle writes the order out by itself.
+  - C13. **`pass` and `role`** (M9) are on `LADDER_PARTIAL_TABLE` and `LADDER_CANDIDATE_TABLE`, both
+    now v2. A candidate carries its search's pass and role (`compete_ladder(pass_=, role=)`, default
+    1, `search`). Pass 2's rows have role `localization` under the *same* pass. Before, they were
+    pass 2, but the package's `pass` is a search's pass (calibrant pass 1, main pass 2; the PI's rule
+    keeps them apart), and a localization rescoring is not one.
+  - C14. **Provenance** (M2). Both passes' stamps record the competition: K, a digest of the
+    competing targets' families, whether pass 2 ran and, for pass 2, pass 1's key. The candidates and
+    leader ions carry their pass's ladder stamps, the competition's record and a `core.stages` key
+    over it. `Competition.write(out)` writes both with those stamps. The sweep's own part files in its
+    work directory stay unstamped: they are intermediates, and the stamps need what the sweep read,
+    which is known only after it. The same holds for the scorer, whose `_write_parts` (PR B) stamps
+    what it writes out.
+  - C15. **Parity competes** (M6): `compete_ladder(parity_offset=)` is forwarded to both passes.
+  - C16. **The compiled m/z** (M1) is on every row of both passes, from the plan. A target with a
+    null or absent `precursor_mz` keeps its mass relations.
+  - C17. **One proton mass** (L4): `core.chem.elements.PROTON_MASS`.
+- **Measured** (`scripts/bench-ladder-compete.py --synthetic 200 --random 2000 --family-size 4`):
+  200 MS2 scans, with every target eligible at every scan, the worst case for the merge;
+  precursor-major, one worker.
+
+  | Mode | Wall | Peak RSS | Rows |
+  |---|---|---|---|
+  | Scoring alone | 7.9 s | 1.11 GB | 364,200 evidence rows |
+  | Pass 1 and merge | 7.6 s | 1.11 GB | 56,600 partial rows in 16 parts, 4,000 candidates |
+  | Both passes | 11.8 s | 1.14 GB | 14,266 localization rows; 2,495 ion rows, the leaders' alone |
+
+  Not measured: a real run (RF30's scorer bench took 732 s per mode).
 - **Not done.**
   - Rank-1 agreement with the prototype's `percand` on a real run needs protostar's output; the PI
     runs it.
-  - The pass-2 join is a Python set over (scan, family), which is fine for top-K counts. Pass 2
-    sweeps whole families at every scan, and the rows are then filtered.
+  - Pass 2 still sweeps whole families at every eligible scan; its reducer then keeps only the
+    requested groups. A sweep restricted to a set of scans would cut its reads.
 
 ## 4. The Counter's joint MS1+MS2 fit
 

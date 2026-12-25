@@ -13,6 +13,7 @@ __all__ = [
     "LADDER_PARAMETER_TABLE",
     "LADDER_PARTIAL_TABLE",
     "LADDER_SCAN_COUNT_TABLE",
+    "LADDER_SCORED_QUERY_TABLE",
     "LADDER_CANDIDATE_TABLE",
 ]
 
@@ -185,6 +186,10 @@ LADDER_PARTIAL_TABLE: pa.Schema = pa.schema(
         pa.field("precursor_mz", pa.float64(), nullable=False),
         pa.field("is_decoy", pa.bool_(), nullable=False),
         pa.field("decoy_set", pa.int16(), nullable=True),
+        # The search's pass and role (Codex's review of PR C, M9): pass 2's
+        # rows are role ``localization``.
+        pa.field("pass", pa.int8(), nullable=False),
+        pa.field("role", pa.string(), nullable=False),
         pa.field("identity_family", pa.int64(), nullable=False),
         pa.field("localization_family", pa.int64(), nullable=False),
         pa.field("evidence", pa.float64(), nullable=False),
@@ -192,7 +197,8 @@ LADDER_PARTIAL_TABLE: pa.Schema = pa.schema(
         pa.field("n_matched", pa.int32(), nullable=False),
         pa.field("header_match", pa.int8(), nullable=True),
     ],
-    metadata={b"schema_name": b"LadderPartialTable", b"schema_version": b"1"},
+    # v2: ``pass`` and ``role`` (Codex's review of PR C, M9).
+    metadata={b"schema_name": b"LadderPartialTable", b"schema_version": b"2"},
 )
 
 #: Each partition's count of the eligible candidates it scored at a scan;
@@ -205,6 +211,17 @@ LADDER_SCAN_COUNT_TABLE: pa.Schema = pa.schema(
         pa.field("n_decoys", pa.int64(), nullable=False),
     ],
     metadata={b"schema_name": b"LadderScanCountTable", b"schema_version": b"1"},
+)
+
+#: Each partition's scored queries, one row per query: the proof that the
+#: partitions are disjoint, without which their counts are not additive
+#: (Codex's review of PR C, M3).
+LADDER_SCORED_QUERY_TABLE: pa.Schema = pa.schema(
+    [
+        pa.field("acquisition_id", pa.int64(), nullable=False),
+        pa.field("query", pa.int64(), nullable=False),
+    ],
+    metadata={b"schema_name": b"LadderScoredQueryTable", b"schema_version": b"1"},
 )
 
 _COMPETITOR = [
@@ -244,7 +261,8 @@ LADDER_CANDIDATE_TABLE: pa.Schema = pa.schema(
         pa.field("best_decoy_target_id", pa.int64(), nullable=True),
         pa.field("best_decoy_evidence", pa.float64(), nullable=True),
     ],
-    metadata={b"schema_name": b"LadderCandidateTable", b"schema_version": b"1"},
+    # v2: ``pass`` and ``role`` from the partials (M9).
+    metadata={b"schema_name": b"LadderCandidateTable", b"schema_version": b"2"},
 )
 
 
@@ -253,4 +271,5 @@ register_schema("LadderIonTable", LADDER_ION_TABLE)
 register_schema("LadderParameterTable", LADDER_PARAMETER_TABLE)
 register_schema("LadderPartialTable", LADDER_PARTIAL_TABLE)
 register_schema("LadderScanCountTable", LADDER_SCAN_COUNT_TABLE)
+register_schema("LadderScoredQueryTable", LADDER_SCORED_QUERY_TABLE)
 register_schema("LadderCandidateTable", LADDER_CANDIDATE_TABLE)

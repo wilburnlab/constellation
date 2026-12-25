@@ -200,10 +200,12 @@ def _evidence_rows(batch, lc: LadderCells, ctx: LadderContext, acquisition_id: i
 
 
 def _ion_rows(batch, lc: LadderCells, ctx: LadderContext, acquisition_id: int, pass_: int, role: str, *,
-              candidates: bool) -> pa.Table:  # fmt: skip
+              candidates: bool, pairs: np.ndarray | None = None) -> pa.Table:  # fmt: skip
     """The selected row of every in-range cell, or (``candidates``) every
     candidate and every empty cell, unscored; each with its pair's identity
-    and covariates (M5)."""
+    and covariates (M5). ``pairs`` (a mask over ``lc``'s pairs) keeps the
+    rows of those pairs alone, before any row is made (competition's
+    leaders: Codex's review of PR C, H2)."""
     plan, scans = batch.plan, batch.scans
     window_ppm = ctx.window_ppm
     ch = plan.fragments
@@ -224,6 +226,11 @@ def _ion_rows(batch, lc: LadderCells, ctx: LadderContext, acquisition_id: int, p
         intensity, pct = lc.cell_intensity, lc.cell_percentile
         selected = np.ones(cell.size, bool)
         err, matched, shared, llr = lc.cell_error, lc.cell_matched, lc.cell_shared, lc.cell_llr
+    if pairs is not None:
+        sel = np.asarray(pairs, bool)[lc.cell_pair[cell]]
+        cell, point, x, mz_obs, intensity, pct, selected, err, matched, shared, llr = (
+            np.asarray(a)[sel] for a in (cell, point, x, mz_obs, intensity, pct, selected, err, matched, shared, llr)
+        )
     pair = lc.cell_pair[cell]
     q = lc.query[pair]
     chi = lc.cell_channel_index[cell]
