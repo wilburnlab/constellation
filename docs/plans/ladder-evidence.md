@@ -342,6 +342,111 @@ Supersedes GE-4's text in [`global-extraction.md`](global-extraction.md).
   label together with an isotopic substitution (SILAC), which the package refuses everywhere, is not
   a case here either.
 
+- **As built, revised after Codex's review (2026-12-25).** Codex's review of 766f510 found three
+  high, eight medium and three low findings and one inherited parser defect; each fixed below has a
+  test in `tests/test_massspec_fragment_envelope.py` (section "Codex's review of §1.3") that fails
+  on 766f510. Decisions for the PI, numbered; where one departs from the design above it says so.
+  1. **No envelope is NaN whatever it is computed beside (H1).** `joint_shares` on arrays of no
+     columns gave 0, so a precursor-major unit of unmodelled queries gave 0 where scan-major, beside
+     a modelled query, gave NaN. K = 0 now holds no modelled row (a modelled row has a width of at
+     least 1) and gives NaN in both forms, and the sweep sets J to NaN wherever the reason is not
+     `modelled`, independently of padding.
+  2. **A fragment isotope the window could not send is no evidence (H2; departs from design 2,
+     which let isotope channels count like any other under their ion's key).** Fragment isotope i
+     needs a precursor isotope k ≥ i that the window transmitted; three scans of PEPTIDEMK's eight
+     M+1 y ions passed the default gate in a window of M0 alone, where J of each is 0. The gate now
+     counts an isotope channel only where the window transmits (weight above 0) an isotope k ≥ i of
+     the query's modelled envelope (`sweep.evidence.possible_channels`, applied per window group in
+     the map); a query whose envelope is not modelled keeps every channel, nothing being known
+     against it. The criterion is the review's minimum, not J > 0: J is exactly 0 then, and
+     otherwise positive for every natural fragment. Matches, cells and claims are unchanged (the
+     raw matches stay for diagnostics), and with one fragment isotope nothing changes (M0 is always
+     possible in a window that made the query eligible). The map's call site is a few lines in
+     `sweep/engine.py`, which §1.5 also edits; the hunks do not overlap.
+  3. **Selenium and iron are not modelled, rather than modelled on a common reference (H3).**
+     `isotope_distributions`' bin 0 is every atom's lightest natural isotope, the ladder's M0 its
+     most abundant: they differ by six bins a selenium atom (⁷⁴Se against ⁸⁰Se), two an iron atom,
+     and so for 38 other elements (`core.chem.isotopes.reference_offsets`). A selenomethionine
+     peptide's M0 was given 0.0077 where it holds 0.43. A common reference needs negative isotope
+     offsets through the envelope, the channels and J, and is not built; instead such a peptide is
+     not modelled anywhere the binned envelope is read: `peptide.envelope.neutral_envelopes` gives
+     NaN shares (so its MS1 isotope channels have NaN abundance, "not modelled"), its isolation
+     envelope is M0 alone, not modelled (as a bare m/z's: eligible by M0 alone), and its fragments
+     have the new reason `isotope_reference` (appended to `REASONS`, so the earlier codes keep their
+     numbers). The one-at-a-time `peptide_envelope` / `neutral_envelope` and
+     `core.chem.isotopes.isotope_distribution` still put such a peptide's lightest bin at M0
+     (inherited, unchanged here).
+  4. **Fragment isotope channels sit at their bin's mean mass (M1; departs from design 2, which
+     placed them at m/z + i · 1.0033548378 / z_f).** At 20 ppm the ¹³C spacing missed real peaks:
+     PEPTIDEMK's y2 M+2 (C₁₁H₂₃N₃O₃S, mostly ³⁴S) lies at 280.15143 Th, the spacing put it at
+     280.16000, 31 ppm off, and `<13C>RK`'s b1 M+1 (¹⁵N, carbon being labelled) 33 ppm off. Channel i
+     is now at m/z + (i · Δ + δ_i) / z_f, δ_i being the bin's abundance-weighted mean mass less
+     the spacing, from the fragment's natural composition (`peptide.fragment_envelope.isotope_defects`
+     over `core.chem.isotopes.isotope_mass_defects`, a float64 power series P · Σ_e n_e Q_e / P_e,
+     equal to an atom-by-atom sum of isotopologues to 10⁻¹⁴ Da up to 3,800 atoms). An ion with no
+     model there (another series, a loss, an unknown composition, selenium, a peptide labelled on H
+     or O) keeps the spacing. The mean is where a bin is seen when its fine structure is not
+     resolved; at resolving powers that split it (³⁴S from ¹³C₂ at 280 Th needs about 26,000) it lies
+     between the peaks, nearer the abundant one, so a resolution-aware placement mode is left open.
+     MS1 isotope channels keep the spacing (the same approximation; for precursors at their larger
+     m/z it is a few ppm), a candidate follow-up.
+  5. **Compositions from residue units, each distinct distribution once (M3).** A peptide is cut
+     into units (each residue with its modifications, the first with the N-terminal ones, the last
+     with the C-terminal ones, under the peptide's labels), each distinct unit composed once,
+     unclamped, and a prefix is its units' cumulative sum less a water a bond: the same integers the
+     prefix peptide gave (tested on labelled, heavy, fixed and terminally modified peptides), with
+     no prefix peptidoform built. Fragment and complement rows are pooled and each distinct
+     composition at its computing width is distributed once (a b ion's fragment is the y ion's
+     complement; one ion recurs at every isotope, charge and query of its peptide), and the sweep
+     composes each distinct (peptide, series, bond, loss, width) once. The values are the same bits
+     (`isotope_distributions` rows are independent of their batch). On Codex's benchmark (distinct
+     human tryptic peptides of 8–24 residues at charges 2 and 3, five eligible scans a query, three
+     fragment isotopes, in 3,000-query calls): 3,000 queries with full ladders 12.7 → 1.8 s
+     (compositions 3.69 → 0.05 s, distributions 7.38 → 0.24 s, J 1.23 → 1.10 s), peak RSS 3.6 →
+     1.0 GB; 60,000 queries with the top 10 49.6 → 9.4 s. Placing the channels (decision 4) costs
+     the compile: 60,000 queries 4.3 → 6.0 s, with fragment isotopes only.
+  6. **A fixed mass alone is judged where it is placed, and refused where it applies (M5).**
+     `<[+57]@C>PEPTIDEK` (no C) is modelled, and an explicit modification on the C wins; on
+     PEPCIDEK the core composition (`peptide_compositions`, `natural_abundance_compositions`) now
+     refuses the applied fixed mass as it refuses an explicit one: it had added the mass and no
+     atoms, so the isolation envelope was the unmodified peptide's. The sweep's treatment of an
+     unknown composition is therefore one: such a plan is refused at compile, as `PEPC[+57]IDEK`
+     already was; the pure API reports `composition_unknown`.
+  7. **An impossible substitution is found residue by residue (M6).** ¹³C₆¹⁵N₂ on glycine names
+     more atoms than it has; the composition clamped the deficit to zero and took it from the
+     complement. Units are composed unclamped (`natural_abundance_compositions(clamp=False)`, new),
+     and a peptide with a negative unit is `composition_unknown`, also where its other residues
+     would hide the deficit in a prefix (`AAAG[Label:13C(6)]K`). For the precursor, `neutral_envelopes`
+     marks a negative unclamped whole as not modelled; a deficit hidden by other residues is not
+     looked for there (the precursor's total atoms are those stated).
+  8. **Plans hold their settings and channels to agree (M8, L2).** `QueryPlan` refuses fragment
+     channels that are not those of its `fragment_isotopes` (each ion's isotopes 0..n − 1 in order);
+     `from_tables` refuses a null fragment isotope in a plan that makes them, and targets whose
+     `target_id` or `modified_sequence` differ from the query table's, row by row; the KL scorer
+     reads the plan's channels as well as its settings. A plan format marker is declined: a reader
+     from before §1.3 ignores metadata it does not know, so no marker can stop it rewriting an
+     expanded plan with null isotopes; readers from now on check the channels against the settings.
+     §1.5's fix commit (27f82fb) adds a `QueryPlan.__post_init__` at the same place, so the two
+     conflict textually when the branches meet: the resolution is one `__post_init__` running both
+     checks.
+  9. **Strict counts, subsets and budgets (L1, L3, M2).** `fragment_isotopes` is checked by one rule
+     (`channels.check_fragment_isotopes`: an integer, not a bool or a float, 1 to 127) in the
+     constructor, `from_dict` (which made 2.5 into 2 and True into 1) and `with_fragment_isotopes`
+     (which took 129 and wrote isotope −128). `QueryBatch.fragment_envelope` and `transmission` take
+     `queries` only as a strictly ascending subset of the batch (−1 had given rows of query 0); this
+     also holds §1.5's `co_isolation`, which passes its `queries` to `transmission`. And
+     `fragment_envelope` requires a batch sized by its cells (`zero_fills`), as the dense view does.
+  10. **The signed formula parser (inherited).** `Formula:H-2` was read as one hydrogen added, so
+      `A[Formula:H-2]K` had six hydrogens on b1 where three are left; counts are now signed (ProForma
+      2.0 writes losses so), and a formula with anything else (an isotope in brackets, `[13C2]`) is
+      refused instead of being misread.
+  11. **Declined here: shadows over a fragment's own isotopes (M7).** With five or more fragment
+      isotopes, the M+4 channel's shadow at −4 lands on the ion's own M0 (counts [1, 1], background
+      100,000 for an isolated ion). The fix belongs in `sweep.shadows` (leave out shadow positions
+      that fall on the ion's own isotope channels at its charge, and count the usable positions for
+      the chance rate), which §1.5 rewrote in its fix commit; making it here would conflict with that
+      work, so it is left to §1.5 or a follow-up.
+
 ### 1.4 Point features
 
 - **Problem:** the sweep reduces a point to (m/z, intensity). The bundle holds more, and E needs more:

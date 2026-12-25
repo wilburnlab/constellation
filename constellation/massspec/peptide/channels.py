@@ -67,6 +67,7 @@ __all__ = [
     "isotope_channels",
     "fragment_channels",
     "with_fragment_isotopes",
+    "check_fragment_isotopes",
     "select_top",
     "concat_channels",
 ]
@@ -175,9 +176,7 @@ class ChannelSettings:
                 raise ValueError(f"{name} must be a finite m/z >= 0; got {value}")
         if not self.ion_types:
             raise ValueError("ion_types must name at least one ion series")
-        if isinstance(self.fragment_isotopes, bool) or int(self.fragment_isotopes) != self.fragment_isotopes \
-                or not 1 <= int(self.fragment_isotopes) <= 127:
-            raise ValueError(f"fragment_isotopes must be an integer from 1 to 127; got {self.fragment_isotopes!r}")
+        check_fragment_isotopes(self.fragment_isotopes)
 
     def offsets(self) -> tuple[int, ...]:
         if self.isotope_offsets is not None:
@@ -233,8 +232,9 @@ class ChannelSettings:
             # Absent from plans written before 2026-11-11: no such filter.
             min_fragment_mz=d.get("min_fragment_mz"),
             precursor_exclusion_th=d.get("precursor_exclusion_th"),
-            # Absent: 1 (written only when it is not).
-            fragment_isotopes=int(d.get("fragment_isotopes", 1)),
+            # Absent: 1 (written only when it is not). Checked as written, not
+            # coerced: int() made 2.5 into 2 and True into 1 (Codex's review).
+            fragment_isotopes=check_fragment_isotopes(d.get("fragment_isotopes", 1)),
         )
 
 
@@ -752,28 +752,53 @@ def fragment_channels(
         evidence_key=evidence,
         loss_ids=ladder.loss_ids,
     )
-    return with_fragment_isotopes(channels, int(settings.fragment_isotopes))
+    defects = None
+    if settings.fragment_isotopes > 1:
+        from constellation.massspec.peptide.fragment_envelope import isotope_defects
+
+        defects = isotope_defects(peptidoforms, peptide[row_query], ion_type, position, ladder.loss[take],
+                                  settings.fragment_isotopes, vocab=vocab)  # fmt: skip
+    return with_fragment_isotopes(channels, settings.fragment_isotopes, defects=defects)
 
 
-def with_fragment_isotopes(channels: Channels, n: int) -> Channels:
+def check_fragment_isotopes(n: Any) -> int:
+    """``n`` as a number of fragment isotopes: an integer (not a bool, not a
+    float, however whole) from 1 to 127, the int8 an isotope is stored as;
+    one rule for the settings, their JSON and :func:`with_fragment_isotopes`."""
+    if isinstance(n, (bool, np.bool_)) or not isinstance(n, (int, np.integer)) or not 1 <= int(n) <= 127:
+        raise ValueError(f"fragment_isotopes must be an integer from 1 to 127; got {n!r}")
+    return int(n)
+
+
+def with_fragment_isotopes(channels: Channels, n: int, *, defects: np.ndarray | None = None) -> Channels:
     """``channels`` (fragments, monoisotopic) with each followed by its
-    isotopes 1..n−1 (ladder-evidence §1.3): at m/z + i·``ISOTOPE_MASS_DIFF``
-    / z_f (the ¹³C − ¹²C spacing, 1.0033548378 Da, at which the MS1 isotope
-    channels are placed), ``isotope`` i, the same ion type, position,
+    isotopes 1..n−1 (ladder-evidence §1.3): at m/z + (i·``ISOTOPE_MASS_DIFF``
+    + ``defects[c, i]``) / z_f, where ``defects`` (``(channels.n, n)``, Da)
+    is where each isotope's bin sits off the ¹³C − ¹²C spacing
+    (``peptide.fragment_envelope.isotope_defects``, which
+    :func:`fragment_channels` gives; None: on the spacing, at which the MS1
+    isotope channels are placed), ``isotope`` i, the same ion type, position,
     charge, loss and ``evidence_key`` (one ion is one piece of evidence,
     whichever of its isotopes is seen), and abundance NaN (the joint
     fragment envelope, ``peptide.fragment_envelope``, is their model, not
-    the channel's abundance). ``n == 1`` gives ``channels`` itself."""
+    the channel's abundance). ``n == 1`` gives ``channels`` itself; ``n``
+    is checked as ``ChannelSettings.fragment_isotopes`` is (1 to 127: an
+    isotope is an int8, and 129 wrapped to -128)."""
+    n = check_fragment_isotopes(n)
     if n == 1:
         return channels
-    if n < 1:
-        raise ValueError(f"fragment isotopes must be >= 1; got {n}")
     if channels.kind != FRAGMENTS or (channels.isotope != 0).any():
         raise ValueError("fragment isotopes are added to monoisotopic fragment channels")
     src = np.repeat(np.arange(channels.n, dtype=np.int64), n)
     iso = np.tile(np.arange(n, dtype=np.int64), channels.n)
     z = channels.fragment_charge[src].astype(np.float64)
-    mz = channels.mz[src] + (iso * ISOTOPE_MASS_DIFF) / z
+    shift = iso * ISOTOPE_MASS_DIFF
+    if defects is not None:
+        defects = np.asarray(defects, np.float64)
+        if defects.shape != (channels.n, n) or not np.isfinite(defects).all():
+            raise ValueError(f"defects must be finite, one row of {n} per channel; got {defects.shape}")
+        shift = shift + defects[src, iso]
+    mz = channels.mz[src] + shift / z
     # The monoisotopic m/z kept as it was, bit for bit.
     mz = np.where(iso == 0, channels.mz[src], mz)
     abundance = np.where(iso == 0, channels.abundance[src], np.float32(np.nan)).astype(np.float32)

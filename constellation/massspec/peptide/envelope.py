@@ -42,6 +42,7 @@ from constellation.core.chem.isotopes import (
     isotope_distributions,
     isotope_envelope,
     isotope_envelope_exact,
+    reference_offsets,
 )
 from constellation.core.chem.modifications import UNIMOD, ModVocab
 from constellation.core.sequence.alphabets import requires_canonical
@@ -154,13 +155,23 @@ def neutral_envelopes(
     and the monoisotopic mass repeats, element column by element column,
     the compensated summation Python's ``sum`` makes of the single
     function's terms, so the bits agree. One envelope at a time cost about
-    1.4 ms a peptidoform, most of compiling a proteome's MS1 queries."""
+    1.4 ms a peptidoform, most of compiling a proteome's MS1 queries.
+
+    A row whose binned envelope cannot be put on this ladder
+    (:func:`unbinnable`: an element whose lightest isotope is not its
+    monoisotopic one, as selenium's and iron's are not, or an isotopic
+    substitution naming atoms the peptide lacks) has NaN shares, not
+    modelled; until Codex's review of ladder-evidence §1.3 a
+    selenomethionine peptide's M0 was given the share of its ⁷⁴Se bin,
+    0.0077 where it holds 0.43."""
     n = len(peptidoforms)
     if n == 0:
         return np.zeros((0, n_peaks)), np.zeros((0, n_peaks))
     # Labelled atoms and a modification's heavy atoms are one isotope each:
     # no variance, only mass.
-    counts = natural_abundance_compositions(peptidoforms, vocab=vocab).numpy().astype(np.int64)
+    natural = natural_abundance_compositions(peptidoforms, vocab=vocab, clamp=False).numpy().astype(np.int64)
+    unknown = unbinnable(natural)
+    counts = np.maximum(natural, 0)
     element_mono = np.array([ELEMENTS[s].monoisotopic_mass for s in ELEMENT_SYMBOLS], dtype=np.float64)
     # sum(n * m for each element present) as Python 3.12 sums floats
     # (Neumaier's compensated summation), element by element in
@@ -180,7 +191,27 @@ def neutral_envelopes(
     skeleton = (torch.from_numpy(counts.astype(np.float64)) * ELEMENTS.mass_tensor).sum(dim=-1).numpy()
     offset = peptide_masses(peptidoforms, vocab=vocab).numpy() - skeleton
     masses = np.where((offset != 0.0)[:, None], masses + offset[:, None], masses)
-    return masses, isotope_distributions(counts, n_peaks)
+    shares = isotope_distributions(counts, n_peaks)
+    shares[unknown] = np.nan
+    return masses, shares
 
 
-__all__ = ["peptide_envelope", "neutral_envelope", "neutral_envelopes", "envelope_mz", "EnvelopeMode"]
+def unbinnable(natural: np.ndarray) -> np.ndarray:
+    """Whether each composition's binned envelope cannot be put on the
+    ¹³C-spacing ladder from its monoisotopic mass: ``natural`` is ``(N,
+    E)`` natural-abundance atom counts as
+    ``natural_abundance_compositions(..., clamp=False)`` gives them. True
+    where a count is negative (an isotopic substitution naming more atoms
+    than there are, which the composition would clamp: its atoms are not
+    known) or where M+0 of the binned distribution is not the
+    monoisotopic isotopologue (``core.chem.isotopes.reference_offsets``:
+    selenium, iron and 38 other elements, whose lightest natural isotope
+    is not their most abundant). Both were silently wrong until Codex's
+    review of ladder-evidence §1.3; a common reference with negative
+    offsets would model the second, and is not built."""
+    natural = np.asarray(natural, np.int64)
+    negative = (natural < 0).any(axis=1)
+    return negative | (reference_offsets(np.maximum(natural, 0)) != 0)
+
+
+__all__ = ["peptide_envelope", "neutral_envelope", "neutral_envelopes", "unbinnable", "envelope_mz", "EnvelopeMode"]

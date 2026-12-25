@@ -21,6 +21,14 @@ m/z nearly half the time, so two of twenty fragment channels match by
 chance in most scans. That is what ``top_peaks`` and ``min_consecutive``
 are for; how they should be set is measured, not assumed.
 
+A fragment's isotope channel (``ChannelSettings.fragment_isotopes``)
+counts under its ion's evidence key, and only where it can be there
+(:func:`possible_channels`): fragment isotope i needs a precursor isotope
+k ≥ i that the scan's window transmitted, so in a window that passed M0
+alone an M+1 fragment is no evidence (Codex's review of ladder-evidence
+§1.3: eight M+1 y ions passed the gate on a window of M0 alone, where the
+fragment envelope gives them a joint share of 0). Its matches stay matches.
+
 The gate is defined on peaks, centroids, which is why it says peaks where
 the rest of the sweep says points: its evidence is a scan's most intense
 peaks. On profile points it would take the tops of a few profile peaks
@@ -38,7 +46,7 @@ from constellation.massspec.sweep.queries import Channels
 from constellation.massspec.sweep.rules import AllWithin
 from constellation.massspec.sweep.schedule import ragged_arange
 
-__all__ = ["EvidenceGate", "Evidence", "count_evidence", "decide"]
+__all__ = ["EvidenceGate", "Evidence", "count_evidence", "decide", "possible_channels"]
 
 
 @dataclass(frozen=True)
@@ -123,6 +131,35 @@ def _evidence_peaks(offsets: np.ndarray, rows: np.ndarray, intensity: np.ndarray
     keep = rank < top
     kept = flat[keep]
     return kept, np.r_[0, np.cumsum(np.bincount(row_of[keep], minlength=rows.size))].astype(np.int64)
+
+
+def possible_channels(plan, channels: Channels, channel_at: np.ndarray, channel_query: np.ndarray,
+                      lower: float, upper: float) -> np.ndarray:  # fmt: skip
+    """Which of a window group's fragment channels (``channel_at``, of
+    queries ``channel_query``) can be evidence in its window (``lower`` /
+    ``upper``, the bounds every scan of the group shares; NaN for none): a
+    monoisotopic channel always; fragment isotope i where the window
+    transmits (weight above 0) an isotope k ≥ i of the query's precursor
+    envelope, or where that envelope is not modelled (``plan.
+    isolation_envelope.modelled``: nothing is known against it)."""
+    from constellation.massspec.sweep.isolation import transmission
+
+    iso = channels.isotope[channel_at].astype(np.int64)
+    ok = iso <= 0
+    if ok.all():
+        return ok
+    env = plan.isolation_envelope
+    qs = np.unique(channel_query[~ok])
+    weight, offsets, _ = transmission(env, plan.isolation, qs, np.full(qs.size, lower), np.full(qs.size, upper))
+    k = np.diff(offsets)
+    index = ragged_arange(np.zeros(qs.size, np.int64), k)
+    # The highest isotope each query's window transmits (-1 for none).
+    reach = np.full(qs.size, -1, np.int64)
+    sent = weight > 0
+    np.maximum.at(reach, np.repeat(np.arange(qs.size), k)[sent], index[sent])
+    at = np.searchsorted(qs, channel_query[~ok])
+    ok[~ok] = ~env.modelled[channel_query[~ok]] | (iso[~ok] <= reach[at])
+    return ok
 
 
 def count_evidence(

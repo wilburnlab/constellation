@@ -112,11 +112,15 @@ def _gather_slot(t: torch.Tensor, at: torch.Tensor) -> torch.Tensor:
     return torch.gather(t, 1, view)
 
 
-def _refuse_fragment_isotopes(channels) -> None:
+def _refuse_fragment_isotopes(channels, fragments=None) -> None:
     """Scorer v1 models the monoisotopic ladder: its library shares are
     the monoisotopic ions', and :data:`CANDIDATE_FRAGMENT_TABLE` has no
     isotope column, so an ion's M+1 row could not be told from its M0 row
-    (ladder-evidence §1.3)."""
+    (ladder-evidence §1.3). ``fragments``, the plan's channels, are read
+    too, not only the settings (Codex's review)."""
+    if fragments is not None and fragments.n and (fragments.isotope != 0).any():
+        raise ValueError("the KL scorer models monoisotopic fragment channels only (its fragment table has no "
+                         "isotope column); the plan's fragment channels name isotopes above 0")  # fmt: skip
     if int(getattr(channels, "fragment_isotopes", 1)) > 1:
         raise ValueError(
             "the KL scorer models monoisotopic fragment channels only (its fragment table has no isotope "
@@ -141,7 +145,7 @@ class KlScorer:
     zero_fills: ClassVar[bool] = True
 
     def reduce(self, batch) -> dict[str, pa.Table]:
-        _refuse_fragment_isotopes(batch.plan.settings)
+        _refuse_fragment_isotopes(batch.plan.settings, batch.plan.fragments)
         candidates, fragments = [], []
         for chunk in batch.dense_chunks(self.settings.max_cells, levels=[self.level]):
             d = batch.dense(self.level, queries=chunk, dtype=torch.float64)

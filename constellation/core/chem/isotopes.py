@@ -423,7 +423,129 @@ def isotope_distributions(counts: np.ndarray, n_peaks: int) -> np.ndarray:
     return out
 
 
+@functools.lru_cache(maxsize=None)
+def _reference_offsets() -> np.ndarray:
+    """Per element (``ELEMENT_SYMBOLS`` order), the mass-number offset of
+    its monoisotopic isotope (``Element.monoisotopic_mass``, the most
+    abundant) above its lightest natural one, which is bin 0 of its
+    abundance polynomial (``_binned_abundances``)."""
+    out = np.zeros(len(ELEMENT_SYMBOLS), dtype=np.int64)
+    for e, symbol in enumerate(ELEMENT_SYMBOLS):
+        element = ELEMENTS[symbol]
+        natural = [i for i in element.isotopes if i.abundance > 0]
+        if not natural:
+            continue
+        mono = min(natural, key=lambda i: abs(i.exact_mass - element.monoisotopic_mass))
+        out[e] = mono.mass_number - min(i.mass_number for i in natural)
+    out.setflags(write=False)
+    return out
+
+
+def reference_offsets(counts: np.ndarray) -> np.ndarray:
+    """Per composition (``(N, E)`` counts in ``ELEMENT_SYMBOLS`` order),
+    how many bins M+0 of the binned distribution (every atom its element's
+    lightest natural isotope) lies below the monoisotopic mass (every atom
+    its element's most abundant isotope, ``Element.monoisotopic_mass``):
+    0 for an organic molecule of C, H, N, O, P and S, 6 per selenium atom
+    (⁷⁴Se against ⁸⁰Se), 2 per iron atom (⁵⁴Fe against ⁵⁶Fe). Where it is
+    not 0, bin k of :func:`isotope_distributions` is not the isotope at
+    ``monoisotopic + k · ISOTOPE_MASS_DIFF`` (the ¹³C-spacing ladder), and
+    a consumer pairing the two puts probabilities at the wrong masses
+    (Codex's review of ladder-evidence §1.3: a selenomethionine peptide's
+    M0 given 0.0077 where it holds 0.43)."""
+    counts = np.asarray(counts, dtype=np.int64)
+    if counts.ndim != 2 or counts.shape[1] != len(ELEMENT_SYMBOLS):
+        raise ValueError(f"counts must be (N, {len(ELEMENT_SYMBOLS)}); got {counts.shape}")
+    return counts @ _reference_offsets()
+
+
+@functools.lru_cache(maxsize=None)
+def _moment_series(n_terms: int) -> tuple[np.ndarray, np.ndarray]:
+    """Per element (rows in ``ELEMENT_SYMBOLS`` order), the first
+    ``n_terms`` coefficients of log P_e(x) and of Q_e(x) / P_e(x), in
+    float64 from the exact abundances: P_e is the element's normalized
+    abundance polynomial (bin 0 its lightest natural isotope) and
+    Q_e(x) = Σ_j p_j·d_j·x^j weighs each isotope by its defect d_j, its
+    exact mass less the lightest's and less j·``ISOTOPE_MASS_DIFF``. NaN
+    rows for an element whose lightest natural isotope is not its
+    monoisotopic one (``reference_offsets``)."""
+    logs = np.zeros((len(ELEMENT_SYMBOLS), n_terms), dtype=np.float64)
+    ratios = np.zeros((len(ELEMENT_SYMBOLS), n_terms), dtype=np.float64)
+    offsets = _reference_offsets()
+    for e, symbol in enumerate(ELEMENT_SYMBOLS):
+        natural = [i for i in ELEMENTS[symbol].isotopes if i.abundance > 0]
+        if len(natural) < 2:
+            continue
+        if offsets[e]:
+            logs[e] = ratios[e] = np.nan
+            continue
+        base = min(natural, key=lambda i: i.mass_number)
+        size = max(max(i.mass_number for i in natural) - base.mass_number + 1, n_terms)
+        p_e = np.zeros(size)
+        q_e = np.zeros(size)
+        for i in natural:
+            j = i.mass_number - base.mass_number
+            p_e[j] = i.abundance
+            q_e[j] = i.abundance * (i.exact_mass - base.exact_mass - j * ISOTOPE_MASS_DIFF)
+        total = p_e.sum()
+        p_e, q_e = p_e / total, q_e / total
+        # Q/P by long division, log P from (log P)' = P'/P.
+        ratio = np.zeros(n_terms)
+        log = np.zeros(n_terms)
+        log[0] = np.log(p_e[0])
+        for i in range(n_terms):
+            ratio[i] = (q_e[i] - sum(p_e[j] * ratio[i - j] for j in range(1, i + 1))) / p_e[0]
+        for i in range(1, n_terms):
+            # i·L_i = i·p_i/p_0 − Σ_{k=1}^{i−1} k·L_k·p_{i−k}/p_0
+            log[i] = (i * p_e[i] - sum(k * log[k] * p_e[i - k] for k in range(1, i))) / (i * p_e[0])
+        logs[e], ratios[e] = log, ratio
+    logs.setflags(write=False)
+    ratios.setflags(write=False)
+    return logs, ratios
+
+
+def isotope_mass_defects(counts: np.ndarray, n_peaks: int) -> np.ndarray:
+    """Per composition, each binned isotope's abundance-weighted mean mass
+    less ``monoisotopic + k · ISOTOPE_MASS_DIFF``: an ``(N, n_peaks)``
+    float64 array in Da, 0 at M+0, where the bin's isotopologues actually
+    sit against the ¹³C-spacing ladder (a peak unresolved within the bin is
+    seen at this mean). For PEPTIDEMK's y2 ion (C₁₁H₂₃N₃O₃S) M+2 is
+    −0.0086 Da off the ladder, mostly ³⁴S: 31 ppm at 280 Th.
+
+    The bin's first mass moment is the coefficient of x^k in P(x) · S(x),
+    S = Σ_e n_e·Q_e/P_e (Q_e weighing each isotope of element e by its
+    defect), and P = exp(Σ_e n_e·log P_e), all as power series truncated
+    at ``n_peaks`` terms in float64 from the exact abundances: the moment
+    of a far bin is a difference of much larger terms, so P is not taken
+    from :func:`isotope_distributions`, whose float32 abundances moved a
+    bin of 10⁻¹⁰ by 10⁻⁶ Da. NaN where :func:`reference_offsets` is not 0
+    (bin 0 is not the monoisotopic isotopologue), and 0 in a bin holding
+    nothing (no isotopologue reaches it)."""
+    counts = np.asarray(counts, dtype=np.int64)
+    n = counts.shape[0]
+    logs, ratios = _moment_series(n_peaks)
+    c = counts.astype(np.float64)
+    b = c @ np.nan_to_num(logs)
+    s = c @ np.nan_to_num(ratios)
+    # exp of the series, its constant term taken out (it cancels): a_0 = 1,
+    # i·a_i = Σ_{k=1}^{i} k·b_k·a_{i−k}.
+    a = np.zeros((n, n_peaks))
+    a[:, 0] = 1.0
+    for i in range(1, n_peaks):
+        a[:, i] = sum(k * b[:, k] * a[:, i - k] for k in range(1, i + 1)) / i
+    moment = np.zeros((n, n_peaks))
+    for k in range(n_peaks):
+        moment[:, k] = (a[:, : k + 1] * s[:, k::-1]).sum(axis=1)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        out = np.where(a > 0, moment / np.where(a > 0, a, 1.0), 0.0)
+    out[:, 0] = 0.0
+    out[reference_offsets(counts) != 0] = np.nan
+    return out
+
+
 __all__ = [
+    "isotope_mass_defects",
+    "reference_offsets",
     "isotope_distributions",
     "isotope_distribution",
     "isotope_envelope",

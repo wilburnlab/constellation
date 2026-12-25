@@ -50,7 +50,7 @@ from constellation.massspec.bundle import (
     scan_range_shards,
 )
 from constellation.massspec.sweep.claims import Claims, claims_table, find_claims
-from constellation.massspec.sweep.evidence import Evidence, EvidenceGate, count_evidence, decide
+from constellation.massspec.sweep.evidence import Evidence, EvidenceGate, count_evidence, decide, possible_channels
 from constellation.massspec.sweep.kernel import match_group
 from constellation.massspec.sweep.queries import FRAGMENTS, QueryPlan
 from constellation.massspec.sweep.reduce import (
@@ -833,9 +833,17 @@ def _map_block_parts(block: _Block, plan: QueryPlan, settings: SweepSettings, *,
                                           channel_at[a.channel[sel]] - channels.offsets[query], a.mz[sel],
                                           a.intensity[sel]))  # fmt: skip
             if gate is not None and (level > 1 or gate.min_isotopes is not None):
+                ev_at, ev_query = channel_at, channel_query
+                if level > 1:
+                    # A fragment isotope its window could not have sent is no
+                    # evidence (``evidence.possible_channels``; Codex's review of §1.3).
+                    can = possible_channels(plan, channels, channel_at, channel_query, block.lower[g.rows[0]],
+                                            block.upper[g.rows[0]])  # fmt: skip
+                    if not can.all():
+                        ev_at, ev_query = channel_at[can], channel_query[can]
                 evidence_out.append(
                     count_evidence(block.mz, block.intensity, block.offsets, g.rows, block.scan, channels,
-                                   channel_at, channel_query, eligible, tolerance, unit, gate.top_peaks,
+                                   ev_at, ev_query, eligible, tolerance, unit, gate.top_peaks,
                                    by_charge=level == 1)  # fmt: skip
                 )
             yield _MapOut(Matches.concat(matches_out), Evidence.concat(evidence_out), Claims.concat(claims),

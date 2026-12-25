@@ -109,6 +109,9 @@ class QueryPlan:
     ms1_rt_lo: np.ndarray | None = None
     ms1_rt_hi: np.ndarray | None = None
 
+    def __post_init__(self) -> None:
+        _check_fragment_isotope_channels(self.fragments, self.settings)
+
     @property
     def n_queries(self) -> int:
         return int(self.rt_lo.size)
@@ -295,6 +298,7 @@ class QueryPlan:
             if targets.num_rows != n:
                 raise ValueError(f"{targets.num_rows} targets for a plan of {n} queries")
             targets = cast_to_schema(targets, XIC_TARGET_TABLE)
+            _check_targets(targets, queries)
         else:
             targets = cast_to_schema(
                 pa.table(
@@ -330,6 +334,14 @@ class QueryPlan:
         def of(kind: int, ids: tuple[str, ...]) -> Channels:
             return _channels_from_table(kind, channels.filter(pa.array(kinds == kind)), n, ids)
 
+        if settings.fragment_isotopes > 1:
+            # Each fragment's isotope is written in a plan that makes them: a
+            # null read as 0 made M+1 and M+2 into M0 (Codex's review of §1.3).
+            iso = channels.column("isotope").filter(pa.array(kinds == FRAGMENTS))
+            if iso.null_count:
+                raise ValueError(f"{iso.null_count} fragment channels without an isotope in a plan with "
+                                 f"fragment_isotopes={settings.fragment_isotopes}")  # fmt: skip
+
         return cls(
             targets=targets,
             levels=levels,
@@ -352,6 +364,27 @@ class QueryPlan:
         )
 
 
+def _check_fragment_isotope_channels(fragments: Channels | None, settings: ChannelSettings) -> None:
+    """Refuse fragment channels that are not what ``settings`` makes:
+    with ``fragment_isotopes`` n, each ion's isotopes 0..n−1 in order (n = 1:
+    every isotope 0). The settings say whether a fragment's isotope is
+    written and whether a scorer of monoisotopic ions may read the plan, so
+    channels made otherwise (``with_fragment_isotopes`` put into a plan by
+    ``replace``) were written as M0 three times and read back as such
+    (Codex's review of ladder-evidence §1.3)."""
+    if fragments is None or fragments.n == 0:
+        return
+    n = int(settings.fragment_isotopes)
+    iso = fragments.isotope
+    if n == 1:
+        bad = bool((iso != 0).any())
+    else:
+        bad = bool((fragments.counts() % n).any()) or not bool((iso.reshape(-1, n) == np.arange(n, dtype=iso.dtype)).all())
+    if bad:
+        raise ValueError(f"the plan's fragment channels are not those of fragment_isotopes={n} (each ion's "
+                         f"isotopes 0..{n - 1} in order): its settings and channels disagree")  # fmt: skip
+
+
 def _check_envelope(envelope: IsolationEnvelope, precursor_mz: np.ndarray) -> None:
     """Refuse an envelope that is not the plan's: one per query, isotopes
     exactly for the queries with a precursor m/z, and M0 at it."""
@@ -363,6 +396,25 @@ def _check_envelope(envelope: IsolationEnvelope, precursor_mz: np.ndarray) -> No
         envelope.mz[envelope.offsets[:-1][has]], precursor_mz[has]
     ):
         raise ValueError("the isolation envelope does not belong to this plan (its M0 is not the precursor m/z)")
+
+
+def _check_targets(targets: pa.Table, queries: pa.Table) -> None:
+    """Refuse targets that are not the query table's, row by row: the same
+    ``target_id`` and ``modified_sequence``. A reducer reads the sequence
+    from the targets and the envelope is computed from the query table, so
+    a same-length table of other peptides gave a conditional share of 1.33
+    (Codex's review of ladder-evidence §1.3)."""
+    for name in ("target_id", "modified_sequence"):
+        a, b = targets.column(name), queries.column(name)
+        if a.type != b.type:
+            b = b.cast(a.type)
+        same = pc.fill_null(pc.equal(a, b), False)
+        both_null = pc.and_(a.is_null(), b.is_null())
+        bad = pc.invert(pc.or_(same, both_null))
+        if pc.any(bad).as_py():
+            row = int(np.flatnonzero(bad.to_numpy(zero_copy_only=False))[0])
+            raise ValueError(f"the targets are not the plan's: row {row}'s {name} is {a[row].as_py()!r} in the "
+                             f"targets and {b[row].as_py()!r} in the query table")  # fmt: skip
 
 
 def _peptides(modseq: pa.ChunkedArray | pa.Array) -> tuple[np.ndarray, list[str], np.ndarray]:

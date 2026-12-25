@@ -287,8 +287,10 @@ def isolation_envelopes(
     its binned envelope (``peptide.envelope.neutral_envelopes``, each
     isotope's share of the whole) placed at ``precursor_mz + (M_k - M_0) /
     z``, the plan's precursor m/z as M0 whatever gave it; M0 alone (share
-    1, not modelled) for one with a precursor m/z but no peptide or charge;
-    nothing for one without a precursor m/z. With ``isolation.envelope ==
+    1, not modelled) for one with a precursor m/z but no peptide or charge,
+    or whose binned envelope is not known (``neutral_envelopes``' NaN rows:
+    an element such as selenium whose lightest isotope is not its
+    monoisotopic one); nothing for one without a precursor m/z. With ``isolation.envelope ==
     "monoisotopic"``, M0 alone for every query with a precursor m/z."""
     from constellation.massspec.peptide.envelope import neutral_envelopes
 
@@ -306,6 +308,14 @@ def isolation_envelopes(
     keep = np.zeros(used.size, np.int64)
     if used.size:
         masses, shares = neutral_envelopes([peptidoforms[p] for p in used.tolist()], n_peaks=ENVELOPE_WIDTH)
+        # A peptide whose binned envelope is not known (``neutral_envelopes``'
+        # NaN: selenium, iron, an impossible substitution) has M0 alone, not
+        # modelled, as a bare m/z has.
+        known = ~np.isnan(shares).any(axis=1)
+        if not known.all():
+            modelled &= np.isin(peptide, used[known])
+            shares = np.where(known[:, None], shares, 0.0)
+            shares[~known, 0] = 1.0
         width = ENVELOPE_WIDTH
         while True:
             reached = np.cumsum(shares, axis=1) >= 1.0 - isolation.tail

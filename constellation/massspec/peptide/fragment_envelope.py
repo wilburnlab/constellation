@@ -29,8 +29,12 @@ Three things are kept apart, never folded into J:
   consumer's.
 
 Modelled are the b and y ions without a neutral loss (losses are out of
-scope, as for E). Pure: nothing here imports the sweep, which reaches it
-through ``QueryBatch.fragment_envelope``.
+scope, as for E), of a peptide whose atoms are known and whose binned
+distribution starts at its monoisotopic mass: not one with selenium or iron
+(``core.chem.isotopes.reference_offsets``), whose bin 0 is the lightest
+isotopologue, six bins under the ladder's M0 for each selenium atom.
+Pure: nothing here imports the sweep, which reaches it through
+``QueryBatch.fragment_envelope``.
 """
 
 from __future__ import annotations
@@ -41,7 +45,7 @@ from dataclasses import dataclass, replace
 import numpy as np
 
 from constellation.core.chem.elements import ELEMENTS
-from constellation.core.chem.isotopes import isotope_distributions
+from constellation.core.chem.isotopes import isotope_distributions, isotope_mass_defects, reference_offsets
 from constellation.core.chem.modifications import UNIMOD, ModVocab
 from constellation.core.sequence.proforma import Peptidoform, TaggedMod, parse_isotope_label
 from constellation.core.sequence.protein import natural_abundance_compositions
@@ -50,16 +54,24 @@ from constellation.massspec.peptide.ions import IonType, _validate_linear_peptid
 __all__ = [
     "REASONS",
     "MODELLED",
+    "COMPOSITION_UNKNOWN",
+    "ISOTOPE_REFERENCE",
+    "NO_ENVELOPE",
     "FragmentCompositions",
     "FragmentEnvelopes",
     "fragment_compositions",
     "fragment_envelopes",
     "joint_shares",
+    "isotope_defects",
 ]
 
 #: Why an ion has no model, as a code into this tuple (0: it has one).
-REASONS = ("modelled", "no_peptide", "ion_type", "neutral_loss", "composition_unknown", "no_envelope")
-MODELLED, NO_PEPTIDE, ION_TYPE, NEUTRAL_LOSS, COMPOSITION_UNKNOWN, NO_ENVELOPE = range(len(REASONS))
+#: ``isotope_reference``: the peptide holds an element whose lightest
+#: natural isotope is not its monoisotopic one (selenium, iron), so the
+#: binned distribution does not start at the ladder's M0 (Codex's review).
+REASONS = ("modelled", "no_peptide", "ion_type", "neutral_loss", "composition_unknown", "no_envelope",
+           "isotope_reference")  # fmt: skip
+MODELLED, NO_PEPTIDE, ION_TYPE, NEUTRAL_LOSS, COMPOSITION_UNKNOWN, NO_ENVELOPE, ISOTOPE_REFERENCE = range(len(REASONS))
 
 #: The width every row's distribution is computed at (doubled for a row
 #: that needs more): fixed, never the batch's widest, because
@@ -97,10 +109,12 @@ class FragmentEnvelopes:
     """Per ion, ``(n, K)`` float64: ``fragment`` P_F and ``complement``
     P_C, each isotope's share of the whole distribution, zero past the
     ion's ``width`` and NaN in a row not modelled; K is the widest
-    ``width``. ``extent`` is how many of the fragment's isotopes reach a
-    cumulative 1 − tail (at most ``width``), ``truncated`` the share of
-    P_F beyond them; ``reason`` as :class:`FragmentCompositions`', or
-    ``no_envelope`` where the width is below 1."""
+    ``width`` (of every row, modelled or not: an ion's columns are its
+    width's whatever else is asked). ``extent`` is how many of the
+    fragment's isotopes reach a cumulative 1 − tail (at most ``width``),
+    ``truncated`` the share of P_F beyond them; ``reason`` as
+    :class:`FragmentCompositions`', or ``no_envelope`` where the width is
+    below 1."""
 
     fragment: np.ndarray
     complement: np.ndarray
@@ -140,22 +154,15 @@ def _placed(pf: Peptidoform) -> Peptidoform:
     return replace(pf, residue_mods=residue, n_term_mods=tuple(n_term), c_term_mods=tuple(c_term), fixed_mods=())
 
 
-def _prefix(pf: Peptidoform, position: int) -> Peptidoform:
-    """Residues 0..position of ``pf`` (placed) as a peptide: their
-    modifications, the N-terminal ones and the same global labels."""
-    return Peptidoform(
-        sequence=pf.sequence[: position + 1],
-        residue_mods={i: m for i, m in pf.residue_mods.items() if i <= position},
-        n_term_mods=pf.n_term_mods,
-        global_isotopes=pf.global_isotopes,
-    )
-
-
 def _bare_mass(pf: Peptidoform) -> bool:
-    """Whether a modification of ``pf`` is a mass alone, whose atoms are
-    not known (``peptide_composition`` refuses it)."""
+    """Whether a modification of ``pf`` (placed: its fixed ones where they
+    apply) is a mass alone, whose atoms are not known
+    (``peptide_composition`` refuses it). Until Codex's review a fixed mass
+    was judged before it was placed, so ``<[+57]@C>PEPTIDEK``, with no C
+    for it to apply to, was not modelled."""
+    if pf.fixed_mods:
+        raise ValueError("_bare_mass reads a placed peptidoform")
     refs = [t.mod for t in (*pf.n_term_mods, *pf.c_term_mods, *(t for v in pf.residue_mods.values() for t in v))]
-    refs += [m for m, _ in pf.fixed_mods]
     return any(
         m is not None and m.mass_delta is not None and m.accession is None and m.name is None
         and m.formula is None and m.glycan is None and m.cv != "INFO"
@@ -181,15 +188,25 @@ def fragment_compositions(
     b's fragment is its prefix peptide (residues 0..position, their
     modifications, the N-terminal ones, the same global labels) less H₂O; y's
     is the whole less b's; the complement is the whole less the fragment,
-    so the two sum to the precursor's natural composition exactly. Every
-    prefix of every peptide is one ``natural_abundance_compositions`` call.
+    so the two sum to the precursor's natural composition exactly. A
+    peptide is cut into **units**, each residue with its modifications
+    (the first with the N-terminal ones, the last with the C-terminal ones)
+    as a one-residue peptide under the peptide's labels; every distinct
+    unit is one ``natural_abundance_compositions`` call, unclamped, and a
+    prefix is the sum of its units less a water for each bond, the same
+    integers the prefix peptide's own composition gives. Until Codex's
+    review each prefix was a peptide of its own, L of them a peptide, and
+    the composition clamped what a substitution took below zero.
 
     Not modelled (``reason``): no peptide, an ion type other than b and y,
-    a neutral loss, a peptide whose composition is not known (a bare mass
-    delta), or a prefix whose natural atoms would go below zero (a heavy
-    modification placed on a residue lacking the atoms it names, which
-    the composition clamps). Refused (``ValueError``): a global label on H
-    or O, and a peptidoform the linear fragment ladder refuses."""
+    a neutral loss; ``composition_unknown`` for a peptide with a bare mass
+    delta where it applies (a fixed one placed first: ``<[+57]@C>PEPTIDEK``
+    is modelled, having no C), or with a residue whose isotopic
+    substitution names atoms it lacks (``G[Label:13C(6)15N(2)]``: the
+    clamp took them from the rest of the peptide); ``isotope_reference``
+    for a peptide holding an element whose lightest isotope is not its
+    monoisotopic one (:data:`REASONS`). Refused (``ValueError``): a global
+    label on H or O, and a peptidoform the linear fragment ladder refuses."""
     peptide = np.asarray(peptide, np.int64)
     ion_type = np.asarray(ion_type, np.int64)
     position = np.asarray(position, np.int64)
@@ -205,7 +222,7 @@ def fragment_compositions(
 
     used = np.unique(peptide[reason == MODELLED])
     placed: list[Peptidoform] = []
-    unknown = np.zeros(used.size, bool)
+    why = np.zeros(used.size, np.int8)
     for u, p in enumerate(used.tolist()):
         pf = peptidoforms[p]
         for label in pf.global_isotopes:
@@ -217,51 +234,166 @@ def fragment_compositions(
                     "exchangeable hydrogens is not fixed by the label"
                 )
         _validate_linear_peptidoform(pf)
-        unknown[u] = _bare_mass(pf)
-        placed.append(_placed(pf))
+        pf = _placed(pf)
+        placed.append(pf)
+        if _bare_mass(pf):
+            why[u] = COMPOSITION_UNKNOWN
     which = np.searchsorted(used, peptide)
     ok = reason == MODELLED
-    if used.size:
-        bad = ok.copy()
-        bad[ok] = unknown[which[ok]]
-        reason[bad] = COMPOSITION_UNKNOWN
-        ok &= ~bad
-    if not ok.any():
-        return FragmentCompositions(fragment, complement, reason)
-
     lengths = np.fromiter((len(pf.sequence) for pf in placed), np.int64, len(placed))
     at = np.flatnonzero(ok)
     pos = position[at]
-    length = lengths[which[at]]
-    out = (pos < 0) | (pos > length - 2)
+    out = (pos < 0) | (pos > lengths[which[at]] - 2) if at.size else np.zeros(0, bool)
     if out.any():
         j = int(at[np.flatnonzero(out)[0]])
         raise ValueError(f"ion {j}: bond position {int(position[j])} out of range for a peptide of length "
                          f"{int(lengths[which[j]])} (bonds 0..length − 2)")  # fmt: skip
-    # One composition call: every used peptide whole, then each distinct
-    # (peptide, bond) prefix.
-    keep = np.flatnonzero(~unknown)
-    key = which[at] * (int(lengths.max()) + 1) + pos
-    prefixes, prefix_of = np.unique(key, return_inverse=True)
-    stride = int(lengths.max()) + 1
-    batch = [placed[u] for u in keep.tolist()]
-    batch += [_prefix(placed[int(k // stride)], int(k % stride)) for k in prefixes.tolist()]
-    counts = natural_abundance_compositions(batch, vocab=vocab).numpy().astype(np.int64)
-    whole_row = np.full(used.size, -1, np.int64)
-    whole_row[keep] = np.arange(keep.size)
-    whole = counts[whole_row[which[at]]]
+
+    # Each known peptide's units, every distinct one composed once.
+    known = np.flatnonzero(why == MODELLED)
+    unit_of, units = _units([placed[u] for u in known.tolist()])
+    natural = (natural_abundance_compositions(units, vocab=vocab, clamp=False).numpy().astype(np.int64)
+               if units else np.zeros((0, n_el), np.int64))  # fmt: skip
     water = np.zeros(n_el, np.int64)
     water[ELEMENTS.index("H")] = 2
     water[ELEMENTS.index("O")] = 1
-    b_part = counts[keep.size + prefix_of.reshape(-1)] - water
+    # The elements any unit holds: the sums run over them alone.
+    cols = np.union1d(np.flatnonzero((natural != 0).any(axis=0)), np.flatnonzero(water))
+    starts = np.zeros(known.size + 1, np.int64)
+    np.cumsum(lengths[known], out=starts[1:])
+    cum = np.zeros((int(starts[-1]) + 1, cols.size), np.int64)
+    if unit_of.size:
+        np.cumsum(natural[unit_of][:, cols], axis=0, out=cum[1:])
+    # A peptide one of whose units is negative: a substitution naming atoms
+    # its residue lacks.
+    bad_unit = np.zeros(known.size, bool)
+    if unit_of.size:
+        neg = (natural[unit_of] < 0).any(axis=1)
+        bad_unit = np.add.reduceat(neg.astype(np.int64), starts[:-1]) > 0 if known.size else bad_unit
+    w = water[cols]
+    whole_k = cum[starts[1:]] - cum[starts[:-1]] - (lengths[known] - 1)[:, None] * w
+    whole_full = np.zeros((known.size, n_el), np.int64)
+    whole_full[:, cols] = whole_k
+    why[known[bad_unit]] = COMPOSITION_UNKNOWN
+    shifted = known[~bad_unit]
+    why[shifted[reference_offsets(np.maximum(whole_full[~bad_unit], 0)) != 0]] = ISOTOPE_REFERENCE
+
+    if used.size and at.size:
+        reason[at] = why[which[at]]
+    at = np.flatnonzero(reason == MODELLED)
+    if at.size == 0:
+        return FragmentCompositions(fragment, complement, reason)
+    row = np.searchsorted(known, which[at])  # each ion's peptide among the known
+    pos = position[at]
+    whole = whole_k[row]
+    prefix = cum[starts[row] + pos + 1] - cum[starts[row]] - pos[:, None] * w
+    b_part = prefix - w
     is_b = ion_type[at] == int(IonType.B)
     f = np.where(is_b[:, None], b_part, whole - b_part)
     c = whole - f
     negative = (f < 0).any(axis=1) | (c < 0).any(axis=1)
-    fragment[at[~negative]] = f[~negative]
-    complement[at[~negative]] = c[~negative]
+    keep = at[~negative]
+    fragment[keep[:, None], cols[None, :]] = f[~negative]
+    complement[keep[:, None], cols[None, :]] = c[~negative]
     reason[at[negative]] = COMPOSITION_UNKNOWN
     return FragmentCompositions(fragment, complement, reason)
+
+
+def _units(peptidoforms: Sequence[Peptidoform]) -> tuple[np.ndarray, list[Peptidoform]]:
+    """Each residue of each (placed, linear) peptidoform as a unit: a
+    one-residue peptide of it with its modifications, the first residue's
+    with the N-terminal ones and the last's with the C-terminal ones, under
+    the peptide's global labels. The distinct units, and each residue's
+    (concatenated in peptide order). An unmodified residue's unit is its
+    letter's under the labels, found without a Python step per residue."""
+    keys: dict[tuple, int] = {}
+    units: list[Peptidoform] = []
+    plain: dict[tuple, np.ndarray] = {}  # labels -> unit of each byte value
+
+    def unit(residue: str, mods: tuple, n_term: tuple, c_term: tuple, labels: tuple) -> int:
+        key = (residue, tuple(t.mod for t in mods), tuple(t.mod for t in n_term), tuple(t.mod for t in c_term),
+               labels)  # fmt: skip
+        got = keys.get(key)
+        if got is None:
+            got = keys[key] = len(units)
+            units.append(Peptidoform(sequence=residue, residue_mods={0: tuple(mods)} if mods else {},
+                                     n_term_mods=tuple(n_term), c_term_mods=tuple(c_term),
+                                     global_isotopes=labels))  # fmt: skip
+        return got
+
+    parts = []
+    for pf in peptidoforms:
+        labels = tuple(pf.global_isotopes)
+        table = plain.get(labels)
+        if table is None:
+            table = plain[labels] = np.full(256, -1, np.int64)
+        letters = np.frombuffer(pf.sequence.encode("latin-1"), np.uint8)
+        missing = np.unique(letters[table[letters] < 0])
+        for b in missing.tolist():
+            table[b] = unit(chr(b), (), (), (), labels)
+        idx = table[letters].copy()
+        last = len(pf.sequence) - 1
+        special = set(pf.residue_mods)
+        if pf.n_term_mods:
+            special.add(0)
+        if pf.c_term_mods:
+            special.add(last)
+        for j in special:
+            idx[j] = unit(pf.sequence[j], tuple(pf.residue_mods.get(j, ())), pf.n_term_mods if j == 0 else (),
+                          pf.c_term_mods if j == last else (), labels)  # fmt: skip
+        parts.append(idx)
+    return (np.concatenate(parts) if parts else np.zeros(0, np.int64)), units
+
+
+def _distinct_rows(a: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """The distinct rows of an int64 matrix (in some order) and each row's."""
+    a = np.ascontiguousarray(a, np.int64)
+    if a.shape[0] == 0:
+        return a, np.zeros(0, np.int64)
+    view = a.view(np.dtype((np.void, a.dtype.itemsize * a.shape[1]))).reshape(-1)
+    _, first, inverse = np.unique(view, return_index=True, return_inverse=True)
+    return a[first], inverse.reshape(-1).astype(np.int64)
+
+
+def isotope_defects(
+    peptidoforms: Sequence[Peptidoform],
+    peptide: np.ndarray,
+    ion_type: np.ndarray,
+    position: np.ndarray,
+    loss: np.ndarray | None,
+    n: int,
+    *,
+    vocab: ModVocab = UNIMOD,
+) -> np.ndarray:
+    """Where each ion's isotopes 0..n−1 sit (``(m, n)`` float64, Da, of the
+    neutral fragment): each nominal bin's abundance-weighted mean mass less
+    ``monoisotopic + i · ISOTOPE_MASS_DIFF`` (``core.chem.isotopes.
+    isotope_mass_defects``), from the fragment's natural composition
+    (:func:`fragment_compositions`, its labelled and heavy atoms fixed); 0,
+    the ¹³C-spacing ladder, for an ion not modelled there (another series,
+    a loss, a composition not known, selenium) and for any ion of a
+    peptide with a global label on H or O. A fragment isotope channel is
+    placed at m/z + (i·Δ + defect_i) / z. Until Codex's review it was placed
+    on the ladder, which put PEPTIDEMK's y2 M+2 31 ppm from where its
+    isotopologues are (mostly ³⁴S): no point within 20 ppm."""
+    peptide = np.asarray(peptide, np.int64).copy()
+    m = peptide.size
+    out = np.zeros((m, n))
+    if m == 0 or n <= 1:
+        return out
+    for p in np.unique(peptide[peptide >= 0]).tolist():
+        if any(parse_isotope_label(label)[1] in _REFUSED_LABEL_ELEMENTS for label in peptidoforms[p].global_isotopes):
+            peptide[peptide == p] = -1
+    key = np.column_stack([peptide, np.asarray(ion_type, np.int64), np.asarray(position, np.int64),
+                           np.zeros(m, np.int64) if loss is None else np.asarray(loss, np.int64)])  # fmt: skip
+    ions, ion_of = _distinct_rows(key)
+    comp = fragment_compositions(peptidoforms, ions[:, 0], ions[:, 1], ions[:, 2], ions[:, 3], vocab=vocab)
+    ok = comp.modelled
+    defects = np.zeros((ions.shape[0], n))
+    if ok.any():
+        frags, frag_of = _distinct_rows(comp.fragment[ok])
+        defects[ok] = isotope_mass_defects(frags, n)[frag_of]
+    return np.nan_to_num(defects, nan=0.0)[ion_of]
 
 
 def _compute_width(width: np.ndarray) -> np.ndarray:
@@ -280,11 +412,16 @@ def fragment_envelopes(
 ) -> FragmentEnvelopes:
     """P_F and P_C of every ion of ``compositions``, ``width[j]`` isotopes
     each (its precursor's isolation-envelope length: J_F(i) = 0 for
-    i ≥ width, so no more are needed), from ``isotope_distributions``, one
-    call per computing width for the fragments and one for the
-    complements. Each row's values are its own composition's, whatever
-    else is in the call. ``tail`` cuts the fragment's own envelope for
-    ``extent`` and ``truncated`` (``Isolation.tail``, 10⁻⁶, by default)."""
+    i ≥ width, so no more are needed), from ``isotope_distributions``.
+    Fragments and complements are pooled and each distinct composition is
+    computed once at its computing width (a b ion's fragment is the y ion's
+    complement at the same bond, and one ion recurs at every charge and
+    isotope); each row's values are its own composition's, whatever else
+    is in the call. K, the columns, is the widest width asked of any row,
+    modelled or not, so that a caller's ``(n, K)`` transmission fits
+    whatever the rows are (Codex's review: it was the modelled rows'
+    widest). ``tail`` cuts the fragment's own envelope for ``extent`` and
+    ``truncated`` (``Isolation.tail``, 10⁻⁶, by default)."""
     if not 0.0 < tail < 1.0:
         raise ValueError(f"tail must be in (0, 1); got {tail}")
     width = np.asarray(width, np.int64)
@@ -294,32 +431,54 @@ def fragment_envelopes(
     reason = compositions.reason.copy()
     reason[(reason == MODELLED) & (width < 1)] = NO_ENVELOPE
     ok = reason == MODELLED
-    k_max = int(width[ok].max()) if ok.any() else 0
+    k_max = int(np.maximum(width, 0).max()) if n else 0
     p_f = np.full((n, k_max), np.nan)
     p_c = np.full((n, k_max), np.nan)
     extent = np.zeros(n, np.int64)
     truncated = np.full(n, np.nan)
     rows = np.flatnonzero(ok)
-    if rows.size:
-        k = width[rows]
-        computed = _compute_width(k)
-        for w in np.unique(computed).tolist():
-            sel = rows[computed == w]
-            kk = width[sel]
-            f = isotope_distributions(compositions.fragment[sel], w)
-            c = isotope_distributions(compositions.complement[sel], w)
-            m = min(w, k_max)  # a row's width is at most its computing width
-            inside = np.arange(m)[None, :] < kk[:, None]
-            p_f[sel] = 0.0
-            p_c[sel] = 0.0
-            p_f[sel, :m] = np.where(inside, f[:, :m], 0.0)
-            p_c[sel, :m] = np.where(inside, c[:, :m], 0.0)
-            reached = np.cumsum(f, axis=1) >= 1.0 - tail
-            first = np.where(reached.any(axis=1), np.argmax(reached, axis=1) + 1, w)
-            ext = np.minimum(first, kk)
-            extent[sel] = ext
-            kept = np.where(np.arange(w)[None, :] < ext[:, None], f, 0.0).sum(axis=1)
-            truncated[sel] = np.maximum(0.0, 1.0 - kept)
+    if rows.size == 0:
+        return FragmentEnvelopes(p_f, p_c, width, extent, truncated, reason)
+    k = width[rows]
+    computed = _compute_width(k)
+    # Every fragment and complement row with its computing width, each
+    # distinct one computed once.
+    pooled = np.concatenate([compositions.fragment[rows], compositions.complement[rows]])
+    cols = np.flatnonzero((pooled != 0).any(axis=0))
+    keyed = np.column_stack([np.concatenate([computed, computed]), pooled[:, cols]])
+    distinct, inverse = _distinct_rows(keyed)
+    dist_w = distinct[:, 0]
+    counts = np.zeros((distinct.shape[0], compositions.fragment.shape[1]), np.int64)
+    counts[:, cols] = distinct[:, 1:]
+    tables: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+    for wv in np.unique(dist_w).tolist():
+        sel = np.flatnonzero(dist_w == wv)
+        tables[wv] = (sel, isotope_distributions(counts[sel], wv))
+    m = rows.size
+    f_of, c_of = inverse[:m], inverse[m:]
+    for wv, (sel, dist) in tables.items():
+        here = np.flatnonzero(computed == wv)
+        if here.size == 0:
+            continue
+        # Each distinct row's place in this width's table.
+        place = np.full(distinct.shape[0], -1, np.int64)
+        place[sel] = np.arange(sel.size)
+        f = dist[place[f_of[here]]]
+        c = dist[place[c_of[here]]]
+        r = rows[here]
+        kk = width[r]
+        mm = min(wv, k_max)  # a row's width is at most its computing width
+        inside = np.arange(mm)[None, :] < kk[:, None]
+        p_f[r] = 0.0
+        p_c[r] = 0.0
+        p_f[r, :mm] = np.where(inside, f[:, :mm], 0.0)
+        p_c[r, :mm] = np.where(inside, c[:, :mm], 0.0)
+        reached = np.cumsum(f, axis=1) >= 1.0 - tail
+        first = np.where(reached.any(axis=1), np.argmax(reached, axis=1) + 1, wv)
+        ext = np.minimum(first, kk)
+        extent[r] = ext
+        kept = np.where(np.arange(wv)[None, :] < ext[:, None], f, 0.0).sum(axis=1)
+        truncated[r] = np.maximum(0.0, 1.0 - kept)
     return FragmentEnvelopes(p_f, p_c, width, extent, truncated, reason)
 
 
@@ -334,9 +493,12 @@ def joint_shares(
     precursor isotopes' transmissions (zero past a row's own width). With
     ``isotope`` (``(n,)``), J at that isotope of each row (0 at K or
     beyond), else the whole ``(n, K)``. A row whose P_F is NaN (not
-    modelled) gives NaN. The sum runs over the shift d = k − i in
-    increasing order, one vectorized step a shift, so a row's value is the
-    same bits in either form and whatever its padding."""
+    modelled) gives NaN, and so does every row when K is 0: a modelled row
+    has a width of at least 1, so arrays of no columns hold none (until
+    Codex's review they gave 0, and an unmodelled query's value moved with
+    whether a modelled one shared its batch). The sum runs over the shift
+    d = k − i in increasing order, one vectorized step a shift, so a row's
+    value is the same bits in either form and whatever its padding."""
     p_f = np.asarray(p_fragment, np.float64)
     p_c = np.asarray(p_complement, np.float64)
     t = np.asarray(transmission, np.float64)
@@ -344,7 +506,15 @@ def joint_shares(
         raise ValueError(f"P_F, P_C and T must be (n, K) arrays of one shape; got {p_f.shape}, {p_c.shape}, "
                          f"{t.shape}")  # fmt: skip
     n, k = p_f.shape
-    unmodelled = np.isnan(p_f).any(axis=1) if k else np.zeros(n, bool)
+    if isotope is not None:
+        iso = np.asarray(isotope, np.int64)
+        if iso.shape != (n,):
+            raise ValueError(f"isotope must be one value per row; got {iso.shape} for {n} rows")
+        if (iso < 0).any():
+            raise ValueError("a fragment isotope is >= 0")
+    if k == 0:
+        return np.full(n if isotope is not None else (n, 0), np.nan)
+    unmodelled = np.isnan(p_f).any(axis=1)
     if isotope is None:
         acc = np.zeros((n, k))
         for d in range(k):
@@ -352,18 +522,13 @@ def joint_shares(
         out = p_f * acc
         out[unmodelled] = np.nan
         return out
-    iso = np.asarray(isotope, np.int64)
-    if iso.shape != (n,):
-        raise ValueError(f"isotope must be one value per row; got {iso.shape} for {n} rows")
-    if (iso < 0).any():
-        raise ValueError("a fragment isotope is >= 0")
     rows = np.arange(n)
     acc = np.zeros(n)
     for d in range(k):
         at = iso + d
         inside = at < k
         acc += np.where(inside, t[rows, np.minimum(at, k - 1)] * p_c[:, d], 0.0)
-    head = np.where(iso < k, p_f[rows, np.minimum(iso, max(k - 1, 0))], 0.0) if k else np.zeros(n)
+    head = np.where(iso < k, p_f[rows, np.minimum(iso, k - 1)], 0.0)
     out = head * acc
     out[unmodelled] = np.nan
     return out

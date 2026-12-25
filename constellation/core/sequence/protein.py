@@ -1374,6 +1374,16 @@ def _batched(
             d_comp, d_mass, h, own = resolve(modref)
             for loc in locations:
                 count = _count_fixed_mod_locations(pf.sequence, loc, pf)
+                if count and not for_mass and _is_bare_mass_delta(modref):
+                    # Refused as an explicit one is: until Codex's review of
+                    # ladder-evidence §1.3 a fixed mass alone that applied
+                    # (<[+57]@C>PEPCIDEK) added its mass and no atoms, so
+                    # the composition was the unmodified peptide's.
+                    raise ValueError(
+                        f"cannot derive composition from bare mass-delta fixed modification "
+                        f"({modref.mass_delta:+f}) applied to {pf.sequence!r}: a composition needs a "
+                        "UNIMOD/name/formula payload to determine element counts"
+                    )
                 if count:
                     row += d_comp * count
                     acc += d_mass * count
@@ -1482,6 +1492,7 @@ def natural_abundance_compositions(
     peptidoforms: Sequence[Peptidoform],
     *,
     vocab: ModVocab = UNIMOD,
+    clamp: bool = True,
 ) -> torch.Tensor:
     """The atoms of each peptidoform whose isotopes follow natural
     abundance: an ``(N, E)`` int32 tensor, its composition
@@ -1499,7 +1510,10 @@ def natural_abundance_compositions(
     were taken off twice, and the clamp at zero took the deficit from atoms
     that are natural: ``<13C>`` with SILAC lysine lost carbamidomethyl's two
     carbons (Codex review of the scorer). The clamp stays for a substitution
-    placed on a residue that lacks the atoms it names."""
+    placed on a residue that lacks the atoms it names; with ``clamp=False``
+    the counts are returned as they are, negative there, so that a caller
+    can tell such a peptidoform (the fragment envelope's units,
+    ``massspec.peptide.envelope.unbinnable``)."""
     labelled = any(getattr(pf, "global_isotopes", ()) for pf in peptidoforms)
     heavy = np.zeros((len(peptidoforms), len(ELEMENTS)), dtype=np.int64)
     substituted = np.zeros_like(heavy) if labelled else None
@@ -1512,7 +1526,8 @@ def natural_abundance_compositions(
             for e in {ELEMENTS.index(parse_isotope_label(label)[1]) for label in pf.global_isotopes}:
                 # The chain's atoms of e, of which a substitution's are in ``heavy`` already.
                 fixed[i, e] += chain[i, e] - substituted[i, e]
-    return torch.from_numpy(np.maximum(comp - fixed, 0).astype(np.int32))
+    natural = comp - fixed
+    return torch.from_numpy((np.maximum(natural, 0) if clamp else natural).astype(np.int32))
 
 
 def _masses(peptidoforms: Sequence[Peptidoform], vocab: ModVocab, monoisotopic: bool) -> np.ndarray:

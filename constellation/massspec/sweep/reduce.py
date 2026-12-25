@@ -741,7 +741,7 @@ class QueryBatch:
         every T is 1."""
         from constellation.massspec.sweep.isolation import transmission
 
-        q, r = self.eligible(level, queries)
+        q, r = self.eligible(level, self._subset(queries, "transmission"))
         lower = self.scans.lower[r] if level > 1 else np.full(r.size, np.nan)
         upper = self.scans.upper[r] if level > 1 else np.full(r.size, np.nan)
         weight, offsets, share = transmission(self.plan.isolation_envelope, self.plan.isolation, q, lower, upper)
@@ -757,10 +757,33 @@ class QueryBatch:
         without a modelled precursor envelope; a channel that is not a b or
         y ion without a loss). Computed from the plan as it stands (no plan
         column), so every layout and worker count gives the same values.
-        ``.to_dense(self.dense(level))`` lays it onto the dense view."""
+        ``.to_dense(self.dense(level))`` lays it onto the dense view. It
+        builds an entry for every eligible cell, so a reducer calling it
+        declares ``zero_fills``, as for :meth:`dense`; ``queries`` is an
+        ascending subset of the batch's."""
         from constellation.massspec.sweep.fragment_envelope import fragment_envelope_rows
 
-        return fragment_envelope_rows(self, level, queries)
+        self._check_sized_for_cells("fragment_envelope")
+        return fragment_envelope_rows(self, level, self._subset(queries, "fragment_envelope"))
+
+    def _subset(self, queries: np.ndarray | None, what: str) -> np.ndarray | None:
+        """``queries`` checked as a strictly ascending subset of the batch's
+        (None stays None: all of them). Until Codex's review of §1.3
+        :meth:`fragment_envelope` took any numbers, so a reducer could read
+        queries outside its batch, and -1 gave rows of query 0."""
+        if queries is None:
+            return None
+        qs = np.asarray(queries)
+        if qs.ndim != 1 or (qs.size and not np.issubdtype(qs.dtype, np.integer)):
+            raise ValueError(f"{what}(queries=...) takes a one-dimensional array of the batch's query numbers")
+        qs = qs.astype(np.int64)
+        if qs.size > 1 and not (np.diff(qs) > 0).all():
+            raise ValueError(f"{what}(queries=...) takes the batch's queries in strictly ascending order")
+        at = np.searchsorted(self.queries, qs)
+        if qs.size and ((at >= self.queries.size).any()
+                        or (self.queries[np.minimum(at, max(self.queries.size - 1, 0))] != qs).any()):  # fmt: skip
+            raise ValueError(f"{what}(queries=...) takes queries of the batch only")
+        return qs
 
     def header(self, level: int = 2, queries: np.ndarray | None = None) -> HeaderMatch:
         """Whether each eligible (query, scan) pair's scan header names the

@@ -30,6 +30,7 @@ import pyarrow as pa
 from constellation.massspec.peptide.fragment_envelope import (
     MODELLED,
     NO_ENVELOPE,
+    _distinct_rows,
     fragment_compositions,
     fragment_envelopes,
     joint_shares,
@@ -143,11 +144,19 @@ def fragment_envelope_rows(batch: QueryBatch, level: int = 2, queries: np.ndarra
     _, distinct, peptide = _peptides(plan.targets.column("modified_sequence").take(pa.array(qs)))
     parsed = [_peptidoform(m) for m in distinct]
     ion_peptide = np.repeat(np.where(modelled_q, peptide, -1), n_ch)
-    compositions = fragment_compositions(parsed, ion_peptide, channels.ion_type[ch_at], channels.position[ch_at],
-                                         channels.loss[ch_at])  # fmt: skip
+    ion_width = np.where(ion_peptide >= 0, env.counts()[ion_q], 0)
+    # Each distinct ion (peptide, series, bond, loss, width) once: one ion
+    # recurs at every isotope channel and in every query of its peptide
+    # (Codex's review: compositions and distributions were made for each).
+    key = np.column_stack([ion_peptide, channels.ion_type[ch_at].astype(np.int64),
+                           channels.position[ch_at].astype(np.int64), channels.loss[ch_at].astype(np.int64),
+                           ion_width])  # fmt: skip
+    ions, ion_of = _distinct_rows(key)
+    compositions = fragment_compositions(parsed, ions[:, 0], ions[:, 1], ions[:, 2], ions[:, 3])
     reason = compositions.reason.copy()
-    reason[~np.repeat(modelled_q, n_ch)] = NO_ENVELOPE
-    width = np.where(reason == MODELLED, env.counts()[ion_q], 0)
+    # A query whose precursor envelope is not modelled has no fragment envelope.
+    reason[ions[:, 0] < 0] = NO_ENVELOPE
+    width = np.where(reason == MODELLED, ions[:, 4], 0)
     envelopes = fragment_envelopes(type(compositions)(compositions.fragment, compositions.complement, reason), width,
                                    tail=plan.isolation.tail)  # fmt: skip
 
@@ -168,11 +177,17 @@ def fragment_envelope_rows(batch: QueryBatch, level: int = 2, queries: np.ndarra
     weight = np.zeros((n_pairs, k))
     weight[np.repeat(np.arange(n_pairs), k_t), ragged_arange(np.zeros(n_pairs, np.int64), k_t)] = t.weight
     p_f, p_c = (_pad(a, k, envelopes.modelled) for a in (envelopes.fragment, envelopes.complement))
+    e_distinct = ion_of[e_ion]
     joint = np.empty(e_ion.size)
     for lo in range(0, e_ion.size, _CHUNK):
         sl = slice(lo, lo + _CHUNK)
-        joint[sl] = joint_shares(p_f[e_ion[sl]], p_c[e_ion[sl]], weight[e_pair[sl]], isotope[sl])
-    e_reason = envelopes.reason[e_ion]
+        joint[sl] = joint_shares(p_f[e_distinct[sl]], p_c[e_distinct[sl]], weight[e_pair[sl]], isotope[sl])
+    e_reason = envelopes.reason[e_distinct]
+    # NaN where not modelled, whatever the padding: with no modelled query
+    # in the call the arrays had no columns and gave 0 (Codex's review: a
+    # precursor-major unit of unmodelled queries gave 0 where scan-major,
+    # beside a modelled one, gave NaN).
+    joint[e_reason != MODELLED] = np.nan
     return FragmentEnvelopeRows(
         level=int(level),
         query=t.query,
@@ -183,8 +198,8 @@ def fragment_envelope_rows(batch: QueryBatch, level: int = 2, queries: np.ndarra
         channel=channel.astype(np.int64),
         joint=joint,
         reason=e_reason.astype(np.int8),
-        past_extent=(e_reason == MODELLED) & (isotope >= envelopes.extent[e_ion]),
-        truncated=envelopes.truncated[e_ion],
+        past_extent=(e_reason == MODELLED) & (isotope >= envelopes.extent[e_distinct]),
+        truncated=envelopes.truncated[e_distinct],
     )
 
 
