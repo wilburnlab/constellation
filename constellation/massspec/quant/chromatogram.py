@@ -377,12 +377,12 @@ class XicTraceReducer:
 
     def reduce(self, batch: "QueryBatch") -> pa.Table:
         plan, s = batch.plan, batch.scans
-        fill = not self.drop_unmatched and batch.settings.rule.name != "all"
         parts = []
         for level in plan.levels:
             channels = plan.channels_for_level(level)
             if channels is None:
                 continue
+            fill = not self.drop_unmatched and batch.settings.rule_for(level).name != "all"
             c = batch.cells(level, fill=fill)
             parts.append((level, channels, c.query, c.row, c.channel, c.point_index, c.mz_observed, c.intensity,
                           c.matched))  # fmt: skip

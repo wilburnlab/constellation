@@ -35,9 +35,15 @@ and then applies the exact predicate of the rule it stands in for: for
 the points either side of the channel (the lower one on a tie), then its
 ``|q − a| <= half`` test; for ``all`` and ``sum``, the
 ``q − half <= a <= q + half`` that :func:`~constellation.core.signal.bounds_within_tolerance`
-selects. A point outside the widened window is farther from the channel
-than the window, so it can be neither the match nor the reason another
-point is not; that is why the two agree exactly.
+selects (``any`` too, keeping the most intense). A point outside the
+widened window is farther from the channel than the window, so it can be
+neither the match nor the reason another point is not; that is why the
+two agree exactly.
+
+The tolerance is one number for every channel, or an array of one per
+channel (in the one unit): a window channel's is its isolation window's
+half-width (ladder-evidence §1.5). The point-driven lookup then widens by
+the largest and tests each candidate at its own channel's.
 """
 
 from __future__ import annotations
@@ -94,6 +100,35 @@ def _scan_points(offsets: np.ndarray, rows: np.ndarray) -> tuple[np.ndarray, np.
     return flat, row_of, flat - np.repeat(offsets[rows], counts)
 
 
+def _most_intense(
+    row: np.ndarray, channel: np.ndarray, point: np.ndarray, mz: np.ndarray, intensity: np.ndarray
+) -> GroupMatches:
+    """``any``: one match per cell from its (cell, point) pairs, which arrive
+    sorted by (row, channel, point): the most intense point (the lower m/z
+    on a tie, the first of its cell in point order), with the count."""
+    if row.size == 0:
+        return GroupMatches.empty()
+    starts = np.flatnonzero(np.r_[True, (row[1:] != row[:-1]) | (channel[1:] != channel[:-1])])
+    sizes = np.diff(np.r_[starts, row.size])
+    # NaN never wins (fmax: a NaN beside a number is the number; maximum gave
+    # NaN, and then every point of the cell was "top", until Codex's review
+    # of §1.5); a cell of NaNs takes its first point.
+    top = np.fmax.reduceat(intensity, starts)
+    is_top = (intensity == np.repeat(top, sizes)) | np.repeat(np.isnan(top), sizes)
+    at = np.minimum.reduceat(np.where(is_top, np.arange(row.size), row.size), starts)
+    return GroupMatches(row[at], channel[at], point[at], sizes.astype(np.int64), mz[at], intensity[at])
+
+
+def _tolerance_of(tolerance, channels: np.ndarray | slice):
+    """The tolerance of ``channels``: the one number, or theirs."""
+    return tolerance if np.ndim(tolerance) == 0 else np.asarray(tolerance, np.float64)[channels]
+
+
+def _half(q: np.ndarray, tolerance, unit: ToleranceUnit) -> np.ndarray:
+    tol = torch.from_numpy(np.ascontiguousarray(tolerance, np.float64)) if np.ndim(tolerance) else tolerance
+    return tolerance_window(torch.from_numpy(q), tol, unit).numpy()
+
+
 def _aggregate(
     row: np.ndarray, channel: np.ndarray, point: np.ndarray, mz: np.ndarray, intensity: np.ndarray
 ) -> GroupMatches:
@@ -123,7 +158,7 @@ def match_by_channel(
     rows: np.ndarray,
     channel_mz: np.ndarray,
     rule: MatchRule,
-    tolerance: float,
+    tolerance: float | np.ndarray,
     unit: ToleranceUnit,
     *,
     max_elements: int = 1 << 21,
@@ -131,7 +166,8 @@ def match_by_channel(
     """Channel-driven: every channel searched for in every scan of the
     group, in padded chunks of at most about ``max_elements`` cells and
     points. The scans are copied into a padded matrix first, so even a
-    few channels cost a pass over the group's points."""
+    few channels cost a pass over the group's points. ``tolerance``: one
+    number, or one per channel."""
     if rows.size == 0 or channel_mz.size == 0:
         return GroupMatches.empty()
     counts = offsets[rows + 1] - offsets[rows]
@@ -153,8 +189,11 @@ def match_by_channel(
             inten[row_of, at] = points_intensity[flat]
             axis_t = torch.from_numpy(axis)
             q = torch.from_numpy(q_np).unsqueeze(0).expand(b, m)
+            tol = _tolerance_of(tolerance, slice(i0, i0 + chunk))
+            if np.ndim(tol):
+                tol = torch.from_numpy(np.ascontiguousarray(tol)).unsqueeze(0).expand(b, m)
             if rule.name == "nearest":
-                best, within, _ = nearest_within_tolerance(axis_t, q, tolerance, unit)
+                best, within, _ = nearest_within_tolerance(axis_t, q, tol, unit)
                 bi, mi = np.nonzero(within.numpy())
                 pk = best.numpy()[bi, mi]
                 parts.append(
@@ -168,7 +207,7 @@ def match_by_channel(
                     )
                 )
                 continue
-            lo, hi = (x.numpy() for x in bounds_within_tolerance(axis_t, q, tolerance, unit))
+            lo, hi = (x.numpy() for x in bounds_within_tolerance(axis_t, q, tol, unit))
             n = hi - lo
             bi, mi = np.nonzero(n > 0)
             k = n[bi, mi]
@@ -181,7 +220,7 @@ def match_by_channel(
             if rule.name == "all":
                 parts.append(GroupMatches(row + r0, ch + i0, pk, np.ones(row.size, np.int64), mz, it))
             else:
-                agg = _aggregate(row, ch, pk, mz, it)
+                agg = (_most_intense if rule.name == "any" else _aggregate)(row, ch, pk, mz, it)
                 parts.append(
                     GroupMatches(agg.row + r0, agg.channel + i0, agg.point, agg.n_points, agg.mz,
                                  agg.intensity)  # fmt: skip
@@ -208,7 +247,7 @@ def match_by_point(
     rows: np.ndarray,
     channel_mz: np.ndarray,
     rule: MatchRule,
-    tolerance: float,
+    tolerance: float | np.ndarray,
     unit: ToleranceUnit,
     *,
     sort: bool = True,
@@ -217,13 +256,15 @@ def match_by_point(
     sorted by m/z, giving (point, channel) candidates, then held to the
     rule's exact test. Rows by (row, channel, point), or for ``nearest``
     in no particular order with ``sort=False`` (a caller that sorts its
-    matches itself, as the sweep does)."""
+    matches itself, as the sweep does). ``tolerance``: one number, or one
+    per channel, widened by the largest."""
     if rows.size == 0 or channel_mz.size == 0:
         return GroupMatches.empty()
     order = np.argsort(channel_mz, kind="stable")
     sorted_mz = channel_mz[order]
     flat, row_of, at = _scan_points(offsets, rows)
-    lo_w, hi_w = _widened(points_mz[flat], tolerance, unit)
+    widest = float(np.max(tolerance)) if np.ndim(tolerance) else tolerance
+    lo_w, hi_w = _widened(points_mz[flat], widest, unit)
     i0 = np.searchsorted(sorted_mz, lo_w, side="left")
     i1 = np.searchsorted(sorted_mz, hi_w, side="right")
     n = i1 - i0
@@ -238,13 +279,13 @@ def match_by_point(
     flat_c, row, pk, ch = flat_c[by], row[by], pk[by], ch[by]
     q = channel_mz[ch]
     a = points_mz[flat_c]
-    half = tolerance_window(torch.from_numpy(q), tolerance, unit).numpy()
+    half = _half(q, _tolerance_of(tolerance, ch), unit)
     keep = (a >= q - half) & (a <= q + half)
     row, ch, pk, flat_c = row[keep], ch[keep], pk[keep], flat_c[keep]
     mz, it = points_mz[flat_c], points_intensity[flat_c]
     if rule.name == "all":
         return GroupMatches(row, ch, pk, np.ones(row.size, np.int64), mz, it)
-    return _aggregate(row, ch, pk, mz, it)
+    return (_most_intense if rule.name == "any" else _aggregate)(row, ch, pk, mz, it)
 
 
 def _nearest_by_point(points_mz, points_intensity, offsets, rows, flat, row_of, at, i0, n, order, sorted_mz,
@@ -280,7 +321,7 @@ def _nearest_by_point(points_mz, points_intensity, offsets, rows, flat, row_of, 
     wins = (is_right & (~has_prev | ((a - c) < (c - prev)))) | (is_left & (~has_next | ((c - a) <= (nxt - c))))
     best = np.flatnonzero(wins)
     q = c[best]
-    half = tolerance_window(torch.from_numpy(q), tolerance, unit).numpy()
+    half = _half(q, _tolerance_of(tolerance, order[pos[best]]), unit)
     best = best[np.abs(q - a[best]) <= half]
     row, ch, pk, flat_c = row[best], order[pos[best]], pk[best], flat_c[best]
     if sort:
@@ -303,7 +344,7 @@ def match_group(
     rows: np.ndarray,
     channel_mz: np.ndarray,
     rule: MatchRule,
-    tolerance: float,
+    tolerance: float | np.ndarray,
     unit: ToleranceUnit,
     *,
     kernel: Literal["auto", "channel", "point"] = "auto",

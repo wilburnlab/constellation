@@ -328,6 +328,11 @@ def _content_digest(path: Path) -> str:
     return f"{path.stat().st_size}:{digest.hexdigest()}"
 
 
+#: The digest of a file's bytes that keys what is made from a bundle (the
+#: layout here, the sweep's window totals).
+content_digest = _content_digest
+
+
 def layout_key(bundle: Path | str) -> str:
     """The stage key of a bundle's precursor-major layout: the layout
     version and a digest of every byte of each peak part and of the scan

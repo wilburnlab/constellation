@@ -44,6 +44,7 @@ from constellation.core.progress import ProgressCallback, emit_done, emit_progre
 from constellation.massspec.bundle import (
     ScanBlock,
     iter_scan_blocks,
+    peak_paths,
     read_bundle_manifest,
     require_scans,
     scan_range_shards,
@@ -51,8 +52,9 @@ from constellation.massspec.bundle import (
 from constellation.massspec.sweep.claims import Claims, claims_table, find_claims
 from constellation.massspec.sweep.evidence import Evidence, EvidenceGate, count_evidence, decide
 from constellation.massspec.sweep.kernel import match_group
-from constellation.massspec.sweep.queries import QueryPlan
+from constellation.massspec.sweep.queries import FRAGMENTS, QueryPlan
 from constellation.massspec.sweep.reduce import (
+    RUN_KEY,
     Ledger,
     Matches,
     QueryBatch,
@@ -61,8 +63,9 @@ from constellation.massspec.sweep.reduce import (
     encode_strings,
     gaps_from_windows,
 )
-from constellation.massspec.sweep.rules import AllWithin, MatchRule, Nearest
+from constellation.massspec.sweep.rules import WINDOW_RULES, AllWithin, MatchRule, Nearest, rule_named
 from constellation.massspec.sweep.schemas import SWEEP_EVIDENCE_TABLE, SWEEP_POINT_CLAIM_TABLE
+from constellation.massspec.sweep.shadows import ShadowSettings, Shadows, shadow_cells
 from constellation.massspec.sweep.schedule import (
     active_queries,
     isolation_groups,
@@ -105,6 +108,7 @@ class SweepSettings:
 
     #: Tolerance per MS level; a level above 2 without its own uses level 2's.
     tolerances: Mapping[int, Tolerance]
+    #: The match rule of every level without one in ``rules``.
     rule: MatchRule = Nearest()
     #: Count evidence and decide which queries gated reducers see.
     gate: EvidenceGate | None = None
@@ -161,11 +165,37 @@ class SweepSettings:
     #: instrument columns as stored and features derived from the point's
     #: scan. None by default, and a feature not named is never read.
     point_features: Mapping[int, Sequence[str]] = field(default_factory=dict)
+    #: A level's own rule ({level: rule or its name}; ladder-evidence §1.5):
+    #: ``all`` for E's fragments beside ``nearest`` or ``sum`` at MS1, whose
+    #: dense view a sweep-wide ``all`` refused. After the fields before it, so
+    #: a positional call of the earlier settings means what it did (Codex's
+    #: review of §1.5: ``rules`` before ``gate`` took a gate as rules).
+    rules: Mapping[int, MatchRule | str] = field(default_factory=dict)
+    #: Which levels' cells are given shadows ({level: ShadowSettings, a dict
+    #: of its fields, or True for its defaults}; ``sweep.shadows``,
+    #: ladder-evidence §1.5): a chance count per cell from the scan's points
+    #: at the channel's m/z moved along the mass lattice. None by default,
+    #: and then nothing is matched for them.
+    shadows: Mapping[int, ShadowSettings | Mapping | bool] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         from constellation.massspec.sweep.features import normalize
+        from constellation.massspec.sweep.shadows import normalize as normalize_shadows
 
         object.__setattr__(self, "point_features", normalize(self.point_features))
+        object.__setattr__(self, "shadows", normalize_shadows(self.shadows))
+        if isinstance(self.rule, str):
+            object.__setattr__(self, "rule", rule_named(self.rule))
+        object.__setattr__(self, "rules", {int(lv): rule_named(r) if isinstance(r, str) else r
+                                           for lv, r in self.rules.items()})  # fmt: skip
+
+    def rule_for(self, level: int) -> MatchRule:
+        """The rule ``level``'s cells are matched by."""
+        return self.rules.get(int(level), self.rule)
+
+    def shadows_for(self, level: int) -> ShadowSettings | None:
+        """How ``level``'s cells are given shadows; None when they are not."""
+        return self.shadows.get(int(level))
 
     def features_for(self, level: int) -> tuple[str, ...]:
         """The point features ``level``'s matches carry."""
@@ -436,8 +466,26 @@ def _scan_metadata(bundle: Path, window: tuple[int, int] | None = None) -> Ledge
         precursor_charge=charge,
         monoisotopic_mz=monoisotopic,
         dependent=dependent,
+        source=run_identity(bundle),
     )
     return ledger
+
+
+def run_identity(bundle: Path) -> str:
+    """The run a bundle's scans are of, as far as a join by scan number
+    needs to know (``Ledger.source``): an xxh3-128 digest of its scan
+    metadata's bytes and its peak parts' names and sizes. Two peak lists of
+    one ``.raw`` differ in their scans' peak counts and centroiders, so
+    they are two runs to it; reading every peak's bytes, as the
+    precursor-major layout's key does, would cost a sweep seconds."""
+    import xxhash
+
+    from constellation.massspec.precursor_major import content_digest
+
+    bundle = Path(bundle)
+    described = json.dumps({"scan_metadata": content_digest(bundle / "scan_metadata.parquet"),
+                            "peaks": [[p.name, p.stat().st_size] for p in peak_paths(bundle)]})  # fmt: skip
+    return xxhash.xxh3_128_hexdigest(described.encode())
 
 
 def _parent_rows(scan: np.ndarray, level: np.ndarray, recorded, cv) -> np.ndarray:
@@ -643,6 +691,8 @@ class _MapOut:
     #: channels times its scans, ignoring retention-time intervals (the
     #: spill's estimate scales by them; :func:`_cells_by_window`).
     cells: int = 0
+    #: Shadow counts of the cells the settings give them (``sweep.shadows``).
+    shadows: Shadows = field(default_factory=Shadows.empty)
 
     @classmethod
     def concat(cls, parts: list[_MapOut]) -> _MapOut:
@@ -651,12 +701,13 @@ class _MapOut:
             Evidence.concat([p.evidence for p in parts]),
             Claims.concat([p.claims for p in parts]),
             cells=sum(p.cells for p in parts),
+            shadows=Shadows.concat([p.shadows for p in parts]),
         )
 
     @property
     def rows(self) -> int:
-        """What it holds, in rows: matches, evidence counts and claims."""
-        return self.matches.n + self.evidence.n + self.claims.n
+        """What it holds, in rows: matches, evidence counts, claims and shadows."""
+        return self.matches.n + self.evidence.n + self.claims.n + self.shadows.n
 
 
 def _map_block(block: _Block, plan: QueryPlan, settings: SweepSettings, *, matches: bool = True,
@@ -702,9 +753,15 @@ def _map_block_parts(block: _Block, plan: QueryPlan, settings: SweepSettings, *,
             # leave every scan of the level in the block unmatched.
             continue
         tolerance, unit = settings.tolerance(level)
+        own_tolerance = channels.tolerance is not None
+        if own_tolerance and gate is not None and (level > 1 or gate.min_isotopes is not None):
+            raise ValueError(f"MS{level}'s channels have tolerances of their own, which the evidence gate "
+                             "does not count by: sweep them without a gate")  # fmt: skip
+        rule = settings.rule_for(level)
         counts = channels.counts()
+        rt_lo, rt_hi = plan.rt_bounds(level)
         active = active_queries(
-            plan.rt_lo, plan.rt_hi, counts > 0 if only is None else (counts > 0) & only,
+            rt_lo, rt_hi, counts > 0 if only is None else (counts > 0) & only,
             float(block.rt[timed].min()), float(block.rt[timed].max()),
         )  # fmt: skip
         groups = isolation_groups(
@@ -714,13 +771,15 @@ def _map_block_parts(block: _Block, plan: QueryPlan, settings: SweepSettings, *,
         assigned = plan.assigned_scan if level > 1 else None
 
         def eligible(query: np.ndarray, row: np.ndarray) -> np.ndarray:
-            return pair_eligible(query, block.rt[row], block.scan[row], plan.rt_lo, plan.rt_hi, assigned)
+            return pair_eligible(query, block.rt[row], block.scan[row], rt_lo, rt_hi, assigned)
 
         def stored(row: np.ndarray, point: np.ndarray) -> np.ndarray:
             at = block.offsets[row] + np.maximum(point, 0)
             return np.where(point >= 0, block.point_index[at], -1)
 
         carried = settings.features_for(level)
+        shadowed = settings.shadows_for(level) if want_matches else None
+        charge_of = channels.fragment_charge if channels.kind == FRAGMENTS else channels.precursor_charge
 
         def features_of(row: np.ndarray, point: np.ndarray) -> dict[str, np.ndarray]:
             """The level's point features of each match's point; NaN where a
@@ -729,15 +788,18 @@ def _map_block_parts(block: _Block, plan: QueryPlan, settings: SweepSettings, *,
             return {name: np.where(point >= 0, block.features[name][at], np.nan) for name in carried}
 
         for g in groups:
-            matches_out, evidence_out, claims = [], [], []
+            matches_out, evidence_out, claims, shadows_out = [], [], [], []
             n = counts[g.queries]
             channel_at = ragged_arange(channels.offsets[g.queries], n)
             channel_query = np.repeat(g.queries, n)
             channel_mz = channels.mz[channel_at]
+            # A channel's own tolerance where it has one (window channels, §1.5).
+            tol, tol_unit = (channels.tolerance[channel_at], channels.tolerance_unit) if own_tolerance \
+                else (tolerance, unit)  # fmt: skip
             kw = dict(kernel=settings.kernel, crossover=settings.crossover,
                       max_elements=settings.kernel_elements)  # fmt: skip
-            m = (match_group(block.mz, block.intensity, block.offsets, g.rows, channel_mz, settings.rule,
-                             tolerance, unit, **kw) if want_matches else None)  # fmt: skip
+            m = (match_group(block.mz, block.intensity, block.offsets, g.rows, channel_mz, rule,
+                             tol, tol_unit, **kw) if want_matches else None)  # fmt: skip
             if m is not None and m.n:
                 row = g.rows[m.row]
                 query = channel_query[m.channel]
@@ -752,13 +814,17 @@ def _map_block_parts(block: _Block, plan: QueryPlan, settings: SweepSettings, *,
                                 intensity=m.intensity[sel], n_points=m.n_points[sel],
                                 features=features_of(row, m.point[sel]))  # fmt: skip
                     )
-                    if settings.claims and settings.rule.name != "sum":
+                    if settings.claims and rule.name not in WINDOW_RULES:
                         claims.append(find_claims(level, block.scan[row], point, query, channel,
                                                   m.mz[sel], m.intensity[sel]))  # fmt: skip
-            if want_matches and settings.claims and settings.rule.name == "sum":
-                # A sum is one match per window; its claims are the window's points.
+            if shadowed is not None:
+                shadows_out.append(_group_shadows(block, g.rows, channel_mz, charge_of[channel_at], channel_query,
+                                                  channel_at - channels.offsets[channel_query], m, eligible,
+                                                  shadowed, level, kw, (rt_lo, rt_hi)))  # fmt: skip
+            if want_matches and settings.claims and rule.name in WINDOW_RULES:
+                # A sum (or any) is one match per window; its claims are the window's points.
                 a = match_group(block.mz, block.intensity, block.offsets, g.rows, channel_mz,
-                                AllWithin(), tolerance, unit, **kw)  # fmt: skip
+                                AllWithin(), tol, tol_unit, **kw)  # fmt: skip
                 row = g.rows[a.row]
                 query = channel_query[a.channel]
                 ok = eligible(query, row)
@@ -773,7 +839,89 @@ def _map_block_parts(block: _Block, plan: QueryPlan, settings: SweepSettings, *,
                                    by_charge=level == 1)  # fmt: skip
                 )
             yield _MapOut(Matches.concat(matches_out), Evidence.concat(evidence_out), Claims.concat(claims),
-                          cells=int(counts[g.queries].sum()) * int(g.rows.size))  # fmt: skip
+                          cells=int(counts[g.queries].sum()) * int(g.rows.size),
+                          shadows=Shadows.concat(shadows_out))  # fmt: skip
+
+
+def _group_shadows(block, rows, channel_mz, charge, channel_query, ordinal, m, eligible, shadowed: ShadowSettings,
+                   level: int, kw, bounds: tuple[np.ndarray, np.ndarray]) -> Shadows:  # fmt: skip
+    """One window group's shadows (``sweep.shadows``): of its matched cells
+    (``m``, the level's matches, held to eligibility), or of every eligible
+    cell, matched or not. Eligible cells are found from each query's
+    interval (``bounds``, its retention-time bounds at the level) and
+    expanded to its channels a chunk of ``max_elements`` cells at a time:
+    until Codex's review of §1.5 every scan of the group was paired with
+    every channel first (1.6 GB of indices for 1,000 scans and 100,000
+    channels) and held to eligibility after."""
+    if shadowed.cells == "matched":
+        if m is None or m.n == 0:
+            return Shadows.empty()
+        ok = eligible(channel_query[m.channel], rows[m.row])
+        cell_row, cell_channel = m.row[ok], m.channel[ok]
+        # A rule giving a cell several points gives it one shadow.
+        if cell_row.size:
+            keep = np.r_[True, (cell_row[1:] != cell_row[:-1]) | (cell_channel[1:] != cell_channel[:-1])]
+            cell_row, cell_channel = cell_row[keep], cell_channel[keep]
+        return _shadow_rows(block, rows, channel_mz, charge, channel_query, ordinal, cell_row, cell_channel,
+                            shadowed, level, kw)  # fmt: skip
+    if channel_query.size == 0 or rows.size == 0:
+        return Shadows.empty()
+    # The group's queries, each with its channels together.
+    start = np.flatnonzero(np.r_[True, channel_query[1:] != channel_query[:-1]])
+    n_ch = np.diff(np.r_[start, channel_query.size])
+    queries = channel_query[start]
+    # Each query's scans by its interval, then held to the whole rule.
+    rt = block.rt[rows]
+    by_rt = np.argsort(rt, kind="stable")  # NaN last, never inside an interval
+    rt_sorted = rt[by_rt]
+    lo, hi = bounds
+    first = np.searchsorted(rt_sorted, lo[queries], side="left")
+    n_rows = np.maximum(np.searchsorted(rt_sorted, hi[queries], side="right") - first, 0)
+    pair_q = np.repeat(np.arange(queries.size, dtype=np.int64), n_rows)
+    pair_row = by_rt[ragged_arange(first, n_rows)]
+    ok = eligible(queries[pair_q], rows[pair_row])
+    pair_q, pair_row = pair_q[ok], pair_row[ok]
+    # Expanded to cells a chunk at a time, never all at once.
+    budget = _shadow_budget(shadowed, kw)
+    ends = np.cumsum(n_ch[pair_q])
+    out, done, at = [], 0, 0
+    while at < pair_q.size:
+        stop = max(int(np.searchsorted(ends, done + budget, side="right")), at + 1)
+        q = pair_q[at:stop]
+        n = n_ch[q]
+        out.append(_shadow_rows(block, rows, channel_mz, charge, channel_query, ordinal, np.repeat(pair_row[at:stop], n),
+                                ragged_arange(start[q], n), shadowed, level, kw))  # fmt: skip
+        done, at = int(ends[stop - 1]), stop
+    return Shadows.concat(out)
+
+
+def _shadow_budget(shadowed: ShadowSettings, kw) -> int:
+    """Cells per call of :func:`shadow_cells`: each is matched at every
+    shift, so a call's positions stay within the kernel's elements."""
+    per_cell = 1 if shadowed.count == "points" else len(shadowed.shifts)
+    return max(int(kw.get("max_elements") or (1 << 21)) // per_cell, 1)
+
+
+def _shadow_rows(block, rows, channel_mz, charge, channel_query, ordinal, cell_row, cell_channel,
+                 shadowed: ShadowSettings, level: int, kw) -> Shadows:  # fmt: skip
+    """The shadows of the cells (``cell_row``, ``cell_channel``) that have
+    any, a bounded chunk of them at a time, each chunk matched in its own
+    scans alone."""
+    budget = _shadow_budget(shadowed, kw)
+    out = []
+    for a in range(0, cell_row.size, budget):
+        cr, cc = cell_row[a : a + budget], cell_channel[a : a + budget]
+        used_rows, local = np.unique(cr, return_inverse=True)
+        local = local.reshape(-1)
+        at, count, intensity, hits = shadow_cells(block.mz, block.intensity, block.offsets, rows[used_rows],
+                                                  channel_mz, charge, local, cc, shadowed, **kw)  # fmt: skip
+        if at.size == 0:
+            continue
+        c = cc[at]
+        out.append(Shadows(query=channel_query[c], level=np.full(at.size, level, np.int8),
+                           scan=block.scan[rows[used_rows[local[at]]]], channel=ordinal[c], count=count,
+                           intensity=intensity, hits=hits))  # fmt: skip
+    return Shadows.concat(out)
 
 
 def _load_axis(bundle: Path, settings: SweepSettings):
@@ -791,6 +939,11 @@ def _fragment_level(plan: QueryPlan) -> int | None:
     return next((lv for lv in plan.levels if lv > 1), None)
 
 
+def _sorted_shadows(sh: Shadows) -> Shadows:
+    """Shadow rows by (query, level, scan, channel): one order for every path."""
+    return sh.take(order_by(sh.query, sh.level, sh.scan, sh.channel)) if sh.n else sh
+
+
 def _batch(plan, queries, out: _MapOut, ledger, order, settings, shared, *, presorted: bool = False,
            sized_for_cells: bool = True) -> QueryBatch:  # fmt: skip
     """A bucket's batch: matches sorted for reducers, and the gate decided.
@@ -799,16 +952,17 @@ def _batch(plan, queries, out: _MapOut, ledger, order, settings, shared, *, pres
     ``sized_for_cells``: whether the bucket was sized by its cells
     (``QueryBatch.sized_for_cells``)."""
     if presorted:
-        matches, evidence = out.matches, out.evidence
+        matches, evidence, shadows = out.matches, out.evidence, out.shadows
     else:
         matches = out.matches.sorted(order[ledger.rows_of(out.matches.scan)])
         evidence = out.evidence.take(order_by(out.evidence.query, out.evidence.scan))
+        shadows = _sorted_shadows(out.shadows)
     # Every feature the plan's levels carry, whichever levels matched here
     # and whether the matches came from memory or from runs on disk.
     matches = matches.with_features(_carried(settings, plan.levels))
     batch = QueryBatch(plan=plan, queries=queries, matches=matches, scans=ledger, scan_order=order,
                        settings=settings, evidence=evidence, shared=shared,
-                       sized_for_cells=sized_for_cells)  # fmt: skip
+                       sized_for_cells=sized_for_cells, shadows=shadows)  # fmt: skip
     if settings.gate is None:
         return batch
     frag = _fragment_level(plan)
@@ -998,6 +1152,12 @@ def sweep(
         from constellation.massspec.sweep.features import describe
 
         stamp[b"x.massspec.sweep.point_features"] = json.dumps(describe(settings.point_features)).encode()
+    if settings.rules:
+        # A level's own rule (§1.5); a sweep of one rule is stamped as before.
+        stamp[b"x.massspec.sweep.rules"] = json.dumps({str(lv): r.name for lv, r in sorted(settings.rules.items())}).encode()
+    if settings.shadows:
+        stamp[b"x.massspec.sweep.shadows"] = json.dumps(
+            {str(lv): sh.describe() for lv, sh in sorted(settings.shadows.items())}).encode()  # fmt: skip
     if stamp:
         for name in result.schemas:
             result.metadata[name] = {**result.metadata.get(name, {}), **stamp}
@@ -1174,8 +1334,6 @@ def _spill_estimate(bundle: Path, ledger: Ledger, held: int, window, matched_cel
             inside = np.ones(scan.size, bool) if window is None else (scan >= window[0]) & (scan < window[1])
             total = int(count[inside].astype(np.int64).sum())
     if total is None:
-        from constellation.massspec.bundle import peak_paths
-
         total = sum(pq.read_metadata(p).num_rows for p in peak_paths(bundle))
     scale = max(total / max(read, 1), 1.0)
     return int(held * scale * per_row)
@@ -1193,7 +1351,7 @@ def _check_room_on_disk(work: Path, ledger: Ledger, shards, done: int, plan: Que
     in_shard = ledger.read & (ledger.scan >= lo) & (ledger.scan < hi)
     shard_cells = _cells_by_window(plan, ledger, in_shard)
     total = _cells_by_window(plan, ledger, ledger.read)
-    written = sum(f.stat().st_size for kind in ("matches", "evidence", "claims")
+    written = sum(f.stat().st_size for kind in ("matches", "evidence", "claims", "shadows")
                   for f in (work / kind).glob("*.parquet"))  # fmt: skip
     if shard_cells == 0 or written == 0:
         return
@@ -1236,20 +1394,30 @@ def _on_temporary_disk(bundle, plan, settings, reducers, workers, progress, resu
     return result
 
 
-def _shared_counts(claims: Claims, n_queries: int, *, per_cell: bool) -> np.ndarray:
+def _sum_levels(settings: SweepSettings, levels: Iterable[int]) -> frozenset[int]:
+    """Which of ``levels`` the sweep matches a window at a time (``sum``, ``any``)."""
+    return frozenset(int(lv) for lv in levels if settings.rule_for(lv).name in WINDOW_RULES)
+
+
+def _shared_counts(claims: Claims, n_queries: int, *, sum_levels: frozenset[int] = frozenset()) -> np.ndarray:
     """Per query, its matches whose point another query also claimed. A
     claim is a (point, cell) pair, which is one match under ``nearest`` and
-    ``all``; under ``sum`` (``per_cell``) a match is a cell over several
-    points, and counts once however many of them are shared. A scan's
-    claims are made together, so every claim of a cell is in ``claims``."""
+    ``all``; at a level matched with ``sum`` (``sum_levels``) a match is a
+    cell over several points, and counts once however many of them are
+    shared. A scan's claims are made together, so every claim of a cell is
+    in ``claims``."""
     shared = claims.take(np.flatnonzero(claims.n_queries >= 2))
-    query = shared.query
-    if per_cell and shared.n:
-        by = np.lexsort((shared.channel, shared.query, shared.scan, shared.level))
-        key = [v[by] for v in (shared.level, shared.scan, shared.query, shared.channel)]
+    if not shared.n:
+        return np.zeros(n_queries, np.int64)
+    summed = np.isin(shared.level, list(sum_levels))
+    counts = np.bincount(shared.query[~summed], minlength=n_queries).astype(np.int64)
+    if summed.any():
+        s = shared.take(np.flatnonzero(summed))
+        by = np.lexsort((s.channel, s.query, s.scan, s.level))
+        key = [v[by] for v in (s.level, s.scan, s.query, s.channel)]
         first = np.r_[True, np.any([k[1:] != k[:-1] for k in key], axis=0)]
-        query = key[2][first]
-    return np.bincount(query, minlength=n_queries).astype(np.int64)
+        counts += np.bincount(key[2][first], minlength=n_queries)
+    return counts
 
 
 def _reduce_in_memory(out: _MapOut, plan, ledger, settings, reducers, axis, *, spill_dir=None) -> SweepResult:
@@ -1268,10 +1436,11 @@ def _reduce_in_memory(out: _MapOut, plan, ledger, settings, reducers, axis, *, s
     were held whole, so a per-cell output outgrew the bound the map is held
     to (1.11 GB held at 5 % of ``memory_rows`` on real data; review E7)."""
     order = ledger.order()
-    shared = (_shared_counts(out.claims, plan.n_queries, per_cell=settings.rule.name == "sum")
+    shared = (_shared_counts(out.claims, plan.n_queries, sum_levels=_sum_levels(settings, plan.levels))
               if settings.claims else None)  # fmt: skip
     matches = out.matches.sorted(order[ledger.rows_of(out.matches.scan)])
     evidence = out.evidence.take(order_by(out.evidence.query, out.evidence.scan))
+    shadows = _sorted_shadows(out.shadows)
     counts = np.bincount(matches.query, minlength=plan.n_queries).astype(np.int64)
     buckets = _buckets(_reduce_weights(plan, ledger, settings, reducers, counts), settings.reduce_rows)
     result = SweepResult(scans=ledger, matches=matches, mz_axis=None if axis is None else axis.key)
@@ -1280,7 +1449,9 @@ def _reduce_in_memory(out: _MapOut, plan, ledger, settings, reducers, axis, *, s
     for q0, q1 in buckets or [(0, 0)]:
         m0, m1 = np.searchsorted(matches.query, [q0, q1], side="left")
         e0, e1 = np.searchsorted(evidence.query, [q0, q1], side="left")
-        part = _MapOut(matches.take(np.arange(m0, m1)), evidence.take(np.arange(e0, e1)), Claims.empty())
+        s0, s1 = np.searchsorted(shadows.query, [q0, q1], side="left")
+        part = _MapOut(matches.take(np.arange(m0, m1)), evidence.take(np.arange(e0, e1)), Claims.empty(),
+                       shadows=shadows.take(np.arange(s0, s1)))  # fmt: skip
         batch = _batch(plan, np.arange(q0, q1, dtype=np.int64), part, ledger, order, settings,
                        None if shared is None else shared[q0:q1], presorted=True,
                        sized_for_cells=_fills(reducers))  # fmt: skip
@@ -1346,6 +1517,7 @@ class _OutputSpill:
 # plan/{queries,channels}.parquet        the plan, read by every worker
 # matches/shard-SSSSS-RRRR.parquet       a shard's matches, in runs sorted by query
 # evidence/shard-SSSSS-RRRR.parquet      its evidence counts, sorted by query
+# shadows/shard-SSSSS-RRRR.parquet       its shadow counts, sorted by query
 # claims/shard-SSSSS-RRRR.parquet        its claims, each run sorted by scan and point
 # shared/shard-SSSSS.parquet             its shared matches per query
 # scans/shard-SSSSS.parquet              the scans a shard read, with points
@@ -1431,6 +1603,7 @@ def _read_ledger(path: Path) -> Ledger:
         precursor_charge=t.column("precursor_charge").fill_null(0).to_numpy().astype(np.int8),
         monoisotopic_mz=_f64(t.column("monoisotopic_mz_override").fill_null(np.nan)),
         dependent=np.asarray(t.column("dependent").cast(pa.int8()).fill_null(-1).to_numpy(), np.int8),
+        source=(t.schema.metadata or {}).get(RUN_KEY, b"").decode() or None,
     )
     for column, codes, vocabulary in (("centroider", "centroider", "centroiders"), ("analyzer", "analyzer", "analyzers"),
                                       ("activation_type", "activation", "activations")):  # fmt: skip
@@ -1559,9 +1732,12 @@ def _map_stream(
             e = out.evidence
             _write(_evidence_table(e.take(order_by(e.query, e.group, e.scan))),
                    w / "evidence" / name, row_group_size=settings.run_row_group_rows)  # fmt: skip
+        if settings.shadows:
+            _write(_sorted_shadows(out.shadows).table(), w / "shadows" / name,
+                   row_group_size=settings.run_row_group_rows)  # fmt: skip
         if settings.claims and claims.n:
             _write(claims.sorted().table(), w / "claims" / name, row_group_size=1 << 18)
-            shared[:] += _shared_counts(claims, plan.n_queries, per_cell=settings.rule.name == "sum")
+            shared[:] += _shared_counts(claims, plan.n_queries, sum_levels=_sum_levels(settings, plan.levels))
 
     for part in given:
         take(part)
@@ -1652,6 +1828,8 @@ def _reduce_bucket(
     matches = Matches.from_table(m) if m is not None else Matches.empty()  # no shard matched anything
     ev = _read_range(shards("evidence"), q0, q1)
     evidence = _evidence_from(ev) if ev is not None else Evidence.empty()
+    sh = _read_range(shards("shadows"), q0, q1)
+    shadows = Shadows.from_table(sh) if sh is not None else Shadows.empty()
     shared = None
     if settings.claims:
         shared = np.zeros(q1 - q0, dtype=np.int64)
@@ -1659,8 +1837,8 @@ def _reduce_bucket(
         if t is not None and t.num_rows:
             np.add.at(shared, t.column("query").to_numpy() - q0, t.column("n").to_numpy())
     queries = np.arange(q0, q1, dtype=np.int64)
-    batch = _batch(plan, queries, _MapOut(matches, evidence, Claims.empty()), ledger, order, settings,
-                   shared, sized_for_cells=_fills(reducers))  # fmt: skip
+    batch = _batch(plan, queries, _MapOut(matches, evidence, Claims.empty(), shadows=shadows), ledger, order,
+                   settings, shared, sized_for_cells=_fills(reducers))  # fmt: skip
     out: dict[str, str] = {}
     for tables in _reduce(batch, reducers):
         for name, table in tables.items():
@@ -1744,13 +1922,18 @@ def _fills(reducers) -> bool:
 def _reduce_weights(plan: QueryPlan, ledger: Ledger, settings: SweepSettings, reducers, matches: np.ndarray) -> np.ndarray:
     """Per query, the rows reducing it builds: its matches; with a gate, the
     (scan, query) pairs of a query with matches, whose evidence is walked
-    over them; with a reducer that zero-fills, every eligible cell. So a
+    over them; with a reducer that zero-fills, every eligible cell; and its
+    shadow rows (one per matched cell, or per eligible cell). So a
     bucket is bounded by what is built, not only by what matched: a
     thousand unmatched global queries cost nothing to gate, and their
     zero-filled trace is sized as the trace it is."""
     weight = matches.astype(np.int64).copy()
     fills = _fills(reducers)
-    if settings.gate is None and not fills:
+    eligible_shadows = any(sh.cells == "eligible" for sh in settings.shadows.values())
+    if any(sh.cells == "matched" for sh in settings.shadows.values()):
+        # At most one shadow row per matched cell, and so per match.
+        weight += matches.astype(np.int64)
+    if settings.gate is None and not fills and not eligible_shadows:
         return weight
     every = np.arange(plan.n_queries, dtype=np.int64)
     for level in plan.levels:
@@ -1760,8 +1943,13 @@ def _reduce_weights(plan: QueryPlan, ledger: Ledger, settings: SweepSettings, re
         pairs = eligible_counts(plan, ledger, level, every)
         if settings.gate is not None:
             weight += np.where(matches > 0, pairs, 0)
-        if fills:
-            weight += pairs * channels.counts()
+        shadowed = settings.shadows_for(level)
+        if fills or (shadowed is not None and shadowed.cells == "eligible"):
+            # Every eligible cell, built once by a zero-filling reducer or a
+            # shadow row each; both when both (Codex's review of §1.5: the
+            # shadows were not counted).
+            both = fills and shadowed is not None and shadowed.cells == "eligible"
+            weight += pairs * channels.counts() * (2 if both else 1)
     return weight
 
 

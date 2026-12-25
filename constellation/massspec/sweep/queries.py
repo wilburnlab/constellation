@@ -102,10 +102,22 @@ class QueryPlan:
     #: can be matched in. None (a plan matched at MS1 only): M0 alone.
     isolation: Isolation = field(default_factory=Isolation)
     envelope: IsolationEnvelope | None = None
+    #: Each query's MS1 interval where it is not ``rt_lo`` / ``rt_hi``: widened
+    #: to the MS1 scans that bracket its MS2 scans, so a co-isolation share
+    #: has both (``sweep.windows.with_ms1_brackets``; ladder-evidence §1.5).
+    #: None: every level is matched in the one interval.
+    ms1_rt_lo: np.ndarray | None = None
+    ms1_rt_hi: np.ndarray | None = None
 
     @property
     def n_queries(self) -> int:
         return int(self.rt_lo.size)
+
+    def rt_bounds(self, level: int) -> tuple[np.ndarray, np.ndarray]:
+        """Each query's inclusive retention-time interval at ``level``."""
+        if level == 1 and self.ms1_rt_lo is not None:
+            return self.ms1_rt_lo, self.ms1_rt_hi
+        return self.rt_lo, self.rt_hi
 
     def global_query(self, queries: np.ndarray) -> np.ndarray:
         """The number each of ``queries`` has in the plan this one was taken
@@ -134,6 +146,8 @@ class QueryPlan:
             query_ids=self.global_query(queries),
             isolation=self.isolation,
             envelope=None if self.envelope is None else self.envelope.take(queries),
+            ms1_rt_lo=None if self.ms1_rt_lo is None else self.ms1_rt_lo[queries],
+            ms1_rt_hi=None if self.ms1_rt_hi is None else self.ms1_rt_hi[queries],
         )
 
     @cached_property
@@ -172,6 +186,10 @@ class QueryPlan:
                 "precursor_mz_derived": pa.array(self.precursor_mz_derived),
                 "rt_lo": pa.array(self.rt_lo),
                 "rt_hi": pa.array(self.rt_hi),
+                "ms1_rt_lo": pa.array(self.ms1_rt_lo, pa.float64()) if self.ms1_rt_lo is not None
+                else pa.nulls(self.n_queries, pa.float64()),
+                "ms1_rt_hi": pa.array(self.ms1_rt_hi, pa.float64()) if self.ms1_rt_hi is not None
+                else pa.nulls(self.n_queries, pa.float64()),
                 "assigned_scan": pa.array(
                     self.assigned_scan.astype(np.int32), mask=self.assigned_scan < 0
                 ),
@@ -319,6 +337,7 @@ class QueryPlan:
             precursor_mz_derived=queries.column("precursor_mz_derived").to_numpy(zero_copy_only=False),
             rt_lo=queries.column("rt_lo").to_numpy(),
             rt_hi=queries.column("rt_hi").to_numpy(),
+            **_ms1_bounds(queries),
             assigned_scan=queries.column("assigned_scan").fill_null(-1).to_numpy().astype(np.int64),
             isotopes=of(ISOTOPES, ()) if 1 in levels else None,
             fragments=of(FRAGMENTS, loss_ids) if any(level >= 2 for level in levels) else None,
@@ -402,6 +421,8 @@ def _channel_table(c: Channels) -> pa.Table:
             "loss_id": loss_names.take(pa.array(c.loss.astype(np.int64))) if frag else pa.nulls(n, pa.string()),
             "abundance": pa.array(c.abundance, mask=np.isnan(c.abundance)),
             "evidence_key": pa.array(c.evidence_key),
+            "tolerance": pa.nulls(n, pa.float64()) if c.tolerance is None else pa.array(c.tolerance),
+            "tolerance_unit": pa.nulls(n, pa.string()) if c.tolerance is None else pa.array([c.tolerance_unit] * n),
         },
         schema=SWEEP_CHANNEL_TABLE,
     )
@@ -421,6 +442,10 @@ def _channels_from_table(kind: int, rows: pa.Table, n_queries: int, loss_ids: tu
         raise ValueError(f"channels name losses the plan does not list ({loss_ids}): "
                          f"{pc.unique(names.filter(unknown)).to_pylist()[:5]}")  # fmt: skip
     loss = found.fill_null(-1).to_numpy(zero_copy_only=False).astype(np.int16) + 1
+    own = "tolerance" in rows.column_names and rows.num_rows > 0 and rows.column("tolerance").null_count == 0
+    units = pc.unique(rows.column("tolerance_unit")).to_pylist() if own else []
+    if len(units) > 1:
+        raise ValueError(f"channels of one kind with tolerances in several units: {units}")
     return Channels(
         kind=kind,
         offsets=offsets,
@@ -434,6 +459,8 @@ def _channels_from_table(kind: int, rows: pa.Table, n_queries: int, loss_ids: tu
         abundance=rows.column("abundance").to_numpy(zero_copy_only=False).astype(np.float32),
         evidence_key=col("evidence_key", np.int32, 0),
         loss_ids=loss_ids,
+        tolerance=rows.column("tolerance").to_numpy().astype(np.float64) if own else None,
+        tolerance_unit=units[0] if own else None,
     )
 
 
@@ -755,6 +782,14 @@ def _join_plans(t: pa.Table, order: np.ndarray, plans: list[QueryPlan]) -> Query
         isolation=first.isolation,
         envelope=envelope,
     )
+
+
+def _ms1_bounds(queries: pa.Table) -> dict[str, np.ndarray | None]:
+    """A plan's own MS1 bounds as written (null for none)."""
+    if "ms1_rt_lo" not in queries.column_names or queries.column("ms1_rt_lo").null_count == queries.num_rows:
+        return {}
+    return {name: queries.column(name).fill_null(np.nan).to_numpy().astype(np.float64)
+            for name in ("ms1_rt_lo", "ms1_rt_hi")}  # fmt: skip
 
 
 def _merge_report(into: dict[str, Any], part: dict[str, Any]) -> None:

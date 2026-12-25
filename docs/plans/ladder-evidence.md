@@ -398,6 +398,18 @@ sweep's own kernels and rules, so they inherit its guarantees.
     0.01, and a query whose RT window cuts a flank still gets both brackets;
   - identical across layouts and worker counts.
 - **Bench:** the time and memory §1.4 and §1.5 add to a sweep, and the window sweep's time, per run.
+- Built: `SweepSettings.rules`, `AnyWithin`, `Channels.tolerance`, `sweep.shadows`, `sweep.windows`
+  ([sweep.md](sweep.md), "Ragged matches, shadow channels and window channels"). Four departures
+  from the text above, each for a reason given there: the option to keep shadow matches is a mask per
+  cell of which shadows hit; the window totals are joined to a search's pairs by scan id in
+  `co_isolation` rather than written into the ledger every sweep shares; a query's MS1 reaches both
+  brackets through an MS1 interval of its own (`with_ms1_brackets`), which leaves its MS2 cells as
+  they were; and, after Codex's review of the branch, the totals are summed over each window's own
+  bounds, not matched as a channel at its centre with its half-width (which cannot hold the bounds in
+  floating point; `Channels.tolerance` stays, a general per-channel tolerance), and the purity's
+  numerator is the precursor's points over its transmitted envelope, each once, not Σ I_k·T_k over
+  the reporting channels (unknown where a transmitted isotope has no channel). MS1 shadows are
+  refused precursor-major.
 
 ## 2. Candidate space
 

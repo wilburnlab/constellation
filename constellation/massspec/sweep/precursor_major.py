@@ -95,6 +95,11 @@ def _refuse(source, plan: QueryPlan, settings) -> PrecursorMajor:
             f"the point feature(s) {', '.join(whole)} rank a whole MS1 scan's points, and a precursor-major "
             "sweep reads each unit's m/z slice of them: sweep with layout='scan_major' for them at MS1"
         )
+    if settings.shadows_for(1) is not None and 1 in plan.levels:
+        raise ValueError(
+            "MS1 shadows lie up to 23 lattice steps from each channel, and a precursor-major sweep reads each "
+            "unit's MS1 points within its channels' tolerance: sweep with layout='scan_major' for them at MS1"
+        )
     bundle = Path(source)
     layout = find_precursor_major(bundle)
     if layout is None:
@@ -305,7 +310,8 @@ def _eligible_scans(plan: QueryPlan, ledger: Ledger, level: int, window, scans_o
         if scans_of_windows is None else scans_of_windows  # fmt: skip
     if not has.any():
         return np.empty(0, np.int64)
-    t0, t1 = float(plan.rt_lo[has].min()), float(plan.rt_hi[has].max())
+    rt_lo, rt_hi = plan.rt_bounds(level)
+    t0, t1 = float(rt_lo[has].min()), float(rt_hi[has].max())
     rt = ledger.rt[rows]
     rows = rows[(rt >= t0) & (rt <= t1)]
     scan = ledger.scan[rows]
@@ -408,7 +414,10 @@ def _ms1_intervals(plan: QueryPlan, settings, axis) -> np.ndarray:
     if mz.size == 0:
         return np.empty((0, 2))
     value, unit = settings.tolerance(1)
-    half = mz * value * 1e-6 if unit == "ppm" else np.full(mz.size, float(value))
+    if channels.tolerance is not None:
+        # A channel's own tolerance (window channels, §1.5).
+        value, unit = channels.tolerance, channels.tolerance_unit
+    half = mz * value * 1e-6 if unit == "ppm" else np.broadcast_to(np.asarray(value, np.float64), mz.shape)
     shift = 0.0
     if axis is not None:
         _, ys = axis.knots(1)
@@ -626,7 +635,7 @@ def _unit_task(work: str, index: int, unit: QueryPlan, blocks: list, ledger: Led
                 _STATS["gate_first_matched"] = _STATS.get("gate_first_matched", 0) + int(passing.sum())
                 found = _MapOut.concat([_map_block(block, batch_plan, settings, evidence=False, only=passing)
                                         for block in blocks]) if passing.any() else _MapOut.concat([])  # fmt: skip
-                out = _MapOut(found.matches, ev.evidence, ev.claims)
+                out = _MapOut(found.matches, ev.evidence, ev.claims, shadows=found.shadows)
             else:
                 out = _MapOut.concat([_map_block(block, batch_plan, settings) for block in blocks])
             batch = _batch(batch_plan, queries, out, ledger, order, settings, None)

@@ -162,6 +162,13 @@ class Dense:
     #: matched point's value, NaN where nothing matched (and in padding) or
     #: a rule aggregated several points.
     features: dict[str, torch.Tensor] = field(default_factory=dict)
+    #: The cells' shadows (``SweepSettings.shadows``; ``sweep.shadows``),
+    #: ``[Q, S, C]`` in the view's dtype, None at a level without them: the
+    #: chance count h and the mean intensity of the positions hit. NaN where
+    #: a cell was not given shadows (padding, not acquired, or unmatched
+    #: under ``cells="matched"``); a count of 0 has a NaN intensity.
+    shadow_count: torch.Tensor | None = None
+    shadow_intensity: torch.Tensor | None = None
 
     @property
     def shape(self) -> tuple[int, int, int]:
@@ -269,31 +276,39 @@ class Dense:
 
 def _overlap_groups(mz: np.ndarray, c_valid: np.ndarray, tolerance) -> np.ndarray:
     """``[Q, C]``: each channel's overlap group (``Dense.overlap_group``):
-    channels taken in m/z order, a new group wherever a channel's window
-    and the previous one's do not overlap; named by the group's first
-    channel. -1 for padding."""
+    the channels whose windows overlap, directly or through others, as a
+    union of intervals: taken by their windows' lower ends, a new group
+    wherever a window starts past every window before it ends; named by
+    the group's lowest channel index. -1 for padding. ``tolerance`` is the
+    level's ``(value, unit)``, or ``(values, unit)`` with ``values`` a
+    ``[Q, C]`` array of each channel's own (``Channels.tolerance``): until
+    Codex's review of §1.5 the level's was used for channels with their
+    own, and only neighbours in m/z were compared, so a wide window
+    holding a narrower one's far neighbour split their group."""
     n_q, n_c = mz.shape
     out = np.full((n_q, n_c), -1, np.int64)
     if n_q == 0 or n_c == 0:
         return out
     value, unit = tolerance
-    key = np.where(c_valid, mz, np.inf)
-    by = np.argsort(key, axis=1, kind="stable")
-    smz = np.take_along_axis(key, by, axis=1)
-    half = smz * float(value) * 1e-6 if unit == "ppm" else np.full_like(smz, float(value))
-    ok = np.isfinite(smz)
-    with np.errstate(invalid="ignore"):  # padding is inf, and inf − inf is NaN
-        gap = np.diff(smz, axis=1)
-        reach = half[:, 1:] + half[:, :-1]
+    value = np.broadcast_to(np.asarray(value, np.float64), mz.shape)
+    with np.errstate(invalid="ignore"):
+        half = mz * value * 1e-6 if unit == "ppm" else value.copy()
+        ok = c_valid & np.isfinite(mz) & np.isfinite(half)
+        lo = np.where(ok, mz - half, np.inf)
+        hi = np.where(ok, mz + half, -np.inf)
+    by = np.argsort(lo, axis=1, kind="stable")
+    slo = np.take_along_axis(lo, by, axis=1)
+    reach = np.maximum.accumulate(np.take_along_axis(hi, by, axis=1), axis=1)
+    sok = np.take_along_axis(ok, by, axis=1)
     new = np.ones((n_q, n_c), bool)
-    new[:, 1:] = ~(ok[:, 1:] & ok[:, :-1] & (gap <= reach))
-    group = np.cumsum(new, axis=1) - 1  # per query, 0..g in m/z order
+    new[:, 1:] = ~(sok[:, 1:] & sok[:, :-1] & (slo[:, 1:] <= reach[:, :-1]))
+    group = np.cumsum(new, axis=1) - 1  # per query, 0..g in order of lower ends
     # Name each group by its lowest channel index.
     first = np.full((n_q, n_c), n_c, np.int64)
     rows = np.repeat(np.arange(n_q), n_c)
     np.minimum.at(first, (rows, group.reshape(-1)), by.reshape(-1))
     named = np.take_along_axis(first, group, axis=1)
-    np.put_along_axis(out, by, np.where(ok, named, -1), axis=1)
+    np.put_along_axis(out, by, np.where(sok, named, -1), axis=1)
     return out
 
 
@@ -310,10 +325,10 @@ def dense_view(batch: QueryBatch, level: int, *, queries: np.ndarray | None = No
     channels = plan.channels_for_level(level)
     if channels is None:
         raise ValueError(f"the plan has no channels at MS{level}")
-    if batch.settings.rule.name == "all":
+    if batch.settings.rule_for(level).name == "all":
         raise ValueError(
-            "the dense view holds one value per cell, and the 'all' rule gives a cell every point within "
-            "tolerance: use the cell view (QueryBatch.cells), or sweep with 'nearest' or 'sum'"
+            f"the dense view holds one value per cell, and MS{level}'s 'all' rule gives a cell every point "
+            "within tolerance: use the cell view (QueryBatch.cells), or match the level with 'nearest' or 'sum'"
         )
     qs = np.asarray(batch.queries if queries is None else queries, dtype=np.int64)
     if queries is not None and qs.size:
@@ -346,6 +361,9 @@ def dense_view(batch: QueryBatch, level: int, *, queries: np.ndarray | None = No
 
     mz = per_channel(channels.mz, np.nan, np.float64)
     abundance = per_channel(channels.abundance, np.nan, np.float32)
+    # A channel's own tolerance where the plan gives one (window channels, §1.5).
+    own_tolerance = (None if channels.tolerance is None
+                     else (per_channel(channels.tolerance, np.nan, np.float64), channels.tolerance_unit))
 
     # Each slot: its ledger row and what the ledger says of it.
     row = np.full((n_q, n_s), -1, np.int64)
@@ -421,6 +439,7 @@ def dense_view(batch: QueryBatch, level: int, *, queries: np.ndarray | None = No
         if qi.size:
             acquired[qi, si] &= ~scans.in_gap(row[qi, si][:, None], mz[qi])
     acquired |= matched
+    shadows = _shadows(batch, level, qs, qpos, pr, slot, n_s, n_c, matched, acquired, values)
 
     def t(a: np.ndarray, dtype_: torch.dtype | None = None) -> torch.Tensor:
         out = torch.from_numpy(np.ascontiguousarray(a))
@@ -451,13 +470,45 @@ def dense_view(batch: QueryBatch, level: int, *, queries: np.ndarray | None = No
         mz=t(mz),
         abundance=t(abundance),
         **{name: t(per_channel(getattr(channels, name), pad, np.int64)) for name, pad in _CHANNEL_COLUMNS.items()},
-        overlap_group=t(_overlap_groups(mz, c_valid, batch.settings.tolerance(level))),
+        overlap_group=t(_overlap_groups(mz, c_valid, own_tolerance if own_tolerance is not None
+                                                   else batch.settings.tolerance(level))),
         _ledger_present=scans.present,
         centroiders=scans.centroiders,
         **(_transmission(plan, scans, qs, row, valid) if level > 1 else {}),
         **(_header(plan, scans, qs, row, valid) if level == 2 else {}),
         features={name: t(v) for name, v in features.items()},
+        **{name: t(v) for name, v in shadows.items()},
     )
+
+
+def _shadows(batch, level, qs, qpos, pr, slot, n_s, n_c, matched, acquired, values) -> dict[str, np.ndarray]:
+    """``Dense.shadow_count`` and ``shadow_intensity`` (none at a level
+    without shadows): 0 and NaN on every cell given shadows, then each
+    shadow row laid onto its cell."""
+    shadowed = batch.settings.shadows_for(level)
+    if shadowed is None:
+        return {}
+    n_q = qs.size
+    given = matched if shadowed.cells == "matched" else acquired
+    count = np.full((n_q, n_s, n_c), np.nan, values)
+    count[given] = 0
+    intensity = np.full((n_q, n_s, n_c), np.nan, values)
+    sh = batch.shadows_of(level, qs)
+    if sh.n:
+        order = batch.scan_order
+        span = int(order.max()) + 1 if order.size else 1
+        pair_key = qpos.astype(np.int64) * span + order[pr]
+        sq = np.searchsorted(qs, sh.query)
+        key = sq.astype(np.int64) * span + order[batch.scans.rows_of(sh.scan)]
+        p = np.minimum(np.searchsorted(pair_key, key), max(pair_key.size - 1, 0))
+        found = (pair_key.size > 0) & (pair_key[p] == key)
+        sq, ss, sc = sq[found], slot[p[found]], sh.channel[found]
+        keep = given[sq, ss, sc]
+        sq, ss, sc = sq[keep], ss[keep], sc[keep]
+        at = np.flatnonzero(found)[keep]
+        count[sq, ss, sc] = sh.count[at]
+        intensity[sq, ss, sc] = sh.intensity[at]
+    return {"shadow_count": count, "shadow_intensity": intensity}
 
 
 def _transmission(plan, scans, qs: np.ndarray, row: np.ndarray, valid: np.ndarray) -> dict[str, torch.Tensor]:

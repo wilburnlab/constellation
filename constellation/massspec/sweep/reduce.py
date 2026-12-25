@@ -25,6 +25,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from constellation.massspec.sweep.evidence import Decision, Evidence
+from constellation.massspec.sweep.shadows import Shadows
 from constellation.massspec.sweep.header import HeaderMatch, header_match
 from constellation.massspec.sweep.queries import Channels, QueryPlan
 from constellation.massspec.sweep.schedule import (
@@ -96,6 +97,9 @@ def gaps_from_windows(windows: list) -> tuple[np.ndarray | None, np.ndarray, np.
                     upper.append(lo)
         offsets.append(len(lower))
     return np.asarray(offsets, np.int64), np.asarray(lower, np.float64), np.asarray(upper, np.float64)
+
+#: The run a ledger's table is of (``Ledger.source``), in its schema metadata.
+RUN_KEY = b"x.massspec.sweep.run"
 
 
 @dataclass(frozen=True)
@@ -181,6 +185,11 @@ class Ledger:
     #: filter strings): scan by scan, from the scan event or filter string,
     #: never from a test of the whole run.
     dependent: np.ndarray | None = None
+    #: The run the scans are of (``engine.run_identity``: its scan metadata's
+    #: bytes and its peak parts), so that something made of one run (window
+    #: totals) is never joined to another's by scan number; None for a
+    #: table of points.
+    source: str | None = None
     #: Built on first use: each level's WindowIndex (eligibility is
     #: decided on it at every call, so it is built once, not regrouped).
     _cache: dict = field(default_factory=dict, compare=False, repr=False)
@@ -369,7 +378,7 @@ class Ledger:
 
     def table(self) -> pa.Table:
         parent = np.where(self.parent >= 0, self.scan[np.maximum(self.parent, 0)], -1) if self.n else self.parent
-        return pa.table(
+        table = pa.table(
             {
                 "scan": pa.array(self.scan.astype(np.int32)),
                 "level": pa.array(self.level.astype(np.int8)),
@@ -400,6 +409,9 @@ class Ledger:
             },
             schema=SWEEP_SCAN_TABLE,
         )
+        if self.source is None:
+            return table
+        return table.replace_schema_metadata({**(table.schema.metadata or {}), RUN_KEY: self.source.encode()})
 
     def _windows_column(self) -> pa.Array:
         """Each scan's ranges when it has several (null otherwise), from its
@@ -575,8 +587,9 @@ def _eligible_ranges(plan: QueryPlan, s: Ledger, level: int, queries: np.ndarray
     fragments = level > 1
     assigned = plan.assigned_scan if fragments else None
     scan_rows = s.scan_rows(plan.assigned_scan) if fragments and (plan.assigned_scan >= 0).any() else None
-    q, start, count = eligible_pairs(index, queries, plan.isolation_points if fragments else None, plan.rt_lo,
-                                     plan.rt_hi, assigned, gate=fragments, isolation=plan.isolation,
+    rt_lo, rt_hi = plan.rt_bounds(level)
+    q, start, count = eligible_pairs(index, queries, plan.isolation_points if fragments else None, rt_lo,
+                                     rt_hi, assigned, gate=fragments, isolation=plan.isolation,
                                      scan_rows=scan_rows)  # fmt: skip
     if q.size:
         yield q, index.rows, start, count
@@ -661,6 +674,9 @@ class QueryBatch:
     #: it a bucket is sized by matches alone and its dense views can be
     #: many times larger (5× in a test; review V6).
     sized_for_cells: bool = True
+    #: Shadow counts of these queries' cells, sorted by (query, level, scan,
+    #: channel); at the levels ``SweepSettings.shadows`` names.
+    shadows: Shadows = field(default_factory=Shadows.empty)
     #: Built on first use (not copied by ``replace``): facts about the
     #: matches a dense view asks again at every call.
     _cache: dict = field(default_factory=dict, init=False, compare=False, repr=False)
@@ -679,6 +695,7 @@ class QueryBatch:
             queries=kept,
             matches=m.take(np.flatnonzero(np.isin(m.query, kept))),
             evidence=None if e is None else e.take(np.flatnonzero(np.isin(e.query, kept))),
+            shadows=self.shadows.take(np.flatnonzero(np.isin(self.shadows.query, kept))),
             shared=None if self.shared is None else self.shared[keep],
             decision=Decision(*(getattr(self.decision, f)[keep] for f in
                                 ("applicable", "passed", "n_evidence_scans", "longest_run",
@@ -704,7 +721,7 @@ class QueryBatch:
             qq = np.repeat(q, count)
             rr = r[ragged_arange(start, count)]
             # The ranges are the map's test; held to it rather than trusted.
-            ok = pair_eligible(qq, s.rt[rr], s.scan[rr], self.plan.rt_lo, self.plan.rt_hi,
+            ok = pair_eligible(qq, s.rt[rr], s.scan[rr], *self.plan.rt_bounds(level),
                                self.plan.assigned_scan if level > 1 else None)  # fmt: skip
             q_parts.append(qq[ok])
             r_parts.append(rr[ok])
@@ -820,7 +837,37 @@ class QueryBatch:
         dense over the scans each query could have been matched in (a cell
         outside its scan's acquired m/z range is not one: it was never
         measured; :meth:`eligible_cells`). A rule
-        that gives several points a cell (``all``) gives several rows."""
+        that gives several points a cell (``all``) gives several rows, each
+        with what the cell has (its shadows among them)."""
+        return self._with_shadows(self._cells(level, fill=fill, queries=queries))
+
+    def shadows_of(self, level: int, queries: np.ndarray | None = None) -> Shadows:
+        """The shadow rows at ``level`` (of ``queries``, an ascending subset)."""
+        sh = self.shadows
+        keep = sh.level == level
+        if queries is not None:
+            keep &= np.isin(sh.query, queries)
+        return sh.take(np.flatnonzero(keep))
+
+    def _with_shadows(self, cells: Cells) -> Cells:
+        """``cells`` with their shadows (``sweep.shadows``), where the level has
+        them: each row its cell's chance count, mean hit intensity and hit
+        mask. A cell given shadows with no row has none (0, NaN, 0); with
+        ``cells="matched"`` an unmatched cell was given none (-1, NaN, 0)."""
+        shadowed = self.settings.shadows_for(cells.level)
+        if shadowed is None:
+            return cells
+        sh = self.shadows_of(cells.level)
+        at = _find_cells((sh.query, sh.scan, sh.channel), (cells.query, cells.scan, cells.channel))
+        found = at >= 0
+        src = np.maximum(at, 0)
+        defined = cells.matched if shadowed.cells == "matched" else np.ones(cells.n, bool)
+        count = np.where(found, sh.count[src] if sh.n else 0, np.where(defined, 0, -1)).astype(np.int64)
+        intensity = np.where(found, sh.intensity[src] if sh.n else np.nan, np.nan)
+        hits = np.where(found, sh.hits[src] if sh.n else 0, 0).astype(np.int64)
+        return replace(cells, shadow_count=count, shadow_intensity=intensity, shadow_hits=hits)
+
+    def _cells(self, level: int, *, fill: bool = True, queries: np.ndarray | None = None) -> Cells:
         channels = self.plan.channels_for_level(level)
         if channels is None:
             raise ValueError(f"the plan has no channels at MS{level}")
@@ -929,6 +976,31 @@ def _unmatched_features(parts: Mapping[str, np.ndarray], n: int) -> dict[str, np
     return {k: np.concatenate([v, np.full(n, np.nan)]) for k, v in parts.items() if k.startswith(FEATURE_PREFIX)}
 
 
+def _find_cells(have: tuple[np.ndarray, ...], want: tuple[np.ndarray, ...]) -> np.ndarray:
+    """For each key of ``want`` (columns of non-negative integers), its row
+    in ``have`` (unique keys), or -1."""
+    n = want[0].size
+    if have[0].size == 0 or n == 0:
+        return np.full(n, -1, np.int64)
+    width = [int(max(h.max(), w.max())) + 1 for h, w in zip(have, want)]
+    if float(np.prod([float(x) for x in width])) < 2.0**62:
+        def key(cols):
+            k = np.zeros(cols[0].size, np.int64)
+            for c, w in zip(cols, width):
+                k = k * w + c.astype(np.int64)
+            return k
+
+        hk, wk = key(have), key(want)
+    else:
+        _, inverse = np.unique(np.concatenate([np.c_[have], np.c_[want]]), axis=0, return_inverse=True)
+        inverse = inverse.ravel()
+        hk, wk = inverse[: have[0].size], inverse[have[0].size :]
+    order = np.argsort(hk, kind="stable")
+    at = np.searchsorted(hk[order], wk)
+    at_c = np.minimum(at, hk.size - 1)
+    return np.where((at < hk.size) & (hk[order][at_c] == wk), order[at_c], -1)
+
+
 def _cells(level: int, channels: Channels, scans: Ledger, query_ids, columns: Mapping[str, np.ndarray]) -> Cells:
     """A :class:`Cells` from its columns, the feature columns gathered."""
     features = {k[len(FEATURE_PREFIX):]: v for k, v in columns.items() if k.startswith(FEATURE_PREFIX)}
@@ -962,6 +1034,15 @@ class Cells:
     #: The level's point features (``SweepSettings.point_features``), float64
     #: per row, NaN for an empty cell or an aggregated match.
     features: Mapping[str, np.ndarray] = field(default_factory=dict)
+    #: The cell's shadows (``SweepSettings.shadows``, ``sweep.shadows``;
+    #: ladder-evidence §1.5), None at a level without them: the chance
+    #: count h (-1 for a cell not given shadows: unmatched, under
+    #: ``cells="matched"``), the mean intensity of the positions hit (NaN
+    #: with none, or counted as points), and which positions hit (bit j for
+    #: the j-th shift).
+    shadow_count: np.ndarray | None = None
+    shadow_intensity: np.ndarray | None = None
+    shadow_hits: np.ndarray | None = None
 
     @property
     def n(self) -> int:

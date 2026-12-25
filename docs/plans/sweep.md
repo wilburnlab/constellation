@@ -965,6 +965,171 @@ its settings name to every match and cell (`sweep.features`).
     seven are null throughout on RF30, so this is the worst case, not what the scorer will ask (E
     needs the MS2 percentile). What one feature costs is not measured here.
 
+## Ragged matches, shadow channels and window channels (2026-12-24, `feat/ladder-ragged-matches`, §1.5 of the ladder-evidence plan)
+
+Three inputs the ladder score needs that the sweep could not give: every candidate point of an ion,
+how crowded a scan is around an ion's m/z, and how much MS1 an isolation window let through. All
+three are matching, by the sweep's own kernels and rules.
+
+- **A rule per level.** `SweepSettings.rules` (`{level: rule or its name}`) beside the sweep-wide
+  `rule`, read through `rule_for(level)`, so E's fragments are matched by `all` while MS1 keeps
+  `nearest` or `sum` and its dense view (which a sweep-wide `all` refused). The dense view refuses
+  `all` at its own level only, and the XIC fill follows each level's rule. Shared points are counted
+  per (point, cell) where a level matches point by point and once per cell where it matches a window
+  at a time (`WINDOW_RULES`: `sum`, `any`). Outputs of a sweep with level rules are stamped
+  (`x.massspec.sweep.rules`).
+- **Ragged cells.** Under `all` the cell view (`QueryBatch.cells`) gives every candidate point of a
+  cell with its point id and raw error, empty cells kept; two ions served by one point share its id.
+  Nothing new was needed beyond the per-level rule; the tests hold it (candidates at −1 and +7 ppm,
+  an offset of +8 ppm changing the pick, a shared point and an empty cell, in every layout).
+- **`AnyWithin` (`any`)**: one match per cell holding a point, its point, m/z and intensity those of
+  the most intense point (the lower m/z on a tie), `n_points` the count. Both kernels implement it and
+  are held equal, and to a loop over the points.
+- **A tolerance per channel**, the one engine extension: `Channels.tolerance` with its
+  `tolerance_unit` (one unit for a kind), carried by `take` and the plan's channel table (nullable
+  `tolerance` / `tolerance_unit`, sweep schemas v10) and read by both kernels (the point-driven one
+  widens by the largest and tests each candidate at its own channel's), the claims, and the
+  precursor-major MS1 read. `core.signal.tolerance_window` takes a tensor of tolerances. The evidence
+  gate is refused on such channels (it counts by the level's tolerance).
+- **Shadow channels** (`sweep.shadows`): a cell at m/z m and charge z (the fragment charge, or at MS1
+  the precursor's) has 40 positions m + k·Δ/z, |k| = 4..23, Δ = `MASS_CLUSTER_SPACING` = 1.000495 Da
+  (the prototype's, with its source), each matched by `any` within ±20 ppm. The chance count h is the
+  positions holding a point (0–40, the pilot's); `count="points"` is the bench's (points within ±20
+  ppm of the ion, capped at 40), for parity only. Each cell also gets the mean intensity of its
+  positions' most intense points, and a mask of which positions hit (bit j for the j-th shift), which
+  stands in for the plan's option to keep the shadow matches for diagnostics: it says which shadows
+  hit at eight bytes a cell, and nothing more is ever written. `SweepSettings.shadows` names the
+  levels (`{level: ShadowSettings | dict | True}`) and `cells` says which get them: `matched` (a cell
+  with a match, for scoring) or `eligible` (every eligible cell, matched or not, for fitting). They are
+  reduced in the map: the group's channels that some cell asks for are moved to their 40 positions,
+  matched against the group's scans, and counted per cell, one row a cell with a hit
+  (`SWEEP_SHADOW_TABLE`), which travels as the evidence counts do (in memory sliced by query, on disk
+  as sorted runs under `shadows/`, precursor-major with the unit's matches, the gate decided first or
+  not). `Cells.shadow_count` (−1 where a cell was not given shadows), `shadow_intensity`,
+  `shadow_hits`; `Dense.shadow_count` / `shadow_intensity` (`[Q, S, C]`, NaN where not given). None
+  asked matches nothing for them and gives the same matches. MS1 shadows are refused precursor-major,
+  which reads MS1 by m/z slices 23 lattice steps too narrow. Outputs are stamped
+  (`x.massspec.sweep.shadows`).
+- **Window totals** (`sweep.windows`): for every MS2 scan, the MS1 intensity inside its isolation
+  window, inclusive at the window's own bounds, in the two MS1 scans that bracket it (`ms1_brackets`:
+  the last MS1 before it and the first after, by time and then scan number), each scan's points on
+  the m/z axis named. Under the rectangle filter the sum is the MS1 the window transmitted; a smooth
+  filter is refused until a weighted sum comes with it. `window_totals(bundle)` reads the bundle's
+  scans once and keeps the result beside it (`<bundle>/window_totals/<key>/totals.parquet`,
+  `WINDOW_TOTAL_TABLE`, through `core.stages.stamped_build`), keyed by the bytes of its peak parts and
+  scan metadata, the filter and the **resolved** m/z axis (`latest` names a curve before the key is
+  taken), so every search of the bundle reuses it. Each total records `coverage`, the share of the
+  window's width its bracket acquired (the window's overlap with the scan's range less the gaps between
+  its ranges), and is the MS1 of that part; it is null where the bracket acquired none of the window or
+  the run has no MS1 there. (Codex's review asked for unknown where coverage is missing; the fix first
+  nulled every window not acquired whole, which on RF30 lost the top window of all 2,340 cycles, whose
+  MS1 stops at 1200 Th and whose window at 1200.8. A partial total is kept and marked instead; see the
+  decision below.) The totals carry the run (`engine.run_identity`, also `Ledger.source`: a digest of the
+  scan metadata's bytes and the peak parts' names and sizes), the axis and the filter, and
+  `co_isolation` refuses totals of another run, axis or filter. They were first a sweep of one MS1
+  channel per MS2 scan, its own tolerance the window's half-width (the per-channel tolerance above was
+  made for it); a centre and half-width cannot hold the window's bounds in floating point, so they are
+  summed directly (Codex's review, below).
+- **The co-isolation share** (`co_isolation(batch, totals)`, `CO_ISOLATION_TABLE`): per eligible
+  (query, MS2 scan) pair, the query's own transmitted MS1 and the window's total, both at the same
+  bracketing scans, each interpolated in time to the MS2 scan, then divided (1/1 and 0/99 give 0.01
+  midway). The query's own is the precursor's signal, not its reporting channels: the points matched
+  to its isotope channels from M0 up at its charge (a diagnostic M−1 channel's are interference),
+  **each point once** however many channels matched it, and only where the window transmits the
+  point's own m/z, so the numerator is part of the total. It is known at a bracket only where the query
+  has a channel, acquired there, for every isotope of its envelope the window transmits with a share of
+  at least the isolation's ε (the isotopes that made the pair eligible); otherwise null. So the plan's
+  MS1 channels must cover the envelope (`ChannelSettings(n_isotopes=8)` covers a 40 Th window of a
+  tryptic peptide), the MS1 rule must name its points (`nearest` or `all`; `sum` and `any` are
+  refused) and a charge range is refused. The unclipped value is kept and the value used clipped to 1,
+  flagged where it went over by more than rounding (1e-9), which the numerator being part of the total
+  leaves to a defect alone. A share that used a partial total is flagged `partial`: the MS1 outside
+  the acquired part is unseen, so the share is an upper bound, and the query's own isotopes are all
+  inside the acquired part or the share is unknown. The totals are joined by scan number, not written into the ledger, which
+  every sweep shares. A query's MS1 cells reach both brackets when its plan is widened by
+  `with_ms1_brackets`, which gives the plan an MS1 interval of its own (`QueryPlan.ms1_rt_lo` /
+  `ms1_rt_hi`, read through `rt_bounds(level)` everywhere an interval is, and written with the plan for
+  workers): its MS2 interval, and so its MS2 cells, are unchanged.
+- **Tests** (`tests/test_massspec_sweep_ragged.py`, `tests/test_massspec_sweep_windows.py`, and the
+  kernel and dense tests): the ragged cells and the rule per level above; `any` and per-channel
+  tolerances against a loop over the points, and the two kernels bit for bit; both chance counts
+  against a brute-force count, for matched and unmatched cells; shadows identical in memory, spilled,
+  on two workers and precursor-major (with the gate decided first), in chunks of one or a few cells,
+  and nothing in the output unless asked; window totals against a brute-force sum over the window's own
+  bounds with points 1e-7 Th inside and outside every edge and at the bounds themselves and one float
+  past them, staggered windows among them, the acquired part and its coverage where an MS1 scan stops
+  inside a window (null where it acquired none), a share over such a window flagged, kept and reused, and on the curve `latest` names now; purity 1 alone, 0.7 / 0.3 shared, 0.01 between 1/1 and
+  0/99, both brackets for a query whose interval cuts them (on workers in both layouts too), a point
+  outside the window not counted, the transmitted envelope (unknown without its channels), M−1 not
+  counted, a point two channels match counted once, and totals of another run or axis refused.
+
+### Bench (RF30, after Codex's review)
+
+RF30, the 3,000 predicted precursors of the §1.4 bench, MS2 at 0.35 Da, precursor-major on 4 workers,
+a query summary, plus a reducer that reads every shadow a batch carries (the sweep's cost, not a
+scorer's). Two rounds each, run back to back on one 10-core workstation; peak RSS is the largest
+worker's. RF30 is ion trap, so shadows at ±20 ppm measure cost only, not chance counts that mean
+anything.
+
+| Configuration | Wall (s) | Worker peak (GB) | Matches | Shadow rows |
+|---|---|---|---|---|
+| `nearest` (the §1.4 bench's) | 168, 183 | 1.92, 2.01 | 359,494,851 | — |
+| `all` at MS2 | 186, 235 | 2.13, 2.13 | 539,719,786 | — |
+| `nearest` + matched shadows | 346, 395 | 2.22, 2.16 | 359,494,851 | 272,321,833 |
+| `all` + matched shadows | 550, 494 | 2.50, 2.48 | 539,719,786 | 272,321,833 |
+| `all` + shadows + MS2 percentile | 894, 734 | 2.66, 2.71 | 539,719,786 | 272,321,833 |
+| `nearest` + eligible shadows | 777, 833 | 2.25, 2.26 | 359,494,851 | 313,703,657 |
+| window totals (direct, all 234,000 MS2 scans) | 8.8–25.6 | 0.5 | — | — |
+
+- `nearest` matched the §1.4 bench's 359,494,851 matches exactly. It ran faster than that bench's
+  281 s, which was measured on a busier machine, so the comparison across the two is the match
+  count, not the time.
+- Matched shadows roughly double a sweep. Eligible shadows (for fitting) cost 4.5× it. Percentile on
+  top of `all` adds 50–60 %. These are the costs a scorer pays per run; E's fitting sweep (eligible)
+  runs on its training and null queries only.
+- Window totals take seconds per run and are kept. 2,340 are partial (coverage 0.90, the top window
+  of each cycle, see the decision below). None is null before its MS2 scan, and 100 are null after it
+  (the last cycle has no MS1 after it).
+
+### Codex's review of §1.5 (2026-12-24)
+
+Eight defects, each fixed with a test that fails on the code before (216 targeted tests had passed;
+Codex reproduced each outside them):
+
+1. **The share was of the reporting channels.** Σ I_k·T_k over the plan's isotope channels: a window
+   around an isolated M+3 (≈2 % of PEPTIDEK, so eligible) read 0 with the default M0–M+2, and an M−1
+   channel's interference read as the query's own (25 % read 100 %). Now the precursor's points from M0
+   up, the envelope's transmitted isotopes required, unknown without them.
+2. **`latest` went into the totals' key as the word**, so totals of one curve were reused for the next
+   after it was saved (363,433.6 against 361,861.9). The axis is resolved first.
+3. **A point two channels matched was counted twice** (overlapping per-channel or level tolerances:
+   25 % read 50 %, or 2.0 unclipped), and the dense view's overlap groups ignored a channel's own
+   tolerance and compared m/z neighbours only. Points are counted once by their id; groups are unions
+   of each channel's own window.
+4. **Totals of another run were joined by scan number without a word** (25 % read 10 %). They carry
+   the run, axis and filter, and are refused against another.
+5. **A window's bounds were a centre and half-width**: [400.0, 401.3] ended at 401.29999999999995 and
+   left out the point at 401.3 (5, not 15), and the test's oracle did the same arithmetic. Totals are
+   summed over the bounds themselves; the oracle compares the stored bounds.
+6. **Eligible shadows paired every scan of a group with every channel first** (1.0 GB peak for 400
+   scans × 50,000 channels keeping 100,000 cells; 31 MB now), and reduce buckets did not count shadow
+   rows. Cells are found from each query's interval, matched a bounded chunk at a time, each chunk in
+   its own scans, and counted when buckets are sized.
+7. **`rules` was inserted before `gate`**, so `SweepSettings(tolerances, Nearest(), EvidenceGate(...))`
+   took the gate for rules. The new fields follow the old ones.
+8. **`any` took the first point of a cell with a NaN beside its maximum** ([1, NaN, 20] gave 1):
+   `maximum.reduceat` propagates NaN; `fmax` does not.
+
+### Decision: a window acquired in part (2026-12-24, for the PI's review)
+
+The review's fix to finding 5 first made a total null unless its MS1 scan acquired the whole window.
+RF30's MS1 range ends at 1200 Th, and the top window of every cycle at 1200.796, so that rule left
+2,340 of 234,000 windows with no total at either bracket. The rule now is a total over the acquired
+part, with its `coverage` (0.90 for those windows), and a share computed from it is flagged
+`partial`. The share is then an upper bound. A query whose transmitted isotope lies outside the
+acquired part has no cell there and stays unknown, as finding 1 requires. A consumer that wants the
+strict rule filters on `coverage == 1` or `partial`.
+
 ## Still to do
 
 - P7: the two-pass gate is built inside a precursor-major unit (`gate_first`, above); the scan-major
