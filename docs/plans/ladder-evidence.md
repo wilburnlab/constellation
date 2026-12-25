@@ -912,6 +912,137 @@ otherwise.
   - competition reads MS1 only at the brackets of eligible MS2 scans (M7);
   - a deletion with several parents has a relation per parent (M8, with §2's review).
 
+### 3.8 Design for the fit, PR B (2026-12-25)
+
+Written before coding, on §3.6 B as revised by §3.7 (Codex's design review). Two fits share one
+package, `massspec.search.ladder.fit`, and one trace, `core.stats.fit_trace`.
+
+**The trace (`core.stats.fit_trace`).** Generic: any iterative fit in the package can use it.
+- `FIT_TRACE_TABLE` (registered, `schema_version` 1), long form:
+  - identity: `fit` (the fit's id), `stage`, `group` (e.g. the mode and fold), `iteration`;
+  - values: `parameter`, `index`, `value`;
+  - per row, null where it does not apply: `objective`, `max_rel_change`, `residual` (a solve's
+    final Σ − target), `bracket` (its final bracket width), `pinned` (it ended at a bracket end),
+    `converged`, `stop_reason`.
+- `FitTrace`, a recorder: `record(stage, group, iteration, **arrays)`, `solve(...)` for a bisection,
+  `end(stage, group, converged, stop_reason)` and `table()`.
+- Every EM iteration writes its parameters and objective; every bisection solve its result, residual,
+  bracket and pin.
+- `trace_key(table)`, a BLAKE2b digest over the table's values in its canonical sort. The parameter
+  set's metadata names it, so the parameter set's key covers it.
+
+**Parity (`fit_pilot`).** The prototype's `pool_confident_replicate.fit`, `fit_pi`, `fit_a`,
+`fit_kappa` and `hist_density`, ported step for step over the pilot's frozen row shape (the shape
+`replay_pilot` reads, plus `label`, `s` and `fold`):
+- the chance model from the control pairs' in-window ions: κ by 60-step bisection on log κ in [−6, 6],
+  per class with ≥ 2,000 ions with +0.5 on the target, else global; f_N by `hist_density` of matched
+  control percentiles;
+- 60 EM iterations on the training pairs' matched in-window ions (λ_c, μ, σ_b clipped to
+  [0.25, 100], f_R);
+- the hierarchical π: four alternations at 24 coarse classes and 6 supply bins (+0.5 on both
+  targets), then 120 and 360 classes shrunk toward their parents with k = 100, 50 bisections on
+  [−12, 12] each;
+- the fallbacks within a training fold: fewer than 500 training pairs takes the reference mode's
+  parameters of the same fold (none: the mode is skipped, and the pairs it would score are recorded as
+  unscored); fewer than 50,000 control ions borrows κ and f_N from the reference when there is one,
+  else estimates them locally;
+- modes and folds come from the rows (frozen), not from scan metadata or hashing.
+
+Held to an oracle of the pilot's own code: the freeze script runs the pilot's `fit` on a subset of the
+local pilot rows (a few hundred training and control pairs of the two fixture runs) and stores the
+rows and the parameters it gave. The test requires the port to reproduce them to 1e-9 relative. A
+bench script (`scripts/bench-ladder-fit.py`) refits the full local DDA set and compares the result
+with protostar's `params.json` and E. That bench is not a unit test.
+
+**Production (`fit_ladder`).**
+- **Inputs.**
+  - The ion rows of a fitting sweep (`LadderIonReducer`, eligible shadows, every candidate within ±R,
+    one row per empty in-range cell), as one partitioned dataset per run.
+  - The caller's membership table: `acquisition_id`, `query`, `scan`, `role` ∈ {`train`, `null`},
+    and a canonical group key per acquisition.
+  - The ion table gains `mode` and `rt`, so a row carries everything the fit reads.
+- **Folds.** fold = xxh64(seed 0, UTF-8 of `<namespace>:<key>`) & 1. A missing or conflicting key is
+  refused. The membership, group counts and per-mode support are recorded. A fold whose opposite fold
+  has no usable training population is refused, never repaired by borrowing across folds. Parameters
+  are stored by the fold they score; `meta` records which fold they were trained on.
+- **Stage 1, offset calibration** (the raw candidate groups).
+  - Each training cell with candidates in ±R is a group of n candidates.
+  - The likelihood relative to all-background is (1 − λ_c) + (λ_c/n) Σ_j A_j/B_j, with:
+    - A_j = N(x_j − μ_run; 0, σ_b) normalized on ±R, times f_R(r_j);
+    - B_j = f_N(r_j)/(2R).
+  - Posterior weights w_j come from the summands.
+  - M-steps:
+    - λ_c = (Σw + 1)/(groups + 2);
+    - μ_run per (run, analyzer), by the precision-weighted mean;
+    - σ_b by the weighted truncated-normal MLE on ±R, a bounded scalar solve per intensity bin on its
+      sufficient statistics (Σw, Σw·d²);
+    - f_R by the weighted histogram.
+  - f_N comes from the null cells' candidates and is fixed.
+  - The residual mean is 0; each run's offset carries it.
+  - Stop: relative change ≤ 1e-6 (with a floor of 1e-9 near zero), or 200 iterations.
+  - Each accepted iteration's objective is recorded. A decrease is a warning, and an error under
+    `strict`.
+  - A point claimed by several theoretical ions of a pair is used once: groups sharing a point within
+    a scan are dropped from calibration.
+  - A run with fewer than 50 effective anchors (Σw) gets μ_run = 0, flagged.
+  - |μ_run| > R − W is an error asking for a wider R.
+  - A held-out run's μ_run is solved by an E-step with the shared parameters frozen, over that run's
+    anchors (`fit_offsets`).
+- **Stage 2, the selected-channel model.** With the offsets frozen, every training and null cell
+  selects its nearest candidate after the offset and tests |e| ≤ W (production's scoring rule).
+  - κ_c: Σ q = hits over the null cells, one h per cell, misses included. The bisection and the
+    2,000-cell rule are parity's.
+  - f_N: the null hits' percentiles.
+  - EM over the training cells:
+    - E-step: r = π A_W f_R / (π A_W f_R + (1 − π) q B_W f_N) on hits, r = 0 on misses. A_W is the
+      Gaussian normalized on ±W; B_W = 1/(2W).
+    - M-step: π_{c,g} by parity's hierarchy with r as targets, all training cells as channels;
+      σ_b by the truncated MLE on ±W; f_R by the weighted histogram.
+  - The observed log-likelihood is recorded at every iteration.
+  - Supply bins: 6 for a scan g, 12 for a purity g (§3.7 D3).
+- **Fallbacks.** Within a training fold, as in parity, with the reference mode named by the caller (no
+  default).
+- **Outputs.**
+  - a `ParameterSet` (objective `production`, μ = 0, `lam` the calibration λ_c);
+  - `run_offsets` keyed by each run's `Ledger.source` and its analyzer;
+  - `meta`: the membership digest, folds, supports, the code version and the trace key;
+  - the trace.
+
+**Streaming** (§3.7, H8).
+- A first pass projects the fit's columns from the ion rows into a working dataset under `work_dir`:
+  - int16 class, int8 bins and h, float32 x and percentile, the run index and the group boundaries;
+  - training and null rows only, sorted by (run, query, scan, channel), one file per input fragment.
+- Each EM iteration streams that working dataset fragment by fragment in a canonical (path) order and
+  accumulates sufficient statistics in float64:
+  - per class and supply bin: Σr and channels;
+  - per intensity bin: Σw, Σw·d²;
+  - per percentile bin: Σr;
+  - per run: Σw·x/σ², Σw/σ².
+- A cell's rows never straddle a fragment, since the reducer writes whole queries.
+- Memory is bounded by the largest fragment and the statistics. A merge in canonical order makes the
+  result independent of workers, layout and spill.
+
+**p0 and s.** `ladder_p0(evidence, null)` is the rate Σ n_tight / Σ n_in_range over the null pairs
+when they hold ≥ 1,000 channels; else over the off-target pairs (`header_match == 0`); else a given
+pooled rate, else an error. `ladder_s` then gives s per pair, and the training pairs are those of the
+caller's rule (the pilot: in-pool with s ≥ 4; offsets anchored on s ≥ 8).
+
+**Tests.**
+- The trace: schema, round trip, key stability, solve diagnostics.
+- Parity's fit against the pilot's own fit on the frozen subset, to 1e-9 relative.
+- κ against a hand-solved case.
+- The hierarchy's targets.
+- The fallbacks within a fold (fewer than 500 pairs, fewer than 50,000 null ions, a missing
+  reference).
+- Production on synthetic data drawn from the model, with a planted μ_run per run, σ, π and κ:
+  - recovery within sampling error;
+  - a non-decreasing objective;
+  - two candidates per cell keeping responsibilities ≤ 1;
+  - an offset past R − W refused;
+  - a weak run flagged;
+  - folds by hash, with refusals;
+  - the same parameters from one fragment, from many, and from shuffled fragment order.
+
 ## 4. The Counter's joint MS1+MS2 fit
 
 Planned in a new Counter revision plan, to be written, which supersedes the MS2 parts (CR-D3) of
