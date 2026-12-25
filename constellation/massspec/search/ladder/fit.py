@@ -165,22 +165,30 @@ def _sources(ions) -> list[Path]:
     return out
 
 
-def _membership(pairs: pa.Table) -> dict[tuple[int, int, int], int]:
-    role = pairs.column("role").to_pylist()
-    bad = set(role) - {"train", "null"}
+def _membership(pairs: pa.Table) -> pa.Table:
+    """The pairs as (acquisition_id, query, scan, role code: 0 train, 1
+    null), one row per pair; a pair named twice with one role is one row,
+    with two roles an error."""
+    role = pairs.column("role")
+    bad = set(pc.unique(role).to_pylist()) - {"train", "null"}
     if bad:
-        raise ValueError(f"a pair's role is 'train' or 'null', not {sorted(bad)}")
-    keys = zip(pairs.column("acquisition_id").to_pylist(), pairs.column("query").to_pylist(),
-               pairs.column("scan").to_pylist(), strict=True)  # fmt: skip
-    out: dict[tuple[int, int, int], int] = {}
-    for k, r in zip(keys, role, strict=True):
-        code = 0 if r == "train" else 1
-        if out.setdefault(k, code) != code:
-            raise ValueError(f"pair {k} is both a training and a null pair")
-    return out
+        raise ValueError(f"a pair's role is 'train' or 'null', not {sorted(map(str, bad))}")
+    t = pa.table({
+        "acquisition_id": pc.cast(pairs.column("acquisition_id"), pa.int64()),
+        "query": pc.cast(pairs.column("query"), pa.int64()),
+        "scan": pc.cast(pairs.column("scan"), pa.int64()),
+        "_role": pc.cast(pc.equal(role, "null"), pa.int8()),
+    })  # fmt: skip
+    g = t.group_by(["acquisition_id", "query", "scan"]).aggregate([("_role", "min"), ("_role", "max")])
+    conflict = pc.not_equal(g.column("_role_min"), g.column("_role_max"))
+    if pc.any(conflict).as_py():
+        k = g.filter(conflict).slice(0, 1).to_pylist()[0]
+        raise ValueError(f"pair {(k['acquisition_id'], k['query'], k['scan'])} is both a training and a null pair")
+    return pa.table({"acquisition_id": g.column("acquisition_id"), "query": g.column("query"),
+                     "scan": g.column("scan"), "_role": g.column("_role_min")})  # fmt: skip
 
 
-def _project(sources, member, run_index, fold, mode_index, work: Path, n_fit: int):
+def _project(sources, member: pa.Table, run_index, fold, mode_index, work: Path, n_fit: int):
     """Write the fit's columns of the training and null rows, one part per
     source file, sorted by (run, query, scan, channel, point); and count the
     training pairs per fit. A pair's rows are in one file (the reducer
@@ -188,42 +196,36 @@ def _project(sources, member, run_index, fold, mode_index, work: Path, n_fit: in
     work.mkdir(parents=True, exist_ok=True)
     parts = []
     n_pairs = np.zeros(n_fit, np.int64)
-    seen_pairs: set[tuple[int, int, int]] = set()
+    pair_keys = []
     cell_base = 0
+    run_acq = np.array(sorted(run_index), np.int64)
+    run_of = np.array([run_index[a] for a in run_acq], np.int32)
+    mode_names = pa.array(sorted(mode_index, key=mode_index.get), pa.string())
     cols = ["acquisition_id", "query", "scan", "mode", "channel", "ion_class", "g_bin", "point_index",
             "error_raw", "intensity", "percentile", "chance_count"]  # fmt: skip
     for i, src in enumerate(sources):
         t = pq.read_table(src, columns=cols)
         if t.num_rows == 0:
             continue
+        t = t.join(member, keys=["acquisition_id", "query", "scan"], join_type="inner")
+        if t.num_rows == 0:
+            continue
         acq = t.column("acquisition_id").to_numpy()
+        at = np.searchsorted(run_acq, acq)
+        known = (at < run_acq.size) & (run_acq[np.minimum(at, run_acq.size - 1)] == acq)
+        if not known.all():
+            raise ValueError(f"ion rows of acquisitions the runs table does not name: {sorted(set(acq[~known].tolist()))}")
+        run = run_of[at]
+        role = t.column("_role").to_numpy().astype(np.int8)
         q = t.column("query").to_numpy()
         sc = t.column("scan").to_numpy()
-        role = np.fromiter((member.get((int(a), int(b), int(c)), -1) for a, b, c in zip(acq, q, sc, strict=True)),
-                           np.int8, t.num_rows)  # fmt: skip
-        keep = role >= 0
-        if not keep.any():
-            continue
-        unknown = set(np.unique(acq[keep]).tolist()) - set(run_index)
-        if unknown:
-            raise ValueError(
-                f"ion rows of acquisitions the runs table does not name: {sorted(unknown)}"
-            )
-        t = t.filter(pa.array(keep))
-        role = role[keep]
-        acq = acq[keep]
-        q, sc = q[keep], sc[keep]
+        mode = pc.index_in(t.column("mode"), value_set=mode_names).to_numpy(zero_copy_only=False)
+        if np.isnan(np.asarray(mode, np.float64)).any():
+            raise ValueError("ion rows of modes with no name or no fit")
+        mode = np.asarray(mode, np.int64).astype(np.int32)
         ch = t.column("channel").to_numpy()
         has = ~t.column("point_index").is_null().to_numpy(zero_copy_only=False)
         pt = pc.fill_null(t.column("point_index"), -1).to_numpy().astype(np.int64)
-        run = np.array([run_index[int(a)] for a in acq], np.int32)
-        modes = t.column("mode").to_pylist()
-        unk = {m for m in modes if m not in mode_index}
-        if unk:
-            raise ValueError(
-                f"ion rows of modes with no name or no fit: {sorted(map(str, unk))}"
-            )
-        mode = np.array([mode_index[m] for m in modes], np.int32)
         f = mode * 2 + fold[run]
         order = np.lexsort((pt, ch, sc, q, run))
         run, q, sc, ch, pt, has, role, f = (
@@ -241,13 +243,10 @@ def _project(sources, member, run_index, fold, mode_index, work: Path, n_fit: in
         cell_base = int(cell[-1]) + 1
         pnew = np.ones(order.size, bool)
         pnew[1:] = (run[1:] != run[:-1]) | (q[1:] != q[:-1]) | (sc[1:] != sc[:-1])
-        for j in np.flatnonzero(pnew):
-            k = (int(run[j]), int(q[j]), int(sc[j]))
-            if k in seen_pairs:
-                raise ValueError(f"the rows of pair {k} are in more than one file")
-            seen_pairs.add(k)
-            if role[j] == 0:
-                n_pairs[f[j]] += 1
+        starts = np.flatnonzero(pnew)
+        pair_keys.append(np.stack([run[starts].astype(np.int64), q[starts], sc[starts]], 1))
+        tr = starts[role[starts] == 0]
+        np.add.at(n_pairs, f[tr], 1)
         # A point two cells of one pair hold (in one scan): those cells are
         # left out of the calibration.
         shared = np.zeros(order.size, bool)
@@ -288,6 +287,12 @@ def _project(sources, member, run_index, fold, mode_index, work: Path, n_fit: in
         parts.append(path)
     if not parts:
         raise ValueError("none of the ion rows belong to a training or null pair")
+    keys = np.concatenate(pair_keys)
+    o = np.lexsort((keys[:, 2], keys[:, 1], keys[:, 0]))
+    k = keys[o]
+    dup = np.flatnonzero(np.all(k[1:] == k[:-1], axis=1))
+    if dup.size:
+        raise ValueError(f"the rows of pair {tuple(k[dup[0]].tolist())} are in more than one file")
     return parts, n_pairs
 
 
