@@ -1,5 +1,7 @@
 """Single-residue deletions as a search-space stage, and family keys
-(``docs/plans/ladder-evidence.md`` §2, "Design (2026-12-24)")."""
+(``docs/plans/ladder-evidence.md`` §2, "Design (2026-12-24)" and "§2 as
+built, revised after Codex's review"; that review's own cases are in
+``test_search_space_deletions_review.py``)."""
 
 from __future__ import annotations
 
@@ -74,15 +76,24 @@ BASELINE_CONFIGS = {
 
 
 def library_digest(library) -> dict[str, str]:
-    """A SHA-256 per table of its values and column types, and one of the
+    """A SHA-256 per table of its values and its schema (each column's type,
+    nullability and metadata, and the schema's metadata), and one of the
     metadata with input paths reduced to file names: independent of the
-    Parquet writer's version, which a file's bytes are not."""
+    Parquet writer's version, which a file's bytes are not. (The schema was
+    added 2026-12-25, after Codex's review of §2, L5.)"""
     out = {}
     for name in ("proteins", "peptides", "precursors", "fragments", "protein_peptide",
                  "peptide_spans", "span_peptide", "peptide_modifications"):  # fmt: skip
         table = getattr(library, name)
+        schema = table.schema
         text = json.dumps(
-            {"types": [f"{f.name}:{f.type}" for f in table.schema], "values": table.to_pydict()},
+            {
+                "types": [f"{f.name}:{f.type}" for f in schema],
+                "nullable": [f.nullable for f in schema],
+                "field_metadata": [sorted((f.metadata or {}).items()) for f in schema],
+                "schema_metadata": sorted((schema.metadata or {}).items()),
+                "values": table.to_pydict(),
+            },
             sort_keys=True,
             default=repr,
         )
@@ -98,36 +109,36 @@ def library_digest(library) -> dict[str, str]:
 #: code (``7a7674b``, before deletions existed) built it.
 MAIN_DIGESTS = {
     "peptide_decoys": {
-        "proteins": "8f6a4f85dcb9508e16a69a4b351a8e4036d2c5d21b644b21e878c64028c71bda",
-        "peptides": "677e1f1341cf3cf273c0662e39e8ceca1b5af67d231b789f1b0ff7d3c1b48b53",
-        "precursors": "cd85d8650b2c907154d013b2665b705a1190a3a75cd44b1303aaca327667bfe1",
-        "fragments": "deed562210abd009d1b9c8ee4b2f5731a5fc098c7ba9b281b55a81aa11819925",
-        "protein_peptide": "a6c150ce318c6dc88b34ffb74e6e5d82681698974a91eecef5577dc19d653545",
-        "peptide_spans": "1024bfb19525666afd5d62856c58f2ab3ac384ac92f38865a8bc35c267f5b09d",
-        "span_peptide": "19d94ce1746147a40d15af1bd57bca29e4e207ff4551d02f20235b1c5b7ae816",
-        "peptide_modifications": "668dba7ea0db4d82e1ef21f0ba31cf3d3a68f967a380f9291d78d319d7d18bce",
+        "proteins": "b91e3a0155f10ac00171d9bc70b108ddf770ce0ec6217bc5d749e96374cb0b35",
+        "peptides": "118c4c37f9cffc24a1d4584b749b15af971b6c9e9519eb6c6b2f5d8e5297b493",
+        "precursors": "1b23f49d3202a9019d9cd10929c20706eac98f8b4f1bb9f465e3430a5c3ad2a9",
+        "fragments": "d141daa82cc5ede93fea3f6a10fe01db05e329461dc81281316bcc8e51970f09",
+        "protein_peptide": "10dc95ab0a2718575270a73b16c428230cab34618df01d0fea6a4f31ffd96ffd",
+        "peptide_spans": "e7a9a44fcd7b2b257863971bf7b5eecfa224562fcc0892d31e673e34159a8442",
+        "span_peptide": "aa321310817dfbeb50e7321a27aad9834e828bbafbdcdaea1c35336fcbd2550f",
+        "peptide_modifications": "f1da976bc40a6499294c256d05c6fcb2fdcdad656e47274c92dfdda403eefccd",
         "metadata": "8de04f57811a20a6e836268f96ef90c6e7187c0f9106325e9976312a547241c3",
     },
     "reverse_protein": {
-        "proteins": "a0452bc464470ad2c44ae24f17ed05f569035d94c3113ec55f4ddd2d3f625d95",
-        "peptides": "cb337a536586e919e793800cdf03e7a43be8f93fc2b4359dc7356be8ff2dad1a",
-        "precursors": "2ccb054ac25397faa314e8192de97dc5ce069a646deb65a56beff6c2d6235882",
-        "fragments": "deed562210abd009d1b9c8ee4b2f5731a5fc098c7ba9b281b55a81aa11819925",
-        "protein_peptide": "2160b73004bb847bc639d8b43911b1120c117b9098c2b289fbb1d0a69b2869f9",
-        "peptide_spans": "fbca067511f3ca73d2107f465fd73e8c490d4bb26029eca02db620ef4dce49bb",
-        "span_peptide": "918124e13ebd03d70bb3ec7d54ab06e9b66138b3966ecbd0dfbb15bac63f29cb",
-        "peptide_modifications": "ba7299e099c89eb9ef5a83112a161ad42b36f86833ffd6b8aeabf8ade23b3ae9",
+        "proteins": "14463a436995dbc893370993374271308fd59b4dabc0a6b4b3537ebf745368e2",
+        "peptides": "375a2dfd1306552233f4ef02f47a1f6bdfb573823dec6e69351b7a17d042f3eb",
+        "precursors": "d073db8402dc47d3a3446a1428f8946f2a995d6f3a7864e35d4607ea2b1bb216",
+        "fragments": "d141daa82cc5ede93fea3f6a10fe01db05e329461dc81281316bcc8e51970f09",
+        "protein_peptide": "2aecaef42c3479d4554ad5b1b1e643738c64e551a01de170ee3e73bb7151a6df",
+        "peptide_spans": "413cf8937db26801ab8c67d17145bea1548d36784cbfce0bc516942c82499657",
+        "span_peptide": "ff05cd74824aebc11546573a66b65adda12b04f3bbd695988fe702b54c763800",
+        "peptide_modifications": "e6937d4e12fc7e8cd0e53b0abcc0d71d4982c52386356cb03c5cb74cf0f14e76",
         "metadata": "41f620df8e67d0be58fb2e427caf90ed5b153768c2dc4f7750287a8dd6fc0941",
     },
     "labelled_windowed": {
-        "proteins": "8f6a4f85dcb9508e16a69a4b351a8e4036d2c5d21b644b21e878c64028c71bda",
-        "peptides": "c50ef69363e1ae871e6f2d6bf9292560d67dc0d8e408aa4765f6a3f5786f9681",
-        "precursors": "cb691971f147ada3a0964a810859dc42fa091d6213f78cdca76def155be1293b",
-        "fragments": "deed562210abd009d1b9c8ee4b2f5731a5fc098c7ba9b281b55a81aa11819925",
-        "protein_peptide": "0c5d8b5e4a45bee9f5cc02c5bb7e2e186df307b9d21bd255488b939863073c5b",
-        "peptide_spans": "f905e2e592f0fc173322e2ab439fe7c390ce151791623b095068ec366f37ca90",
-        "span_peptide": "a84cef20b4376aba5560065fab601253c8aa5986088ee2a08aaacd00051d4e68",
-        "peptide_modifications": "010f4fb873688da07b51b686cfdc3413f7e7aec9e40d0fe68ee51fd487a0d888",
+        "proteins": "b91e3a0155f10ac00171d9bc70b108ddf770ce0ec6217bc5d749e96374cb0b35",
+        "peptides": "5e9a9c06052bb0a0a93acc5aeca2b1db60962458ca034fcd13945aee2d4229b7",
+        "precursors": "8f7f4ed9c6d2a6616186f47764a92d885eebdbadc6b6d93265e96aa7b33a1c01",
+        "fragments": "d141daa82cc5ede93fea3f6a10fe01db05e329461dc81281316bcc8e51970f09",
+        "protein_peptide": "45873559e1dddeaa368fc2a546aee0ed99fb18fdc6be1d2c042537b59001bcf9",
+        "peptide_spans": "d7f0b25aeb9060c88a1c4770cc98f74a80e0f5a25cfd29fcd8781e73c0658af5",
+        "span_peptide": "045c6eb76b9587ed9e0b0c620c0ac1e05e1f60389d9c96e4edf6d4e18e89baa7",
+        "peptide_modifications": "7b1ef08aca4586467356062eca902e3a2c9dada213babd9f5f0c8023bd19fd85",
         "metadata": "d73d8f3cde48185885f7a26eb659d1326c959ab1bc496ea3ad0d6a5d04ebbd6f",
     },
 }
@@ -224,17 +235,20 @@ def test_deletions_of_runs() -> None:
         (6, 1, "SAPPPGTK"), (7, 1, "SAPPPGLK"), (8, 1, "SAPPPGLT"),
     ]  # fmt: skip
     assert deletions_of("AAA") == [(0, 3, "AA")]
-    with pytest.raises(ValueError, match="at least 2"):
-        Deletions(min_parent_length=1)
+    with pytest.raises(ValueError, match="at least 3"):
+        Deletions(min_parent_length=2)
 
 
 def test_the_pool_gives_the_expected_deletions_and_provenance(tmp_path: Path) -> None:
     lib = build_search_space([_pool(tmp_path)], _settings())
     counts = lib.metadata[SEARCH_SPACE_METADATA_KEY]["counts"]
     deletions = lib.peptides.filter(pc.invert(lib.peptides.column("is_decoy")))
-    expected = set()
-    for seq in POOL.values():
-        expected |= {d for _p, _r, d in deletions_of(seq)}
+    # An oracle apart from deletions_of: every sequence less any one residue,
+    # less those a target is with I and L made one (no terminal rule or
+    # label here sets a deletion's forms apart from a target's).
+    targets = {il_key(seq) for seq in POOL.values()}
+    every = {seq[:i] + seq[i + 1 :] for seq in POOL.values() for i in range(len(seq))}
+    expected = {d for d in every if il_key(d) not in targets}
     held = set(deletions.column("sequence").to_pylist()) - set(POOL.values())
     assert held == expected
     # Every non-decoy peptide is a target or a deletion, and a deletion is a hypothesis.
@@ -249,14 +263,20 @@ def test_the_pool_gives_the_expected_deletions_and_provenance(tmp_path: Path) ->
     assert [(acc[r["protein_id"]], r["start"], r["end"], r["parent_sequence"], r["position"], r["run_length"],
              r["residue"]) for r in rows] == [("T5", 0, 9, "SAPPPGLTK", 2, 3, "P")]  # fmt: skip
     ps = [r for r in lib.peptide_deletions.to_pylist()
-          if r["parent_sequence"] == "SAPPPGLTK" and r["residue"] == "P" and r["protein_id"] is not None]  # fmt: skip
+          if r["parent_sequence"] == "SAPPPGLTK" and r["residue"] == "P" and r["start"] is not None]  # fmt: skip
     assert {r["peptide_id"] for r in ps} == {pid}
     # A deletion has no span edges of its own; its protein edge is its parent's.
     assert lib.span_peptide.filter(pc.equal(lib.span_peptide.column("peptide_id"), pid)).num_rows == 0
     pp = lib.protein_peptide.filter(pc.equal(lib.protein_peptide.column("peptide_id"), pid))
     assert [acc[p] for p in pp.column("protein_id").to_pylist()] == ["T5"]
-    assert counts["deletion_sequences"] == len(expected)
-    assert counts["deletion_peptidoforms"] == int(pc.sum(peptide_families(lib).column("is_deletion")).as_py()) // 2
+    # every distinct deletion sequence of a target span, before the targets
+    # are compared (none of this pool's is a target's)
+    assert counts["deletion_sequences"] == len(every)
+    assert counts["deletions_equal_to_target"] == len(every - expected) == 0
+    fam = peptide_families(lib).join(lib.peptides.select(["peptide_id", "is_decoy"]), keys="peptide_id")
+    is_deletion, is_decoy = fam.column("is_deletion"), fam.column("is_decoy")
+    assert counts["deletion_peptidoforms"] == int(pc.sum(pc.and_(is_deletion, pc.invert(is_decoy))).as_py())
+    assert counts["decoy_deletion_peptidoforms"] == int(pc.sum(pc.and_(is_deletion, is_decoy)).as_py())
 
 
 def test_identical_deletions_collapse_with_a_row_per_parent(tmp_path: Path) -> None:
@@ -343,10 +363,12 @@ def test_deletions_get_decoys_of_their_own(tmp_path: Path) -> None:
     decoys = fam.filter(pc.and_(fam.column("is_deletion"), fam.column("is_decoy")))
     assert deletion.num_rows == decoys.num_rows > 0
     assert set(decoys.column("decoy_of").to_pylist()) == set(deletion.column("peptide_id").to_pylist())
-    # A decoy of a deletion records its deletion's parent, without a span.
+    # A decoy of a deletion records its deletion's parent, on the decoy
+    # protein of the parent's protein, without a span.
     one = decoys.column("peptide_id")[0].as_py()
     rows = _deletion_rows(lib, one)
-    assert rows and all(r["protein_id"] is None and r["start"] is None for r in rows)
+    acc = dict(zip(lib.proteins.column("protein_id").to_pylist(), lib.proteins.column("accession").to_pylist(), strict=True))
+    assert rows and all(acc[r["protein_id"]].startswith("DECOY_") and r["start"] is None for r in rows)
     made_from = _deletion_rows(lib, decoys.column("decoy_of")[0].as_py())
     assert {(r["parent_sequence"], r["position"]) for r in rows} == {(r["parent_sequence"], r["position"]) for r in made_from}
 
@@ -359,6 +381,11 @@ def test_reverse_protein_decoys_are_deduplicated_against_deletions(tmp_path: Pat
     on = build_search_space([fasta], _settings(rules=(), decoys=(DecoySet("reverse-protein"),)))
     assert _rows(off, "EDITPEP")["is_decoy"] is True
     assert _rows(on, "EDITPEP")["is_decoy"] is False
+    # ... and on B alone: the reversed A does not claim it (Codex's review, H2)
+    pid = _rows(on, "EDITPEP")["peptide_id"]
+    acc = dict(zip(on.proteins.column("protein_id").to_pylist(), on.proteins.column("accession").to_pylist(), strict=True))
+    pp = on.protein_peptide.filter(pc.equal(on.protein_peptide.column("peptide_id"), pid))
+    assert [acc[p] for p in pp.column("protein_id").to_pylist()] == ["B"]
     hypotheses = {il_key(s) for s in on.peptides.filter(pc.invert(on.peptides.column("is_decoy"))).column("sequence").to_pylist()}
     decoys = on.peptides.filter(on.peptides.column("is_decoy"))
     assert not hypotheses & {il_key(s) for s in decoys.column("sequence").to_pylist()}
@@ -480,7 +507,8 @@ def test_family_keys_survive_content_ids_and_disk(tmp_path: Path) -> None:
     assert back.peptide_deletions.equals(lib.peptide_deletions)
     assert peptide_families(back).equals(peptide_families(lib))
     assert peptide_families(with_content_ids(lib)).equals(peptide_families(lib))
-    assert peptide_families(lib).schema.metadata[b"schema_version"] == b"1"
+    assert peptide_families(lib).schema.metadata[b"schema_version"] == b"2"
+    assert back.peptide_deletions.schema.metadata[b"schema_version"] == b"2"
 
 
 def test_a_library_without_deletions_has_family_keys(tmp_path: Path) -> None:
@@ -499,7 +527,7 @@ def test_subsets_carry_deletions(tmp_path: Path) -> None:
     one = lib.subset_proteins([acc["T5"]])
     seqs = set(one.peptides.column("sequence").to_pylist())
     assert "SAPPGLTK" in seqs and "PPTIDEK" not in seqs
-    # the decoy of a deletion follows its deletion
+    # the decoy of a deletion stays with its decoy protein
     fam = peptide_families(one).join(one.peptides.select(["peptide_id", "is_decoy"]), keys="peptide_id")
     assert pc.any(pc.and_(fam.column("is_deletion"), fam.column("is_decoy"))).as_py()
     # a deletion's precursor alone keeps its row and its parent span
@@ -558,8 +586,8 @@ def test_the_cli_flags(tmp_path: Path, capsys) -> None:
     out = tmp_path / "space"
     assert _cli("--fasta", str(fasta), "-o", str(out), "--deletion-min-parent-length", "8") == 2
     assert "needs --deletions" in capsys.readouterr().err
-    assert _cli("--fasta", str(fasta), "-o", str(out), "--deletions", "--deletion-min-parent-length", "1") == 2
-    assert "at least 2" in capsys.readouterr().err
+    assert _cli("--fasta", str(fasta), "-o", str(out), "--deletions", "--deletion-min-parent-length", "2") == 2
+    assert "at least 3" in capsys.readouterr().err
     assert _cli("--fasta", str(fasta), "-o", str(out), "--deletions", "--count") == 0
     assert "deletion precursors" in capsys.readouterr().out
     assert _cli("--fasta", str(fasta), "-o", str(out), "--deletions", "--min-mz", "0") == 0

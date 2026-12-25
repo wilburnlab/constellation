@@ -128,28 +128,33 @@ space, its stage key and its metadata are byte-identical to before (held by dige
   `--deletion-min-parent-length N`.
   - Every span of at least N residues gives one deletion per maximal run of one residue, so `PPP` is one
     candidate with the run's extent recorded.
-  - A deletion equal to a target span's sequence (I = L) is dropped and counted.
+  - A target deletion that is a target's molecule (one form, I/L twins, or a label changing no atom) is
+    dropped and counted, compared as peptidoforms (since 2026-12-25; by sequence before).
   - Deletion sequences are enumerated beside the spans' sequences under the parent's protein-terminal
     context, so modification rules apply to them as to targets.
-- **Provenance:** `PEPTIDE_DELETION_TABLE` (v1) records the peptidoform, the parent span, the parent's
+- **Provenance:** `PEPTIDE_DELETION_TABLE` (v2) records the peptidoform, the parent span, the parent's
   sequence, the run's first position, the run's length and the residue. `PROTEIN_PEPTIDE_EDGE` is the
   projection of the span edges and of these rows. `Library` validates each row as a deletion of its
   span, and its subsets, `with_content_ids` and the Parquet directory (`peptide_deletions.parquet`)
   carry the table.
 - **Deletions and decoys:** a deletion is not a decoy, and it gets decoys of its own from the same
   sets. Peptide-level decoys are deduplicated against targets and deletions together. A decoy made from
-  a deletion carries its deletion's record without a span. Under `reverse-protein`, deletions are also
-  made from the decoy proteins.
+  a deletion carries its deletion's records, each on the decoy protein of its parent's protein, without a
+  span. Under `reverse-protein`, deletions are also made from the decoy proteins, and a target's form a
+  reversed protein also makes is the target's alone (no edge to the decoy protein, counted as dropped).
 - **Budgets and counts:** deletions count in the peptidoform and precursor budgets, and in `--count`
   (`deletions`, `deletion_sequences`, `deletions_equal_to_target`, `deletion_peptidoforms`,
   `deletion_precursors`, `decoy_deletion_peptidoforms`).
 - **Family keys:** `massspec.library.families.peptide_families(library)` gives every peptide an
-  identity family and a localization family (`PEPTIDE_FAMILY_TABLE` v1, content ids), and
-  `is_deletion`. The table is computed from any library rather than stored, and joins
-  `XIC_TARGET_TABLE` by `peptide_id`.
+  identity family and a localization family (`PEPTIDE_FAMILY_TABLE` v2, content ids of `family-v2`
+  strings), `is_deletion` and `family_explanations`. The table is computed from any library rather than
+  stored, and joins `XIC_TARGET_TABLE` by `peptide_id`.
 - **Scale:** deletions are generated in Python per span and run. A proteome's spans (about 17M human)
   would give about 15 times as many deletion rows, which the stage was not built or measured for. It
-  is meant for synthetic pools and purified proteins.
+  is meant for synthetic pools and purified proteins. The peptidoform budget is checked as each group
+  is counted, so a space over it is refused before its deletions are all held.
+- **Revised after Codex's review (2026-12-25):** [ladder-evidence.md](ladder-evidence.md) §2, "§2 as
+  built, revised after Codex's review", lists each change and decision.
 
 ## Review of the machinery under it (2026-11-05)
 

@@ -94,12 +94,14 @@ def _build_search_space_parser(subs: argparse._SubParsersAction) -> None:
                         "own from the same decoy sets. Recorded in peptide_deletions.parquet. Off by "
                         "default.")
     g.add_argument("--deletion-min-parent-length", type=int, default=None, metavar="N",
-                   help="Make deletions only of spans at least N residues long (default 6; needs "
+                   help="Make deletions only of spans at least N residues long (default 6, at least 3; needs "
                         "--deletions).")
 
     g = p.add_argument_group("budget")
     g.add_argument("--max-peptidoforms", type=int, default=5_000_000,
-                   help="Refuse (before building any) past this many peptidoforms; 0 for no limit.")
+                   help="Refuse (before building any) past this many peptidoforms enumerated from spans "
+                        "and deletions, an upper bound counted before decoys are made (peptide-level "
+                        "decoys come on top; --max-precursors counts them); 0 for no limit.")
     g.add_argument("--max-precursors", type=int, default=5_000_000,
                    help="Refuse (before building tables) past this many precursors, decoys "
                         "included; 0 for no limit.")
@@ -192,7 +194,7 @@ def _print_counts(counts: dict) -> None:
             ("deletions (span x run)", counts["deletions"]),
             ("deletion parents too short", counts["deletion_parents_too_short"]),
             ("deletion sequences", counts["deletion_sequences"]),
-            ("deletions equal to a target", counts["deletions_equal_to_target"]),
+            ("deletion peptidoforms equal to a target", counts["deletions_equal_to_target"]),
             ("deletion peptidoforms", counts["deletion_peptidoforms"]),
             ("deletion precursors", counts["deletion_precursors"]),
             ("decoy deletion peptidoforms", counts["decoy_deletion_peptidoforms"]),

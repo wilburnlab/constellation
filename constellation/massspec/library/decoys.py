@@ -223,6 +223,11 @@ class DecoySet:
             raise ValueError(f"unknown decoy method {self.method!r}; known: {sorted(DECOY_METHODS)}")
         if self.index < 0:
             raise ValueError(f"a decoy set's index is >= 0, got {self.index}")
+        if self.index > 32766:
+            # ``decoy_set`` is int16, and the builder's "no set" sentinel is
+            # its largest value: set 32768 was written as 32767, and the set
+            # asked for reported none made (Codex's review of §2, L4).
+            raise ValueError(f"a decoy set's index is at most 32766 (PEPTIDE_TABLE.decoy_set is int16), got {self.index}")
 
     @property
     def level(self) -> DecoyLevel:
