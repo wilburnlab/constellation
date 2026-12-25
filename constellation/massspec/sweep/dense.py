@@ -170,9 +170,13 @@ class Dense:
     #: count of 0 has a NaN intensity.
     shadow_count: torch.Tensor | None = None
     shadow_intensity: torch.Tensor | None = None
-    #: How many of a cell's shadow positions its scan acquired (NaN where
-    #: not given shadows): what a chance model divides the count by.
+    #: How many of a cell's shadow positions its scan acquired, and how many
+    #: of those were hit (NaN where not given shadows): a chance rate is
+    #: ``shadow_exposed_hits / shadow_exposed``, none where nothing was
+    #: exposed (``shadow_count`` may count a position not acquired; Codex's
+    #: third review of §1.5).
     shadow_exposed: torch.Tensor | None = None
+    shadow_exposed_hits: torch.Tensor | None = None
 
     @property
     def shape(self) -> tuple[int, int, int]:
@@ -491,8 +495,8 @@ def dense_view(batch: QueryBatch, level: int, *, queries: np.ndarray | None = No
 
 def _shadows(batch, level, qs, qpos, pr, slot, n_s, n_c, matched, measured, values, row, mz,
              per_channel) -> dict[str, np.ndarray]:  # fmt: skip
-    """``Dense.shadow_count``, ``shadow_intensity`` and ``shadow_exposed``
-    (none at a level without shadows): on every cell given shadows (one
+    """``Dense.shadow_count``, ``shadow_intensity``, ``shadow_exposed`` and
+    ``shadow_exposed_hits`` (none at a level without shadows): on every cell given shadows (one
     whose channel its scan acquired, ``measured``, and under
     ``cells="matched"`` matched) 0, NaN and its exposure, then each shadow
     row laid onto its cell."""
@@ -505,6 +509,7 @@ def _shadows(batch, level, qs, qpos, pr, slot, n_s, n_c, matched, measured, valu
     given = (matched & measured) if shadowed.cells == "matched" else measured
     count = np.full((n_q, n_s, n_c), np.nan, values)
     count[given] = 0
+    exposed_hits = count.copy()
     intensity = np.full((n_q, n_s, n_c), np.nan, values)
     exposed = np.full((n_q, n_s, n_c), np.nan, values)
     gq, gs, gc = np.nonzero(given)
@@ -527,7 +532,9 @@ def _shadows(batch, level, qs, qpos, pr, slot, n_s, n_c, matched, measured, valu
         at = np.flatnonzero(found)[keep]
         count[sq, ss, sc] = sh.count[at]
         intensity[sq, ss, sc] = sh.intensity[at]
-    return {"shadow_count": count, "shadow_intensity": intensity, "shadow_exposed": exposed}
+        exposed_hits[sq, ss, sc] = sh.exposed_hits[at]
+    return {"shadow_count": count, "shadow_intensity": intensity, "shadow_exposed": exposed,
+            "shadow_exposed_hits": exposed_hits}  # fmt: skip
 
 
 def _transmission(plan, scans, qs: np.ndarray, row: np.ndarray, valid: np.ndarray) -> dict[str, torch.Tensor]:
