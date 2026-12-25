@@ -10,7 +10,15 @@ of its workers, matches, and shadow rows, their chance counts and exposure.
 
 ``--targets`` is an ``XIC_TARGET_TABLE`` (the §1.4 and §1.5 benches used
 3,000 predicted precursors of RF30); MS2 at 0.35 Da, as for ion-trap data.
-Run each configuration in its own process, so peak RSS is its own."""
+Run each configuration in its own process, so peak RSS is its own.
+
+``windows`` times the totals as asked: a kept stage of the same key is
+read, not summed, and the line says which (``cached``); ``--recompute``
+sums them whatever is kept (Codex's fourth review of §1.5: a timing of a
+read was taken for one of a sum). The shadow fields sum the rows a sweep
+carries, which are its cells with a hit: ``shadow_exposed_hit_rows`` is the
+exposure of those rows only, a statistic of the sparse output and no
+chance-rate denominator, which needs every eligible cell's exposure."""
 
 from __future__ import annotations
 
@@ -82,13 +90,15 @@ def main() -> None:
     p.add_argument("--workers", type=int, default=4)
     p.add_argument("--limit", type=int, help="the first N targets only (a smoke run)")
     p.add_argument("--spill-dir", help="where a sweep spills (default: the system's temporary directory)")
+    p.add_argument("--recompute", action="store_true", help="windows: sum the totals even where they are kept")
     a = p.parse_args()
     if a.config == "windows":
         t0 = time.perf_counter()
-        totals = window_totals(a.bundle, store=False)
+        totals = window_totals(a.bundle, store=False, recompute=a.recompute)
         wall = time.perf_counter() - t0
         t = totals.table
-        print(json.dumps(dict(config="windows", wall_s=round(wall, 1), **_rss(), rows=t.num_rows,
+        print(json.dumps(dict(config="windows", cached=totals.path is not None, wall_s=round(wall, 1), **_rss(),
+                              rows=t.num_rows,
                               null_prev=t.column("prev_total").null_count,
                               null_next=t.column("next_total").null_count,
                               partial=int(pc.sum(pc.less(t.column("prev_coverage"), 1.0)).as_py() or 0))),
@@ -112,8 +122,8 @@ def main() -> None:
                targets=targets.num_rows, matches=_sum(summary, "n_matched_ms2"))  # fmt: skip
     if "shadows" in extra:
         sh = r.table("shadow_sums")
-        out.update(shadow_rows=_sum(sh, "rows"), shadow_h=_sum(sh, "h"), shadow_exposed=_sum(sh, "exposed"),
-                   shadow_exposed_hits=_sum(sh, "exposed_hits"))  # fmt: skip
+        out.update(shadow_rows=_sum(sh, "rows"), shadow_h=_sum(sh, "h"),
+                   shadow_exposed_hit_rows=_sum(sh, "exposed"), shadow_exposed_hits=_sum(sh, "exposed_hits"))  # fmt: skip
     print(json.dumps(out), flush=True)
 
 

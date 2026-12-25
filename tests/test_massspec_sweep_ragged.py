@@ -321,7 +321,10 @@ def _brute_shadows(points, mz, charge, how: ShadowSettings, acquired=_MS2_RANGE)
         return None
     if how.count == "points":
         n = int(((pmz >= mz - how.tolerance_ppm * mz * 1e-6) & (pmz <= mz + how.tolerance_ppm * mz * 1e-6)).sum())
-        return min(n, how.cap), float("nan"), 0, 1, min(n, how.cap)
+        # The bench's h is the points near the ion, capped; its one position
+        # is occupied or not, so the hits among those acquired are 0 or 1
+        # (Codex's fourth review of §1.5: h over 1 was a "rate" of 3).
+        return min(n, how.cap), float("nan"), 0, 1, int(n > 0)
     count, tops, hits, exposed, exposed_hits = 0, [], 0, 0, 0
     for j, k in enumerate(how.shifts):
         pos = mz + k * (how.spacing / max(abs(charge), 1))

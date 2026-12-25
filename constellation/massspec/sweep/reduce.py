@@ -473,15 +473,26 @@ class Ledger:
         levels = [int(lv) for lv in np.unique(self.level) if axis.is_determined(int(lv))]
         for lv in levels:
             xs, ys = axis.knots(lv)
+            xs, ys = np.asarray(xs, np.float64), np.asarray(ys, np.float64)
+            # Every knot a finite m/z and shift, one alone included: a single
+            # knot of NaN shift made every corrected point and bound NaN, read
+            # as acquiring everything and counting nothing (0 of 0 with
+            # coverage 1 and complete; Codex's fourth review of §1.5).
+            if not (np.isfinite(xs).all() and np.isfinite(ys).all()):
+                raise ValueError(f"m/z axis {axis.key!r}: its MS{lv} curve has a knot of non-finite m/z or shift")
             if xs.size > 1:
                 with np.errstate(divide="ignore", invalid="ignore"):
                     slope = np.diff(ys) / np.diff(xs)
-                if not (np.all(np.diff(xs) > 0) and np.all(slope < _STEEPEST_SHIFT)):
+                if not (np.all(np.diff(xs) > 0) and np.all(np.isfinite(slope)) and np.all(slope < _STEEPEST_SHIFT)):
                     raise ValueError(f"m/z axis {axis.key!r}: its MS{lv} curve does not keep the order of m/z values "
                                      f"(knots out of order, or a shift rising by {_STEEPEST_SHIFT} Th per Th or more)")  # fmt: skip
-        lower, upper = self.scan_lower.copy(), self.scan_upper.copy()
-        gap_lower = None if self.gap_lower is None else self.gap_lower.copy()
-        gap_upper = None if self.gap_upper is None else self.gap_upper.copy()
+        # In float64 whatever they were given in: a float32 bound kept its
+        # dtype, and corrected in it lay below the corrected point it was
+        # recorded at (an integer one lost its fraction, 464 for 464.997;
+        # Codex's fourth review of §1.5).
+        lower, upper = (np.array(v, np.float64) for v in (self.scan_lower, self.scan_upper))
+        gap_lower = None if self.gap_lower is None else np.array(self.gap_lower, np.float64)
+        gap_upper = None if self.gap_upper is None else np.array(self.gap_upper, np.float64)
         gap_level = (np.repeat(self.level, np.diff(self.gap_offsets)) if self.gap_offsets is not None
                      else np.empty(0, self.level.dtype))  # fmt: skip
         for lv in levels:
