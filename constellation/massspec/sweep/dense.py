@@ -165,10 +165,14 @@ class Dense:
     #: The cells' shadows (``SweepSettings.shadows``; ``sweep.shadows``),
     #: ``[Q, S, C]`` in the view's dtype, None at a level without them: the
     #: chance count h and the mean intensity of the positions hit. NaN where
-    #: a cell was not given shadows (padding, not acquired, or unmatched
-    #: under ``cells="matched"``); a count of 0 has a NaN intensity.
+    #: a cell was not given shadows (padding, a channel its scan did not
+    #: acquire, matched or not, or unmatched under ``cells="matched"``); a
+    #: count of 0 has a NaN intensity.
     shadow_count: torch.Tensor | None = None
     shadow_intensity: torch.Tensor | None = None
+    #: How many of a cell's shadow positions its scan acquired (NaN where
+    #: not given shadows): what a chance model divides the count by.
+    shadow_exposed: torch.Tensor | None = None
 
     @property
     def shape(self) -> tuple[int, int, int]:
@@ -438,8 +442,12 @@ def dense_view(batch: QueryBatch, level: int, *, queries: np.ndarray | None = No
         qi, si = np.nonzero(gapped)
         if qi.size:
             acquired[qi, si] &= ~scans.in_gap(row[qi, si][:, None], mz[qi])
+    # The channels the ledger says each scan acquired: a cell around which
+    # shadows are judged (a match outside is kept, and acquired below).
+    measured = acquired.copy() if batch.settings.shadows_for(level) is not None else None
     acquired |= matched
-    shadows = _shadows(batch, level, qs, qpos, pr, slot, n_s, n_c, matched, acquired, values)
+    shadows = _shadows(batch, level, qs, qpos, pr, slot, n_s, n_c, matched, measured, values, row, mz,
+                       per_channel)  # fmt: skip
 
     def t(a: np.ndarray, dtype_: torch.dtype | None = None) -> torch.Tensor:
         out = torch.from_numpy(np.ascontiguousarray(a))
@@ -481,18 +489,29 @@ def dense_view(batch: QueryBatch, level: int, *, queries: np.ndarray | None = No
     )
 
 
-def _shadows(batch, level, qs, qpos, pr, slot, n_s, n_c, matched, acquired, values) -> dict[str, np.ndarray]:
-    """``Dense.shadow_count`` and ``shadow_intensity`` (none at a level
-    without shadows): 0 and NaN on every cell given shadows, then each
-    shadow row laid onto its cell."""
+def _shadows(batch, level, qs, qpos, pr, slot, n_s, n_c, matched, measured, values, row, mz,
+             per_channel) -> dict[str, np.ndarray]:  # fmt: skip
+    """``Dense.shadow_count``, ``shadow_intensity`` and ``shadow_exposed``
+    (none at a level without shadows): on every cell given shadows (one
+    whose channel its scan acquired, ``measured``, and under
+    ``cells="matched"`` matched) 0, NaN and its exposure, then each shadow
+    row laid onto its cell."""
+    from constellation.massspec.sweep.shadows import exposure
+
     shadowed = batch.settings.shadows_for(level)
     if shadowed is None:
         return {}
     n_q = qs.size
-    given = matched if shadowed.cells == "matched" else acquired
+    given = (matched & measured) if shadowed.cells == "matched" else measured
     count = np.full((n_q, n_s, n_c), np.nan, values)
     count[given] = 0
     intensity = np.full((n_q, n_s, n_c), np.nan, values)
+    exposed = np.full((n_q, n_s, n_c), np.nan, values)
+    gq, gs, gc = np.nonzero(given)
+    if gq.size:
+        channels = batch.plan.channels_for_level(level)
+        charge = per_channel(channels.fragment_charge if level > 1 else channels.precursor_charge, 0, np.int64)
+        exposed[gq, gs, gc] = exposure(batch.scans, row[gq, gs], mz[gq, gc], charge[gq, gc], shadowed)
     sh = batch.shadows_of(level, qs)
     if sh.n:
         order = batch.scan_order
@@ -508,7 +527,7 @@ def _shadows(batch, level, qs, qpos, pr, slot, n_s, n_c, matched, acquired, valu
         at = np.flatnonzero(found)[keep]
         count[sq, ss, sc] = sh.count[at]
         intensity[sq, ss, sc] = sh.intensity[at]
-    return {"shadow_count": count, "shadow_intensity": intensity}
+    return {"shadow_count": count, "shadow_intensity": intensity, "shadow_exposed": exposed}
 
 
 def _transmission(plan, scans, qs: np.ndarray, row: np.ndarray, valid: np.ndarray) -> dict[str, torch.Tensor]:
