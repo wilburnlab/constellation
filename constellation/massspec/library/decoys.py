@@ -221,6 +221,14 @@ class DecoySet:
     def __post_init__(self) -> None:
         if self.method not in DECOY_METHODS:
             raise ValueError(f"unknown decoy method {self.method!r}; known: {sorted(DECOY_METHODS)}")
+        # Integers, as Python ints: index 0.5 passed the distinct-index check
+        # beside a set 0 and its decoys were written as set 0 (Codex's second
+        # review of §2, M13).
+        for name in ("index", "seed"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, (int, np.integer)):
+                raise TypeError(f"a decoy set's {name} must be an integer, got {value!r}")
+            object.__setattr__(self, name, int(value))
         if self.index < 0:
             raise ValueError(f"a decoy set's index is >= 0, got {self.index}")
         if self.index > 32766:

@@ -99,6 +99,10 @@ def library_digest(library) -> dict[str, str]:
         )
         out[name] = hashlib.sha256(text.encode()).hexdigest()
     meta = json.loads(json.dumps(library.metadata, default=repr))
+    # A mode's revision (``search_space.MODE_REVISIONS``, 2026-12-25) is what
+    # tells a reverse-protein space made since from one made before; the
+    # rest of the record is main's.
+    meta.get("x.constellation.search_space", {}).pop("revisions", None)
     for record in meta.get("x.constellation.search_space", {}).get("inputs", []):
         record["path"] = Path(record["path"]).name
     out["metadata"] = hashlib.sha256(json.dumps(meta, sort_keys=True).encode()).hexdigest()
@@ -157,7 +161,17 @@ def test_without_deletions_the_output_is_mains(name: str, tmp_path: Path) -> Non
     settings = BASELINE_CONFIGS[name]
     library = build_search_space([fasta], settings)
     assert library_digest(library) == MAIN_DIGESTS[name]
-    assert search_space_key([fasta], settings) == MAIN_KEYS[name]
+    # A reverse-protein space has a revision of its own since Codex's second
+    # review of §2 (H4): one main made is rebuilt on --resume, since the
+    # first review's H2 changed what such a space holds where a reversed
+    # protein makes a target's sequence. Every other key is main's.
+    revisions = library.metadata["x.constellation.search_space"].get("revisions")
+    if name == "reverse_protein":
+        assert revisions == {"reverse_protein": 1}
+        assert search_space_key([fasta], settings) != MAIN_KEYS[name]
+    else:
+        assert revisions is None
+        assert search_space_key([fasta], settings) == MAIN_KEYS[name]
     assert "deletions" not in settings.as_dict()
     save_library(library, tmp_path / name, format="parquet_dir")
     assert not (tmp_path / name / "peptide_deletions.parquet").exists()

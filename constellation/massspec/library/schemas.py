@@ -240,7 +240,11 @@ PEPTIDE_MODIFICATION_TABLE: pa.Schema = pa.schema(
 # deletion, recording the deletion it was made from (as ``decoy_of`` does):
 # its ``protein_id`` is the decoy protein of its set made from the parent's
 # protein (``DECOY_<accession>``), and ``start`` and ``end`` are null, since
-# the parent's coordinates are not the decoy's. ``position`` is 0-based in
+# the parent's coordinates are not the decoy's. So a decoy has one row per
+# distinct (decoy protein, parent sequence, run), not one per row of its
+# deletion: a parent a protein holds twice (``AEPTIDEKAEPTIDEK``'s two
+# ``AEPTIDEK`` spans) gives its deletion two rows and the deletion's decoy
+# one (Codex's second review of §2, L8). ``position`` is 0-based in
 # ``parent_sequence`` and is the first residue of the maximal run of
 # ``residue`` it lies in, ``run_length`` residues long: deleting any residue
 # of a run gives one sequence, so a run is one deletion. Version 2

@@ -90,8 +90,8 @@ def _build_search_space_parser(subs: argparse._SubParsersAction) -> None:
                    help="Also hold every single-residue deletion of each span, a hypothesis beside the "
                         "targets (not a decoy): one per run of one residue (PPP gives one), enumerated "
                         "with the same modification rules under the parent span's protein-terminal "
-                        "context, dropped where it equals a target sequence (I = L), with decoys of its "
-                        "own from the same decoy sets. Recorded in peptide_deletions.parquet. Off by "
+                        "context, dropped where it is a target's molecule (I = L, and a label that changes no atom "
+                        "of the chain is no edit), with decoys of its own from the same decoy sets. Recorded in peptide_deletions.parquet. Off by "
                         "default.")
     g.add_argument("--deletion-min-parent-length", type=int, default=None, metavar="N",
                    help="Make deletions only of spans at least N residues long (default 6, at least 3; needs "

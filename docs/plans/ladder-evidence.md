@@ -668,8 +668,10 @@ are for the PI to review.
    group and count was made first. Measured on Codex's synthetic 20,000-protein FASTA, default digestion:
    - With a budget of 1, the build is refused in 19.5 s at 1.5 GB (digestion alone). Before, it reached
      3.1 GB at 19.3 s and had not yet been refused.
-   - With the default budget of 5M, it is refused in 115 s at 3.6 GB, after 3.24M deletion rows. Memory
-     is now bounded by the budget, not by the deletion population (27.6M).
+   - With the default budget of 5M, it is refused in 115 s at 3.6 GB, after 3.24M deletion rows, not the
+     deletion population (27.6M). *Withdrawn after the second review (M11, decision 17):* this is no
+     general memory bound. A parent's deletions were all made before any was planned, and deletion rows
+     scale with a parent's occurrences, which no budget counts.
    - The enumeration groups are chained lazily.
    - Declined as scale work, for GE-8's partitioned candidate spaces: streaming or partitioned
      generation, and family keys in bounded batches. The family closure is global by nature. The stage
@@ -709,6 +711,145 @@ are for the PI to review.
 **Cost**, measured on Codex's synthetic 300-protein FASTA (861,201 peptides, 808,815 deletion rows, the
 same counts as `6c58c43`): the build took 88.9 s against 80.2 s, the families 24.7 s against 24.5 s
 (one machine, one run each). Unmeasured: a pool of ProteomeTools' size.
+
+### §2 after Codex's second review (2026-12-25)
+
+Codex re-reviewed `f3834a3` (3 High, 5 Medium, 5 Low; request changes;
+`/var/tmp/ladder-codex/s2check.npz3/review.md`). Every finding is fixed, or decided below, with a test in
+`tests/test_search_space_deletions_second_review.py`.
+- 33 of its 39 tests fail on `f3834a3`. The other six pin behaviour that did not change: the fixture's own
+  difference, a charge of 0, a label that still covers an atom, subsets that validate, L8's row counts and
+  L10's four-methionine case.
+- The first review's strengthened tests (L10) also fail or pass as stated there.
+- Codex also qualified the first round's count: five of its 42 new cases already passed on `6c58c43`
+  (table order, the simulated older reader, the shortest valid parent, the content-id permutation and the
+  four-methionine case).
+
+**Decisions**
+
+12. **A search space made in a changed mode is rebuilt, not resumed** (H4).
+    - `MODE_REVISIONS` (`deletions` 1, `reverse_protein` 1) enter the stage key and the metadata record
+      (`revisions`), but only for a space made in that mode. Every other space keeps main's key and bytes.
+    - `check_search_space_layout` warns when a space made in such a mode records an older revision, or
+      none.
+    - `Library` refuses a `PEPTIDE_DELETION_TABLE` that says it is version 1, instead of casting it to
+      version 2 without the decoy proteins.
+    - Three finished spaces made by `7a7674b`, `6c58c43` and `f3834a3` are test fixtures
+      (`tests/data/search_space_resume/`, 128 KB). `--resume` rebuilds each into what a fresh build gives.
+    - The alternative, bumping `SEARCH_SPACE_LAYOUT` globally, was declined. It would rebuild, and warn
+      about, every space ever made, though only these modes changed.
+    - Consequence: a reverse-protein space's metadata now differs from main's by its `revisions` entry,
+      as do its key and its resume. `test_without_deletions_the_output_is_mains` says so.
+13. **A label's effect is judged on the chain as its modifications leave it** (H5).
+    - `families.observable_keys` (batched) drops a global label only when
+      `core.sequence.protein.labelled_compositions` gives its element no atom of the chain. That function
+      takes negative modification deltas off the labelled chain. Both the target exclusion and the
+      families use it.
+    - `PEC[Cys->Dha]PTIDEK` and its `<34S>` spelling (Dha removes the only sulfur) are now one molecule,
+      in one family, and the duplicate deletion beside a light target is dropped.
+    - Where the chemistry cannot be computed (an unknown residue such as `X`, or a modification of no
+      known composition), the label is kept as an edit rather than assumed to change nothing (L6).
+    - `observable_key` keeps its signature. Its second argument is no longer needed.
+    - `FAMILY_SCHEME` stays `family-v2`. Its ids change only for such labelled, atom-removing forms, and
+      no family id has been stored or published.
+14. **The closure stays; families carry the population they were computed over** (H6). *Open question
+    for the PI.*
+    - Codex's case: every permutation of `ACDEFG`+K, with parents that insert one repeated residue. That
+      gives 1,800 parents and 720 products, all joined into one identity family (1,800 explanations).
+      `ACDEFGK` and `GFEDCAK` share no explanation, yet they are each other's localization competitors.
+    - Computed over those two alone, they are two families with five explanations each. So with
+      hypothetical scores of 100, 99 and 60, the runner-up's identity margin is +39 over the whole
+      population and −1 over the pair.
+    - Prevalence in a random 20,000-peptide pool: 196 of 982,548 peptide rows join more than one
+      explanation, and none more than two. Experimental pools are unmeasured.
+    - Options:
+      - **(a) Keep the transitive closure** (one id per candidate; PR C's exact partition merge holds).
+        Add a population fingerprint so that families computed over different populations are never
+        mixed.
+      - **(b) Explanation-set competition:** a candidate's identity competitors are those sharing none
+        of its explanations. That needs set-valued families, so the compact pass-1 summary no longer
+        merges exactly. It could be done in PR C's second, targeted pass for the global top K, which
+        would compute both margins exactly for the candidates that matter.
+    - **Recommendation: (a) now, and measure the prevalence on a real pool (ProteomeTools) before §3.5's
+      margins gate proposals; take up (b) only if multi-explanation families are common there.**
+    - Built: `PEPTIDE_FAMILY_TABLE`'s schema metadata carries `x.constellation.family_population`, an
+      xxh3-128 over the scheme and every peptide's id, form, namespace and deletion parents (order-free).
+      Functions: `family_population(table)`, `check_family_population(*tables)` (refuses none or
+      different) and `population_fingerprint(library)`.
+    - Families are to be computed once over the whole candidate population and joined by `peptide_id`,
+      never recomputed over a subset or partition.
+15. **A prediction never supplies the source's identity metadata** (M9). `attach_predictions` takes the
+    id scheme and the search-space record from the source only, even when the source has none. Without
+    that, a sequentially numbered source read as content-keyed, and `with_content_ids` trusted a dangling
+    `decoy_of`. It now refuses it.
+16. **Deletion provenance must agree with itself** (M10). These are refused:
+    - a peptide that both a span makes and a deletion row records;
+    - a decoy's spanless row whose parent, less its run's residue, is not exactly its held deletion's
+      sequence (before, only a permutation of the decoy's was required);
+    - in a search space, a decoy's row on a protein that is not a decoy protein of the decoy's own set
+      (`DECOY_`, `DECOY<n>_`);
+    - a decoy's row naming a run its deletion has no row of on the source protein.
+
+    The last two are checked only where the source protein and the deletion are held, so subsets still
+    validate (tested). The protein checks are joins; the parent check is in the per-edit loop that was
+    already there.
+17. **A parent's deletions are made one at a time** (M11). Each is planned, with the budget checked,
+    before the next is made. A long unrestricted parent over budget now makes one deletion string, where
+    before it made 8,000 strings (64 MB) before the refusal. Per-occurrence rows are not budgeted:
+    deletion rows, like span rows, scale with how often a parent occurs (200 copies of `PEPTIDEK` give
+    1,600 rows for 9 forms). This is documented, not bounded. Decoy rows of a parent a protein holds
+    twice are one per distinct (decoy protein, parent, run), documented in the schema (L8).
+18. **A `.dlib` export warns when it would merge proteins by sequence** (M12). Forms of one sequence
+    from different proteins (an acetylated protein-N-terminal deletion beside an internal span) are each
+    read back on the union of the proteins. The writer now says so; the Parquet library keeps the native
+    edges.
+19. **Integers where integers are meant** (M13):
+    - `DecoySet` index and seed;
+    - charges, which must also fit int32 and be at least 1;
+    - `max_variable`, which must be at least 0;
+    - the two budgets, which must be at least 0, with None for no budget.
+
+    Each is refused unless it is a non-bool integer, and normalized to a Python int. Before, index 0.5
+    beside set 0 wrote 17 decoys as set 0, and a NaN budget turned its check off.
+20. **Smaller fixes:**
+    - L6: an `INFO:` tag is a note, not an edit.
+    - L7: an unplaced modification's possible sites (`MOD@?`, `MOD@START-END`, `MOD@I,J` for an
+      ambiguity group) are part of its molecule. Forms of disjoint possible sites are then one identity
+      but different localizations.
+    - L9: with deletions off, no molecule key is made.
+    - L10: the CLI help, the module docstring and the massspec guide describe the molecule comparison and
+      the narrowed byte-identity promise. The validation tests match their intended errors, and the
+      budget test counts deletions made, not calls. A new test: `AMMMMPEK` less its A, under
+      `Oxidation@M:max=3` with `max_variable=4`, gives 15 forms, four of them triples.
+
+**Still for the PI** (Codex's two questions):
+- Decision 14's option (a) or (b), above.
+- Whether the molecular exclusion of target deletions (a label or terminal modification that changes
+  the molecule keeps it) beside the sequence-level exclusion of a reversed protein's deletions
+  (I = L, as decoys colliding with targets are) leaves an appropriate decoy population. Codex
+  recommends assessing the target/decoy balance before interpreting calibrated results.
+
+**Prototype parity exceptions** (Codex reran protostar's generator):
+- On the mixed pool, 226 of 226 candidates match.
+- On `PEPTIDEK` + `EDITPEPK`, the prototype makes 20 candidates and this branch 36, because Constellation
+  retries a decoy's shuffle where the prototype keeps a colliding one.
+- On `PEPTIDEK` + `WPEPTLDEK`, the prototype makes 38 and this branch 36, from the I/L exclusion.
+
+Both are candidate-population differences to set aside before §3.5's parity is read.
+
+**Cost**, on Codex's synthetic 300-protein FASTA with default digestion and deletions: the same 861,201
+peptides and 808,815 deletion rows; build 69.6 s against 74.1 s on `f3834a3`, families 26.2 s against
+19.3 s (the fingerprint and the batched chemistry), peak RSS 3.39 GB against 3.23 GB. One run each, with
+the test suite running beside the second.
+
+**For PR C:**
+- The family table now carries its population fingerprint (schema metadata key
+  `x.constellation.family_population`; read it with `families.family_population`).
+- Competition should call `check_family_population` on the family tables it is given (every partition's
+  must agree), carry the fingerprint into `LADDER_CANDIDATE_TABLE`'s stamp, and never recompute families
+  per partition.
+- Columns, versions and `FAMILY_SCHEME` are unchanged. `cast_to_schema` keeps the key; a table rebuilt
+  from bare columns or Python rows under `PEPTIDE_FAMILY_TABLE` would not, so keep the table's own schema.
 
 ## 3. The E scorer
 
@@ -1288,6 +1429,12 @@ Answered 2026-12-24:
   losing candidates without an identity margin (§4, §3.5, §5.1).
 
 Still open:
+- **Families over indirect links** (§2 decision 14): keep the transitive closure, with a population
+  fingerprint (built), or move to explanation-set competition in PR C's second pass? Recommended: keep
+  it, and measure multi-explanation families on a real pool first.
+- **Deletion decoys' exclusion rule** (§2, after the second review): target deletions are excluded as
+  molecules, a reversed protein's deletions by sequence (I = L); is the decoy population still
+  balanced?
 - **CLI.** Verbs (fit, score, propose, accept) with each part, or after protostar's SLURM use settles
   them? To be decided later; the library API is the deliverable until then.
 
