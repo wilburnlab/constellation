@@ -232,11 +232,17 @@ def fit_pilot(
     from constellation.core.stats.fit_trace import trace_key
 
     rows = pilot_rows(pairs, ions)
-    train = np.asarray(train, bool)
-    control = np.asarray(control, bool)
+    # Flags, not numbers cast to flags: np.asarray(x, bool) made a NaN, a 2
+    # or a −1 a True (the Claude review of PR B, L8).
+    train, control = np.asarray(train), np.asarray(control)
+    if train.dtype != np.bool_ or control.dtype != np.bool_:
+        raise ValueError(f"train and control are boolean flags, not {train.dtype} and {control.dtype}")
     if train.shape != (pairs.num_rows,) or control.shape != (pairs.num_rows,):
         raise ValueError("train and control mark the pairs, one flag each")
     mode, fold = rows.mode, rows.fold
+    if not np.isin(fold, (0, 1)).all():
+        bad = sorted({str(x) for x in np.asarray(fold)[~np.isin(fold, (0, 1))]})[:5]
+        raise ValueError(f"a pilot fold is 0 or 1, not {bad}: a fit trained on the other fold has no other fold")
     mode_i, fold_i = mode[rows.g], fold[rows.g]
     modes = sorted({str(x) for x in mode}, key=lambda m: (m != reference_mode, m))
     trace = FitTrace("ladder-pilot")

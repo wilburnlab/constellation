@@ -47,7 +47,7 @@ from constellation.massspec.search.ladder.evidence import (
     check_sweep,
     ladder_cells,
 )
-from constellation.massspec.search.ladder.model import SHADOW_PPM, SHADOW_SHIFTS, SHADOW_SPACING
+from constellation.massspec.search.ladder.model import SHADOW_PPM, SHADOW_SHIFTS, SHADOW_SPACING, thaw_json
 from constellation.massspec.search.ladder.parameters import (
     ALL_FOLDS,
     DEFAULT_MS1_TOLERANCE,
@@ -59,6 +59,7 @@ from constellation.massspec.search.ladder.schemas import LADDER_EVIDENCE_TABLE, 
 
 __all__ = [
     "FEATURE_SET",
+    "check_feature_set",
     "LadderScorer",
     "LadderIonReducer",
     "check_population",
@@ -341,6 +342,24 @@ def _check_unchanged(parameters: ParameterSet | None, key: str) -> None:
                          "key that is not its parameters'; make a new reducer")  # fmt: skip
 
 
+def check_feature_set(parameters: ParameterSet) -> None:
+    """Refuse production parameters fitted to another feature set's rows
+    (the Claude review of PR B, M3): a fit models the features of one
+    version (``meta["feature_set"]``, what ``fit_ladder`` records), and its
+    parameters scoring another version's features would give an E that is
+    neither's. A production set without the record is refused too. The
+    pilot's parameters (``fit == "pilot"``) are the prototype's, which its
+    own replay scores, and a set built by hand records no fit."""
+    if parameters.meta.get("fit") != "production":
+        return
+    raw = parameters.meta.get("feature_set")
+    have = thaw_json(raw) if raw is not None else None
+    if have != FEATURE_SET:
+        raise ValueError(f"these parameters were fitted to the features of {have or 'an unrecorded feature set'}, "
+                         f"not this code's {FEATURE_SET}: they are of an older version; fit them again on ion rows "
+                         "of this version")  # fmt: skip
+
+
 def _co_isolation(sub, totals):
     if totals is None:
         return None
@@ -382,6 +401,7 @@ class LadderScorer:
 
         if self.context.parameters is None:
             raise ValueError("the ladder scorer scores with parameters; LadderIonReducer writes rows for a fit")
+        check_feature_set(self.context.parameters)
         if self.context.g == "purity" and self.totals is None:
             raise ValueError("these parameters' g is the purity's: give the run's window totals (totals=...)")
         object.__setattr__(self, "max_queries", _check_max_queries(self.max_queries))
@@ -460,6 +480,7 @@ class LadderIonReducer:
         if self.context.g == "purity" and self.totals is None:
             raise ValueError("a purity g needs the run's window totals (totals=...)")
         if self.context.parameters is not None:
+            check_feature_set(self.context.parameters)
             snapshot = self.context.parameters.snapshot()
             object.__setattr__(self, "context", _replace(self.context, parameters=snapshot))
             object.__setattr__(self, "_key", snapshot.key())
@@ -733,8 +754,9 @@ def score_ladder(
     else:
         mu, source = ctx.mu_run, ctx.mu_source
         if mu is None:
-            if ctx.needs_run and scans.source is None:
-                raise ValueError("the sweep read no run identity for the parameters' fitted offsets")
+            # The reducer refused a run without an identity (evidence.py,
+            # ``_ladder_cells``), and the sweep reads it for a reducer that
+            # needs it whether or not a batch is reduced.
             mu = ctx.parameters.offset(scans.source, analyzer)
             source = "fitted" if mu is not None else "none"
         applied = {"mu_run": 0.0 if mu is None else float(mu) + 0.0, "mu_source": source}

@@ -610,10 +610,7 @@ def _ladder_cells(batch, ctx: LadderContext, *, co_isolation=None, queries: np.n
         mu_source = "parity"
     else:
         mu, mu_source = ctx.mu_run, ctx.mu_source
-        if mu is None:
-            if ctx.needs_run and scans.source is None:
-                raise ValueError("these parameters hold fitted offsets by run, but the sweep read no run identity: "
-                                 "the reducer must join by run (sweep.engine.joins_by_run)")  # fmt: skip
+        if mu is None:  # a run without an identity was refused above
             mu = None if ctx.parameters is None else ctx.parameters.offset(scans.source, analyzer)
             mu_source = "fitted" if mu is not None else "none"
         mu_pair = np.full(n_pairs, 0.0 if mu is None else float(mu))
