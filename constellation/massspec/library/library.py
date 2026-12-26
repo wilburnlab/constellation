@@ -635,6 +635,14 @@ class Library:
 _PREDICTED_PRECURSOR_VALUES = ("rt_predicted", "ccs_predicted", "charge_probability")
 
 
+#: Bracketed text of a modified sequence (a modification's payload, which
+#: may hold '+' and '/').
+_BRACKETED_TEXT = re.compile(r"\[[^\]]*\]|\{[^}]*\}|<[^>]*>")
+#: What, outside brackets, makes a modified sequence several chains ('//')
+#: or several peptides ('+').
+_SEVERAL = re.compile(r"/|\+")
+
+
 def attach_predictions(source: Library, predicted: Library) -> tuple[Library, dict[str, int]]:
     """``source`` with ``predicted``'s fragments, retention times, CCS and
     charge probabilities.
@@ -924,6 +932,14 @@ def assign_ids(
     for i, k in enumerate(peptides):
         modseq = k["modified_sequence"]
         seq = k.get("sequence")
+        # A supplied sequence is taken as it is, but a modified sequence of
+        # several chains ('//') or several peptides ('+') is parsed and
+        # refused whatever was supplied: until the third Claude review of
+        # §2 only a derived sequence was, so PEPKTIDE//KR and PEPTIDE+ACDEK
+        # with sequence= made a library (boundaries F6).
+        supplied = seq
+        if seq is not None and _SEVERAL.search(_BRACKETED_TEXT.sub("", modseq)):
+            seq = None
         if seq is None:
             try:
                 parsed = parse_proforma(modseq)
@@ -939,6 +955,8 @@ def assign_ids(
                     f"modified_sequence {modseq!r} holds several chains ('//'); a library peptide is one chain"
                 )
             seq = parsed.sequence
+            if supplied is not None and supplied != seq:
+                raise ValueError(f"sequence {supplied!r} is not that of modified_sequence {modseq!r} ({seq!r})")
         peptides_rows.append(
             {"peptide_id": i, "sequence": seq, "modified_sequence": modseq}
         )

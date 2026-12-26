@@ -70,18 +70,20 @@ from constellation.core.chem.elements import PROTON_MASS
 from constellation.core.chem.modifications import UNIMOD, Modification, ModVocab
 from constellation.core.io.fasta import iter_fasta, parse_header
 from constellation.core.sequence.alphabets import AA
-from constellation.core.sequence.proforma import Peptidoform, format_proforma, normalize_isotopes
+from constellation.core.sequence.proforma import ModRef, Peptidoform, TaggedMod, format_proforma, normalize_isotopes
 from constellation.core.sequence.protein import (
     C_TERM,
     N_TERM,
     PROTEIN_C_TERM,
     PROTEIN_N_TERM,
     CleavageSpecificity,
+    ImpossibleCompositionError,
     SiteContext,
     cleave,
     count_modforms,
     enumerate_modforms,
     peptide_masses,
+    refuse_impossible_composition,
 )
 from constellation.core.stages import file_sha256
 from constellation.massspec.library.decoys import DecoySet, il_key, peptide_decoys, reverse_protein
@@ -101,6 +103,7 @@ __all__ = [
     "SearchSpaceSettings",
     "build_search_space",
     "check_rule",
+    "check_rule_combinations",
     "check_search_space_layout",
     "count_search_space",
     "deletions_of",
@@ -463,22 +466,141 @@ class ModRule:
         return rule
 
 
-def check_rule(rule: ModRule, vocab: ModVocab = UNIMOD) -> None:
+def check_rule(
+    rule: ModRule, vocab: ModVocab = UNIMOD, *, states: Sequence[tuple[str, ...]] | None = None
+) -> None:
     """Refuses a rule ``vocab`` does not license, however it was made: a
-    modification it does not hold, a site it lists no placement of the
-    modification at (shown or hidden), or a modification that links two
-    residues. :meth:`ModRule.parse` and :func:`build_search_space` (for every
-    rule of its settings) both call it: until the second Claude review of
-    §2's fourth round only ``parse`` checked the sites, and a directly built
+    modification it does not hold, or names other than by its id (a rule
+    built directly with ``"Oxidation"`` passed here and then raised a
+    ``KeyError`` in the build; the third Claude review of §2, boundaries
+    F8), a site it lists no placement of the modification at (shown or
+    hidden), a modification that links two residues, or one that takes more
+    atoms off a site it is placed on than any molecule there holds
+    (``core.sequence.protein.refuse_impossible_composition``: UNIMOD:1971,
+    Fe3 H-7 O, lists aspartate, which holds five hydrogens). Until the third
+    Claude review of §2 the last was found by the build, which stopped part
+    way, while ``parse`` and the count accepted the rule (boundaries F1).
+
+    ``states`` are the label states the rule is applied under (a search
+    space's proteins'): it must be possible under each. None (a rule on its
+    own, before its proteins are read): under some, unlabelled or labelled,
+    so that a modification taking a heavy atom (UNIMOD:1419, a 15N) is left
+    to the build, which knows its proteins' labels.
+
+    :meth:`ModRule.parse` and :func:`build_search_space` (for every rule of
+    its settings) both call it: until the second Claude review of §2's
+    fourth round only ``parse`` checked the sites, and a directly built
     ``ModRule("UNIMOD:35", ("K",))`` put Oxidation on lysine (boundaries F4)."""
     name = rule.name or rule.modification
     if rule.modification not in vocab:
         raise ValueError(f"unknown modification {rule.modification!r} in rule {name!r}")
     mod = vocab[rule.modification]
+    if rule.modification != mod.id:
+        raise ValueError(
+            f"a rule names its modification by its id ({mod.id!r}), not {rule.modification!r} (rule {name!r}); "
+            "ModRule.parse takes names"
+        )
     for site in rule.sites:
         if not _listed_anywhere(mod, site):
             raise ValueError(f"UNIMOD lists no placement of {mod.id} ({mod.name}) at {site!r} (rule {name!r})")
     _refuse_links(mod, name)
+    ref = _modref_of(mod.id)
+    for site in rule.sites:
+        for form in _placements(mod, site, ref):
+            why = _impossible(form, vocab, states)
+            if why is not None:
+                raise ValueError(
+                    f"rule {name!r} places {mod.id} ({mod.name}) where it takes more atoms than the site holds, "
+                    f"so no molecule: {why}"
+                )
+
+
+#: Under no label state given, a placement is possible if it is so
+#: unlabelled or with every element of a peptide's labelled (a heavy atom's
+#: loss is possible only so).
+_EVERY_LABEL: tuple[str, ...] = ("13C", "15N", "18O", "2H", "34S")
+
+
+def _modref_of(mod_id: str) -> ModRef:
+    cv, _, accession = mod_id.partition(":")
+    return ModRef(cv=cv, accession=accession)
+
+
+def _terminal_residues(mod: Modification, site: str) -> list[str]:
+    """The residues a terminal rule's modification may sit beside: where
+    UNIMOD lists it at that terminus (at a protein's, which licenses the
+    most)."""
+    end = N_TERM if site in (N_TERM, PROTEIN_N_TERM) else C_TERM
+    return [x for x in sorted(_CANONICAL) if mod.licenses(end, terminal_residue=x, protein_terminus=True)]
+
+
+def _placements(mod: Modification, site: str, ref: ModRef) -> list[Peptidoform]:
+    """The least molecules a rule's placement at ``site`` gives: its
+    residue in a peptide's interior (a residue holds the least there), or
+    its terminus beside each residue UNIMOD lists it with."""
+    tagged = (TaggedMod(mod=ref),)
+    if site in _CANONICAL:
+        return [Peptidoform(f"G{site}G", residue_mods={1: tagged})]
+    if site in (N_TERM, PROTEIN_N_TERM):
+        return [Peptidoform(f"{x}G", n_term_mods=tagged) for x in _terminal_residues(mod, site)]
+    return [Peptidoform(f"G{x}", c_term_mods=tagged) for x in _terminal_residues(mod, site)]
+
+
+def _impossible(form: Peptidoform, vocab: ModVocab, states: Sequence[tuple[str, ...]] | None) -> str | None:
+    """Why ``form`` is no molecule (:func:`refuse_impossible_composition`'s
+    message), or None: under every label state of ``states``, or (None)
+    under none of no labels and every label."""
+    options = [(), _EVERY_LABEL] if states is None else list(dict.fromkeys(states)) or [()]
+    why: str | None = None
+    for labels in options:
+        try:
+            refuse_impossible_composition(replace(form, global_isotopes=tuple(labels)), vocab=vocab)
+        except ImpossibleCompositionError as exc:
+            if states is not None:
+                return str(exc)
+            why = why or str(exc)  # the unlabelled reason
+        else:
+            if states is None:
+                return None
+    return why
+
+
+def check_rule_combinations(
+    rules: Sequence[ModRule], vocab: ModVocab = UNIMOD, *, states: Sequence[tuple[str, ...]] | None = None
+) -> None:
+    """Refuses rules that together place, on a terminal residue and its
+    terminus, modifications taking more atoms than the two hold (each
+    possible alone, :func:`check_rule`): a terminal group (``[Met-loss]-M``
+    and Dethiomethyl on that M, which Met-loss has taken) is one site of a
+    molecule's (``core.sequence.protein.refuse_impossible_composition``).
+    The build met such a pair part way through and stopped (the third Claude
+    review of §2, boundaries F1); now it is refused with the settings,
+    before ``--resume`` or a count. ``states`` as :func:`check_rule`."""
+    ends = ((N_TERM, PROTEIN_N_TERM), (C_TERM, PROTEIN_C_TERM))
+    for terminal_sites in ends:
+        on_end = [(r, s) for r in rules for s in r.sites if s in terminal_sites]
+        for end_rule, site in on_end:
+            if end_rule.modification not in vocab:
+                continue
+            mod = vocab[end_rule.modification]
+            end = (TaggedMod(mod=_modref_of(mod.id)),)
+            for x in _terminal_residues(mod, site):
+                for rule in rules:
+                    if x not in rule.sites or rule.modification not in vocab:
+                        continue
+                    on_residue = (TaggedMod(mod=_modref_of(vocab[rule.modification].id)),)
+                    if site in (N_TERM, PROTEIN_N_TERM):
+                        form = Peptidoform(f"{x}G", residue_mods={0: on_residue}, n_term_mods=end)
+                    else:
+                        form = Peptidoform(f"G{x}", residue_mods={1: on_residue}, c_term_mods=end)
+                    why = _impossible(form, vocab, states)
+                    if why is not None:
+                        raise ValueError(
+                            f"rules {end_rule.name or end_rule.modification!r} and {rule.name or rule.modification!r} "
+                            f"together place {mod.id} ({mod.name}) and {rule.modification} on a peptide's terminal "
+                            f"{x}, taking more atoms than it and its terminus hold, so no molecule: {why}; "
+                            "give them to separate search spaces, or drop one"
+                        )
 
 
 #: Modifications that are one end of a link between two residues: placed on
@@ -516,10 +638,19 @@ def _site(token: str, rule: str) -> str:
 
 
 def _sites_of(specs) -> tuple[str, ...]:
+    """The sites a rule takes from UNIMOD's placements: a residue's
+    ("Anywhere" on it), a terminus's (any position UNIMOD names one by,
+    "Anywhere" included: five entries write ``site="N-term"`` or
+    ``"C-term"`` at "Anywhere", which ``core.chem.modifications`` reads as
+    any such terminus; until the third Claude review of §2 these sites were
+    dropped, boundaries F2). A residue a search space never holds (``U``)
+    is not one."""
     out: list[str] = []
     for s in specs:
         if s.position == "Anywhere":
             if s.site in _CANONICAL:  # never placed otherwise (_RULE_SITES)
+                out.append(s.site)
+            elif s.site in (N_TERM, C_TERM):
                 out.append(s.site)
         elif s.position in _POSITION_SITE:
             out.append(_POSITION_SITE[s.position])
@@ -541,7 +672,10 @@ def _listed_anywhere(mod, site: str) -> bool:
     N-termini is allowed."""
     positions = _TERMINAL_POSITIONS.get(site)
     if positions is not None:
-        return any(s.position in positions for s in mod.all_specificities)
+        end = N_TERM if site in (N_TERM, PROTEIN_N_TERM) else C_TERM
+        return any(
+            s.position in positions or (s.position == "Anywhere" and s.site == end) for s in mod.all_specificities
+        )
     return mod.licenses(site)
 
 
@@ -710,6 +844,7 @@ class SearchSpaceSettings:
                 _refuse_links(UNIMOD[rule.modification], rule.name or rule.modification)
         _check_fixed_rules(self.rules)
         _check_rule_limits(self.rules)
+        check_rule_combinations(self.rules)
         # A set is one method's decoys: its index is what an FDR names it by
         # (0 competes with the targets), so two methods under one index
         # would be one population of twice the decoys, and their decoy
@@ -921,6 +1056,13 @@ def build_search_space(
             f"isotopic substitutions ({', '.join(substitutions)}) and whole-protein labels would "
             "label one residue's atoms twice; give the labelled proteins their own search space"
         )
+    # Each rule, and each pair on a terminus, possible under every label
+    # state a protein has (check_rule took them under some, for want of
+    # the proteins): a heavy atom's loss on a light protein is refused here.
+    states = sorted({state for p in proteins for state in p.states})
+    for rule in s.rules:
+        check_rule(rule, vocab, states=states)
+    check_rule_combinations(s.rules, vocab, states=states)
     targets = list(proteins)
     for ds in s.decoys:
         if ds.level != "protein":

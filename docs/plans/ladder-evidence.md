@@ -1092,7 +1092,11 @@ turn: 36 of 37 mutants are killed, and the one survivor is equivalent (decision 
     (`spans_noncanonical_skipped`), so a `U` site is never placed on, and admitted it would have made
     spurious conflicts between two fixed rules (or two limits) "on residue U". A rule naming `U` is
     refused with that reason. Every UNIMOD entry, in both forms and as either kind, parses to the sites
-    UNIMOD lists less `U` (a test computes them from UNIMOD independently); none lists `U` alone. The
+    UNIMOD lists less `U`; none lists `U` alone. (As built here this was not so: the filter also dropped
+    the terminal sites five entries write at position "Anywhere", and the test that "computed them
+    independently" used the same filter; both are corrected by decision 53. Since then the one entry a
+    rule refuses is UNIMOD:1971, whose listed placement on D takes more hydrogens than D holds, decision
+    52.) The
     settings of a space made with `@*` or with a rule from UNIMOD's `U` list no longer hold `U`, so its key
     differs from `e92ed30`'s and `--resume` rebuilds it once (the same peptidoforms).
 40. **A rule however made is checked against the vocabulary** (boundaries F4). `check_rule(rule, vocab)`
@@ -1130,9 +1134,13 @@ turn: 36 of 37 mutants are killed, and the one survivor is equivalent (decision 
     oxidation, and 18.9 against 6.2 with a deamidation (about +30 % of such a row's whole ladder). A first
     version, which compared the whole chain on every row, tripled the mass of such rows (85 against
     24 µs). A batch still aborts on its first impossible row: the package has no convention for refusing
-    one row of a mass batch (the search space never makes such a form; an imported library holding one is
-    refused whole, as one with an unknown residue is), and the error now names the row (`(item i)`) and
-    the ProForma.
+    one row of a mass batch (an imported library holding one is refused whole, as one with an unknown
+    residue is), and the error now names the row (`(item i)`) and the ProForma. (Corrected by the third
+    Claude review: the search space *did* make such forms, from rules UNIMOD lists, UNIMOD:1971@D among
+    them, and stopped part way; such a rule is now refused before the build, decision 52. The cost figures
+    above were not reproduced, and decision 60 replaces them. The per-site model judged a terminal
+    residue's own modifications without its terminus, decision 49, and groups and ranges against the chain,
+    decision 50.)
 43. **`check_family_population(library=)` checks the rows are the library's** (boundaries F5). A subset's
     families stamped with the library's population passed; the table's peptide ids must now equal the
     library's.
@@ -1175,6 +1183,170 @@ turn: 36 of 37 mutants are killed, and the one survivor is equivalent (decision 
   isomers (science F3). One fix is to normalise an N-terminal cyclization onto its residue (or the
   reverse) in the molecule key.
 - Decision 46's convention for a group whose members differ in whether a fixed rule applies to them.
+
+### §2 after the third Claude review of the fifth fix round (2026-12-26)
+
+Two Claude reviewers (boundaries; science and execution; `/var/tmp/ladder-review/claude/s2c-*.md`)
+reviewed `8fce7ad`. Decision 46 and the ladder's refusals held on the inputs they named; around them they
+found a regression (a terminal residue's own modification judged without its terminus), a rule UNIMOD
+lists that the build accepted and then stopped on, group and range sites not used, isotopes folded into
+their elements, a cost claim the reviewer could not reproduce, 13 untested behaviours and six Low holes.
+Each is fixed or recorded below, with a test in `tests/test_search_space_deletions_sixth_review.py`.
+Overlaid on `8fce7ad` (`git archive`), 53 of its 76 cases fail: 51 on behaviour and 2 on their message only
+(a group and a fixed terminal modification `8fce7ad` refused by the chain or the terminus alone; both marked
+pins); none on a missing symbol. The 23 that pass there are marked pins: the reviewer's surviving mutants,
+and neighbours of this round's fixes. Two older tests changed
+their messages (decision 49) and three their fingerprint version (decision 58); the fifth review's UNIMOD
+rule test now maps terminal "Anywhere" sites by hand and expects UNIMOD:1971's refusal (decision 53).
+A mutation check (`/var/tmp/s2-fix4/mutate.py`, 24 test files) removed or bent each new rule in turn:
+71 of 72 mutants are killed; the survivor (the fast path never taken, decision 60) changes only time.
+The reviewer's own `mutate.py`, re-run on this code: 23 of its 47 patterns no longer exist (the code they
+mutated was replaced; each has an analogue in the check above), 19 of the rest are killed, and 5 survive,
+all equivalent: the four the reviewer judged so (the alphabet early return, the ladder's memo, the parent
+check's early return, library rows as sets), and the build's first `check_rule` pass, which the pass under
+the proteins' label states (decision 52) repeats. The reviewer's bit-identity probe (`o3_bitident.py`):
+of its 6,000 random forms that take atoms, this tree accepts exactly the 5,978 `8fce7ad` accepts, and its
+26 outputs (masses, compositions, ladders, channels, ids, family strings and tables) over them and 20,000
+search-space forms are byte-identical to `8fce7ad`'s.
+
+**Decisions**
+
+49. **A terminal residue is judged with its terminal group** (science F1, a regression of decision 42).
+    `PEPTIDEGG[UNIMOD:822]` (Gly-loss+Amide, C2H2O2 off a C-terminal glycine and its OH),
+    `PEPTIDEG[Formula:O-2]` and `G[Formula:H-4]PEPTIDEK` were refused, while their terminal spellings, the
+    same molecules, were not. A modification on the first or last residue is now compared with the
+    residue and its terminus (`H` / `OH`) together, with the terminus's own modifications, wherever each
+    is written; a one-residue chain is one site with both. The masses are the oracle's (855.397412,
+    824.391599, 980.445091) for both spellings, and so are the ladders.
+50. **A group or a range is held by its own sites** (boundaries F3, science F6). `(AA)[Formula:S-1]CK`,
+    `AA[UNIMOD:368#g1]A[#g1]CK` and `T[UNIMOD:368#g1]K[#g1]MDEK` were accepted because the chain held a
+    sulfur no candidate site holds. An ambiguity group's modification is refused only where no member's
+    site (with what is placed there) can hold it; a cross-link's or branch's against its members' sites
+    pooled; a range's against its residues pooled. The whole chain is still compared whenever any of
+    these, an unknown position or a labile modification takes atoms (two groups may each fit on one
+    member, `AC[UNIMOD:368#g1][UNIMOD:368#g2]A[#g1][#g2]DEK`). Not checked: an assignment of several
+    groups to distinct members (a matching), where each fits alone and the chain holds enough elsewhere.
+    The public function refuses several chains and glycans (`NotImplementedError`) and an index out of
+    range (`IndexError`, with the masses' message), as the masses do; it raised `AttributeError` and a
+    bare `IndexError` (boundaries Info I2).
+51. **Heavy atoms are counted apart from light ones** (science F5, older than the branch). A
+    modification's composition counts its heavy atoms under their element (`Label:13C(6)` is C−6 13C6,
+    which takes nothing), so six 13C on a glycine, two 13C6 on one lysine and four 18O on a carboxyl were
+    accepted. `taken_atoms` is now one vector of three parts: what the composition removes (any isotope),
+    the light atoms an isotopic substitution makes heavy, and the heavy atoms a modification adds or
+    removes; a site holds its atoms, its light atoms and its heavy ones (those of elements a global label
+    makes heavy). UNIMOD:1419 (Loss of ammonia (15N), H−3 15N−1) is not a bad entry: its composition is the
+    light skeleton by the vocabulary's convention, and it loses a 15N, which an unlabelled chain does not
+    have (its mass was 0.997 Da off the composition the package reports). It is refused on an unlabelled
+    chain and kept under `<15N>`.
+52. **A rule placing what its site cannot hold is refused before the build** (boundaries F1, science F9).
+    `check_rule` now places each of a rule's sites on its least molecule (the residue in `G·G`, or the
+    terminus beside each residue UNIMOD lists it with) and refuses the rule where that is no molecule,
+    with the reason. Alone (`ModRule.parse`, `check_rule(rule)`) a placement passes if it is a molecule
+    unlabelled or with every element labelled; `build_search_space` and `count_search_space` check again
+    under each label state its proteins have, after the refusals that say more (labels beside isotopic
+    substitutions), so `--variable UNIMOD:1419` is refused on a light proteome and built under `<15N>`.
+    `SearchSpaceSettings` refuses a terminal rule and a residue rule that together leave no molecule on
+    their shared terminal residue (`check_rule_combinations`: Met-loss and Dethiomethyl on the initiator
+    methionine). Of UNIMOD's 1,560 entries only UNIMOD:1971 (Unknown:177, Fe3 H−7 O, on D, whose 5 H it
+    exceeds) is refused, as `@D`, `@*` and bare; `@E` is kept. 8fce7ad parsed and counted it, and the build
+    stopped on its first such peptide. The reviewer's 10,285 terminal pairs (`term_pairs.py`): the 500
+    that `8fce7ad` newly refused stay refused (422 are UNIMOD:1971; 63 put a modification on a residue
+    Lys-, Arg- or Met-loss removes; 13 are UNIMOD:1355's heterocycle, which takes atoms from the preceding
+    residue's backbone, with an ammonia loss, iron or ISD ion; 2 are a C-terminal a-ion beside proline
+    oxidations), and 81 more are refused, all UNIMOD:1419 on an unlabelled chain (decision 51); none is
+    accepted that `5976ab1` or `8fce7ad` refused. A space an older code built with such a rule is never
+    resumed: the rule is refused at parse, before the key is read (`--resume` said "already built" and
+    the masses then raised). No key changed for it.
+53. **UNIMOD's terminal sites written at "Anywhere" are placed** (boundaries F2; decision 39's text
+    corrected). Five entries write site `N-term` or `C-term` at position "Anywhere" (298, 811, 1251, 1252,
+    2140). Decision 39 dropped them: 298 and 2140 lost a site without a word, 811, 1251 and 1252 were
+    refused, and no commit had ever placed them. They now mean that terminus of any peptide, in
+    `_sites_of`, `_listed_anywhere` and `Modification.licenses`, and a build places them
+    (`…K-[UNIMOD:298]`). The settings of a space made with one change, so `--resume` rebuilds it once.
+54. **A rule names its modification by its id** (boundaries F8). `ModRule("Oxidation", ("M",))` passed
+    `check_rule` and the build then raised a raw `KeyError`; the limit and fixed-rule checks compare ids,
+    so a name was another modification to them. `check_rule` refuses it, naming the id; `ModRule.parse`
+    takes names and gives ids.
+55. **One ambiguity, one localization family** (boundaries F4, science F2). Decision 46 placed a fixed
+    modification on the members a group's modification is not written on, so
+    `<[Carbamidomethyl]@C>EMEVTC[Oxidation#g1]SC[#g1]PEK` and `…C[#g1]SC[Oxidation#g1]PEK`, one statement,
+    had two localization families. Where every member of a group is a residue of one letter and none
+    holds another modification, the families write the group's modification on its first member before
+    the fixed rules are expanded; the two writings now have one identity and one localization family.
+    Members of different residues, or one holding another modification, change mass with the written
+    member and are left as they are (decision 46's question for the PI stands for them). Masses were
+    already equal; only the family keys change.
+56. **The families refuse what the masses refuse** (boundaries F5, older). They refused impossible
+    chemistry only on labelled peptides, through the labels' compositions; unlabelled
+    `AC[UNIMOD:368][UNIMOD:368]DEK` and `[Formula:S-1]-ACDEK` got families. `peptide_families` now calls
+    the one check on every form whose modifications could fail it (one memo per call; a form whose
+    modifications together fit a glycine is skipped by its tokens, unparsed), naming the peptide id. A
+    modification unknown to the vocabulary is left to the families' own handling, as before.
+57. **A library peptide is one chain, its sequence supplied or not** (boundaries F6). With `sequence=`,
+    `assign_ids` took `PEPKTIDE//KR`, `PEPTIDE+ACDEK` and `PEPTIDE//`. A modified sequence with `/` or
+    `+` outside brackets is now parsed even when a sequence is supplied, and refused as several chains or
+    as invalid; the supplied sequence must then equal the parsed one. Other rows are not parsed (an
+    unparsed comparison of every supplied sequence is left out: readers supply sequences for
+    modifications written in their own notations).
+58. **A population's fingerprint names its peptides** (boundaries F7; family fingerprint v4). A subset's
+    families restamped with `population_fingerprint(L)` passed `check_family_population(expected=…)`
+    (only `library=` compared ids). The population part is now `<digest>-<ids digest>` (xxh3-128 of the
+    sorted canonical peptide ids), and every route checks a table stamped with one holds exactly those
+    peptides; a hand-made population's name is held to its own rows only. Integer text is decimal only:
+    `"0x10"` was read as 16 (boundaries Info I1). Tables stamped v3 are refused as another version, and
+    recomputed.
+59. **Smaller fixes.** `[Formula:H-2#g1]` parses as a formula with a group, not a name `Formula:H-2`
+    (science F7: the grammar's formula and glycan text now stop at `#`). The ladder functions name the row
+    they refuse (`(item i)`), and `fragment_channels` the caller's (`(peptidoforms[i])`), not its
+    distinct peptides' (science F8).
+60. **Cost** (science F3; decision 42's figures replaced). The check runs on a row only where it could
+    fail: where a modification takes an isotope's atoms, or where what all of a row's modifications take
+    does not fit a glycine (`fits_every_site`; every site holds a glycine's atoms or more, so one
+    deamidation, pyro-Glu or oxidation never runs it). The ladder, whose peptidoforms have no groups,
+    ranges or unknown positions, judges each site's own sum instead (a terminus counts with its terminal
+    residue), gathered in the loops that already read each modification, with what a modification takes
+    and whether it fits alone kept in the same cache entry as its mass. Process time per row (the
+    reviewer's `x4_micro.py`: rows of its 207,501-form population with one variable modification, the
+    minimum of 7 repetitions):
+
+    | Rows (one variable modification) | masses, µs | ladder (`fragment_ladder_arrays_batch`), µs |
+    |---|---|---|
+    | CAM only | 3.66 against 5.05 (−28 %) | 27.9 against 27.5 (+2 %) |
+    | one oxidation | 6.04 against 13.12 (−54 %) | 28.2 against 26.2 (+8 %) |
+    | one deamidation | 7.09 against 14.12 (−50 %) | 35.3 against 31.5 (+12 %) |
+    | one pyro-Glu | 6.78 against 12.58 (−46 %) | 18.8 against 17.9 (+5 %) |
+    | one phospho | 6.74 against 14.06 (−52 %) | 32.9 against 33.2 (−1 %) |
+
+    Minimum of 5 alternating rounds on one pinned core, this tree against `5976ab1`. The machine was
+    shared, and the ladder's figures moved by up to ±8 % between two such runs (the previous run gave
+    +7, +2, +9, +3 and +3 %; medians +3, +2, +3, 0 and +5 %); the masses' gain is far outside that. The
+    masses are faster because a row no longer builds an atoms-taken vector unless two modifications take
+    atoms, and a single one is judged by a flag computed once per modification. Over the whole
+    population (the reviewer's `x1_time.py`, three rounds, too noisy for more than a direction: rounds
+    of one tree differed by up to 2×), the minimum per row was 13.1 against 20.7 µs of masses and 29.6
+    against 30.3 µs of ladder. 8fce7ad ran the whole check on every row with two atom-taking
+    modifications (15 % of deamidated rows, 25 % of pyro-Glu rows); the ladder now runs it on none of
+    the population's rows, because it judges each site's own sum against a glycine, and the masses on
+    the same 15 and 25 %. Decision 42's figures (33 against 36 µs with a deamidation, an oxidation's
+    ladder input 8.7 against 7.8) were not reproduced by the reviewer (+40–52 % on deamidated masses and
+    ladders) and are replaced by these.
+
+**Recorded, not changed**
+- The terminal combinations above are refused as configurations: a space wanting Met-loss and
+  Dethiomethyl@M has to be two spaces. Skipping the impossible pairs during enumeration instead is the
+  PI's call (below).
+- A mixed proteome (labelled and light proteins) with a rule possible under one state only is refused
+  whole (decision 52), not placed on the proteins whose state allows it.
+- Several ambiguity groups competing for one member are compared with the chain, not matched
+  (decision 50).
+
+**Still for the PI**, added:
+- UNIMOD:1355 (a five-membered heterocycle formed with the preceding residue's backbone) and similar
+  modifications take atoms beside their site; at a peptide's N-terminus there is no preceding residue in
+  the peptide, and 13 of its terminal pairs are refused (decision 52). Keep the per-site model for them,
+  or let such modifications take from a neighbour?
+- Refuse impossible terminal combinations as configurations (now) or skip those pairs in enumeration?
 
 ## 3. The E scorer
 

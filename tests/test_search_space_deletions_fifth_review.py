@@ -77,8 +77,17 @@ def _expected_sites(specs) -> list[str]:
     ones, in UNIMOD's order."""
     out: list[str] = []
     for s in specs:
-        site = s.site if s.position == "Anywhere" else TERMINAL.get(s.position)
-        if site is not None and (s.position != "Anywhere" or site in CANONICAL) and site not in out:
+        if s.position == "Anywhere" and s.site in ("N-term", "C-term"):
+            # UNIMOD writes five terminal placements as site N-term or
+            # C-term at position Anywhere (298, 811, 1251, 1252, 2140): that
+            # terminus of any peptide (the third Claude review of §2,
+            # boundaries F2; until then they were dropped)
+            site = s.site
+        elif s.position == "Anywhere":
+            site = s.site if s.site in CANONICAL else None
+        else:
+            site = TERMINAL.get(s.position)
+        if site is not None and site not in out:
             out.append(site)
     return out
 
@@ -88,6 +97,7 @@ def test_every_unimod_rule_parses_to_the_sites_unimod_lists():
     # e92ed30 and were refused at 5976ab1: ModRule refused the U _sites_of
     # gave it. Every entry, in both forms, as either kind.
     refused_for_links = 0
+    impossible: set[str] = set()
     for mod in UNIMOD:
         forms = {mod.id: _expected_sites(mod.specificities or mod.hidden_specificities),
                  mod.id + "@*": _expected_sites(mod.all_specificities)}  # fmt: skip
@@ -99,11 +109,15 @@ def test_every_unimod_rule_parses_to_the_sites_unimod_lists():
                     if "links two residues" in str(exc):
                         refused_for_links += 1
                         continue
+                    if "takes more atoms than the site holds" in str(exc):
+                        impossible.add(mod.id)  # a placement no molecule has
+                        continue
                     assert not expected, (text, kind, exc)
                     continue
                 assert list(rule.sites) == expected, (text, kind)
                 assert "U" not in rule.sites
     assert refused_for_links  # the half-link and the intact cross-linkers
+    assert impossible == {"UNIMOD:1971"}  # Fe3H-7O: an E holds 7 H, a D 5
 
 
 def test_the_cli_takes_a_rule_unimod_lists_on_selenocysteine(tmp_path):
@@ -247,7 +261,7 @@ def test_one_residue_cannot_lose_what_it_does_not_hold():
 
 def test_a_terminus_takes_only_from_its_end():
     # The chain holds a sulfur (C2), the N-terminus and its alanine none.
-    with pytest.raises(ImpossibleCompositionError, match="off its N-terminus"):
+    with pytest.raises(ImpossibleCompositionError, match="off residue A1 and its N-terminus"):
         peptide_mass(parse_proforma("[Formula:S-1]-ACDEK"))
     assert peptide_mass(parse_proforma("[Formula:S-1]-CADEK")) == pytest.approx(
         peptide_mass(parse_proforma("CADEK")) - S, abs=1e-6
@@ -274,8 +288,9 @@ def test_a_fixed_rule_takes_only_what_its_residue_holds():
 @pytest.mark.parametrize("modseq", ["[UNIMOD:368]^2?ACDEK", "(AC)[Formula:S-2]DEK", "{Formula:S-2}ACDEK"])
 def test_what_no_site_holds_is_still_compared_with_the_chain(modseq):
     # pin: an unknown position, a range and a labile modification take two
-    # sulfurs off a chain of one; there is no site to compare
-    with pytest.raises(ImpossibleCompositionError, match="off its chain"):
+    # sulfurs off a chain of one; a range is judged on its residues since the
+    # third Claude review of §2 (science F6)
+    with pytest.raises(ImpossibleCompositionError, match="off its (chain|range's residues)"):
         peptide_mass(parse_proforma(modseq))
     # a range over two cysteines holds them
     assert peptide_mass(parse_proforma("A(CC)[Formula:S-2]DEK")) == pytest.approx(

@@ -162,7 +162,11 @@ class Modification:
         if site in TERMINI:
             positions = _N_TERM_POSITIONS if site == "N-term" else _C_TERM_POSITIONS
             for spec in specs:
-                if spec.position not in positions:
+                # A terminus UNIMOD writes as its site at "Anywhere" (five
+                # entries: UNIMOD:298, 811, 1251, 1252, 2140) is any such
+                # terminus: until the third Claude review of
+                # ladder-evidence §2 it licensed nothing (boundaries F2).
+                if spec.position not in positions and not (spec.position == "Anywhere" and spec.site == site):
                     continue
                 if spec.is_protein_terminal and not protein_terminus:
                     continue

@@ -55,7 +55,8 @@ from constellation.core.sequence.protein import (
     _count_fixed_mod_locations,
     _modref_contribution,
     _modref_lookup_key,
-    _taken_counts,
+    fits_every_site,
+    taken_atoms,
     fixed_mod_residue_indices,
     refuse_impossible_composition,
 )
@@ -560,10 +561,12 @@ def _check_residues(seq: str) -> None:
 
 def _modref_extra(
     modref: ModRef, vocab: ModVocab, isotopes: tuple[str, ...], cache: dict | None
-) -> tuple[float, str | None]:
+) -> tuple[float, str | None, tuple[np.ndarray, bool, bool] | None]:
     """A modification's mass contribution (with the labels' shift on the
-    atoms it removes) and its canonical id. ``cache`` holds them for one
-    call over a batch (one vocab), keyed by the ModRef and the labels."""
+    atoms it removes), its canonical id and what it takes off its site
+    (:func:`_modref_take`). ``cache`` holds them for one call over a batch
+    (one vocab), keyed by the ModRef and the labels: one lookup a
+    modification (the third Claude review of §2, science F3)."""
     key = (modref, isotopes)
     if cache is not None:
         try:
@@ -574,16 +577,20 @@ def _modref_extra(
             if hit is not None:
                 return hit
     d_comp, d_mass = _modref_contribution(modref, vocab, monoisotopic=True)
-    value = (d_comp.mass + d_mass + _mod_isotope_shift(d_comp, isotopes), _modref_canonical_id(modref, vocab))
+    value = (
+        d_comp.mass + d_mass + _mod_isotope_shift(d_comp, isotopes),
+        _modref_canonical_id(modref, vocab),
+        _modref_take(modref, vocab, cache),
+    )
     if cache is not None:
         cache[key] = value
     return value
 
 
 def _modref_taken(modref: ModRef, vocab: ModVocab, cache: dict | None) -> np.ndarray | None:
-    """The atoms a modification takes off what it is on: the negative
-    counts of its composition, (E,) int64, or None where it takes nothing
-    (cached as :func:`_modref_extra`)."""
+    """What a modification takes off its site (:func:`taken_atoms`, a (3E,)
+    int64), or None where it takes and adds no atom of an isotope and
+    removes none (cached as :func:`_modref_extra`)."""
     key = ("taken", modref)
     if cache is not None:
         try:
@@ -591,15 +598,38 @@ def _modref_taken(modref: ModRef, vocab: ModVocab, cache: dict | None) -> np.nda
                 return cache[key]
         except TypeError:  # an unhashable ModRef: compute it every time
             cache = None
-    d_comp, _ = _modref_contribution(modref, vocab, monoisotopic=True)
-    value = _taken_counts(d_comp.counts.numpy())
+    value = taken_atoms(modref, vocab)
+    if cache is not None:
+        cache[key] = value
+    return value
+
+
+def _modref_take(modref: ModRef, vocab: ModVocab, cache: dict | None) -> tuple[np.ndarray, bool, bool] | None:
+    """:func:`_modref_taken` with two answers the ladder's fast path needs,
+    decided once per modification: whether it takes an isotope's light or
+    heavy atoms, and whether what it takes, alone, fits any site
+    (``fits_every_site``). None where it takes nothing. A row's numpy work
+    is then only for rows with several such modifications (the third
+    Claude review of §2, science F3: 10 µs a deamidated row)."""
+    key = ("take", modref)
+    if cache is not None:
+        try:
+            if key in cache:
+                return cache[key]
+        except TypeError:
+            cache = None
+    vec = _modref_taken(modref, vocab, cache)
+    value = None
+    if vec is not None:
+        n = len(vec) // 3
+        value = (vec, bool((vec[n:] < 0).any()), fits_every_site(vec[:n]))
     if cache is not None:
         cache[key] = value
     return value
 
 
 def _prepare_linear_inputs(
-    peptidoform: Peptidoform, *, vocab: ModVocab, cache: dict | None = None
+    peptidoform: Peptidoform, *, vocab: ModVocab, cache: dict | None = None, item: int | None = None
 ) -> _LinearInputs:
     """Pure-Python prep: compute per-residue mass + mod-id lists + terminal extras.
 
@@ -607,7 +637,8 @@ def _prepare_linear_inputs(
     factored out so ``fragment_ladders_batch`` can call it once per
     peptidoform and then run the heavy tensor math in batched form.
     A batch passes one ``cache`` dict to every call (see
-    :func:`_modref_extra`).
+    :func:`_modref_extra`), and ``item`` names the row in a refusal
+    (``(item 3)``, as the masses name it).
     """
     seq = peptidoform.sequence
     _check_residues(seq)
@@ -627,12 +658,19 @@ def _prepare_linear_inputs(
     masses = _residue_masses(isotopes)
     pos_mass: list[float] = [masses[r] for r in seq]
     pos_mod_ids: list[list[str]] = [[] for _ in range(L)]
+    # What each modification takes off (_modref_take), how often and at
+    # which site (a residue's index; a terminus is its terminal residue's
+    # site, as refuse_impossible_composition judges them): gathered in
+    # these loops, not a second pass.
+    taking: list[tuple[tuple[np.ndarray, bool, bool], int, int]] = []
 
     for pos, taggedmods in peptidoform.residue_mods.items():
         for tm in taggedmods:
             if tm.mod is None:
                 continue
-            extra, cid = _modref_extra(tm.mod, vocab, isotopes, cache)
+            extra, cid, info = _modref_extra(tm.mod, vocab, isotopes, cache)
+            if info is not None:
+                taking.append((info, 1, pos))
             pos_mass[pos] += extra
             if cid is not None:
                 pos_mod_ids[pos].append(cid)
@@ -642,28 +680,36 @@ def _prepare_linear_inputs(
     for tm in peptidoform.n_term_mods:
         if tm.mod is None:
             continue
-        extra, cid = _modref_extra(tm.mod, vocab, isotopes, cache)
+        extra, cid, info = _modref_extra(tm.mod, vocab, isotopes, cache)
+        if info is not None:
+            taking.append((info, 1, 0))
         n_term_extra += extra
         if cid is not None:
             pos_mod_ids[0].append(cid)
     for tm in peptidoform.c_term_mods:
         if tm.mod is None:
             continue
-        extra, cid = _modref_extra(tm.mod, vocab, isotopes, cache)
+        extra, cid, info = _modref_extra(tm.mod, vocab, isotopes, cache)
+        if info is not None:
+            taking.append((info, 1, L - 1))
         c_term_extra += extra
         if cid is not None:
             pos_mod_ids[L - 1].append(cid)
 
     for modref, locations in peptidoform.fixed_mods:
-        single_extra, cid = _modref_extra(modref, vocab, isotopes, cache)
+        single_extra, cid, info = _modref_extra(modref, vocab, isotopes, cache)
         for loc in locations:
             if loc == "N-term":
                 count = _count_fixed_mod_locations(seq, loc, peptidoform)
+                if info is not None and count:
+                    taking.append((info, count, 0))
                 n_term_extra += single_extra * count
                 if cid is not None and count and L > 0:
                     pos_mod_ids[0].append(cid)
             elif loc == "C-term":
                 count = _count_fixed_mod_locations(seq, loc, peptidoform)
+                if info is not None and count:
+                    taking.append((info, count, L - 1))
                 c_term_extra += single_extra * count
                 if cid is not None and count and L > 0:
                     pos_mod_ids[L - 1].append(cid)
@@ -672,25 +718,48 @@ def _prepare_linear_inputs(
                     pos_mass[i] += single_extra
                     if cid is not None:
                         pos_mod_ids[i].append(cid)
+                    if info is not None:
+                        taking.append((info, 1, i))
 
     # A molecule whose mass core refuses has no fragments either: the one
     # check (refuse_impossible_composition), run where a modification takes
-    # atoms off. Until the second Claude review of §2's fourth round the
-    # ladders gave ions of AC[UNIMOD:368][UNIMOD:368]DEK, whose mass was
-    # refused (boundaries F3, science F2).
-    written = (
-        [tm.mod for tms in peptidoform.residue_mods.values() for tm in tms if tm.mod is not None]
-        + [tm.mod for tm in (*peptidoform.n_term_mods, *peptidoform.c_term_mods) if tm.mod is not None]
-        + [modref for modref, _ in peptidoform.fixed_mods]
-        if peptidoform.residue_mods or peptidoform.n_term_mods or peptidoform.c_term_mods or peptidoform.fixed_mods
-        else ()
-    )
-    if any(_modref_taken(m, vocab, cache) is not None for m in written):
-        refuse_impossible_composition(
-            peptidoform,
-            negative_of=lambda m: _modref_taken(m, vocab, cache),
-            memo=None if cache is None else cache.setdefault("impossible", {}),
-        )
+    # atoms off, unless what each site's modifications take fits any site
+    # (fits_every_site): the ladder's peptidoforms have no groups, ranges or
+    # unknown positions, and its sites (a residue, or a terminal residue
+    # with its terminus) are disjoint and make up the chain, so each site
+    # that fits a glycine holds what it loses. Until the second Claude
+    # review of §2's fourth round the ladders gave ions of
+    # AC[UNIMOD:368][UNIMOD:368]DEK, whose mass was refused (boundaries F3,
+    # science F2); until the third the check ran in a second pass over
+    # every row, and on every row with two such modifications (science F3).
+    if taking:
+        judge = False
+        alone: dict[int, tuple[tuple[np.ndarray, bool, bool], int]] = {}
+        several: dict[int, np.ndarray] = {}
+        for info, count, site in taking:
+            if info[1]:
+                judge = True  # an isotope's atoms: the site's label state decides
+                break
+            if site in several:
+                several[site] = several[site] + info[0] * count
+            elif site in alone:
+                first, n_first = alone.pop(site)
+                several[site] = first[0] * n_first + info[0] * count
+            else:
+                alone[site] = (info, count)
+        if not judge:
+            judge = any(
+                not (info[2] if count == 1 else fits_every_site(info[0][: len(info[0]) // 3] * count))
+                for info, count in alone.values()
+            ) or any(not fits_every_site(v[: len(v) // 3]) for v in several.values())
+        if judge:
+            refuse_impossible_composition(
+                peptidoform,
+                vocab=vocab,
+                taken_of=lambda m: _modref_taken(m, vocab, cache),
+                where="" if item is None else f" (item {item})",
+                memo=None if cache is None else cache.setdefault("impossible", {}),
+            )
 
     return _LinearInputs(
         seq=seq,
@@ -1051,7 +1120,7 @@ def fragment_ladder_indices_batch(
                 "peptidoforms (no cross-links / branches); route those "
                 "through fragment_ladder per-spectrum"
             )
-        inp = _prepare_linear_inputs(p, vocab=vocab, cache=mod_cache)
+        inp = _prepare_linear_inputs(p, vocab=vocab, cache=mod_cache, item=idx)
         key = (len(inp.seq), inp.isotopes)
         inputs_by_group.setdefault(key, []).append((idx, inp))
 
@@ -1158,7 +1227,7 @@ def fragment_ladder_arrays_batch(
                 "fragment_ladder_arrays_batch supports only linear peptidoforms "
                 "(no cross-links / branches)"
             )
-        inp = _prepare_linear_inputs(p, vocab=vocab, cache=mod_cache)
+        inp = _prepare_linear_inputs(p, vocab=vocab, cache=mod_cache, item=idx)
         groups.setdefault((len(inp.seq), inp.isotopes), []).append((idx, inp))
 
     # Each group's rows come out peptide-major from torch.where; they are
@@ -1273,7 +1342,7 @@ def fragment_ladders_batch(
             )
             results[idx] = tbl
             continue
-        inp = _prepare_linear_inputs(p, vocab=vocab, cache=mod_cache)
+        inp = _prepare_linear_inputs(p, vocab=vocab, cache=mod_cache, item=idx)
         key = (len(inp.seq), inp.isotopes)
         linear_inputs_by_group.setdefault(key, []).append((idx, inp))
 

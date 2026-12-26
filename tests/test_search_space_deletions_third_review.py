@@ -132,7 +132,7 @@ def test_a_hand_made_family_table_is_stamped_over_its_rows():
                       "identity_family": pa.array([1, 2, 1], pa.int64()),
                       "localization_family": pa.array([11, 22, 12], pa.int64())})  # fmt: skip
     stamped = stamp_families(table, "hand-built")
-    assert check_family_population(stamped).startswith("v3.hand-built.")
+    assert check_family_population(stamped).startswith("v4.hand-built.")
     with pytest.raises(ValueError, match="rows are not"):
         check_family_population(stamped.slice(1))
     with pytest.raises(ValueError, match="not one this code makes"):

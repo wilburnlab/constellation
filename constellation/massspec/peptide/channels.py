@@ -35,6 +35,7 @@ needs abundances that rank: refused for unmodelled or uniform fragments.
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any, Protocol
@@ -43,6 +44,7 @@ import numpy as np
 
 from constellation.core.chem.modifications import UNIMOD, ModVocab
 from constellation.core.sequence.proforma import Peptidoform
+from constellation.core.sequence.protein import ImpossibleCompositionError
 from constellation.core.stats.units import ISOTOPE_MASS_DIFF
 from constellation.massspec.peptide.envelope import neutral_envelopes
 from constellation.massspec.peptide.ions import IonType, LadderArrays, fragment_ladder_arrays_batch
@@ -589,13 +591,22 @@ def fragment_channels(
         )
     used = np.unique(peptide[peptide >= 0])
     peptides = [peptidoforms[p] for p in used.tolist()]
-    ladder = fragment_ladder_arrays_batch(
-        peptides,
-        ion_types=settings.ion_types,
-        max_fragment_charge=settings.max_fragment_charge,
-        neutral_losses=settings.neutral_losses,
-        vocab=vocab,
-    )
+    try:
+        ladder = fragment_ladder_arrays_batch(
+            peptides,
+            ion_types=settings.ion_types,
+            max_fragment_charge=settings.max_fragment_charge,
+            neutral_losses=settings.neutral_losses,
+            vocab=vocab,
+        )
+    except ImpossibleCompositionError as exc:
+        # The ladder names its own row, an index into the distinct peptides
+        # used; the caller's is an index into peptidoforms (the third Claude
+        # review of ladder-evidence §2, science F8).
+        def caller(m: re.Match) -> str:
+            return f" (peptidoforms[{int(used[int(m.group(1))])}])"
+
+        raise ImpossibleCompositionError(re.sub(r" \(item (\d+)\)", caller, str(exc), count=1)) from exc
     model = tuple(dict.fromkeys(abundance.model_losses()))
     if model and peptides:
         ladder = _with_model_losses(peptides, ladder, settings, model, vocab=vocab)

@@ -379,7 +379,7 @@ def test_the_stamp_records_its_version():
     table = pa.table({"peptide_id": pa.array([1], pa.int64()), "identity_family": pa.array([5], pa.int64()),
                       "localization_family": pa.array([7], pa.int64())})  # fmt: skip
     stamp = family_population(stamp_families(table, "hand-built"))
-    assert stamp.startswith("v3.hand-built.") and stamp.endswith(".-.-")
+    assert stamp.startswith("v4.hand-built.") and stamp.endswith(".-.-")
     old = table.replace_schema_metadata({FAMILY_POPULATION_KEY: b"v2.hand-built.0123"})
     with pytest.raises(ValueError, match="not one this code makes"):
         check_family_population(old)
