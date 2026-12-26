@@ -58,11 +58,13 @@ def test_s1_a_wide_match_tolerance_does_not_make_an_isotope_beyond_the_window_ne
     window (planted at its own m/z, outside it) made the share unknown,
     though it was exactly 1: the match tolerance reached into the window.
     Whether an isotope can be observed inside is judged by the analyzer's
-    error (0.1 Th here, the analyzer unrecorded), not the tolerance: 1,
-    complete. 0.05 Th above, it can: unknown, ``no_channel``."""
+    error, not the tolerance (0.1 Th here, the analyzer unrecorded, widened
+    by an uncorrected axis's 0.15 Th since the fourth pass: 0.2 Th was this
+    test's gap until then): 0.3 Th above, 1, complete. 0.05 Th above, it
+    can: unknown, ``no_channel``."""
     plan = w._plan(channels=ChannelSettings())
     mz, share = _envelope(plan)
-    for gap, want in ((0.2, (1.0, "both", True)), (0.05, (None, "no_channel", False))):
+    for gap, want in ((0.3, (1.0, "both", True)), (0.05, (None, "no_channel", False))):
         upper = mz[3] - gap
         scans = w._two_brackets(plan, mz[:7], share[:7], window=(upper - 8.0, upper))
         r = _row(tmp_path, plan, scans, f"g{gap}", tol=_WIDE, layout=layout)

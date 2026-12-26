@@ -532,8 +532,8 @@ def test_l6_a_layout_built_while_its_peaks_changed_is_not_made_current(tmp_path,
     b = _a(tmp_path, 50.0, "B")
     real = pm._build_part
 
-    def racing(part, out, index):
-        t = real(part, out, index)
+    def racing(*args):
+        t = real(*args)
         for x, y in zip(peak_paths(a), peak_paths(b), strict=True):
             shutil.copyfile(y, x)
         return t

@@ -84,11 +84,16 @@ query's own alike (Codex's second review of §1.5):
   judged on the sweep's m/z axis; coverages equal to the largest (within
   ``COVERAGE_SLACK``, floating-point noise) are a tie, broken by the nearer
   scan, so with one MS1 scan a cycle the brackets are the nearest MS1
-  scans, and a scan that lacks any sliver of the window, its own or the
-  curve's, is never preferred to one that acquired it (until its third pass
-  a tie was 10⁻³ of the window, and a nearer scan lacking a sliver that
-  held the query's M0 was taken). A cycle has no bound in time (for the
-  PI).
+  scans, and a scan whose acquired part of the window lies inside another
+  candidate's is never preferred to it (until its third pass a tie was
+  10⁻³ of the window, and a nearer scan lacking a sliver that held the
+  query's M0 was taken). Two candidates that each lack a sliver the other
+  acquired are chosen between by coverage alone, blind to where a query's
+  isotopes sit, so the one chosen can lack a needed isotope
+  (``isotope_not_acquired``) where the other had it (its fourth pass; no
+  run on disk has such a cycle; for the PI: stitch a split survey's MS1
+  scans instead of choosing one per side). A cycle has no bound in time
+  (for the PI).
   :func:`with_ms1_brackets` widens a plan to exactly these brackets, over
   every MS2 scan of a query's interval, given the run's totals or the
   totals' ``mz_axis``; a bracket of positive weight that the query's MS1
@@ -96,8 +101,12 @@ query's own alike (Codex's second review of §1.5):
   why (``status``). Which isotopes the share needs (``complete``) is the
   transmitted set and every isotope of share ≥ ε that can be observed
   inside the window, observed there whatever its theoretical weight: one
-  within its analyzer's error of it (``OBSERVATION_ERROR``), never wider
-  than the match tolerance (until the third pass the tolerance itself).
+  within its analyzer's error of it (``OBSERVATION_ERROR``, the larger of
+  the brackets of positive weight), never wider than the match tolerance
+  (until the third pass the tolerance itself). On an axis no curve
+  corrects, that error is widened by ``UNCORRECTED_AXIS_ERROR``, or, where
+  the bundle stores a curve the sweep does not apply, moved by its shift at
+  the isotope's m/z (its fourth pass: RF30's MS1 reads 0.10–0.15 Th low).
 
   The interpolation weight of the bracket after is
   ``f = (t − t_prev) / (t_next − t_prev)`` (½ where the two share a time).
@@ -184,7 +193,11 @@ __all__ = [
 #: isotope outside the window is needed where the analyzer's error, not the
 #: match tolerance, reaches into it (``OBSERVATION_ERROR``); every unknown
 #: share has a status saying why.
-WINDOW_TOTALS_VERSION = 8
+#: 9 (the Claude review of §1.5, its fourth pass): on an axis no curve
+#: corrects, that error is widened by ``UNCORRECTED_AXIS_ERROR`` (or moved
+#: by a stored curve not applied), and it is judged on the brackets of
+#: positive weight only.
+WINDOW_TOTALS_VERSION = 9
 
 WINDOW_TOTAL_TABLE: pa.Schema = pa.schema(
     [
@@ -261,9 +274,10 @@ register_schema("CoIsolation", CO_ISOLATION_TABLE)
 
 
 #: Coverages within this of the largest are a tie, broken by time:
-#: floating-point noise, so a scan that lacks any of the window another
-#: candidate acquired is never the bracket (the Claude review of §1.5, its
-#: third pass: a tie of 1e-3 of the width took a nearer scan that lacked an
+#: floating-point noise, so a scan whose acquired part of the window lies
+#: inside another candidate's is never the bracket (two that each lack a
+#: sliver the other acquired are chosen by coverage alone, module
+#: docstring) (the Claude review of §1.5, its third pass: a tie of 1e-3 of the width took a nearer scan that lacked an
 #: 8 mTh sliver holding the query's M0, and the share was null; a tie sized
 #: to an m/z curve's shift took the scan the curve had moved off M0, where
 #: the sliver was the curve's own). A curve's sliver can move a bracket to
@@ -599,6 +613,7 @@ def window_totals(bundle, *, isolation=None, mz_axis: str | None = None, store: 
         axis.check_level(1)
     axis_key = None if axis is None else axis.key
     axis_digest = None if axis is None else axis.content_digest()
+    unapplied = _unapplied_axis(bundle) if axis is None else None
     # The run's bytes, hashed once for the key and the totals (Codex's third
     # review of §1.5: three times, and again by every shard of a sweep), and
     # their files' stat as read, compared again once they are summed (the
@@ -616,7 +631,7 @@ def window_totals(bundle, *, isolation=None, mz_axis: str | None = None, store: 
         meta = table.schema.metadata or {}
         return _kept(WindowTotals(table, key, source=meta[_SOURCE_KEY].decode(), mz_axis=axis_key,
                                   transmission=json.loads(meta[_TRANSMISSION_KEY]), mz_axis_digest=axis_digest,
-                                  axis=axis), where / "totals.parquet")  # fmt: skip
+                                  axis=axis, unapplied_axis=unapplied), where / "totals.parquet")  # fmt: skip
     ledger = _scan_metadata(bundle, source=source, axis=axis)
     table = _assemble(bundle, ledger, axis, block_rows)
     # Summed from the run hashed: read again before they are kept or given
@@ -644,7 +659,22 @@ def window_totals(bundle, *, isolation=None, mz_axis: str | None = None, store: 
         stages.stamped_build(where, key, build)
         path = where / "totals.parquet"
     return _kept(WindowTotals(table, key, source=source, mz_axis=axis_key, transmission=transmission,
-                              mz_axis_digest=axis_digest, axis=axis), path)  # fmt: skip
+                              mz_axis_digest=axis_digest, axis=axis, unapplied_axis=unapplied), path)  # fmt: skip
+
+
+def _unapplied_axis(bundle: Path):
+    """The newest curve ``bundle`` stores, when its MS1 branch is determined
+    and it has MS1 knots, else None (a curve refused on reading, too: the
+    axis is then taken as uncorrected, :data:`UNCORRECTED_AXIS_ERROR`)."""
+    from constellation.massspec.mz_axis import load_mz_axis
+
+    try:
+        stored = load_mz_axis(bundle)
+    except ValueError:
+        return None
+    if stored is None or not stored.is_determined(1) or stored.knots(1)[0].size == 0:
+        return None
+    return stored
 
 
 def _kept(totals: WindowTotals, path: Path | None) -> WindowTotals:
@@ -782,13 +812,20 @@ class WindowTotals:
     transmission: dict | None = None
     mz_axis_digest: str | None = None
     axis: object | None = field(default=None, compare=False, repr=False)
+    #: The curve the bundle stores, when the totals are on none
+    #: (``mz_axis`` None) and it has one whose MS1 branch is determined: not
+    #: applied, but where an MS1 point lies from its ion is its shift
+    #: (:func:`co_isolation`, which otherwise widens by
+    #: :data:`UNCORRECTED_AXIS_ERROR`). Found again by every
+    #: :func:`window_totals`, so it is not in the totals' key.
+    unapplied_axis: object | None = field(default=None, compare=False, repr=False)
     #: Set by :func:`window_totals` alone, so a copy with another table
     #: (``dataclasses.replace``) has none and travels whole.
     path: Path | None = field(default=None, init=False, compare=False, repr=False)
 
     def __getstate__(self) -> dict:
         state = {f: getattr(self, f) for f in ("key", "source", "mz_axis", "transmission", "mz_axis_digest",
-                                                 "axis", "path")}  # fmt: skip
+                                                 "axis", "unapplied_axis", "path")}  # fmt: skip
         # Sent by its path while the file is there; whole when it is not
         # (removed, or the totals moved), so a worker never looks for it.
         state["table"] = None if self.path is not None and Path(self.path).is_file() else self.table
@@ -996,42 +1033,77 @@ def _check_unique_isotopes(iso, ch: np.ndarray, ch_query: np.ndarray) -> None:
 
 #: How far an MS1 point's observed m/z can lie from its ion's, by the
 #: analyzer that measured it (``Ledger.analyzer``, Thermo's filter-string
-#: names): a centroid's scatter about its ion, about three of its standard
-#: deviations, on an axis a curve has corrected or one that is right. It
-#: decides which isotopes outside a window can be observed inside it
-#: (:func:`co_isolation`), never wider than the match tolerance. Unrecorded
-#: analyzers (an imported ``.dia``), quadrupoles and others take
-#: :data:`UNKNOWN_OBSERVATION_ERROR`, the ion trap's. An uncorrected axis
-#: can read further off (RF30's MS1 0.15 Th low): an isotope that far beyond
-#: the window, observed inside, is then counted as the rest's, the share low
-#: by its part (the Claude review of §1.5, its third pass; for the PI).
+#: names): a centroid's scatter about its ion, on an axis a curve has
+#: corrected or one that is right. The ion trap's 0.1 Th is about two of its
+#: standard deviations on RF30 (σ ≈ 0.048 Th, measured from the spacing of
+#: its MS1 isotopes, in which an offset cancels; the Claude review of §1.5,
+#: its fourth pass: "about three" until then). It decides which isotopes
+#: outside a window can be observed inside it (:func:`co_isolation`), never
+#: wider than the match tolerance. Unrecorded analyzers (an imported
+#: ``.dia``), quadrupoles and others take :data:`UNKNOWN_OBSERVATION_ERROR`,
+#: the ion trap's. On an axis no curve corrects, the analyzer's error is
+#: widened by :data:`UNCORRECTED_AXIS_ERROR`.
 OBSERVATION_ERROR: dict[str, tuple[float, str]] = {
     "FTMS": (5.0, "ppm"),
     "TOFMS": (10.0, "ppm"),
     "ITMS": (0.1, "Da"),
 }
 UNKNOWN_OBSERVATION_ERROR: tuple[float, str] = (0.1, "Da")
+#: How far an axis no curve corrects can read off, by analyzer, added to
+#: :data:`OBSERVATION_ERROR` when the sweep is on no curve and the bundle
+#: stores none (a stored curve, not applied, gives its own shift instead).
+#: The ion trap's is measured: RF30's MS1 reads 0.103 to 0.153 Th low
+#: (``estimate_mz_axis``; the Claude review of §1.5, its fourth pass, where
+#: an uncorrected RF30 left about 84 of 1,820 complete shares counting an
+#: isotope with no channel, observed inside the window, as interference).
+#: No measurement supports more than the analyzer's error for an Orbitrap
+#: or a TOF (an Orbitrap run's curve was too jagged to read as an offset),
+#: so theirs is 0; unrecorded and other analyzers take the ion trap's
+#: (:data:`UNKNOWN_UNCORRECTED_AXIS_ERROR`). Decided in the review round, for
+#: the PI to confirm.
+UNCORRECTED_AXIS_ERROR: dict[str, tuple[float, str]] = {
+    "FTMS": (0.0, "Da"),
+    "TOFMS": (0.0, "Da"),
+    "ITMS": (0.15, "Da"),
+}
+UNKNOWN_UNCORRECTED_AXIS_ERROR: tuple[float, str] = (0.15, "Da")
 
 
-def _observed_half(scans, bracket_rows: list[np.ndarray], mz: np.ndarray) -> np.ndarray:
-    """:data:`OBSERVATION_ERROR` at each ``mz`` (in Th), the larger of its
-    brackets' (ledger rows, -1 for none); unknown where neither is known."""
+def _analyzer_half(scans, bracket_rows: list[np.ndarray], mz: np.ndarray, table: dict[str, tuple[float, str]],
+                   unknown: tuple[float, str]) -> np.ndarray:  # fmt: skip
+    """``table``'s error at each ``mz`` (in Th), the larger of its brackets'
+    (ledger rows, -1 for none or for a bracket of no weight); ``unknown``
+    for an analyzer the table does not name, and where no bracket is
+    given."""
     from constellation.massspec.sweep.kernel import _half
 
-    out = np.zeros(mz.size)
+    out = np.full(mz.size, -1.0)
     names = tuple(scans.analyzers) if scans.analyzer is not None else ()
     for rows in bracket_rows:
         has = rows >= 0
         code = np.where(has, scans.analyzer[np.maximum(rows, 0)], -1) if scans.analyzer is not None else \
             np.full(mz.size, -1)  # fmt: skip
         for c in np.unique(code[has]):
-            error = OBSERVATION_ERROR.get(names[c], UNKNOWN_OBSERVATION_ERROR) if c >= 0 else UNKNOWN_OBSERVATION_ERROR
+            error = table.get(names[c], unknown) if c >= 0 else unknown
             at = has & (code == c)
             out[at] = np.fmax(out[at], _half(mz[at], *error))
-    none = out == 0
+    none = out < 0
     if none.any():
-        out[none] = _half(mz[none], *UNKNOWN_OBSERVATION_ERROR)
+        out[none] = _half(mz[none], *unknown)
     return out
+
+
+def _observed_half(scans, bracket_rows: list[np.ndarray], mz: np.ndarray) -> np.ndarray:
+    """:data:`OBSERVATION_ERROR` at each ``mz`` (in Th), the larger of its
+    brackets' (ledger rows, -1 for none or for a bracket of no weight);
+    unknown where neither is known."""
+    return _analyzer_half(scans, bracket_rows, mz, OBSERVATION_ERROR, UNKNOWN_OBSERVATION_ERROR)
+
+
+def _uncorrected_half(scans, bracket_rows: list[np.ndarray], mz: np.ndarray) -> np.ndarray:
+    """:data:`UNCORRECTED_AXIS_ERROR` at each ``mz`` (in Th), as
+    :func:`_observed_half`."""
+    return _analyzer_half(scans, bracket_rows, mz, UNCORRECTED_AXIS_ERROR, UNKNOWN_UNCORRECTED_AXIS_ERROR)
 
 
 def co_isolation(batch, totals: WindowTotals, *, level: int = 2, queries: np.ndarray | None = None) -> CoIsolation:
@@ -1092,6 +1164,21 @@ def co_isolation(batch, totals: WindowTotals, *, level: int = 2, queries: np.nda
     # the tolerance is how far a search looks, not how far a point lies (its
     # third pass: at an ion trap's 0.35 Da an M+3 0.2 Th beyond the window
     # made a third of RF30's exact shares unknown).
+    # The bracket after weighs f = (t - t_prev) / (t_next - t_prev); a scan
+    # with one bracket in the run is one-sided. Taken here, before the
+    # share's isotopes, so that where a point can lie is judged by the
+    # brackets the share uses alone (the Claude review of §1.5, its fourth
+    # pass: an ion trap's bracket of no weight widened an Orbitrap's).
+    rows_p = scans.scan_rows(w["prev_scan"])
+    rows_n = scans.scan_rows(w["next_scan"])
+    has_p, has_n = rows_p >= 0, rows_n >= 0
+    t = scans.rt[r]
+    span = w["next_rt"] - w["prev_rt"]
+    with np.errstate(invalid="ignore", divide="ignore"):
+        between = np.where(span > 0, np.clip((t - w["prev_rt"]) / np.where(span > 0, span, 1.0), 0.0, 1.0), 0.5)
+    f = np.where(has_p & has_n, between, np.where(has_n, 1.0, np.where(has_p, 0.0, np.nan)))
+    use_p = has_p & (f < 1.0)
+    use_n = has_n & (f > 0.0)
     near = (share >= plan.isolation.epsilon) & (tr.weight <= 0)
     reach_ok = np.zeros(pair.size, bool)
     if near.any():
@@ -1104,9 +1191,26 @@ def co_isolation(batch, totals: WindowTotals, *, level: int = 2, queries: np.nda
             a_half = _half(a_mz, a_tol, iso.tolerance_unit)
         else:
             a_half = _half(a_mz, *batch.settings.tolerance(1))
-        bracket_rows = [scans.scan_rows(np.asarray(w[name])[a_pair]) for name in ("prev_scan", "next_scan")]
-        a_half = np.minimum(a_half, _observed_half(scans, bracket_rows, a_mz))
-        reach_ok[near] = (a_mz + a_half >= scans.lower[r[a_pair]]) & (a_mz - a_half <= scans.upper[r[a_pair]])
+        used = [np.where(use[a_pair], rows[a_pair], -1) for use, rows in ((use_p, rows_p), (use_n, rows_n))]
+        error = _observed_half(scans, used, a_mz)
+        # Where the point lies from its ion: on a curve the sweep applies,
+        # the analyzer's scatter alone; on none, the shift of a curve the
+        # bundle stores (observed = true + shift), or, with none stored, the
+        # analyzer's error widened by how far an uncorrected axis can read
+        # off (the Claude review of §1.5, its fourth pass: RF30's MS1 reads
+        # 0.10–0.15 Th low, beyond the ion trap's 0.1 Th, and an M+3 0.1 to
+        # 0.2 Th beyond the window, observed inside it, was the rest's in a
+        # share called complete).
+        offset = np.zeros(a_mz.size)
+        if totals.mz_axis is None:
+            if totals.unapplied_axis is not None:
+                offset = totals.unapplied_axis.shift(1, a_mz)
+            else:
+                error = error + _uncorrected_half(scans, used, a_mz)
+        low = np.maximum(-a_half, offset - error)
+        high = np.minimum(a_half, offset + error)
+        reach_ok[near] = (low <= high) & (a_mz + high >= scans.lower[r[a_pair]]) & \
+            (a_mz + low <= scans.upper[r[a_pair]])  # fmt: skip
     need = (share >= plan.isolation.epsilon) & ((tr.weight > 0) | reach_ok)
     pair, k = pair[need], k[need]
     if k.size and int(k.max()) > 62:
@@ -1234,15 +1338,6 @@ def co_isolation(batch, totals: WindowTotals, *, level: int = 2, queries: np.nda
 
     own_prev, complete_p, has_p, swept_p, acquired_p, bad_p = own(w["prev_scan"])
     own_next, complete_n, has_n, swept_n, acquired_n, bad_n = own(w["next_scan"])
-    # The bracket after weighs f = (t - t_prev) / (t_next - t_prev); a scan
-    # with one bracket in the run is one-sided.
-    t = scans.rt[r]
-    span = w["next_rt"] - w["prev_rt"]
-    with np.errstate(invalid="ignore", divide="ignore"):
-        between = np.where(span > 0, np.clip((t - w["prev_rt"]) / np.where(span > 0, span, 1.0), 0.0, 1.0), 0.5)
-    f = np.where(has_p & has_n, between, np.where(has_n, 1.0, np.where(has_p, 0.0, np.nan)))
-    use_p = has_p & (f < 1.0)
-    use_n = has_n & (f > 0.0)
     ok_p = ~np.isnan(own_prev) & ~np.isnan(w["prev_total"])
     ok_n = ~np.isnan(own_next) & ~np.isnan(w["next_total"])
     usable = (use_p | use_n) & (~use_p | ok_p) & (~use_n | ok_n)

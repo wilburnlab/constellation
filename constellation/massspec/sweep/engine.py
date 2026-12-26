@@ -555,8 +555,8 @@ def verify_run(bundle: Path, identity: str, what: str, *, read=None) -> None:
     window totals had been hashed and before they were summed: each result
     named one run and held another's points (22 over 21), and the totals
     were kept under the first run's key, where a later sweep of it found
-    them. ``stamp`` (``precursor_major.read_bundle``'s, taken when the
-    identity was read) must also be unchanged: a rewrite through new files
+    them. ``read`` (``precursor_major.read_bundle``'s, taken when the
+    identity was read): the files' stat it holds must also be unchanged: a rewrite through new files
     that ends in the same bytes (``convert --force`` replaces each part)
     can have been read half-way by a worker and still give the same
     digests (the Claude review of §1.5)."""

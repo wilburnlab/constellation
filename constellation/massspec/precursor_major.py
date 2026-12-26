@@ -465,23 +465,36 @@ def layout_key(bundle: Path | str, *, read: BundleRead | None = None) -> str:
     return stages.stage_key(layout=LAYOUT_VERSION, peaks=parts, scan_metadata=read.digests[-1][1])
 
 
-def finish_precursor_major(bundle: Path | str, counts: Iterable[pa.Table], *, key: str | None = None,
-                           read: BundleRead | None = None) -> Path:  # fmt: skip
+def finish_precursor_major(bundle: Path | str, counts: Iterable[pa.Table], *, read: BundleRead) -> Path:
     """Write ``scans.parquet`` (from the parts' point counts), the manifest
     and ``_SUCCESS``, after every part is written and the scan metadata is.
-    Refuses a layout whose rows are not the peak list's. ``key``: the
-    layout's key taken from the peaks before they were read (:func:`layout_key`),
-    with what it was taken from (``read``, :func:`read_bundle`'s); the files' stat is
-    compared with it here and a change refused, so the layout is never
-    stamped current for peaks it was not made from (the Claude review of
-    §1.5, its second pass: the key was taken from the peaks as they were
-    after the build, and peaks replaced during it left a layout of the old
-    points current, 21 read where scan-major read 50). Without ``key``, it
-    is taken here."""
+    Refuses a layout whose rows are not the peak list's. ``read``
+    (:func:`read_bundle`'s) is what the build read before it read the
+    parts: the layout's key is taken from it (:func:`layout_key`, which
+    refuses a read that is not the bundle's own and current), so the files'
+    stat is compared with it here and a change refused, and every count
+    table must carry that key (:func:`_build_part` stamps it), so the
+    layout is never stamped current for peaks it was not made from (the
+    Claude review of §1.5, its second pass: the key was taken from the peaks
+    as they were after the build, and peaks replaced during it left a layout
+    of the old points current, 21 read where scan-major read 50; its fourth:
+    a key and a read both taken after the peaks were replaced, given apart,
+    finished a layout of the old points)."""
     bundle = Path(bundle)
+    if not isinstance(read, BundleRead):
+        raise TypeError("finish_precursor_major needs the read the build took before it read the parts "
+                        "(read_bundle's)")  # fmt: skip
+    if stat_stamp(bundle) != read.stamp:
+        raise ValueError(f"{bundle}: its peak parts or scan metadata changed while its precursor-major layout was "
+                         f"built from them: build it again on a bundle no one is writing")  # fmt: skip
+    key = layout_key(bundle, read=read)
+    counts = list(counts)
+    if any((t.schema.metadata or {}).get(_BUILD_KEY) != key.encode() for t in counts):
+        raise ValueError(f"{bundle}: point counts not made by a build under this read of the bundle (each part's "
+                         f"counts carry the layout key the build took first): build it again")  # fmt: skip
     root = bundle / PRECURSOR_MAJOR_DIR
     root.mkdir(parents=True, exist_ok=True)
-    tables = [t for t in counts if t.num_rows]
+    tables = [t.replace_schema_metadata(None) for t in counts if t.num_rows]
     scans = (pa.concat_tables(tables) if tables else
              pa.table({"scan": pa.array([], pa.int32()), "level": pa.array([], pa.int8()),
                        "n_points": pa.array([], pa.int32())}))  # fmt: skip
@@ -495,11 +508,6 @@ def finish_precursor_major(bundle: Path | str, counts: Iterable[pa.Table], *, ke
         raise ValueError(
             f"{root}: {held} rows written and {counted} counted for a peak list of {peak_rows}: not its points"
         )
-    if key is None:
-        key = layout_key(bundle)
-    elif read is None or stat_stamp(bundle) != read.stamp:
-        raise ValueError(f"{bundle}: its peak parts or scan metadata changed while its precursor-major layout was "
-                         f"built from them: build it again on a bundle no one is writing")  # fmt: skip
     pq.write_table(scans, root / SCANS_FILENAME, compression="zstd")
     levels = sorted(int(d.name[2:]) for d in root.glob("ms*") if d.is_dir())
     manifest = {
@@ -589,14 +597,23 @@ _COLUMNS = ["scan", "level", "mz", "intensity", "isolation_lower", "isolation_up
 BUILD_BATCH_ROWS = 1 << 20
 
 
-def _build_part(part: str, root: str, index: int) -> pa.Table:
+#: The layout key a build took first, on each part's point counts
+#: (:func:`finish_precursor_major` takes counts made under its read alone).
+_BUILD_KEY = b"x.massspec.precursor_major.build_key"
+
+
+def _build_part(part: str, root: str, index: int, key: str) -> pa.Table:
     writer = PrecursorMajorWriter(root, index)
     f = pq.ParquetFile(part)
     present = set(f.schema_arrow.names)
     columns = [*_COLUMNS, *(c for c in PEAK_INSTRUMENT_COLUMNS if c in present)]
     for batch in f.iter_batches(columns=columns, batch_size=BUILD_BATCH_ROWS):
         writer.write(pa.Table.from_batches([batch]))
-    return writer.close()
+    return _stamped(writer.close(), key)
+
+
+def _stamped(counts: pa.Table, key: str) -> pa.Table:
+    return counts.replace_schema_metadata({**(counts.schema.metadata or {}), _BUILD_KEY: key.encode()})
 
 
 def build_precursor_major(bundle: Path | str, *, workers: int = 1, force: bool = False) -> Path:
@@ -619,7 +636,7 @@ def build_precursor_major(bundle: Path | str, *, workers: int = 1, force: bool =
     key = layout_key(bundle, read=read)
     parts = peak_paths(bundle)
     indices = [_part_index(p, i) for i, p in enumerate(parts)]
-    jobs = [(str(p), str(root), k) for p, k in zip(parts, indices, strict=True)]
+    jobs = [(str(p), str(root), k, key) for p, k in zip(parts, indices, strict=True)]
     if workers > 1 and len(jobs) > 1:
         with ProcessPoolExecutor(max_workers=workers, mp_context=get_context("spawn")) as pool:
             counts = list(pool.map(_build_part, *zip(*jobs, strict=True)))
@@ -629,7 +646,7 @@ def build_precursor_major(bundle: Path | str, *, workers: int = 1, force: bool =
     meta = pq.read_table(bundle / "scan_metadata.parquet", columns=["scan", "level"])
     every = pa.table({"scan": meta.column("scan").cast(pa.int32()), "level": meta.column("level").cast(pa.int8()),
                       "n_points": pa.array(np.zeros(meta.num_rows, np.int32))})  # fmt: skip
-    return finish_precursor_major(bundle, [every, *counts], key=key, read=read)
+    return finish_precursor_major(bundle, [_stamped(every, key), *counts], read=read)
 
 
 def _part_index(path: Path, i: int) -> int:
