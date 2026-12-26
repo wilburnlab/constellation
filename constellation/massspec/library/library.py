@@ -56,6 +56,7 @@ import pyarrow.compute as pc
 from constellation.core.graph.network import Network
 from constellation.core.io.schemas import cast_to_schema
 from constellation.core.sequence.proforma import (
+    MultiPeptidoform,
     ProFormaSyntaxError,
     parse_proforma,
 )
@@ -350,9 +351,13 @@ class Library:
         cols = ["accession", "decoy_set", "decoy_of", "parent_sequence", "position", "run_length", "residue"]
         distinct = rows.select(cols).group_by(cols).aggregate([])
         targets = self.proteins.filter(pc.invert(pc.fill_null(self.proteins.column("is_decoy"), False)))
-        targets = targets.select(["accession", "protein_id", "sequence"]).rename_columns(
-            ["source_accession", "source_protein", "source_sequence"]
-        )
+        # Sequences stay with the target proteins, looked up once per
+        # distinct (accession, parent) pair: joined onto every decoy row,
+        # one protein sequence a row, they raised a load's peak memory by
+        # 21-35 % at 300-900 proteins (the second Claude review of §2's
+        # fourth round, boundaries F2, science F1).
+        sequences = targets.select(["accession", "sequence"])
+        targets = targets.select(["accession", "protein_id"]).rename_columns(["source_accession", "source_protein"])
         key = ["decoy_of", "source_protein", "parent_sequence", "position", "run_length", "residue"]
         held = self.peptide_deletions.filter(pc.is_valid(self.peptide_deletions.column("start")))
         held = held.select(["peptide_id", "protein_id", "parent_sequence", "position", "run_length", "residue"])
@@ -380,7 +385,7 @@ class Library:
             # held) skipped the comparison below, and a decoy's rows moved to
             # another protein's decoy then passed (the Claude review of §2's
             # third fix round, boundaries F3).
-            self._check_parents_on_sources(sourced)
+            self._check_parents_on_sources(sourced, sequences)
             # Where the source protein and the deletion are held, the row is one of the deletion's.
             compared = sourced.filter(pc.is_in(pc.field("decoy_of"), value_set=held_peptides))
             if not compared.num_rows:
@@ -393,21 +398,33 @@ class Library:
                 )
 
     @staticmethod
-    def _check_parents_on_sources(sourced: pa.Table) -> None:
+    def _check_parents_on_sources(sourced: pa.Table, sequences: pa.Table) -> None:
         """Refuses a decoy's deletion row whose parent is not in the
         sequence of the target protein its decoy protein names (where that
-        protein's sequence is held)."""
-        pairs = sourced.select(["source_accession", "source_sequence", "parent_sequence"])
-        pairs = pairs.filter(pc.is_valid(pairs.column("source_sequence"))).group_by(
-            ["source_accession", "source_sequence", "parent_sequence"]
+        protein's sequence is held). ``sequences`` is the target proteins'
+        (accession, sequence); each is read once, for the distinct
+        (accession, parent) pairs of ``sourced``, never joined onto its rows."""
+        pairs = sourced.select(["source_accession", "parent_sequence"]).group_by(
+            ["source_accession", "parent_sequence"]
         ).aggregate([])
+        if not pairs.num_rows:
+            return
+        accessions = pairs.column("source_accession").unique()
+        held = sequences.filter(
+            pc.and_(pc.is_in(sequences.column("accession"), value_set=accessions), pc.is_valid(sequences.column("sequence")))
+        )
+        sequences_of: dict[str, list[str]] = {}
+        for accession, sequence in zip(held.column("accession").to_pylist(), held.column("sequence").to_pylist(), strict=True):
+            sequences_of.setdefault(accession, []).append(sequence)
         bad = [
             (accession, parent)
-            for accession, sequence, parent in zip(
-                *(pairs.column(c).to_pylist() for c in ("source_accession", "source_sequence", "parent_sequence")),
-                strict=True,
+            for accession, parent in zip(
+                pairs.column("source_accession").to_pylist(), pairs.column("parent_sequence").to_pylist(), strict=True
             )
-            if parent not in sequence
+            # Every sequence held under the accession holds the parent (a
+            # library may hold an accession twice; each is compared, as
+            # before); an accession with no sequence held is not compared.
+            if any(parent not in sequence for sequence in sequences_of.get(accession, ()))
         ]
         if bad:
             raise ValueError(
@@ -909,11 +926,19 @@ def assign_ids(
         seq = k.get("sequence")
         if seq is None:
             try:
-                seq = parse_proforma(modseq).sequence
+                parsed = parse_proforma(modseq)
             except ProFormaSyntaxError as exc:
                 raise ValueError(
                     f"modified_sequence {modseq!r} is not valid ProForma 2.0: {exc}"
                 ) from exc
+            if isinstance(parsed, MultiPeptidoform):
+                # ``A//B``: several chains, which a library peptide is not
+                # (an AttributeError before; the second Claude review of
+                # §2's fourth round, science F6).
+                raise ValueError(
+                    f"modified_sequence {modseq!r} holds several chains ('//'); a library peptide is one chain"
+                )
+            seq = parsed.sequence
         peptides_rows.append(
             {"peptide_id": i, "sequence": seq, "modified_sequence": modseq}
         )

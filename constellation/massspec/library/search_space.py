@@ -100,6 +100,7 @@ __all__ = [
     "SearchSpaceBudgetError",
     "SearchSpaceSettings",
     "build_search_space",
+    "check_rule",
     "check_search_space_layout",
     "count_search_space",
     "deletions_of",
@@ -277,8 +278,19 @@ def check_search_space_layout(library: Library) -> None:
 DEFAULT_MIN_MZ = 300.0
 DEFAULT_MAX_MZ = 2000.0
 
-_CANONICAL = set("ACDEFGHIKLMNPQRSTVWY")
+_CANONICAL = frozenset("ACDEFGHIKLMNPQRSTVWY")
 _TERMINAL_SITES = frozenset({N_TERM, C_TERM, PROTEIN_N_TERM, PROTEIN_C_TERM})
+#: The sites a rule may name: the residues a search space holds and the
+#: terminal sentinels. A span with any other letter is skipped
+#: (``spans_noncanonical_skipped``), so no other residue is ever placed on;
+#: UNIMOD's one other site letter, ``U`` (selenocysteine, 8 modifications),
+#: is dropped where a rule's sites are read from UNIMOD (no ``@``, or
+#: ``@*``) and refused where a rule names it. One set for ``_site``,
+#: ``_sites_of`` and ``ModRule``: until the second Claude review of §2's
+#: fourth round ``ModRule`` refused the ``U`` the other two gave it, and
+#: ``Oxidation@*``, ``Carbamidomethyl@*`` and ``Label:2H(4)`` stopped parsing
+#: (boundaries F1).
+_RULE_SITES = _CANONICAL | _TERMINAL_SITES
 _SITE_SPELLINGS = {
     "n-term": N_TERM,
     "nterm": N_TERM,
@@ -396,7 +408,10 @@ class ModRule:
         if self.max_per_peptide is not None:
             if self.kind == "fixed":
                 raise ValueError(f"a fixed rule takes no max_per_peptide ({self.modification!r})")
-            object.__setattr__(self, "max_per_peptide", _integer("max_per_peptide", self.max_per_peptide, 0, None))
+            # At least one: a limit of 0 placed nothing without a word, as
+            # an empty site list did (the second Claude review of §2's
+            # fourth round, boundaries F4). Leave the rule out instead.
+            object.__setattr__(self, "max_per_peptide", _integer("max_per_peptide", self.max_per_peptide, 1, None))
         # Sites as parse gives them: a non-empty sequence of residue letters
         # and terminal sentinels. A bare string was read one character at a
         # time ('N-term' placed nothing, 'MK' was two sites) and an empty
@@ -405,10 +420,11 @@ class ModRule:
         if isinstance(self.sites, str) or not isinstance(self.sites, (tuple, list)):
             raise ValueError(f"a rule's sites are a tuple of sites, got {self.sites!r}")
         sites = tuple(dict.fromkeys(self.sites))
-        unknown = [s for s in sites if not (isinstance(s, str) and (s in _CANONICAL or s in _TERMINAL_SITES))]
+        unknown = [s for s in sites if not (isinstance(s, str) and s in _RULE_SITES)]
         if unknown or not sites:
             raise ValueError(
-                f"a rule's sites are residue letters and {sorted(_TERMINAL_SITES)}; got {self.sites!r}"
+                f"a rule's sites are the 20 canonical residue letters and {sorted(_TERMINAL_SITES)}; "
+                f"got {self.sites!r}"
             )
         object.__setattr__(self, "sites", sites)
 
@@ -437,17 +453,32 @@ class ModRule:
             sites = _sites_of(mod.all_specificities)
         else:
             sites = tuple(_site(t, text) for t in site_text.split(",") if t.strip())
-            for site in sites:
-                if not _listed_anywhere(mod, site):
-                    raise ValueError(
-                        f"UNIMOD lists no placement of {mod.id} ({mod.name}) at {site!r} (rule {text!r})"
-                    )
         if not sites:
-            raise ValueError(f"rule {text!r} names no site")
+            raise ValueError(f"rule {text!r} names no site a search space holds")
         _refuse_links(mod, text)
         if kind == "fixed" and limit is not None:
             raise ValueError(f"a fixed rule takes no max= ({text!r})")
-        return cls(mod.id, tuple(dict.fromkeys(sites)), kind, limit, text.strip())
+        rule = cls(mod.id, tuple(dict.fromkeys(sites)), kind, limit, text.strip())
+        check_rule(rule, vocab)
+        return rule
+
+
+def check_rule(rule: ModRule, vocab: ModVocab = UNIMOD) -> None:
+    """Refuses a rule ``vocab`` does not license, however it was made: a
+    modification it does not hold, a site it lists no placement of the
+    modification at (shown or hidden), or a modification that links two
+    residues. :meth:`ModRule.parse` and :func:`build_search_space` (for every
+    rule of its settings) both call it: until the second Claude review of
+    §2's fourth round only ``parse`` checked the sites, and a directly built
+    ``ModRule("UNIMOD:35", ("K",))`` put Oxidation on lysine (boundaries F4)."""
+    name = rule.name or rule.modification
+    if rule.modification not in vocab:
+        raise ValueError(f"unknown modification {rule.modification!r} in rule {name!r}")
+    mod = vocab[rule.modification]
+    for site in rule.sites:
+        if not _listed_anywhere(mod, site):
+            raise ValueError(f"UNIMOD lists no placement of {mod.id} ({mod.name}) at {site!r} (rule {name!r})")
+    _refuse_links(mod, name)
 
 
 #: Modifications that are one end of a link between two residues: placed on
@@ -473,6 +504,11 @@ def _site(token: str, rule: str) -> str:
     t = token.strip()
     if len(t) == 1 and t in _CANONICAL:
         return t
+    if len(t) == 1 and t.isalpha() and t.isupper():
+        raise ValueError(
+            f"site {t!r} in rule {rule!r} is not one of the 20 canonical residues, the only ones a search "
+            "space holds (spans with any other letter are skipped)"
+        )
     site = _SITE_SPELLINGS.get(t.lower())
     if site is None:
         raise ValueError(f"unknown site {t!r} in rule {rule!r}")
@@ -483,7 +519,8 @@ def _sites_of(specs) -> tuple[str, ...]:
     out: list[str] = []
     for s in specs:
         if s.position == "Anywhere":
-            out.append(s.site)
+            if s.site in _CANONICAL:  # never placed otherwise (_RULE_SITES)
+                out.append(s.site)
         elif s.position in _POSITION_SITE:
             out.append(_POSITION_SITE[s.position])
     return tuple(dict.fromkeys(out))
@@ -860,6 +897,8 @@ def build_search_space(
     )
 
     s = settings or SearchSpaceSettings()
+    for rule in s.rules:
+        check_rule(rule, vocab)
     d = s.digestion
     counts: dict[str, Any] = {}
 

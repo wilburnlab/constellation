@@ -960,9 +960,11 @@ Three Claude reviewers (boundaries, science, execution; `scratchpad/review/claud
 `e92ed30`: no High in the fix diff; one regression all three found (the fragment ladder, below), two
 Medium neighbours of the fixes and a High in core that predates the branch. Each finding is fixed with a
 test in `tests/test_search_space_deletions_fourth_review.py`, which fail on `e92ed30` except the nine
-marked pins. Overlaid on `e92ed30` (`git archive`), 35 of 44 fail, every one on behaviour: an assertion
-or a refusal not raised, or a crash of the old code (a dataset read as a schema, twice; a population of
-5; `expected=` a population); none on a missing symbol. The nine pins pass there.
+marked pins. Overlaid on `e92ed30` (`git archive`), 35 of 44 fail, 34 on behaviour: an assertion or a
+refusal not raised, or a crash of the old code (a dataset read as a schema, twice; a population of 5;
+`expected=` a population); none on a missing symbol. One, `test_a_column_the_stamp_was_made_without_is_refused`,
+fails there only on its message: `e92ed30` refused the table already, by another rule (corrected after
+the second Claude review, science F5). The nine pins pass there.
 
 **Decisions**
 
@@ -1062,6 +1064,117 @@ judge whether a search can tell). Nothing changed here.
 **Not done** (noted by the reviewers, outside this round): the charge set's order and repeats change the
 stage key without changing the output (a rebuild only); a long parent without a budget costs quadratic
 time and memory (budgets count peptidoforms, not residues).
+
+### §2 after the second Claude review of the fourth fix round (2026-12-26)
+
+Two Claude reviewers (boundaries; science and execution; `/var/tmp/ladder-review/claude/s2b-*.md`)
+reviewed `5976ab1`. The chemistry fixes held: an independent oracle agreed on 4,605 cases, 6,800 ordinary
+peptidoforms were bit-identical to `e92ed30` in 19 outputs, and the family fingerprint held under every
+storage form tried. They found two Medium defects the fourth round made (a rule-site regression and a
+sequence joined per row), the ladder and per-site gaps in decision 32, three Low holes, and 15 untested
+behaviours. Each is fixed or recorded below, with a test in
+`tests/test_search_space_deletions_fifth_review.py`. Overlaid on `5976ab1` (`git archive`), 50 of its 68
+cases fail: 48 on behaviour (35 of them one test of 7 forms × 5 ladder entry points; 14 tests in all) and
+two on their message only, both marked pins (`5976ab1` refused `@U` as an unknown site, and refused
+`AA[UNIMOD:368]DEK` by its whole-chain check); none on a missing symbol. The 18 other marked pins pass
+there; they hold the science reviewer's surviving mutants and neighbours of this round's fixes. A mutation
+check (`/var/tmp/s2-fix3/probes/mutate.py`, 16 test files) removed each fix and each pinned behaviour in
+turn: 36 of 37 mutants are killed, and the one survivor is equivalent (decision 47).
+
+**Decisions**
+
+39. **A rule's sites are one set, and `U` is dropped from UNIMOD's** (boundaries F1, a regression of
+    decision 37). Decision 37's check admitted the 20 canonical residues and the terminal sentinels, while
+    `_sites_of` gave UNIMOD's sites, which include `U` (selenocysteine) for 8 modifications: 16 parses
+    that worked at `e92ed30` were refused, among them `--variable Oxidation@*`, `Carbamidomethyl@*` and
+    `Label:2H(4)` (the CLI exited 2). One set (`_RULE_SITES`) is now used by `_site`, `_sites_of` and
+    `ModRule`. `U` is **dropped**, not admitted: a span holding any letter outside the 20 is skipped
+    (`spans_noncanonical_skipped`), so a `U` site is never placed on, and admitted it would have made
+    spurious conflicts between two fixed rules (or two limits) "on residue U". A rule naming `U` is
+    refused with that reason. Every UNIMOD entry, in both forms and as either kind, parses to the sites
+    UNIMOD lists less `U` (a test computes them from UNIMOD independently); none lists `U` alone. The
+    settings of a space made with `@*` or with a rule from UNIMOD's `U` list no longer hold `U`, so its key
+    differs from `e92ed30`'s and `--resume` rebuilds it once (the same peptidoforms).
+40. **A rule however made is checked against the vocabulary** (boundaries F4). `check_rule(rule, vocab)`
+    (the modification is held, every site is one it lists, shown or hidden, and it links no two residues)
+    is called by `ModRule.parse` and by `build_search_space` / `count_search_space` for every rule. A
+    directly built rule at a site UNIMOD never lists (Phospho on L) placed nothing without a word.
+    (The review's example, Oxidation on K, is listed, hidden, and parses.) `max_per_peptide` is at least 1:
+    0 placed nothing without a word, as an empty site list did.
+41. **Decision 35 compares distinct pairs, not rows** (boundaries F2, science F1). The check joined each
+    target protein's whole sequence onto every decoy deletion row. Load peak memory rose 21–35 % at 300–900
+    proteins, linearly in rows × protein length. Now the distinct (accession, parent) pairs are taken
+    first, and each accession's sequence is read once. Measured with the reviewer's `scale_load.py` on its
+    libraries (one process each, peak RSS of `load_library`): 300 proteins 1,399 MB against 1,375 at
+    `e92ed30` and 1,673 at `5976ab1`; 900 proteins 2,655 against 2,593 and 3,445; the check's time
+    1.55 s against 1.53 and 2.85. A test holds Arrow's peak allocation of loading one 8,000-residue
+    protein's space (9,522 deletion rows; a fresh process, so the peak is the load's, which validates)
+    under half of rows × length: 17 MB, against 127 MB at `5976ab1` and 16 MB at `e92ed30`.
+42. **Impossible chemistry is one check, per site, and the ladders call it** (boundaries F3, science F2;
+    decision 32 extended). `core.sequence.protein.refuse_impossible_composition` compares the atoms
+    modifications take off (their negative counts) with what holds them:
+    - each residue, against the modifications written on it and the fixed ones landing there:
+      `ACC[UNIMOD:368][UNIMOD:368]DEK` (two Cys->Dha on one cysteine) was accepted, its y5 with −1 S;
+    - each terminus (its `H` or `OH`) with its terminal residue, against both their modifications (a
+      cyclization takes its atoms from the residue): `[Formula:S-1]-ACDEK` takes a sulfur off an alanine;
+    - the whole chain, where a modification that takes atoms has no site (an ambiguity group's, an
+      unknown position's, a range's or a labile one): `[UNIMOD:368]^2?ACDEK`, `(AC)[Formula:S-2]DEK`.
+      Where every such modification has a site, the checks above imply it (the N-terminal group, the
+      C-terminal group and the residues between are disjoint and make up the chain).
+    `_batched` calls it wherever a modification takes atoms off, and so does the fragment ladder
+    (`_prepare_linear_inputs`, under all four ladder functions and `fragment_channels`), which gave ions
+    of molecules whose mass was refused. Each site's verdict (its residue and the modifications on it) is
+    kept for the batch. Cost, process time per 13-residue row on a loaded machine (`/var/tmp/s2-fix3/probes/`):
+    masses as at `5976ab1` within noise (33 against 36 µs with a deamidation, 26 against 33 with an
+    oxidation); the ladder's input preparation 2.4 against 2.7 µs unmodified, 8.7 against 7.8 with an
+    oxidation, and 18.9 against 6.2 with a deamidation (about +30 % of such a row's whole ladder). A first
+    version, which compared the whole chain on every row, tripled the mass of such rows (85 against
+    24 µs). A batch still aborts on its first impossible row: the package has no convention for refusing
+    one row of a mass batch (the search space never makes such a form; an imported library holding one is
+    refused whole, as one with an unknown residue is), and the error now names the row (`(item i)`) and
+    the ProForma.
+43. **`check_family_population(library=)` checks the rows are the library's** (boundaries F5). A subset's
+    families stamped with the library's population passed; the table's peptide ids must now equal the
+    library's.
+44. **Integer text in a family table is its value** (boundaries F6). A hive partition by
+    `identity_family` reads back as text (63-bit ids do not fit pyarrow's inferred int32) and was refused.
+    Text that casts to int64 is read; any other text, and floats, are refused.
+45. **A library peptide is one chain** (science F6, older). `assign_ids` raised `AttributeError` on
+    `PEPKTIDE//KR`; it now refuses several chains with a `ValueError`.
+46. **A bare group label holds no site** (boundaries, pre-existing). `<[Carbamidomethyl]@C>EMEVTC[Oxidation#g1]SC[#g1]PEK`
+    carried no carbamidomethyl at all (a mass no placement gives, 57.02 Da light), because the bare label
+    `C[#g1]` occupied its cysteine. A bare label names another place the group's one modification may be
+    and holds none; the modification is counted where it is written, so the composition is that of the
+    written placement. Where a group's members are different residues and only some take the fixed
+    modification, the mass depends on which member holds the group's modification; the written one is
+    taken (for the PI, below). Masses and families of grouped forms with a fixed rule on a member change;
+    the ladders refuse groups.
+47. **Tests for the last round's untested behaviour** (science F4). Of the 15 surviving mutants the
+    reviewer judged real, 11 now have a test (the pins above) and are killed. Four are equivalent, and
+    still survive with every test in place: `population_fingerprint`'s int64 cast and dictionary decode
+    cannot be reached through a `Library`, which casts its tables to its schema; the families' batch-level
+    `except ImpossibleCompositionError: raise` is followed by a row-by-row pass that raises it again; and
+    the families' case-insensitive `#XL` / `#BRANCH` test sees labels the ProForma parser has already
+    upper-cased (`#xl1` is read as `XL1`), so a lower-case cross-link is refused either way (a test pins
+    that).
+48. **Documentation.** The fourth round's fails-before count is 34 on behaviour, not 35 (science F5).
+
+**Recorded, not changed**
+- Boundaries F7 (hostile edit only): where two proteins share a parent, removing a decoy's `DECOY_A` row and
+  pointing `decoy_of` at a missing id is accepted, and `subset_proteins([A])` then keeps the target deletion
+  but loses its decoy. It cannot be detected without regenerating the decoys.
+- Pre-existing: the ProForma grammar refuses isotope formulas (`[Formula:[13C2][12C-2]H2N]`), which the
+  spec allows (§4.2.6). A library saved before decision 31 with a negative-count `Formula:` keeps its
+  stored `precursor_mz` while recomputed masses differ, and nothing marks it; no producer of one was
+  found (search spaces use UNIMOD only).
+
+**Still for the PI**, added:
+- pyro-Glu written on the terminus or on its residue (`[UNIMOD:28]-QPEP…` and `Q[UNIMOD:28]PEP…`; the
+  same for `UNIMOD:27` on E) is one molecule, sharing an identity family but with two localization
+  families, so a localization competition would treat two spellings of one molecule as positional
+  isomers (science F3). One fix is to normalise an N-terminal cyclization onto its residue (or the
+  reverse) in the molecule key.
+- Decision 46's convention for a group whose members differ in whether a fixed rule applies to them.
 
 ## 3. The E scorer
 

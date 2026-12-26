@@ -55,7 +55,9 @@ from constellation.core.sequence.protein import (
     _count_fixed_mod_locations,
     _modref_contribution,
     _modref_lookup_key,
+    _taken_counts,
     fixed_mod_residue_indices,
+    refuse_impossible_composition,
 )
 from constellation.massspec.peptide.mz import PROTON_MASS
 from constellation.massspec.peptide.neutral_losses import LOSS_REGISTRY
@@ -578,6 +580,24 @@ def _modref_extra(
     return value
 
 
+def _modref_taken(modref: ModRef, vocab: ModVocab, cache: dict | None) -> np.ndarray | None:
+    """The atoms a modification takes off what it is on: the negative
+    counts of its composition, (E,) int64, or None where it takes nothing
+    (cached as :func:`_modref_extra`)."""
+    key = ("taken", modref)
+    if cache is not None:
+        try:
+            if key in cache:
+                return cache[key]
+        except TypeError:  # an unhashable ModRef: compute it every time
+            cache = None
+    d_comp, _ = _modref_contribution(modref, vocab, monoisotopic=True)
+    value = _taken_counts(d_comp.counts.numpy())
+    if cache is not None:
+        cache[key] = value
+    return value
+
+
 def _prepare_linear_inputs(
     peptidoform: Peptidoform, *, vocab: ModVocab, cache: dict | None = None
 ) -> _LinearInputs:
@@ -652,6 +672,25 @@ def _prepare_linear_inputs(
                     pos_mass[i] += single_extra
                     if cid is not None:
                         pos_mod_ids[i].append(cid)
+
+    # A molecule whose mass core refuses has no fragments either: the one
+    # check (refuse_impossible_composition), run where a modification takes
+    # atoms off. Until the second Claude review of §2's fourth round the
+    # ladders gave ions of AC[UNIMOD:368][UNIMOD:368]DEK, whose mass was
+    # refused (boundaries F3, science F2).
+    written = (
+        [tm.mod for tms in peptidoform.residue_mods.values() for tm in tms if tm.mod is not None]
+        + [tm.mod for tm in (*peptidoform.n_term_mods, *peptidoform.c_term_mods) if tm.mod is not None]
+        + [modref for modref, _ in peptidoform.fixed_mods]
+        if peptidoform.residue_mods or peptidoform.n_term_mods or peptidoform.c_term_mods or peptidoform.fixed_mods
+        else ()
+    )
+    if any(_modref_taken(m, vocab, cache) is not None for m in written):
+        refuse_impossible_composition(
+            peptidoform,
+            negative_of=lambda m: _modref_taken(m, vocab, cache),
+            memo=None if cache is None else cache.setdefault("impossible", {}),
+        )
 
     return _LinearInputs(
         seq=seq,

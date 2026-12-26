@@ -520,12 +520,22 @@ def _canonical(column: pa.ChunkedArray | pa.Array, name: str) -> pa.Array:
     if pa.types.is_dictionary(column.type):
         column = column.dictionary_decode()
     target = _CANONICAL_TYPES[name]
-    if pa.types.is_boolean(target) and (pa.types.is_string(column.type) or pa.types.is_large_string(column.type)):
+    text = pa.types.is_string(column.type) or pa.types.is_large_string(column.type)
+    if pa.types.is_boolean(target) and text:
         # A hive partition key reads back as text: ``true`` / ``false``.
         lowered = pc.utf8_lower(column)
         if not pc.all(pc.is_in(lowered, pa.array(["true", "false"]))).as_py():
             raise ValueError(f"a family table's {name} column holds text other than true and false")
         column = pc.equal(lowered, "true")
+    elif pa.types.is_integer(target) and text:
+        # A hive partition by a 63-bit id reads back as text (pyarrow infers
+        # int32 or text, and the ids do not fit int32): its decimals are the
+        # values. Refused before (the second Claude review of §2's fourth
+        # round, boundaries F6). Text that is not an int64 is refused.
+        try:
+            column = column.cast(pa.int64())
+        except pa.ArrowInvalid as exc:
+            raise ValueError(f"a family table's {name} column holds text that is not an int64 integer: {exc}") from None
     kind = pa.types.is_boolean if pa.types.is_boolean(target) else pa.types.is_integer
     if not kind(column.type):
         raise ValueError(f"a family table's {name} column is {column.type}, not {target}")
@@ -750,11 +760,24 @@ def check_family_population(
             raise TypeError(f"expected is a fingerprint (str), got {type(expected).__name__}")
         if expected not in (stamp, population):
             raise ValueError(f"family tables of fingerprint {stamp!r}, where {expected!r} was expected")
-    if library is not None and population_fingerprint(library) != population:
-        raise ValueError(
-            f"family tables of population {population!r} are not this library's ({population_fingerprint(library)!r}): "
-            "computed over another candidate population, or a subset of this one"
-        )
+    if library is not None:
+        if population_fingerprint(library) != population:
+            raise ValueError(
+                f"family tables of population {population!r} are not this library's "
+                f"({population_fingerprint(library)!r}): computed over another candidate population, or a subset of this one"
+            )
+        # Its rows are the library's peptides, each once: a subset's
+        # families stamped with the library's population (stamp_families
+        # takes any name) passed before (the second Claude review of §2's
+        # fourth round, boundaries F5).
+        held = np.sort(_canonical(library.peptides.column("peptide_id"), "peptide_id").to_numpy())
+        for table in tables:
+            ids = np.sort(_canonical(table.column("peptide_id"), "peptide_id").to_numpy())
+            if not np.array_equal(ids, held):
+                raise ValueError(
+                    f"a family table holds {ids.size} peptides where the library holds {held.size}, or other ones: "
+                    "compute the families over the whole library and use the table whole"
+                )
     return stamp
 
 

@@ -24,7 +24,7 @@ import bisect
 import functools
 import itertools
 import json
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from importlib import resources
 from operator import itemgetter
@@ -1195,14 +1195,19 @@ class ImpossibleCompositionError(ValueError):
 
 def occupies_site(mods: Sequence[TaggedMod]) -> bool:
     """Whether a site's explicit modifications override a global fixed one
-    there (ProForma §4.6.2): any but an ``INFO:`` note, which is no
-    chemistry. A bare group label (``S[#g1]``) occupies its site. Until
-    2026-12-25 a note did too, so ``<[Carbamidomethyl]@C>AC[INFO:note]DEK``
-    lost its carbamidomethyl (57.02 Da; Codex's third review of
-    ladder-evidence §2, M17)."""
-    return any(
-        tm.mod is None or not (tm.mod.cv == "INFO" or tm.mod.info_text is not None) for tm in mods
-    )
+    there (ProForma §4.6.2): any modification but an ``INFO:`` note, which
+    is no chemistry. Until 2026-12-25 a note did too, so
+    ``<[Carbamidomethyl]@C>AC[INFO:note]DEK`` lost its carbamidomethyl
+    (57.02 Da; Codex's third review of ladder-evidence §2, M17).
+
+    A bare group label (``C[#g1]``) does not: it names another place the
+    group's one modification may be, and holds none. The group's
+    modification is counted where it is written, so the composition is that
+    of the written placement, a molecule. Until the second Claude review of
+    §2's fourth round the label occupied its site too, and
+    ``<[Carbamidomethyl]@C>EMEVTC[Oxidation#g1]SC[#g1]PEK`` had no
+    carbamidomethyl at all, a mass no placement gives (57.02 Da light)."""
+    return any(tm.mod is not None and not (tm.mod.cv == "INFO" or tm.mod.info_text is not None) for tm in mods)
 
 
 def fixed_mod_residue_indices(sequence: str, location: str, p: Peptidoform) -> list[int]:
@@ -1252,6 +1257,161 @@ def _count_fixed_mod_locations(seq: str, loc: str, p: Peptidoform) -> int:
     return len(fixed_mod_residue_indices(seq, loc, p))
 
 
+def refuse_impossible_composition(
+    peptidoform: Peptidoform,
+    *,
+    vocab: ModVocab = UNIMOD,
+    negative_of: Callable[[ModRef], np.ndarray | None] | None = None,
+    where: str = "",
+    memo: dict | None = None,
+) -> None:
+    """Raises :class:`ImpossibleCompositionError` where a peptidoform's
+    modifications take more atoms off its chain than it holds: no molecule.
+
+    Atoms taken are the negative counts of each modification's composition
+    (what it removes; atoms another modification adds are never there to
+    take), compared with what holds them:
+
+    - each residue against the modifications written on it and the fixed
+      ones that land there (:func:`fixed_mod_residue_indices`): two Cys->Dha
+      on one cysteine of ``ACCDEK`` take two sulfurs off a residue holding
+      one, though the chain holds two;
+    - each terminus (its ``H`` or ``OH``) with its terminal residue against
+      the modifications on both (a cyclization takes its atoms from the
+      residue);
+    - the whole chain (its residues and termini) against every modification,
+      where one that takes atoms has no site: an ambiguity group's (which
+      residue holds it is not known), an unknown position's, a range's or a
+      labile one. Where every one has a site, the checks above imply it:
+      the N-terminal group, the C-terminal group and the residues between
+      are disjoint and make up the chain.
+
+    The one check for every mass, composition and label computation
+    (``_batched``) and the fragment ladders (``massspec.peptide.ions``):
+    until the second Claude review of ladder-evidence §2's fourth round the
+    ladders computed ions of a molecule whose mass was refused, and the
+    check was of the whole chain only (boundaries F3, science F2).
+    ``negative_of`` gives a modification's negative counts (an (E,) int64
+    array), or None where it takes nothing; by default they are read from
+    ``vocab``. ``where`` is added to the message (a batch names the row).
+    ``memo``, one dict for a batch of one vocabulary, keeps each site's
+    verdict (a residue and the modifications on it)."""
+    if negative_of is None:
+        found: dict[ModRef, np.ndarray | None] = {}
+
+        def negative_of(modref: ModRef) -> np.ndarray | None:
+            if modref not in found:
+                d_comp, _ = _modref_contribution(modref, vocab, monoisotopic=True)
+                found[modref] = _taken_counts(d_comp.counts.numpy())
+            return found[modref]
+
+    if memo is None:
+        memo = {}
+    sequence = peptidoform.sequence
+    on_residue: dict[int, list[ModRef]] = {}
+    on_end: dict[str, list[ModRef]] = {}
+    unplaced = any(negative_of(m) is not None for m in peptidoform.labile_mods) or any(
+        negative_of(m) is not None for m, _count in peptidoform.unknown_pos_mods
+    ) or any(negative_of(m) is not None for rng in peptidoform.ranges for m in rng.mods)
+    for i, tagged in peptidoform.residue_mods.items():
+        for tm in tagged:
+            if tm.mod is not None and negative_of(tm.mod) is not None:
+                if tm.group_id is None:
+                    on_residue.setdefault(i, []).append(tm.mod)
+                else:
+                    unplaced = True
+    for end, tagged in (("N-term", peptidoform.n_term_mods), ("C-term", peptidoform.c_term_mods)):
+        for tm in tagged:
+            if tm.mod is not None and negative_of(tm.mod) is not None:
+                if tm.group_id is None:
+                    on_end.setdefault(end, []).append(tm.mod)
+                else:
+                    unplaced = True
+    landed: list[ModRef] = []  # each placement of a fixed modification that takes atoms
+    for modref, locations in peptidoform.fixed_mods:
+        if negative_of(modref) is None:
+            continue
+        for loc in locations:
+            if loc in ("N-term", "C-term"):
+                if fixed_mod_on_terminal(loc, peptidoform):
+                    on_end.setdefault(loc, []).append(modref)
+                    landed.append(modref)
+            else:
+                for i in fixed_mod_residue_indices(sequence, loc, peptidoform):
+                    on_residue.setdefault(i, []).append(modref)
+                    landed.append(modref)
+    if not (on_residue or on_end or unplaced):
+        return  # nothing is taken off
+    if not sequence or not set(sequence) <= _AA_LETTERS:
+        return  # no residues, or not canonical: refused where the alphabet is checked
+
+    def verdict(key: tuple, holds: Callable[[], np.ndarray], mods: Sequence[ModRef]) -> list[str] | None:
+        if key not in memo:
+            total = holds() + sum(negative_of(m) for m in mods)  # type: ignore[misc]
+            short = np.flatnonzero(total < 0)
+            memo[key] = [ELEMENTS.symbols[int(e)] for e in short] or None
+        return memo[key]
+
+    def refuse(bad: list[str] | None, what: str) -> None:
+        if bad:
+            raise ImpossibleCompositionError(
+                f"{format_proforma(peptidoform)}{where} takes more {bad} off {what} than it holds"
+            )
+
+    residue_comp, h2o = _residue_matrix()
+    n_hold, c_hold = _terminal_holds()
+
+    def residue(i: int) -> np.ndarray:
+        return residue_comp[_RESIDUE_INDEX[ord(sequence[i])]]
+
+    if unplaced:
+        taken = [m for m in (*_walk_modrefs(peptidoform), *landed) if negative_of(m) is not None]
+
+        def chain() -> np.ndarray:
+            residues = _RESIDUE_INDEX[np.frombuffer(sequence.encode("latin-1"), dtype=np.uint8)]
+            return residue_comp[residues].sum(axis=0) + h2o
+
+        refuse(verdict(("chain", sequence, tuple(taken)), chain, taken), "its chain")
+    for i in sorted(on_residue):
+        key = ("residue", sequence[i], tuple(on_residue[i]))
+        refuse(verdict(key, lambda i=i: residue(i), on_residue[i]), f"residue {sequence[i]}{i + 1}")
+    last = len(sequence) - 1
+    if last == 0:
+        if on_end:
+            mods = [*on_end.get("N-term", ()), *on_end.get("C-term", ()), *on_residue.get(0, ())]
+            refuse(verdict(("termini", sequence, tuple(mods)), lambda: residue(0) + h2o, mods), "its termini")
+        return
+    if "N-term" in on_end:
+        mods = [*on_end["N-term"], *on_residue.get(0, ())]
+        refuse(verdict(("N-term", sequence[0], tuple(mods)), lambda: residue(0) + n_hold, mods), "its N-terminus")
+    if "C-term" in on_end:
+        mods = [*on_end["C-term"], *on_residue.get(last, ())]
+        refuse(verdict(("C-term", sequence[last], tuple(mods)), lambda: residue(last) + c_hold, mods), "its C-terminus")
+
+
+def _taken_counts(counts: np.ndarray) -> np.ndarray | None:
+    """A modification's negative counts, (E,) int64, or None where it takes
+    nothing (:func:`refuse_impossible_composition`)."""
+    taken = np.minimum(counts, 0).astype(np.int64)
+    return taken if taken.any() else None
+
+
+_TERMINAL_HOLDS: tuple[np.ndarray, np.ndarray] | None = None
+
+
+def _terminal_holds() -> tuple[np.ndarray, np.ndarray]:
+    """The atoms of the N-terminus (``H``) and the C-terminus (``OH``)."""
+    global _TERMINAL_HOLDS
+    if _TERMINAL_HOLDS is None:
+        _, h2o = _residue_matrix()
+        n_hold, c_hold = np.zeros_like(h2o), np.zeros_like(h2o)
+        n_hold[ELEMENTS.index("H")] = 1
+        c_hold[ELEMENTS.index("H")] = 1
+        c_hold[ELEMENTS.index("O")] = 1
+        _TERMINAL_HOLDS = n_hold, c_hold
+    return _TERMINAL_HOLDS
+
+
 def _residue_index_check(p: Peptidoform) -> None:
     n = len(p.sequence)
     for pos in p.residue_mods:
@@ -1271,6 +1431,7 @@ def _residue_index_check(p: Peptidoform) -> None:
 # the order the scalar code made them, so the result is the same bits.
 
 _AA_ORDER = "ACDEFGHIKLMNPQRSTVWY"
+_AA_LETTERS = frozenset(_AA_ORDER)
 _RESIDUE_INDEX = np.full(256, -1, dtype=np.int64)
 for _i, _aa in enumerate(_AA_ORDER):
     _RESIDUE_INDEX[ord(_aa)] = _i
@@ -1376,16 +1537,22 @@ def _batched(
     # global isotope label covers, less what modifications take off it.
     chain = comp.copy() if labelled else None
 
-    resolved: dict[ModRef, tuple[np.ndarray, float, np.ndarray | None, bool]] = {}
+    resolved: dict[ModRef, tuple[np.ndarray, float, np.ndarray | None, bool, np.ndarray | None]] = {}
     extra = [0.0] * n
 
-    def resolve(modref: ModRef) -> tuple[np.ndarray, float, np.ndarray | None, bool]:
+    def resolve(modref: ModRef) -> tuple[np.ndarray, float, np.ndarray | None, bool, np.ndarray | None]:
         hit = resolved.get(modref)
         if hit is None:
             d_comp, d_mass = _modref_contribution(modref, vocab, monoisotopic=monoisotopic)
             atoms, own = _modref_heavy_atoms(modref, vocab) if heavy is not None else (None, False)
-            hit = resolved[modref] = (d_comp.counts.numpy(), d_mass, atoms, own)  # int32 view
+            counts = d_comp.counts.numpy()  # int32 view
+            hit = resolved[modref] = (counts, d_mass, atoms, own, _taken_counts(counts))
         return hit
+
+    def negative_of(modref: ModRef) -> np.ndarray | None:
+        return resolve(modref)[4]
+
+    verdicts: dict = {}  # refuse_impossible_composition's, for this batch
 
     for i, pf in enumerate(peptidoforms):
         _residue_index_check(pf)
@@ -1394,7 +1561,6 @@ def _batched(
             continue
         row = comp[i]
         taken = np.zeros_like(row)  # what modifications take off the chain
-        before = row.copy()
         acc = 0.0
         for modref in _walk_modrefs(pf):
             if not for_mass and _is_bare_mass_delta(modref):
@@ -1404,35 +1570,37 @@ def _batched(
                     "mods, but peptide_composition needs a UNIMOD/name/formula "
                     "payload to determine element counts"
                 )
-            d_comp, d_mass, h, own = resolve(modref)
+            d_comp, d_mass, h, own, removed = resolve(modref)
             row += d_comp
             acc += d_mass
-            taken += np.minimum(d_comp, 0)
+            if removed is not None:
+                taken += removed
             if h is not None:
                 heavy[i] += h  # type: ignore[index]
                 if own and substituted is not None:
                     substituted[i] += h
         for modref, locations in pf.fixed_mods:
-            d_comp, d_mass, h, own = resolve(modref)
+            d_comp, d_mass, h, own, removed = resolve(modref)
             for loc in locations:
                 count = _count_fixed_mod_locations(pf.sequence, loc, pf)
                 if count:
                     row += d_comp * count
                     acc += d_mass * count
-                    taken += np.minimum(d_comp, 0) * count
+                    if removed is not None:
+                        taken += removed * count
                     if h is not None:
                         heavy[i] += h * count
                         if own and substituted is not None:
                             substituted[i] += h * count
-        if (before + taken < 0).any():
-            # More atoms taken off than the chain holds: no molecule (two
-            # Cys->Dha on one cysteine). Refused here, for every mass and
-            # composition, so that they and the family keys agree; until
-            # 2026-12-25 only the families refused it, and a mass of a
-            # chain with -1 sulfur was given (the Claude review of
-            # ladder-evidence §2's third fix round, science F4).
-            bad = [ELEMENTS.symbols[int(e)] for e in np.flatnonzero(before + taken < 0)]
-            raise ImpossibleCompositionError(f"{format_proforma(pf)} takes more {bad} off its chain than it holds")
+        if taken.any():
+            # Atoms taken off: refused where they are more than the chain,
+            # a residue or a terminus holds (refuse_impossible_composition),
+            # for every mass and composition, so that they, the ladders and
+            # the family keys agree; until 2026-12-25 only the families
+            # refused it, and a mass of a chain with -1 sulfur was given
+            # (the Claude review of ladder-evidence §2's third fix round,
+            # science F4).
+            refuse_impossible_composition(pf, negative_of=negative_of, where=f" (item {i})", memo=verdicts)
         if chain is not None:
             chain[i] += taken
         extra[i] = acc
@@ -1698,6 +1866,7 @@ __all__ = [
     "enumerate_modforms",
     "count_modforms",
     "ImpossibleCompositionError",
+    "refuse_impossible_composition",
     "fixed_mod_on_terminal",
     "fixed_mod_residue_indices",
     "occupies_site",
