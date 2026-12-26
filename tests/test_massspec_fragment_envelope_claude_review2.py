@@ -125,6 +125,18 @@ def test_mb_edited_channel_m_z_are_refused(rows, delta):
 # ── F1 / L-8: an ion's lighter isotopes are its labels' alone ───────────
 
 
+def _top(plan: QueryPlan, precursor_nat: dict, q: int = 0) -> int:
+    """The oracle's last precursor isotope a fragment of query ``q`` can
+    carry (the third Claude review of §1.3, S5): 0 under the monoisotopic
+    isolation, else its envelope's last isotope, checked against the
+    plan's."""
+    if plan.isolation.envelope == "monoisotopic":
+        return 0
+    top = O.envelope_top(precursor_nat)
+    assert top == int(plan.isolation_envelope.counts()[q]) - 1
+    return top
+
+
 def _own(plan: QueryPlan, level: int, at) -> list[list[int]]:
     bits = plan.own_positions_at(level, np.asarray(at), ShadowSettings())
     return [[k for j, k in enumerate(SHADOW_SHIFTS) if int(b) >> j & 1] for b in bits]
@@ -241,10 +253,13 @@ def test_f2_exact_positions_agree_with_the_oracle_at_ms2():
                             channels=ChannelSettings(fragment_isotopes=5, max_fragment_charge=2))  # fmt: skip
         ch = p.fragments
         got = _own(p, 2, np.arange(ch.n))
+        top = _top(p, O.precursor_atoms(sequence)[0])
         for c in range(ch.n):
-            nat, heavy = O.fragment_atoms(sequence, names[int(ch.ion_type[c])], int(ch.position[c]))
+            nat, heavy, comp = O.fragment_atoms(sequence, names[int(ch.ion_type[c])], int(ch.position[c]),
+                                                complement=True)  # fmt: skip
             want = O.own_shifts(nat, heavy, float(ch.mz[c]), int(ch.fragment_charge[c]), int(ch.isotope[c]), 0, 4,
-                                SHADOW_SHIFTS, MASS_CLUSTER_SPACING, on_spacing=False)  # fmt: skip
+                                SHADOW_SHIFTS, MASS_CLUSTER_SPACING, on_spacing=False, envelope_top=top,
+                                complement=comp)  # fmt: skip
             assert got[c] == want, (sequence, c)
 
 
@@ -262,16 +277,24 @@ class _Ms2Cells:
                          "dexp": d.shadow_exposed.numpy()[0, 0, c.channel].astype(float)}, schema=self.schema)  # fmt: skip
 
 
-def test_pi_a_placed_isotope_past_the_ion_s_reach_is_not_its_own(tmp_path):
+@pytest.mark.parametrize("floor", [1e-6, 0.0])
+def test_pi_a_placed_isotope_past_the_ion_s_reach_is_not_its_own(tmp_path, floor):
     """The PI's decision (2026-12-26): own-isotope exclusion ends at the
     ion's reach, past which its envelope is exactly 0, even where the plan
     places the isotope. ``<13C><15N>GGG…`` b1⁺ to b3⁺ with 21 fragment
     isotopes: every placed M+4..M+20 was the ion's own (23 of 40 exposed),
     where b1⁺ (natural H₃O: reach 5, the oracle's) has M+4 and M+5 alone,
-    and those below the PI's floor of its apex too (40 exposed)."""
+    and those below the PI's floor of its apex too (40 exposed). With
+    ``own_floor=0`` the reach alone decides (the third Claude review of
+    §1.3, E4: the floor had masked the mutants ``no_reach_bound`` and
+    ``fragment_reach_complement``, b1⁺ [4..20] without the reach), under
+    the default isolation, whose envelope (22 isotopes past M0) bounds
+    nothing here; b2⁺ and b3⁺ also have their labels' lighter forms (M−4
+    and below), the oracle's."""
     seq = "<13C><15N>GGG" + "M" * 40 + "GGG"
-    p = compile_queries(_targets([(seq, 2)]), levels=[2], channels=ChannelSettings(fragment_isotopes=21),
-                        isolation=Isolation(envelope="monoisotopic"))  # fmt: skip
+    p = compile_queries(_targets([(seq, 2)]), levels=[2], channels=ChannelSettings(fragment_isotopes=21))
+    top = _top(p, O.precursor_atoms("GGG" + "M" * 40 + "GGG", labels=("13C", "15N"))[0])
+    assert top == 22
     ch = p.fragments
     pick = np.flatnonzero((ch.ion_type == B) & (ch.position < 3) & (ch.fragment_charge == 1) & (ch.isotope == 0))
     mz = np.sort(ch.mz[pick])
@@ -279,17 +302,21 @@ def test_pi_a_placed_isotope_past_the_ion_s_reach_is_not_its_own(tmp_path):
                   isolation_upper=np.nan, precursor_mz=p.precursor_mz[0], activation_type="hcd",
                   scan_window_lower=20.0, scan_window_upper=2000.0)]  # fmt: skip
     bundle = write_bundle_manifest(write_bundle(tmp_path, "r", scans))
-    s = SweepSettings(tolerances={2: (20.0, "ppm")}, shadows={2: ShadowSettings(cells="eligible")})
+    s = SweepSettings(tolerances={2: (20.0, "ppm")}, shadows={2: ShadowSettings(cells="eligible", own_floor=floor)})
     rows = {r["c"]: r for r in sweep(bundle, p, s, reducers=[_Ms2Cells()]).table("r").to_pylist()}
+    lighter = []
     for c in pick:
         local = int(c - ch.offsets[0])
-        nat, heavy = O.fragment_atoms("GGG" + "M" * 40 + "GGG", "b", int(ch.position[c]), labels=("13C", "15N"))
+        nat, heavy, comp = O.fragment_atoms("GGG" + "M" * 40 + "GGG", "b", int(ch.position[c]), labels=("13C", "15N"),
+                                            complement=True)  # fmt: skip
         want = O.own_shifts(nat, heavy, float(ch.mz[c]), 1, 0, 0, 20, SHADOW_SHIFTS, MASS_CLUSTER_SPACING,
-                            on_spacing=False)  # fmt: skip
+                            on_spacing=False, floor=floor, envelope_top=top, complement=comp)  # fmt: skip
         assert rows[local]["exposed"] == 40 - len(want) and rows[local]["dexp"] == 40.0 - len(want)
         assert all(k <= O.reach(nat) for k in want)
+        lighter += [k for k in want if k < 0]
+    assert lighter  # the labels' lighter forms are among them
     b1 = int(pick[np.argmin(ch.position[pick])] - ch.offsets[0])
-    assert rows[b1]["exposed"] == 40
+    assert rows[b1]["exposed"] == (40 if floor else 38)
 
 
 # ── L-1: runtime modifications are chemistry ────────────────────────────
@@ -304,11 +331,16 @@ def test_l1_a_runtime_modification_enters_the_plan_s_chemistry(tmp_path, monkeyp
 
     t = _targets([("PEPTK[CUSTOM:1]IDEK", 2)])
     before = chemistry_data_digest()
-    monkeypatch.setattr(UNIMOD, "_by_id", dict(UNIMOD._by_id))
+    # Every table a registration writes is the test's own (the third Claude
+    # review of §1.3, L-11: ``_by_alias`` and ``_by_folded`` kept CUSTOM:1, so
+    # later tests saw a vocabulary that held it and could not give it).
+    for name in ("_by_id", "_by_alias", "_by_folded"):
+        monkeypatch.setattr(UNIMOD, name, dict(getattr(UNIMOD, name)))
     UNIMOD.register_custom("CUSTOM:1", "Mine", Composition.from_formula("C2H2O"))
     assert chemistry_data_digest() != before
     compile_queries(t, levels=[1, 2]).write(tmp_path / "p")
     UNIMOD._by_id.pop("CUSTOM:1")
+    UNIMOD._by_folded.pop("custom:1")
     UNIMOD.register_custom("CUSTOM:1", "Mine", Composition.from_formula("C3H4O"))
     with pytest.raises(ValueError, match="chemistry"):
         QueryPlan.read(tmp_path / "p")
@@ -540,9 +572,10 @@ def test_f4_cells_and_dense_exposure_agree_at_eight_fragment_isotopes(tmp_path):
     for r in rows:
         c = r["c"]
         assert float(r["exposed"]) == r["dexp"]
-        nat, heavy = O.fragment_atoms("GGPEPK", names[int(ch.ion_type[c])], int(ch.position[c]))
+        nat, heavy, comp = O.fragment_atoms("GGPEPK", names[int(ch.ion_type[c])], int(ch.position[c]),
+                                            complement=True)  # fmt: skip
         want = O.own_shifts(nat, heavy, float(ch.mz[c]), 1, int(ch.isotope[c]), 0, 7, SHADOW_SHIFTS,
-                            MASS_CLUSTER_SPACING, on_spacing=False)  # fmt: skip
+                            MASS_CLUSTER_SPACING, on_spacing=False, envelope_top=0, complement=comp)  # fmt: skip
         acquired = sum(20.0 <= ch.mz[c] + k * MASS_CLUSTER_SPACING <= 2000.0 for k in SHADOW_SHIFTS if k not in want)
         assert r["exposed"] == acquired, c
 
@@ -567,7 +600,9 @@ def test_f5_the_reach_cache_holds_the_queries_asked():
     at = np.flatnonzero(p.fragments.query_of() == 7)
     p.fragment_reach_at(at)
     store = p.__dict__["_per_query_caches"]["reach"]
-    assert store.used == at.size and store.values.nbytes <= 1024 * 2 * 2
+    # One value an ion's block of isotopes since the third Claude review of
+    # §1.3 (E2): the asked channels' ions.
+    assert store.used * 3 == at.size and store.values.nbytes <= 1024 * 2 * 2
     assert store.values.nbytes < p.fragments.n * 2 * 2
 
 

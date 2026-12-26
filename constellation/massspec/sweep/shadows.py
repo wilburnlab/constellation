@@ -77,6 +77,8 @@ __all__ = [
     "exposure",
     "isotope_bounds",
     "own_positions",
+    "OwnIons",
+    "OWN_ISOTOPE_FLOOR",
     "MAX_CAP",
 ]
 
@@ -162,7 +164,13 @@ class ShadowSettings:
         if isinstance(floor, (bool, np.bool_)) or not isinstance(floor, (int, np.integer, float, np.floating)) \
                 or not np.isfinite(floor) or not 0.0 <= float(floor) < 1.0:  # fmt: skip
             raise ValueError(f"a shadow's own_floor is a share of the apex in [0, 1), not {floor!r}")
-        object.__setattr__(self, "own_floor", float(floor))
+        # One value for one floor, in what is computed and in ``describe``
+        # (the third Claude review of §1.3, L-9): -0.0 is 0.0, and a narrower
+        # float is read as the decimal it prints as (float32 1e-6 was
+        # 9.99999997e-07, recorded and cached apart from 1e-6).
+        if isinstance(floor, np.floating) and np.dtype(type(floor)).itemsize < 8:
+            floor = float(str(floor))
+        object.__setattr__(self, "own_floor", float(floor) + 0.0)
 
     def describe(self) -> dict:
         """The settings as plain data, for an output's metadata."""
@@ -302,102 +310,226 @@ def isotope_bounds(channels, at: np.ndarray, fragment_isotopes: int) -> tuple[np
     return lo[g], hi[g]
 
 
+@dataclass(frozen=True)
+class OwnIons:
+    """What :func:`own_positions` knows of the ions whose channels it
+    judges, one row an ion: which of its isotopes it has and where they lie.
+    An isotope j is counted from the ion's monoisotopic isotopologue (its M0,
+    j = 0).
+
+    - ``reference`` (int64): how many bins of ``offset`` and ``share`` lie
+      below M0, so column b is isotope b − ``reference``: 0 for an organic
+      ion, 6 a selenium atom (⁷⁴Se against ⁸⁰Se), whose lighter natural
+      isotopologues are its own (the third Claude review of §1.3);
+    - ``offset`` (``(I, W)`` float64, Da): where isotope j lies against M0,
+      times the charge (the mean mass of its bin less M0's: own m/z = M0 +
+      offset / z); NaN or past W: on the ¹³C spacing;
+    - ``share`` (``(I, W)`` float64): its share of the ion's apex, which
+      ``ShadowSettings.own_floor`` holds it to; NaN or past W: no floor;
+    - ``forms`` (int64, -1 for none) and ``form_steps`` / ``form_mass``:
+      its fixed heavy atoms' lighter forms (incomplete labelling), each
+      form f's every way of lacking s neutrons, ``form_steps`` the keys
+      ``f · FORM_KEY + s`` (sorted) and ``form_mass`` the mass each way
+      lacks (Da): a lighter form j = −s lies at M0 − mass / z, one per way,
+      and has no floor (its share needs the label's purity, which is not
+      modelled; a PI decision, ``ladder-evidence.md`` §1.3)."""
+
+    reference: np.ndarray
+    offset: np.ndarray
+    share: np.ndarray
+    forms: np.ndarray
+    form_steps: np.ndarray
+    form_mass: np.ndarray
+
+    @classmethod
+    def none(cls) -> OwnIons:
+        z = np.zeros(0, np.int64)
+        return cls(z, np.zeros((0, 0)), np.zeros((0, 0)), z, z, np.zeros(0))
+
+
+#: ``OwnIons.form_steps`` keys: a form's number times this, plus the neutrons.
+FORM_KEY = 1 << 20
+
+#: The most (channel, isotope) pairs :func:`own_positions` judges at once.
+OWN_PAIRS = 1 << 18
+
+
 def own_positions(isotope: np.ndarray, bottom: np.ndarray, top: np.ndarray, channel_mz: np.ndarray,
-                  channel_charge: np.ndarray, settings: ShadowSettings, *, lightest: np.ndarray | None = None,
-                  reach: np.ndarray | None = None, own_mz: np.ndarray | None = None,
-                  m0: np.ndarray | None = None, own_share: np.ndarray | None = None) -> np.ndarray:  # fmt: skip
+                  channel_charge: np.ndarray, settings: ShadowSettings, *, lowest: np.ndarray | None = None,
+                  highest: np.ndarray | None = None, m0: np.ndarray | None = None, ion: np.ndarray | None = None,
+                  ions: OwnIons | None = None, budget: int = OWN_PAIRS) -> np.ndarray:  # fmt: skip
     """Per cell, a bit mask over the shifts: bit j where the j-th position
     lies on one of the cell's ion's own isotopes. Such a position is the ion
     itself, not chance, and is neither a hit nor exposed. Position k of a
-    channel of isotope i is the ion's isotope i + k:
+    channel of isotope i is the ion's isotope i + k, which is its own where
+    the ion has it physically and
 
-    - wherever its plan places that isotope, ``bottom <= i + k <= top``,
-      and the ion can have it (below)
-      (``bottom`` and ``top`` from :func:`isotope_bounds`; M7, Codex's
-      review of §1.3: y8⁺ of PEPTIDEMK in five isotopes, its M0 and M+4 each
-      counted the other as background, at 100 and 100,000; and M2, the Claude
-      review of §1.3: with ``isotope_offsets`` −4..0 an M0 counted its own
-      M−4);
-    - and wherever else the ion has that isotope physically, if it lies
-      within the position's tolerance. Physically: from the ion's
-      ``lightest`` isotope (at most 0: an unlabelled ion has none below
-      M0, a labelled one its lighter forms under incomplete labelling, down
-      to its fixed heavy atoms' spans; default 0) to its ``reach`` (the
-      most extra neutrons its atoms can carry; -1 or None: not known, no
-      bound). Until the second Claude review of §1.3 every isotope below
-      M0 was the ion's own wherever the plan placed one there, so
-      ``ChannelSettings.for_scoring``'s M−1 hid a chance hit at M0 − 6
-      steps of an unlabelled peptide (count 1 of 35 exposed without M−1,
-      0 of 30 with it). Past its reach an ion's envelope is exactly 0, so
-      a position there is chance even where the plan places the isotope
-      (PI, 2026-12-26: the exclusion is bounded by the reach, with no
-      abundance floor; ``fragment_isotopes=21`` put M+4..M+20 of a
-      ``<13C><15N>`` b1⁺ with a reach of 5 out of its M0's count). Nor
-      is an isotope its envelope gives less than ``settings.own_floor``
-      (:data:`OWN_ISOTOPE_FLOOR`, 10⁻⁶) of its apex, ``own_share`` the
-      ion's isotopes as shares of its apex (NaN or beyond its columns: no
-      floor; PI, 2026-12-26).
-    - Within tolerance: the isotope at its own m/z, ``own_mz[:, i + k]``
-      (the ion's binned isotope means, ``core.chem.isotopes.
-      isotope_mass_defects``; NaN or beyond its columns: on the ¹³C
-      spacing δ from ``m0``, the ion's M0 m/z, or from the channel), against
-      the position ``m + k·Δ/z``. The lattice step Δ and δ part by
-      |k|·|Δ − δ|/z Th, inside ±20 ppm up to k ≈ 7 at 1000 Th 1+ and k ≈ 14
-      at 2+ (S2, the Claude review of §1.5); an isotope's own defect moves
-      it from there (an S-rich fragment's M+4, 1–2 % of its apex, 12 ppm
-      from its position where the spacing put it at 22, was counted as
-      chance until the second Claude review of §1.3). Without ``own_mz``
-      and ``m0``, the spacing from the channel (the rule before it).
+    - its plan places it, ``bottom <= i + k <= top`` (``bottom`` and
+      ``top`` from :func:`isotope_bounds`; M7, Codex's review of §1.3: y8⁺
+      of PEPTIDEMK in five isotopes, its M0 and M+4 each counted the other
+      as background; and M2, the Claude review of §1.3: with
+      ``isotope_offsets`` −4..0 an M0 counted its own M−4);
+    - or it lies within the position's tolerance: the isotope at its own
+      m/z (``ions``: its bin's mean, or a lighter form's every way of
+      lacking those neutrons) against the position ``m + k·Δ/z``, or on the
+      ¹³C spacing δ from ``m0`` (the ion's M0 m/z; the channel's, less i
+      steps, where not given or not finite) where neither is known. The
+      lattice step Δ and δ part by |k|·|Δ − δ|/z Th, inside ±20 ppm up to
+      k ≈ 7 at 1000 Th 1+ and k ≈ 14 at 2+ (S2, the Claude review of §1.5);
+      an isotope's own defect moves it from there (an S-rich fragment's
+      M+4, 1–2 % of its apex, 12 ppm from its position where the spacing
+      put it at 22, the second Claude review of §1.3), and so does a
+      lighter form's (dimethyl-d₄'s D-loss forms, 23–34 ppm from where
+      the spacing put them, its third).
+
+    Physically: from ``lowest`` to ``highest`` (per cell; by default 0 and
+    no bound), which the caller takes from the ion's atoms and what its
+    precursor's isolation lets it carry (``QueryPlan.own_positions_at``:
+    an unlabelled ion has none below M0, a labelled one its lighter forms
+    under incomplete labelling; past its reach an ion's envelope is
+    exactly 0, PI, 2026-12-26), and for an ion with a row in ``ions``
+    (``ion``, per cell; -1: its composition is not known) not an isotope
+    whose share of its apex is below ``settings.own_floor``
+    (:data:`OWN_ISOTOPE_FLOOR`, 10⁻⁶; PI, 2026-12-26): a floor needs its
+    shares, so where it is above 0 an ion's row must give them.
 
     So a lone ion's shadows hold nothing of its own (the pilot's chance
     count included it: a PI decision, ``ladder-evidence.md`` §1.3). Under
-    ``count="points"`` (one position, the channel's own) none."""
+    ``count="points"`` (one position, the channel's own) none.
+
+    Only an ion's physical isotopes in reach of a shift are judged, and of
+    an ion whose isotopes' m/z are not known only those the spacing can put
+    within tolerance or its plan places, a bounded number of pairs at a
+    time (``budget``): until the third Claude review of §1.3 every cell's
+    40 positions were held at once in a dozen float64 tables, 2.5 KB a
+    channel, +9.5 GB for a window group of 20,000 queries."""
     from constellation.core.chem.elements import ISOTOPE_MASS_DIFF
     from constellation.massspec.sweep.kernel import _half
+    from constellation.massspec.sweep.schedule import ragged_arange
 
     isotope = np.asarray(isotope, np.int64)
     n = isotope.size
     if settings.count == "points" or n == 0:
         return np.zeros(n, np.int64)
+    if not isinstance(settings, ShadowSettings):
+        raise TypeError("own_positions takes ShadowSettings")
+    bottom = np.asarray(bottom, np.int64)
+    top = np.asarray(top, np.int64)
+    mz = np.asarray(channel_mz, np.float64)
+    z = np.maximum(np.abs(np.asarray(channel_charge, np.float64)), 1.0)
+    lo = np.zeros(n, np.int64) if lowest is None else np.asarray(lowest, np.int64)
+    hi = np.full(n, np.iinfo(np.int32).max, np.int64) if highest is None else np.asarray(highest, np.int64)
+    base = mz - isotope * ISOTOPE_MASS_DIFF / z
+    if m0 is not None:
+        given = np.asarray(m0, np.float64)
+        base = np.where(np.isfinite(given), given, base)
+    if ion is None:
+        ion = np.full(n, -1, np.int64)
+    ion = np.asarray(ion, np.int64)
+    if ions is None:
+        if (ion >= 0).any():
+            raise ValueError("cells name ion rows, and no ions are given")
+        ions = OwnIons.none()
+    if settings.own_floor > 0 and (ion >= 0).any() and ions.share.shape != ions.offset.shape:
+        raise ValueError("a floor above 0 needs each ion's shares (OwnIons.share): give them, or own_floor=0")
     shifts = np.asarray(settings.shifts, np.int64)
-    bottom = np.asarray(bottom, np.int64)[:, None]
-    at = isotope[:, None] + shifts[None, :]
-    placed = (at >= bottom) & (at <= np.asarray(top, np.int64)[:, None])
-    pos = positions(channel_mz, channel_charge, settings)
-    half = _half(pos, settings.tolerance_ppm, "ppm")
-    z = np.maximum(np.abs(np.asarray(channel_charge, np.float64)), 1.0)[:, None]
-    low = np.zeros((n, 1), np.int64) if lightest is None else np.asarray(lightest, np.int64)[:, None]
-    high = np.full((n, 1), -1, np.int64) if reach is None else np.asarray(reach, np.int64)[:, None]
-    physical = (at >= low) & ((high < 0) | (at <= high))
-    if own_share is not None and settings.own_floor > 0:
-        # Too faint to be its own (PI, 2026-12-26): an isotope whose share of
-        # the ion's apex is known and below the floor. Lighter forms and an
-        # ion not modelled (NaN) keep no floor.
-        share = np.asarray(own_share, np.float64)
-        width = share.shape[1]
-        if width:
-            inside = (at >= 0) & (at < width)
-            got = np.where(inside, share[np.arange(n)[:, None], np.clip(at, 0, width - 1)], np.nan)
-            physical &= ~(got < settings.own_floor)
-    if own_mz is None and m0 is None:
-        near = np.abs(shifts[None, :] * (ISOTOPE_MASS_DIFF - settings.spacing) / z) <= half
-    else:
-        mz = np.asarray(channel_mz, np.float64)[:, None]
-        base = mz - isotope[:, None] * ISOTOPE_MASS_DIFF / z
-        if m0 is not None:
-            given = np.asarray(m0, np.float64)[:, None]
-            base = np.where(np.isfinite(given), given, base)
-        own = base + at * ISOTOPE_MASS_DIFF / z
-        if own_mz is not None:
-            table = np.asarray(own_mz, np.float64)
-            width = table.shape[1]
-            if width:
-                inside = (at >= 0) & (at < width)
-                exact = np.where(inside, table[np.arange(n)[:, None], np.clip(at, 0, width - 1)], np.nan)
-                own = np.where(np.isfinite(exact), exact, own)
-        near = np.abs(pos - own) <= half
-    mine = (placed | near) & physical
-    return (mine.astype(np.int64) << np.arange(shifts.size, dtype=np.int64)[None, :]).sum(axis=1)
+    k_lo, k_hi = int(shifts.min()), int(shifts.max())
+    which = np.full(k_hi - k_lo + 1, -1, np.int64)
+    which[shifts - k_lo] = np.arange(shifts.size)
+    step = settings.spacing / z
+    # Pairs: every isotope a cell's ion can have within its shifts. An ion
+    # whose isotopes' m/z are not known is judged on the spacing, which is
+    # within tolerance only up to a few steps (at its widest, the tolerance
+    # at the farthest position over |Δ − δ| / z); past them, only where its
+    # plan places the isotope.
+    lo = np.maximum(lo, isotope + k_lo)
+    hi = np.minimum(hi, isotope + k_hi)
+    unknown = ion < 0
+    if unknown.any():
+        reach = _half(mz + max(abs(k_lo), abs(k_hi)) * step, settings.tolerance_ppm, "ppm")
+        near = np.floor(reach * z / abs(ISOTOPE_MASS_DIFF - settings.spacing)).astype(np.int64) + 1
+        hi = np.where(unknown, np.minimum(hi, np.maximum(top, isotope + near)), hi)
+        lo = np.where(unknown, np.maximum(lo, np.minimum(bottom, isotope - near)), lo)
+    # The shifts below 0 and those above as two ranges a cell (the
+    # isotopes between, |k| <= 3 by default, are no shift).
+    below, above = shifts[shifts < 0], shifts[shifts > 0]
+    ranges = []
+    if below.size:
+        ranges.append((lo, np.minimum(hi, isotope + int(below.max()))))
+    if above.size:
+        ranges.append((np.maximum(lo, isotope + int(above.min())), hi))
+    starts = np.stack([r[0] for r in ranges], axis=1)
+    count = np.maximum(np.stack([r[1] for r in ranges], axis=1) - starts + 1, 0)
+    per_cell = count.sum(axis=1)
+    out = np.zeros(n, np.int64)
+    ends = np.cumsum(per_cell)
+    width = ions.offset.shape[1]
+    a = 0
+    while a < n:
+        done = int(ends[a - 1]) if a else 0
+        b = max(int(np.searchsorted(ends, done + budget, side="right")), a + 1)
+        cell = np.repeat(np.repeat(np.arange(a, b, dtype=np.int64), len(ranges)), count[a:b].reshape(-1))
+        j = ragged_arange(starts[a:b].reshape(-1), count[a:b].reshape(-1))
+        k = j - isotope[cell]
+        shift = which[k - k_lo]
+        keep = shift >= 0
+        cell, j, k, shift = cell[keep], j[keep], k[keep], shift[keep]
+        row = ion[cell]
+        known = row >= 0
+        r = np.where(known, ions.reference[np.maximum(row, 0)] if ions.reference.size else 0, 0)
+        col = j + r
+        inside = known & (col >= 0) & (col < width)
+        at_row, at_col = np.maximum(row, 0), np.clip(col, 0, max(width - 1, 0))
+        if settings.own_floor > 0 and width:
+            got = np.where(inside, ions.share[at_row, at_col], np.nan)
+            faint = got < settings.own_floor
+            if faint.any():
+                live = ~faint
+                cell, j, k, shift, row, known, col, inside = (x[live] for x in (cell, j, k, shift, row, known, col,
+                                                                                  inside))  # fmt: skip
+                at_row, at_col = at_row[live], at_col[live]
+        pos = mz[cell] + k.astype(np.float64) * step[cell]
+        half = _half(pos, settings.tolerance_ppm, "ppm")
+        placed = (j >= bottom[cell]) & (j <= top[cell])
+        exact = np.where(inside, ions.offset[at_row, at_col], np.nan) if width else np.full(cell.size, np.nan)
+        exact = base[cell] + exact / z[cell]
+        own = np.where(np.isfinite(exact), exact, base[cell] + j * ISOTOPE_MASS_DIFF / z[cell])
+        lighter = known & (j < 0) & ~(inside & np.isfinite(exact))
+        near = np.where(lighter, False, np.abs(pos - own) <= half)
+        if lighter.any():
+            near[lighter] = _lighter_near(ions, row[lighter], -j[lighter], base[cell[lighter]], z[cell[lighter]],
+                                          pos[lighter], half[lighter])  # fmt: skip
+        mine = placed | near
+        if mine.any():
+            bits = np.left_shift(np.int64(1), shift[mine])
+            np.bitwise_or.at(out, cell[mine], bits)
+        a = b
+    return out
+
+
+def _lighter_near(ions: OwnIons, row: np.ndarray, s: np.ndarray, m0: np.ndarray, z: np.ndarray, pos: np.ndarray,
+                  half: np.ndarray) -> np.ndarray:  # fmt: skip
+    """Whether a lighter form of each pair's ion (its fixed heavy atoms
+    lacking ``s`` neutrons in all, each atom as its element's lightest
+    isotope) lies within ``half`` of ``pos``: any of its ways of lacking
+    them (``OwnIons.form_mass``), at M0 − mass / z."""
+    from constellation.massspec.sweep.schedule import ragged_arange
+
+    form = ions.forms[row] if ions.forms.size else np.full(row.size, -1, np.int64)
+    out = np.zeros(row.size, bool)
+    has = form >= 0
+    if not has.any() or ions.form_steps.size == 0:
+        return out
+    key = form * FORM_KEY + s
+    first = np.searchsorted(ions.form_steps, key, side="left")
+    last = np.searchsorted(ions.form_steps, key, side="right")
+    many = np.where(has, last - first, 0)
+    pair = np.repeat(np.arange(row.size, dtype=np.int64), many)
+    way = ragged_arange(first, many)
+    own = m0[pair] - ions.form_mass[way] / z[pair]
+    hit = np.abs(pos[pair] - own) <= half[pair]
+    np.logical_or.at(out, pair[hit], True)
+    return out
 
 
 def _bits(mask: np.ndarray, k: int) -> np.ndarray:

@@ -53,7 +53,7 @@ from constellation.massspec.bundle import (
 from constellation.massspec.sweep.claims import Claims, claims_table, find_claims
 from constellation.massspec.sweep.evidence import Evidence, EvidenceGate, count_evidence, decide, possible_channels
 from constellation.massspec.sweep.kernel import match_group
-from constellation.massspec.sweep.queries import FRAGMENTS, QueryPlan
+from constellation.massspec.sweep.queries import FRAGMENTS, QueryPlan, custom_registrations
 from constellation.massspec.sweep.reduce import (
     AXIS_DIGEST_KEY,
     RUN_KEY,
@@ -1347,6 +1347,11 @@ def sweep(
     if not isinstance(source, pa.Table):  # either layout: a sweep matches a run's scans in time
         require_scans(read_bundle_manifest(Path(source)), source, "a sweep")
     _check_outputs(reducers, settings)
+    # A plan made or edited otherwise than by compile_queries is held to its
+    # queries' chemistry here, as writing it for the workers holds it, so a
+    # sweep in memory and one on disk take and refuse the same plans (the
+    # third Claude review of §1.3, M-1).
+    plan._verify()
     _check_gate(plan, settings)
     if layout not in LAYOUTS:
         raise ValueError(f"layout must be one of {LAYOUTS}, not {layout!r}")
@@ -1811,11 +1816,17 @@ class _OutputSpill:
 _WORKER: dict[str, object] = {}
 
 
-def _init_worker() -> None:
+def _init_worker(registrations=None) -> None:
     import torch
 
     torch.set_num_threads(1)
     _die_with_parent()
+    # The caller's custom modifications and losses, which a spawned process
+    # does not run (the third Claude review of §1.3, L-1).
+    if registrations is not None:
+        from constellation.massspec.sweep.queries import register_custom_chemistry
+
+        register_custom_chemistry(registrations)
 
 
 def _die_with_parent() -> None:
@@ -2304,7 +2315,8 @@ def _sweep_on_disk(bundle, plan, settings, reducers, workers, work: Path, progre
         scan_range_shards(bundle, target_rows=settings.shard_rows, scan_range=window) if resume is None else [None]
     )
     pool = (
-        ProcessPoolExecutor(max_workers=workers, mp_context=get_context("spawn"), initializer=_init_worker)
+        ProcessPoolExecutor(max_workers=workers, mp_context=get_context("spawn"), initializer=_init_worker,
+                            initargs=(custom_registrations(),))  # fmt: skip
         if workers > 1
         else _Inline()
     )

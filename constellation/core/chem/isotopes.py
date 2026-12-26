@@ -460,8 +460,13 @@ def reference_offsets(counts: np.ndarray) -> np.ndarray:
     ``monoisotopic + k · ISOTOPE_MASS_DIFF`` (the ¹³C-spacing ladder), and
     a consumer pairing the two puts probabilities at the wrong masses
     (Codex's review of ladder-evidence §1.3: a selenomethionine peptide's
-    M0 given 0.0077 where it holds 0.43)."""
-    counts = np.asarray(counts, dtype=np.int64)
+    M0 given 0.0077 where it holds 0.43). Atom counts are whole numbers,
+    0 or more (``core.validate``), as its siblings hold them: 10.5 atoms
+    were read as 10, and a bool, a negative or a NaN count cast (the third
+    Claude review of §1.3)."""
+    from constellation.core.validate import integral_array
+
+    counts = integral_array("a composition's atom counts", counts, lo=0)
     if counts.ndim != 2 or counts.shape[1] != len(ELEMENT_SYMBOLS):
         raise ValueError(f"counts must be (N, {len(ELEMENT_SYMBOLS)}); got {counts.shape}")
     return counts @ _reference_offsets()
@@ -505,10 +510,14 @@ def _truncated_product(a: np.ndarray, b: np.ndarray) -> np.ndarray:
     at = np.ascontiguousarray(np.moveaxis(np.broadcast_to(a, shape), -1, 0))
     bt = np.ascontiguousarray(np.moveaxis(np.broadcast_to(b, shape), -1, 0))
     out = np.zeros((k, *shape[:-1]))
+    # Each term into one buffer, then added: the same operations, without
+    # a temporary a term.
+    term = np.empty(shape[:-1])
     for i in range(k):
         acc = out[i]
         for j in range(i + 1):
-            acc += at[j] * bt[i - j]
+            np.multiply(at[j], bt[i - j], out=term)
+            acc += term
     return np.moveaxis(out, 0, -1)
 
 
@@ -542,6 +551,18 @@ def _atoms_series(e: int, count: int, n_terms: int) -> tuple[np.ndarray, np.ndar
     return p_out, m_out
 
 
+def _atoms_prefix(e: int, count: int, n_terms: int) -> tuple[np.ndarray, np.ndarray]:
+    """:func:`_atoms_series` cut at ``n_terms``, from the series cut at the
+    next power of two (at least 16), so calls at nearby widths share one
+    cached series: the first terms of the longer series are the shorter
+    one's, bit for bit (each product's coefficient sums the same terms in
+    the same order; held by a test over C, H, N, O, S, Se, Br, Fe, Cl and K
+    to 1,500 atoms)."""
+    size = max(16, 1 << max(int(n_terms) - 1, 0).bit_length())
+    p, m = _atoms_series(e, count, size)
+    return p[:n_terms], m[:n_terms]
+
+
 @functools.lru_cache(maxsize=None)
 def _defect_per_neutron() -> float:
     """The largest |d_j| / j over every natural isotope of every element:
@@ -560,7 +581,36 @@ def _defect_per_neutron() -> float:
     return out
 
 
-def isotope_mass_defects(counts: np.ndarray, n_peaks: int) -> np.ndarray:
+def _bin_series(counts: np.ndarray, k: int, *, moments: bool = True) -> tuple[np.ndarray, np.ndarray | None]:
+    """Per composition (``(N, E)`` whole counts, checked by the caller), the
+    probability P_k of each of its first ``k`` bins (from its lightest
+    isotopologue; the share of the whole distribution) and, with
+    ``moments``, their first mass moments M_k (see
+    :func:`isotope_mass_defects`): the elements' series multiplied in
+    ``ELEMENT_SYMBOLS`` order, row by row, by :func:`_truncated_product`,
+    so each row's values are its own, bit for bit, and a bin no
+    isotopologue reaches is exactly 0."""
+    n = counts.shape[0]
+    p = np.zeros((n, k))
+    p[:, 0] = 1.0
+    m = np.zeros((n, k)) if moments else None
+    for e in np.flatnonzero((counts > 0).any(axis=0)).tolist():
+        if _single_atom(e, 1) is None:
+            continue
+        column = counts[:, e]
+        values, which = np.unique(column, return_inverse=True)
+        series = [_atoms_prefix(e, int(v), k) for v in values.tolist()]
+        pe = np.stack([s[0] for s in series])[which.reshape(-1)]
+        if moments:
+            me = np.stack([s[1] for s in series])[which.reshape(-1)]
+            p, m = _truncated_product(p, pe), _truncated_product(m, pe) + _truncated_product(p, me)
+        else:
+            p = _truncated_product(p, pe)
+    return p, m
+
+
+def isotope_mass_defects(counts: np.ndarray, n_peaks: int, *, from_lightest: bool = False,
+                         probabilities: bool = False):  # fmt: skip
     """Per composition, each binned isotope's abundance-weighted mean mass
     less ``monoisotopic + k · ISOTOPE_MASS_DIFF``: an ``(N, n_peaks)``
     float64 array in Da, 0 at M+0, where the bin's isotopologues actually
@@ -589,7 +639,14 @@ def isotope_mass_defects(counts: np.ndarray, n_peaks: int) -> np.ndarray:
     matched in one chunking and not in another.
 
     NaN where :func:`reference_offsets` is not 0 (bin 0 is not the
-    monoisotopic isotopologue).
+    monoisotopic isotopologue). With ``from_lightest``, every row as its
+    bins are: bin k's mean less ``lightest + k · ISOTOPE_MASS_DIFF``, the
+    lightest isotopologue (every atom its element's lightest natural
+    isotope) bin 0, the monoisotopic one :func:`reference_offsets` bins
+    above it; the same values where that offset is 0. With
+    ``probabilities``, also each bin's probability (``(N, n_peaks)``, from
+    the lightest isotopologue, the share of the whole distribution), from
+    the same series: ``(defects, probabilities)``.
 
     The series are multiplied term by term, so the cost grows with the
     square of ``n_peaks``: 3.6 s for 100,000 compositions at 12 peaks,
@@ -606,28 +663,18 @@ def isotope_mass_defects(counts: np.ndarray, n_peaks: int) -> np.ndarray:
     k = integral("n_peaks", n_peaks, lo=0)
     out = np.zeros((n, k))
     if n == 0 or k == 0:
-        return out
+        return (out, np.zeros((n, k))) if probabilities else out
     shifted = reference_offsets(counts) != 0
-    p = np.zeros((n, k))
-    p[:, 0] = 1.0
-    m = np.zeros((n, k))
-    for e in np.flatnonzero((counts > 0).any(axis=0)).tolist():
-        if _single_atom(e, 1) is None:
-            continue
-        column = counts[:, e]
-        values, which = np.unique(column, return_inverse=True)
-        series = [_atoms_series(e, int(v), k) for v in values.tolist()]
-        pe = np.stack([s[0] for s in series])[which.reshape(-1)]
-        me = np.stack([s[1] for s in series])[which.reshape(-1)]
-        p, m = _truncated_product(p, pe), _truncated_product(m, pe) + _truncated_product(p, me)
+    p, m = _bin_series(counts, k)
     with np.errstate(invalid="ignore", divide="ignore"):
         out = np.where(p > 0, m / np.where(p > 0, p, 1.0), 0.0)
     out[:, 0] = 0.0
     bound = np.arange(k) * _defect_per_neutron() * (1 + 1e-9) + 1e-12
     if not (np.abs(out) <= bound[None, :]).all():
         raise RuntimeError("an isotope bin's mean mass fell outside what its isotopes allow: a numerical fault")
-    out[shifted] = np.nan
-    return out
+    if not from_lightest:
+        out[shifted] = np.nan
+    return (out, p) if probabilities else out
 
 
 __all__ = [

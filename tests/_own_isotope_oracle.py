@@ -1,7 +1,11 @@
 """Independent oracle for isotope envelopes (no production imports), from the
 second Claude review of ladder-evidence §1.3 (its science probe ``oracle.py``,
 kept as written but for this header, two unused names, and the counting
-functions at the end).
+functions at the end). The third Claude review of §1.3 corrected its lighter
+forms (a fixed heavy atom lacks its isotope's neutrons over its element's
+lightest, ¹⁸O two, not one each), added dimethyl-d4, selenium and a custom
+³⁴S label, placed lighter forms at their own masses, and bounded a
+fragment's own isotopes by what its precursor's envelope sends.
 
 Independent oracle for fragment isotope envelopes (no production imports).
 
@@ -29,6 +33,10 @@ ISO = {
 }
 HEAVY = {"13C": 13.00335483507, "15N": 15.00010889888, "18O": 17.99915961286, "2H": 2.01410177812,
          "34S": 33.967867004}
+#: Each heavy isotope's element and its neutrons over the element's lightest
+#: natural isotope: what one such atom lacks as that lightest isotope.
+HEAVY_ELEMENT = {"13C": "C", "15N": "N", "18O": "O", "2H": "H", "34S": "S"}
+EXCESS = {"13C": 1, "15N": 1, "18O": 2, "2H": 1, "34S": 2}
 PROTON = 1.007276466812
 DELTA = 1.00335483507  # 13C - 12C
 
@@ -60,6 +68,11 @@ MODS = {
     "Label:18O(1)": ("", [("O", "18O", 1)]),
     "Formula:Br": ("Br", []),
     "Formula:H-2": ("H-2", []),
+    # Natural C2 and four deuterium added (none replaced): CH2 twice, as CHD2.
+    "Dimethyl:2H(4)": ("C2", [(None, "2H", 4)]),
+    "Delta:S(-1)Se(1)": ("S-1Se", []),
+    # A custom label of one ³⁴S for a natural S (registered by the test).
+    "CUSTOM:34S": ("", [("S", "34S", 1)]),
 }
 
 
@@ -97,7 +110,7 @@ class Part:
         return all(v >= 0 for v in self.nat.values())
 
     def mono_mass(self):
-        return sum(n * mono(el)[1] for el, n in self.nat.items() if n) + sum(self.heavy)
+        return sum(n * mono(el)[1] for el, n in self.nat.items() if n) + sum(HEAVY[h] for h in self.heavy)
 
 
 def residue_part(res, mods=(), labels=(), terminal_mods=()):
@@ -107,15 +120,16 @@ def residue_part(res, mods=(), labels=(), terminal_mods=()):
     for el, n in chain.items():
         lab = {"C": "13C", "N": "15N"}.get(el)
         if lab in labels:
-            p.heavy += [HEAVY[lab]] * n
+            p.heavy += [lab] * n
         else:
             p.nat[el] = p.nat.get(el, 0) + n
     for m in list(mods) + list(terminal_mods):
         add, lab = MODS[m]
         p.add(formula(add))
         for el, iso, n in lab:
-            p.nat[el] = p.nat.get(el, 0) - n
-            p.heavy += [HEAVY[iso]] * n
+            if el is not None:
+                p.nat[el] = p.nat.get(el, 0) - n
+            p.heavy += [iso] * n
     return p
 
 
@@ -136,8 +150,9 @@ def peptide_parts(seq, mods=None, nterm=(), cterm=(), labels=()):
         add, lab = MODS[m]
         cpart.add(formula(add))
         for el, iso, n in lab:
-            cpart.nat[el] = cpart.nat.get(el, 0) - n
-            cpart.heavy += [HEAVY[iso]] * n
+            if el is not None:
+                cpart.nat[el] = cpart.nat.get(el, 0) - n
+            cpart.heavy += [iso] * n
     return parts, water + cpart  # the C-terminal OH + N-terminal H (= water) carry C-term mods
 
 
@@ -242,54 +257,121 @@ def exact_joint_bruteforce(fnat, cnat, T):
 FLOOR = 1e-6
 
 
+def lighter_masses(heavy, s):
+    """The masses (Da) a labelled ion lacks in each of its forms lacking
+    ``s`` neutrons: each of its fixed heavy atoms (``heavy``, labels) its
+    element's lightest isotope or not, the neutrons they lack summing to
+    ``s`` (¹⁸O lacks two at once, so an 18O(2) ion has no form lacking 1)."""
+    kinds = {}
+    for h in heavy:
+        kinds[h] = kinds.get(h, 0) + 1
+    out = [0.0]
+    need = [0]
+    for h, n in sorted(kinds.items()):
+        lost = HEAVY[h] - lightest(HEAVY_ELEMENT[h])[1]
+        out, need = ([m + c * lost for m, r in zip(out, need) for c in range(n + 1) if r + c * EXCESS[h] <= s],
+                     [r + c * EXCESS[h] for m, r in zip(out, need) for c in range(n + 1) if r + c * EXCESS[h] <= s])
+    return [m for m, r in zip(out, need) if r == s]
+
+
+def envelope_top(nat, tail=1e-6, nbins=200):
+    """The last isotope (from M0) of a precursor's isolation envelope: where
+    its cumulative share from M0 first reaches 1 − ``tail``."""
+    P, _ = envelope(nat, nbins)
+    total = 0.0
+    for j, p in enumerate(P[offset(nat):]):
+        total += p
+        if total >= 1 - tail:
+            return j
+    raise ValueError("the envelope does not reach 1 - tail in nbins bins")
+
+
+def joint_shares(nat, complement, top, nbins):
+    """J(b) = P_F(b)·Σ_K P_C(K − b) over precursor isotopes K from M0 to M0 +
+    ``top`` (bins from each composition's lightest isotopologue): what a
+    fragment of the precursors its envelope sends carries."""
+    pf, _ = envelope(nat, nbins)
+    pc, _ = envelope(complement, nbins)
+    base = offset(nat) + offset(complement)
+    return [pf[b] * sum(pc[k - b] for k in range(base, base + top + 1) if 0 <= k - b < nbins) for b in range(nbins)]
+
+
 def own_shifts(nat, heavy, mz, charge, isotope, bottom, top, shifts, spacing, *, on_spacing, ppm=20.0, nbins=None,
-               floor=FLOOR):
+               floor=FLOOR, envelope_top=None, complement=None):
     """The shifts k at which a channel's shadow position (``mz + k·spacing /
-    charge``) lies on its ion's own isotope ``isotope + k``: one the ion can
-    have (from ``-heavy``, its labelled atoms each one lighter, to its reach)
-    that its plan places (``bottom..top``) or whose abundance-weighted mean
-    m/z is within ``ppm`` of the position. The ion is ``nat`` (its natural
-    atoms by element) and ``heavy`` labelled atoms; its channel of isotope
-    ``isotope`` is at ``mz``, on the ¹³C spacing from M0 (``on_spacing``, an
-    MS1 channel) or at that isotope's mean (a fragment's). An isotope whose
-    share is below ``floor`` of the envelope's apex is not the ion's own."""
+    charge``) lies on its ion's own isotope j = ``isotope + k`` (from its
+    monoisotopic isotopologue, M0): one the ion can have that its plan
+    places (``bottom..top``) or whose m/z is within ``ppm`` of the position.
+
+    The ion is ``nat`` (its natural atoms by element) and ``heavy`` (its
+    fixed heavy atoms, labels; 0 or None for none). It can have isotopes
+    from its lightest form (each heavy atom its element's lightest isotope,
+    or an element whose monoisotopic isotope is not its lightest, such as
+    selenium, at its lightest) to its reach above M0, and, for a fragment
+    whose precursor's envelope sends M0..M0 + ``envelope_top``, no more
+    than that. An isotope its natural atoms give (j at or above the
+    lightest natural one) whose share is below ``floor`` of the apex is not
+    its own: the share P_F, or for such a fragment its joint share over
+    that envelope with its ``complement``'s atoms. A lighter form of the
+    heavy atoms has no floor, and is within tolerance where any of its ways
+    of lacking those neutrons is. Its channel of isotope ``isotope`` is at
+    ``mz``, on the ¹³C spacing from M0 (``on_spacing``, an MS1 channel) or
+    at that isotope's mean (a fragment's)."""
+    heavy = list(heavy or [])
     shifts = list(shifts)
-    nb = nbins or max(isotope + max(shifts) + 2, 40)
+    ref = offset(nat)
+    mu = sum(n * sum((m - lightest(el)[0]) * a for m, _, a in ISO[el]) / sum(a for *_, a in ISO[el])
+             for el, n in nat.items() if n)
+    nb = nbins or max(isotope + max(shifts) + 2, 40, int(mu + 6 * math.sqrt(max(mu, 1.0)) + 3)) + ref
     P, mean = envelope(nat, nb)
-    apex = max(P)
-    top_reach = reach(nat)
-    if on_spacing or isotope < 0:
+    if envelope_top is None:
+        share = P
+        upper = reach(nat) - ref
+    else:
+        share = joint_shares(nat, complement, envelope_top, nb)
+        upper = min(reach(nat) - ref, envelope_top)
+    apex = max(share)
+    low = min(-sum(EXCESS[h] for h in heavy), -ref)
+    mono_nat = sum(n * mono(el)[1] for el, n in nat.items() if n)
+    at_m0 = mean[0] if ref == 0 else mono_nat
+    if on_spacing:
         m0 = mz - isotope * DELTA / charge
     else:
-        m0 = mz - (mean[isotope] - mean[0]) / charge
+        m0 = mz - (mean[isotope + ref] - at_m0) / charge
     out = []
     for k in shifts:
         j = isotope + k
         pos = mz + k * spacing / charge
-        if not (-heavy <= j <= top_reach):
+        if not (low <= j <= upper):
             continue
-        if 0 <= j < len(P) and P[j] < floor * apex:
+        b = j + ref
+        if 0 <= b < nb and share[b] < floor * apex:
             continue
-        if j >= 0 and j < len(P) and P[j] > 0:
-            own = m0 + (mean[j] - mean[0]) / charge
+        tol = ppm * 1e-6 * pos
+        if 0 <= b < nb and P[b] > 0:
+            near = abs(m0 + (mean[b] - at_m0) / charge - pos) <= tol
+        elif b >= 0:
+            near = abs(m0 + j * DELTA / charge - pos) <= tol
         else:
-            own = m0 + j * DELTA / charge
-        if bottom <= j <= top or abs(own - pos) <= ppm * 1e-6 * pos:
+            near = any(abs(m0 - lost / charge - pos) <= tol for lost in lighter_masses(heavy, -j))
+        if bottom <= j <= top or near:
             out.append(k)
     return out
 
 
-def precursor_atoms(seq, mods=None, labels=()):
-    """A peptide's natural atoms and how many are labelled."""
-    parts, tail = peptide_parts(seq, mods=mods, labels=labels)
+def precursor_atoms(seq, mods=None, labels=(), cterm=(), nterm=()):
+    """A peptide's natural atoms and its fixed heavy atoms (labels)."""
+    parts, tail = peptide_parts(seq, mods=mods, labels=labels, cterm=cterm, nterm=nterm)
     whole = tail
     for p in parts:
         whole = whole + p
-    return dict(whole.nat), len(whole.heavy)
+    return {el: n for el, n in whole.nat.items() if n}, list(whole.heavy)
 
 
-def fragment_atoms(seq, ion, pos, mods=None, labels=()):
+def fragment_atoms(seq, ion, pos, mods=None, labels=(), cterm=(), nterm=(), complement=False):
     """A b or y fragment's natural atoms (0-based ``pos`` as the plan's
-    ``position``) and how many are labelled."""
-    f, _, _ = fragment_parts(seq, ion, pos, mods=mods, labels=labels)
-    return dict(f.nat), len(f.heavy)
+    ``position``) and its fixed heavy atoms (labels); with ``complement``,
+    also its complement's natural atoms."""
+    f, c, _ = fragment_parts(seq, ion, pos, mods=mods, labels=labels, cterm=cterm, nterm=nterm)
+    got = ({el: n for el, n in f.nat.items() if n}, list(f.heavy))
+    return (*got, {el: n for el, n in c.nat.items() if n}) if complement else got

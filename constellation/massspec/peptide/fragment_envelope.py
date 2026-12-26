@@ -64,7 +64,9 @@ __all__ = [
     "fragment_envelopes",
     "joint_shares",
     "isotope_defects",
+    "heavy_isotopes",
     "isotope_reach",
+    "lighter_steps",
     "precursor_compositions",
     "substitution_deficits",
 ]
@@ -108,14 +110,17 @@ class FragmentCompositions:
     fragment_counts: np.ndarray
     complement_counts: np.ndarray
     reason: np.ndarray
-    #: Per ion, the lightest isotope its fragment has, relative to its M0
-    #: (int64, at most 0): less the neutrons its fixed heavy atoms (a
-    #: label's, a modification's) can each lack, ``Σ fixed · span``, its
-    #: lighter forms under incomplete labelling; 0 for a fragment with none
-    #: and where not modelled (the second Claude review of §1.3: a shadow
-    #: below M0 is the ion's own only where such a form can exist). None:
-    #: 0 for every ion.
-    fragment_lightest: np.ndarray | None = None
+    #: The fixed heavy isotopes any fragment holds (``(T, 2)`` int64: an
+    #: element's index in ``ELEMENT_SYMBOLS`` and the mass number) and,
+    #: per ion, how many atoms of each its fragment holds (``(n, T)``
+    #: int64; zero where not modelled): a label's atoms and a
+    #: modification's heavy ones, which are one isotope each and so outside
+    #: the natural counts. Under incomplete labelling such an atom can be
+    #: its element's lightest isotope instead, so they say which lighter
+    #: forms the fragment has and where (:attr:`lightest`;
+    #: :func:`lighter_steps`). None: none.
+    fixed_isotopes: np.ndarray | None = None
+    fixed_counts: np.ndarray | None = None
 
     @property
     def modelled(self) -> np.ndarray:
@@ -123,10 +128,17 @@ class FragmentCompositions:
 
     @property
     def lightest(self) -> np.ndarray:
-        """:attr:`fragment_lightest`, zeros where it was not given."""
-        if self.fragment_lightest is None:
+        """Per ion, the lightest isotope its fragment has, relative to its
+        M0 (int64, at most 0): less, for each fixed heavy atom, the neutrons
+        it has over its element's lightest isotope (¹³C, ¹⁵N and ²H one,
+        ¹⁸O and ³⁴S two), its lighter forms under incomplete labelling; 0
+        for a fragment with none (the second Claude review of §1.3: a
+        shadow below M0 is the ion's own only where such a form can exist;
+        its third: a span, ³⁴S's 4 for its true 2, put the bound too low)."""
+        if self.fixed_counts is None or self.fixed_counts.shape[1] == 0:
             return np.zeros(self.reason.size, np.int64)
-        return self.fragment_lightest
+        excess, _ = lighter_steps(self.fixed_isotopes)
+        return -(self.fixed_counts @ excess)
 
     def _full(self, part: np.ndarray) -> np.ndarray:
         out = np.zeros((part.shape[0], len(ELEMENTS)), np.int64)
@@ -151,7 +163,8 @@ class FragmentCompositions:
     def take(self, rows) -> FragmentCompositions:
         """These ions' rows (an index or a slice)."""
         return FragmentCompositions(self.columns, self.fragment_counts[rows], self.complement_counts[rows],
-                                    self.reason[rows], self.lightest[rows])  # fmt: skip
+                                    self.reason[rows], self.fixed_isotopes,
+                                    None if self.fixed_counts is None else self.fixed_counts[rows])  # fmt: skip
 
 
 @dataclass(frozen=True)
@@ -228,6 +241,7 @@ def fragment_compositions(
     loss: np.ndarray | None = None,
     *,
     vocab: ModVocab = UNIMOD,
+    keep_reference: bool = False,
 ) -> FragmentCompositions:
     """The fragment and complement compositions of ions: ion ``j`` is
     ``ion_type[j]`` (an ``IonType`` value) at bond ``position[j]`` of
@@ -260,6 +274,11 @@ def fragment_compositions(
     monoisotopic one; ``label_refused`` for a peptide with a global label on
     H or O (:data:`REASONS`), which every caller then treats alike (it
     raised here, while ``isotope_defects`` and the gate's reach masked it).
+    With ``keep_reference``, an ``isotope_reference`` ion keeps its counts
+    (its reason stays): which of its atoms are natural is known, and a
+    caller that places its isotopes from its reference offset can use
+    them (a shadow's own isotopes: a selenium peptide's M−4 and M−6, and
+    its fragments without selenium, the third Claude review of §1.3).
     Refused (``ValueError``): a peptidoform the linear fragment ladder
     refuses, and ions given by numbers that are not whole."""
     from constellation.core.validate import integral_array
@@ -321,12 +340,16 @@ def fragment_compositions(
 
     if used.size and at.size:
         reason[at] = why[which[at]]
-    at = np.flatnonzero(reason == MODELLED)
+    fill = reason == MODELLED
+    if keep_reference:
+        fill |= reason == ISOTOPE_REFERENCE
+    at = np.flatnonzero(fill)
     fragment = np.zeros((n, cols.size), np.int64)
     complement = np.zeros((n, cols.size), np.int64)
-    lightest = np.zeros(n, np.int64)
+    types, fixed_cum = table.fixed_isotopes(vocab)
+    fixed = np.zeros((n, types.shape[0]), np.int64)
     if at.size == 0:
-        return FragmentCompositions(cols, fragment, complement, reason, lightest)
+        return FragmentCompositions(cols, fragment, complement, reason, types, fixed)
     row = np.searchsorted(known, which[at])  # each ion's peptide among the known
     pos = position[at]
     whole = whole_k[row]
@@ -340,14 +363,13 @@ def fragment_compositions(
     fragment[keep] = f[~negative]
     complement[keep] = c[~negative]
     reason[at[negative]] = COMPOSITION_UNKNOWN
-    # How far below M0 each fragment's lighter forms reach: its fixed heavy
-    # atoms' spans, a prefix of its units' as its natural atoms are.
-    cum = table.fixed_cumulative(vocab)
-    b_depth = cum[starts[row] + pos + 1] - cum[starts[row]]
-    whole_depth = cum[starts[row + 1]] - cum[starts[row]]
-    frag_depth = np.where(is_b, b_depth, whole_depth - b_depth)
-    lightest[keep] = -frag_depth[~negative]
-    return FragmentCompositions(cols, fragment, complement, reason, lightest)
+    # Each fragment's fixed heavy atoms by isotope (its lighter forms), a
+    # prefix of its units' as its natural atoms are.
+    b_fixed = fixed_cum[starts[row] + pos + 1] - fixed_cum[starts[row]]
+    whole_fixed = fixed_cum[starts[row + 1]] - fixed_cum[starts[row]]
+    frag_fixed = np.where(is_b[:, None], b_fixed, whole_fixed - b_fixed)
+    fixed[keep] = frag_fixed[~negative]
+    return FragmentCompositions(cols, fragment, complement, reason, types, fixed)
 
 
 @dataclass(frozen=True)
@@ -367,20 +389,23 @@ class _UnitTable:
     water: np.ndarray
     units: tuple = ()
 
-    def fixed_cumulative(self, vocab: ModVocab) -> np.ndarray:
-        """Each residue's cumulative depth of lighter forms (a row of 0
-        first, as :attr:`cum`): per unit, its fixed heavy atoms (its whole
-        composition less its natural one: a global label's atoms and a
-        modification's heavy ones) times each element's span, the most
-        neutrons such an atom can lack. A unit's water holds none (its H and
-        O are natural, or the peptide's global H or O label is refused)."""
+    def fixed_isotopes(self, vocab: ModVocab) -> tuple[np.ndarray, np.ndarray]:
+        """The fixed heavy isotopes the units hold (``(T, 2)``, as
+        :func:`heavy_isotopes`) and each residue's cumulative count of each
+        (``(residues + 1, T)``, a row of 0 first, as :attr:`cum`): per unit,
+        its fixed heavy atoms (its whole composition less its natural one: a
+        global label's atoms and a modification's heavy ones) by isotope. A
+        unit's water holds none (its H and O are natural, or the peptide's
+        global H or O label is refused). Until the third Claude review of
+        §1.3 this was a depth, each atom's element's span, which gave ³⁴S
+        four lighter steps for its two."""
         if self.unit_of.size == 0:
-            return np.zeros(1, np.int64)
+            return np.zeros((0, 2), np.int64), np.zeros((1, 0), np.int64)
         full = peptide_compositions(list(self.units), vocab=vocab).numpy().astype(np.int64)
-        depth = np.maximum(full - self.natural, 0) @ _SPANS
-        out = np.zeros(self.unit_of.size + 1, np.int64)
-        np.cumsum(depth[self.unit_of], out=out[1:])
-        return out
+        types, counts = heavy_isotopes(list(self.units), np.maximum(full - self.natural, 0), vocab=vocab)
+        out = np.zeros((self.unit_of.size + 1, types.shape[0]), np.int64)
+        np.cumsum(counts[self.unit_of], axis=0, out=out[1:])
+        return types, out
 
     @classmethod
     def of(cls, placed: Sequence[Peptidoform], vocab: ModVocab) -> _UnitTable:
@@ -554,35 +579,111 @@ def isotope_defects(
     return np.nan_to_num(defects, nan=0.0)[ion_of]
 
 
-def precursor_compositions(peptidoforms: Sequence[Peptidoform], *,
-                           vocab: ModVocab = UNIMOD) -> tuple[np.ndarray, np.ndarray, np.ndarray]:  # fmt: skip
+def precursor_compositions(peptidoforms: Sequence[Peptidoform], *, vocab: ModVocab = UNIMOD
+                           ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:  # fmt: skip
     """Per peptidoform, its precursor's natural composition (``(N, E)``
-    int64, ``natural_abundance_compositions``), the lightest isotope it has
-    relative to its M0 (at most 0: less its fixed heavy atoms' spans, as
-    :attr:`FragmentCompositions.lightest` for a fragment) and whether both
-    are known: not for a bare mass delta (``<[+57]@C>`` with no C is), a
-    substitution naming atoms its residue lacks in the chain, or an element
-    whose lightest isotope is not its monoisotopic one
-    (``peptide.envelope.unbinnable``, the MS1 envelope's own rule)."""
-    from constellation.massspec.peptide.envelope import unbinnable
-
+    int64, ``natural_abundance_compositions``), its fixed heavy atoms by
+    isotope (the isotopes ``(T, 2)`` and the counts ``(N, T)``, as
+    :func:`heavy_isotopes`: its lighter forms, as
+    :attr:`FragmentCompositions.lightest` for a fragment) and whether they
+    are known: not for a bare mass delta (``<[+57]@C>`` with no C is) or a
+    substitution naming atoms its residue lacks in the chain. An element
+    whose lightest isotope is not its monoisotopic one is known, its atoms
+    natural: where its M0 lies in the binned distribution is its
+    reference offset (``core.chem.isotopes.reference_offsets``), the
+    caller's to read (until the third Claude review of §1.3 such a
+    peptide was not known, and a selenium peptide's M−4, at 0.18 of its
+    apex, counted as chance)."""
     n = len(peptidoforms)
     natural = np.zeros((n, len(ELEMENTS)), np.int64)
-    lightest = np.zeros(n, np.int64)
     ok = np.zeros(n, bool)
     placed = [_placed(pf) for pf in peptidoforms]
     known = [i for i, pf in enumerate(placed) if not _bare_mass(pf)]
     if not known:
-        return natural, lightest, ok
+        return natural, np.zeros((0, 2), np.int64), np.zeros((n, 0), np.int64), ok
     pfs = [placed[i] for i in known]
     nat = natural_abundance_compositions(pfs, vocab=vocab, clamp=False).numpy().astype(np.int64)
     full = peptide_compositions(pfs, vocab=vocab).numpy().astype(np.int64)
-    good = ~(unbinnable(nat) | substitution_deficits(pfs, vocab=vocab))
+    good = ~((nat < 0).any(axis=1) | substitution_deficits(pfs, vocab=vocab))
     at = np.asarray(known, np.int64)
     natural[at] = np.where(good[:, None], np.maximum(nat, 0), 0)
-    lightest[at] = np.where(good, -(np.maximum(full - nat, 0) @ _SPANS), 0)
+    types, counts = heavy_isotopes(pfs, np.where(good[:, None], np.maximum(full - nat, 0), 0), vocab=vocab)
+    fixed = np.zeros((n, types.shape[0]), np.int64)
+    fixed[at] = counts
     ok[at] = good
-    return natural, lightest, ok
+    return natural, types, fixed, ok
+
+
+def heavy_isotopes(peptidoforms: Sequence[Peptidoform], fixed: np.ndarray, *,
+                   vocab: ModVocab = UNIMOD) -> tuple[np.ndarray, np.ndarray]:  # fmt: skip
+    """Per peptidoform (its fixed modifications placed), its fixed heavy
+    atoms by isotope: ``fixed`` (``(N, E)``) counts, per element, its atoms
+    that are one isotope each (its composition less its natural one), told
+    apart here by which isotope each is: the heavy atoms its modifications
+    name (``Modification.heavy_atoms``: SILAC's ¹³C₆¹⁵N₂, ``Label:18O(2)``,
+    dimethyl's ²H₄), and the rest of an element the isotope its global
+    label of that element names (``<13C>``), or else the element's heaviest
+    natural isotope (an atom no rule names, which only a modification
+    outside these rules could leave; the most it can lack). Returns the
+    isotopes held (``(T, 2)`` int64: element index in ``ELEMENT_SYMBOLS``,
+    mass number; sorted) and the counts (``(N, T)`` int64)."""
+    from constellation.core.sequence.protein import _modref_lookup_key, _walk_modrefs
+
+    fixed = np.asarray(fixed, np.int64)
+    rows = np.flatnonzero((fixed > 0).any(axis=1))
+    found: list[tuple[int, dict[tuple[int, int], int]]] = []
+    for i in rows.tolist():
+        pf = peptidoforms[i]
+        named: dict[tuple[int, int], int] = {}
+        for modref in _walk_modrefs(pf):
+            if modref.cv == "INFO" or modref.formula is not None or (modref.accession is None and modref.name is None):
+                continue
+            for label, count in vocab.get(_modref_lookup_key(modref)).heavy_atoms.items():
+                if int(count) > 0:
+                    mass_number, symbol = parse_isotope_label(label)
+                    key = (ELEMENT_SYMBOLS.index(symbol), int(mass_number))
+                    named[key] = named.get(key, 0) + int(count)
+        labels = {ELEMENT_SYMBOLS.index(sym): int(a) for a, sym in map(parse_isotope_label, pf.global_isotopes)}
+        held: dict[tuple[int, int], int] = {}
+        for e in np.flatnonzero(fixed[i] > 0).tolist():
+            left = int(fixed[i, e])
+            for key in sorted(k for k in named if k[0] == e):
+                take = min(named[key], left)
+                if take:
+                    held[key] = held.get(key, 0) + take
+                    left -= take
+            if left:
+                natural = [x.mass_number for x in ELEMENTS[ELEMENT_SYMBOLS[e]].isotopes if x.abundance > 0]
+                key = (e, labels[e] if e in labels else max(natural, default=0))
+                held[key] = held.get(key, 0) + left
+        found.append((i, held))
+    types = sorted({key for _, held in found for key in held})
+    out = np.zeros((fixed.shape[0], len(types)), np.int64)
+    column = {key: t for t, key in enumerate(types)}
+    for i, held in found:
+        for key, count in held.items():
+            out[i, column[key]] = count
+    return np.asarray(types, np.int64).reshape(-1, 2), out
+
+
+def lighter_steps(isotopes: np.ndarray | None) -> tuple[np.ndarray, np.ndarray]:
+    """For fixed heavy isotopes (``(T, 2)``, as :func:`heavy_isotopes`), how
+    many neutrons and how much mass (Da) each loses as its element's
+    lightest natural isotope instead: ¹³C one and 1.00335, ¹⁸O two and
+    2.00424. An isotope no heavier than that loses none."""
+    isotopes = np.zeros((0, 2), np.int64) if isotopes is None else np.asarray(isotopes, np.int64).reshape(-1, 2)
+    excess = np.zeros(isotopes.shape[0], np.int64)
+    mass = np.zeros(isotopes.shape[0], np.float64)
+    for t, (e, a) in enumerate(isotopes.tolist()):
+        element = ELEMENTS[ELEMENT_SYMBOLS[e]]
+        natural = [x for x in element.isotopes if x.abundance > 0]
+        if not natural:
+            continue
+        light = min(natural, key=lambda x: x.mass_number)
+        if a > light.mass_number:
+            excess[t] = a - light.mass_number
+            mass[t] = element.isotope_mass(a) - light.exact_mass
+    return excess, mass
 
 
 #: Per element (``ELEMENTS`` order), how many bins its heaviest natural

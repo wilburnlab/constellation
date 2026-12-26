@@ -264,7 +264,7 @@ def test_m2_an_isotope_placed_below_0_is_the_ion_s_own(tmp_path, lowest):
     t = t.filter(pa.compute.is_in(t["isotope"], pa.array([lowest, 0], pa.int64())))
     assert t["count"].to_pylist() == [0, 0]
     nat, heavy = O.precursor_atoms("PEPTIDEK", mods={7: ("Label:13C(6)15N(2)",)})
-    assert heavy == 8
+    assert len(heavy) == 8  # its labels (the oracle names them since the third Claude review of §1.3)
     want = [40 - _own_count(nat, heavy, float(m), 2, i, lowest, 0) for m, i in zip(t["mz"].to_pylist(), [lowest, 0])]
     assert t["exposed"].to_pylist() == want and t["dense_exposed"].to_pylist() == [float(x) for x in want]
     assert want[1] < 39  # its own lightest, and the lighter forms within tolerance

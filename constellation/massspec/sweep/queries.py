@@ -26,6 +26,7 @@ number of the MS2 scan a match was made in.
 from __future__ import annotations
 
 import contextvars
+import functools
 import copy
 import json
 from typing import Any
@@ -97,20 +98,30 @@ _TARGETS_DIGEST_KEY = b"x.massspec.sweep.targets_digest"
 #: (:func:`chemistry_data_digest`).
 _CHEMISTRY_DATA_KEY = b"x.massspec.sweep.chemistry_data"
 
-def chemistry_data_digest() -> str:
+def chemistry_data_digest(modified_sequences=None, loss_ids=None) -> str:
     """A BLAKE2b digest of the data a plan's masses are computed from:
     ``elements.json`` (masses and abundances), ``unimod.json``
     (modifications) and ``neutral_losses.json``, and the modifications and
     neutral losses registered in this process beyond them
-    (``UNIMOD.register_custom``, ``LOSS_REGISTRY.register_custom``).
-    Recorded beside :data:`CHEMISTRY_REVISION`, so a plan written under
-    other data is checked against what its queries give now rather than
-    trusted (the Claude review of §1.3: the revision named the code's rules,
-    and a data update without a bump would have mixed chemistries again;
-    its second review: a plan of ``CUSTOM:1`` = C2H2O was read in a process
-    where it is C3H4O, its precursor at 549.79 Th where that process puts it
-    at 556.80)."""
-    custom = _custom_chemistry()
+    (``UNIMOD.register_custom``, ``LOSS_REGISTRY.register_custom``), each
+    with what its names resolve to here. Recorded beside
+    :data:`CHEMISTRY_REVISION`, so a plan written under other data is
+    checked against what its queries give now rather than trusted (the
+    Claude review of §1.3: the revision named the code's rules, and a data
+    update without a bump would have mixed chemistries again; its second
+    review: a plan of ``CUSTOM:1`` = C2H2O was read in a process where it is
+    C3H4O, its precursor at 549.79 Th where that process puts it at 556.80).
+
+    Given a plan's ``modified_sequences`` (its targets' column) and
+    ``loss_ids``, only the registrations they can name count: a
+    modification any of whose id, name or aliases a sequence holds (case
+    ignored), and a loss the plan names. A registration the plan does not
+    use no longer sends a worker that lacks it through a whole-plan check
+    (the third Claude review of §1.3, L-1: 1.70 → 8.00 s a worker's read at
+    20,000 queries), and two processes that resolve an alias to different
+    modifications differ (L-2: the order of registration decided ``[Foo]``
+    under one digest)."""
+    custom = _custom_chemistry(modified_sequences, loss_ids)
     if not custom:
         return _chemistry_data_digest()
     import hashlib
@@ -120,24 +131,86 @@ def chemistry_data_digest() -> str:
     return h.hexdigest()
 
 
-def _custom_chemistry() -> bytes:
-    """The modifications and neutral losses registered beyond the packaged
-    data, canonically (empty when there are none)."""
+def _custom_entries() -> tuple[list, list]:
+    """The modifications and neutral losses registered in this process
+    beyond the packaged data, in the order they were registered (which
+    decides an alias two of them share)."""
     from constellation.core.chem.modifications import UNIMOD
     from constellation.massspec.peptide.neutral_losses import LOSS_REGISTRY
 
     mods, losses = _packaged_ids()
-    extra_mods = sorted((m for m in UNIMOD if m.id not in mods), key=lambda m: m.id)
-    extra_losses = sorted((x for x in LOSS_REGISTRY if x.id not in losses), key=lambda x: x.id)
+    return ([m for m in UNIMOD if m.id not in mods], [x for x in LOSS_REGISTRY if x.id not in losses])
+
+
+def custom_registrations() -> tuple[list, list]:
+    """What :func:`register_custom_chemistry` makes again in another
+    process: this one's registrations beyond the packaged data, in order.
+    What a sweep hands the worker processes it spawns, which do not run the
+    caller's registrations (the third Claude review of §1.3, L-1: a plan of
+    ``CUSTOM:1`` failed in them with an unknown modification)."""
+    return _custom_entries()
+
+
+def register_custom_chemistry(registrations: tuple[list, list]) -> None:
+    """Register :func:`custom_registrations` of another process here, in
+    their order, skipping what is already registered under the same id."""
+    from constellation.core.chem.modifications import UNIMOD
+    from constellation.massspec.peptide.neutral_losses import LOSS_REGISTRY
+
+    mods, losses = registrations
+    for m in mods:
+        if m.id not in UNIMOD.ids():
+            UNIMOD.add(m)
+    for x in losses:
+        if x.id not in LOSS_REGISTRY.ids():
+            LOSS_REGISTRY.add(x)
+
+
+def _custom_chemistry(modified_sequences=None, loss_ids=None) -> bytes:
+    """The modifications and neutral losses registered beyond the packaged
+    data, canonically, with what each of their names resolves to (empty
+    when there are none); only those ``modified_sequences`` and
+    ``loss_ids`` can name, where given (:func:`chemistry_data_digest`)."""
+    from constellation.core.chem.modifications import UNIMOD
+
+    extra_mods, extra_losses = _custom_entries()
+    if modified_sequences is not None and extra_mods:
+        seqs = modified_sequences
+        if isinstance(seqs, pa.ChunkedArray):
+            seqs = seqs.combine_chunks() if seqs.num_chunks != 1 else seqs.chunk(0)
+        seqs = pc.fill_null(pa.array(seqs, pa.string()) if not isinstance(seqs, pa.Array) else seqs, "")
+
+        def named(m) -> bool:
+            return any(bool(pc.any(pc.match_substring(seqs, key, ignore_case=True)).as_py())
+                       for key in {m.id, m.name, *m.aliases} if key)  # fmt: skip
+
+        extra_mods = [m for m in extra_mods if named(m)]
+    if loss_ids is not None:
+        named_losses = set(loss_ids)
+        extra_losses = [x for x in extra_losses if x.id in named_losses]
     if not extra_mods and not extra_losses:
         return b""
+    extra_mods = sorted(extra_mods, key=lambda m: m.id)
+    extra_losses = sorted(extra_losses, key=lambda x: x.id)
+
+    def resolved(key: str) -> list:
+        # As written, and with case ignored (``ModVocab._resolve``).
+        return [UNIMOD._resolve(key), UNIMOD._by_folded.get(key.casefold(), "")]
+
     doc = {
         "modifications": [[m.id, m.name, m.delta_composition.formula, list(m.aliases), m.mass_override,
-                           sorted(dict(m.heavy_atoms).items()), repr(m.specificities)] for m in extra_mods],
+                           sorted(dict(m.heavy_atoms).items()), repr(m.specificities),
+                           {key: resolved(key) for key in sorted({m.id, m.name, *m.aliases}) if key}]
+                          for m in extra_mods],
         "losses": [[x.id, x.delta_composition.formula, sorted(x.triggering_residues), sorted(x.triggering_mods),
                     sorted(x.applies_to_ion_types)] for x in extra_losses],
     }  # fmt: skip
     return json.dumps(doc, sort_keys=True, default=str).encode()
+
+
+def _meta_loss_ids(meta: dict) -> tuple[str, ...]:
+    """The loss ids a plan's channel metadata names."""
+    return tuple(x for x in meta.get(b"x.massspec.sweep.loss_ids", b"").decode().split(",") if x)
 
 
 _PACKAGED_IDS: tuple[frozenset, frozenset] | None = None
@@ -257,7 +330,8 @@ class QueryPlan:
         # computed (its precursor m/z alone, M0, in memory and from the
         # sequence on disk: a share of 0.1 in memory was 1 on disk, Codex's
         # third review of §1.5). M0 alone only where the isolation says so.
-        if self.envelope is None and any(int(level) >= 2 for level in self.levels):
+        computed = self.envelope is None and any(int(level) >= 2 for level in self.levels)
+        if computed:
             object.__setattr__(self, "envelope", _plan_envelope(
                 self.targets.column("modified_sequence"), np.asarray(self.precursor_charge),
                 np.asarray(self.precursor_mz, np.float64), self.isolation))  # fmt: skip
@@ -306,6 +380,14 @@ class QueryPlan:
                 bad = int(np.flatnonzero(given != digest)[0]) if given.shape == digest.shape else 0
                 raise ValueError(f"the plan's targets are not those its channels and envelope were computed from "
                                  f"(query {bad}): compile the queries again rather than replacing their targets")  # fmt: skip
+        # A caller's part that no plan has stamped (a fresh construction, or
+        # one whose stamp ``replace`` reset) says nothing of what it was
+        # computed from: the plan that takes it is held to its queries'
+        # chemistry before it is made (the third Claude review of §1.3, L-4:
+        # PEPTIDEK's channels under GGGGGGGK's targets were taken so).
+        # (An envelope computed here, from the plan's own targets, is not given.)
+        unbound_given = not _TRUSTED.get() and any(part.source is UNBOUND_SOURCE for name, part in parts
+                                                   if not (computed and name == "envelope"))  # fmt: skip
         for _, part in parts:
             if part.source is UNBOUND_SOURCE:
                 object.__setattr__(part, "source", digest.copy())
@@ -321,12 +403,68 @@ class QueryPlan:
                 if copies:
                     object.__setattr__(self, name, replace(part, **copies))
         object.__setattr__(self, "source_digest", digest)
+        # A plan made otherwise than by this module's own constructions (the
+        # constructor, ``replace``) has its channel values checked here, as
+        # its read from disk checks them, and is not yet verified: its
+        # chemistry is held to its queries where it is written or swept
+        # (:meth:`_verify`; the third Claude review of §1.3, M-1: m/z moved
+        # by ``replace`` were written, then read under their own digest).
+        # ``_made`` marks what it makes.
+        object.__setattr__(self, "_verified", False)
+        if not _TRUSTED.get():
+            queries, channels = self.to_tables()
+            _check_channel_values(channels, channels.column("kind").to_numpy(), queries, self.settings,
+                                  fragment_shares=_gives_shares(self.fragment_abundance))  # fmt: skip
         _freeze(self)
+        if unbound_given:
+            self._verify()
+
+    @property
+    def verified(self) -> bool:
+        """Whether the plan's chemistry is known to be what its queries give
+        under this code: compiled, read whole from its own files under its
+        digest, verified (:meth:`_verify`), or taken from such a plan. A plan
+        made by the constructor or ``replace`` is not until it is written or
+        swept, which verify it or refuse it."""
+        return bool(self.__dict__.get("_verified", False))
+
+    def _verify(self) -> None:
+        """Hold the plan to what its queries give under this code's
+        chemistry, as a read of tables not bound to their digest holds them
+        (:meth:`from_tables`: channel values, MS1 channels, every fragment
+        m/z, the envelope), and mark it verified; or refuse it. What a sweep
+        and :meth:`write` do with a plan that is not verified, so a plan
+        edited through ``replace`` is refused alike in memory and on disk."""
+        if self.verified:
+            return
+        queries, channels = self.to_tables()
+        envelope = None if self.envelope is None else self.envelope.table()
+        try:
+            QueryPlan.from_tables(queries, channels, self.targets, envelope=envelope)
+        except ValueError as e:
+            raise ValueError(f"this plan is not what its queries give under this code (it was made or edited "
+                             f"otherwise than by compile_queries): {e}") from None  # fmt: skip
+        object.__setattr__(self, "_verified", True)
+
+    def _with_where(self, **fields) -> QueryPlan:
+        """The plan with where its queries are looked for replaced
+        (:data:`_WHERE`: RT bounds, MS1 bounds, assigned scans), which is
+        not its chemistry, so a verified plan stays verified (``replace``
+        would clear the mark, ``sweep.windows.with_ms1_brackets``)."""
+        unknown = set(fields) - set(_WHERE)
+        if unknown:
+            raise ValueError(f"only {_WHERE} are replaced this way, not {sorted(unknown)}")
+        values = {name: getattr(self, name) for name in _FIELD_NAMES if name != "source_digest"}
+        values.update(fields)
+        return _made(verified=self.verified, **values)
 
     def __getstate__(self) -> dict:
         # What is computed from the plan (its cached properties and caches)
-        # is made again, not carried.
-        return {name: self.__dict__[name] for name in _FIELD_NAMES if name in self.__dict__}
+        # is made again, not carried; whether it was verified is carried, so
+        # a plan sent to a worker is not verified again there.
+        state = {name: self.__dict__[name] for name in _FIELD_NAMES if name in self.__dict__}
+        state["_verified"] = self.verified
+        return state
 
     def __setstate__(self, state: dict) -> None:
         # Unpickled or deep-copied arrays come back writable: the plan's are
@@ -334,6 +472,7 @@ class QueryPlan:
         # isotopes were set under ``fragment_isotopes=1`` and passed the KL
         # scorer's settings-only check).
         self.__dict__.update(state)
+        self.__dict__.setdefault("_verified", False)
         _freeze(self)
 
     @property
@@ -358,6 +497,7 @@ class QueryPlan:
         work is sent, so no worker holds the whole plan."""
         queries = np.asarray(queries, dtype=np.int64)
         return _made(
+            verified=self.verified,
             targets=self.targets.take(pa.array(queries)),
             levels=self.levels,
             precursor_charge=self.precursor_charge[queries],
@@ -422,7 +562,10 @@ class QueryPlan:
         at, query = self._channels_asked(self.fragments, channel_at, channel_query)
         if at.size == 0:
             return np.zeros(0, np.int64), np.zeros(0, np.int64)
-        values = self._per_query("reach", self.fragments, 2, np.int16, self._compute_reach).at(at, query)
+        # One value an ion, not a channel: an ion's isotopes share it (the
+        # third Claude review of §1.3, E2).
+        values = self._per_query("reach", self.fragments, 2, np.int16, self._compute_reach,
+                                 stride=int(self.settings.fragment_isotopes)).at(at, query)  # fmt: skip
         return values[:, 0].astype(np.int64), values[:, 1].astype(np.int64)
 
     def own_positions_at(self, level: int, channel_at: np.ndarray, settings) -> np.ndarray:
@@ -431,34 +574,62 @@ class QueryPlan:
         one's ion's own isotopes, as ``shadows.own_positions`` bit masks:
         the isotopes the plan places for the ion, and wherever else its ion
         physically has an isotope within the position's tolerance, judged
-        at the isotope's own m/z (its binned mean, ``isotope_mass_defects``)
-        from its lightest form (:attr:`FragmentCompositions.lightest`: 0
-        unlabelled, less its fixed heavy atoms' spans when labelled) to its
-        reach (the second Claude review of §1.3: ``for_scoring``'s M−1 made
-        every shadow below an unlabelled ion's M0 its own, and its S-rich
-        M+4 at 1–2 % of the apex counted as chance, judged on the ¹³C
-        spacing). An ion whose composition is not known keeps the spacing
-        and no upper bound, and no lighter form. Computed for the queries
-        asked, once per plan and settings, and kept (:class:`_PerQuery`)."""
-        from constellation.massspec.sweep.shadows import own_positions
+        at the isotope's own m/z (its binned mean, ``isotope_mass_defects``,
+        or a lighter form's every way of lacking its neutrons).
 
-        channels = self.channels_for_level(int(level))
+        Physically (:meth:`_own_ions`): from its lightest form (0
+        unlabelled; less each fixed heavy atom's neutrons over its
+        element's lightest isotope when labelled; a selenium ion's natural
+        lighter isotopologues) to the most it can carry, for a fragment no
+        more than its precursor's isolation envelope sends (``isolation``:
+        none above M0 under ``Isolation(envelope="monoisotopic")``), and not
+        an isotope below ``settings.own_floor`` of its apex, a fragment's
+        share its joint J over that envelope (a decision for the PI to
+        confirm, ``ladder-evidence.md`` §1.3: the third Claude review of
+        §1.3 found 7–22 % of a fragment M0's positions excluded on isotopes
+        the precursor's M0 cannot give). An ion whose composition is not
+        known keeps the spacing, and no bound but its envelope's. The
+        second Claude review of §1.3: ``for_scoring``'s M−1 made every
+        shadow below an unlabelled ion's M0 its own, and its S-rich M+4 at
+        1–2 % of the apex counted as chance, judged on the ¹³C spacing.
+
+        ``level`` is one of the plan's (whole, 1 or more) and ``settings`` a
+        ``ShadowSettings`` (a level of 1.5 or ``"2"`` was cast, and 0 read
+        as MS2: the third Claude review of §1.3). Computed for the queries
+        asked, a bounded number of channels at a time, once per plan and
+        settings, and kept (:class:`_PerQuery`, a bit a shift)."""
+        from constellation.core.validate import integral
+        from constellation.massspec.sweep.shadows import ShadowSettings, own_positions
+
+        if isinstance(level, (bool, np.bool_)):
+            raise TypeError("a level is a whole number, not a bool")
+        level = integral("level", level, lo=1)
+        if level not in self.levels:
+            raise ValueError(f"the plan has no MS{level}: its levels are {list(self.levels)}")
+        if not isinstance(settings, ShadowSettings):
+            raise TypeError(f"own positions take ShadowSettings, not {type(settings).__name__}")
+        channels = self.channels_for_level(level)
         if channels is None:
-            raise ValueError(f"the plan has no channels at MS{int(level)}")
+            raise ValueError(f"the plan has no channels at MS{level}")
         at, query = self._channels_asked(channels, channel_at, None)
         if at.size == 0 or settings.count == "points":
             return np.zeros(at.size, np.int64)
-        key = ("own", int(level), settings.tolerance_ppm, tuple(settings.shifts), settings.spacing,
-               settings.own_floor)
+        key = ("own", level, settings.tolerance_ppm, tuple(settings.shifts), settings.spacing, settings.own_floor)
+        n_bytes = (len(settings.shifts) + 7) // 8
 
         def compute(queries: np.ndarray) -> np.ndarray:
             rows = ragged_arange(channels.offsets[queries], channels.counts(queries))
-            iso, bottom, top, mz, charge, lightest, reach, own_mz, m0, share = self._own_physics(
+            iso, bottom, top, mz, charge, lowest, highest, m0, ion, ions = self._own_ions(
                 channels, queries, rows, settings)  # fmt: skip
-            return own_positions(iso, bottom, top, mz, charge, settings, lightest=lightest, reach=reach,
-                                 own_mz=own_mz, m0=m0, own_share=share)[:, None]  # fmt: skip
+            bits = own_positions(iso, bottom, top, mz, charge, settings, lowest=lowest, highest=highest, m0=m0,
+                                 ion=ion, ions=ions)  # fmt: skip
+            return bits.astype("<i8").view(np.uint8).reshape(-1, 8)[:, :n_bytes]
 
-        return self._per_query(key, channels, 1, np.int64, compute).at(at, query)[:, 0]
+        budget = OWN_CHANNELS.get(int(channels.kind), PER_QUERY_CHANNELS)
+        got = self._per_query(key, channels, n_bytes, np.uint8, compute, budget=budget).at(at, query)
+        out = np.zeros((at.size, 8), np.uint8)
+        out[:, :n_bytes] = got
+        return out.view("<i8").reshape(-1).astype(np.int64)
 
     def _channels_asked(self, channels: Channels | None, channel_at,
                         channel_query) -> tuple[np.ndarray, np.ndarray]:  # fmt: skip
@@ -479,33 +650,35 @@ class QueryPlan:
                 raise ValueError("channel_query is not each channel's own query: give the channels' own, or none")
         return at, query
 
-    def _per_query(self, key, channels: Channels, width: int, dtype, compute) -> _PerQuery:
+    def _per_query(self, key, channels: Channels, width: int, dtype, compute, *, stride: int = 1,
+                   budget: int | None = None) -> _PerQuery:  # fmt: skip
         caches = self.__dict__.setdefault("_per_query_caches", {})
         cache = caches.get(key)
         if cache is None:
-            cache = caches[key] = _PerQuery(channels, width, dtype, compute)
+            cache = caches[key] = _PerQuery(channels, width, dtype, compute, stride=stride, budget=budget)
         return cache
 
     def _compute_reach(self, queries: np.ndarray) -> np.ndarray:
-        """Each fragment channel of ``queries`` (in order) as ``(fragment,
-        complement)`` reach, each distinct ion (its monoisotopic row's key)
-        composed once."""
+        """Each fragment ion of ``queries`` (in order, one a block of its
+        isotopes) as ``(fragment, complement)`` reach, each distinct ion
+        (its monoisotopic row's key) composed once."""
         ch = self.fragments
         n_ch = ch.counts(queries)
         at = ragged_arange(ch.offsets[queries], n_ch)
-        out = np.full((at.size, 2), -1, np.int16)
+        per_ion = int(self.settings.fragment_isotopes)
+        out = np.full((at.size // per_ion, 2), -1, np.int16)
         if at.size == 0:
             return out
-        comp, ion_of, per_ion = self._fragment_ions(queries, at)
+        comp, ion_of, _ = self._fragment_ions(queries, at)
         from constellation.massspec.peptide.fragment_envelope import isotope_reach
 
         rf, rc = isotope_reach(comp)
         cap = np.iinfo(np.int16).max
-        out[:, 0] = np.repeat(np.minimum(rf, cap)[ion_of], per_ion)
-        out[:, 1] = np.repeat(np.minimum(rc, cap)[ion_of], per_ion)
+        out[:, 0] = np.minimum(rf, cap)[ion_of]
+        out[:, 1] = np.minimum(rc, cap)[ion_of]
         return out
 
-    def _fragment_ions(self, queries: np.ndarray, at: np.ndarray):
+    def _fragment_ions(self, queries: np.ndarray, at: np.ndarray, *, keep_reference: bool = False):
         """The distinct ions of fragment channels ``at`` (of ``queries``,
         whole queries' channels in order): their compositions, each block's
         ion and the block size (one block of isotopes an ion,
@@ -525,17 +698,37 @@ class QueryPlan:
         key = np.column_stack([pep, ch.ion_type[head].astype(np.int64), ch.position[head].astype(np.int64),
                                ch.loss[head].astype(np.int64)])  # fmt: skip
         ions, ion_of = _distinct_rows(key)
-        comp = fragment_compositions(parsed, ions[:, 0], ions[:, 1], ions[:, 2], ions[:, 3])
+        comp = fragment_compositions(parsed, ions[:, 0], ions[:, 1], ions[:, 2], ions[:, 3],
+                                     keep_reference=keep_reference)  # fmt: skip
         return comp, ion_of, per_ion
 
-    def _own_physics(self, channels: Channels, queries: np.ndarray, at: np.ndarray, settings):
+    def _own_width(self, channels: Channels, settings) -> int:
+        """How many isotopes from M0 an ion's tables span: past the plan's
+        highest isotope of the level by the largest shift (at least 1;
+        0 shifts above and isotopes all below 0 gave a negative width, the
+        third Claude review of §1.3, L-3). A plan's, never a call's: an
+        isotope's share is computed at it, so its bits are the same
+        whatever else is asked."""
+        return max(self._isotope_range(channels)[1], 0) + max(max(settings.shifts), 0) + 1
+
+    def _isotope_range(self, channels: Channels) -> tuple[int, int]:
+        """The lowest and highest isotope of the plan's channels of a kind."""
+        got = self.__dict__.setdefault("_isotope_ranges", {})
+        key = int(channels.kind)
+        if key not in got:
+            iso = channels.isotope
+            got[key] = (int(iso.min()), int(iso.max())) if channels.n else (0, 0)
+        return got[key]
+
+    def _own_ions(self, channels: Channels, queries: np.ndarray, at: np.ndarray, settings):
         """``shadows.own_positions``' arguments for channels ``at`` (whole
         queries' channels, in order): each one's isotope, the lowest and
-        highest its plan places for its ion, its m/z and charge, and its
-        ion's lightest isotope, reach and isotope m/z (NaN where the ion's
-        composition is not known)."""
+        highest its plan places for its ion, its m/z and charge, the
+        lowest and highest isotope its ion can have, its M0 m/z, and its
+        ion's row of the ``OwnIons`` table (-1 where its composition is not
+        known)."""
         from constellation.core.chem.elements import ISOTOPE_MASS_DIFF
-        from constellation.core.chem.isotopes import isotope_distributions, isotope_mass_defects
+        from constellation.massspec.peptide.fragment_envelope import ISOTOPE_REFERENCE, MODELLED, _distinct_rows
         from constellation.massspec.sweep.shadows import isotope_bounds
 
         isotope = channels.isotope[at].astype(np.int64)
@@ -544,66 +737,48 @@ class QueryPlan:
         is_frag = channels.kind == FRAGMENTS
         charge = (channels.fragment_charge if is_frag else channels.precursor_charge)[at].astype(np.int64)
         z = np.maximum(np.abs(charge), 1).astype(np.float64)
-        n = at.size
-        width = int(isotope.max()) + max(max(settings.shifts), 0) + 1
-        lightest = np.zeros(n, np.int64)
-        reach = np.full(n, -1, np.int64)
-        own_mz = np.full((n, width), np.nan)
-        share = np.full((n, width), np.nan)
+        width = self._own_width(channels, settings)
+        unbounded = np.iinfo(np.int32).max
         if is_frag:
-            comp, ion_of, per_ion = self._fragment_ions(queries, at)
-            from constellation.massspec.peptide.fragment_envelope import isotope_reach
-
-            rf, _ = isotope_reach(comp)
-            ok = comp.modelled
-            ion = np.repeat(ion_of, per_ion)
+            comp, ion_of, per_ion = self._fragment_ions(queries, at, keep_reference=True)
             m0 = np.repeat(mz[::per_ion], per_ion)
-            lightest = np.where(ok[ion], comp.lightest[ion], 0)
-            reach = np.where(ok[ion], rf[ion], -1)
-            counts = comp.fragment
+            # What each block's precursor isolation lets its fragment carry:
+            # the envelope's last isotope where it is modelled, M0 under the
+            # monoisotopic isolation, and not bounded where nothing is known.
+            env = self.isolation_envelope
+            sent = env.counts(queries)
+            bounded = (sent >= 1) & (env.modelled[queries] | (self.isolation.envelope == "monoisotopic"))
+            limit = np.where(bounded, sent - 1, -1)
+            per_query = channels.counts(queries) // per_ion
+            block_limit = np.repeat(limit, per_query)
+            pairs, row_of = _distinct_rows(np.column_stack([ion_of, block_limit]))
+            ion_u, limit_u = pairs[:, 0], pairs[:, 1]
+            known_u = ((comp.reason == MODELLED) | (comp.reason == ISOTOPE_REFERENCE))[ion_u]
+            fixed = None if comp.fixed_counts is None else comp.fixed_counts[ion_u]
+            ions, known_u, lowest_u, highest_u = _own_tables(
+                comp.columns, comp.fragment_counts[ion_u], comp.complement_counts[ion_u], comp.fixed_isotopes, fixed,
+                known_u, limit_u, width, settings, isotope_min=0, isotope_max=per_ion - 1)  # fmt: skip
+            row = np.repeat(row_of, per_ion)
         else:
             from constellation.massspec.peptide.fragment_envelope import precursor_compositions
 
             _, distinct, peptide_of = _peptides(self.targets.column("modified_sequence").take(pa.array(queries)))
             parsed = [_peptidoform(m) for m in distinct]
-            natural, light, ok = precursor_compositions(parsed)
-            from constellation.massspec.peptide.fragment_envelope import _SPANS
-
-            pep = np.repeat(peptide_of, channels.counts(queries))
-            known = pep >= 0
-            ion = np.where(known, pep, 0)
-            good = known & (ok[ion] if ok.size else False)
-            ion = np.where(good, ion, -1)
+            natural, types, fixed, ok = precursor_compositions(parsed)
             m0 = mz - isotope * ISOTOPE_MASS_DIFF / z
-            lightest = np.where(good, light[np.maximum(ion, 0)] if light.size else 0, 0)
-            reach = np.where(good, (natural @ _SPANS)[np.maximum(ion, 0)] if natural.size else -1, -1)
-            counts = natural
-            ok = np.ones(counts.shape[0], bool) if ok.size == 0 else ok
-        # Each modelled ion's isotopes at their binned means, each distinct
-        # composition once.
-        good = reach >= 0
-        if good.any():
-            from constellation.massspec.peptide.fragment_envelope import _distinct_rows
-
-            rows = ion[good]
-            used, inverse = np.unique(rows, return_inverse=True)
-            held = counts[used]
-            distinct, of = _distinct_rows(held)
-            defects = isotope_mass_defects(distinct, width)[of][inverse.reshape(-1)]
-            # An MS1 channel is on the ¹³C spacing from M0 (``neutral_envelopes``),
-            # so M0 is i steps below it; an isotope's own m/z is its binned mean.
-            j = np.arange(width, dtype=np.float64)
-            own_mz[good] = m0[good][:, None] + (j[None, :] * ISOTOPE_MASS_DIFF + defects) / z[good][:, None]
-            if settings.own_floor > 0:
-                # Each isotope as a share of its ion's apex, for the floor:
-                # the apex among its first ``width`` isotopes, or further
-                # where the envelope still rises there.
-                full = max(width, int(np.ceil(_apex_reach(distinct))))
-                dist = isotope_distributions(distinct, full)
-                apex = dist.max(axis=1, keepdims=True)
-                rel = np.divide(dist[:, :width], apex, out=np.full((dist.shape[0], width), np.nan), where=apex > 0)
-                share[good] = rel[of][inverse.reshape(-1)]
-        return isotope, bottom, top, mz, charge, lightest, reach, own_mz, m0, share
+            low, high = self._isotope_range(channels)
+            columns = np.flatnonzero(natural.any(axis=0)) if natural.size else np.zeros(0, np.int64)
+            ions, known_u, lowest_u, highest_u = _own_tables(
+                columns, natural[:, columns], None, types, fixed, ok, np.full(ok.size, -1, np.int64), width, settings,
+                isotope_min=low, isotope_max=high)  # fmt: skip
+            row = np.repeat(peptide_of, channels.counts(queries))
+        has = row >= 0
+        safe = np.maximum(row, 0)
+        known = has & (known_u[safe] if known_u.size else False)
+        ion = np.where(known, row, -1)
+        lowest = np.where(known, lowest_u[safe] if lowest_u.size else 0, 0)
+        highest = np.where(has, highest_u[safe] if highest_u.size else unbounded, unbounded)
+        return isotope, bottom, top, mz, charge, lowest, highest, m0, ion, ions
 
     @cached_property
     def isolation_points(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -665,7 +840,8 @@ class QueryPlan:
         meta[_ISOLATION_KEY] = json.dumps(self.isolation.describe()).encode()
         meta[_ENVELOPE_KEY] = b"absent"
         meta[_CHEMISTRY_KEY] = str(CHEMISTRY_REVISION).encode()
-        meta[_CHEMISTRY_DATA_KEY] = chemistry_data_digest().encode()
+        meta[_CHEMISTRY_DATA_KEY] = chemistry_data_digest(
+            t.column("modified_sequence"), self.fragments.loss_ids if self.fragments is not None else ()).encode()
         return queries, channels.replace_schema_metadata(meta)
 
     def write(self, directory) -> None:
@@ -677,6 +853,9 @@ class QueryPlan:
 
         import pyarrow.parquet as pq
 
+        # Only a verified plan is stamped with its digest: one made or edited
+        # otherwise is verified first, or refused (M-1).
+        self._verify()
         d = Path(directory)
         d.mkdir(parents=True, exist_ok=True)
         queries, channels = self.to_tables()
@@ -787,9 +966,13 @@ class QueryPlan:
         # A targets digest binds wherever it is recorded, with or without the
         # plan's (the second Claude review of §1.3, L-2: a plan without its
         # plan digest took another plan's targets under its own targets
-        # digest).
-        recorded_targets = meta.get(_TARGETS_DIGEST_KEY) if _written else None
-        if recorded_targets is not None and (targets is None or _table_digest(targets) != recorded_targets.decode()):
+        # digest), and in tables given here as in files read (its third
+        # review, L-6: another plan's targets, ``rt_library`` 55 for 10,
+        # were taken with given tables). Given tables without targets take
+        # the query table's columns, which the digest does not cover.
+        recorded_targets = meta.get(_TARGETS_DIGEST_KEY)
+        if recorded_targets is not None and (targets is not None or _written) and (
+                targets is None or _table_digest(targets) != recorded_targets.decode()):  # fmt: skip
             raise ValueError("the plan's targets are not the ones written with it (their digest differs): read "
                              "the plan's own files, or compile it again")  # fmt: skip
         # A plan read from disk whose targets are not bound to it (written
@@ -810,7 +993,8 @@ class QueryPlan:
         # second Claude review of §1.3, M-B: tables given here took another
         # plan's channels, MS1 at 273.6 Th under a precursor at 464.7).
         verify = (revision is None or not digest_bound
-                  or meta.get(_CHEMISTRY_DATA_KEY, b"").decode() != chemistry_data_digest())  # fmt: skip
+                  or meta.get(_CHEMISTRY_DATA_KEY, b"").decode()
+                  != chemistry_data_digest(queries.column("modified_sequence"), _meta_loss_ids(meta)))  # fmt: skip
         if verify:
             bound = False
         channels = _cast_channels(channels)
@@ -867,8 +1051,8 @@ class QueryPlan:
                                          isolation)  # fmt: skip
 
         _check_channel_order(channels, kinds)
-        source = (json.loads(meta[_ABUNDANCE_KEY].decode()) if _ABUNDANCE_KEY in meta else {}).get("source", "unmodelled")
-        _check_channel_values(channels, kinds, queries, settings, fragment_shares=source in _SHARE_SOURCES)
+        described = json.loads(meta[_ABUNDANCE_KEY].decode()) if _ABUNDANCE_KEY in meta else dict(UNMODELLED.describe())
+        _check_channel_values(channels, kinds, queries, settings, fragment_shares=_gives_shares(described))
         if revision is None:
             _check_legacy(settings, queries, channels, kinds)
         if settings.fragment_isotopes > 1:
@@ -889,7 +1073,10 @@ class QueryPlan:
         if verify:
             _verify_chemistry(queries, channels, kinds, settings, levels, loss_ids)
 
+        # Verified: held to this code's chemistry here, or read whole from
+        # files a verified plan wrote under their digest.
         return _made(
+            verified=True,
             targets=targets,
             levels=levels,
             precursor_charge=precursor_charge,
@@ -902,25 +1089,26 @@ class QueryPlan:
             isotopes=isotopes,
             fragments=fragments,
             settings=settings,
-            fragment_abundance=(
-                json.loads(meta[_ABUNDANCE_KEY].decode()) if _ABUNDANCE_KEY in meta else dict(UNMODELLED.describe())
-            ),
+            fragment_abundance=described,
             query_ids=_source_queries(queries),
             isolation=isolation,
             envelope=envelope_of,
         )
 
 
-def _apex_reach(counts: np.ndarray) -> float:
-    """How many isotopes past M0 hold every composition's apex, with room:
-    its mean extra neutrons plus six standard deviations, from each atom's
-    natural isotopes (the apex lies within a standard deviation or so of
-    the mean)."""
+def _apex_reach(counts: np.ndarray) -> np.ndarray:
+    """Per composition, how many isotopes past its lightest hold its apex,
+    with room: its mean extra neutrons plus six standard deviations, from
+    each atom's natural isotopes (the apex lies within a standard deviation
+    or so of the mean). Each row's own: until the third Claude review of
+    §1.3 it was the call's largest, so a row's shares were computed at a
+    width that moved with what was asked beside it."""
     from constellation.core.chem.elements import ELEMENT_SYMBOLS, ELEMENTS
 
+    counts = np.asarray(counts)
     mean = np.zeros(len(ELEMENT_SYMBOLS))
     var = np.zeros(len(ELEMENT_SYMBOLS))
-    for e in np.flatnonzero(np.asarray(counts).any(axis=0)):
+    for e in np.flatnonzero(counts.any(axis=0)) if counts.size else ():
         natural = [i for i in ELEMENTS[ELEMENT_SYMBOLS[e]].isotopes if i.abundance > 0]
         if len(natural) < 2:
             continue
@@ -928,22 +1116,267 @@ def _apex_reach(counts: np.ndarray) -> float:
         k = np.array([i.mass_number for i in natural], np.float64) - min(i.mass_number for i in natural)
         mean[e] = (a * k).sum()
         var[e] = (a * k * k).sum() - mean[e] ** 2
-    c = np.asarray(counts, np.float64)
-    return float(np.max(c @ mean + 6.0 * np.sqrt(c @ var) + 2.0)) if c.size else 1.0
+    c = counts.astype(np.float64)
+    return c @ mean + 6.0 * np.sqrt(c @ var) + 2.0
+
+
+def _apex_reach_narrow(columns: np.ndarray, counts: np.ndarray) -> np.ndarray:
+    """:func:`_apex_reach` of counts held for the elements ``columns`` alone."""
+    from constellation.core.chem.elements import ELEMENT_SYMBOLS
+
+    full = np.zeros((counts.shape[0], len(ELEMENT_SYMBOLS)), np.int64)
+    full[:, columns] = counts
+    return _apex_reach(full)
+
+
+@functools.lru_cache(maxsize=1)
+def _mono_over_lightest() -> np.ndarray:
+    """Per element, its monoisotopic mass less its lightest natural
+    isotope's (Da): 0 for C, H, N, O, P and S; ⁸⁰Se − ⁷⁴Se for selenium."""
+    from constellation.core.chem.elements import ELEMENT_SYMBOLS, ELEMENTS
+
+    out = np.zeros(len(ELEMENT_SYMBOLS))
+    for e, symbol in enumerate(ELEMENT_SYMBOLS):
+        element = ELEMENTS[symbol]
+        natural = [i for i in element.isotopes if i.abundance > 0]
+        if natural:
+            mono = min(natural, key=lambda i: abs(i.exact_mass - element.monoisotopic_mass))
+            out[e] = mono.exact_mass - min(natural, key=lambda i: i.mass_number).exact_mass
+    out.setflags(write=False)
+    return out
+
+
+def _own_tables(columns: np.ndarray, natural: np.ndarray, complement: np.ndarray | None,
+                isotopes: np.ndarray | None, fixed: np.ndarray | None, known: np.ndarray, limit: np.ndarray,
+                width: int, settings, *, isotope_min: int, isotope_max: int):  # fmt: skip
+    """``shadows.OwnIons`` of ions (one row each) and the lowest and highest
+    isotope each can have, from M0: ``natural`` (``(R, len(columns))``,
+    the elements ``columns`` of ``ELEMENT_SYMBOLS``) its natural atoms,
+    ``complement`` (fragments) its complement's, ``isotopes`` / ``fixed``
+    its fixed heavy atoms by isotope (``heavy_isotopes``), ``known``
+    whether they are, and ``limit`` the most extra neutrons its precursor's
+    isolation lets it carry (-1: no bound). Returns the table, ``known``,
+    and the bounds (an unknown ion's: 0 and its limit, or no bound).
+
+    - Below M0: each fixed heavy atom's neutrons over its element's
+      lightest isotope (¹⁸O two; the third Claude review of §1.3, which
+      found ³⁴S given its element's span of four), its lighter forms at
+      every way of lacking them (:class:`~constellation.massspec.sweep.
+      shadows.OwnIons`); and an element whose lightest isotope is not its
+      monoisotopic one, its natural lighter isotopologues (selenium:
+      ``reference_offsets``).
+    - Above: its natural atoms' reach above M0, and no more than ``limit``.
+    - Shares (``settings.own_floor`` above 0): where ``limit`` bounds it,
+      the joint share J_F(j) = P_F(j)·Σ_k P_C(k − j) over the precursor
+      isotopes the envelope sends (k from M0 to ``limit``, each as sent:
+      what a fragment of those precursors carries; a scan's window sends
+      some of them, so J is the most it can be); elsewhere P_F. Each as a
+      share of its apex, and the highest cut where it falls below the
+      floor.
+    - Offsets: each isotope's bin mean less M0 (``isotope_mass_defects``,
+      from the lightest isotopologue for a selenium ion), times its charge.
+
+    Only the isotopes a shift can reach are tabled: ``width`` is the
+    plan's (``QueryPlan._own_width``), past which no shift reaches, and an
+    ion whose isotopes above M0 all lie below the nearest shift above
+    (and that has none below) is not tabled at all. A row's shares are
+    computed at a width of its own and its offsets are a prefix of the
+    same series however many are computed, so neither moves with what
+    else is asked."""
+    from constellation.core.chem.elements import ISOTOPE_MASS_DIFF
+    from constellation.core.chem.isotopes import _reference_offsets, isotope_mass_defects
+    from constellation.massspec.peptide.fragment_envelope import _SPANS, _distinct_rows, lighter_steps
+    from constellation.massspec.sweep.shadows import FORM_KEY, OwnIons
+
+    n = natural.shape[0]
+    unbounded = np.iinfo(np.int32).max
+    known = np.asarray(known, bool).copy()
+    limit = np.asarray(limit, np.int64)
+    lowest = np.zeros(n, np.int64)
+    highest = np.where(limit >= 0, limit, unbounded).astype(np.int64)
+    reference = np.zeros(n, np.int64)
+    forms = np.full(n, -1, np.int64)
+    floor = settings.own_floor
+    rows = np.flatnonzero(known)
+    columns = np.asarray(columns, np.int64)
+    nat = np.asarray(natural, np.int64)[rows]
+    ref = nat @ _reference_offsets()[columns]
+    reach = nat @ _SPANS[columns] - ref
+    lim = limit[rows]
+    bounded = lim >= 0
+    top = np.minimum(np.where(bounded, np.minimum(reach, lim), reach), width - 1)
+    excess, lost = lighter_steps(isotopes)
+    held = np.zeros((rows.size, excess.size), np.int64) if fixed is None else np.asarray(fixed, np.int64)[rows]
+    labelled = held @ excess if excess.size else np.zeros(rows.size, np.int64)
+    low = np.minimum(-labelled, -ref)
+    reference[rows] = ref
+    lowest[rows] = low
+    # The lowest isotope at or above M0 a shift reaches from a channel of
+    # the plan's isotopes (``isotope_min``..``isotope_max``); an ion with
+    # nothing physical from there up (and no natural isotope below M0)
+    # needs no table.
+    shifts = np.asarray(settings.shifts, np.int64)
+    reachable = [max(isotope_min + k, 0) for k in shifts.tolist() if isotope_max + k >= 0]
+    first_up = min(reachable) if reachable else unbounded
+    tabled = (top >= first_up) | (ref > 0)
+    span_of = np.where(tabled, top + ref + 1, 0)
+    span = int(span_of.max()) if span_of.size else 0
+    table_offset = np.full((n, span), np.nan)
+    table_share = np.full((n, span), np.nan) if floor > 0 else np.zeros((0, 0))
+    t = np.flatnonzero(tabled)
+    if t.size:
+        if floor > 0:
+            shares = np.full((t.size, span), np.nan)
+            free = np.flatnonzero(~bounded[t])
+            if free.size:
+                shares[free] = _natural_shares(columns, nat[t[free]], ref[t[free]], width, span)
+            held_rows = np.flatnonzero(bounded[t])
+            if held_rows.size:
+                shares[held_rows] = _joint_over_envelope(columns, nat[t[held_rows]],
+                                                         np.asarray(complement, np.int64)[rows[t[held_rows]]],
+                                                         lim[t[held_rows]], span)  # fmt: skip
+            # Nothing past the last isotope above the floor.
+            above = shares >= floor
+            last = np.where(above.any(axis=1), span - 1 - np.argmax(above[:, ::-1], axis=1), -1)
+            top[t] = np.minimum(top[t], last - ref[t])
+            table_share[rows[t]] = shares
+        # Where each isotope lies: its bin's mean, less M0, each distinct
+        # composition once at the width it needs (a prefix of the same
+        # series at any width: the same bits).
+        w = int(np.maximum(top[t] + ref[t] + 1, 1).max())
+        distinct, of = _distinct_rows(nat[t])
+        full = np.zeros((distinct.shape[0], len(_SPANS)), np.int64)
+        full[:, columns] = distinct
+        defects = isotope_mass_defects(full, w, from_lightest=True)
+        r = distinct @ _reference_offsets()[columns]
+        j = np.arange(w, dtype=np.int64)[None, :] - r[:, None]
+        offset = j.astype(np.float64) * ISOTOPE_MASS_DIFF + defects
+        shifted = r != 0
+        if shifted.any():
+            c = full[shifted] @ _mono_over_lightest() - r[shifted] * ISOTOPE_MASS_DIFF
+            offset[shifted] = offset[shifted] - c[:, None]
+        table_offset[rows[t], :w] = offset[of]
+    highest[rows] = top
+    # Each distinct set of fixed heavy atoms' lighter forms: every way of
+    # lacking s neutrons (s up to what a shift can reach below the lowest
+    # isotope placed), and the mass each lacks.
+    steps = np.zeros(0, np.int64)
+    masses = np.zeros(0)
+    most = max(0, -(int(shifts.min()) + isotope_min))
+    if most and labelled.any():
+        capped = np.where((excess > 0)[None, :], np.minimum(held, most // np.maximum(excess, 1)[None, :]), 0)
+        with_forms = np.flatnonzero(labelled > 0)
+        kinds, kind_of = _distinct_rows(capped[with_forms])
+        forms[rows[with_forms]] = kind_of
+        keys, lacks = [], []
+        for f, counts in enumerate(kinds.tolist()):
+            ways_s = np.zeros(1, np.int64)
+            ways_m = np.zeros(1)
+            for t_, m in enumerate(counts):
+                if not m:
+                    continue
+                take = np.arange(m + 1, dtype=np.int64)
+                ways_s = (ways_s[:, None] + take[None, :] * excess[t_]).reshape(-1)
+                ways_m = (ways_m[:, None] + take[None, :] * lost[t_]).reshape(-1)
+                keep = ways_s <= most
+                ways_s, ways_m = ways_s[keep], ways_m[keep]
+            some = ways_s > 0
+            keys.append(f * FORM_KEY + ways_s[some])
+            lacks.append(ways_m[some])
+        steps = np.concatenate(keys)
+        masses = np.concatenate(lacks)
+        order = np.argsort(steps, kind="stable")
+        steps, masses = steps[order], masses[order]
+    return OwnIons(reference, table_offset, table_share, forms, steps, masses), known, lowest, highest
+
+
+def _natural_shares(columns: np.ndarray, natural: np.ndarray, ref: np.ndarray, width: int, span: int) -> np.ndarray:
+    """P(b) (bins from the lightest isotopologue) as a share of its apex,
+    ``span`` bins, each row computed at the plan's ``width`` (with its
+    reference offset) or further where its apex may lie past it
+    (:func:`_apex_reach`): what decides the floor where nothing bounds an
+    ion's isotopes."""
+    from constellation.core.chem.isotopes import isotope_distributions
+    from constellation.massspec.peptide.fragment_envelope import _SPANS, _distinct_rows
+
+    full_w = np.maximum(width + ref, np.ceil(_apex_reach_narrow(columns, natural)).astype(np.int64))
+    distinct, of = _distinct_rows(np.column_stack([full_w, natural]))
+    out = np.full((distinct.shape[0], span), np.nan)
+    counts = np.zeros((distinct.shape[0], len(_SPANS)), np.int64)
+    counts[:, columns] = distinct[:, 1:]
+    for w in np.unique(distinct[:, 0]).tolist():
+        sel = np.flatnonzero(distinct[:, 0] == w)
+        dist = isotope_distributions(counts[sel], w)
+        apex = dist.max(axis=1, keepdims=True)
+        kept = min(w, span)
+        rel = np.full((sel.size, span), np.nan)
+        np.divide(dist[:, :kept], apex, out=rel[:, :kept], where=apex > 0)
+        out[sel] = rel
+    return out[of]
+
+
+def _joint_over_envelope(columns: np.ndarray, fragment: np.ndarray, complement: np.ndarray, limit: np.ndarray,
+                         span: int) -> np.ndarray:  # fmt: skip
+    """J_F(j) = P_F(j)·Σ_k P_C(k − j) over precursor isotopes k = 0..limit
+    (each as sent), as a share of its apex, at isotopes from each
+    fragment's lightest (``span`` of them): the most of the fragment a
+    window of that envelope can give, per incident precursor. P_F and P_C
+    are the exact series products of the atoms' natural isotopes
+    (``core.chem.isotopes._bin_series``, as ``isotope_mass_defects``
+    computes them: non-negative sums, exactly 0 past an ion's reach), each
+    distinct composition once, to the bins the envelope sends, so a row's
+    values are its own whatever else is asked; the sum over k is a
+    difference of P_C's cumulative sums."""
+    from constellation.core.chem.isotopes import _bin_series, _reference_offsets
+    from constellation.massspec.peptide.fragment_envelope import _SPANS, _distinct_rows
+
+    n = fragment.shape[0]
+    refs = _reference_offsets()[columns]
+    ref_p = fragment @ refs + complement @ refs
+    sent = ref_p + limit + 1  # bins from the lightest: the precursor's M0 is bin ref_p
+    k = int(sent.max())
+    distinct, of = _distinct_rows(np.concatenate([fragment, complement]))
+    counts = np.zeros((distinct.shape[0], len(_SPANS)), np.int64)
+    counts[:, columns] = distinct
+    p, _ = _bin_series(counts, k, moments=False)
+    p_f, p_c = p[of[:n]], p[of[n:]]
+    # Σ_{k = ref_p}^{sent − 1} P_C(k − b) = C(sent − 1 − b) − C(ref_p − 1 − b),
+    # C the cumulative sum of P_C (0 below bin 0).
+    cum = np.concatenate([np.zeros((n, 1)), np.cumsum(p_c, axis=1)], axis=1)
+    b = np.arange(k)[None, :]
+    rows = np.arange(n)[:, None]
+    hi = np.clip(sent[:, None] - b, 0, k)
+    lo = np.clip(ref_p[:, None] - b, 0, k)
+    j = p_f * (cum[rows, hi] - cum[rows, lo])
+    j[b >= sent[:, None]] = 0.0
+    apex = j.max(axis=1, keepdims=True)
+    out = np.full((n, span), np.nan)
+    kept = min(k, span)
+    np.divide(j[:, :kept], apex, out=out[:, :kept], where=apex > 0)
+    return out
 
 
 class _PerQuery:
     """Per-channel values of one kind of a plan's channels (``width`` a
-    channel), computed for the queries asked and kept: each query's first
-    value in a store of the values asked so far (-1: not yet), grown as
-    asked, so a plan's cache costs 8 bytes a query and the channels asked
+    channel, or one a block of ``stride`` channels: an ion's isotopes),
+    computed for the queries asked and kept: each query's first value in a
+    store of the values asked so far (-1: not yet), grown by a quarter as
+    asked, so a plan's cache costs 8 bytes a query and the values asked
     (the second Claude review of §1.3, F5: the reach was kept for every
-    channel of the plan, 41 MiB a worker at 400,000 queries). ``compute``
-    gives the values of whole queries' channels, in order."""
+    channel of the plan, 41 MiB a worker at 400,000 queries; its third:
+    grown twofold, a store held 27 % more than it used, the reach was kept
+    for each of an ion's isotopes, and the own positions as int64 for 40
+    bits). ``compute`` gives the values of whole queries' channels (or
+    blocks), in order, and is given at most ``budget`` channels a call (the
+    third Claude review of §1.3: a window group's 20,000 queries were one
+    call, +9.5 GB)."""
 
-    def __init__(self, channels: Channels, width: int, dtype, compute) -> None:
+    def __init__(self, channels: Channels, width: int, dtype, compute, *, stride: int = 1,
+                 budget: int | None = None) -> None:  # fmt: skip
         self.channels = channels
         self.compute = compute
+        self.stride = int(stride)
+        self.budget = PER_QUERY_CHANNELS if budget is None else int(budget)
         self.start = np.full(channels.offsets.size - 1, -1, np.int64)
         self.values = np.empty((0, width), dtype)
         self.used = 0
@@ -952,19 +1385,44 @@ class _PerQuery:
         ch = self.channels
         new = np.unique(channel_query[self.start[channel_query] < 0])
         if new.size:
-            counts = ch.counts(new)
-            got = np.asarray(self.compute(new), self.values.dtype).reshape(int(counts.sum()), self.values.shape[1])
-            need = self.used + got.shape[0]
+            counts = ch.counts(new) // self.stride
+            ends = np.cumsum(ch.counts(new))
+            parts = []
+            a = 0
+            while a < new.size:
+                done = int(ends[a - 1]) if a else 0
+                b = max(int(np.searchsorted(ends, done + self.budget, side="right")), a + 1)
+                got = np.asarray(self.compute(new[a:b]), self.values.dtype)
+                parts.append(got.reshape(int(counts[a:b].sum()), self.values.shape[1]))
+                a = b
+            need = self.used + int(counts.sum())
             if need > self.values.shape[0]:
-                grown = np.empty((max(need, 2 * self.values.shape[0], 1024), self.values.shape[1]), self.values.dtype)
+                size = max(need, self.values.shape[0] + self.values.shape[0] // 4, 1024)
+                grown = np.empty((size, self.values.shape[1]), self.values.dtype)
                 grown[: self.used] = self.values[: self.used]
                 self.values = grown
-            self.values[self.used : need] = got
+            at = self.used
+            for got in parts:
+                self.values[at : at + got.shape[0]] = got
+                at += got.shape[0]
             self.start[new] = self.used + np.cumsum(counts) - counts
             self.used = need
-        out = self.values[self.start[channel_query] + (channel_at - ch.offsets[channel_query])]
+        within = (channel_at - ch.offsets[channel_query]) // self.stride
+        out = self.values[self.start[channel_query] + within]
         out.setflags(write=False)
         return out
+
+
+#: The most channels :class:`_PerQuery` computes in one call.
+PER_QUERY_CHANNELS = 1 << 17
+
+#: The most channels of a kind own positions are computed for in one call
+#: (:meth:`QueryPlan.own_positions_at`), so what a call holds is bounded
+#: whatever the window group (the third Claude review of §1.3, E1: +9.5 GB
+#: at 20,000 queries): an MS1 channel's ion costs more than a fragment's
+#: (a peptide's tables span every isotope a shift reaches, where a
+#: fragment's stop at what its precursor's envelope sends).
+OWN_CHANNELS = {ISOTOPES: 1 << 14, FRAGMENTS: 1 << 16}
 
 
 #: The plan's fields: what is pickled (``QueryPlan.__getstate__``).
@@ -1002,6 +1460,12 @@ def _check_fragment_isotope_channels(fragments: Channels | None, settings: Chann
                              f"{name} differs within a block")  # fmt: skip
     if not bool((np.diff(fragments.mz.reshape(-1, n), axis=1) > 0).all()):
         raise ValueError(f"the plan's fragment isotope channels do not rise in m/z within each ion's block of {n}")
+    # An ion's M+1 and higher carry no abundance of their own: the compile
+    # gives them NaN, and the share is the M0 row's (the third Claude review
+    # of §1.3, L-7: 0.5 on an M+1 row was written and read).
+    if not bool(np.isnan(np.asarray(fragments.abundance).reshape(-1, n)[:, 1:]).all()):
+        raise ValueError("the plan's fragment isotope channels above M0 carry an abundance (NaN: an ion's share is "
+                         "its M0 row's)")  # fmt: skip
 
 
 #: The target columns a plan's query table does not hold, so cannot vouch
@@ -1106,14 +1570,22 @@ def _source_digest(targets: pa.Table, precursor_charge: np.ndarray) -> np.ndarra
 _TRUSTED: contextvars.ContextVar[bool] = contextvars.ContextVar("constellation_sweep_plan_trusted", default=False)
 
 
-def _made(**fields) -> QueryPlan:
+def _made(*, verified: bool, **fields) -> QueryPlan:
     """A :class:`QueryPlan` of parts this module computed and nobody else
-    holds: frozen in place, not copied."""
+    holds: frozen in place, not copied; ``verified`` where its chemistry is
+    known to be this code's (:attr:`QueryPlan.verified`)."""
     token = _TRUSTED.set(True)
     try:
-        return QueryPlan(**fields)
+        plan = QueryPlan(**fields)
     finally:
         _TRUSTED.reset(token)
+    object.__setattr__(plan, "_verified", bool(verified))
+    return plan
+
+
+#: Where a plan's queries are looked for, which is not its chemistry
+#: (:meth:`QueryPlan._with_where`).
+_WHERE = ("rt_lo", "rt_hi", "ms1_rt_lo", "ms1_rt_hi", "assigned_scan")
 
 
 #: A plan's per-query arrays that say what its channels were computed from,
@@ -1432,8 +1904,10 @@ def _held(stored: np.ndarray, now: np.ndarray, query: np.ndarray, what: str) -> 
     bad = ~np.isclose(stored, now, rtol=_MZ_RTOL, atol=0.0, equal_nan=True)
     if bad.any():
         i = int(np.flatnonzero(bad)[0])
-        raise ValueError(f"query {int(query[i])}'s {what} is {stored[i]!r} in the plan and {now[i]!r} under this "
-                         f"code's chemistry: compile its queries again")  # fmt: skip
+        # Plain numbers (the third Claude review of §1.3, L-12: numpy 2 wrote
+        # ``np.float64(98.56)``).
+        raise ValueError(f"query {int(query[i])}'s {what} is {float(stored[i])!r} in the plan and "
+                         f"{float(now[i])!r} under this code's chemistry: compile its queries again")  # fmt: skip
 
 
 #: Channel rows :func:`_check_channel_values` holds at once.
@@ -1444,6 +1918,16 @@ _CHECK_ROWS = 1 << 20
 #: whole, so in [0, 1] (NaN where not modelled); another source's are any
 #: non-negative scale (``FragmentAbundance``).
 _SHARE_SOURCES = frozenset({"unmodelled", "uniform", "library"})
+
+
+def _gives_shares(described: dict) -> bool:
+    """Whether a fragment abundance source (its ``describe()``) gives
+    shares: only where it names one of :data:`_SHARE_SOURCES`. The protocol
+    asks a source to describe itself, not to name a ``source``, so one that
+    does not gives any non-negative scale (the third Claude review of §1.3,
+    M-2: such a source was read as unmodelled and its own plan refused on
+    read, and by every worker)."""
+    return isinstance(described, dict) and described.get("source") in _SHARE_SOURCES
 
 
 def _check_channel_values(channels: pa.Table, kinds: np.ndarray, queries: pa.Table, settings: ChannelSettings,
@@ -1974,6 +2458,7 @@ def _join_plans(t: pa.Table, order: np.ndarray, plans: list[QueryPlan]) -> Query
         described["report"] = report
     first = plans[0]
     return _made(
+        verified=all(p.verified for p in plans),
         targets=t,
         levels=first.levels,
         precursor_charge=per_query("precursor_charge"),
@@ -2139,6 +2624,7 @@ def _compile(
         if isinstance(report, dict):  # the abundance source's report of this compile
             report["no_fragment_candidates"] = int((~frag).sum())
     return _made(
+        verified=True,
         targets=t,
         levels=levels,
         precursor_charge=precursor_charge,

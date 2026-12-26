@@ -61,7 +61,7 @@ import pyarrow.parquet as pq
 from constellation.core import stages
 from constellation.core.progress import emit_done, emit_progress, emit_start
 from constellation.massspec.precursor_major import PrecursorMajor, find_precursor_major
-from constellation.massspec.sweep.queries import QueryPlan
+from constellation.massspec.sweep.queries import QueryPlan, custom_registrations
 from constellation.massspec.sweep.reduce import Ledger, eligible_counts
 
 __all__ = ["LAYOUT_KEY", "sweep_precursor_major", "precursor_units"]
@@ -698,7 +698,8 @@ def sweep_precursor_major(source, plan: QueryPlan, settings, reducers: Sequence,
         work, temporary = own_dir(work_dir), False
     try:
         pool = (
-            ProcessPoolExecutor(max_workers=workers, mp_context=get_context("spawn"), initializer=_init_worker)
+            ProcessPoolExecutor(max_workers=workers, mp_context=get_context("spawn"), initializer=_init_worker,
+                                initargs=(custom_registrations(),))  # fmt: skip
             if workers > 1
             else _Inline()
         )

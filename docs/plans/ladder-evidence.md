@@ -810,9 +810,11 @@ Supersedes GE-4's text in [`global-extraction.md`](global-extraction.md).
       - **Lightest form:** 0 for an unlabelled ion, whatever isotope offsets the plan places; for a
         labelled one, minus its fixed heavy atoms' spans (`FragmentCompositions.lightest`, and
         `fragment_envelope.precursor_compositions` at MS1): SILAC K's y ions −8 and its b ions 0,
-        a `<13C>` b1 of PEPTIDEK −5. An upper bound: a ³⁴S label counts its span of 4, though its
-        excess over ³²S is 2. An ion whose composition is not known (a bare mass, selenium, a
-        global H or O label) has no lighter form and no upper bound, and keeps the ¹³C spacing.
+        a `<13C>` b1 of PEPTIDEK −5. Since the third Claude review (decision 32) each heavy atom
+        counts its isotope's excess over its element's lightest (³⁴S 2, ¹⁸O 2), and a selenium ion
+        has its natural lighter isotopologues (⁷⁴Se at M−6). An ion whose composition is not known
+        (a bare mass, a global H or O label) has no lighter form and no upper bound, and keeps the
+        ¹³C spacing.
         This is new for labelled fragments, whose plan places no negative isotope: their lighter
         forms within tolerance are now their own too.
       - **Reach:** the most extra neutrons its natural atoms carry (`isotope_reach`, and at MS1 the
@@ -828,8 +830,9 @@ Supersedes GE-4's text in [`global-extraction.md`](global-extraction.md).
         below 10⁻⁶; DAEFRHDSGYEVHHQK 3+: 17, 10. Hence the floor.
       - **Floor (PI, 2026-12-26):** an isotope whose predicted share is below
         `shadows.OWN_ISOTOPE_FLOOR` (10⁻⁶) of the ion's apex is not its own, wherever the plan
-        places it; a position on it is chance. The share is of the ion's own envelope (a
-        fragment's natural atoms, not the joint J; at MS1 the peptide's), the apex taken over the
+        places it; a position on it is chance. The share is of the ion's own envelope (at MS1 the
+        peptide's; a fragment's natural atoms until the third Claude review, its joint J since:
+        decision 31), the apex taken over the
         envelope far enough to hold it (its mean plus six standard deviations); lighter forms and
         ions not modelled have no floor. The floor is `ShadowSettings.own_floor` (default the
         constant; 0 keeps every isotope to the reach), so it is in the shadow settings every sweep
@@ -905,6 +908,112 @@ Supersedes GE-4's text in [`global-extraction.md`](global-extraction.md).
     `FragmentCompositions.fragment_lightest` / `.lightest`; `precursor_compositions`; given tables
     are recompiled (a test that builds a plan by hand from edited tables now meets the chemistry
     check); `SWEEP_SCHEMA_VERSION` 14 and `XIC_TRACE_SCHEMA_VERSION` 4.
+
+**The third Claude review of §1.3 (2026-12-26)** (`f13c-boundaries.md`: M-1, M-2, L-1 … L-12;
+`f13c-science-exec.md`: S2 … S6, E1 … E5). Each fix has a test in
+`tests/test_massspec_fragment_envelope_claude_review3.py`, and the oracle is fixed (S2: ¹⁸O lacks 4
+neutrons for two atoms, not 2; `Dimethyl:2H(4)` added) and cross-checked against the reviewer's on its
+random set (seed 7 and the extras: 1,216 MS1 and 15,354 MS2 channels, 0 disagreements). Against the
+fixed oracle, production agrees on 7 fixed and 300 random peptides (SILAC, `<13C><15N>`, ¹⁸O(2),
+Dimethyl-d4, M₁₀, Se): 1,228 MS1 channels and 9,984 MS2 b/y channels under each isolation, at the
+floor and at 0, with 0 disagreements (`prod_vs2.py`; a selenium peptide's fragment isotope channels
+are placed on the ¹³C spacing by the compile and read so).
+
+  31. **A fragment's own isotopes follow what its precursor's isolation sends (S5; the parent's
+      decision, for the PI to confirm).** A fragment carries no more extra neutrons than the
+      highest precursor isotope the envelope sends: none above M0 under
+      `Isolation(envelope="monoisotopic")`, the envelope's last isotope where it is modelled, no
+      bound where it is not. Its floor is on its joint share J(b) = P_F(b)·Σ_K P_C(K − b) over the
+      sent K (exact series products, `core.chem.isotopes._bin_series`, the sum a difference of
+      cumulative sums), not P_F. Positions this frees, as the reviewer counted them (fragment M0
+      channels under the monoisotopic isolation, positions on isotopes ≥ M+4): PEPTIDEMK 2+
+      94 of 1,280 → 0, LVNELTEFAK 2+ 82 of 1,440 → 0, YLYEIARRHPYFYAPELLYYANK 3+ 491 of 3,520 → 0,
+      M₁₆K 3+ 552 of 2,560 → 0; the gate and the own positions now agree.
+  32. **Lighter forms at their own spacing (S6, S3, S4).** A labelled ion's lighter forms are
+      enumerated per label isotope (²H, ¹³C, ¹⁵N, ¹⁸O, ³⁴S, …: `fragment_envelope.heavy_isotopes`,
+      `lighter_steps`), each way of lacking s neutrons at its own mass, near if any way lies
+      within tolerance; ³⁴S lacks 2 (it counted 4); a selenium ion (whose M0 is ⁸⁰Se) has its
+      natural lighter isotopologues and upper isotopes at their means (`OwnIons.reference`;
+      `isotope_mass_defects(from_lightest=True)`), so a SeMet peptide alone with its isotopes
+      counts 0 chance hits at M0, M+1, M+2 (3, 4, 5 before). Lighter forms stay unfloored: label
+      purity is not modelled (**for the PI**: a heavy SILAC partner's M0 now exposes 30 of 40
+      positions (K8, k = −8..−4) and 28 (R10, k = −10..−4) where its light partner exposes 35;
+      on the ¹³C spacing the reviewer had 35–37 against 40, and at 98–99 % purity most of those
+      forms lie below 10⁻⁶ of the apex; a stated minimum purity would floor them). Dimethyl-d4 ×2
+      now excludes nothing below M0 (its D-loss forms lie 23–34 ppm away); ¹⁸O(2) excludes k = −4.
+  33. **Plans are verified once, wherever made (M-1, L-4, L-7, M-2).** A plan is `verified` when
+      compiled, read whole under its digest, read and verified from given tables, taken or
+      pickled from a verified plan, or moved by `_with_where` (RT and MS1 bounds and assigned
+      scans: `with_ms1_brackets`); `replace` and the constructor make an unverified plan, whose
+      channel values are checked where it is made, and which `write` and `sweep` hold to its
+      queries' chemistry (`_verify`: the `from_tables` checks) or refuse, so a sweep in memory and
+      on disk take and refuse the same plans. A caller's part without a stamp (a fresh
+      `Channels`, or `replace(part, source=UNBOUND_SOURCE)`) is verified against the targets it
+      joins. A fragment isotope row above M0 carries no abundance (NaN). A fragment abundance
+      source gives shares only where its `describe()` names one of the share sources; one that
+      names none gives intensities (its plan was refused on read and by every worker).
+  34. **Identity and inputs (L-1, L-2, L-5, L-6, L-9, L-10, L-12).** The chemistry digest of a
+      plan covers only the registrations its sequences (id, name or alias, case ignored) and loss
+      ids can name, each with what its names resolve to here; a sweep hands its spawned workers
+      the caller's registrations (`custom_registrations`, `_init_worker`), so a worker neither
+      re-verifies a plan for an unused one nor fails on a used one. A recorded targets digest
+      binds given tables too. `own_positions_at` takes a level of the plan (whole, ≥ 1, not a
+      bool); `own_floor` is canonical (−0.0 is 0.0, a float32 1e-6 is 1e-6);
+      `reference_offsets` takes whole non-negative counts; refusals print plain numbers.
+
+  - **Costs (E1, E2; `cost.py` on the reviewer's plans, a 100,000- and a 400,000-query plan of
+    random tryptic peptides at 2+ and 3+, MS1 + MS2, three fragment isotopes; each ask a fresh
+    process, the plan read from disk; measured while other sessions' test suites ran, load 4–6, so
+    times are high by up to 2×).** Own positions are computed in bounded calls
+    (`OWN_CHANNELS`: 2¹⁶ fragment channels, 2¹⁴ MS1), pairs of (cell, isotope) only for physical
+    isotopes in reach of a shift, 2¹⁸ pairs at a time, narrow composition columns; kept as 5 bytes
+    a channel (a bit a shift), the reach one int16 pair an ion.
+
+    | Ask (MS2, 100k plan) | Channels | First ask | Cached | Peak added | 1b6a0ed (same machine) | 66ba85b (reviewer) |
+    |---|---|---|---|---|---|---|
+    | 2,000 queries | 375k | 0.93–1.02 s | 20–29 ms | +47–48 MiB | 0.32–0.44 s, +0 | 2.55 s |
+    | 5,000 | 923k | 2.1–3.4 s | 70–97 ms | +61–66 MiB | 0.89–2.1 s, +126–340 MiB | 5.7 s, +2.7 GB |
+    | 10,000 | 1.85M | 4.0–7.4 s | 124–214 ms | +85–101 MiB | | 11.5 s, +4.7 GB |
+    | 20,000 | 3.72M | 12.0 s | 332 ms | +207 MiB | 7.2–10.2 s, +4.3–4.4 GB | 43.7 s, +9.5 GB |
+
+    At 400,000 queries: 2,000 asked 1.47 s (+45 MiB), 20,000 13.5 s (+135 MiB). MS1: 2,000 queries
+    189 ms (+2 MiB), 20,000 1.31 s (+21 MiB). The peak no longer grows with the window group; the
+    time is 2.3–2.9× 1b6a0ed's at 2,000 queries (the review asked ≤ 2×), the difference being the
+    joint J (decision 31: P_F and P_C to the envelope's last isotope, 0.37 of 1.5 s profiled) and
+    the lighter forms; 1b6a0ed computed neither. E2 (every query asked in groups of 2,000, as an unscheduled
+    worker): at 100,000 queries the own cache 104 MiB and the reach 28 MiB (57 s); at 400,000, 396 and
+    108 MiB, 504 MiB in all (231 s), against 726 + 364 MiB before. The review's 284 MiB (1b6a0ed's
+    reach cache alone) is not reached: the own positions are a cache 1b6a0ed did not keep, and at 40
+    bits they are 5 bytes a channel of the 74.4M asked (the store's growth slack is 11 %).
+  - **L-1:** a worker's read of a 20,000-query plan (MS1 + MS2, three fragment isotopes) written
+    where an unused `CUSTOM:9` was registered: 2.6–3.3 s and no chemistry check, where 66ba85b's
+    read by a process that saw the registration took 2.7 s under the same load (the reviewer: 1.70
+    s seeing it, 8.00 s not, unloaded). A plan using a custom modification sweeps with 2 workers
+    (it failed in them before, at 1b6a0ed too).
+  - **Fails-before, by machine** (an archive of 66ba85b with this round's test files overlaid, junit
+    classification): of the 68 new items, 67 fail; the `_truncated_product` pin passes (a pin: it
+    kills the reversed-sum mutant). L-11's test fails with 66ba85b's own review-2 file (the overlay
+    carries the fix). Of 14 updated items, 10 fail; the 4 that pass are pins (`test_l1_a_…`, which
+    L-11 changed, m2[−8], and the brute-force counts by points ×2).
+  - **Mutants** (`/var/tmp/f13-fix3/mut/mutate.py`, 40 on this round's lines and the review's nine
+    survivors mapped onto them, each against seven test files with `-x`): 37 killed, the nine among
+    them. Three survive and are equivalent: the floor's cut of an ion's table (the engine drops a
+    pair below the floor whatever the table's extent), the width's clamp at 0 (the pair engine
+    allocates nothing by it; it only bounds `top`), and `near = True` for a lighter form's pair
+    (overwritten by `_lighter_near` on the next line; the same line's tolerance doubled is killed).
+  - **E3, the second review's accounting, corrected:** of the 51 items of
+    `test_massspec_fragment_envelope_claude_review2.py`, 47 fail on 1b6a0ed (45 of the 49 that are not
+    the floor test); `test_f1_…[plain]` became a pin with the floor (1b6a0ed already gives 1 of 35),
+    so F1 is held by `[m-1]` alone; on `dcf62e5` 9 updated items fail elsewhere, not 8 (h9's
+    scan-major case among them).
+  - **What PR A needs on merge-up (in addition to the above):** `shadows.own_positions(isotope,
+    bottom, top, mz, charge, settings, *, lowest, highest, m0, ion, ions, budget)` with
+    `shadows.OwnIons` (the floor from `settings.own_floor`, shares required where it is above 0);
+    `FragmentCompositions.fixed_isotopes` / `.fixed_counts` (`.fragment_lightest` is gone,
+    `.lightest` is computed); `precursor_compositions` returns `(natural, isotopes, fixed, ok)`;
+    `QueryPlan.verified`; `chemistry_data_digest(modified_sequences=None, loss_ids=None)`; its ladder
+    `feature_version` bumps again (S5 and S6 move shadow counts). No schema changes:
+    `SWEEP_SCHEMA_VERSION` 14 stands.
 
 
 ### 1.4 Point features
@@ -1650,6 +1759,12 @@ Answered 2026-12-24:
   losing candidates without an identity margin (§4, §3.5, §5.1).
 
 Still open:
+- **Own isotopes of a fragment (§1.3 decision 31, the third Claude review's S5):** follow what the
+  precursor's isolation sends (none above M0 under the monoisotopic isolation; the floor on the joint
+  J). Decided by the fix round; to confirm.
+- **Lighter forms of labelled ions (§1.3 decision 32, S6):** unfloored while label purity is not
+  modelled (a heavy SILAC partner exposes 28–30 of 40 positions where its light partner exposes 35),
+  or floored at a stated minimum purity.
 - **CLI.** Verbs (fit, score, propose, accept) with each part, or after protostar's SLURM use settles
   them? To be decided later; the library API is the deliverable until then.
 

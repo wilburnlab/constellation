@@ -325,13 +325,23 @@ def _own_shifts_of(plan) -> dict:
     q_of = ch.query_of()
     seqs = plan.targets.column("modified_sequence").to_pylist()
     names = {int(IonType.B): "b", int(IonType.Y): "y"}
+    # What each query's isolation lets its fragments carry (the third Claude
+    # review of §1.3, S5): its envelope's last isotope, the plan's and the
+    # oracle's.
+    env = plan.isolation_envelope
+    tops = {}
+    for q, seq in enumerate(seqs):
+        tops[q] = O.envelope_top(O.precursor_atoms(seq)[0])
+        assert bool(env.modelled[q]) and tops[q] == int(env.counts()[q]) - 1
     out = {}
     for c in range(ch.n):
         assert int(ch.loss[c]) == 0 and int(ch.isotope[c]) == 0
-        nat, heavy = O.fragment_atoms(seqs[q_of[c]], names[int(ch.ion_type[c])], int(ch.position[c]))
+        nat, heavy, comp = O.fragment_atoms(seqs[q_of[c]], names[int(ch.ion_type[c])], int(ch.position[c]),
+                                            complement=True)  # fmt: skip
         out[int(q_of[c]), float(ch.mz[c]), int(ch.fragment_charge[c])] = set(O.own_shifts(nat, heavy, float(ch.mz[c]), int(ch.fragment_charge[c]),
                                                                0, 0, 0, SHADOW_SHIFTS, MASS_CLUSTER_SPACING,
-                                                               on_spacing=False))  # fmt: skip
+                                                               on_spacing=False, envelope_top=tops[int(q_of[c])],
+                                                               complement=comp))  # fmt: skip
     assert len(out) == ch.n
     return out
 

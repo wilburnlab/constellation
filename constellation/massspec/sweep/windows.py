@@ -111,7 +111,7 @@ from __future__ import annotations
 import json
 import os
 import warnings
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
@@ -342,7 +342,9 @@ def with_ms1_brackets(plan, ledger):
         latest = np.fmax(prev_rt[la], next_rt[la])
         ms1_lo = np.where(has & ~np.isnan(earliest), np.fmin(have_lo, earliest), have_lo)
         ms1_hi = np.where(has & ~np.isnan(latest), np.fmax(have_hi, latest), have_hi)
-    return replace(plan, ms1_rt_lo=ms1_lo, ms1_rt_hi=ms1_hi)
+    # Where the queries are looked for, not their chemistry: the plan stays
+    # verified (``QueryPlan._with_where``).
+    return plan._with_where(ms1_rt_lo=ms1_lo, ms1_rt_hi=ms1_hi)
 
 
 # ── which points are counted ─────────────────────────────────────────
