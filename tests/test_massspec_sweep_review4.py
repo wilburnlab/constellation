@@ -1,7 +1,7 @@
 """Codex's fourth review of §1.5 (``docs/plans/sweep.md``, "Decisions after
 Codex's fourth review"): one test per finding, each from Codex's own probe
-(``/var/tmp/ladder-codex/r15d-*/probes``), each failing on 5f2948d. The
-examples are Codex's, on the third review's fixture: ``x`` is PEPTIDEK 2+
+(``/var/tmp/ladder-codex/r15d-*/probes``), each failing on 5f2948d but
+``l21[float64]``, a control (it passes before). The examples are Codex's, on the third review's fixture: ``x`` is PEPTIDEK 2+
 M0, the MS1 scans at 0 and 10 s identical, the MS2 scan between them at 5
 s, its window [x − 2, x + 8]."""
 
@@ -21,6 +21,7 @@ from unittest.mock import patch
 
 import numpy as np
 import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 
 import test_massspec_sweep_windows as w
@@ -287,9 +288,15 @@ def test_m23_a_curve_with_a_non_finite_knot_is_refused(tmp_path, shift):
     as acquiring everything and counting nothing (0 of 0, coverage 1,
     complete)."""
     b = w._bundle(tmp_path, _scans([_X, _X + 5.0], [25.0, 75.0]), "bad")
-    curve = replace(w._axis("bad", 0.0), table=pa.table({"level": pa.array([1], pa.int8()), "mz": [_X],
-                                                         "shift_th": [shift]}))  # fmt: skip
-    save_mz_axis(b, curve)
+    # Refused where the curve is made (the Claude review of §1.5), and so
+    # where a file holding one is read.
+    with pytest.raises(ValueError, match="non-finite"):
+        replace(w._axis("bad", 0.0), table=pa.table({"level": pa.array([1], pa.int8()), "mz": [_X],
+                                                     "shift_th": [shift]}))  # fmt: skip
+    path = save_mz_axis(b, replace(w._axis("bad", 0.0), table=pa.table({"level": pa.array([1], pa.int8()),
+                                                                         "mz": [_X], "shift_th": [0.0]})))  # fmt: skip
+    t = pq.read_table(path)
+    pq.write_table(t.set_column(t.schema.get_field_index("shift_th"), "shift_th", pa.array([shift])), path)
     with pytest.raises(ValueError, match="non-finite"):
         w.window_totals(b, mz_axis="bad", store=False)
     with pytest.raises(ValueError, match="non-finite"):
@@ -298,19 +305,23 @@ def test_m23_a_curve_with_a_non_finite_knot_is_refused(tmp_path, shift):
 
 def test_m24_a_precursor_major_sweep_reads_its_files_for_both_keys_at_once(tmp_path):
     """The run's identity and the layout's key were made from two reads of
-    the same files (3 + 3 cold). They are made from one, and the files are
-    read once more, after the sweep, to check them: twice per file in all,
-    the layout key never reading on its own."""
+    the same files (3 + 3 cold). They are made from one, the layout key
+    never reading on its own; and since the Claude review of §1.5 the peaks
+    are not read again after the sweep, which reads the layout and not them
+    (what it read is checked by its files' stat, ``test_review5``): once
+    per file in all (twice before, 2 × 3 = 6, which held on 5f2948d too)."""
     import constellation.massspec.precursor_major as pm
 
     (b,) = _runs(tmp_path, 25, prefix="double")
     files = len(peak_paths(b)) + 1
+    plan = w.with_ms1_brackets(_PLAN, b)
+    totals = w.window_totals(b, store=False)
     with patch.object(pm, "_content_digest", wraps=pm._content_digest) as read, \
             patch.object(pm, "layout_key", wraps=pm.layout_key) as key:  # fmt: skip
-        sweep(b, _PLAN, SweepSettings(w._TOL), layout="precursor_major")
+        sweep(b, plan, SweepSettings(w._TOL), reducers=[w._Purity(totals)], layout="precursor_major")
     assert key.call_count >= 1
     assert all(call.kwargs.get("digests") is not None for call in key.call_args_list)
-    assert read.call_count == 2 * files
+    assert read.call_count == files
 
 
 # ── Low ───────────────────────────────────────────────────────────────

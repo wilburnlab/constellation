@@ -114,11 +114,12 @@ def _ledger(bundle: Path, layout: PrecursorMajor, window: tuple[int, int] | None
             axis=None) -> Ledger:  # fmt: skip
     """The scan-major sweep's ledger: every scan, with the points of those
     the sweep reads (all levels, in the range when there is one), of the run
-    ``source`` (as the sweep's parent hashed it; hashed here when not
-    given), its acquired ranges on ``axis``."""
-    from constellation.massspec.sweep.engine import _HASH, _scan_metadata
+    ``source`` (as the sweep's parent read it; None where no reducer joins
+    by run, ``engine.joins_by_run``, and nothing is read for it), its
+    acquired ranges on ``axis``."""
+    from constellation.massspec.sweep.engine import _scan_metadata
 
-    ledger = _scan_metadata(bundle, window, source=_HASH if source is None else source, axis=axis)
+    ledger = _scan_metadata(bundle, window, source=source, axis=axis)
     counts = layout.scans()
     scan = counts.column("scan").to_numpy().astype(np.int64)
     n = counts.column("n_points").to_numpy().astype(np.int64)

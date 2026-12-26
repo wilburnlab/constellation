@@ -1296,6 +1296,17 @@ otherwise.
   there, `with_ms1_brackets`) changes a purity g for those pairs. Evidence written before it carries
   version 2 under the same parameters key, so the version is bumped and the two are never reduced
   together (boundaries 10). Version 2 was never released.
+- **D47. The ladder's reducers join by run when they need the run** (on merging §1.5's Claude-review
+  fixes, 8073855).
+  - Since then a sweep reads the run's identity only for a reducer with a true `joins_by_run`.
+  - Both ladder reducers say so when they carry window totals, or when they look a fitted offset up by
+    run (`LadderContext.needs_run`: production, no `mu_run`, parameters with `run_offsets`).
+  - Without that, the merge read a fitted offset as none, giving mu_source "none" and E at offset 0.
+  - Scoring that needs the run and has none is now refused in `_ladder_cells` and in `score_ladder`.
+  - A score that needs neither records `"run": null`. The acquisition id names it.
+  - Feature version 3 (D46) also covers §1.5's two purity changes from that review: the query's own
+    signal counted by observed m/z (S1), and brackets chosen among the MS1 scans that acquired the
+    window (S3). Version 3 has not been released, so it is not bumped again.
 - **Smaller:** the scorer docstring no longer allows `all` at MS1. The second re-review's test module
   states which of its tests pass before (execution L4). The D40 test runs over both reducers (execution
   L2). The roll-up's refusals of an empty role and feature version 0 have tests (execution L3). The

@@ -369,6 +369,14 @@ class LadderScorer:
     zero_fills: ClassVar[bool] = True
     _key: str = field(default="", init=False, repr=False, compare=False)
 
+    @property
+    def joins_by_run(self) -> bool:
+        """The sweep reads the run's identity (``sweep.engine.joins_by_run``)
+        when a batch is joined to the run's window totals by scan number, or
+        when the run's offset is looked up in the parameters by the run
+        (``LadderContext.needs_run``)."""
+        return self.totals is not None or self.context.needs_run
+
     def __post_init__(self) -> None:
         from dataclasses import replace as _replace
 
@@ -432,6 +440,14 @@ class LadderIonReducer:
     gated: ClassVar[bool] = False
     zero_fills: ClassVar[bool] = True
     _key: str = field(default="", init=False, repr=False, compare=False)
+
+    @property
+    def joins_by_run(self) -> bool:
+        """The sweep reads the run's identity (``sweep.engine.joins_by_run``)
+        when a batch is joined to the run's window totals by scan number, or
+        when the run's offset is looked up in the parameters by the run
+        (``LadderContext.needs_run``)."""
+        return self.totals is not None or self.context.needs_run
 
     def __post_init__(self) -> None:
         from dataclasses import replace as _replace
@@ -717,6 +733,8 @@ def score_ladder(
     else:
         mu, source = ctx.mu_run, ctx.mu_source
         if mu is None:
+            if ctx.needs_run and scans.source is None:
+                raise ValueError("the sweep read no run identity for the parameters' fitted offsets")
             mu = ctx.parameters.offset(scans.source, analyzer)
             source = "fitted" if mu is not None else "none"
         applied = {"mu_run": 0.0 if mu is None else float(mu) + 0.0, "mu_source": source}

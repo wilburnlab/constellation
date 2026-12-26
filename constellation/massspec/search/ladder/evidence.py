@@ -224,6 +224,17 @@ class LadderContext:
     def g(self) -> str:
         return self.parameters.g if self.parameters is not None else str(self.supply)
 
+    @property
+    def needs_run(self) -> bool:
+        """Whether scoring looks the run's offset up in the parameters
+        (``ParameterSet.run_offsets``, keyed by the run's identity): a
+        production context given no ``mu_run`` whose parameters hold fitted
+        offsets. A sweep then reads the run's identity
+        (``sweep.engine.joins_by_run``), and scoring without it is refused
+        rather than read as no offset."""
+        return (self.configuration != "parity" and self.mu_run is None and self.parameters is not None
+                and bool(self.parameters.run_offsets))  # fmt: skip
+
     def describe(self) -> dict:
         """Everything but the parameters and the offset function, as plain
         data (the parameters by their key; the offset function by its
@@ -581,6 +592,9 @@ def _ladder_cells(batch, ctx: LadderContext, *, co_isolation=None, queries: np.n
     else:
         mu, mu_source = ctx.mu_run, ctx.mu_source
         if mu is None:
+            if ctx.needs_run and scans.source is None:
+                raise ValueError("these parameters hold fitted offsets by run, but the sweep read no run identity: "
+                                 "the reducer must join by run (sweep.engine.joins_by_run)")  # fmt: skip
             mu = None if ctx.parameters is None else ctx.parameters.offset(scans.source, analyzer)
             mu_source = "fitted" if mu is not None else "none"
         mu_pair = np.full(n_pairs, 0.0 if mu is None else float(mu))

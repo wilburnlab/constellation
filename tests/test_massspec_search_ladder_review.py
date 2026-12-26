@@ -641,3 +641,35 @@ def test_pinned_replay_cases_at_the_edges():
     want = np.array([llr[0] + llr[1], llr[2], llr[3]]) / np.log(10)
     np.testing.assert_allclose(got, want, rtol=0, atol=1e-12)
     assert llr[0] > np.log1p(-0.98)  # |e| = W is a match, not a miss
+
+
+
+def test_a_reducer_joins_by_run_exactly_when_it_needs_the_run(run):
+    """After §1.5's Claude review a sweep reads the run's identity only for a
+    reducer that joins by run (``sweep.engine.joins_by_run``). The ladder's
+    reducers look a fitted offset up by the run, so they must say so; on
+    the merge they did not, and a fitted offset was read as none."""
+    from constellation.massspec.search.ladder import LadderIonReducer
+    from constellation.massspec.sweep import ChannelSettings, compile_queries
+    from constellation.massspec.sweep.engine import joins_by_run, run_identity, sweep
+
+    bundle, scans, pmz = run
+    p = _random_params(np.random.default_rng(9))
+    plain, fitted = _ps(p), _ps(p, run_offsets={run_identity(bundle): {"FTMS": 2.0}})
+    for cls in (LadderScorer, LadderIonReducer):
+        assert not joins_by_run(cls(LadderContext(parameters=plain)))
+        assert joins_by_run(cls(LadderContext(parameters=fitted)))
+        assert not joins_by_run(cls(LadderContext(parameters=fitted, mu_run=0.0, mu_source="given")))
+    result = _sc(bundle, _targets(pmz).slice(0, 1), fitted)
+    record = json.loads(result.metadata[E][b"x.massspec.ladder"])
+    assert record["offset"] == {"mu_run": 2.0, "mu_source": "fitted"}
+    assert record["run"] == run_identity(bundle)
+
+    # A reducer that needs the run but is swept without its identity is
+    # refused, never scored as if no offset had been fitted.
+    class _Blind(LadderScorer):
+        joins_by_run = False
+
+    plan = compile_queries(_targets(pmz).slice(0, 1), levels=[2], channels=ChannelSettings.for_ladder())
+    with pytest.raises(ValueError, match="run identity"):
+        sweep(bundle, plan, ladder_sweep_settings(), reducers=[_Blind(LadderContext(parameters=fitted))])
