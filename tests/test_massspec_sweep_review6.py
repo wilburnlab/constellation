@@ -163,24 +163,28 @@ def _edges_on_the_window() -> list[dict]:
 
 
 @pytest.mark.parametrize("layout", _LAYOUTS)
-def test_m1_a_curve_that_breaks_a_tie_moves_no_bracket(tmp_path, layout):
+def test_m1_brackets_chosen_on_a_curve_are_reached_on_that_curve(tmp_path, layout):
     """The totals chose brackets on the curve's ranges and the widening on
     the stored ones: a 0.004 Th curve took the totals' next bracket a cycle
     away (t = 11, outside the plan's MS1 interval [1, 10]), and the share
-    was null where 06326b7 gave 1. Coverages within ``COVERAGE_TIE`` of the
-    largest are a tie, broken by time, so the bracket is the stored one's;
-    a plan widened on the stored ranges, on the curve or with the totals
-    reaches it."""
+    was null where 06326b7 gave 1. One choice on one axis: a plan widened
+    with the totals, or on their curve, reaches their brackets, and one
+    widened on the stored ranges says ``not_swept``. Since the third Claude
+    review of §1.5 the curve's sliver (0.9998 against 1.0) is no tie, as
+    any sliver: the next bracket is the scan at t = 11, which acquired the
+    whole window (until then coverages within ``COVERAGE_TIE`` = 10⁻³ of
+    the largest were a tie, and the bracket the scan at t = 10)."""
     b = w._bundle(tmp_path, _edges_on_the_window(), "tie")
     save_mz_axis(b, w._axis("s", 0.004))
     plan = w._plan({0: dict(rt_start=4.0, rt_end=6.0), 1: dict(rt_start=4.0, rt_end=6.0)})
     totals = windows.window_totals(b, mz_axis="s", store=False)
     row = totals.table.to_pylist()[0]
-    assert (row["prev_scan"], row["next_scan"]) == (2, 4), row
-    for widened in (windows.with_ms1_brackets(plan, b), windows.with_ms1_brackets(plan, b, mz_axis="s"),
-                    windows.with_ms1_brackets(plan, totals)):  # fmt: skip
+    assert (row["prev_scan"], row["next_scan"]) == (2, 5), row
+    for widened in (windows.with_ms1_brackets(plan, b, mz_axis="s"), windows.with_ms1_brackets(plan, totals)):
         r = _rows(b, widened, totals, layout=layout, mz_axis="s")[(0, 3)]
-        assert (r["prev_scan"], r["next_scan"], r["status"], r["purity"]) == (2, 4, "both", 1.0), r
+        assert (r["prev_scan"], r["next_scan"], r["status"], r["purity"]) == (2, 5, "both", 1.0), r
+    r = _rows(b, windows.with_ms1_brackets(plan, b), totals, layout=layout, mz_axis="s")[(0, 3)]
+    assert (r["next_scan"], r["status"], r["purity"]) == (5, "not_swept", None), r
 
 
 def test_f3_a_plan_widened_with_its_totals_reaches_their_brackets(tmp_path):
@@ -319,14 +323,16 @@ def test_f2_a_cycle_whose_ranges_never_repeat_is_bounded():
 
 
 def test_s3_a_tie_goes_to_the_nearer_scan_and_a_near_tie_too():
-    """The tie rule (the nearer in time) had no test, and a coverage below
-    the largest by less than ``COVERAGE_TIE`` (0.9995 against 1.0) took the
-    farther scan. The exact tie pins a rule already on 8073855."""
+    """The tie rule (the nearer in time) had no test. The exact tie pins a
+    rule already on 8073855. Since the third pass a near tie (0.9995
+    against 1.0) is no tie: the farther scan, which acquired the sliver
+    the nearer lacks (it took the nearer under the fixed tie of 1e-3 of the
+    second pass)."""
     scan = np.arange(1, 8)
     level = np.array([1, 1, 2, 1, 1, 1, 1])
     rt = np.arange(7, dtype=float)
     ranges = np.array([0, 1, 0, 0, 1, 0, 1])
-    for far, near, want_prev, want_next in ((1.0, 1.0, 2, 4), (1.0, 0.9995, 2, 4), (1.0, 0.99, 1, 5)):
+    for far, near, want_prev, want_next in ((1.0, 1.0, 2, 4), (1.0, 0.9995, 1, 5), (1.0, 0.99, 1, 5)):
         cov = {1: far, 2: near, 4: near, 5: far}
         _, prev, nxt = windows.ms1_brackets(scan, level, rt, range_id=ranges,
                                             coverage=lambda m, s: np.array([cov[int(scan[i])] for i in m]))  # fmt: skip
@@ -499,22 +505,21 @@ def test_l3_totals_summed_across_a_replaced_part_are_refused(tmp_path, monkeypat
 def test_l5_digests_no_longer_current_are_refused(tmp_path):
     """``check_digests`` checked the digests' paths only: a bundle's own
     digests, read before its peaks were replaced, judged its stale layout
-    current. Digests come with the stat they were read under, and a stat
-    that changed since is refused; digests without it are refused."""
+    current. Digests come with the stat they were read under (since the
+    third pass, sealed with it in one ``BundleRead``), and a stat that
+    changed since is refused."""
     a = _a(tmp_path)
     b = _a(tmp_path, 22.0, "B")
-    old, stamp = pm.read_bundle(a)
+    old = pm.read_bundle(a)
     for x, y in zip(peak_paths(a), peak_paths(b), strict=True):
         shutil.copyfile(y, x)
     assert pm.find_precursor_major(a) is None
-    with pytest.raises(ValueError, match="stat they were read under"):
-        pm.find_precursor_major(a, digests=old)
     with pytest.raises(ValueError, match="changed since"):
-        pm.find_precursor_major(a, digests=old, stamp=stamp)
+        pm.find_precursor_major(a, read=old)
     with pytest.raises(ValueError, match="changed since"):
-        run_identity(a, digests=old, stamp=stamp)
-    fresh, now = pm.read_bundle(a)
-    assert pm.layout_key(a, digests=fresh, stamp=now) == pm.layout_key(a)
+        run_identity(a, read=old)
+    fresh = pm.read_bundle(a)
+    assert pm.layout_key(a, read=fresh) == pm.layout_key(a)
 
 
 def test_l6_a_layout_built_while_its_peaks_changed_is_not_made_current(tmp_path, monkeypatch):

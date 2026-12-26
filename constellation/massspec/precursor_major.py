@@ -54,7 +54,7 @@ import json
 import os
 from collections.abc import Iterable
 from concurrent.futures import ProcessPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from multiprocessing import get_context
 from pathlib import Path
 from typing import Any
@@ -75,13 +75,13 @@ __all__ = [
     "MAX_GROUP_ROWS",
     "MIN_GROUP_ROWS",
     "PRECURSOR_MAJOR_DIR",
+    "BundleRead",
     "PrecursorMajor",
     "PrecursorMajorWriter",
     "build_precursor_major",
     "bundle_files",
     "check_digests",
     "finish_precursor_major",
-    "file_digests",
     "find_precursor_major",
     "layout_key",
     "layout_stamp",
@@ -346,28 +346,54 @@ def bundle_files(bundle: Path | str) -> list[Path]:
     return [*peak_paths(bundle), bundle / "scan_metadata.parquet"]
 
 
-def read_bundle(bundle: Path | str) -> tuple[list[tuple[Path, str]], tuple]:
+#: A secret of this process that seals what :func:`read_bundle` read, so a
+#: check takes digests only with the stat they were read under.
+_SEAL = os.urandom(16)
+
+
+def _seal_of(bundle: str, digests: tuple, stamp: tuple) -> str:
+    import xxhash
+
+    described = json.dumps([bundle, [[str(f), d] for f, d in digests], [list(s) for s in stamp]])
+    return xxhash.xxh3_128_hexdigest(_SEAL + described.encode())
+
+
+@dataclass(frozen=True, eq=False)
+class BundleRead:
+    """What :func:`read_bundle` read of a bundle's run: each of
+    :func:`bundle_files`' content digest and the stat they were read under,
+    bound together. Opaque: made by :func:`read_bundle` alone (sealed with a
+    secret of this process), and taken by every check where digests are
+    (``check_digests``, ``layout_key``, ``find_precursor_major``,
+    ``sweep.engine.run_identity``), so stale digests cannot travel with a
+    stat taken later (the Claude review of §1.5, its third pass: a bundle's
+    old digests with a stamp taken now judged its stale layout current and
+    named the old run). It is checked in the process that read it, never
+    sent to another."""
+
+    bundle: str
+    digests: tuple[tuple[Path, str], ...]
+    stamp: tuple
+    _seal: str = field(repr=False)
+
+    def __reduce__(self):
+        raise TypeError("a bundle's read is checked in the process that read it: send what is made from it")
+
+
+def read_bundle(bundle: Path | str) -> BundleRead:
     """Each of :func:`bundle_files`' content digest (:func:`content_digest`),
-    and their stat (:func:`stat_stamp`) as they were read. Every file's stat
-    is taken before and after the whole is read, and a file that changed
-    meanwhile (its size, its times, or the file itself replaced) is refused:
-    the digests would be of no one state of the bundle."""
+    with their stat (:func:`stat_stamp`) as they were read, sealed together
+    (:class:`BundleRead`). Every file's stat is taken before and after the
+    whole is read, and a file that changed meanwhile (its size, its times,
+    or the file itself replaced) is refused: the digests would be of no one
+    state of the bundle."""
     files = bundle_files(bundle)
     before = _stat_stamp(files)
-    out = [(f, _content_digest(f)) for f in files]
+    out = tuple((f, _content_digest(f)) for f in files)
     if stat_stamp(bundle) != before:
         raise ValueError(f"{bundle}: its peak parts or scan metadata changed while they were read")
-    return out, before
-
-
-def file_digests(bundle: Path | str) -> list[tuple[Path, str]]:
-    """Each peak part's and the scan metadata's content digest
-    (:func:`read_bundle`), in that order: what a bundle's run identity
-    (``sweep.engine.run_identity``) and its precursor-major layout key
-    (:func:`layout_key`) are both made from, so one operation reads the
-    files once for both (until Codex's fourth review of §1.5 a sweep read
-    them once for each)."""
-    return read_bundle(bundle)[0]
+    where = os.path.abspath(bundle)
+    return BundleRead(where, out, before, _seal_of(where, out, before))
 
 
 def stat_stamp(bundle: Path | str) -> tuple:
@@ -398,55 +424,54 @@ def _stat_stamp(files) -> tuple:
     return tuple(out)
 
 
-def check_digests(bundle: Path | str, digests: list[tuple[Path, str]], stamp: tuple | None = None) -> None:
-    """Refuse ``digests`` that are not of ``bundle``'s own files, each in its
-    place (:func:`bundle_files`): another bundle's, or a list cut short. The
-    layout key took any list ending in a file named ``scan_metadata.parquet``
-    (the Claude review of §1.5: another copy's digests judged a stale layout
-    current), where the run identity refused another bundle's paths. And
-    refuse digests that are no longer current: ``stamp`` is the stat they
-    were read under (:func:`read_bundle`'s), and a file replaced or
-    rewritten since changes it (the Claude review of §1.5, its second pass:
-    a bundle's own digests, read before its peaks were replaced, judged its
-    stale layout current). Digests given without their stamp are refused:
-    nothing could say they are current."""
+def check_digests(bundle: Path | str, read: BundleRead) -> None:
+    """Refuse ``read`` (:func:`read_bundle`'s) unless it is of ``bundle``'s
+    own files, each in its place (:func:`bundle_files`), as they are now.
+    Another bundle's digests, or a list cut short: the layout key took any
+    list ending in a file named ``scan_metadata.parquet`` (the Claude review
+    of §1.5: another copy's digests judged a stale layout current), where
+    the run identity refused another bundle's paths. Digests no longer
+    current: a file replaced or rewritten since changes the stat they were
+    read under (its second pass: a bundle's own digests, read before its
+    peaks were replaced, judged its stale layout current). And anything not
+    made by :func:`read_bundle` in this process: digests and a stat given
+    apart could pair stale digests with a stat taken now (its third pass)."""
+    if not isinstance(read, BundleRead) or read._seal != _seal_of(read.bundle, read.digests, read.stamp):
+        raise ValueError(f"{bundle}: a bundle's files are given as read_bundle read them (its BundleRead, "
+                         f"made in this process), not as digests and a stat put together")  # fmt: skip
     own = [os.path.abspath(f) for f in bundle_files(bundle)]
-    given = [os.path.abspath(f) for f, _ in digests]
-    if given != own:
+    given = [os.path.abspath(f) for f, _ in read.digests]
+    if read.bundle != os.path.abspath(bundle) or given != own:
         raise ValueError(f"{bundle}: the file digests given are not of its own peak parts and scan metadata")
-    if stamp is None:
-        raise ValueError(f"{bundle}: file digests are given with the stat they were read under (read_bundle's "
-                         f"stamp), or nothing says they are still the files'")  # fmt: skip
-    if stat_stamp(bundle) != stamp:
+    if stat_stamp(bundle) != read.stamp:
         raise ValueError(f"{bundle}: its peak parts or scan metadata changed since the file digests given were "
                          f"read: read them again")  # fmt: skip
 
 
-def layout_key(bundle: Path | str, *, digests: list[tuple[Path, str]] | None = None,
-               stamp: tuple | None = None) -> str:  # fmt: skip
+def layout_key(bundle: Path | str, *, read: BundleRead | None = None) -> str:
     """The stage key of a bundle's precursor-major layout: the layout
     version and a digest of every byte of each peak part and of the scan
     metadata. Until 2026-11-09 each file's size and Parquet footer stood in
     for its bytes, and two intensities swapped inside a page kept both, so
     an obsolete layout passed as current (review by Codex). About a second
     for 2 GB of peaks, paid once by a sweep's parent and once by a build.
-    ``digests`` and ``stamp`` (:func:`read_bundle`'s) must be the bundle's
-    own and current (:func:`check_digests`), read already."""
+    ``read`` (:func:`read_bundle`'s) must be the bundle's own and current
+    (:func:`check_digests`), read already."""
     bundle = Path(bundle)
-    if digests is None:
-        digests, stamp = read_bundle(bundle)
-    check_digests(bundle, digests, stamp)
-    parts = [[f.name, d] for f, d in digests[:-1]]
-    return stages.stage_key(layout=LAYOUT_VERSION, peaks=parts, scan_metadata=digests[-1][1])
+    if read is None:
+        read = read_bundle(bundle)
+    check_digests(bundle, read)
+    parts = [[f.name, d] for f, d in read.digests[:-1]]
+    return stages.stage_key(layout=LAYOUT_VERSION, peaks=parts, scan_metadata=read.digests[-1][1])
 
 
 def finish_precursor_major(bundle: Path | str, counts: Iterable[pa.Table], *, key: str | None = None,
-                           stamp: tuple | None = None) -> Path:  # fmt: skip
+                           read: BundleRead | None = None) -> Path:  # fmt: skip
     """Write ``scans.parquet`` (from the parts' point counts), the manifest
     and ``_SUCCESS``, after every part is written and the scan metadata is.
     Refuses a layout whose rows are not the peak list's. ``key``: the
     layout's key taken from the peaks before they were read (:func:`layout_key`),
-    with the stat they were read under (``stamp``); the files' stat is
+    with what it was taken from (``read``, :func:`read_bundle`'s); the files' stat is
     compared with it here and a change refused, so the layout is never
     stamped current for peaks it was not made from (the Claude review of
     §1.5, its second pass: the key was taken from the peaks as they were
@@ -472,7 +497,7 @@ def finish_precursor_major(bundle: Path | str, counts: Iterable[pa.Table], *, ke
         )
     if key is None:
         key = layout_key(bundle)
-    elif stamp is None or stat_stamp(bundle) != stamp:
+    elif read is None or stat_stamp(bundle) != read.stamp:
         raise ValueError(f"{bundle}: its peak parts or scan metadata changed while its precursor-major layout was "
                          f"built from them: build it again on a bundle no one is writing")  # fmt: skip
     pq.write_table(scans, root / SCANS_FILENAME, compression="zstd")
@@ -527,23 +552,22 @@ class PrecursorMajor:
         return pq.read_table(self.root / SCANS_FILENAME)
 
 
-def find_precursor_major(bundle: Path | str, *, digests: list[tuple[Path, str]] | None = None,
-                         stamp: tuple | None = None) -> PrecursorMajor | None:  # fmt: skip
+def find_precursor_major(bundle: Path | str, *, read: BundleRead | None = None) -> PrecursorMajor | None:
     """The bundle's precursor-major layout if it is finished and still the
-    peak list's (its key holds); None otherwise. ``digests`` and ``stamp``:
-    the bundle's files read already, and their stat (:func:`read_bundle`)."""
+    peak list's (its key holds); None otherwise. ``read``: the bundle's
+    files read already (:func:`read_bundle`)."""
     bundle = Path(bundle)
     root = bundle / PRECURSOR_MAJOR_DIR
     if not (root / MANIFEST_FILENAME).exists():
         return None
-    if digests is not None:
+    if read is not None:
         # Refused, not taken for a missing layout: digests of another bundle
         # are the caller's mistake (another copy's judged a stale layout
         # current), as are digests no longer current (its own, read before
         # its peaks changed).
-        check_digests(bundle, digests, stamp)
+        check_digests(bundle, read)
     try:
-        key = layout_key(bundle, digests=digests, stamp=stamp)
+        key = layout_key(bundle, read=read)
     except (OSError, ValueError):
         return None
     if not stages.is_done(root, key):
@@ -591,8 +615,8 @@ def build_precursor_major(bundle: Path | str, *, workers: int = 1, force: bool =
         shutil.rmtree(root)
     root.mkdir(parents=True)
     # The key of the peaks about to be read, taken first (finish_precursor_major).
-    digests, stamp = read_bundle(bundle)
-    key = layout_key(bundle, digests=digests, stamp=stamp)
+    read = read_bundle(bundle)
+    key = layout_key(bundle, read=read)
     parts = peak_paths(bundle)
     indices = [_part_index(p, i) for i, p in enumerate(parts)]
     jobs = [(str(p), str(root), k) for p, k in zip(parts, indices, strict=True)]
@@ -605,7 +629,7 @@ def build_precursor_major(bundle: Path | str, *, workers: int = 1, force: bool =
     meta = pq.read_table(bundle / "scan_metadata.parquet", columns=["scan", "level"])
     every = pa.table({"scan": meta.column("scan").cast(pa.int32()), "level": meta.column("level").cast(pa.int8()),
                       "n_points": pa.array(np.zeros(meta.num_rows, np.int32))})  # fmt: skip
-    return finish_precursor_major(bundle, [every, *counts], key=key, stamp=stamp)
+    return finish_precursor_major(bundle, [every, *counts], key=key, read=read)
 
 
 def _part_index(path: Path, i: int) -> int:

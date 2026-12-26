@@ -1562,6 +1562,101 @@ Taken by the fork that fixed the review, for the PI:
   `with_ms1_brackets(plan, totals | bundle | ledger, mz_axis=)`, `stamp=` beside every `digests=`,
   `finish_precursor_major(key=, stamp=)`, `mz_axis.STEEPEST_SHIFT`.
 
+### The third Claude review of §1.5 (2026-12-26)
+
+Two Claude reviewers read 8073855..0137b9b: boundaries (two low, two nits, `s15c-boundaries.md`) and
+science with execution (one low to medium, three low, `s15c-science-exec.md`; reports under
+`/var/tmp/ladder-review/claude/`, probes under `/var/tmp/claude-review/s15c-*/probes/`). Every finding is
+fixed or decided below, with tests in `tests/test_massspec_sweep_review7.py`. Of its 29 tests, 22 fail
+on 0137b9b (the file run on a worktree of it, `/var/tmp/s15-fix3/fails_before.log`): 14 on an
+assertion, 5 on a refusal not made or made as another error, 3 on an API this round adds
+(`CANDIDATE_BUDGET`, `BundleRead`, `mz_axis_refused`). The 7 that pass there are S3's
+forward cap and six of S4's: each kills a mutant of the review's that no test killed, so they pin
+rules already there (two more of S4's, the reach's lower side and its per-channel tolerances, fail on
+0137b9b only on the status, null there). A mutation check of the changed lines
+(`/var/tmp/s15-fix3/mut/mutate.py`, 29 mutants, at least one per fix, against this file, reviews 6, 5
+and 4, the windows, m/z axis and both precursor-major test files) killed all 29, three of them only
+after tests were added for brackets of two analyzers and an intensity unmeasured in one bracket alone.
+Two tests of earlier passes changed: `test_m1_…` (S2, below) and the windows test of brackets of
+positive weight, whose unknown share now says `isotope_not_acquired`.
+
+| # | Finding | Fix | Before → after | Test |
+|---|---|---|---|---|
+| S1 | Whether an isotope beyond the window is needed for `complete` was judged by the match tolerance: at an ion trap's 0.35 Da a lone peptide's M+3 0.2 Th above the window made an exact share unknown, and on RF30's windows with M0–M2 channels a third of the complete shares (633 of 1,880) were lost | Judged by how far the brackets' analyzer can put a point from its ion (`OBSERVATION_ERROR`), never wider than the match tolerance (the review round's decision, below) | null → 1 | `test_s1_…` (three, eight cases) |
+| S2 | A fixed tie of 10⁻³ of the window took the nearer of two brackets though it lacked an 8 mTh sliver holding the query's M0: the share null, with no status | A tie is floating-point noise (`COVERAGE_SLACK` = 10⁻¹²), curve or not, so a scan lacking any of the window another candidate acquired is never the bracket; every unknown share says why | null → 1; a bare null → a reason | `test_s2_…` (three); `test_m1_…` of the second pass changed (below) |
+| S3 | Every candidate of the cycle search judged at once: 127 M coverages and 4.2 GB at a million MS2 scans whose MS1 ranges never repeat; the forward cap untested | Candidates judged `CANDIDATE_BUDGET` = 2²² at a time, whole MS2 scans to a chunk, the same brackets for any budget; a test of the forward cap | — | `test_s3_…` (two) |
+| S4 | Ten mutants of the review's survived: `_range_ids` without gaps (a BoxCar run's shares all `not_acquired`), no forward cap, the reach's width (half the tolerance, MS2's), its lower side, per-channel tolerances in it, `not_swept` on the next side and its precedence against `not_acquired`, bracketless totals rows, falling curves refused | A test for each | — | `test_s4_…` (eight), `test_s3_the_forward_…` |
+| B1 | A precursor-major sweep reads its points from the layout's parts, checked by stat only: a part rewritten in place through a memory mapping (stat kept) gave a run-joining result run B's point under run A's identity (predates the round; scan-major refuses it by content) | Decided, not changed: the measured cost is over the bar (below) | — | — |
+| B2 | `summarize_bundle` raised on a bundle holding a stored curve that `MzAxis` now refuses (a repeated knot, from an older build) | The curve is reported as refused, with why (`mz_axis_refused`, and a line of `format_bundle_summary`), and the bundle described | raised → described | `test_b2_…` (two) |
+| N1 | The stamp was not bound to its digests: a bundle's old digests with a stat taken after its peaks were replaced judged its stale layout current and named the old run | `read_bundle` returns one sealed `BundleRead` (digests, stat and the bundle's path, sealed with a secret of the process); every check takes only that (`read=` on `check_digests`, `layout_key`, `find_precursor_major`, `finish_precursor_major`, `run_identity`, `verify_run`, `sweep_precursor_major`); it does not pickle | accepted → refused | `test_n1_…` |
+| N2 | `ms1_brackets(range_id=)` took any array: fractional or NaN ids were cut to equal integers, and an array of another length was read in part | An integer (or bool) array of the scans' length, else `ValueError` | read → refused | `test_n2_…` (four) |
+
+### Decisions after the third Claude review of §1.5 (2026-12-26)
+
+- **S1, decided by the session leading the review round (not the fork that fixed it), for the PI
+  to confirm.** Whether an isotope reaches into the isolation window is judged at its
+  predicted m/z, widened only by the axis's expected error, never by the match tolerance (which is how
+  far a search looks, not how far a point lies). The m/z curve records no residual of a point (its
+  `se_th` is the error of a knot's shift), so the width is a stated constant of the brackets' analyzer
+  (the larger of the two brackets'), about three standard deviations of a centroid's scatter about
+  its ion on a right axis: `OBSERVATION_ERROR` = ion trap (`ITMS`) 0.1 Th, Orbitrap (`FTMS`) 5 ppm, TOF
+  (`TOFMS`) 10 ppm, any other or unrecorded analyzer (an imported `.dia`, quadrupoles) 0.1 Th
+  (`UNKNOWN_OBSERVATION_ERROR`), and never wider than the match tolerance. F4's intent is kept: an
+  isotope inside the window, or within that width of it, with no channel makes the share unknown
+  (`no_channel`). Measured with the review's prevalence probe (`complete_prevalence.py`: 9,575
+  synthetic tryptic peptides, 11,592 precursors, ε = 10⁻³; complete shares among the eligible pairs;
+  this pass's column at the ion trap's 0.1 Th):
+
+  | Windows | MS1 tolerance, channels | 8073855 | 0137b9b | This pass |
+  |---|---|---:|---:|---:|
+  | RF30's 100 | 0.35 Da, M0–M2 | 1,880 (12.6 %) | 1,247 (8.4 %) | 1,820 (12.2 %) |
+  | RF30's 100 | 0.35 Da, M0–M7 | 14,745 (98.9 %) | 14,738 | 14,744 |
+  | RF30's 100 | 10 or 20 ppm, M0–M2 or M0–M7 | 1,880 / 14,745 | the same | the same |
+  | Round edges (400 + 8k Th) | 0.35 Da, M0–M2 | 1,894 (12.7 %) | 1,466 | 1,838 |
+  | Round edges | 20 ppm, M0–M2 | 1,894 | 1,879 | 1,879 |
+
+  The 60 pairs on RF30's windows (56 on the round edges) still lost against 8073855 have an isotope within
+  0.1 Th of a bound, which is what the rule is for. **For the PI:** the constants are stated, not
+  measured; an uncorrected axis can read further off than them (RF30's MS1 reads about 0.15 Th low),
+  and an isotope that far beyond the window and observed inside it is then counted as the rest's, the
+  share low by its part. A measured residual per point, if `mz_axis` comes to record one, is the
+  natural replacement.
+- **S2, the tie: a third rule, simpler than the two offered (for the PI).** The review offered a tie
+  only where a curve moved the ranges, sized in Th to its shift, or a fall-back among tied candidates
+  to one that acquired the query's isotopes. The first was built and failed the second pass's
+  `test_f3_…`: there the sliver the nearer scan lacks is exactly the curve's shift (a −0.01 Th curve
+  moving its range edge above M0), so a tie sized to the shift took the scan without M0 and the share
+  was null. The second makes a bracket depend on the query, where the totals hold one choice per MS2
+  scan that every query and the widening share (M1, F3). So a tie is floating-point noise only
+  (10⁻¹²), curve or not: a scan that lacks any of the window another candidate of its cycle acquired is
+  never the bracket. What it gives up is the second pass's "a curve's sliver moves no bracket": in
+  `test_m1_…` (renamed `test_m1_brackets_chosen_on_a_curve_are_reached_on_that_curve`) a 0.004 Th curve
+  now moves the next bracket from the scan at 10 s (coverage 0.9998) to the one at 11 s (1.0). A plan
+  widened with the totals, or on their curve, reaches it (share 1, as before); one widened on the
+  stored ranges says `not_swept`, as F3 already has it. With one MS1 scan a cycle (RF30) nothing
+  changes: each side has one candidate.
+- **Every unknown share says why.** After `not_acquired` and `not_swept`, the first that holds:
+  `no_bracket`, `no_isotopes`, `no_channel`, `off_envelope`, `isotope_not_acquired`, `unmeasured`,
+  `empty_window`. A null status is a table of version 7 or before.
+- **S3.** `ms1_brackets` judges candidates `CANDIDATE_BUDGET` = 2²² (about 4 M coverages) at a
+  time, whole MS2 scans to a chunk.
+- **B1, stat only (measured).** Digesting the layout's parts again at the end of a joining sweep (the
+  preferred fix) costs an xxh3-128 pass over the layout: on RF30's (5.99 GB, 180 files) 14.5 s cold
+  and 2.6 s warm, against about 257 s for RF30's scoring step on the PR C bench (5.6 % cold, 1 % warm),
+  and more than the sweep itself for a narrow one, which reads a fraction of the layout. That is over
+  the bar of about 5 % of the sweep, so it is not done: **a precursor-major result's run identity
+  covers its layout by stat only** (the layout is keyed by the peaks' content when it is found,
+  `find_precursor_major`, and its parts are checked by stat, `layout_stamp`). A part rewritten in
+  place with its stat kept (a write through a memory mapping) is not seen; scan-major, which reads the
+  peaks themselves, refuses it by content. For the PI: a digest of each part recorded at write and
+  checked only for the parts a unit reads would bound the cost by what the sweep reads; not built.
+- **Schema and version changes:** `WINDOW_TOTALS_VERSION` 8 (the totals, whose brackets' tie changed,
+  and `CoIsolation`, whose `status` gains its reasons and whose `complete` changed); no other schema
+  changes. API: `precursor_major.BundleRead` (`read_bundle` returns it; `file_digests` is gone),
+  `read=` in place of `digests=` / `stamp=` everywhere,
+  `windows.{COVERAGE_SLACK, CANDIDATE_BUDGET, OBSERVATION_ERROR, UNKNOWN_OBSERVATION_ERROR}`
+  (`COVERAGE_TIE` is gone), `summarize_bundle(...)["mz_axis_refused"]`.
+
 ## Still to do
 
 - P7: the two-pass gate is built inside a precursor-major unit (`gate_first`, above); the scan-major
