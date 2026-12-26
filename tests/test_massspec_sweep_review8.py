@@ -146,23 +146,27 @@ def test_t1_an_orbitrap_and_a_tof_reach_their_own_error_on_either_axis(tmp_path,
     assert _short(r) == want, r
 
 
-@pytest.mark.parametrize("shift, want", [(-0.15, _NEEDED), (0.0, _PURE), (0.15, _PURE)])
+@pytest.mark.parametrize("shift, want", [(-0.2, _NEEDED), (0.0, _PURE), (0.2, _PURE)])
 def test_s1a_a_stored_curve_not_applied_moves_the_reach_by_its_shift(tmp_path, shift, want):
     """A curve stored and not applied says where the points lie: observed =
-    true + shift. An M+3 0.2 Th above the window is read inside it when the
-    axis reads 0.15 Th low (needed), not when it reads true or high."""
+    true + shift. An M+3 0.28 Th above the window, beyond the reach with no
+    curve (±0.25 Th), is read inside it when the axis reads 0.2 Th low
+    (needed), not when it reads true or high. (At 0.2 Th above until the
+    sixth pass, which made a stored curve never narrow the reach below
+    having none, so every shift there is needed.)"""
     plan = w._plan(channels=ChannelSettings())
-    r = _uncorrected(tmp_path, plan, _beyond(plan, 0.2, "ITMS"), f"st{shift}", stored=_flat("s", shift))
+    r = _uncorrected(tmp_path, plan, _beyond(plan, 0.28, "ITMS"), f"st{shift}", stored=_flat("s", shift))
     assert _short(r) == want, r
 
 
-@pytest.mark.parametrize("shift, want", [(0.15, ("no_channel", False)), (-0.15, ("both", True))])
+@pytest.mark.parametrize("shift, want", [(0.2, ("no_channel", False)), (-0.2, ("both", True))])
 def test_s1a_a_stored_curve_moves_the_lower_side_the_other_way(tmp_path, shift, want):
-    """Channels M+1 to M+7, M0 0.2 Th below the window: read 0.15 Th high
-    it can lie inside (needed), read low it cannot."""
+    """Channels M+1 to M+7, M0 0.28 Th below the window: read 0.2 Th high
+    it can lie inside (needed), read low it cannot (0.2 Th below and 0.15
+    until the sixth pass)."""
     plan = w._plan(channels=ChannelSettings(isotope_offsets=(1, 2, 3, 4, 5, 6, 7)))
     mz, share = _envelope(plan)
-    lo = mz[0] + 0.2
+    lo = mz[0] + 0.28
     scans = w._two_brackets(plan, mz[:6], share[:6], window=(lo, lo + 8.0))
     for s in scans[::2]:
         s["analyzer"] = "ITMS"

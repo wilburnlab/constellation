@@ -1785,6 +1785,50 @@ that an isotope without a channel lies below the window.
   `MzAxis` and `load_mz_axis` raise `ValueError` where they raised other errors or accepted a malformed
   curve.
 
+### The sixth Claude review of §1.5 (2026-12-26)
+
+One Claude reviewer read 539bbf4..83cd895 for boundaries, science and execution at once (`s15f-combined.md`
+under `/var/tmp/ladder-review/claude/`, probes under `/var/tmp/claude-review/s15f-combined/probes/`). Its
+oracle of the reach, extended to plans without M0, both window edges and shifts beyond the tolerance, agreed
+with 83cd895 on all 3,840 runs. It found a low regression (G1), a low-to-medium science question for the PI
+(G2), a misleading reason (G3), a pre-existing crash and a silent no-op beside F2 (G4, G5) and two surviving
+mutants (G6). Every finding is fixed, with tests in `tests/test_massspec_sweep_review10.py`. Of its 56 cases,
+41 fail on 83cd895 (the file run on an archive of it, `/var/tmp/s15-fix6/fails_before.log`); the 15 that pass
+there pin rules already in place, as their docstrings say. A mutation check (`/var/tmp/s15-fix6/mutate_fix6.py`, log `mutate_fix6.log`) ran the review's mutants, re-pointed at the changed lines, and this round's, at least one per fix: 36 mutants against reviews 10 to 4, the m/z axis, precursor-major and averaging tests. It killed 34. The two survivors are equivalent: `unapplied_catch_all` only widens `_unapplied_axis`'s catch, and `unapplied_checks_outside_try` moves checks that can no longer raise, since `MzAxis` now refuses a malformed curve where it is made. The reviewer's oracle (`share_oracle4.py`), given this pass's rule from the decision below as its own `RULE=hull6` (`/var/tmp/s15-fix6/probes/`, log `oracle6_fix.log`), agrees with the code on all 3,840 runs of its 60 configurations.
+
+| # | Finding | Fix | Before → after | Test |
+|---|---|---|---|---|
+| G1 | F2's "one error type for every malformed curve" missed `ambiguous_levels`. A curve whose `ambiguous_levels` were `1`, `["x"]` or `[null]` was made, saved and loaded; `_unapplied_axis` then called `is_determined` outside its `try`, and `window_totals` and the share on no curve raised `TypeError` (or a `ValueError` the `try` did not cover) where 5f62ecf computed them. Named with `mz_axis=`, the same curve gave `TypeError` from `window_totals`, `with_ms1_brackets`, `sweep` and `scans.spectrum` | `MzAxis` refuses `ambiguous_levels` that are not a list of integers (a bool, a float, a string or a null among them too). `_unapplied_axis` judges the curve inside its `try`, which also takes an unreadable file (`OSError`) as no curve; the bundle summary names such a file refused | error → none, or `ValueError` when named | `test_g1_…` (four, 22 cases) |
+| G2 | The fifth pass's hull, `[min(0, s) − e, max(0, s) + e]`, contains the reach with no curve only where `UNCORRECTED_AXIS_ERROR` is 0. For the ion trap (U = 0.15 Th) a stored curve near 0 narrowed the reach from ±0.25 to ±0.1 Th. On the reviewer's probe, an M+3 without a channel 0.12 Th above the window and read 0.15 Th low, inside it, was the rest's in a share of 0.980 called complete, with a curve of 0 or +0.02 Th stored; with none stored it was needed | The reach of a stored curve is the hull of the reach with no curve and the shifted one, `[min(−U, s) − e, max(U, s) + e]`, inside the match tolerance (the reviewer's second remedy; decided below). Three earlier tests that pinned the narrower reach at 0.2 Th (review 8's two `test_s1a_a_stored_curve_…` and review 9's `test_f1_the_shift_still_widens…`) move to 0.28 Th, beyond the reach with no curve, where the stored shift still widens the side it reads toward | 0.980 complete → null, `no_channel` | `test_g2_…` (five, 20 cases) |
+| G3 | F4's reorder named a peak part added during a precursor-major build "not of its own peak parts", losing the advice to build again | `_check_own_read` refuses a read as another bundle's only when its path differs. A changed file list on the same path falls to the stat check, which says the files changed while the layout was built (or, in `check_digests`, since they were read) | wrong reason → "changed while … built" | `test_g3_…` (three) |
+| G4 | `summarize_bundle` read a `coherence` column `MzAxis` does not ask for, and raised `KeyError` on any curve without one (every hand-made curve and the tests' own); a null level or a string m/z gave `TypeError` there. Pre-existing | The summary describes a curve without `coherence` with none, and prints a blank; G5 refuses the rest where the curve is made | `KeyError` → described | `test_g4_…` |
+| G5 | A string `level` column matched no level, so a curve named with `mz_axis=` corrected nothing without a word; a float level and a string m/z were taken in | `MzAxis` refuses a `level` column that is not of an integer type, an `mz` or `shift_th` column that is not numeric, and a null in any of them | silent no-op → `ValueError` | `test_g5_…` (two, 7 cases) |
+| G6 | Mutants `cols_no_mz` and `version_9` survived | A curve without `mz` refused where made and where read, and the version pinned | — | `test_g6_…` (three) |
+
+### Decisions after the sixth Claude review of §1.5 (2026-12-26)
+
+- **G2, decided by the session leading the review round, for the PI to confirm; it amends the fifth
+  pass's F1 decision.** A stored curve is not trusted at face value, and neither is the uncorrected
+  position, which an ion trap's axis may read 0.15 Th off. The reach of a curve stored and not applied is
+  therefore the hull of the reach with no curve and the shifted one:
+  `[max(−a, min(−U, s) − e), min(a, max(U, s) + e)]`, where `U` is `UNCORRECTED_AXIS_ERROR` at the
+  brackets used (0.15 Th for the ion trap and an unknown analyzer, 0 for the Orbitrap and TOF), `s` the
+  curve's MS1 shift, `e` the analyzer's error and `a` half the match tolerance. A stored curve then never
+  narrows the reach below having none; it only widens it toward a shift beyond U. On an Orbitrap or a TOF
+  (U = 0) it is the fifth pass's rule. On RF30, whose MS1 curve reads −0.153 to −0.103 Th, the
+  reviewer's population re-run with this rule (`/var/tmp/s15-fix6/prev/prevalence6.py`, log `hull6.log`)
+  gives 1,630 complete M0–M2 shares and 0.5 expected mis-counted with the curve stored, against 1,650 and
+  0.7 under the fifth pass's hull, the same as with no curve stored; with M0–M7, 14,738 complete under
+  either. The other remedy, trusting stored ion-trap curves as measured from the bundle's own points, was
+  not taken: a curve stored for one peak list is not checked against the points of the sweep reading it.
+- **G1, G5.** A curve's columns are held to their kinds where the curve is made, so a malformed curve is
+  one `ValueError` everywhere it is read or named.
+- **Schema and version changes:** `WINDOW_TOTALS_VERSION` 11 (`CoIsolation`'s `complete` and `status`
+  change for an ion trap or an unknown analyzer where a curve is stored and not applied; the totals'
+  values do not). API: no change in names. `MzAxis` refuses curves it accepted (malformed
+  `ambiguous_levels`, a non-integer or null level, a non-numeric or null m/z or shift);
+  `summarize_bundle`'s `coherence` may be null.
+
 ## Still to do
 
 - P7: the two-pass gate is built inside a precursor-major unit (`gate_first`, above); the scan-major

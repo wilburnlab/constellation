@@ -61,12 +61,13 @@ def test_f1_a_shift_beyond_the_tolerance_keeps_the_reach_about_the_uncorrected_p
 
 
 def test_f1_the_shift_still_widens_the_side_it_reads_toward(tmp_path):
-    """Pins 539bbf4's gain: read 0.15 Th low, an M+3 0.2 Th above the window
-    is needed (the ion trap's 0.1 Th alone would not reach it), and read
-    0.15 Th high it is not."""
+    """Pins 539bbf4's gain: read 0.2 Th low, an M+3 0.28 Th above the window
+    is needed (the reach with no curve, ±0.25 Th, would not reach it), and
+    read 0.2 Th high it is not. (0.15 Th and 0.2 Th above until the sixth
+    pass, whose hull reaches that with any curve.)"""
     plan = w._plan(channels=ChannelSettings())
-    low = _uncorrected(tmp_path, plan, _beyond(plan, 0.2, "ITMS"), "lo", stored=_flat("s", -0.15))
-    high = _uncorrected(tmp_path, plan, _beyond(plan, 0.2, "ITMS"), "hi", stored=_flat("s", 0.15))
+    low = _uncorrected(tmp_path, plan, _beyond(plan, 0.28, "ITMS"), "lo", stored=_flat("s", -0.2))
+    high = _uncorrected(tmp_path, plan, _beyond(plan, 0.28, "ITMS"), "hi", stored=_flat("s", 0.2))
     assert (_short(low), _short(high)) == (_NEEDED, _PURE), (low, high)
 
 

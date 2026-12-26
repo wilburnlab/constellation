@@ -57,7 +57,11 @@ def _binned_curve(axis: MzAxis, level: int, profile: MzAxis | None) -> dict[floa
     at = np.flatnonzero(axis.table.column("level").to_numpy() == level)
     mz = axis.table.column("mz").to_numpy()[at]
     shift = axis.table.column("shift_th").to_numpy()[at]
-    coherence = axis.table.column("coherence").to_numpy()[at]
+    # Coherence is the module's own measure, not part of what makes a curve
+    # (``MzAxis`` does not ask for it): a curve without it is described
+    # with none (the Claude review of §1.5, its sixth pass: a KeyError).
+    coherence = (np.asarray(axis.table.column("coherence").to_numpy(zero_copy_only=False), np.float64)[at]
+                 if "coherence" in axis.table.column_names else np.full(at.size, np.nan))  # fmt: skip
     bias = np.full(mz.shape, np.nan)
     # A profile curve whose branch is undetermined at this level has no shift
     # to compare with (``summarize`` raised there; review A9).
@@ -72,10 +76,15 @@ def _binned_curve(axis: MzAxis, level: int, profile: MzAxis | None) -> dict[floa
         known = bias[members][np.isfinite(bias[members])]
         bins[float(low)] = {
             "shift_th": float(shift[members].mean()),
-            "coherence": float(np.median(coherence[members])),
+            "coherence": _median_or_none(coherence[members]),
             "bias_th": float(known.mean()) if known.size else None,
         }
     return bins
+
+
+def _median_or_none(values: np.ndarray) -> float | None:
+    known = values[np.isfinite(values)]
+    return float(np.median(known)) if known.size else None
 
 
 def _load_curves(members: list[dict[str, Any]]) -> tuple[dict[str, MzAxis], dict[str, str]]:
@@ -90,7 +99,7 @@ def _load_curves(members: list[dict[str, Any]]) -> tuple[dict[str, MzAxis], dict
             continue
         try:
             axis = load_mz_axis(m["bundle"])
-        except ValueError as error:
+        except (ValueError, OSError) as error:  # an unreadable file too (its sixth pass)
             refused[m["name"]] = str(error)
             continue
         if axis is not None:
@@ -211,7 +220,8 @@ def _axis_lines(entry: Mapping[str, Any]) -> list[str]:
             if cell is None:
                 row += "  " + " " * (14 + (8 if has_bias else 0)) + " "
                 continue
-            row += f"  {cell['shift_th']:>+7.3f} {cell['coherence']:>6.2f}"
+            coherence = f"{cell['coherence']:>6.2f}" if cell["coherence"] is not None else " " * 6
+            row += f"  {cell['shift_th']:>+7.3f} {coherence}"
             if has_bias:
                 row += f" {cell['bias_th']:>+7.3f}" if cell["bias_th"] is not None else " " * 8
             row += " "

@@ -122,6 +122,10 @@ class MzAxisSettings:
 STEEPEST_SHIFT = 0.5
 
 
+def _is_number(t: pa.DataType) -> bool:
+    return pa.types.is_floating(t) or pa.types.is_integer(t)
+
+
 @dataclass(frozen=True)
 class MzAxis:
     """A measured curve, per MS level."""
@@ -141,6 +145,25 @@ class MzAxis:
         missing = [n for n in ("level", "mz", "shift_th") if n not in self.table.column_names]
         if missing:
             raise ValueError(f"m/z axis {self.key!r}: no {', '.join(missing)} column")
+        # Each column of its kind and without nulls, and the levels left
+        # undetermined a list of integers (the Claude review of §1.5, its
+        # sixth pass: a string level matched no level, so the curve applied
+        # nothing without a word; a null level, a string m/z or
+        # ``ambiguous_levels`` of 1 or ["x"] gave a TypeError where a
+        # malformed curve is to be a ValueError, taken as none).
+        types = {"level": pa.types.is_integer, "mz": _is_number, "shift_th": _is_number}
+        for name, ok in types.items():
+            column = self.table.column(name)
+            if not ok(column.type):
+                raise ValueError(f"m/z axis {self.key!r}: its {name} column is {column.type}, not a number"
+                                 + (" of integer type" if name == "level" else ""))  # fmt: skip
+            if column.null_count:
+                raise ValueError(f"m/z axis {self.key!r}: a knot of null {name}")
+        ambiguous = self.parameters.get("ambiguous_levels", ())
+        if not isinstance(ambiguous, (list, tuple)) or not all(
+            isinstance(v, (int, np.integer)) and not isinstance(v, (bool, np.bool_)) for v in ambiguous
+        ):
+            raise ValueError(f"m/z axis {self.key!r}: its ambiguous_levels are {ambiguous!r}, not a list of levels")
         # Every knot a finite m/z and shift, checked where a curve is made,
         # read or saved: a knot of NaN shift made every corrected m/z NaN,
         # refused by the sweep (``Ledger.on_axis``) but read as NaN spectra

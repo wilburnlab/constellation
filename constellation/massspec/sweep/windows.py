@@ -106,12 +106,14 @@ query's own alike (Codex's second review of §1.5):
   (until the third pass the tolerance itself). On an axis no curve
   corrects, that error is widened by ``UNCORRECTED_AXIS_ERROR`` (its fourth
   pass: RF30's MS1 reads 0.10–0.15 Th low), or, where the bundle stores a
-  curve the sweep does not apply, taken about both the uncorrected position
-  and the curve's shift s at the isotope's m/z, ``[min(0, s) − e,
-  max(0, s) + e]`` (its fifth pass: a stored curve is not trusted at face
-  value; until then the reach was ``[s − e, s + e]``, one-sided for an
-  Orbitrap curve too jagged to read as an offset, and empty for a shift
-  beyond the tolerance).
+  curve the sweep does not apply, taken as the hull of that widened reach
+  and the one about the curve's shift s at the isotope's m/z,
+  ``[min(−U, s) − e, max(U, s) + e]`` with U the uncorrected axis's error
+  (its sixth pass: a stored curve never narrows the reach below having
+  none; the fifth's ``[min(0, s) − e, max(0, s) + e]`` took an ion trap's
+  ±0.25 Th to ±0.1 for a curve near 0, and the fourth's ``[s − e, s + e]``
+  was one-sided for an Orbitrap curve too jagged to read as an offset,
+  and empty for a shift beyond the tolerance).
 
   The interpolation weight of the bracket after is
   ``f = (t − t_prev) / (t_next − t_prev)`` (½ where the two share a time).
@@ -204,7 +206,10 @@ __all__ = [
 #: positive weight only.
 #: 10 (its fifth pass): a stored curve not applied widens the reach to
 #: span both the uncorrected position and its shift, never moving it.
-WINDOW_TOTALS_VERSION = 10
+#: 11 (its sixth pass): that span is the hull of the reach with no curve
+#: and the shifted reach, [min(−U, s) − e, max(U, s) + e], so a stored
+#: curve never narrows it; a malformed curve refused, never a TypeError.
+WINDOW_TOTALS_VERSION = 11
 
 WINDOW_TOTAL_TABLE: pa.Schema = pa.schema(
     [
@@ -675,11 +680,13 @@ def _unapplied_axis(bundle: Path):
     axis is then taken as uncorrected, :data:`UNCORRECTED_AXIS_ERROR`)."""
     from constellation.massspec.mz_axis import load_mz_axis
 
+    # Judged inside the try (the sixth pass): a curve whose parameters only
+    # its methods read wrongly is refused there too, never a TypeError.
     try:
         stored = load_mz_axis(bundle)
-    except ValueError:
-        return None
-    if stored is None or not stored.is_determined(1) or stored.knots(1)[0].size == 0:
+        if stored is None or not stored.is_determined(1) or stored.knots(1)[0].size == 0:
+            return None
+    except (ValueError, OSError):
         return None
     return stored
 
@@ -1215,16 +1222,22 @@ def co_isolation(batch, totals: WindowTotals, *, level: int = 2, queries: np.nda
         # jagged to read as an offset, moved a 5 ppm reach wholly to one side,
         # and a shift beyond the tolerance emptied it, so an M+3 observed
         # inside the window was the rest's in a share called complete).
-        offset = np.zeros(a_mz.size)
+        # The sixth pass: the uncorrected position is itself uncertain by U
+        # (UNCORRECTED_AXIS_ERROR), curve or none, so the reach of a stored
+        # curve is the hull of the reach without one and the shifted reach,
+        # [min(−U, s) − e, max(U, s) + e]: a stored curve never narrows the
+        # reach below having none (an ion-trap curve near 0 had taken ±0.25 Th
+        # to ±0.1, and an M+3 the no-curve reach needed was left out).
+        lo_c = hi_c = np.zeros(a_mz.size)
         if totals.mz_axis is None:
-            if totals.unapplied_axis is not None:
-                offset = totals.unapplied_axis.shift(1, a_mz)
-            else:
-                error = error + _uncorrected_half(scans, used, a_mz)
+            unc = _uncorrected_half(scans, used, a_mz)
+            moved = (totals.unapplied_axis.shift(1, a_mz) if totals.unapplied_axis is not None
+                     else np.zeros(a_mz.size))  # fmt: skip
+            lo_c, hi_c = np.minimum(-unc, moved), np.maximum(unc, moved)
         # Never empty: the uncorrected position (0) is always in it, so the
         # guard against low > high a reach about s alone needed is gone.
-        low = np.maximum(-a_half, np.minimum(0.0, offset) - error)
-        high = np.minimum(a_half, np.maximum(0.0, offset) + error)
+        low = np.maximum(-a_half, lo_c - error)
+        high = np.minimum(a_half, hi_c + error)
         reach_ok[near] = (a_mz + high >= scans.lower[r[a_pair]]) & (a_mz + low <= scans.upper[r[a_pair]])
     need = (share >= plan.isolation.epsilon) & ((tr.weight > 0) | reach_ok)
     pair, k = pair[need], k[need]

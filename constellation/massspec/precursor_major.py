@@ -426,13 +426,15 @@ def _stat_stamp(files) -> tuple:
 
 def _check_own_read(bundle: Path, read) -> None:
     """``read`` is :func:`read_bundle`'s, sealed in this process, and of
-    ``bundle``'s own files (not their stat: :func:`check_digests`)."""
+    ``bundle`` (its path; whether its files are still the ones read, a part
+    added or removed included, is the stat's to say: :func:`check_digests`).
+    Until the Claude review of §1.5, its sixth pass, the files were compared
+    here too, so a part added during a build was called another bundle's
+    read, not a change, and lost the advice to build again."""
     if not isinstance(read, BundleRead) or read._seal != _seal_of(read.bundle, read.digests, read.stamp):
         raise ValueError(f"{bundle}: a bundle's files are given as read_bundle read them (its BundleRead, "
                          f"made in this process), not as digests and a stat put together")  # fmt: skip
-    own = [os.path.abspath(f) for f in bundle_files(bundle)]
-    given = [os.path.abspath(f) for f, _ in read.digests]
-    if read.bundle != os.path.abspath(bundle) or given != own:
+    if read.bundle != os.path.abspath(bundle):
         raise ValueError(f"{bundle}: the file digests given are not of its own peak parts and scan metadata")
 
 
