@@ -58,7 +58,14 @@ from constellation.core.io.schemas import register_schema
 #: ``hits``, ``exposed`` and ``exposed_hits`` change for a lone ion's cells
 #: above about 600 Th at 1+ (and lower at higher charges); no column
 #: changed. A ladder ``feature_version`` that counts shadows moves with it.
-SWEEP_SCHEMA_VERSION: int = 13
+#: 14 (2026-12-26, the second Claude review of §1.3): an ion's own isotopes
+#: are judged at their exact positions (their mass defects, not the cluster
+#: spacing: S-rich M+4 and above, F2), below its monoisotope only as far as
+#: its labels reach (0 unlabelled, minus its heavy atoms' excess labelled,
+#: whatever offsets the plan places: F1 / L-8), and above it only as far as
+#: its atoms reach; ``count``, ``hits``, ``exposed`` and ``exposed_hits``
+#: change for those cells, no column changed.
+SWEEP_SCHEMA_VERSION: int = 14
 
 
 def _meta(name: str) -> dict[bytes, bytes]:

@@ -311,14 +311,41 @@ class _ShadowRows:
 _MS2_RANGE = (100.0, 2000.0)
 
 
-def _brute_shadows(points, mz, charge, how: ShadowSettings, acquired=_MS2_RANGE, isotope=0, bottom=0, top=0):
+def _own_shifts_of(plan) -> dict:
+    """Each fragment channel's own-isotope shifts by the independent oracle
+    (``tests/_own_isotope_oracle.py``), keyed by (query, m/z): positions on
+    an isotope its ion can have whose mean m/z is within the position's
+    tolerance (the second Claude review of §1.3, F1 and F2). Keyed with the
+    charge too: ELVISLIVESK's b5⁺ and b10²⁺ are anagrams, at one m/z."""
+    import _own_isotope_oracle as O
+
+    from constellation.massspec.peptide.ions import IonType
+
+    ch = plan.fragments
+    q_of = ch.query_of()
+    seqs = plan.targets.column("modified_sequence").to_pylist()
+    names = {int(IonType.B): "b", int(IonType.Y): "y"}
+    out = {}
+    for c in range(ch.n):
+        assert int(ch.loss[c]) == 0 and int(ch.isotope[c]) == 0
+        nat, heavy = O.fragment_atoms(seqs[q_of[c]], names[int(ch.ion_type[c])], int(ch.position[c]))
+        out[int(q_of[c]), float(ch.mz[c]), int(ch.fragment_charge[c])] = set(O.own_shifts(nat, heavy, float(ch.mz[c]), int(ch.fragment_charge[c]),
+                                                               0, 0, 0, SHADOW_SHIFTS, MASS_CLUSTER_SPACING,
+                                                               on_spacing=False))  # fmt: skip
+    assert len(out) == ch.n
+    return out
+
+
+def _brute_shadows(points, mz, charge, how: ShadowSettings, acquired=_MS2_RANGE, isotope=0, bottom=0, top=0,
+                   own=None):  # fmt: skip
     """(count, mean intensity, hits, positions acquired, positions acquired
     and hit) of one cell by a loop over its scan's points; None for a cell
     whose channel its scan did not acquire, which has no shadows (Codex's
     second review of §1.5). A position on the ion's own isotope (one its
-    plan places, ``bottom..top``, or one it has physically, at the channel's
-    m/z + k·δ/z within the position's tolerance; the Claude review of §1.3)
-    is neither hit nor exposed."""
+    plan places, ``bottom..top``, or one it has physically within the
+    position's tolerance; the Claude review of §1.3) is neither hit nor
+    exposed: ``own``, the oracle's shifts (:func:`_own_shifts_of`), or
+    where not given the channel's m/z + k·δ/z from 0 up."""
     pmz, pint = points
     lo, hi = acquired
     if not lo <= mz <= hi:
@@ -334,9 +361,11 @@ def _brute_shadows(points, mz, charge, how: ShadowSettings, acquired=_MS2_RANGE,
         pos = mz + k * (how.spacing / max(abs(charge), 1))
         half = how.tolerance_ppm * pos * 1e-6
         own_isotope = isotope + k
-        physical = own_isotope >= 0 or bottom < 0
-        if bottom <= own_isotope <= top or (physical and abs(mz + k * ISOTOPE_MASS_DIFF / max(abs(charge), 1) - pos)
-                                            <= half):  # fmt: skip
+        if own is not None:
+            if k in own:
+                continue
+        elif bottom <= own_isotope <= top or (own_isotope >= 0 and abs(mz + k * ISOTOPE_MASS_DIFF
+                                                                       / max(abs(charge), 1) - pos) <= half):  # fmt: skip
             continue
         exposed += lo <= pos <= hi
         inside = (pmz >= pos - half) & (pmz <= pos + half)
@@ -367,9 +396,10 @@ def test_a_cells_chance_count_is_a_brute_force_count(tmp_path, count, cells):
     settings = SweepSettings(tolerances=_TOL, shadows={2: how})
     rows = _shadow_table(bundle, plan, settings, "scan_major", 1, tmp_path).to_pylist()
     assert sum(r["matched"] for r in rows) > 20 and sum(not r["matched"] for r in rows) > 20
+    own = _own_shifts_of(plan)
     hit = outside = 0
     for r in rows:
-        want = _brute_shadows(points[r["scan"]], r["mz"], r["charge"], how)
+        want = _brute_shadows(points[r["scan"]], r["mz"], r["charge"], how, own=own[r["query"], r["mz"], r["charge"]])
         if (cells == "matched" and not r["matched"]) or want is None:
             # A matched channel outside the scan's range (b1 at 98 Th, its
             # point planted below the scan's 100 Th) is given no shadows.
@@ -685,8 +715,10 @@ def test_a_shadows_exposure_is_the_positions_its_scan_acquired(tmp_path, layout)
     rows = _shadow_table(bundle, plan, SweepSettings(tolerances=_TOL, shadows={2: how}), layout, 1,
                          tmp_path).to_pylist()  # fmt: skip
     partial = 0
+    own = _own_shifts_of(plan)
     for r in rows:
-        want = _brute_shadows(points[r["scan"]], r["mz"], r["charge"], how, acquired=(130.0, 2000.0))
+        want = _brute_shadows(points[r["scan"]], r["mz"], r["charge"], how, acquired=(130.0, 2000.0),
+                              own=own[r["query"], r["mz"], r["charge"]])  # fmt: skip
         if want is None:
             assert r["count"] == -1 and r["exposed"] == -1 and r["exposed_hits"] == -1
             continue

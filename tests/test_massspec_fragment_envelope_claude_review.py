@@ -213,16 +213,28 @@ class _Ms1Shadows:
                          "exposed": c.shadow_exposed[keep], "dense_exposed": dense}, schema=self.schema)  # fmt: skip
 
 
-def _own_count(mz: float, charge: int, isotope: int, bottom: int, top: int) -> int:
-    """A channel's positions on its ion's own isotopes, by a loop (the
-    rule's statement in ``ladder-evidence.md`` §1.3)."""
+def _spacing_count(mz: float, charge: int, isotope: int, bottom: int, top: int) -> int:
+    """A channel's positions on its ion's own isotopes, by a loop, where
+    nothing of the ion is known but its plan's isotopes (``own_positions``
+    without ``own_mz``: the ¹³C spacing from the channel)."""
     n = 0
     for k in SHADOW_SHIFTS:
         j = isotope + k
         pos = mz + k * MASS_CLUSTER_SPACING / charge
         near = abs(mz + k * ISOTOPE_MASS_DIFF / charge - pos) <= 20e-6 * pos
-        n += bool(bottom <= j <= top or ((j >= 0 or bottom < 0) and near))
+        n += bool(bottom <= j <= top or (j >= 0 and near))
     return n
+
+
+def _own_count(nat: dict, heavy: int, mz: float, charge: int, isotope: int, bottom: int, top: int) -> int:
+    """An MS1 channel's positions on its ion's own isotopes, by the
+    independent oracle (``tests/_own_isotope_oracle.py``): one the ion can
+    have (``-heavy`` to its reach) that the plan places or whose mean m/z is
+    within the position's ±20 ppm."""
+    import _own_isotope_oracle as O
+
+    return len(O.own_shifts(nat, heavy, mz, charge, isotope, bottom, top, SHADOW_SHIFTS, MASS_CLUSTER_SPACING,
+                            on_spacing=True))  # fmt: skip
 
 
 def _ms1_shadows(tmp_path, plan, mz, intensity):
@@ -240,14 +252,20 @@ def test_m2_an_isotope_placed_below_0_is_the_ion_s_own(tmp_path, lowest):
     the plan's own M−4 as a chance hit, exposed, while M−4 left M0 out
     (counts [0, 1], exposed [39, 40]). Both are the ion's own; at −8 the
     lightest is past the tolerance of its position, and is its own because
-    the plan places it."""
+    the plan places it. Since the second Claude review of §1.3 (L-8, F2)
+    nothing below M−8 is (the ion has 8 labelled atoms; M−4 had excluded
+    M−9..M−17), and above M0 its isotopes are judged at their own m/z."""
+    import _own_isotope_oracle as O
+
     offsets = tuple(range(lowest, 1))
     p = _plan("PEPTIDEK[Label:13C(6)15N(2)]", levels=(1,), isotope_offsets=offsets)
     ch = p.isotopes
     t = _ms1_shadows(tmp_path, p, [ch.mz[0], ch.mz[-1]], [100.0, 1e5])
     t = t.filter(pa.compute.is_in(t["isotope"], pa.array([lowest, 0], pa.int64())))
     assert t["count"].to_pylist() == [0, 0]
-    want = [40 - _own_count(float(m), 2, i, lowest, 0) for m, i in zip(t["mz"].to_pylist(), [lowest, 0])]
+    nat, heavy = O.precursor_atoms("PEPTIDEK", mods={7: ("Label:13C(6)15N(2)",)})
+    assert heavy == 8
+    want = [40 - _own_count(nat, heavy, float(m), 2, i, lowest, 0) for m, i in zip(t["mz"].to_pylist(), [lowest, 0])]
     assert t["exposed"].to_pylist() == want and t["dense_exposed"].to_pylist() == [float(x) for x in want]
     assert want[1] < 39  # its own lightest, and the lighter forms within tolerance
 
@@ -257,8 +275,13 @@ def test_s2_a_lone_ion_s_envelope_is_not_its_own_chance(tmp_path):
     ¹³C spacing part by 0.00286/z Th a step, so an ion alone with its
     envelope found its own isotopes at |k| = 4.. within ±20 ppm: h = 11 at
     1000 Th 2+, rising with its own intensity. Every one of its 21 isotopes
-    in the scan, it now finds none; a point one position away from M0 past
-    them is still a hit."""
+    in the scan, it now finds none; a point at a position away from M0
+    that is none of its isotopes (6 steps below the unlabelled ion's M0,
+    since the second Claude review of §1.3: its isotopes are judged at
+    their own m/z, within ±20 ppm of the positions to M+23 at 2+) is still
+    a hit."""
+    import _own_isotope_oracle as O
+
     sequence = "SAMPLERSAMPLERSAMPK"
     p = _plan(sequence, levels=(1,))
     z = 2
@@ -267,9 +290,11 @@ def test_s2_a_lone_ion_s_envelope_is_not_its_own_chance(tmp_path):
     t = _ms1_shadows(tmp_path / "a", p, envelope, np.full(21, 1e5))
     assert t["count"].to_pylist() == [0, 0, 0]
     top = int(p.isotopes.isotope.max())
-    want = [40 - _own_count(float(m), z, i, 0, top) for m, i in zip(t["mz"].to_pylist(), t["isotope"].to_pylist())]
+    nat, heavy = O.precursor_atoms(sequence)
+    want = [40 - _own_count(nat, heavy, float(m), z, i, 0, top)
+            for m, i in zip(t["mz"].to_pylist(), t["isotope"].to_pylist())]  # fmt: skip
     assert t["exposed"].to_pylist() == want and min(want) <= 30
-    far = m0 + 20 * MASS_CLUSTER_SPACING / z
+    far = m0 - 6 * MASS_CLUSTER_SPACING / z
     t = _ms1_shadows(tmp_path / "b", p, np.r_[envelope[:3], far], np.full(4, 1e5))
     assert t["count"].to_pylist()[0] == 1
 
@@ -310,7 +335,7 @@ def test_s2_own_positions_are_the_measured_table(charge, counts):
     # Only the monoisotopic channel's own M0 (k = 0) is not a shift: the
     # table counts the positive positions within tolerance.
     assert got == counts
-    assert got == [_own_count(float(m), charge, 0, 0, 0) for m in mz]
+    assert got == [_spacing_count(float(m), charge, 0, 0, 0) for m in mz]
 
 
 # ── M1 and the gate ───────────────────────────────────────────────────
@@ -628,7 +653,7 @@ def _counts(I):
 def test_l1_the_shadow_meaning_moved_the_sweep_schema():
     """L1: the shadows' meaning changed (M7, M2, S2) under one schema
     version (12)."""
-    assert SWEEP_SCHEMA_VERSION == 13
+    assert SWEEP_SCHEMA_VERSION >= 13
 
 
 @pytest.mark.parametrize("accessor", ["eligible", "header", "cells", "shadows_of", "eligible_cells_of"])

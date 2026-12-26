@@ -605,8 +605,8 @@ Supersedes GE-4's text in [`global-extraction.md`](global-extraction.md).
   `mz_rising`, `defects_no_bound`), L3's NaN m/z (refused since §1.5's S5) and the L2/L3 controls.
   Of the 68, 5 fail on an API that changed (`own_positions`' signature, `isotope_bounds`) and the
   rest by assertion or by the defect itself (science F1: the H/O label's raise). Of the updated
-  tests elsewhere, 9 fail and 6 pass (the points-mode shadow tests and four legacy tests,
-  unchanged in substance). **Mutations:** 44 of the fixes, each run against the new file and the
+  tests elsewhere, 10 fail and 5 pass (the points-mode shadow tests and three legacy tests,
+  unchanged in substance; recorded as 9 and 6 until the second Claude review recounted them). **Mutations:** 44 of the fixes, each run against the new file and the
   shadow tests (`mutate.py` in the session scratchpad): all 44 killed by an assertion or a
   refusal, none by a crash; six needed a test added after a first run (`own_bottom`,
   `verify_fragment_mz`, `bounds_ms1_charge`, `subset_header`, `subset_cells`, and
@@ -678,7 +678,9 @@ Supersedes GE-4's text in [`global-extraction.md`](global-extraction.md).
       rising with its own intensity; now 0. The pilot's numbers therefore need the positions kept,
       which `hits` (the bit mask) still allows for the positions not excluded, and a ladder
       `feature_version` that counts shadows must bump: **PR A's must bump on merge.**
-      `SWEEP_SCHEMA_VERSION` is 13 (the shadow table's values changed, its columns not).
+      `SWEEP_SCHEMA_VERSION` is 13 (the shadow table's values changed, its columns not). Revised
+      by decision 26: the lighter forms are the labels', the physical isotopes are judged at their
+      own m/z, and the exclusion ends at the ion's reach.
   21. **The reach rule holds wherever it is known (M1; extends decisions 2 and 14), and M0 is not
       judged (science F2; corrects decision 2).** A fragment's reach is its atoms', not the
       window's: a query whose envelope is not modelled has no window test, but its isotope channels
@@ -694,7 +696,9 @@ Supersedes GE-4's text in [`global-extraction.md`](global-extraction.md).
       first gated window group computed the reach of every ion of the plan, once in each scan-major
       worker and in the in-memory sweep. `QueryPlan.fragment_reach_at(channel_at, channel_query)`
       composes the asked queries' ions alone (one row an ion, each composition once), keeps them in
-      an int16 per channel (4 bytes a channel, made lazily and not pickled), and `possible_channels`
+      an int16 per channel (4 bytes a channel of the whole plan, made lazily and not pickled: 41 MiB
+      a worker at 400,000 queries, whatever is asked, where this record said +0 MiB; since decision
+      30 it costs the queries asked), and `possible_channels`
       asks for the window group's channels; `fragment_reach` (the whole plan) is still there, frozen.
       Measured (`reach_cost.py`, a written plan of distinct human tryptic peptides at charges 2 and 3,
       three fragment isotopes, top 10, read in a fresh process as a worker reads it; before is
@@ -755,6 +759,131 @@ Supersedes GE-4's text in [`global-extraction.md`](global-extraction.md).
     counts of lone ions change); its reducers' use of `plan.isotope_top` (if any) becomes
     `shadows.isotope_bounds`; `plan.fragment_reach` callers on a hot path ask `fragment_reach_at`
     for their channels; `own_positions` takes `(isotope, bottom, top, mz, charge, settings)`.
+
+- **Revised after the second Claude review (2026-12-26).** Two Claude reviewers read §1.3 at
+  1b6a0ed (boundaries `f13b-boundaries.md`: two medium, M-A and M-B, and eight low, L-1 to L-8;
+  science and execution `f13b-science-exec.md`: five low, F1 to F5, F3 being M-A; probes under
+  `/var/tmp/claude-review/f13b-*`). Every finding is fixed; one question went to the PI and was
+  decided (decision 26). Each fix has a test in
+  `tests/test_massspec_fragment_envelope_claude_review2.py`, or among the updated shadow tests in
+  `test_massspec_fragment_envelope.py`, `test_massspec_fragment_envelope_claude_review.py`,
+  `test_massspec_sweep_ragged.py` and `test_massspec_sweep_review.py`, that fails on 1b6a0ed except
+  the pins named below. Own-isotope positions are held to an independent oracle
+  (`tests/_own_isotope_oracle.py`: the review's atom-by-atom isotopologue bins, no production
+  imports), not to this code's own formula. On 1b6a0ed (`git archive` overlaid with this branch's
+  tests): of the new file's 49 items, 46 fail and 3 pass: L-6's two "position 0"
+  cases (a block moved to another bond was refused before too, by its evidence key: kept as
+  controls) and F4's T = 1.001 pin. Of the 46, 5 fail on an API this review added
+  (`own_positions_at` four times, `fragment_reach_at` without `channel_query`; F1, F2 and L-8 also
+  have tests that fail by assertion, F5 has not), the rest by assertion or by the defect itself. Of the
+  updated tests elsewhere, 9 fail and 4 pass (the points-mode brute-force counts, h9's
+  precursor-major case, which reads no MS1 shadows, and m13, whose refusal moved earlier). **Mutations:** 22 of 22 killed, each by an assertion or a refusal (`/var/tmp/f13-fix2/mut/mutate.py`, one or more
+  a fix, each against the tests that name it); `L6_charge_ceiling` survived a first run, since
+  given tables are now recompiled and a charge of 5 changes no stored m/z, and is killed by a test
+  of a written plan read under its own digest, where nothing is recompiled.
+
+  | # | Finding | Fix | Test |
+  |---|---|---|---|
+  | M-A (= Sci F3) | A plan of other chemistry data was held to this code's chemistry at its monoisotopic fragments alone: isotope rows placed with another ¹⁵N or ³⁴S mass were read and stamped as current | Decision 27 | `test_ma_…` (2) |
+  | M-B | Tables given to `from_tables` were checked only when legacy or of other data: GGGGGGGK's channels under PEPTIDEK's queries, and m/z moved by +0.5 Th, were read | Decision 27 | `test_mb_…` (7) |
+  | Sci F1 = L-8 | Below M0, everything within tolerance was the ion's own wherever the plan placed a negative isotope: `for_scoring`'s M−1 hid a chance hit 6 steps below an unlabelled peptide (0 of 30 for 1 of 35), and a SILAC M−4 excluded M−9..M−17 | Decision 26 | `test_f1_…` (3), `test_l8_…` (2), `test_m2_…` (2, updated) |
+  | Sci F2 | Isotopes the plan does not place were judged on the ¹³C spacing: S-rich M+4 at 1–2 % of the apex, 5–17 ppm from their positions, read as 21–29 ppm and counted as chance | Decision 26 | `test_f2_…` (2), and the updated shadow tests |
+  | PI | Exclusion past an ion's reach (where its envelope is exactly 0) | Decision 26 | `test_pi_…` |
+  | L-1 | A runtime modification (`UNIMOD.register_custom`) was not in the chemistry identity | Decision 28 | `test_l1_…` |
+  | L-2 | A plan written by main (no targets digest) read another plan's targets of the same ids, and a targets digest bound nothing without a plan digest | Decision 28 | `test_l2_…` (2) |
+  | L-3 | A refused construction left its fresh parts stamped; `replace(part, source=None)` unbound a part | Decision 28 | `test_l3_…` (4) |
+  | L-4 | Making a plan froze the caller's channel and envelope arrays | Decision 28 | `test_l4_…` |
+  | L-5 | The gated XIC trace changed under one schema version | Decision 30 | `test_l5_…` (a pin of the bump) |
+  | L-6 | Fragment charges 0, −1, 5 (of a 2+), another bond, abundance 7 or −1 were read | Decision 29 | `test_l6_…` (14) |
+  | L-7 | `joint_shares` rows summing past 1; wrong-width counts; `fragment_reach_at` 1.5, −1 and a foreign `channel_query`; `points_of` −1 and descending; `dense_view` [1.0, 2.0] | Decision 29 | `test_l7_…` (6) |
+  | Sci F4 | Mutants of the isotope bounds in the dense and cell views survived at 5 isotopes; T slightly above 1 untested | One computation for every view (decision 26), and tests | `test_f4_…` (2; T = 1.001 a pin) |
+  | Sci F5 | Decision 22's "+0 MiB": the reach cache was 4 bytes a channel of the whole plan | Decision 30 | `test_f5_…` |
+
+  26. **An ion's own isotopes are its own physically, per ion, bounded by its reach (science F1,
+      F2, L-8; revises decision 20). Decided by the PI (2026-12-26): bounded by the reach, with no
+      separate abundance floor.** A shadow position k of a channel of isotope i is the ion's own
+      isotope i + k, neither a hit nor exposed, when the ion can have that isotope (from its
+      lightest form to its reach) and either the plan places it or its own m/z lies within the
+      position's tolerance:
+      - **Lightest form:** 0 for an unlabelled ion, whatever isotope offsets the plan places; for a
+        labelled one, minus its fixed heavy atoms' spans (`FragmentCompositions.lightest`, and
+        `fragment_envelope.precursor_compositions` at MS1): SILAC K's y ions −8 and its b ions 0,
+        a `<13C>` b1 of PEPTIDEK −5. An upper bound: a ³⁴S label counts its span of 4, though its
+        excess over ³²S is 2. An ion whose composition is not known (a bare mass, selenium, a
+        global H or O label) has no lighter form and no upper bound, and keeps the ¹³C spacing.
+        This is new for labelled fragments, whose plan places no negative isotope: their lighter
+        forms within tolerance are now their own too.
+      - **Reach:** the most extra neutrons its natural atoms carry (`isotope_reach`, and at MS1 the
+        peptide's natural atoms). Past it the envelope is exactly 0, so a position there is chance
+        **even where the plan places the isotope**: `<13C><15N>GGG…`'s b1⁺ (natural H₃O, reach 5)
+        with 21 fragment isotopes had M+4..M+20 as its own, 23 of 40 positions exposed; now M+4 and
+        M+5, 38. **On the reviewer's case the reach frees nothing**: YLYEIARRHPYFYAPELLYYANK at 3+
+        and 4+ (2.9 kDa) has a reach of 448, so its excluded positions are bounded by tolerance,
+        not by reach. There the reviewer counted 7 of 40 positions excluded below 10⁻⁶ of the apex
+        (17 excluded, on the spacing); judged at their own m/z (below) 20 are excluded, 10 of them
+        below 10⁻⁶ and 7 below 10⁻⁹ (the oracle, `floor_count.py`); LVNELTEFAK 2+: 8 excluded, 3
+        below 10⁻⁶; DAEFRHDSGYEVHHQK 3+: 17, 10. **For the PI:** freeing those would need the
+        abundance floor the decision leaves out (the envelope's `tail`, 10⁻⁶, was the reviewer's
+        suggestion).
+      - **Own m/z:** each isotope at its abundance-weighted mean
+        (`core.chem.isotopes.isotope_mass_defects`, every distinct ion composition once), from the
+        ion's M0 (a fragment's isotope 0 channel; an MS1 channel less i ¹³C steps, as
+        `neutral_envelopes` places MS1 channels), lighter forms on the ¹³C spacing. Isotope means
+        drift onto the averagine lattice (`MASS_CLUSTER_SPACING`), so more is excluded than on the
+        spacing: PEPTIDEMK y8⁺ M0 excludes M+4..M+14 (M+4..M+6 before), PEPTIDEK 2+ MS1 M+8 and
+        M+9 (17 and 19 ppm). CMCMK 1+'s M+4 (2.3 %) is now its own. The §1.5 measured table
+        (`docs/plans/sweep.md`) still holds where nothing is known of the ion.
+      - One computation serves the map, the cell view and the dense view
+        (`QueryPlan.own_positions_at(level, channel_at, settings)`, kept per plan for the queries
+        asked), so the views cannot part (science F4's surviving mutants). Cost
+        (`own_cost.py`, a 100,000-query plan of random tryptic peptides at 2+ and 3+, three
+        fragment isotopes): at MS2 0.8–1.3 ms a query the first time (2,000 queries, 314,292
+        channels: 1.63 s; 50 queries: 67 ms), 27 ms cached; at MS1 62–350 µs a query; peak RSS
+        unchanged. Its own work is the per-channel mask (45 %) and the isotope means (27 %).
+        `_truncated_product` runs coefficient-major for it, 5–7× faster and bit-identical.
+  27. **Every plan not read whole under its own digest is recompiled (M-A, M-B; extends decision
+      19).** `from_tables` verifies a plan's chemistry unless it was read from its own files under
+      its plan digest with this code's chemistry data, and the check covers every fragment channel,
+      isotope rows included (each at its ladder m/z plus its isotope's mean defect over its charge,
+      the isotopes running 0, 1, … in each ion's block). What the channels are (a null isotope, a
+      block that does not rise) is checked before whether this chemistry gives them, so those keep
+      their own messages.
+  28. **Identity (L-1 to L-4).** The chemistry data digest covers the modifications and losses
+      registered in the process beyond the packaged data (canonical JSON of each), so a plan of
+      `CUSTOM:1` = C2H2O is recompiled where it is C3H4O. A targets digest binds wherever it is
+      recorded, with or without the plan digest; a plan with none (written by main) is refused if
+      its targets hold anything its query table cannot vouch for (`rt_center`, `rt_start`,
+      `rt_end`, `scan`, `rt_library`, `rt_scale` not null). A part's `source` is
+      `UNBOUND_SOURCE` until a plan stamps it (`None` refused, so it cannot be cleared), and a plan
+      stamps its parts only after every check passed. A plan copies a caller's writable arrays and
+      freezes its copies; its own constructions freeze in place.
+  29. **Inputs (L-6, L-7).** `from_tables` refuses a fragment charge below 1 or above what the
+      precursor's charge allows (`ChannelSettings.fragment_charge_ceiling`), a negative bond, a
+      negative fragment abundance, and one above 1 where the source gives shares (unmodelled,
+      uniform, library; others are any non-negative scale). Position 0 is the first bond (b1, or
+      y(n−1)), not an impossible row as the review read it; a block moved to another bond is
+      refused by its m/z. `core.validate.probability_array(..., distribution=True)` holds each
+      row's sum to 1 (P_F and P_C; T stays elementwise); `isotope_distributions` refuses counts not
+      `(N, len(ELEMENT_SYMBOLS))`; `fragment_reach_at` takes whole channel numbers of the plan
+      and refuses a `channel_query` that is not theirs (now optional); `points_of` takes ascending
+      query numbers; `dense_view(queries=)` takes integer query numbers as the batch does.
+  30. **Versions and costs (L-5, F5).** `XIC_TRACE_SCHEMA_VERSION` 4: a gated trace follows the
+      gate, which the reach rule changed (M1's case: 18 rows → 0). `SWEEP_SCHEMA_VERSION` 14: the
+      shadow values changed again (decision 26), no column. The reach cache is kept per query
+      asked (`_PerQuery`: 8 bytes a query of the plan and the asked channels' values; 50 queries
+      of 200 cost one 1,024-row block), where it was 4 bytes a channel of the whole plan.
+  - **The fails-before accounting of the first review** read 9 fail and 6 pass for the updated
+    tests elsewhere; a machine recount gives 10 and 5 (corrected above).
+  - **What PR A needs on merge-up:** its ladder `feature_version` bumps again (decision 26: shadow
+    counts change for S-rich, labelled and high-isotope cells); `shadows.own_positions` takes
+    `(isotope, bottom, top, mz, charge, settings, *, lightest, reach, own_mz, m0)` and a sweep path
+    asks `QueryPlan.own_positions_at(level, channel_at, settings)` instead;
+    `fragment_reach_at(channel_at, channel_query=None)`; `Channels.source` /
+    `IsolationEnvelope.source` default to `UNBOUND_SOURCE` and refuse `None`;
+    `FragmentCompositions.fragment_lightest` / `.lightest`; `precursor_compositions`; given tables
+    are recompiled (a test that builds a plan by hand from edited tables now meets the chemistry
+    check); `SWEEP_SCHEMA_VERSION` 14 and `XIC_TRACE_SCHEMA_VERSION` 4.
+
 
 ### 1.4 Point features
 

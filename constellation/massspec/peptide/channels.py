@@ -243,6 +243,37 @@ class ChannelSettings:
         )
 
 
+class _Unbound:
+    """What a set of channels or an envelope records as its ``source``
+    until the first query plan it is part of stamps it: a value of its own,
+    never None, so that ``replace(part, source=None)`` is refused rather
+    than read as "not yet stamped" (the second Claude review of
+    ladder-evidence §1.3, L-3: it let another plan's targets under a
+    plan's channels and envelope again)."""
+
+    __slots__ = ()
+
+    def __repr__(self) -> str:
+        return "UNBOUND_SOURCE"
+
+    def __reduce__(self) -> str:
+        return "UNBOUND_SOURCE"
+
+
+#: A part's ``source`` before a query plan stamps it (:class:`_Unbound`).
+UNBOUND_SOURCE = _Unbound()
+
+
+def check_source(source) -> None:
+    """Refuse a part's ``source`` that is neither :data:`UNBOUND_SOURCE`
+    nor a digest array: None, which cleared a stamp."""
+    if source is UNBOUND_SOURCE:
+        return
+    if source is None or not isinstance(source, np.ndarray):
+        raise ValueError("a part's source is stamped by the query plan it is first part of and is never cleared or "
+                         "given: compile the queries again rather than replacing their targets")  # fmt: skip
+
+
 @dataclass(frozen=True)
 class Channels:
     """One kind of channel for every query, in compressed-row form."""
@@ -267,10 +298,12 @@ class Channels:
     #: Per query, a digest of what its channels were computed from, set by
     #: the first query plan they are part of (``sweep.queries.QueryPlan``),
     #: which refuses them under other targets after; carried by
-    #: :meth:`take` and :func:`concat_channels`. None: not yet part of one.
-    source: np.ndarray | None = field(default=None, repr=False, compare=False)
+    #: :meth:`take`, :func:`concat_channels` and ``replace``.
+    #: :data:`UNBOUND_SOURCE`: not yet part of one (None is refused).
+    source: Any = field(default=UNBOUND_SOURCE, repr=False, compare=False)
 
     def __post_init__(self) -> None:
+        check_source(self.source)
         if (self.tolerance is None) != (self.tolerance_unit is None):
             raise ValueError("a channel tolerance needs its unit, and a unit its tolerances")
         if self.tolerance is not None:
@@ -311,7 +344,7 @@ class Channels:
         return replace(
             self,
             offsets=_offsets(counts),
-            source=None if self.source is None else self.source[queries],
+            source=self.source if self.source is UNBOUND_SOURCE else self.source[queries],
             tolerance=None if self.tolerance is None else self.tolerance[rows],
             **{name: getattr(self, name)[rows] for name in _PER_CHANNEL},
         )
@@ -350,9 +383,13 @@ def concat_channels(parts: Sequence[Channels]) -> Channels:
     if len(units) != 1:
         raise ValueError(f"channels with tolerances of their own and without, or in several units: {units}")
     sources = [c.source for c in parts]
+    bound = [x is not UNBOUND_SOURCE for x in sources]
+    if any(bound) and not all(bound):
+        raise ValueError("channels stamped by a query plan joined with channels not yet stamped: compile them "
+                         "together")  # fmt: skip
     return replace(
         parts[0],
-        source=np.concatenate(sources) if all(x is not None for x in sources) else None,
+        source=np.concatenate(sources) if all(bound) else UNBOUND_SOURCE,
         tolerance=None if parts[0].tolerance is None else np.concatenate([c.tolerance for c in parts]),
         offsets=_offsets(counts),
         loss_ids=loss_ids,

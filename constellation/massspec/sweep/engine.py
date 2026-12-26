@@ -67,7 +67,7 @@ from constellation.massspec.sweep.reduce import (
 )
 from constellation.massspec.sweep.rules import WINDOW_RULES, AllWithin, MatchRule, Nearest, rule_named
 from constellation.massspec.sweep.schemas import SWEEP_EVIDENCE_TABLE, SWEEP_POINT_CLAIM_TABLE
-from constellation.massspec.sweep.shadows import ShadowSettings, Shadows, isotope_bounds, shadow_cells
+from constellation.massspec.sweep.shadows import ShadowSettings, Shadows, shadow_cells
 from constellation.massspec.sweep.schedule import (
     active_queries,
     isolation_groups,
@@ -930,11 +930,10 @@ def _map_block_parts(block: _Block, plan: QueryPlan, settings: SweepSettings, *,
                         claims.append(find_claims(level, block.scan[row], point, query, channel,
                                                   m.mz[sel], m.intensity[sel]))  # fmt: skip
             if shadowed is not None:
-                # Each channel's isotope and the lowest and highest its plan
-                # places for its ion (a shadow on the ion's own isotopes is
-                # neither a hit nor exposed: M7, M2, S2).
-                own = (channels.isotope[channel_at].astype(np.int64),
-                       *isotope_bounds(channels, channel_at, plan.settings.fragment_isotopes))  # fmt: skip
+                # Each channel's positions on its ion's own isotopes (neither
+                # a hit nor exposed: M7, M2, S2; the plan's one rule for every
+                # path, ``QueryPlan.own_positions_at``).
+                own = plan.own_positions_at(level, channel_at, shadowed)
                 shadows_out.append(_group_shadows(block, g.rows, channel_mz, charge_of[channel_at], channel_query,
                                                   channel_at - channels.offsets[channel_query], m, eligible,
                                                   shadowed, level, kw, (rt_lo, rt_hi), assigned, own))  # fmt: skip
@@ -971,7 +970,7 @@ def _map_block_parts(block: _Block, plan: QueryPlan, settings: SweepSettings, *,
 def _group_shadows(block, rows, channel_mz, charge, channel_query, ordinal, m, eligible, shadowed: ShadowSettings,
                    level: int, kw, bounds: tuple[np.ndarray, np.ndarray],
                    assigned: np.ndarray | None = None,
-                   own: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None) -> Shadows:  # fmt: skip
+                   own: np.ndarray | None = None) -> Shadows:  # fmt: skip
     """One window group's shadows (``sweep.shadows``): of its matched cells
     (``m``, the level's matches, held to eligibility), or of every eligible
     cell, matched or not. Eligible cells are found from each query's
@@ -1066,7 +1065,7 @@ _SHADOW_ARRAYS = 8
 
 def _shadow_rows(block, rows, channel_mz, charge, channel_query, ordinal, cell_row, cell_channel,
                  shadowed: ShadowSettings, level: int, kw,
-                 own: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None) -> Shadows:  # fmt: skip
+                 own: np.ndarray | None = None) -> Shadows:  # fmt: skip
     """The shadows of the cells (``cell_row``, ``cell_channel``) that have
     any, a bounded chunk of them at a time, each cell's positions matched in
     its own scan alone (``shadows.shadow_cells``). A cell whose channel its
@@ -1078,9 +1077,9 @@ def _shadow_rows(block, rows, channel_mz, charge, channel_query, ordinal, cell_r
     the tolerance of it but inside the range, is in the pilot's ``count``
     and not in a rate over ``exposed``; Codex's third review of §1.5 found
     40 hits over 39 exposed). A position on the cell's ion's own isotopes
-    (``own``: each channel's isotope and the lowest and highest its plan
-    places for its ion, ``shadows.own_positions``) is neither (M7, M2, S2)."""
-    from constellation.massspec.sweep.shadows import exposure, own_positions
+    (``own``: each channel's ``shadows.own_positions`` bit mask, from
+    ``QueryPlan.own_positions_at``) is neither (M7, M2, S2)."""
+    from constellation.massspec.sweep.shadows import exposure
 
     budget = _shadow_budget(shadowed, kw)
     ledger = getattr(block, "ledger", None)
@@ -1092,8 +1091,7 @@ def _shadow_rows(block, rows, channel_mz, charge, channel_query, ordinal, cell_r
             seen = ledger.acquired(ledger_rows[rows[cr]], channel_mz[cc])
             if not seen.all():
                 cr, cc = cr[seen], cc[seen]
-        mine = None if own is None else own_positions(own[0][cc], own[1][cc], own[2][cc], channel_mz[cc], charge[cc],
-                                                      shadowed)  # fmt: skip
+        mine = None if own is None else np.asarray(own, np.int64)[cc]
         at, count, intensity, hits = shadow_cells(block.mz, block.intensity, block.offsets, rows, channel_mz,
                                                   charge, cr, cc, shadowed, finite=True, own=mine,
                                                   max_elements=kw.get("max_elements"))  # fmt: skip

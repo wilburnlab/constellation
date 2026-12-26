@@ -57,15 +57,29 @@ def integral_array(name: str, values, *, lo: int | None = None, hi: int | None =
     return out
 
 
-def probability_array(name: str, values, *, nan_rows: bool = False, slack: float = 0.0) -> np.ndarray:
+def probability_array(name: str, values, *, nan_rows: bool = False, slack: float = 0.0,
+                      distribution: bool = False) -> np.ndarray:  # fmt: skip
     """``values`` as float64, each finite and in [0, 1] (above 1 by at most
     ``slack``: a computed share's rounding). With ``nan_rows``, a row (the
-    last axis) wholly NaN is allowed too: a quantity not modelled there."""
+    last axis) wholly NaN is allowed too: a quantity not modelled there.
+    With ``distribution``, each row (the last axis) is a distribution's
+    shares, summing to at most 1 (by ``slack`` again): the second Claude
+    review of ladder-evidence §1.3 found ``P_F = P_C = [1, 1]`` read as
+    shares, each in [0, 1], and J came out 2. Transmissions are not a
+    distribution (two isotopes can each be wholly transmitted), and are
+    checked without it."""
     a = np.asarray(values, np.float64)
     bad = ~(np.isfinite(a) & (a >= 0.0) & (a <= 1.0 + slack))
+    unmodelled = None
     if nan_rows and a.ndim >= 1 and a.size:
         unmodelled = np.isnan(a).all(axis=-1, keepdims=True)
         bad &= ~np.broadcast_to(unmodelled, a.shape)
     if bad.any():
         raise ValueError(f"{name} are probabilities: finite, in [0, 1]")
+    if distribution and a.ndim >= 1 and a.size:
+        total = np.where(np.isnan(a), 0.0, a).sum(axis=-1)
+        over = total > 1.0 + slack
+        if over.any():
+            raise ValueError(f"{name} are each row a distribution's shares, summing to at most 1; a row sums to "
+                             f"{float(total[over].reshape(-1)[0])!r}")  # fmt: skip
     return a

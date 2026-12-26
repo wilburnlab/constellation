@@ -161,10 +161,13 @@ def test_h9_a_cell_on_a_curve_has_its_shadows_and_their_exposure(tmp_path, layou
     curve's axis the channel and every shadow position is acquired, at MS1
     and MS2 (it was count and exposure −1). At MS1 the plan's isotope
     channels reach M+7, so +4 to +7 are the precursor's own isotopes, not
-    chance, and are not exposed (M7, Codex's re-review of §1.3): 16 of the
-    20 positions above the channel."""
+    chance, and are not exposed (M7, Codex's re-review of §1.3), nor are +8
+    and +9, its M+8 and M+9 at their own m/z within 17 and 19 ppm of their
+    positions (the second Claude review of §1.3, F2; the shadow is planted
+    at +10, 21 ppm from its M+10): 14 of the 20 positions above the
+    channel."""
     y, z = float(_PLAN.fragments.mz[5]), int(_PLAN.fragments.fragment_charge[5])
-    s = _scans([_X + 0.003, _X + 0.003 + 8 * MASS_CLUSTER_SPACING / 2], [25.0, 25.0], start=_X + 0.001)
+    s = _scans([_X + 0.003, _X + 0.003 + 10 * MASS_CLUSTER_SPACING / 2], [25.0, 25.0], start=_X + 0.001)
     s[1].update(mz=np.array([y + 0.003, y + 0.003 + 4 * MASS_CLUSTER_SPACING / z]), intensity=np.ones(2),
                 scan_window_lower=y + 0.001)  # fmt: skip
     b = _on_axis(tmp_path, "shift", s, w._axis("a", 0.003))
@@ -175,7 +178,7 @@ def test_h9_a_cell_on_a_curve_has_its_shadows_and_their_exposure(tmp_path, layou
           layout=layout)  # fmt: skip
     for level in levels:
         got = _Cells.seen[level]
-        exposed = {1: 16, 2: 20}[level]
+        exposed = {1: 14, 2: 20}[level]
         assert got["matched"] == [True] and got["shadow_count"] == [1] and got["shadow_exposed"] == [exposed], \
             (level, got)  # fmt: skip
         assert got["shadow_exposed_hits"] == [1]
@@ -490,10 +493,12 @@ def test_m13_a_share_at_another_mass_is_not_complete(tmp_path):
     q, c = _PLAN.to_tables()
     iso = c.column("isotope").to_pylist()
     iso[6] = 0
-    dupe = QueryPlan.from_tables(q, c.set_column(c.schema.get_field_index("isotope"), "isotope",
-                                                 pa.array(iso, pa.int8())))  # fmt: skip
     b = w._bundle(tmp_path, _scans([_X, float(_PLAN.isotopes.mz[6])], [25.0, 75.0]), "dupe")
+    # Refused where the tables are given, since the second Claude review of
+    # ladder-evidence §1.3 (M-B: given tables are held to their queries).
     with pytest.raises(ValueError, match="isotope"):
+        dupe = QueryPlan.from_tables(q, c.set_column(c.schema.get_field_index("isotope"), "isotope",
+                                                     pa.array(iso, pa.int8())))  # fmt: skip
         _share(b, dupe)
 
 

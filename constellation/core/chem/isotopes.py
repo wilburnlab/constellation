@@ -381,6 +381,11 @@ def isotope_distributions(counts: np.ndarray, n_peaks: int) -> np.ndarray:
     from constellation.core.validate import integral, integral_array
 
     counts = integral_array("a composition's atom counts", counts, lo=0)
+    # One column an element, as :func:`isotope_mass_defects` holds them (the
+    # second Claude review of §1.3: a (1, 5) array was read as five
+    # elements here and refused there).
+    if counts.ndim != 2 or counts.shape[1] != len(ELEMENT_SYMBOLS):
+        raise ValueError(f"counts must be (N, {len(ELEMENT_SYMBOLS)}); got {counts.shape}")
     n_peaks = integral("n_peaks", n_peaks, lo=0)
     n = counts.shape[0]
     out = np.zeros((n, n_peaks), dtype=np.float64)
@@ -489,14 +494,22 @@ def _truncated_product(a: np.ndarray, b: np.ndarray) -> np.ndarray:
     coefficient summed over j in increasing order, one elementwise step a
     term: a row's value depends on its own coefficients alone, whatever
     else is in the array (no matrix product, whose blocking changes the
-    rounding with the batch: Codex's re-review of ladder-evidence §1.3)."""
+    rounding with the batch: Codex's re-review of ladder-evidence §1.3).
+    The terms are laid out coefficient-major, so each step reads and writes
+    contiguous memory: the same operations in the same order, bit for bit,
+    5 to 7 times faster than over the rows' strided columns (the second
+    Claude review of §1.3, which places a shadow's own isotopes with these
+    defects)."""
     k = a.shape[-1]
-    out = np.zeros(np.broadcast_shapes(a.shape, b.shape))
+    shape = np.broadcast_shapes(a.shape, b.shape)
+    at = np.ascontiguousarray(np.moveaxis(np.broadcast_to(a, shape), -1, 0))
+    bt = np.ascontiguousarray(np.moveaxis(np.broadcast_to(b, shape), -1, 0))
+    out = np.zeros((k, *shape[:-1]))
     for i in range(k):
-        acc = out[..., i]
+        acc = out[i]
         for j in range(i + 1):
-            acc += a[..., j] * b[..., i - j]
-    return out
+            acc += at[j] * bt[i - j]
+    return np.moveaxis(out, 0, -1)
 
 
 @functools.lru_cache(maxsize=1 << 14)

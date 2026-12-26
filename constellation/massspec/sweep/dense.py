@@ -338,6 +338,12 @@ def dense_view(batch: QueryBatch, level: int, *, queries: np.ndarray | None = No
             f"the dense view holds one value per cell, and MS{level}'s 'all' rule gives a cell every point "
             "within tolerance: use the cell view (QueryBatch.cells), or match the level with 'nearest' or 'sum'"
         )
+    if queries is not None:
+        # Until the second Claude review of §1.3 (L-7) [1.0, 2.0] was cast to
+        # query numbers here, where the batch's own subsets refuse it.
+        given = np.asarray(queries)
+        if given.ndim != 1 or (given.size and not np.issubdtype(given.dtype, np.integer)):
+            raise ValueError("dense(queries=...) takes a one-dimensional array of the batch's query numbers")
     qs = np.asarray(batch.queries if queries is None else queries, dtype=np.int64)
     if queries is not None and qs.size:
         # Unsorted queries raised an obscure error and a repeated one came
@@ -505,7 +511,7 @@ def _shadows(batch, level, qs, qpos, pr, slot, n_s, n_c, matched, measured, valu
     whose channel its scan acquired, ``measured``, and under
     ``cells="matched"`` matched) 0, NaN and its exposure, then each shadow
     row laid onto its cell."""
-    from constellation.massspec.sweep.shadows import exposure, isotope_bounds, own_positions
+    from constellation.massspec.sweep.shadows import exposure
 
     shadowed = batch.settings.shadows_for(level)
     if shadowed is None:
@@ -521,9 +527,7 @@ def _shadows(batch, level, qs, qpos, pr, slot, n_s, n_c, matched, measured, valu
     if gq.size:
         channels = batch.plan.channels_for_level(level)
         charge = per_channel(channels.fragment_charge if level > 1 else channels.precursor_charge, 0, np.int64)
-        isotope = per_channel(channels.isotope, 0, np.int64)
-        bottom, top = isotope_bounds(channels, c_at[gq, gc], batch.plan.settings.fragment_isotopes)
-        own = own_positions(isotope[gq, gc], bottom, top, mz[gq, gc], charge[gq, gc], shadowed)
+        own = batch.plan.own_positions_at(level, c_at[gq, gc], shadowed)
         exposed[gq, gs, gc] = exposure(batch.scans, row[gq, gs], mz[gq, gc], charge[gq, gc], shadowed, own=own)
     sh = batch.shadows_of(level, qs)
     if sh.n:

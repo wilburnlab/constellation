@@ -286,32 +286,47 @@ def isotope_bounds(channels, at: np.ndarray, fragment_isotopes: int) -> tuple[np
 
 
 def own_positions(isotope: np.ndarray, bottom: np.ndarray, top: np.ndarray, channel_mz: np.ndarray,
-                  channel_charge: np.ndarray, settings: ShadowSettings) -> np.ndarray:  # fmt: skip
+                  channel_charge: np.ndarray, settings: ShadowSettings, *, lightest: np.ndarray | None = None,
+                  reach: np.ndarray | None = None, own_mz: np.ndarray | None = None,
+                  m0: np.ndarray | None = None) -> np.ndarray:  # fmt: skip
     """Per cell, a bit mask over the shifts: bit j where the j-th position
     lies on one of the cell's ion's own isotopes. Such a position is the ion
     itself, not chance, and is neither a hit nor exposed. Position k of a
     channel of isotope i is the ion's isotope i + k:
 
-    - wherever its plan places that isotope, ``bottom <= i + k <= top``
+    - wherever its plan places that isotope, ``bottom <= i + k <= top``,
+      and the ion can have it (below)
       (``bottom`` and ``top`` from :func:`isotope_bounds`; M7, Codex's
       review of §1.3: y8⁺ of PEPTIDEMK in five isotopes, its M0 and M+4 each
       counted the other as background, at 100 and 100,000; and M2, the Claude
       review of §1.3: with ``isotope_offsets`` −4..0 an M0 counted its own
       M−4);
-    - and wherever else the ion has that isotope physically, above the
-      plan's top, or below its bottom when the plan places isotopes below 0
-      (incomplete labelling's lighter forms), if the isotope lies within
-      the position's tolerance: the lattice step Δ and the ¹³C spacing δ
-      part by |k|·|Δ − δ|/z Th, inside ±20 ppm up to k ≈ 7 at 1000 Th 1+ and
-      k ≈ 14 at 2+ (S2, the Claude review of §1.5: an ion alone with its
-      envelope read h = 4 at 1000 Th 1+ and 11 at 2+, rising with its own
-      intensity). The isotope is taken at the channel's m/z + k·δ/z (a
-      fragment's isotopes beyond its plan's are not binned, so their
-      defects are not known; δ is where they lie to within a few mDa).
-      There is no cap on how far up an isotope is taken to exist: one at
-      M+20 is real for a large ion and too faint to matter for a small one,
-      and too far from its position to be excluded for either at |k| ≥ 15
-      below 2000 Th.
+    - and wherever else the ion has that isotope physically, if it lies
+      within the position's tolerance. Physically: from the ion's
+      ``lightest`` isotope (at most 0: an unlabelled ion has none below
+      M0, a labelled one its lighter forms under incomplete labelling, down
+      to its fixed heavy atoms' spans; default 0) to its ``reach`` (the
+      most extra neutrons its atoms can carry; -1 or None: not known, no
+      bound). Until the second Claude review of §1.3 every isotope below
+      M0 was the ion's own wherever the plan placed one there, so
+      ``ChannelSettings.for_scoring``'s M−1 hid a chance hit at M0 − 6
+      steps of an unlabelled peptide (count 1 of 35 exposed without M−1,
+      0 of 30 with it). Past its reach an ion's envelope is exactly 0, so
+      a position there is chance even where the plan places the isotope
+      (PI, 2026-12-26: the exclusion is bounded by the reach, with no
+      abundance floor; ``fragment_isotopes=21`` put M+4..M+20 of a
+      ``<13C><15N>`` b1⁺ with a reach of 5 out of its M0's count).
+    - Within tolerance: the isotope at its own m/z, ``own_mz[:, i + k]``
+      (the ion's binned isotope means, ``core.chem.isotopes.
+      isotope_mass_defects``; NaN or beyond its columns: on the ¹³C
+      spacing δ from ``m0``, the ion's M0 m/z, or from the channel), against
+      the position ``m + k·Δ/z``. The lattice step Δ and δ part by
+      |k|·|Δ − δ|/z Th, inside ±20 ppm up to k ≈ 7 at 1000 Th 1+ and k ≈ 14
+      at 2+ (S2, the Claude review of §1.5); an isotope's own defect moves
+      it from there (an S-rich fragment's M+4, 1–2 % of its apex, 12 ppm
+      from its position where the spacing put it at 22, was counted as
+      chance until the second Claude review of §1.3). Without ``own_mz``
+      and ``m0``, the spacing from the channel (the rule before it).
 
     So a lone ion's shadows hold nothing of its own (the pilot's chance
     count included it: a PI decision, ``ladder-evidence.md`` §1.3). Under
@@ -320,19 +335,38 @@ def own_positions(isotope: np.ndarray, bottom: np.ndarray, top: np.ndarray, chan
     from constellation.massspec.sweep.kernel import _half
 
     isotope = np.asarray(isotope, np.int64)
-    if settings.count == "points" or isotope.size == 0:
-        return np.zeros(isotope.size, np.int64)
+    n = isotope.size
+    if settings.count == "points" or n == 0:
+        return np.zeros(n, np.int64)
     shifts = np.asarray(settings.shifts, np.int64)
     bottom = np.asarray(bottom, np.int64)[:, None]
     at = isotope[:, None] + shifts[None, :]
     placed = (at >= bottom) & (at <= np.asarray(top, np.int64)[:, None])
     pos = positions(channel_mz, channel_charge, settings)
+    half = _half(pos, settings.tolerance_ppm, "ppm")
     z = np.maximum(np.abs(np.asarray(channel_charge, np.float64)), 1.0)[:, None]
-    near = np.abs(shifts[None, :] * (ISOTOPE_MASS_DIFF - settings.spacing) / z) <= _half(pos, settings.tolerance_ppm,
-                                                                                         "ppm")  # fmt: skip
-    physical = (at >= 0) | (bottom < 0)
-    own = placed | (near & physical)
-    return (own.astype(np.int64) << np.arange(shifts.size, dtype=np.int64)[None, :]).sum(axis=1)
+    low = np.zeros((n, 1), np.int64) if lightest is None else np.asarray(lightest, np.int64)[:, None]
+    high = np.full((n, 1), -1, np.int64) if reach is None else np.asarray(reach, np.int64)[:, None]
+    physical = (at >= low) & ((high < 0) | (at <= high))
+    if own_mz is None and m0 is None:
+        near = np.abs(shifts[None, :] * (ISOTOPE_MASS_DIFF - settings.spacing) / z) <= half
+    else:
+        mz = np.asarray(channel_mz, np.float64)[:, None]
+        base = mz - isotope[:, None] * ISOTOPE_MASS_DIFF / z
+        if m0 is not None:
+            given = np.asarray(m0, np.float64)[:, None]
+            base = np.where(np.isfinite(given), given, base)
+        own = base + at * ISOTOPE_MASS_DIFF / z
+        if own_mz is not None:
+            table = np.asarray(own_mz, np.float64)
+            width = table.shape[1]
+            if width:
+                inside = (at >= 0) & (at < width)
+                exact = np.where(inside, table[np.arange(n)[:, None], np.clip(at, 0, width - 1)], np.nan)
+                own = np.where(np.isfinite(exact), exact, own)
+        near = np.abs(pos - own) <= half
+    mine = (placed | near) & physical
+    return (mine.astype(np.int64) << np.arange(shifts.size, dtype=np.int64)[None, :]).sum(axis=1)
 
 
 def _bits(mask: np.ndarray, k: int) -> np.ndarray:

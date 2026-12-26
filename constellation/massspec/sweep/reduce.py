@@ -982,7 +982,7 @@ class QueryBatch:
         an unmatched cell was given none (-1, NaN, 0, -1), nor was a cell
         whose channel its scan did not acquire (a match there is kept as a
         cell, but no shadow is judged around a channel never measured)."""
-        from constellation.massspec.sweep.shadows import exposure, isotope_bounds, own_positions
+        from constellation.massspec.sweep.shadows import exposure
 
         shadowed = self.settings.shadows_for(cells.level)
         if shadowed is None:
@@ -1006,8 +1006,7 @@ class QueryBatch:
             kind = "fragment_charge" if cells.level > 1 else "precursor_charge"
             idx = cells.channel_index[rest]
             charge = getattr(cells.channels, kind)[idx]
-            bottom, top = isotope_bounds(cells.channels, idx, self.plan.settings.fragment_isotopes)
-            own = own_positions(cells.channels.isotope[idx], bottom, top, cells.channels.mz[idx], charge, shadowed)
+            own = self.plan.own_positions_at(cells.level, idx, shadowed)
             exposed[rest] = exposure(self.scans, cells.row[rest], cells.channels.mz[idx], charge, shadowed,
                                      own=own)  # fmt: skip
         return replace(cells, shadow_count=count, shadow_intensity=intensity, shadow_hits=hits,

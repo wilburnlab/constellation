@@ -1569,6 +1569,22 @@ whose sum over i is the transmitted share S.
     with `label_refused` instead of raising for the batch, and envelopes are exactly 0 past their
     reach.
 
+- **After the second Claude review of §1.3 (2026-12-26; the ladder-evidence plan's §1.3 decisions
+  26–30).** For the sweep:
+  - **Shadows (decision 26, the PI's bound).** An ion's own isotopes run from its lightest form (0
+    unlabelled, whatever offsets the plan places; its labels' spans when labelled) to its reach,
+    past which a position is chance even where the plan places the isotope; within that, a position
+    is the ion's own where the plan places the isotope or where the isotope's own mean m/z
+    (`isotope_mass_defects`) is within its tolerance. One computation for the map, cells and dense
+    view, `QueryPlan.own_positions_at`, kept per plan for the queries asked (0.8–1.3 ms a query the
+    first time at MS2 with three fragment isotopes, 62–350 µs at MS1). The measured table above
+    holds where nothing is known of the ion. `SWEEP_SCHEMA_VERSION` 14.
+  - **Plans (decisions 27–29).** Every plan not read whole under its own digest is recompiled,
+    fragment isotope rows included; runtime modifications are in the chemistry digest; a targets
+    digest binds wherever recorded, and a plan without one refuses targets its queries cannot vouch
+    for; a part's source cannot be cleared; caller arrays are copied; impossible fragment charges
+    and abundances are refused. `XIC_TRACE_SCHEMA_VERSION` 4 (gated traces follow the reach rule).
+
 ## Still to do
 
 - P7: the two-pass gate is built inside a precursor-major unit (`gate_first`, above); the scan-major

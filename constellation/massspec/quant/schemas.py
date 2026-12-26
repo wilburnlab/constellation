@@ -221,7 +221,12 @@ XIC_TARGET_TABLE: pa.Schema = pa.schema(
 #: its scan's acquired m/z range gets no zero row: it was never measured.
 #: 3 (2026-11-11): with zero-filling, a scan read and holding no points gives
 #: its zero rows (it gave none, a gap in the trace).
-XIC_TRACE_SCHEMA_VERSION: int = 3
+#: 4 (2026-12-26, the second Claude review of §1.3, L-5): a gated trace
+#: (``XicTraceReducer(gated=True)``) follows the evidence gate, which the
+#: ladder's fragment-isotope reach changed (decisions 14 and 21): a channel
+#: past what its ion's atoms can reach is no longer evidence, so M+20 of a
+#: lone peptide's fragments gives no rows where it gave them.
+XIC_TRACE_SCHEMA_VERSION: int = 4
 
 
 # Long-form XIC extraction output — one row per matched (target, scan,

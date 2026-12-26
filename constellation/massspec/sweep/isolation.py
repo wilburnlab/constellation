@@ -32,6 +32,7 @@ from typing import Any, ClassVar, Protocol, runtime_checkable
 import numpy as np
 import pyarrow as pa
 
+from constellation.massspec.peptide.channels import UNBOUND_SOURCE, check_source
 from constellation.massspec.sweep.schedule import ragged_arange
 
 __all__ = [
@@ -188,8 +189,12 @@ class IsolationEnvelope:
     truncated: np.ndarray  # float64, (n,)
     modelled: np.ndarray  # bool, (n,)
     #: Per query, a digest of what its envelope was computed from, set by
-    #: the first query plan it is part of (``Channels.source``'s rule).
-    source: np.ndarray | None = field(default=None, repr=False, compare=False)
+    #: the first query plan it is part of (``Channels.source``'s rule:
+    #: ``UNBOUND_SOURCE`` until then, never None).
+    source: Any = field(default=UNBOUND_SOURCE, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        check_source(self.source)
 
     @property
     def n_queries(self) -> int:
@@ -215,7 +220,8 @@ class IsolationEnvelope:
         offsets = np.zeros(queries.size + 1, np.int64)
         np.cumsum(n, out=offsets[1:])
         return IsolationEnvelope(offsets, self.mz[at], self.share[at], self.truncated[queries],
-                                 self.modelled[queries], None if self.source is None else self.source[queries])  # fmt: skip
+                                 self.modelled[queries],
+                                 self.source if self.source is UNBOUND_SOURCE else self.source[queries])  # fmt: skip
 
     @staticmethod
     def concat(parts: Sequence[IsolationEnvelope]) -> IsolationEnvelope:
@@ -228,7 +234,7 @@ class IsolationEnvelope:
             np.concatenate([p.share for p in parts]) if parts else np.empty(0),
             np.concatenate([p.truncated for p in parts]) if parts else np.empty(0),
             np.concatenate([p.modelled for p in parts]) if parts else np.empty(0, bool),
-            np.concatenate([p.source for p in parts]) if parts and all(p.source is not None for p in parts) else None,
+            _joined_sources([p.source for p in parts]),
         )
 
     def table(self) -> pa.Table:
@@ -289,7 +295,12 @@ class IsolationEnvelope:
         their own isotopes: the same arrays, in the same order (by m/z,
         then query, then isotope), at the cost of ``queries``, not the
         plan."""
-        queries = np.asarray(queries, np.int64)
+        # Query numbers, ascending, as :meth:`counts` and :meth:`take` hold
+        # theirs (the second Claude review of §1.3, L-7: ``[-1]`` died on a
+        # negative size, and descending, float and bool numbers were read).
+        queries = _query_numbers(queries, self.n_queries)
+        if queries.size and (np.diff(queries) < 0).any():
+            raise ValueError("points_of takes query numbers in ascending order")
         n = self.offsets[queries + 1] - self.offsets[queries]
         at = ragged_arange(self.offsets[queries], n)
         q = np.repeat(queries, n)
@@ -297,6 +308,18 @@ class IsolationEnvelope:
         q, mz = q[keep], self.mz[at][keep]
         by = np.argsort(mz, kind="stable")
         return q[by], mz[by], queries[n == 0]
+
+
+def _joined_sources(sources: list) -> Any:
+    """Parts' sources joined: every one stamped, or none (mixed is refused,
+    as ``concat_channels`` refuses it)."""
+    bound = [x is not UNBOUND_SOURCE for x in sources]
+    if not sources or not any(bound):
+        return UNBOUND_SOURCE
+    if not all(bound):
+        raise ValueError("envelopes stamped by a query plan joined with envelopes not yet stamped: compile them "
+                         "together")  # fmt: skip
+    return np.concatenate(sources)
 
 
 def _query_numbers(queries, n: int) -> np.ndarray:
