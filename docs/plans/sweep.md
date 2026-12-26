@@ -1349,7 +1349,7 @@ Taken by the fork that fixed the review, for the PI:
   are kept. A read also refuses a file whose stat changed while it was read. **Cost:** one read of
   RF30's 4.5 GB of peaks (49 files) took 2.7 s from the page cache and 12–19 s cold under load 6 on
   this machine (2026-12-25), so a sweep pays one more of them than before; a scoring sweep of RF30
-  takes minutes. Not done: an immutable bundle generation or a reader-writer lock, which would let the
+  takes minutes. (Understated, and since changed: see "Decisions after the Claude review of §1.5".) Not done: an immutable bundle generation or a reader-writer lock, which would let the
   second read go; a bundle being rewritten during a sweep is refused, not waited for. An ABA rewrite
   (B written and A put back between the two reads) still passes, and would give A's result.
 - **Points mode's occupancy (M20).** `count` stays the bench's h (points near the ion, capped) for
@@ -1366,6 +1366,120 @@ Taken by the fork that fixed the review, for the PI:
   `count="points"` only; `window_totals` gains `recompute=`; `run_identity` gains `digests=` and
   returns the same digest for the same bytes; `verify_run` and `precursor_major.file_digests` are new;
   `layout_key` / `find_precursor_major` take `digests=`; `match_by_point` takes `max_elements=`.
+
+### The Claude review of §1.5 (2026-12-25)
+
+Three Claude reviewers read 06326b7 before Codex's sign-off: boundaries (one medium, five low,
+`s15-boundaries.md`), science (four medium or low, one low, `s15-science.md`) and execution (one
+medium, four low, one note, `s15-execution.md`; probes under `/var/tmp/claude-review/s15-*`). Every
+finding is fixed, decided or moved below; each fix has a test in `tests/test_massspec_sweep_review5.py`
+that fails on 06326b7 (13 of its 17 fail there: 3 pin fixes already on 06326b7 that no test held, E2
+twice and E3, and 1 is a control, S1's second case; overlay of `git archive 06326b7` with this
+branch's tests). M24's read count changed with E1, M23's refusal moved to `MzAxis` with L2.
+
+| # | Finding | Fix | Before → after | Test |
+|---|---|---|---|---|
+| M1, E1 | Every bundle sweep read the whole bundle twice (identity, then verify) for an identity only co-isolation uses: a sweep of one scan of a 146 MB bundle hashed 293 MB; on the lab's RF30 peaks on `E:` one read takes 114 s cold, 15.5 s warm. A precursor-major sweep verified the peaks, which it never reads, and not its layout, which it does | The identity is read only when a reducer says it joins by run (`joins_by_run`, `engine.joins_by_run`); a run-joining reducer that does not say so is refused by `WindowTotals.check`, not given a ledger naming no run. A precursor-major sweep reads the files once (layout key and identity from the same read) and checks the files it read by their stat (`precursor_major.layout_stamp`: scan metadata and every layout file), never the peaks again | one scan: 293 MB → 0; precursor-major: 2 reads → 1; a layout rebuilt under the sweep: passed → refused | `test_m1_…`, `test_e1_…` |
+| L1 | `WINDOW_TOTALS_VERSION` unchanged though the brackets changed (S3), so totals kept by older code were found under the same key | Version 6 | 0.9545 from 5f2948d's store → summed again | `test_l1_…` |
+| L2 | A curve with a knot of NaN or inf was refused by the sweep only; `MzAxis`, `load_mz_axis`, `scans.spectrum` and `scans.xic` gave NaN spectra and empty XICs | `MzAxis.__post_init__` refuses it wherever a curve is made, read or saved; `Ledger.on_axis` no longer repeats the check | NaN m/z → refused | `test_l2_…`, `test_m23_…` (review4, updated) |
+| L3 | `layout_key` / `find_precursor_major(digests=)` took another bundle's digests: a copy's judged a stale layout current | `precursor_major.check_digests`: the paths must be the bundle's own, in order (`bundle_files`); `run_identity` uses it too | current → refused | `test_l3_…` |
+| L4 | `verify_run` compared content only: a part replaced by a new file of the same bytes, perhaps read half-way by a worker, passed | `read_bundle` returns the files' stat with their digests; `verify_run(stamp=)` compares it first | passed → refused | `test_l4_…` |
+| L5 | `dense_view` diffed the whole ledger's gap offsets per call | The gap counts of its rows only (M22's rule) | O(scans) → O(rows) | `test_l5_…` |
+| S1 | The query's own judged the window's edge at each isotope's theoretical m/z, the total at each point's observed m/z: a lone peptide whose M+1 sat on the edge read 0.67, complete | The own is every envelope isotope of share ≥ ε that has an agreeing channel, its points counted where their observed m/z is transmitted, the total's rule; the need set (what must be measured) still decides `complete` | 0.67 → 1 | `test_s1_…` |
+| S2 | Shadow positions \|k\| ≥ 4 still hold the ion's own isotopes: Δ and the ¹³C spacing part by k·0.00286/z Th, inside ±20 ppm up to k ≈ 7 at 1000 Th 1+ and k ≈ 14 at 2+, so an ion alone with its envelope had h = 4 (1000 Th 1+) and 11 (2+), rising with its own intensity | Moved to §1.3 (below), not changed here | — | — |
+| S3 | Brackets were the nearest MS1 scans in time whatever they acquired: with two MS1 scans a cycle over different ranges every share was null | A survey is the MS1 scans with no other scan between them; its bracket is the one that acquired most of the window (the nearer on a tie); a weighted bracket that acquired none of it gives `status = "not_acquired"` | null → 1; null → `not_acquired` | `test_s3_…` |
+| S4 | A split centroid of the query's own isotope (a 5 % satellite at +15 ppm) counts as interference under `nearest` (0.952; 1 under `all`) | Decided, not changed (below) | — | — |
+| S5 | A channel of NaN m/z was acquired by every scan (no comparison with NaN is true): 40 of 40 positions exposed, none hit | `Ledger.acquired` (and the dense view's copy of its rule) is False at a non-finite m/z; `QueryPlan` refuses a channel of non-finite m/z | 0/40 → refused | `test_s5_…` |
+| E2 | Each half of H17 (deduplication, bounded batches) could be removed with every test green: 430 MB at N = 8,000 without batching | Tests: points gathered once per distinct interval (N, not N²) and peak memory flat over sliding distinct intervals; each goes red under its mutation | — | `test_e2_…` (two) |
+| E3 | `file_digests`' changed-while-read refusal had no test | Test | — | `test_e3_…` |
+| E4 | review4's docstring said "each failing on 5f2948d" though `l21[float64]` is a control; M24's count held before too | Docstring corrected; M24 now asserts one read per file (it was two, before and after the fourth review) | — | `test_m24_…` |
+| E5 | A relative `work_dir` gave a result whose parts were relative: `table()` found nothing after a chdir (predates the branch, M17's neighbour) | `own_dir` makes the directory absolute | FileNotFoundError → read | `test_e5_…` |
+| E6 | `shadow_cells` ignored the caller's `kernel_elements` and gathered by a fixed 2²⁰ points | The kernel's `max_elements` bounds the gather | — | `test_e6_…` |
+
+### Decisions after the Claude review of §1.5 (2026-12-25)
+
+Taken by the fork that fixed the review, for the PI (Codex signs off later):
+
+- **The run is read only for a reducer that joins by it (M1, E1).** A reducer that joins its batch to
+  anything else of the run by scan number (window totals, `co_isolation`) declares `joins_by_run =
+  True`; only then does the sweep read the peaks and scan metadata for an identity, and only then is
+  `Ledger.source` set. `WindowTotals.check` refuses a batch whose ledger names no run, so a reducer
+  that forgets the flag fails loudly. PR A's reducers (`scorer.py`) must declare it on merge-up.
+- **Reads per operation, and their cost (corrects the fourth review's statement).** Scan-major sweep
+  joining nothing by run: 0 reads (was 2). Scan-major sweep with a run-joining reducer: 2 (the
+  identity, then the check after the workers; both kept, since a scan-major sweep reads the peaks
+  and a rewrite through a memory mapping keeps every stat field, H15). Precursor-major sweep: 1 (the
+  layout's key, the identity from the same read), and a stat check of what it read after (was 2).
+  `window_totals`: 2 when summed (identity, check before keeping), 1 when found kept (its key needs the
+  identity). A scoring step (totals summed, then a precursor-major co-isolation sweep) is 3 reads, was
+  4. **Measured cost of one read:** RF30's 4.5 GB of peaks (49 files) on this machine's Linux
+  filesystem, 2.7 s from the page cache and 12–19 s cold (2026-12-25); RF30's centroid peaks (3.64 GB,
+  16 files) where the lab's runs live, `/mnt/e` (drvfs), **114 s cold and 15.5 s warm** (execution
+  review, 0.03 / 0.23 GB/s). So a scoring step on `E:` costs 47–343 s of hashing; on Linux storage
+  8–57 s. Measured on a 146 MB synthetic bundle: a sweep of one scan hashed 293 MB before, 0 now.
+- **Not done, for the PI: digests recorded when a bundle is written.** The execution review's
+  preferred fix is to record each file's digest when the bundle is written (`convert`, `centroid`,
+  `import-spectra`, the precursor-major build: each already streams every byte), take the identity
+  from that record with the stat as its guard, and hash fully only on request or before keeping
+  totals. It would make every count above 0 or 1, but it makes a bundle immutable by contract (a
+  rewrite through a memory mapping, which the stat cannot see, would then go unnoticed) and touches
+  every writer of a bundle: a decision about what a bundle is, not a fix, so it is left to the PI.
+- **The stat check (L4)** compares each file's path, device, inode, size and modification and change
+  times. It catches every rewrite through new files (`convert --force`), whatever bytes they end in;
+  what it cannot see is a write through a memory mapping that keeps every field, which the content
+  check after a scan-major sweep still catches (an ABA rewrite between the two reads still passes).
+- **The query's own (S1)** is counted by the total's rule: a point is the precursor's when it is
+  matched to a channel of an envelope isotope with share ≥ ε whose channel agrees with the envelope's
+  m/z, and is counted where its observed m/z is transmitted. Isotopes below ε stay out of both the
+  own and the need set (the second review's decision): each such isotope's point, if present, reads
+  as interference, a bias of at most ε of the precursor's signal per isotope.
+- **Own isotopes among the shadows (S2): moved to §1.3, not changed on §1.5.** §1.3
+  (`feat/ladder-fragment-envelope`) already owns a self-shadow exclusion (`own_positions` /
+  `isotope_tops` in `sweep.shadows`, applied in the map, the cells and the dense view; its decision is
+  M7 in `docs/plans/ladder-evidence.md` §1.3), and S2 is that exclusion's neighbour: the ion's
+  physical isotopes beyond the plan's top. A second definition here would be one quantity defined in
+  two places and would conflict at the merge, so `own_positions` is to be extended on §1.3 after §1.5
+  merges into it (coordinator, 2026-12-25). The measurement made before the move, for that
+  extension: how many of a cell's 40 positions lie within ±20 ppm of the ion's own isotope of their
+  step (`m + k·δ/z`, δ = `core.chem`'s ¹³C − ¹²C), monoisotopic channel, by m/z and charge:
+
+  | m/z | 1+ | 2+ | 3+ | 4+ |
+  |---:|---:|---:|---:|---:|
+  | 200 | 0 | 0 | 1 | 2 |
+  | 400 | 0 | 2 | 5 | 8 |
+  | 600 | 1 | 5 | 9 | 13 |
+  | 800 | 2 | 8 | 13 | 19 |
+  | 1000 | 4 | 11 | 18 | 20 |
+  | 1500 | 7 | 18 | 20 | 20 |
+  | 2000 | 11 | 20 | 20 | 20 |
+
+  At most the 20 positive positions (an M+2 channel's are the same: its positions below reach M0
+  only past k = −2, which the shifts never take). An averagine ion alone with its envelope (Poisson
+  isotope shares, λ = neutral mass / 1800 Da, isotopes down to 10⁻³ of the most abundant) had h = 0–3
+  at 1+ and up to 10 at 4+ with them counted, 0 everywhere with them excluded. Not measured on RF30:
+  the positions are a function of each cell's m/z, charge and isotope number alone, so RF30 would
+  only weight this table. Whatever §1.3 does, the pilot's numbers need the positions kept, and a
+  ladder `feature_version` that counts shadows must bump where it changes them.
+- **Brackets among the MS1 scans that acquired the window (S3).** A survey is a run of MS1 scans with
+  no other scan between them; the bracket on each side is its survey's scan that acquired most of the
+  window (`_window_coverage`), the nearer in time on a tie, so a run with one MS1 scan a cycle is
+  unchanged. Where no MS1 scan of the bracketing survey acquired any of it, the bracket is still the
+  nearest, and a share whose weighted bracket has coverage 0 says `status = "not_acquired"` (its
+  purity null), not a bare null.
+- **Split centroids stay as `nearest` reads them (S4).** Counting every point of a channel's
+  tolerance (`AllWithin`) as the query's own would make a satellite of its isotope its own, but it
+  also makes any interferer within tolerance its own: PR A's decision D measured `all` reading a 1/6
+  share as 1. A centroider's split peak or an Orbitrap sideband therefore biases the share low by its
+  share of the isotope (5 % satellite: 0.952); a known bias, documented here and in
+  `sweep.windows`, not changed.
+- **Non-finite m/z (S5)** is acquired nowhere (`Ledger.acquired`, the dense view's acquired mask),
+  and a plan refuses a channel of non-finite m/z at construction, so neither the cell view nor the
+  shadows can see one.
+- **Schema and version changes:** `WINDOW_TOTALS_VERSION` 6 (the totals and `CoIsolation`); the
+  share's `status` gains `"not_acquired"`; `precursor_major.{bundle_files, read_bundle,
+  stat_stamp, layout_stamp, check_digests}` are new; `verify_run` takes `stamp=`; `shadow_cells`
+  passes the kernel's `max_elements` to its gather; a `Reducer` may declare `joins_by_run`. No sweep
+  table schema changes.
 
 ## The fragment isotope envelope (2026-12-25, `feat/ladder-fragment-envelope`, §1.3 of the ladder-evidence plan)
 

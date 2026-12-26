@@ -49,20 +49,35 @@ query's own alike (Codex's second review of §1.5):
   at its interval's edge), each interpolated in retention time to the MS2
   scan, and then divided: between 1/1 and 0/99 the midpoint is 0.01, not
   the 0.5 of interpolated ratios. The query's own is the precursor's
-  signal over a fixed set of its isotopes: those of its envelope with a
-  share of at least the isolation's ``epsilon`` that the window transmits
-  (the isotopes that made the pair eligible). It is the points matched to
-  its channels for those isotopes, each counted **once** however many
-  channels matched it, by the rule above. It is known at a bracket only
-  where the query has a channel for every isotope of the set, each channel
+  signal: the points matched to its channels for the isotopes of its
+  envelope with a share of at least the isolation's ``epsilon`` (each
+  channel at the envelope's m/z), each counted **once** however many
+  channels matched it, by the rule above, the total's own, so the own is
+  the total restricted to the query's points. Which of those isotopes the
+  window transmits at their theoretical m/z (the isotopes that made the
+  pair eligible) decides only whether the share is complete: it is known
+  at a bracket only where the query has a channel for every isotope of
+  that set, each channel
   at the envelope's m/z within the MS1 tolerance (a supplied precursor m/z
   and a sequence-derived channel can disagree) and acquired by the
   bracket (``Ledger.acquired`` at the channel's m/z, as the cell view
   judges a cell), and the query's MS1 was swept there; otherwise null.
-  Channels for other isotopes (more of the envelope, an M-1) are ignored,
-  so reporting more channels never changes the share. A query's MS1 cells
+  Channels for other isotopes (an M-1, another charge, one off the
+  envelope's mass, one below epsilon) are ignored, so reporting more
+  channels never changes the share. A point of the precursor that its
+  channel's rule does not take (under ``nearest``, a centroider's split
+  peak or an Orbitrap sideband within the tolerance of a point nearer the
+  channel) counts as the rest's: a known bias low by its share of the
+  isotope (a 5 % satellite of each isotope read 0.952), kept because
+  ``all`` would make every point within tolerance the query's own,
+  interferers included (the Claude review of §1.5). A query's MS1 cells
   reach both brackets of every MS2 scan it is eligible in when its plan is
   widened by :func:`with_ms1_brackets`, which moves its MS1 interval only.
+
+  The brackets are the MS1 scans of the survey before and the survey
+  after the MS2 scan (MS1 scans with no other scan between them) that
+  acquired most of its window (:func:`ms1_brackets`): the nearest MS1 scans
+  where a cycle has one.
 
   The interpolation weight of the bracket after is
   ``f = (t − t_prev) / (t_next − t_prev)`` (½ where the two share a time).
@@ -131,7 +146,15 @@ __all__ = [
 #: ``Ledger.on_axis``), and nested ranges merged; a share with no
 #: precursor m/z to anchor its envelope, or a channel off the envelope's
 #: mass, is unknown and not ``complete``.
-WINDOW_TOTALS_VERSION = 5
+#: 6 (the Claude review of §1.5): a bracket is the MS1 scan of the run of
+#: MS1 scans before (after) the MS2 scan that acquired most of its window,
+#: not the nearest in time whatever it acquired; the query's own counts its
+#: envelope's points by the total's rule (observed m/z transmitted), not
+#: only those of isotopes the window transmits in theory; a share with no
+#: bracket that acquired its window says so (``status`` ``not_acquired``).
+#: Totals kept under 5 were made by code that read a run's identity once
+#: per process, and could hold another run's sums under its key.
+WINDOW_TOTALS_VERSION = 6
 
 WINDOW_TOTAL_TABLE: pa.Schema = pa.schema(
     [
@@ -177,7 +200,9 @@ CO_ISOLATION_TABLE: pa.Schema = pa.schema(
         # acquired part, not a bound on the whole window's.
         pa.field("partial", pa.bool_(), nullable=True),
         # Which brackets the share is from: "both", "prev" or "next" (one
-        # with no weight, or the run's only one); null where unknown.
+        # with no weight, or the run's only one); "not_acquired" where a
+        # bracket of positive weight acquired none of the window; null where
+        # otherwise unknown.
         pa.field("status", pa.string(), nullable=True),
         # The weight of the bracket after, (t - t_prev) / (t_next - t_prev);
         # null where the scan has no bracket.
@@ -199,20 +224,83 @@ register_schema("CoIsolation", CO_ISOLATION_TABLE)
 # ── brackets ──────────────────────────────────────────────────────────
 
 
-def ms1_brackets(scan, level, rt) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+def ms1_brackets(scan, level, rt, *, coverage=None) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """For every MS2 scan (level > 1, with a time): its row, and the rows of
-    the last MS1 scan before it and the first after it in acquisition order
-    (by time, then scan number), -1 where there is none."""
+    the MS1 scans that bracket it before and after, -1 where there is none.
+
+    Scans are taken in acquisition order (by time, then scan number), and
+    the MS1 scans that come together, with no other scan between them, are
+    one survey (a split-range or BoxCar MS1 is several scans). The bracket
+    before is, of the last survey before the MS2 scan, the scan whose
+    ``coverage(ms1_rows, ms2_rows)`` (the share of the MS2 scan's window it
+    acquired) is largest, the later of a tie; the bracket after, of the
+    first survey after it, the earlier of a tie. A survey of one scan gives
+    that scan, as does no ``coverage``: the nearest MS1 scans in time, as
+    every bracket was until the Claude review of §1.5, when with two MS1
+    scans a cycle over 300–700 and 700–1200 Th the nearer acquired none of
+    a window at 500 Th and every share of the run was null."""
     scan, level, rt = (np.asarray(a) for a in (scan, level, rt))
     timed = np.flatnonzero(~np.isnan(rt))
     timed = timed[np.lexsort((scan[timed], rt[timed]))]
     is_ms1 = level[timed] == 1
     ms1_at = np.flatnonzero(is_ms1)
     ms2 = np.flatnonzero(~is_ms1)
+    rows = timed[ms2].astype(np.int64)
+    if ms1_at.size == 0:
+        none = np.full(ms2.size, -1, np.int64)
+        return rows, none, none.copy()
     k = np.searchsorted(ms1_at, ms2)
-    prev = np.where(k > 0, timed[ms1_at[np.maximum(k - 1, 0)]] if ms1_at.size else -1, -1)
-    nxt = np.where(k < ms1_at.size, timed[ms1_at[np.minimum(k, max(ms1_at.size - 1, 0))]] if ms1_at.size else -1, -1)
-    return timed[ms2].astype(np.int64), prev.astype(np.int64), nxt.astype(np.int64)
+    # Surveys: MS1 positions with no scan between them share one; each
+    # survey's first and last place in ``ms1_at``.
+    new = np.r_[True, np.diff(ms1_at) > 1]
+    survey = np.cumsum(new) - 1
+    first = np.flatnonzero(new)
+    last = np.r_[first[1:] - 1, ms1_at.size - 1]
+    has_p, has_n = k > 0, k < ms1_at.size
+    prev_survey = survey[np.maximum(k - 1, 0)]
+    next_survey = survey[np.minimum(k, ms1_at.size - 1)]
+
+    def choose(has, sv, latest):
+        out = np.full(ms2.size, -1, np.int64)
+        lo, hi = first[sv], last[sv]
+        nearest = np.where(latest, hi, lo)
+        out[has] = timed[ms1_at[nearest[has]]]
+        size = hi - lo + 1
+        several = has & (size > 1)
+        if coverage is None or not several.any():
+            return out
+        from constellation.massspec.sweep.schedule import ragged_arange
+
+        which = np.flatnonzero(several)
+        n = size[which]
+        cand = ragged_arange(lo[which], n)
+        at = np.repeat(np.arange(which.size), n)
+        c = np.asarray(coverage(timed[ms1_at[cand]].astype(np.int64), rows[which][at]), np.float64)
+        c = np.where(np.isnan(c), -1.0, c)
+        # The largest coverage, then the nearest in time: the later before
+        # the MS2 scan, the earlier after it.
+        tie = cand if latest else -cand
+        by = np.lexsort((tie, c, at))
+        best = by[np.r_[at[by][1:] != at[by][:-1], True]]
+        out[which] = timed[ms1_at[cand[best]]]
+        return out
+
+    return rows, choose(has_p, prev_survey, True), choose(has_n, next_survey, False)
+
+
+def _brackets(ledger) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """:func:`ms1_brackets` of a ledger's scans, each judged by the share of
+    the MS2 scan's window it acquired (``_window_coverage``): the one choice
+    of brackets the totals and the plan's MS1 intervals are made with."""
+    def coverage(ms1_rows, ms2_rows):
+        lower, upper = ledger.lower[ms2_rows], ledger.upper[ms2_rows]
+        ok = np.isfinite(lower) & np.isfinite(upper) & (upper >= lower)
+        out = np.full(ms1_rows.size, np.nan)
+        if ok.any():
+            out[ok] = _window_coverage(ledger, ms1_rows[ok], lower[ok], upper[ok])
+        return out
+
+    return ms1_brackets(ledger.scan, ledger.level, ledger.rt, coverage=coverage)
 
 
 def with_ms1_brackets(plan, ledger):
@@ -230,7 +318,7 @@ def with_ms1_brackets(plan, ledger):
         bundle = Path(ledger)
         require_scans(read_bundle_manifest(bundle), bundle, "MS1 brackets")
         ledger = _scan_metadata(bundle, source=None)
-    rows, prev, nxt = ms1_brackets(ledger.scan, ledger.level, ledger.rt)
+    rows, prev, nxt = _brackets(ledger)
     lo, hi = plan.rt_lo.astype(np.float64), plan.rt_hi.astype(np.float64)
     # Widened from the MS1 interval the plan has (its own where it has one):
     # a union, never narrower (Codex's third review of §1.5: an interval of
@@ -448,7 +536,7 @@ def _window_sums(bundle: Path, ledger, axis, ms1: np.ndarray, lower: np.ndarray,
 def _assemble(bundle: Path, ledger, axis, block_rows: int) -> pa.Table:
     """One row per MS2 scan with a window and a bracketing MS1 scan, by
     scan number: its window, its brackets and the total at each."""
-    rows, prev, nxt = ms1_brackets(ledger.scan, ledger.level, ledger.rt)
+    rows, prev, nxt = _brackets(ledger)
     lower, upper = ledger.lower[rows], ledger.upper[rows]
     keep = np.isfinite(lower) & np.isfinite(upper) & (upper >= lower) & ((prev >= 0) | (nxt >= 0))
     rows, prev, nxt, lower, upper = rows[keep], prev[keep], nxt[keep], lower[keep], upper[keep]
@@ -540,7 +628,10 @@ class WindowTotals:
         numbered alike, another m/z curve (by key or by its values: a curve
         saved again under its key), a ledger whose acquired ranges are on
         another curve, or another filter."""
-        if self.source is None or batch.scans.source is None or self.source != batch.scans.source:
+        if batch.scans.source is None:
+            raise ValueError("the sweep read no run identity for these window totals to be checked against: give "
+                             "the reducer that joins them a true joins_by_run (sweep.engine.joins_by_run)")  # fmt: skip
+        if self.source is None or self.source != batch.scans.source:
             raise ValueError("these window totals are of another run (or of none recorded) than the sweep's: "
                              "a join by scan number would take one run's windows for another's")  # fmt: skip
         if self.mz_axis != batch.settings.mz_axis:
@@ -655,7 +746,9 @@ class CoIsolation:
     purity: np.ndarray
     clipped: np.ndarray
     partial: np.ndarray
-    #: "both", "prev" or "next", None where unknown (object array).
+    #: "both", "prev" or "next"; "not_acquired" where a bracket of
+    #: positive weight acquired none of the window; None where otherwise
+    #: unknown (object array).
     status: np.ndarray
     weight_next: np.ndarray
     coverage_prev: np.ndarray
@@ -803,12 +896,43 @@ def co_isolation(batch, totals: WindowTotals, *, level: int = 2, queries: np.nda
     agrees = np.abs(req_mz - env_mz) <= _half(req_mz, tol, unit) if req_mz.size else np.ones(0, bool)
     convention = np.ones(n_pairs, bool)
     convention[req_pair[~agrees]] = False
-    # The channels a share counts: the one found for each isotope it needs,
-    # at the envelope's mass. A point matched by any other channel (another
-    # charge, M-1, an isotope the window does not need) is not counted.
-    # (Held as the sorted ids of the batch's channels, not a mask over the
-    # plan's: Codex's third review of §1.5.)
-    counted_ch = np.unique(req_ch[agrees])
+    # The query's own points are those of the isotopes of its envelope with
+    # a share of at least epsilon, each at its charge with its channel at the
+    # envelope's m/z, counted by the total's own rule (acquired, and
+    # transmitted at the point's m/z, wherever the isotope's theoretical m/z
+    # lies): which of them the window transmits in theory (above) decides
+    # only whether the share is complete. Until the Claude review of §1.5 the
+    # own counted only those transmitted in theory, so an M+1 3 ppm beyond
+    # the window's bound, observed 6 ppm inside it, was in the total and not
+    # the own: a lone peptide's share 0.667, complete. An isotope below
+    # epsilon is not the query's (Codex's second review: 75 at M+6, a share
+    # of 6e-4, is interference), so its point is in the total alone.
+    n_env = env.offsets[mine + 1] - env.offsets[mine]
+    e_query = np.repeat(mine, n_env)
+    e_k = ragged_arange(np.zeros(mine.size, np.int64), n_env)
+    e_at = ragged_arange(env.offsets[mine], n_env)
+    e_mz = env.mz[e_at]
+    keep = (e_k <= 62) & (env.share[e_at] >= plan.isolation.epsilon)
+    e_query, e_k, e_mz = e_query[keep], e_k[keep], e_mz[keep]
+    e_found = _find_cells((ch_query, iso.isotope[ch].astype(np.int64) + shift), (e_query, e_k + shift)) \
+        if e_k.size else np.empty(0, np.int64)  # fmt: skip
+    e_has = e_found >= 0
+    e_ch = ch[e_found[e_has]]
+    if iso.tolerance is not None:
+        e_tol, e_unit = iso.tolerance[e_ch], iso.tolerance_unit
+    else:
+        e_tol, e_unit = batch.settings.tolerance(1)
+    e_mz_ch = iso.mz[e_ch]
+    e_agrees = np.abs(e_mz_ch - e_mz[e_has]) <= _half(e_mz_ch, e_tol, e_unit) if e_ch.size else np.ones(0, bool)
+    own_mask = np.zeros(mine.size, np.int64)
+    np.bitwise_or.at(own_mask, np.searchsorted(mine, e_query[e_has][e_agrees]),
+                     np.left_shift(np.int64(1), e_k[e_has][e_agrees]))  # fmt: skip
+    own_bits = own_mask[np.searchsorted(mine, q)] if q.size else np.empty(0, np.int64)
+    # The channels whose points are counted: those of the own isotopes. A
+    # point matched by another channel (another charge, M-1, an isotope off
+    # the envelope's mass) is not counted. (Held as the sorted ids of the
+    # batch's channels, not a mask over the plan's: Codex's third review.)
+    counted_ch = np.unique(e_ch[e_agrees])
 
     # The points matched to each query's channels, each once, with the
     # isotopes whose channels matched it (bit k for M+k; M-1 and the rest
@@ -853,11 +977,12 @@ def co_isolation(batch, totals: WindowTotals, *, level: int = 2, queries: np.nda
         n = np.where(exists, np.searchsorted(point_key, want, side="right") - a, 0)
         at = np.repeat(np.arange(n_pairs, dtype=np.int64), n)
         pt = ragged_arange(a, n)
-        # Counted: of the share's isotopes, acquired, and transmitted at its
-        # own m/z (it is then among the window's total). What is not counted
-        # takes no part in the arithmetic (a NaN beside the window poisoned it).
+        # Counted: of the query's own isotopes, acquired, and transmitted at
+        # its own m/z, the window total's rule (it is then among the total).
+        # What is not counted takes no part in the arithmetic (a NaN beside
+        # the window poisoned it).
         weight = transmission.weight(lower[at], upper[at], point_mz[pt])
-        count = ((point_bits[pt] & need_mask[at]) != 0) & point_seen[pt] & (weight > 0)
+        count = ((point_bits[pt] & own_bits[at]) != 0) & point_seen[pt] & (weight > 0)
         at, pt, weight = at[count], pt[count], weight[count]
         value = point_intensity[pt]
         bad = np.zeros(n_pairs, bool)
@@ -894,6 +1019,11 @@ def co_isolation(batch, totals: WindowTotals, *, level: int = 2, queries: np.nda
     status[usable & both] = "both"
     status[usable & use_p & ~use_n] = "prev"
     status[usable & use_n & ~use_p] = "next"
+    # A bracket of positive weight that acquired none of the window: the
+    # share is unknown because the window was not measured, and says so (a
+    # run whose MS1 scans cover none of a window is a fact of its method).
+    unmeasured = (use_p & (w["prev_coverage"] == 0)) | (use_n & (w["next_coverage"] == 0))
+    status[~usable & unmeasured] = "not_acquired"
     # Partial: a total used (of positive weight) covered part of its window.
     partial = usable & ((use_p & (w["prev_coverage"] < 1.0)) | (use_n & (w["next_coverage"] < 1.0)))
     # A channel off the envelope's mass is not the isotope the share needs:

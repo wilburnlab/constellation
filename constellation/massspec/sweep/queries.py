@@ -161,6 +161,13 @@ class QueryPlan:
             object.__setattr__(self, "envelope", _plan_envelope(
                 self.targets.column("modified_sequence"), np.asarray(self.precursor_charge),
                 np.asarray(self.precursor_mz, np.float64), self.isolation))  # fmt: skip
+        # Every channel at a finite m/z: one of NaN was acquired by every
+        # scan and zero-filled as a measured zero, its shadows a chance rate
+        # of 0 over 40 (the Claude review of §1.5; compiled plans have none,
+        # a plan read back or built by hand could).
+        for kind in (self.isotopes, self.fragments):
+            if kind is not None and not np.isfinite(np.asarray(kind.mz, np.float64)).all():
+                raise ValueError("a plan's channels each have a finite m/z")
         # Both MS1 bounds or neither, a time for every query: a NaN made a
         # precursor-major unit's span NaN, so it read no MS1 (Codex's second
         # review of §1.5).

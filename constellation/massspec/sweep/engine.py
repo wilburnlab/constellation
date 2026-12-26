@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import shutil
 import tempfile
 import uuid
@@ -534,16 +535,18 @@ def run_identity(bundle: Path, *, digests: list | None = None) -> str:
     trusted to."""
     import xxhash
 
-    from constellation.massspec.precursor_major import file_digests
+    from constellation.massspec.precursor_major import bundle_files, check_digests, file_digests
 
     bundle = Path(bundle)
     if digests is None:
         digests = file_digests(bundle)
-    described = json.dumps({"files": [[f.relative_to(bundle).as_posix(), d] for f, d in digests]})
+    check_digests(bundle, digests)
+    names = [f.relative_to(bundle).as_posix() for f in bundle_files(bundle)]
+    described = json.dumps({"files": [[name, d] for name, (_, d) in zip(names, digests, strict=True)]})
     return xxhash.xxh3_128_hexdigest(described.encode())
 
 
-def verify_run(bundle: Path, identity: str, what: str) -> None:
+def verify_run(bundle: Path, identity: str, what: str, *, stamp: tuple | None = None) -> None:
     """Refuse a bundle whose files are no longer the run ``identity`` was
     read from: what was made from them (``what``) mixes two states of it.
     Codex's fourth review of §1.5 replaced the peak parts after a sweep's
@@ -551,7 +554,17 @@ def verify_run(bundle: Path, identity: str, what: str) -> None:
     window totals had been hashed and before they were summed: each result
     named one run and held another's points (22 over 21), and the totals
     were kept under the first run's key, where a later sweep of it found
-    them."""
+    them. ``stamp`` (``precursor_major.read_bundle``'s, taken when the
+    identity was read) must also be unchanged: a rewrite through new files
+    that ends in the same bytes (``convert --force`` replaces each part)
+    can have been read half-way by a worker and still give the same
+    digests (the Claude review of §1.5)."""
+    from constellation.massspec.precursor_major import stat_stamp
+
+    if stamp is not None and stat_stamp(bundle) != stamp:
+        raise ValueError(f"{bundle}: its peak parts or scan metadata changed during {what} (their files were "
+                         f"replaced or their times changed), so it may hold points of two states of the run: run it "
+                         f"again on a bundle no one is writing")  # fmt: skip
     if run_identity(bundle) != identity:
         raise ValueError(f"{bundle}: its peak parts or scan metadata changed during {what}, so it would hold one "
                          f"run's points under another's identity: run it again on a bundle no one is writing")  # fmt: skip
@@ -1080,7 +1093,8 @@ def _shadow_rows(block, rows, channel_mz, charge, channel_query, ordinal, cell_r
                 cr, cc = cr[seen], cc[seen]
         mine = None if own is None else own_positions(own[0][cc], own[1][cc], shadowed)
         at, count, intensity, hits = shadow_cells(block.mz, block.intensity, block.offsets, rows, channel_mz,
-                                                  charge, cr, cc, shadowed, finite=True, own=mine)  # fmt: skip
+                                                  charge, cr, cc, shadowed, finite=True, own=mine,
+                                                  max_elements=kw.get("max_elements"))  # fmt: skip
         if at.size == 0:
             continue
         c = cc[at]
@@ -1205,6 +1219,17 @@ def outputs_of(reducer: Reducer) -> dict[str, pa.Schema]:
     if outputs is not None:
         return dict(outputs)
     return {reducer.name: reducer.schema}
+
+
+def joins_by_run(reducer: Reducer) -> bool:
+    """Whether a reducer joins what it is given to something else of the
+    run by scan number (window totals, ``sweep.windows``), and so needs the
+    ledger to name the run (``Ledger.source``, ``run_identity``): its true
+    ``joins_by_run`` attribute. Only then does a sweep read the run's
+    identity, every byte of its peak parts and scan metadata, before and
+    after; a reducer that joins without saying so is refused by what it
+    joins (``WindowTotals.check``: a ledger of no run)."""
+    return bool(getattr(reducer, "joins_by_run", False))
 
 
 def _reduce(batch: QueryBatch, reducers: Sequence[Reducer]) -> list[dict[str, pa.Table]]:
@@ -1345,14 +1370,27 @@ def sweep(
     elif settings.mz_axis is None:
         settings = replace(settings, _mz_axis_digest=None, _mz_axis_curve=None)
     # The run, read once here for every reader (none for a table of points),
-    # its files' digests also the precursor-major layout's key (Codex's
-    # fourth review of §1.5: they were read once for each).
-    digests = None
-    if not isinstance(source, pa.Table):
-        from constellation.massspec.precursor_major import file_digests
+    # and only where a reducer joins what it is given to something else of
+    # the run by scan (``joins_by_run``: window totals); its files' digests
+    # are also the precursor-major layout's key (Codex's fourth review of
+    # §1.5: they were read once for each). Every sweep of a bundle read the
+    # whole of it twice for an identity nothing else uses, 5–38 s on RF30
+    # for a sweep of one scan (the Claude review of §1.5).
+    # Precursor-major reads its layout and the scan metadata, never the
+    # peaks, so what it read is held by those files' stat (``layout_stamp``)
+    # rather than by the peaks read again: the layout's key held it to the
+    # run when it was found current, and a layout rebuilt under the sweep
+    # changes its files (the Claude review of §1.5: the peaks, which it does
+    # not read, were read again, and the layout it read was not checked).
+    digests, stamp, read = None, None, None
+    if not isinstance(source, pa.Table) and (layout == "precursor_major" or any(map(joins_by_run, reducers))):
+        from constellation.massspec.precursor_major import layout_stamp, read_bundle
 
-        digests = file_digests(Path(source))
-    settings = replace(settings, _run=None if digests is None else run_identity(Path(source), digests=digests))
+        digests, stamp = read_bundle(Path(source))
+        if layout == "precursor_major":
+            read = layout_stamp(Path(source))
+    joined = digests is not None and any(map(joins_by_run, reducers))
+    settings = replace(settings, _run=run_identity(Path(source), digests=digests) if joined else None)
     if layout == "precursor_major":
         from constellation.massspec.sweep.precursor_major import sweep_precursor_major
 
@@ -1360,12 +1398,22 @@ def sweep(
                                        spill_dir=spill_dir, digests=digests)  # fmt: skip
     else:
         result = _sweep(source, plan, settings, reducers, workers, work_dir, progress, window, spill_dir=spill_dir)
-    if settings._run is not None:
+    if read is not None or settings._run is not None:
         # The points read are the run named: read again, after the workers
         # (Codex's fourth review of §1.5: points replaced after the parent
-        # read them gave a result naming one run and holding another's).
+        # read them gave a result naming one run and holding another's),
+        # and their files the ones read (a rewrite ending in the same bytes).
+        # Precursor-major: the files it read unchanged (above).
         try:
-            verify_run(Path(source), settings._run, "the sweep")
+            if read is not None:
+                from constellation.massspec.precursor_major import layout_stamp
+
+                if layout_stamp(Path(source)) != read:
+                    raise ValueError(f"{source}: its precursor-major layout or scan metadata changed during the "
+                                     f"sweep, so it may hold points of two states of the run: run it again on a "
+                                     f"bundle no one is writing")  # fmt: skip
+            else:
+                verify_run(Path(source), settings._run, "the sweep", stamp=stamp)
         except BaseException:
             if result.work is not None:
                 shutil.rmtree(result.work, ignore_errors=True)
@@ -1486,8 +1534,10 @@ def own_dir(work_dir: Path | str) -> Path:
     sweep writes only there, so a later sweep into the same ``work_dir``
     never removes or rewrites what an earlier result reads (until
     2026-11-10 both layouts cleared and reused ``work_dir`` itself, so an
-    earlier result read the later sweep's rows)."""
-    work = Path(work_dir) / f"sweep-{uuid.uuid4().hex[:16]}"
+    earlier result read the later sweep's rows). Absolute, so a result
+    reads its parts after a change of directory (the Claude review of §1.5:
+    a relative ``work_dir`` gave parts no ``table()`` found after a chdir)."""
+    work = Path(os.path.abspath(work_dir)) / f"sweep-{uuid.uuid4().hex[:16]}"
     work.mkdir(parents=True)
     return work
 

@@ -474,12 +474,9 @@ class Ledger:
         for lv in levels:
             xs, ys = axis.knots(lv)
             xs, ys = np.asarray(xs, np.float64), np.asarray(ys, np.float64)
-            # Every knot a finite m/z and shift, one alone included: a single
-            # knot of NaN shift made every corrected point and bound NaN, read
-            # as acquiring everything and counting nothing (0 of 0 with
-            # coverage 1 and complete; Codex's fourth review of §1.5).
-            if not (np.isfinite(xs).all() and np.isfinite(ys).all()):
-                raise ValueError(f"m/z axis {axis.key!r}: its MS{lv} curve has a knot of non-finite m/z or shift")
+            # Every knot is a finite m/z and shift (``MzAxis`` refuses another
+            # where it is made; Codex's fourth review of §1.5 found one of NaN
+            # read as acquiring everything and counting nothing).
             if xs.size > 1:
                 with np.errstate(divide="ignore", invalid="ignore"):
                     slope = np.diff(ys) / np.diff(xs)
@@ -512,9 +509,12 @@ class Ledger:
         """Whether each m/z lies inside its scan's (ledger ``rows``)
         acquired range, inclusive, and not between two of its ranges; a
         scan with no recorded range counts as having acquired everything
-        (:attr:`range_known` says which do)."""
+        (:attr:`range_known` says which do). An m/z that is not finite was
+        acquired nowhere (no comparison with it is true, so it passed for
+        acquired, and a channel of NaN m/z had 40 of 40 shadow positions
+        exposed and none hit: the Claude review of §1.5)."""
         lo, hi = self.scan_lower[rows], self.scan_upper[rows]
-        inside = ~((mz < lo) | (mz > hi))
+        inside = np.isfinite(mz) & ~((mz < lo) | (mz > hi))
         if self.gap_offsets is not None:
             inside &= ~self.in_gap(rows, mz)
         return inside
@@ -1305,7 +1305,11 @@ class Reducer(Protocol):
     queries that passed the evidence gate. A reducer that builds a row for
     every eligible cell (zero-filling, or the dense view) says so with a
     true ``zero_fills`` attribute, so that a sweep sizes its buckets by
-    those rows rather than by matches alone, in memory and on disk.
+    those rows rather than by matches alone, in memory and on disk. A
+    reducer that joins its batch to something else of the run by scan
+    number (window totals) says so with a true ``joins_by_run``
+    (``engine.joins_by_run``): only then is the run's identity read and
+    given to the ledger (``Ledger.source``).
 
     A query's rows may depend only on that query (and the scans), never on
     which other queries share its batch: batches are cut by size, and a
