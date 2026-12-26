@@ -509,7 +509,7 @@ def _scan_metadata(bundle: Path, window: tuple[int, int] | None = None, *, sourc
 RUN_IDENTITY_FILE = ".run_identity.json"
 
 
-def run_identity(bundle: Path, *, digests: list | None = None) -> str:
+def run_identity(bundle: Path, *, digests: list | None = None, stamp: tuple | None = None) -> str:
     """The run a bundle's scans are of (``Ledger.source``): an xxh3-128
     digest over the content digests (``precursor_major.file_digests``, every
     byte) of its peak parts and scan metadata, so two bundles are one run
@@ -535,12 +535,13 @@ def run_identity(bundle: Path, *, digests: list | None = None) -> str:
     trusted to."""
     import xxhash
 
-    from constellation.massspec.precursor_major import bundle_files, check_digests, file_digests
+    from constellation.massspec.precursor_major import bundle_files, check_digests, read_bundle
 
     bundle = Path(bundle)
     if digests is None:
-        digests = file_digests(bundle)
-    check_digests(bundle, digests)
+        digests, stamp = read_bundle(bundle)
+    # Given, they must be current: ``stamp`` the stat they were read under.
+    check_digests(bundle, digests, stamp)
     names = [f.relative_to(bundle).as_posix() for f in bundle_files(bundle)]
     described = json.dumps({"files": [[name, d] for name, (_, d) in zip(names, digests, strict=True)]})
     return xxhash.xxh3_128_hexdigest(described.encode())
@@ -1372,13 +1373,21 @@ def sweep(
         digests, stamp = read_bundle(Path(source))
         if layout == "precursor_major":
             read = layout_stamp(Path(source))
+            # The scan metadata the layout's stat holds is the one digested:
+            # its stat when digested (the last of ``stamp``) and now (the
+            # first of ``read``) agree (the Claude review of §1.5, its second
+            # pass: a scan metadata replaced between the two was read by the
+            # workers under the first's identity).
+            if read[0] != stamp[-1]:
+                raise ValueError(f"{source}: its scan metadata changed as the sweep began: run it again on a "
+                                 f"bundle no one is writing")  # fmt: skip
     joined = digests is not None and any(map(joins_by_run, reducers))
-    settings = replace(settings, _run=run_identity(Path(source), digests=digests) if joined else None)
+    settings = replace(settings, _run=run_identity(Path(source), digests=digests, stamp=stamp) if joined else None)
     if layout == "precursor_major":
         from constellation.massspec.sweep.precursor_major import sweep_precursor_major
 
         result = sweep_precursor_major(source, plan, settings, reducers, workers, work_dir, progress, window,
-                                       spill_dir=spill_dir, digests=digests)  # fmt: skip
+                                       spill_dir=spill_dir, digests=digests, stamp=stamp)  # fmt: skip
     else:
         result = _sweep(source, plan, settings, reducers, workers, work_dir, progress, window, spill_dir=spill_dir)
     if read is not None or settings._run is not None:
@@ -1386,15 +1395,23 @@ def sweep(
         # (Codex's fourth review of §1.5: points replaced after the parent
         # read them gave a result naming one run and holding another's),
         # and their files the ones read (a rewrite ending in the same bytes).
-        # Precursor-major: the files it read unchanged (above).
+        # Precursor-major: the files it read unchanged (above), and where a
+        # reducer joins by run, the scan metadata it read (the run's scans,
+        # under the identity) read again by its bytes, which a write through
+        # a memory mapping changes and its stat does not (the Claude review
+        # of §1.5, its second pass); the peaks it does not read.
         try:
             if read is not None:
-                from constellation.massspec.precursor_major import layout_stamp
+                from constellation.massspec.precursor_major import content_digest, layout_stamp
 
                 if layout_stamp(Path(source)) != read:
                     raise ValueError(f"{source}: its precursor-major layout or scan metadata changed during the "
                                      f"sweep, so it may hold points of two states of the run: run it again on a "
                                      f"bundle no one is writing")  # fmt: skip
+                if settings._run is not None and content_digest(Path(source) / "scan_metadata.parquet") != \
+                        digests[-1][1]:  # fmt: skip
+                    raise ValueError(f"{source}: its scan metadata changed during the sweep, so the scans read "
+                                     f"are not the run named: run it again on a bundle no one is writing")  # fmt: skip
             else:
                 verify_run(Path(source), settings._run, "the sweep", stamp=stamp)
         except BaseException:

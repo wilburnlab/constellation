@@ -1460,7 +1460,8 @@ Taken by the fork that fixed the review, for the PI (Codex signs off later):
   the positions are a function of each cell's m/z, charge and isotope number alone, so RF30 would
   only weight this table. Whatever §1.3 does, the pilot's numbers need the positions kept, and a
   ladder `feature_version` that counts shadows must bump where it changes them.
-- **Brackets among the MS1 scans that acquired the window (S3).** A survey is a run of MS1 scans with
+- **Brackets among the MS1 scans that acquired the window (S3).** (The survey below became a cycle
+  after the second Claude review: see its decisions.) A survey is a run of MS1 scans with
   no other scan between them; the bracket on each side is its survey's scan that acquired most of the
   window (`_window_coverage`), the nearer in time on a tie, so a run with one MS1 scan a cycle is
   unchanged. Where no MS1 scan of the bracketing survey acquired any of it, the bracket is still the
@@ -1480,6 +1481,86 @@ Taken by the fork that fixed the review, for the PI (Codex signs off later):
   stat_stamp, layout_stamp, check_digests}` are new; `verify_run` takes `stamp=`; `shadow_cells`
   passes the kernel's `max_elements` to its gather; a `Reducer` may declare `joins_by_run`. No sweep
   table schema changes.
+
+### The second Claude review of §1.5 (2026-12-26)
+
+Two Claude reviewers read the fix round 06326b7..8073855: boundaries (one medium, six low, one
+design point, one nit, `s15b-boundaries.md`) and science with execution (one medium, one low to
+medium, two low, five surviving mutants, `s15b-science-exec.md`; reports under
+`/var/tmp/ladder-review/claude/`, probes under `/var/tmp/claude-review/s15b-*/probes/`). Every finding
+is fixed or decided below, each with a test in `tests/test_massspec_sweep_review6.py`. Of its 29
+tests, 25 fail on 8073855 (18 on an assertion, 7 on an API this round adds: the totals form of
+`with_ms1_brackets`, `ms1_brackets(range_id=)`, `_range_extreme`) and 4 pin behaviour already there
+(L7's rule, E6's pass-through in both layouts, S5's dense rule); the file run on a worktree at
+8073855. A mutation check of the changed lines (20 mutants, at least one per fix: the widening at
+the ends only, range ids all equal, no cycle cap, a strict or a far tie, `range_id` not required,
+the widening off the axis, no `not_swept`, no reach in the complete set, each of the six identity
+checks, the old message, each curve check) ran each against this file, review 5 and 4, the windows,
+m/z axis and precursor-major tests: all 20 killed, two of them only after the tests were made to
+tell the interior of an interval from its ends and L2's early refusal from L1's late one.
+
+| # | Finding | Fix | Before → after | Test |
+|---|---|---|---|---|
+| F1 | The widening took the brackets of the first and last MS2 scans of a query's interval, which are no longer its extremes once brackets are chosen by coverage: a query whose RT interval was narrower than the run lost a bracket, and a lone peptide's share was null in exactly the split-range cycles S3 was for | The extreme bracket time over every MS2 scan of the interval (`_range_extreme`, a sparse table: log2 n arrays, two lookups an interval) | null → 1 (both layouts) | `test_f1_…` (three) |
+| M1, F3 | The totals chose brackets on the curve's ranges, the widening on the stored ones: a curve that broke a coverage tie (0.9998 against 1.0) took the totals' bracket a cycle away, outside the plan's MS1 interval, and the share was null where 06326b7 gave 1 | One choice (`_windowed_brackets`) on one axis: `with_ms1_brackets` takes the run's `WindowTotals` (their brackets, by construction) or the bundle with the totals' `mz_axis`; coverages within `COVERAGE_TIE` (10⁻³ of the window) of the largest are a tie, broken by time | null → 1 | `test_m1_…`, `test_f3_…` |
+| — | A share whose bracket of positive weight was never swept for its query (a plan not widened to the totals, or a bracket outside the sweep's scan range) was a bare null, `complete` | `status = "not_swept"` | null → `not_swept` | `test_not_swept_…` |
+| F2 | A "survey" was MS1 scans back to back, so a cycle of split-range MS1 scans interleaved with MS2 scans gave each its own, and every share was `not_acquired` | The candidates are a cycle: the MS1 scans back (or forward) from the MS2 scan, other scans between them or not, until one whose ranges repeat a candidate's (`range_id`), at most `MAX_CYCLE_MS1` = 64 | `not_acquired` → 1 | `test_f2_…` (two) |
+| F4 | An isotope of share ≥ ε with no channel, beyond the window's bound in theory and observed inside it, was interference in a share still `complete` (0.980 for a lone peptide's 2 % M+3) | The complete set also holds each isotope of share ≥ ε whose tolerance (its channel's, else the level's; the widest channel's where tolerances are per channel) reaches into the window | 0.980 complete → null, not complete; 1 with its channel | `test_f4_…` |
+| F5 | Five mutants survived: the widening on nearest brackets (F1's gap), the tie broken to the farther scan, the engine not passing `kernel_elements` to the shadows, channels disagreeing with the envelope counted, the dense view's `isfinite` | Tests for four of them (`s3_plan_nearest`: `test_f1_a_narrow_…`, `test_f1_an_interior_…`; `s3_tie_far`: `test_s3_…`, with a near tie; `e6_engine`: `test_e6_the_sweep_…`, in both layouts; `s5_dense`: `test_s5_the_dense_view_…`); the fifth (`s1_no_agree`, `counted_ch` without `e_agrees`) is equivalent: a point counts only when its isotope's bit is in `own_bits`, made from the same agreeing channels, and a query holds one channel per (charge, isotope), so the filter only spares cells | — | — |
+| L1 | A precursor-major sweep joining by run checked its scan metadata's stat only, which a write through a memory mapping keeps: accepted with the run's identity changed by its end (06326b7 refused) | After the sweep, the scan metadata's bytes digested again (one small file) and compared with the identity's | accepted → refused | `test_l1_…` |
+| L2 | Between the digests and the layout's stat a replaced scan metadata was never compared with the one digested: run B's times under A's identity, accepted | The layout stat's scan metadata entry must equal the digested one's | accepted → refused | `test_l2_…` |
+| L3 | `window_totals` verified the run's bytes but not its files' stat: a part replaced by the same bytes while summed was kept | Digests and stat read together (`read_bundle`), `verify_run(stamp=)` | kept → refused | `test_l3_…` |
+| L4 | Knots out of order or repeated, or a shift rising by 0.5 Th per Th or more, were refused by the sweep alone; `scans.xic` made an XIC of 25 into 0 | `MzAxis.__post_init__` (`mz_axis.STEEPEST_SHIFT`), wherever a curve is made, read or saved; `Ledger.on_axis` no longer repeats it | applied → refused | `test_l4_…` (three) |
+| L5 | `check_digests` checked paths only: a bundle's own digests, read before its peaks changed, judged its stale layout current | Digests come with the stat they were read under (`stamp=` on `check_digests`, `layout_key`, `find_precursor_major`, `run_identity`); a changed stat, or digests with none, refused | current → refused | `test_l5_…` |
+| L6 | A layout built while its peaks were replaced was keyed by the peaks after the build: a layout of the old points current (precursor-major 21 where scan-major read 50; predates the round) | The key is taken before the parts are read; `finish_precursor_major(key=, stamp=)` refuses a stat changed meanwhile | current → refused, not current | `test_l6_…` |
+| L7 | A cycle has no bound in time: an MS1-only stretch before the method is in the first MS2 scan's cycle, and its bracket is 122 s before it, not 2 s | Decided, not changed (below) | — | `test_l7_…` (pin) |
+| N1 | A table of points with a run-joining reducer was told to declare `joins_by_run`, which it had | The refusal says a table of points names no run | — | `test_n1_…` |
+
+### Decisions after the second Claude review of §1.5 (2026-12-26)
+
+Taken by the fork that fixed the review, for the PI:
+
+- **A cycle, not a survey (F2).** The bracket before an MS2 scan is chosen among the MS1 scans back
+  from it until one whose ranges (scan range and gaps, as stored) repeat a candidate's: one cycle of
+  the method's MS1 scans, however interleaved with MS2 scans, at most 64. A run with one MS1 scan a
+  cycle (the same ranges every time) still gets the nearest scans, bit for bit; a back-to-back
+  split-range survey gets the same candidates as before. A run whose MS1 ranges never repeat costs at
+  most 64 coverages per MS2 scan.
+- **Brackets on the totals' axis, with a tie (M1, F3).** The choice is made where the totals are, on
+  the curve's ranges when there is a curve (a scan the curve moves off M0 did not acquire it), and a
+  plan is widened to the same choice by giving `with_ms1_brackets` the totals (recommended) or the
+  totals' `mz_axis`. A plan widened on another axis can still miss a bracket the totals name: it then
+  says `not_swept`, not a bare null. Coverages within `COVERAGE_TIE` = 10⁻³ of the largest are equal
+  (0.01 Th of a 10 Th window, an m/z curve's scale), so a curve's sliver does not move a bracket a
+  cycle away. The alternative the boundaries review offered (choose on the stored ranges always) was
+  tried and rejected: under a −0.01 Th curve the stored choice took a scan whose corrected range no
+  longer held M0, and the share was null where the corrected choice gives 1.
+- **The widening covers the MS2 scans that have totals** (a window and a bracket), the totals' own
+  rows, so its two forms (totals, bundle) widen alike.
+- **Complete needs every isotope that can be observed inside the window (F4).** A plan of M0–M2
+  channels (the default) now has an unknown share wherever M+3's tolerance meets the window's upper
+  bound, where it had a share biased low by M+3's part (2 % at 930 Da; about 8–10 % at 2.5 kDa,
+  averagine, not measured). For the PI: whether to keep the share there, flagged, instead.
+- **For the PI: a cycle has no bound in time (L7).** An MS1-only stretch before the method (MS1 scans
+  over another range) is in the first MS2 scan's cycle; if one of its scans acquired more of the
+  window it is the bracket, 122 s away in the probe where the method's own was 2 s away. Not changed:
+  bounding a cycle by the method's MS1 period needs a period, which a run with a gradient of methods
+  or an equilibration stretch does not have. `test_l7_…` pins the behaviour.
+- **For the PI: two definitions of an MS1 bracket.** `Dense.brackets` (the dense view's MS1 slot of
+  an MS2 slot) is still the nearest MS1 scan in time; the co-isolation brackets are the cycle's scan
+  that acquired most of the window. With one MS1 scan a cycle they are the same scan; with several, a
+  scorer combining the dense view's MS1 with the share reads MS1 at different scans for one MS2 slot.
+  Not changed here.
+- **Reads per operation (completes the first round's statement).** A scoring step that sums its
+  totals and runs a **scan-major** co-isolation sweep makes **4** reads of the run (totals: identity,
+  check; sweep: identity, check); with a precursor-major sweep, 3 (that sweep's one, plus one small
+  file, its scan metadata, read again at its end, L1). The layout build reads the peaks once, before
+  it reads its parts (L6), as it did after them.
+- **Schema and version changes:** `WINDOW_TOTALS_VERSION` 7 (the totals, whose brackets changed, and
+  `CoIsolation`, whose `status` gains `"not_swept"` and whose `complete` changed); no other sweep or
+  ledger schema changes. API: `ms1_brackets(range_id=)` (required with `coverage`),
+  `with_ms1_brackets(plan, totals | bundle | ledger, mz_axis=)`, `stamp=` beside every `digests=`,
+  `finish_precursor_major(key=, stamp=)`, `mz_axis.STEEPEST_SHIFT`.
 
 ## Still to do
 

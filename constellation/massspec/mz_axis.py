@@ -114,6 +114,13 @@ class MzAxisSettings:
     isolation_margin_th: float = 1.0
 
 
+#: A curve's shift may rise by less than this many Th per Th: the corrected
+#: m/z then keeps the order of the stored (the correction's slope stays
+#: above 0.5), as every use of it assumes. A measured curve moves by
+#: hundredths of a Th over tens of Th.
+STEEPEST_SHIFT = 0.5
+
+
 @dataclass(frozen=True)
 class MzAxis:
     """A measured curve, per MS level."""
@@ -131,6 +138,28 @@ class MzAxis:
             values = np.asarray(self.table.column(name).to_numpy(zero_copy_only=False), np.float64)
             if not np.isfinite(values).all():
                 raise ValueError(f"m/z axis {self.key!r}: a knot of non-finite {name}")
+        # And every level's knots in increasing m/z, the shift rising by less
+        # than STEEPEST_SHIFT Th per Th, so the correction keeps the order of
+        # m/z values (``np.interp`` gives undefined values for knots out of
+        # order, and a repeated knot emptied an XIC): checked here, where a
+        # curve is made, read or saved, and not by the sweep alone
+        # (``Ledger.on_axis`` until the Claude review of §1.5, its second
+        # pass; ``scans.spectrum`` and ``scans.xic`` applied such curves).
+        level = np.asarray(self.table.column("level").to_numpy(zero_copy_only=False))
+        mz = np.asarray(self.table.column("mz").to_numpy(zero_copy_only=False), np.float64)
+        shift = np.asarray(self.table.column("shift_th").to_numpy(zero_copy_only=False), np.float64)
+        for lv in np.unique(level):
+            at = np.flatnonzero(level == lv)
+            xs, ys = mz[at], shift[at]
+            if xs.size < 2:
+                continue
+            dx = np.diff(xs)
+            with np.errstate(divide="ignore", invalid="ignore"):
+                slope = np.diff(ys) / dx
+            if not (np.all(dx > 0) and np.all(np.isfinite(slope)) and np.all(slope < STEEPEST_SHIFT)):
+                raise ValueError(f"m/z axis {self.key!r}: its MS{int(lv)} curve does not keep the order of m/z values "
+                                 f"(knots out of order or repeated, or a shift rising by {STEEPEST_SHIFT} Th per Th "
+                                 f"or more)")  # fmt: skip
 
     def knots(self, level: int) -> tuple[np.ndarray, np.ndarray]:
         at = np.flatnonzero(self.table.column("level").to_numpy() == level)

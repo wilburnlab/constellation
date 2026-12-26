@@ -74,7 +74,7 @@ _CACHE: dict[str, Any] = {}
 _STATS: dict[str, int] = {}
 
 
-def _refuse(source, plan: QueryPlan, settings, digests=None) -> PrecursorMajor:
+def _refuse(source, plan: QueryPlan, settings, digests=None, stamp=None) -> PrecursorMajor:
     if isinstance(source, pa.Table):
         raise ValueError("a table of points has no precursor-major layout: give a bundle, or sweep scan-major")
     if settings.claims:
@@ -101,7 +101,7 @@ def _refuse(source, plan: QueryPlan, settings, digests=None) -> PrecursorMajor:
             "unit's MS1 points within its channels' tolerance: sweep with layout='scan_major' for them at MS1"
         )
     bundle = Path(source)
-    layout = find_precursor_major(bundle, digests=digests)
+    layout = find_precursor_major(bundle, digests=digests, stamp=stamp)
     if layout is None:
         raise ValueError(
             f"{bundle} has no current precursor-major layout: write it with `constellation massspec "
@@ -659,7 +659,7 @@ def _unit_task(work: str, index: int, unit: QueryPlan, blocks: list, ledger: Led
 
 
 def sweep_precursor_major(source, plan: QueryPlan, settings, reducers: Sequence, workers: int,
-                          work_dir, progress, window, *, spill_dir=None, digests=None):  # fmt: skip
+                          work_dir, progress, window, *, spill_dir=None, digests=None, stamp=None):  # fmt: skip
     """The sweep, read precursor-major (module docstring). ``digests``: the
     bundle's files as the parent read them for the run's identity, so the
     layout's key is made from the same read (``file_digests``)."""
@@ -674,7 +674,7 @@ def sweep_precursor_major(source, plan: QueryPlan, settings, reducers: Sequence,
         own_dir,
     )
 
-    layout = _refuse(source, plan, settings, digests)
+    layout = _refuse(source, plan, settings, digests, stamp)
     bundle = Path(source)
     read_bundle_manifest(bundle)
     axis = _load_axis(bundle, settings)
