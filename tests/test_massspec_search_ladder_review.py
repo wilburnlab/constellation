@@ -322,10 +322,10 @@ def test_the_engine_is_each_rows_parameters_key(run, tmp_path):
     for both in ([a.table(E), c], [c, a.table(E)]):
         out = ladder_precursor_scores(pa.concat_tables(both))
         got = dict(zip(out.column("acquisition_id").to_pylist(), out.column("engine").to_pylist(), strict=False))
-        assert got == {1: f"ladder-evidence:{p1.key()}", 2: f"ladder-evidence:{p2.key()}"}
+        assert got == {1: f"ladder-evidence/v3/pooled:{p1.key()}", 2: f"ladder-evidence/v3/pooled:{p2.key()}"}
     # The part on disk names its parameters itself.
     part = pq.read_table(a.parts[E][0])
-    assert set(ladder_precursor_scores(part).column("engine").to_pylist()) == {f"ladder-evidence:{p1.key()}"}
+    assert set(ladder_precursor_scores(part).column("engine").to_pylist()) == {f"ladder-evidence/v3/pooled:{p1.key()}"}
     with pytest.raises(ValueError, match="engine"):
         ladder_precursor_scores(part.drop_columns(["parameters"]))
 
@@ -641,3 +641,37 @@ def test_pinned_replay_cases_at_the_edges():
     want = np.array([llr[0] + llr[1], llr[2], llr[3]]) / np.log(10)
     np.testing.assert_allclose(got, want, rtol=0, atol=1e-12)
     assert llr[0] > np.log1p(-0.98)  # |e| = W is a match, not a miss
+
+
+
+def test_a_reducer_joins_by_run_exactly_when_it_needs_the_run(run):
+    """After §1.5's Claude review a sweep reads the run's identity only for a
+    reducer that joins by run (``sweep.engine.joins_by_run``). The ladder's
+    reducers look a fitted offset up by the run, so they must say so; on
+    the merge they did not, and a fitted offset was read as none."""
+    from constellation.massspec.search.ladder import LadderIonReducer
+    from constellation.massspec.sweep import ChannelSettings, compile_queries
+    from constellation.massspec.sweep.engine import joins_by_run, run_identity, sweep
+
+    bundle, scans, pmz = run
+    p = _random_params(np.random.default_rng(9))
+    plain, fitted = _ps(p), _ps(p, run_offsets={run_identity(bundle): {"FTMS": 2.0}})
+    assert not joins_by_run(LadderScorer(LadderContext(parameters=plain)))
+    assert joins_by_run(LadderScorer(LadderContext(parameters=fitted)))
+    assert not joins_by_run(LadderScorer(LadderContext(parameters=fitted, mu_run=0.0, mu_source="given")))
+    # Ion rows are a fit's, keyed by run: always (PR B's F26).
+    assert joins_by_run(LadderIonReducer(LadderContext(parameters=plain)))
+    assert joins_by_run(LadderIonReducer(LadderContext(window=20.0, supply="scan")))
+    result = _sc(bundle, _targets(pmz).slice(0, 1), fitted)
+    record = json.loads(result.metadata[E][b"x.massspec.ladder"])
+    assert record["offset"] == {"mu_run": 2.0, "mu_source": "fitted"}
+    assert record["run"] == run_identity(bundle)
+
+    # A reducer that needs the run but is swept without its identity is
+    # refused, never scored as if no offset had been fitted.
+    class _Blind(LadderScorer):
+        joins_by_run = False
+
+    plan = compile_queries(_targets(pmz).slice(0, 1), levels=[2], channels=ChannelSettings.for_ladder())
+    with pytest.raises(ValueError, match="read no run identity|but the sweep read none"):
+        sweep(bundle, plan, ladder_sweep_settings(), reducers=[_Blind(LadderContext(parameters=fitted))])

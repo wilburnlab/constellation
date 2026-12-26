@@ -1848,6 +1848,100 @@ otherwise.
     reliability plots and log loss, a properly normalized nearest-point null, and an explicit
     missing-exposure stratum. Codex's list of what B must estimate is with this review. Parity
     (pilot replay) is unaffected.
+- **Decisions after the Claude pre-review of PR A at 926333d** (2026-12-25; three reviewers: boundaries,
+  science, execution; 1 High, 5 Medium, about a dozen Low; reports under the session's
+  `review/claude/prA-*.md`). Tests in `tests/test_massspec_search_ladder_third_rereview.py`: 25 of its 29
+  fail on 926333d, counted by overlaying them on it (two of the 25 only on the new `ms1_tolerance`
+  argument). Of the four that pass there, three pin refusals and normalisations that had no test (the
+  execution reviewer's L1 and L3), and one keeps a permission (held-out folds of different acquisitions
+  share an engine). Undoing each of 16 fixes one at a time turns at least one of them red.
+- **D40. A parameter set cannot change once made; its invariants are checked again before every batch**
+  (S1, High; boundaries 2 and 4). The key describes the window, g and objective once, because every mode
+  must share them. The dicts of D36's snapshot could still be written, so a non-first mode replaced by
+  one of window 5 ppm moved E from 24.72 to 25.76 under an unchanged key. D36's "the recheck covers every
+  route" was therefore wrong, and its reason for not choosing read-only mappings ("they do not pickle")
+  is answered here by rebuilding through the constructor.
+  - `ParameterSet`'s mappings are `MappingProxyType`. Its `meta` and each `LadderParameters.extra` are
+    frozen JSON (`model.freeze_json`). Its arrays are `model.frozen_array`, read-only copies over an
+    immutable `bytes`, which `setflags(write=True)` cannot reopen.
+  - Both classes pickle through `__reduce__` into their constructors, so a worker's copy is frozen and
+    checked as the original was. `LadderParameters.__setstate__` is gone.
+  - Before every batch, `_check_unchanged` runs `ParameterSet.check()`: every mode's own invariants, one
+    window, g and objective, fallbacks, and read-only mappings. It then compares the set's key with the
+    one the reducer took. The key is computed once per set (it cannot change), so the recheck is 2.5 ms
+    per batch at 60 groups, where it had been 113 ms.
+  - `_ladder_cells` refuses a resolved mode whose window, g or objective is not the context's, so the
+    hit test at W and each mode's LLR cannot disagree, even below the reducers.
+  - The key's shape is unchanged, and every existing set keeps its key (the pilot fixture's is still
+    8227247b…). Hashing each mode's window separately was not chosen: the invariant makes the
+    per-mode values one value, and the invariant is now enforced wherever a set exists. What is left is
+    a deliberate `object.__setattr__` on a frozen object. That is outside the threat model, but a
+    replaced set or a mapping swapped behind the API is still refused by the recheck (tested).
+- **D41. The parameter key is canonical** (K's neighbours; boundaries 7, science S6). Zeros lose their
+  sign in arrays, `extra` and `meta`, not only in scalars. Provenance must be JSON: a non-string key, a
+  path or an object is refused when the set is made. A NumPy scalar becomes its Python value, and an
+  array becomes a whole list (`default=str` had printed a 2,000-value array with an ellipsis, so two
+  arrays gave one key). The description is serialized with `sort_keys` and no `default`.
+- **D42. One regime per acquisition, named in the engine** (S2, S3, S4; boundaries 1 and 8, science S7).
+  - `ladder_precursor_scores` requires one (fold, feature version) per (acquisition, parameter set, or
+    the given engine), across targets and decoys, passes and roles, batches and files. The per-key check
+    of D35 had let a target held out of fold 0 and its decoy scored pooled be ranked together.
+  - Each score's engine is `ladder-evidence/v<feature version>/<held-out|pooled>:<parameters key>`
+    (`ladder_engine`). Scores reduced apart and joined later therefore never share a name across
+    regimes. Held-out scores of different folds share one, as cross-validation pools them. The fold
+    number is not in the name, because that would split a cross-fitted experiment into one engine per
+    fold.
+  - With `engine=` given, rows of more than one parameter set are refused. That predated this PR: the
+    rows had been relabelled and the maximum taken across them. The name is the caller's, so the regime
+    is checked within the roll-up only.
+  - `LADDER_ION_TABLE` v4 carries `parameters` (null in rows made without parameters, for a fit) and
+    `feature_version`, and its `fold` is never null.
+- **D43. Scalars exactly** (boundaries 5 and 6). `model.check_number` is the one check of a number. It
+  refuses a bool or a string (True had been read as 1.0 and "5" as 5.0), returns a float, and drops the
+  sign of a zero. It is used for `mu_run`, run offsets, `ParityOffset`'s knots, `window_ppm` and `mu`,
+  and by `evidence._finite_positive`. A sweep's acquisition id is required (None had failed deep inside
+  the reducer); a reducer's own may still be None, which means the sweep's.
+- **D44. A purity g is bound to its MS1 tolerance** (boundaries 3). At 10 and 30 ppm one envelope gave
+  purity bins 0 and 2 (E 36.0 and 39.0) under one parameters key, and the roll-up merged them.
+  - `ParameterSet.ms1_tolerance` records the tolerance a purity g was fitted at. It defaults to the
+    preset's (10, "ppm"), is spelled out in the description (so it is part of the key), and is refused
+    for a scan g.
+  - `check_sweep` refuses a sweep at another MS1 tolerance, so `LadderScorer`, `LadderIonReducer` with
+    parameters, and `ladder_cells` all refuse it.
+  - `score_ladder` sweeps MS1 at the parameters' tolerance unless it is given one, which must then be
+    the same.
+  - `parameters.check_ms1_tolerance` is the one validator.
+  - **For PR B:** the fit must record the tolerance its purity rows were swept at
+    (`ParameterSet(..., ms1_tolerance=...)`). Otherwise it is recorded as 10 ppm.
+- **D45. E is marked a ranking statistic where a user meets it** (D39; science S5; boundaries §3).
+  - `FEATURE_SET` gains `"calibrated": false`, stamped on every output.
+  - The `model`, `scorer`, `ion_llr` and `ladder_precursor_scores` docstrings and the massspec CLAUDE.md
+    `search.ladder` row say E orders candidates and is never a likelihood ratio, a probability or a PEP.
+  - The science reviewer's analysis is recorded for the PI under "Still open". The model is unchanged.
+- **D46. Feature version 3.** The merged §1.5 rule (an MS2 scan with one MS1 bracket takes its MS1
+  there, `with_ms1_brackets`) changes a purity g for those pairs. Evidence written before it carries
+  version 2 under the same parameters key, so the version is bumped and the two are never reduced
+  together (boundaries 10). Version 2 was never released.
+- **D47. The ladder's reducers join by run when they need the run** (on merging §1.5's Claude-review
+  fixes, 8073855).
+  - Since then a sweep reads the run's identity only for a reducer with a true `joins_by_run`.
+  - Both ladder reducers say so when they carry window totals, or when they look a fitted offset up by
+    run (`LadderContext.needs_run`: production, no `mu_run`, parameters with `run_offsets`).
+  - Without that, the merge read a fitted offset as none, giving mu_source "none" and E at offset 0.
+  - Scoring that needs the run and has none is now refused in `_ladder_cells` and in `score_ladder`.
+  - A score that needs neither records `"run": null`. The acquisition id names it.
+  - On merging into PR B the condition was widened: a run is also looked up by its identity for its
+    fold, because a run the parameters know (`meta["runs"]`) is scored in its own fold only
+    (`ParameterSet.scoring_fold`). Without the identity, a known run would read as unknown and could
+    be scored in a fold trained on it. `needs_run` is therefore true whenever the parameters know runs,
+    and `_ladder_cells` refuses before `scoring_fold`. Ion rows always join by run (F26).
+  - Feature version 3 (D46) also covers §1.5's two purity changes from that review: the query's own
+    signal counted by observed m/z (S1), and brackets chosen among the MS1 scans that acquired the
+    window (S3). Version 3 has not been released, so it is not bumped again.
+- **Smaller:** the scorer docstring no longer allows `all` at MS1. The second re-review's test module
+  states which of its tests pass before (execution L4). The D40 test runs over both reducers (execution
+  L2). The roll-up's refusals of an empty role and feature version 0 have tests (execution L3). The
+  bundle hashing cost (execution L5) belongs to §1.5 and arrives with its merge.
 
 ### 3.8 Design for the fit, PR B (2026-12-25)
 
@@ -2195,6 +2289,38 @@ after nine high findings, each fixed here with a test that fails on the code bef
       the Beta posterior instead of plugged in) wait for that data. Also deferred to the scorer's side
       (a separate fix of findings A–N): the provenance stamped on each ion-row partition, D27's
       measured-point rule against the pilot's raw shadows, and the acquired numerator in A.
+- **F26. The fit after PR A's Claude review** (merge of `7955ae2`: D40–D47).
+  - **The frozen parameter set (D41) had silently disabled two of the fit's guards.**
+    - `ParameterSet.resolve` and `run_fold` tested `meta["plan"][…]` and `meta["runs"][…]` with
+      `isinstance(…, dict)`. A frozen set's mappings are read-only `Mapping`s, so the tests failed.
+    - So a mode the fit skipped was scored by its fallback.
+    - And a run the parameters know was read as unknown, so it could be scored in a fold trained on it.
+    - Both now test `Mapping`. The two tests that held them (Codex's re-review of PR B, #6 and #7) went
+      red on the merge, and they are the tests of this fix.
+  - **Ion rows always name their run.** Since §1.5's Claude review, a sweep reads the run's identity only
+    for a reducer that joins by run. The ion rows' stamp therefore recorded `"run": null`. A fit keys
+    every run's offset and fold by that identity, so `LadderIonReducer.joins_by_run` is always true,
+    at the cost of reading the bundle twice for each extraction of a fit's rows.
+  - **A purity fit records the MS1 tolerance its rows were swept at (D44).**
+    - Purity parameter sets had all said 10 ppm, whatever their rows were swept at, so a scoring sweep
+      at 10 ppm was admitted for parameters fitted on rows of 30 ppm.
+    - `fit_ladder` now takes the tolerance every stamp records (`ladder_ion_rows` records it). For
+      unstamped rows it takes `FitSettings.ms1_tolerance`, which must agree with the stamps when both
+      are given.
+    - It refuses all of these, so an unknown tolerance never becomes the default:
+      - stamps of two tolerances;
+      - a purity stamp with none;
+      - a setting that contradicts the stamps;
+      - unstamped rows with no setting.
+    - A scan fit takes none.
+  - **`fit_offsets` checks the rows against the set it extends.** It refuses rows of another MS1
+    tolerance, or of another supply covariate, than the parameters'. Before, it checked only the window.
+  - **Unscored ion rows (a fit's) carry `parameters` null.** They carry the context's fold, never null,
+    and the feature version (ion table v4, D42). The fit reads v4. Its guard against another feature set
+    is the stamp's, as in F25.
+  - **Not done, noted:** the runs table's `source` is the caller's. A stamp's `run` could be checked
+    against it per acquisition, a check between a supplied and a derived value, which is left for the
+    fit's own review.
   - D28: the fit stores per-fold parameters only; `scoring_fold` gives a known run its own fold, so
     under `resolve`'s strict folds its pairs never reach pooled parameters, deployment asked for or
     not. A run the parameters do not know, under per-fold parameters, still needs a fold or
@@ -2300,6 +2426,20 @@ joined to targets by `peptide_id`).
   - C16. **The compiled m/z** (M1) is on every row of both passes, from the plan. A target with a
     null or absent `precursor_mz` keeps its mass relations.
   - C17. **One proton mass** (L4): `core.chem.elements.PROTON_MASS`.
+  - C18. **Competition is of one regime** (merge of PR B into PR C; D42).
+    - Pass 1's partials carried no regime. So two sweeps of one acquisition merged into one ranking:
+      one held out of fold 0 and one pooled, or under two parameter sets, or of two feature versions.
+    - `LADDER_PARTIAL_TABLE` and `LADDER_CANDIDATE_TABLE` are now v3, with `fold`, `parameters` and
+      `feature_version` taken from the evidence rows.
+    - `merge_partials` refuses partials of more than one regime. `localize` refuses a pass 2 scored in
+      another regime than pass 1's candidates.
+    - The competition's outputs also carry the scorer's feature set, with `calibrated: false` (D45).
+  - C19. **The competition reducers join by run as the scorer does** (D47).
+    - `LadderCompetitor` and `LadderLocalizer` declare `joins_by_run` when they carry window totals
+      or their parameters look the run up (its fitted offset or its fold, `LadderContext.needs_run`).
+    - Without that, competition with fitted offsets was refused for want of the run's identity.
+    - `_ladder_run` refuses a fitted offset the sweep read no run for.
+    - The leaders' ion rows name their parameters' key (D42).
 - **Measured** (`scripts/bench-ladder-compete.py --synthetic 200 --random 2000 --family-size 4`):
   200 MS2 scans, with every target eligible at every scan, the worst case for the merge;
   precursor-major, one worker.
@@ -2657,6 +2797,26 @@ Still open:
 - **Deletion decoys' exclusion rule** (§2, after the second review): target deletions are excluded as
   molecules, a reversed protein's deletions by sequence (I = L); is the decoy population still
   balanced?
+- **E's null under density (D39, D45).** The science pre-review of PR A computed the implemented
+  per-ion LLR under the model's own generative assumptions (a Poisson null with mean r = κλ points in
+  ±W, the real point at π = 0.6 and N(0, 3 ppm), nearest selection, W = 20, f_R = f_N = 1). It found
+  three things (probe `nullsim.py` in the review's directory):
+  - **The null's expected LLR rises with local occupancy.** It is −0.832 nats per ion at r = 0.05,
+    −0.323 at r = 1, −0.020 at r = 2 and **+0.363** at r = 3.74, where h_a = n_a = 20. E_H0[LR] is 1.95
+    at r = 3.74, where a proper ratio gives 1. A precursor score is the best E over scans, so null E is
+    higher in crowded scans: a bias in ranking, not only in calibration.
+  - **The signal side.** When the real point loses selection to a nearer chance point (r = 3.74), the
+    implemented LLR at e = 0 is 1.300, against an exact 0.617. Under that hypothesis the expected LLR is
+    0.783, against 0.139 exact.
+  - **Low exposure.** In sparse scans, D26's ½ prior is conservative for matched ions. At true r = 0.05
+    and n_a = 0, a perfect ion loses 2.27 nats, so ions at a scan's range edges (b1 and y1 near its
+    lower bound) are penalized and E depends on the acquisition range. At r = 0.3 and n_a of 5 to 20 the
+    plug-in is slightly anti-conservative (+0.03 to +0.05 nats).
+
+  The options are a properly normalized nearest-point null, a posterior rather than plug-in chance
+  rate, and an explicit low-exposure stratum. Which one, and whether before or after B's held-out
+  checks (null and decoy E by occupancy, by range edge), is for the PI. Until then E stays a ranking
+  statistic (D39).
 - **CLI.** Verbs (fit, score, propose, accept) with each part, or after protostar's SLURM use settles
   them? To be decided later; the library API is the deliverable until then.
 

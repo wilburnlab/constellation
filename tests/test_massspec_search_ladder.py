@@ -692,7 +692,7 @@ def test_precursor_scores_take_each_querys_best_scan(planted):
         best[r["precursor_id"]] = max(best.get(r["precursor_id"], -np.inf), r["evidence"])
     for r in out.to_pylist():
         assert r["score"] == best[r["precursor_id"]]
-        assert r["engine"].startswith("ladder-evidence:")
+        assert r["engine"].startswith("ladder-evidence/v3/pooled:")
         assert r["qvalue"] is None and r["pep"] is None
     assert {r["precursor_id"]: r["is_decoy"] for r in out.to_pylist()} == {11: False, 12: True}
 
@@ -938,3 +938,27 @@ def test_scoring_fold_takes_a_fold_exactly():
     for bad in (0.99, True, 1.5):
         with pytest.raises((TypeError, ValueError)):
             ps.scoring_fold(bad, "run", "FTMS")
+
+
+def test_parameters_that_know_runs_need_the_runs_identity(planted):
+    """D47 as widened on PR B: parameters that know runs (``meta["runs"]``)
+    look each run's fold up by its identity, so a scorer with them joins by
+    run, even with ``mu_run`` given; without the identity the sweep is
+    refused, not scored as an unknown run in a fold trained on it."""
+    from constellation.massspec.search.ladder import LadderContext, LadderScorer, ladder_sweep_settings
+    from constellation.massspec.sweep import ChannelSettings, compile_queries
+    from constellation.massspec.sweep.engine import joins_by_run, run_identity, sweep
+
+    bundle, scans, pmz = planted
+    rng = np.random.default_rng(44)
+    ps = _two_folds(rng, runs={"7": {"source": run_identity(bundle), "analyzer": "FTMS", "fold": 1}})
+    ctx = LadderContext(parameters=ps, mu_run=0.0, mu_source="given")
+    assert ctx.needs_run and joins_by_run(LadderScorer(ctx))
+    assert not LadderContext(parameters=_two_folds(rng), mu_run=0.0, mu_source="given").needs_run
+
+    class _Blind(LadderScorer):
+        joins_by_run = False
+
+    plan = compile_queries(_targets(pmz), levels=[2], channels=ChannelSettings.for_ladder())
+    with pytest.raises(ValueError, match="but the sweep read none"):
+        sweep(bundle, plan, ladder_sweep_settings(), reducers=[_Blind(ctx)])

@@ -372,6 +372,14 @@ class LadderCompetitor:
     gated: ClassVar[bool] = False
     zero_fills: ClassVar[bool] = True
 
+    @property
+    def joins_by_run(self) -> bool:
+        """The sweep reads the run's identity (``sweep.engine.joins_by_run``)
+        when a batch is joined to the run's window totals by scan number, or
+        when the parameters look the run up by it (its fitted offset or its
+        fold, ``LadderContext.needs_run``): as ``LadderScorer`` (D47)."""
+        return self.totals is not None or self.context.needs_run
+
     def __post_init__(self) -> None:
         if self.context.parameters is None:
             raise ValueError("competition scores with parameters")
@@ -480,6 +488,25 @@ def _check_counts(t: pa.Table, counts: pa.Table, acquisition: int) -> pa.Table:
     return pa.table({"scan": pa.array(cs), "n_candidates": pa.array(n_cand), "n_decoys": pa.array(n_dec)})
 
 
+_REGIME_COLUMNS = ("parameters", "fold", "feature_version")
+
+
+def _regime(t: pa.Table, what: str) -> tuple | None:
+    """The one regime (parameters' key, fold, feature version) of ``t``'s
+    rows, None for no rows. Competition ranks candidates against each other,
+    so rows of two regimes (a held-out fold's and pooled deployment's, two
+    parameter sets, two feature versions) are refused, never ranked together
+    (D42; C18: pass 1's partials carried no regime, and two sweeps of one
+    acquisition merged whatever they were scored in)."""
+    if t.num_rows == 0:
+        return None
+    seen = t.select(list(_REGIME_COLUMNS)).group_by(list(_REGIME_COLUMNS)).aggregate([])
+    if seen.num_rows > 1:
+        raise ValueError(f"{what} holds rows of {seen.num_rows} regimes (parameters, fold, feature version): "
+                         "candidates scored in different regimes are not ranked together; compete them apart")  # fmt: skip
+    return tuple(seen.column(c)[0].as_py() for c in _REGIME_COLUMNS)
+
+
 def merge_partials(partials: pa.Table, counts: pa.Table, queries, *, k: int = 20) -> pa.Table:
     """:data:`LADDER_CANDIDATE_TABLE` from pass 1's partitions (module
     docstring): their ``ladder_partials``, ``ladder_scan_counts`` and
@@ -498,6 +525,7 @@ def _merge(partials: pa.Table, counts: pa.Table, k: int) -> pa.Table:
         return LADDER_CANDIDATE_TABLE.empty_table()
     t = partials.combine_chunks()
     _check_finite(t, "the merge")
+    _regime(t, "the merge's partials")
     acq = np.unique(t.column("acquisition_id").to_numpy())
     if acq.size > 1:
         raise ValueError("partials of several acquisitions: merge one acquisition at a time")
@@ -663,6 +691,14 @@ class LadderLocalizer:
     zero_fills: ClassVar[bool] = True
     role: ClassVar[str] = "localization"
 
+    @property
+    def joins_by_run(self) -> bool:
+        """The sweep reads the run's identity (``sweep.engine.joins_by_run``)
+        when a batch is joined to the run's window totals by scan number, or
+        when the parameters look the run up by it (its fitted offset or its
+        fold, ``LadderContext.needs_run``): as ``LadderScorer`` (D47)."""
+        return self.totals is not None or self.context.needs_run
+
     def __post_init__(self) -> None:
         if self.context.parameters is None:
             raise ValueError("competition scores with parameters")
@@ -698,7 +734,7 @@ class LadderLocalizer:
                                 self._leaders)  # fmt: skip
             if lead.any():
                 ions.append(_ion_rows(sub, lc, self.context, self.acquisition_id, self.pass_, self.role,
-                                      candidates=False, pairs=lead))  # fmt: skip
+                                      candidates=False, parameters=self._key, pairs=lead))  # fmt: skip
         held = pa.concat_tables(rows) if rows else LADDER_PARTIAL_TABLE.empty_table()
         return {"ladder_localization": _keep_localization(held),
                 "ladder_leader_ions": pa.concat_tables(ions) if ions else LADDER_ION_TABLE.empty_table()}  # fmt: skip
@@ -715,6 +751,10 @@ def localize(candidates: pa.Table, second: pa.Table) -> pa.Table:
         return candidates
     second = second.combine_chunks()
     _check_finite(second, "pass 2")
+    first, other = _regime(candidates, "the candidates"), _regime(second, "pass 2")
+    if other is not None and other != first:
+        raise ValueError(f"pass 2 was scored in another regime than pass 1's candidates ({other} against {first}): "
+                         "localize with the same parameters, fold and feature version")  # fmt: skip
     kept = _keep_localization(second)
     scan2 = kept.column("scan").to_numpy()
     ident2 = kept.column("identity_family").to_numpy()

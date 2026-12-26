@@ -54,13 +54,20 @@ from constellation.massspec.search.ladder.model import (
     SHADOW_SPACING,
     TIGHT_PPM,
     Configuration,
+    check_number,
     ion_classes,
     ion_llr,
     purity_supply_bins,
     supply_bins,
     terminal_residue,
 )
-from constellation.massspec.search.ladder.parameters import ALL_FOLDS, ParameterSet, check_fold, mode_key
+from constellation.massspec.search.ladder.parameters import (
+    ALL_FOLDS,
+    ParameterSet,
+    check_fold,
+    check_ms1_tolerance,
+    mode_key,
+)
 
 __all__ = [
     "LadderContext",
@@ -88,15 +95,9 @@ _LADDER_FRAGMENTS = {"ion_types": ["B", "Y"], "max_fragment_charge": 2, "fragmen
 
 
 def _finite_positive(name: str, value) -> float:
-    if isinstance(value, (bool, np.bool_)):
-        raise ValueError(f"{name} must be a finite positive number, not {value!r}")
-    try:
-        v = float(value)
-    except (TypeError, ValueError):
-        raise ValueError(f"{name} must be a finite positive number, not {value!r}") from None
-    if not (math.isfinite(v) and v > 0):
-        raise ValueError(f"{name} must be a finite positive number, not {value!r}")
-    return v
+    """A finite positive number (``model.check_number``: never a bool or a
+    string, D43)."""
+    return check_number(name, value, positive=True)
 
 
 @lru_cache(maxsize=1 << 16)  # the last 65,536 distinct strings; others are parsed again
@@ -128,12 +129,11 @@ class ParityOffset:
         # other (Codex's review of PR A, M2: two knots reversed gave 0, 0).
         # A zero without its sign (Codex's second re-review of PR A, K: -0.0
         # and 0.0 gave two stage keys for one correction).
-        rt = tuple(float(x) + 0.0 for x in self.rt)
-        offset = tuple(float(x) + 0.0 for x in self.offset)
+        # Each knot a finite number, never a bool or a string (D43).
+        rt = tuple(check_number("a parity offset's RT knot", x) for x in self.rt)
+        offset = tuple(check_number("a parity offset's knot", x) for x in self.offset)
         if not rt or len(rt) != len(offset):
             raise ValueError("a parity offset needs one offset per RT knot, at least one")
-        if not (all(math.isfinite(x) for x in rt) and all(math.isfinite(x) for x in offset)):
-            raise ValueError("a parity offset's knots must be finite")
         if any(b <= a for a, b in zip(rt, rt[1:])):
             raise ValueError("a parity offset's RT knots must increase strictly")
         object.__setattr__(self, "rt", rt)
@@ -183,10 +183,7 @@ class LadderContext:
         if self.window is not None:
             object.__setattr__(self, "window", _finite_positive("the matching window", self.window))
         if self.mu_run is not None:
-            mu = float(self.mu_run)
-            if not math.isfinite(mu):
-                raise ValueError("mu_run must be finite")
-            object.__setattr__(self, "mu_run", mu + 0.0)  # -0.0 is 0 (K)
+            object.__setattr__(self, "mu_run", check_number("mu_run", self.mu_run))  # -0.0 is 0 (K); no bool (D43)
         # One exact check of a fold (Codex's second re-review of PR A, E).
         object.__setattr__(self, "fold", check_fold(self.fold))
         p = self.parameters
@@ -226,6 +223,22 @@ class LadderContext:
     @property
     def g(self) -> str:
         return self.parameters.g if self.parameters is not None else str(self.supply)
+
+    @property
+    def needs_run(self) -> bool:
+        """Whether scoring looks the run up in the parameters by its
+        identity: for its fitted offset (``ParameterSet.run_offsets``; a
+        production context given no ``mu_run``) or for its fold (a run the
+        parameters know, ``meta["runs"]``, is scored in its own fold only,
+        ``ParameterSet.scoring_fold``). A sweep then reads the run's identity
+        (``sweep.engine.joins_by_run``), and scoring without it is refused
+        rather than read as an unknown run: no offset, or another fold's
+        parameters that were trained on it."""
+        ps = self.parameters
+        if ps is None:
+            return False
+        offsets = self.configuration != "parity" and self.mu_run is None and bool(ps.run_offsets)
+        return offsets or bool(ps.meta.get("runs"))
 
     def describe(self) -> dict:
         """Everything but the parameters and the offset function, as plain
@@ -439,10 +452,13 @@ def check_sweep(batch, ctx: LadderContext) -> None:
         if settings.rule_for(1).name != "nearest":
             raise ValueError(f"a purity g is of each MS1 channel's nearest point: match MS1 by 'nearest', not "
                              f"{settings.rule_for(1).name!r}")  # fmt: skip
-        value, unit = settings.tolerance(1)
-        _finite_positive("the sweep's MS1 tolerance", value)
-        if str(unit) not in ("ppm", "Da"):
-            raise ValueError(f"the sweep's MS1 tolerance is in ppm or Da, not {unit!r}")
+        tol = check_ms1_tolerance(settings.tolerance(1))
+        # The purity a set's g was fitted on is at its MS1 tolerance (plan
+        # §3.7, D44: 10 and 30 ppm gave purity bins 0 and 2, E 36.0 and 39.0,
+        # under one parameters key).
+        if ctx.parameters is not None and tol != ctx.parameters.ms1_tolerance:
+            raise ValueError(f"the sweep's MS1 tolerance {tol} is not the one these parameters' purity g was fitted "
+                             f"at {ctx.parameters.ms1_tolerance}: sweep MS1 at theirs")  # fmt: skip
     _check_channels(batch.plan, channels=False)
 
 
@@ -522,9 +538,19 @@ def _ladder_cells(batch, ctx: LadderContext, *, co_isolation=None, queries: np.n
     # fitted as (a reference mode's stand in under the scan's: #7).
     fold = ctx.fold
     if ctx.parameters is not None:
+        if ctx.needs_run and scans.source is None:
+            raise ValueError("these parameters know runs by their identity (fitted offsets or folds), but the sweep "
+                             "read none: the reducer must join by run (sweep.engine.joins_by_run)")  # fmt: skip
         fold = ctx.parameters.scoring_fold(ctx.fold, scans.source, analyzer)
         resolved = {m: ctx.parameters.resolve(m, fold) for m in dict.fromkeys(pair_mode.tolist())}
         resolved_by_name = {name: prm for name, prm in resolved.values()}
+        # One window, g and objective for every mode a pair is scored by,
+        # the context's (D40): the cells' hits are tested at W, each LLR is
+        # of its mode's parameters, and the two must be one.
+        for name, prm in resolved_by_name.items():
+            if (prm.window_ppm, prm.g, prm.objective) != (W, ctx.g, ctx.configuration):
+                raise ValueError(f"mode {name}'s parameters ({prm.window_ppm} ppm, g {prm.g!r}, {prm.objective}) are "
+                                 f"not the set's ({W} ppm, g {ctx.g!r}, {ctx.configuration})")  # fmt: skip
         reported = {m: str(prm.extra.get("fitted_as") or name) for m, (name, prm) in resolved.items()}
         param_mode = np.array([reported[m] for m in pair_mode.tolist()], dtype=object)
         dispatch = np.array([resolved[m][0] for m in pair_mode.tolist()], dtype=object)
@@ -585,6 +611,9 @@ def _ladder_cells(batch, ctx: LadderContext, *, co_isolation=None, queries: np.n
     else:
         mu, mu_source = ctx.mu_run, ctx.mu_source
         if mu is None:
+            if ctx.needs_run and scans.source is None:
+                raise ValueError("these parameters hold fitted offsets by run, but the sweep read no run identity: "
+                                 "the reducer must join by run (sweep.engine.joins_by_run)")  # fmt: skip
             mu = None if ctx.parameters is None else ctx.parameters.offset(scans.source, analyzer)
             mu_source = "fitted" if mu is not None else "none"
         mu_pair = np.full(n_pairs, 0.0 if mu is None else float(mu))

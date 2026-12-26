@@ -126,7 +126,7 @@ from constellation.massspec.search.ladder.model import (
     intensity_bins,
     percentile_bins,
 )
-from constellation.massspec.search.ladder.parameters import ParameterSet
+from constellation.massspec.search.ladder.parameters import ParameterSet, check_ms1_tolerance
 from constellation.massspec.search.ladder.scorer import FEATURE_SET
 
 __all__ = ["FitSettings", "LadderFit", "fold_of", "fit_ladder", "fit_offsets", "ladder_p0", "run_fold"]
@@ -181,6 +181,10 @@ class FitSettings:
     tolerance: float = 1e-6
     max_iter: int = 200
     strict: bool = False
+    #: The MS1 tolerance (value, "ppm" or "Da") a purity g's rows were swept
+    #: at, for rows with no stamp to say it (``unverified``); stamped rows
+    #: say it themselves, and must agree with it when it is given (F26).
+    ms1_tolerance: tuple[float, str] | None = None
 
     def __post_init__(self) -> None:
         for name in ("window_ppm", "raw_ppm"):
@@ -204,6 +208,10 @@ class FitSettings:
                 raise ValueError(f"{name} must be ≥ 0")
         if not (isinstance(self.namespace, str) and self.namespace):
             raise ValueError("the fold namespace must be a non-empty string")
+        if self.ms1_tolerance is not None:
+            if self.supply != "purity":
+                raise ValueError("an MS1 tolerance is a purity g's: a scan g has none")
+            object.__setattr__(self, "ms1_tolerance", check_ms1_tolerance(self.ms1_tolerance))
 
     def as_dict(self) -> dict:
         return {k: getattr(self, k) for k in self.__dataclass_fields__}
@@ -294,13 +302,15 @@ def _sources(ions) -> list[Path]:
 _STAMP_FIELDS = (("raw_ppm", ()), ("window_ppm", ("context",)), ("g", ("context",)))
 
 
-def _stamps(sources: list[Path], s: FitSettings, unverified: bool) -> tuple[list[str], int]:
+def _stamps(sources: list[Path], s: FitSettings, unverified: bool) -> tuple[list[str], int, set]:
     """The ladder stamps of the inputs (their keys), each complete and
     checked against the settings and the feature set the fit models (D26's
     chance rate is version 2's: rows of another version mean another
-    quantity under the same column names); and the count of unstamped
-    files, which only ``unverified`` admits."""
+    quantity under the same column names); the count of unstamped files,
+    which only ``unverified`` admits; and the MS1 tolerances the stamps
+    record (:func:`_ms1_tolerance`)."""
     keys: set[str] = set()
+    tolerances: set = set()
     unstamped = 0
     for src in sources:
         schema = pq.read_schema(src)
@@ -344,7 +354,32 @@ def _stamps(sources: list[Path], s: FitSettings, unverified: bool) -> tuple[list
             raise ValueError(f"{src} holds ion rows of feature set {fs!r}; the fit models {FEATURE_SET!r} (its chance "
                              "rate is over the positions each scan acquired, D26): extract the rows again")  # fmt: skip
         keys.add(schema.metadata[_STAMP_KEY].decode())
-    return sorted(keys), unstamped
+        tol = rec.get("ms1_tolerance")
+        tolerances.add(None if tol is None else tuple(tol))
+    return sorted(keys), unstamped, tolerances
+
+
+def _ms1_tolerance(s: FitSettings, tolerances: set) -> tuple[float, str] | None:
+    """The MS1 tolerance a purity fit's rows were swept at, which its
+    parameters record and a scoring sweep must use (D44; F26): the one every
+    stamp records, or ``s.ms1_tolerance`` for rows with no stamp. Stamps of
+    two tolerances, a purity stamp with none, a setting the stamps
+    contradict, and rows that say nothing with no setting are refused, not
+    read as the default. A scan g has none."""
+    if s.supply != "purity":
+        return None
+    if None in tolerances:
+        raise ValueError("purity ion rows whose stamp records no MS1 tolerance: extract them again")
+    if len(tolerances) > 1:
+        raise ValueError(f"ion rows swept at MS1 tolerances {sorted(tolerances)}: one fit is of one tolerance")
+    stamped = check_ms1_tolerance(next(iter(tolerances))) if tolerances else None
+    if stamped is not None and s.ms1_tolerance is not None and stamped != s.ms1_tolerance:
+        raise ValueError(f"the ion rows were swept at MS1 {stamped}; the settings say {s.ms1_tolerance}")
+    tol = stamped if stamped is not None else s.ms1_tolerance
+    if tol is None:
+        raise ValueError("a purity fit of unstamped rows needs the MS1 tolerance they were swept at "
+                         "(FitSettings.ms1_tolerance)")  # fmt: skip
+    return tol
 
 
 def _membership(pairs: pa.Table) -> pa.Table:
@@ -1485,7 +1520,8 @@ def fit_ladder(ions, pairs: pa.Table, runs: pa.Table, *, settings: FitSettings |
     root = Path(work_dir)
     root.mkdir(parents=True, exist_ok=True)
     sources = _sources(ions)
-    stamp_keys, unstamped = _stamps(sources, s, unverified)
+    stamp_keys, unstamped, tolerances = _stamps(sources, s, unverified)
+    ms1_tolerance = _ms1_tolerance(s, tolerances)
     member = _membership(pairs)
     rs = _runs(runs, s)
     if len(set(rs.fold.tolist())) < 2:
@@ -1602,7 +1638,7 @@ def fit_ladder(ions, pairs: pa.Table, runs: pa.Table, *, settings: FitSettings |
             "warnings": list(problems.messages),
             "offsets_added": [],
         }
-        ps = ParameterSet(params, run_offsets=run_offsets, meta=meta)
+        ps = ParameterSet(params, run_offsets=run_offsets, meta=meta, ms1_tolerance=ms1_tolerance)
         return LadderFit(parameters=ps, trace=table, skipped=tuple(skipped), weak_runs=tuple(weak_names),
                          warnings=tuple(notes + problems.messages))  # fmt: skip
     finally:
@@ -1659,10 +1695,16 @@ def fit_offsets(ions, pairs: pa.Table, runs: pa.Table, parameters: ParameterSet,
         raise ValueError(f"the parameters' folds are of namespace {fitted.get('namespace')!r}, not {s.namespace!r}")
     if parameters.window_ppm != s.window_ppm:
         raise ValueError(f"the parameters' window is {parameters.window_ppm} ppm, not {s.window_ppm}")
+    if parameters.g != s.supply:
+        raise ValueError(f"the parameters' g is {parameters.g!r}, not the settings' supply {s.supply!r}")
     root = Path(work_dir)
     root.mkdir(parents=True, exist_ok=True)
     sources = _sources(ions)
-    stamp_keys, unstamped = _stamps(sources, s, unverified)
+    stamp_keys, unstamped, tolerances = _stamps(sources, s, unverified)
+    ms1_tolerance = _ms1_tolerance(s, tolerances)
+    if ms1_tolerance != parameters.ms1_tolerance:
+        raise ValueError(f"the ion rows were swept at MS1 {ms1_tolerance}; the parameters were fitted at "
+                         f"{parameters.ms1_tolerance}")  # fmt: skip
     train = pairs.filter(pc.equal(pairs.column("role"), "train"))
     if train.num_rows == 0:
         raise ValueError("no training pairs: an offset is fitted on a run's training cells")

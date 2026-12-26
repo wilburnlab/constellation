@@ -233,10 +233,12 @@ def test_the_ladders_shadows_count_measured_points_only(run):
             np.random.default_rng(206)))))])  # fmt: skip
 
 
-def test_the_feature_set_is_version_2():
+def test_the_feature_set_is_version_3():
+    """Version 2 here; version 3 since the merged §1.5 bracket rule changed
+    a purity g, and E marked uncalibrated (plan §3.7, D46)."""
     from constellation.massspec.search.ladder import FEATURE_SET
 
-    assert FEATURE_SET == {"name": "ladder-evidence", "version": 2}
+    assert FEATURE_SET == {"name": "ladder-evidence", "version": 3, "calibrated": False}
 
 
 # ── #6: parameters cannot change under their key ───────────────────────
@@ -257,9 +259,11 @@ def test_parameters_cannot_change_under_their_key(run):
     red = LadderScorer(LadderContext(parameters=ps, mu_run=0.0))
     plan = compile_queries(_targets(pmz).slice(0, 1), levels=[2], channels=ChannelSettings.for_ladder())
     first = sweep(bundle, plan, ladder_sweep_settings(), reducers=[red]).table(E)
-    # The caller swaps the set's parameters after the scorer was made: the
-    # scorer scores with what it was given, under that key.
-    ps.params[(MODE, ALL_FOLDS)] = replace(p, a=np.full(360, 5.0))
+    # The caller swaps the set's parameters after the scorer was made: a
+    # set's mappings are read-only (D40), and the scorer scores with what it
+    # was given, under that key.
+    with pytest.raises(TypeError):
+        ps.params[(MODE, ALL_FOLDS)] = replace(p, a=np.full(360, 5.0))
     second = sweep(bundle, plan, ladder_sweep_settings(), reducers=[red]).table(E)
     assert second.column("evidence").to_pylist() == first.column("evidence").to_pylist()
     assert set(second.column("parameters").to_pylist()) == {red.context.parameters.key()}

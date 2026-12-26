@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+from types import MappingProxyType
 
 import numpy as np
 import pyarrow as pa
@@ -13,6 +14,7 @@ import pytest
 from constellation.core.chem.elements import PROTON_MASS
 from constellation.massspec.search.ladder import compete as C
 from constellation.massspec.library.families import family_population, stamp_families
+from constellation.massspec.search.ladder.parameters import ParameterSet
 from constellation.massspec.search.ladder.schemas import LADDER_CANDIDATE_TABLE, LADDER_PARTIAL_TABLE
 
 # Hand-built family tables are stamped with a made-up population, as
@@ -26,7 +28,8 @@ _INT64_MAX = 2**63 - 1
 def _row(**kw) -> dict:
     base = {"acquisition_id": 0, "scan": 7, "rt": 1.0, "query": 0, "target_id": 0, "precursor_id": None,
             "peptide_id": 0, "modified_sequence": "PEPTIDEK", "precursor_charge": 2, "precursor_mz": 400.0,
-            "is_decoy": False, "decoy_set": None, "pass": 1, "role": "search", "identity_family": 1,
+            "is_decoy": False, "decoy_set": None, "pass": 1, "role": "search", "fold": -1, "parameters": "p",
+            "feature_version": 3, "identity_family": 1,
             "localization_family": 10, "evidence": 0.0, "n_in_range": 9, "n_matched": 5, "header_match": 1}  # fmt: skip
     base.update(kw)
     return base
@@ -234,10 +237,11 @@ def test_neutral_masses_use_the_package_proton():
 
 
 def test_partials_and_candidates_carry_pass_and_role():
-    """M9: a candidate says which pass of a search made it and for what."""
+    """M9: a candidate says which pass of a search made it and for what; and
+    (C18) the regime it was scored in."""
     for schema in (LADDER_PARTIAL_TABLE, LADDER_CANDIDATE_TABLE):
-        assert {"pass", "role"} <= set(schema.names)
-        assert schema.metadata[b"schema_version"] == b"2"
+        assert {"pass", "role", "fold", "parameters", "feature_version"} <= set(schema.names)
+        assert schema.metadata[b"schema_version"] == b"3"
     got = _merge([_tab([_row(query=1, target_id=1, evidence=3.0, **{"pass": 2, "role": "calibrant"})])], 1)
     assert got.select(["pass", "role"]).to_pylist() == [{"pass": 2, "role": "calibrant"}]
 
@@ -567,9 +571,21 @@ def test_competition_reducers_refuse_parameters_changed_under_their_key(run):
                                   group_scan=np.zeros(0, np.int64), group_family=np.zeros(0, np.int64),
                                   leader_scan=np.zeros(0, np.int64), leader_target=np.zeros(0, np.int64))):  # fmt: skip
         assert red.context.parameters is not ps
-        mode = next(iter(red.context.parameters.params))
-        p = red.context.parameters.params[mode]
-        red.context.parameters.params[mode] = dataclasses.replace(p, a=np.full_like(p.a, 5.0))
+        held = red.context.parameters
+        mode = next(iter(held.params))
+        p = held.params[mode]
+        changed = dataclasses.replace(p, a=np.full_like(p.a, 5.0))
+        # The write itself is refused since D40 (read-only mappings).
+        with pytest.raises(TypeError):
+            held.params[mode] = changed
+        # A mapping swapped behind the API is refused before any batch.
+        object.__setattr__(held, "params", {**held.params, mode: changed})
+        with pytest.raises(ValueError, match="read-only"):
+            red.reduce(None)
+        object.__setattr__(held, "params", MappingProxyType({**held.params}))
+        # A set replaced on the reducer's context is not the one keyed.
+        other = ParameterSet({mode: changed}, meta={"case": "replaced"})
+        object.__setattr__(red, "context", dataclasses.replace(red.context, parameters=other))
         with pytest.raises(ValueError, match="changed after it took their key"):
             red.reduce(None)
 
@@ -581,3 +597,64 @@ def test_a_cut_or_edited_family_table_is_refused(run):
     for cut in (families.slice(0, 2), families.set_column(2, "identity_family", pa.array([1, 2, 3], pa.int64()))):
         with pytest.raises(ValueError):
             C.compete_ladder(bundle, targets, cut, ps, mu_run=0.0, layout="scan_major", k=1)
+
+
+def test_competition_reads_the_run_when_its_parameters_look_it_up(run):
+    """Since §1.5's Claude review a sweep reads the run's identity only for
+    a reducer that joins by run; the ladder's look a fitted offset or a
+    known run's fold up by it (D47). Both competition reducers say so as
+    the scorer does: without it, competition with fitted offsets was
+    refused for want of the run (merge of PR B into PR C, C18)."""
+    import json
+
+    from constellation.massspec.search.ladder.evidence import LadderContext
+    from constellation.massspec.sweep.engine import joins_by_run, run_identity
+
+    bundle, targets, families, ps, _ = run
+    index = C.FamilyIndex.of(targets, families)
+    fitted = ParameterSet(dict(ps.params), run_offsets={run_identity(bundle): {"FTMS": 2.0}})
+    empty = np.zeros(0, np.int64)
+
+    def reducers(params, **kw):
+        ctx = LadderContext(parameters=params, configuration=params.objective, **kw)
+        return (C.LadderCompetitor(context=ctx, families=index, acquisition_id=0, k=1),
+                C.LadderLocalizer(context=ctx, families=index, acquisition_id=0, group_scan=empty,
+                                  group_family=empty, leader_scan=empty, leader_target=empty))  # fmt: skip
+
+    assert not any(map(joins_by_run, reducers(ps)))
+    assert all(map(joins_by_run, reducers(fitted)))
+    assert not any(map(joins_by_run, reducers(fitted, mu_run=0.0, mu_source="given")))
+    comp = C.compete_ladder(bundle, targets, families, fitted, layout="scan_major", k=1)
+    record = json.loads(comp.candidates.schema.metadata[b"x.massspec.ladder"])
+    assert record["offset"] == {"mu_run": 2.0, "mu_source": "fitted"}
+    assert record["run"] == run_identity(bundle)
+    # The leaders' ion rows name their regime (D42): the parameters' key,
+    # the fold and the feature version.
+    ions = comp.leader_ions
+    assert ions.num_rows > 0
+    assert set(ions.column("parameters").to_pylist()) == {fitted.key()}
+    from constellation.massspec.search.ladder.scorer import FEATURE_SET
+
+    assert set(ions.column("feature_version").to_pylist()) == {FEATURE_SET["version"]}
+    # E's status reaches competition's outputs too (D45).
+    for table in (comp.candidates, comp.leader_ions):
+        assert json.loads(table.schema.metadata[b"x.massspec.feature_set"])["calibrated"] is False
+
+
+def test_candidates_of_two_regimes_are_not_ranked_together():
+    """D42 applied to competition (C18): pass 1's partials carried no regime,
+    so two sweeps of one acquisition, one held out of fold 0 and one pooled
+    (or under two parameter sets, or two feature versions), merged into one
+    ranking. Each is refused, in the merge and between the passes."""
+    one = _row(query=1, target_id=1, evidence=3.0)
+    for other in ({"fold": 0}, {"parameters": "q"}, {"feature_version": 2}):
+        two = _row(query=2, target_id=2, evidence=2.0, identity_family=2, **other)
+        with pytest.raises(ValueError, match="regimes"):
+            _merge([_tab([one, two])], 2)
+        cand = _merge([_tab([one])], 1)
+        second = _tab([_row(query=1, target_id=1, evidence=3.0, role="localization", **other)])
+        with pytest.raises(ValueError, match="another regime"):
+            C.localize(cand, second)
+    # One regime merges and localizes as before.
+    cand = _merge([_tab([one])], 1)
+    assert C.localize(cand, _tab([_row(query=1, target_id=1, evidence=3.0, role="localization")])).num_rows == 1

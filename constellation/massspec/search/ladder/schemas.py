@@ -162,18 +162,26 @@ LADDER_ION_TABLE: pa.Schema = pa.schema(
         pa.field("shadow_exposed", pa.int16(), nullable=True),
         pa.field("shadow_exposed_hits", pa.int16(), nullable=True),
         # The pair's covariates: its supply bin and what g was made from, the
-        # fold it was scored in, and the offset applied (ppm).
+        # fold it was scored in (never null from v4), and the offset applied
+        # (ppm).
         pa.field("g_bin", pa.int8(), nullable=False),
         pa.field("g_source", pa.string(), nullable=False),
-        pa.field("fold", pa.int8(), nullable=True),
+        pa.field("fold", pa.int8(), nullable=False),
         pa.field("mu_run", pa.float64(), nullable=False, metadata=_PPM),
         # The ion's LLR (nats); null in the ion-row reducer's rows.
         pa.field("llr", pa.float64(), nullable=True),
+        # The row's regime, as the evidence table has it (plan §3.7, D42):
+        # the key of the parameters that scored it (null in rows made
+        # without parameters, for a fit) and the feature definition's
+        # version, row by row, so rows of two are told apart in one dataset.
+        pa.field("parameters", pa.string(), nullable=True),
+        pa.field("feature_version", pa.int16(), nullable=False),
     ],
     # v2: ``mode`` (the fit is keyed by it), the pair's identity and
     # covariates (Codex's review of PR A, M5). v3: the sequence and charge,
-    # and the shadows' exposure (its re-review, #1 and #4).
-    metadata={b"schema_name": b"LadderIonTable", b"schema_version": b"3"},
+    # and the shadows' exposure (its re-review, #1 and #4). v4 (D42):
+    # ``parameters`` and ``feature_version``; ``fold`` never null.
+    metadata={b"schema_name": b"LadderIonTable", b"schema_version": b"4"},
 )
 
 #: Long form: one row per (mode, fold, parameter, index). Metadata holds the
@@ -217,6 +225,11 @@ LADDER_PARTIAL_TABLE: pa.Schema = pa.schema(
         # rows are role ``localization``.
         pa.field("pass", pa.int8(), nullable=False),
         pa.field("role", pa.string(), nullable=False),
+        # The regime the evidence was scored in (D42; C18): the fold, the
+        # parameters' key and the feature version. One per competition.
+        pa.field("fold", pa.int8(), nullable=False),
+        pa.field("parameters", pa.string(), nullable=False),
+        pa.field("feature_version", pa.int16(), nullable=False),
         pa.field("identity_family", pa.int64(), nullable=False),
         pa.field("localization_family", pa.int64(), nullable=False),
         pa.field("evidence", pa.float64(), nullable=False),
@@ -224,8 +237,9 @@ LADDER_PARTIAL_TABLE: pa.Schema = pa.schema(
         pa.field("n_matched", pa.int32(), nullable=False),
         pa.field("header_match", pa.int8(), nullable=True),
     ],
-    # v2: ``pass`` and ``role`` (Codex's review of PR C, M9).
-    metadata={b"schema_name": b"LadderPartialTable", b"schema_version": b"2"},
+    # v2: ``pass`` and ``role`` (Codex's review of PR C, M9). v3: the
+    # regime, ``fold`` / ``parameters`` / ``feature_version`` (C18).
+    metadata={b"schema_name": b"LadderPartialTable", b"schema_version": b"3"},
 )
 
 #: Each partition's count of the eligible candidates it scored at a scan;
@@ -288,8 +302,9 @@ LADDER_CANDIDATE_TABLE: pa.Schema = pa.schema(
         pa.field("best_decoy_target_id", pa.int64(), nullable=True),
         pa.field("best_decoy_evidence", pa.float64(), nullable=True),
     ],
-    # v2: ``pass`` and ``role`` from the partials (M9).
-    metadata={b"schema_name": b"LadderCandidateTable", b"schema_version": b"2"},
+    # v2: ``pass`` and ``role`` from the partials (M9). v3: the regime from
+    # the partials (C18).
+    metadata={b"schema_name": b"LadderCandidateTable", b"schema_version": b"3"},
 )
 
 
