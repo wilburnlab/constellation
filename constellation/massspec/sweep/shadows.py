@@ -75,7 +75,7 @@ __all__ = [
     "shadow_cells",
     "positions",
     "exposure",
-    "isotope_tops",
+    "isotope_bounds",
     "own_positions",
     "MAX_CAP",
 ]
@@ -250,42 +250,88 @@ def positions(channel_mz: np.ndarray, channel_charge: np.ndarray, settings: Shad
     return mz[:, None] + shifts[None, :] * (settings.spacing / charge[:, None])
 
 
-def isotope_tops(channels) -> np.ndarray:
-    """Per channel, the highest isotope its plan places for the channel's
-    ion: for fragments, of the ion's block of isotope channels (each ion's
-    isotopes 0..n−1 in a row, as the plan is checked to hold them; 0 with
-    none), and for MS1 channels the highest of the query's. -1 where an ion
-    has no isotope at or above 0."""
+def isotope_bounds(channels, at: np.ndarray, fragment_isotopes: int) -> tuple[np.ndarray, np.ndarray]:
+    """For the channels ``at`` (indices into ``channels``), the lowest and
+    highest isotope their plan places for each one's ion: for fragments 0
+    and ``fragment_isotopes`` − 1 (each ion's isotopes 0..n−1 in a block, as
+    a plan is checked to hold them), and for MS1 channels the lowest and
+    highest of the query's channels at that channel's charge (one charge
+    of a query is one ion). Computed from the asked channels' queries
+    alone, so a call costs those queries' channels, never the plan's."""
     from constellation.massspec.peptide.channels import FRAGMENTS
+    from constellation.massspec.sweep.schedule import ragged_arange
 
-    iso = np.asarray(channels.isotope, np.int64)
-    if iso.size == 0:
-        return np.zeros(0, np.int64)
+    at = np.asarray(at, np.int64)
     if channels.kind == FRAGMENTS:
-        start = np.flatnonzero(np.r_[True, iso[1:] <= iso[:-1]])
-    else:
-        counts = np.diff(np.asarray(channels.offsets, np.int64))
-        start = np.asarray(channels.offsets[:-1], np.int64)[counts > 0]
-    top = np.maximum.reduceat(iso, start)
-    return np.repeat(np.maximum(top, -1), np.diff(np.r_[start, iso.size]))
+        return np.zeros(at.size, np.int64), np.full(at.size, int(fragment_isotopes) - 1, np.int64)
+    if at.size == 0:
+        return np.zeros(0, np.int64), np.zeros(0, np.int64)
+    offsets = np.asarray(channels.offsets, np.int64)
+    query = np.searchsorted(offsets, at, side="right") - 1
+    queries = np.unique(query)
+    sizes = offsets[queries + 1] - offsets[queries]
+    every = ragged_arange(offsets[queries], sizes)
+
+    def key(c: np.ndarray, q: np.ndarray) -> np.ndarray:
+        return (q << 8) | (np.asarray(channels.precursor_charge, np.int64)[c] & 0xFF)
+
+    groups, inverse = np.unique(key(every, np.repeat(queries, sizes)), return_inverse=True)
+    iso = np.asarray(channels.isotope, np.int64)[every]
+    lo = np.full(groups.size, np.iinfo(np.int64).max, np.int64)
+    hi = np.full(groups.size, np.iinfo(np.int64).min, np.int64)
+    np.minimum.at(lo, inverse.reshape(-1), iso)
+    np.maximum.at(hi, inverse.reshape(-1), iso)
+    g = np.searchsorted(groups, key(at, query))
+    return lo[g], hi[g]
 
 
-def own_positions(isotope: np.ndarray, top: np.ndarray, settings: ShadowSettings) -> np.ndarray:
+def own_positions(isotope: np.ndarray, bottom: np.ndarray, top: np.ndarray, channel_mz: np.ndarray,
+                  channel_charge: np.ndarray, settings: ShadowSettings) -> np.ndarray:  # fmt: skip
     """Per cell, a bit mask over the shifts: bit j where the j-th position
-    lies on one of the cell's ion's own isotopes, ``0 <= isotope + k_j <=
-    top`` (``top`` from :func:`isotope_tops`). Such a position is the ion
-    itself, not chance, and is neither a hit nor exposed (M7, Codex's
-    review of §1.3: y8⁺ of PEPTIDEMK in five isotopes, its M0 and M+4 each
-    counted the other as background, at 100 and 100,000). With isotopes up
-    to M+3 there is none (the shifts begin at |k| = 4), so a plan without
-    fragment isotopes, or with up to four, is given what it was. Under
+    lies on one of the cell's ion's own isotopes. Such a position is the ion
+    itself, not chance, and is neither a hit nor exposed. Position k of a
+    channel of isotope i is the ion's isotope i + k:
+
+    - wherever its plan places that isotope, ``bottom <= i + k <= top``
+      (``bottom`` and ``top`` from :func:`isotope_bounds`; M7, Codex's
+      review of §1.3: y8⁺ of PEPTIDEMK in five isotopes, its M0 and M+4 each
+      counted the other as background, at 100 and 100,000; and M2, the Claude
+      review of §1.3: with ``isotope_offsets`` −4..0 an M0 counted its own
+      M−4);
+    - and wherever else the ion has that isotope physically, above the
+      plan's top, or below its bottom when the plan places isotopes below 0
+      (incomplete labelling's lighter forms), if the isotope lies within
+      the position's tolerance: the lattice step Δ and the ¹³C spacing δ
+      part by |k|·|Δ − δ|/z Th, inside ±20 ppm up to k ≈ 7 at 1000 Th 1+ and
+      k ≈ 14 at 2+ (S2, the Claude review of §1.5: an ion alone with its
+      envelope read h = 4 at 1000 Th 1+ and 11 at 2+, rising with its own
+      intensity). The isotope is taken at the channel's m/z + k·δ/z (a
+      fragment's isotopes beyond its plan's are not binned, so their
+      defects are not known; δ is where they lie to within a few mDa).
+      There is no cap on how far up an isotope is taken to exist: one at
+      M+20 is real for a large ion and too faint to matter for a small one,
+      and too far from its position to be excluded for either at |k| ≥ 15
+      below 2000 Th.
+
+    So a lone ion's shadows hold nothing of its own (the pilot's chance
+    count included it: a PI decision, ``ladder-evidence.md`` §1.3). Under
     ``count="points"`` (one position, the channel's own) none."""
+    from constellation.core.chem.elements import ISOTOPE_MASS_DIFF
+    from constellation.massspec.sweep.kernel import _half
+
     isotope = np.asarray(isotope, np.int64)
     if settings.count == "points" or isotope.size == 0:
         return np.zeros(isotope.size, np.int64)
     shifts = np.asarray(settings.shifts, np.int64)
+    bottom = np.asarray(bottom, np.int64)[:, None]
     at = isotope[:, None] + shifts[None, :]
-    own = (at >= 0) & (at <= np.asarray(top, np.int64)[:, None])
+    placed = (at >= bottom) & (at <= np.asarray(top, np.int64)[:, None])
+    pos = positions(channel_mz, channel_charge, settings)
+    z = np.maximum(np.abs(np.asarray(channel_charge, np.float64)), 1.0)[:, None]
+    near = np.abs(shifts[None, :] * (ISOTOPE_MASS_DIFF - settings.spacing) / z) <= _half(pos, settings.tolerance_ppm,
+                                                                                         "ppm")  # fmt: skip
+    physical = (at >= 0) | (bottom < 0)
+    own = placed | (near & physical)
     return (own.astype(np.int64) << np.arange(shifts.size, dtype=np.int64)[None, :]).sum(axis=1)
 
 

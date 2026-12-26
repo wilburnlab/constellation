@@ -121,9 +121,15 @@ def test_what_is_not_modelled_says_why():
 
 
 @pytest.mark.parametrize("label", ["<D>", "<2H>", "<18O>", "<T>"])
-def test_a_global_label_on_h_or_o_is_refused_with_the_reason(label):
-    with pytest.raises(ValueError, match="H or O.*water"):
-        fragment_compositions([_pf(f"{label}PEPTIDEK")], np.array([0]), np.array([B]), np.array([2]))
+def test_a_global_label_on_h_or_o_is_not_modelled_with_the_reason(label):
+    # Masked with a reason, as every other unmodelled ion is: until the
+    # Claude review of §1.3 (science F1) it raised, and one such peptide in
+    # a batch refused the whole batch.
+    from constellation.massspec.peptide.fragment_envelope import LABEL_REFUSED
+
+    c = fragment_compositions([_pf(f"{label}PEPTIDEK")], np.array([0]), np.array([B]), np.array([2]))
+    assert c.reason.tolist() == [LABEL_REFUSED]
+    assert not c.fragment.any() and not c.complement.any()
 
 
 def test_a_bond_out_of_range_is_refused():
@@ -1012,17 +1018,11 @@ def test_a_plan_of_another_chemistry_revision_is_refused(tmp_path):
         QueryPlan.read(tmp_path / "p")
 
 
-@pytest.mark.parametrize("sequence, n, match", [
-    ("A[Formula:H-2]K", 1, "formula"),  # read otherwise before: H2, not H-2
-    ("PEPTIDEMK", 3, "fragment isotope"),  # placed on the ¹³C spacing, then batch-dependent
-])  # fmt: skip
-def test_a_legacy_plan_the_chemistry_changed_is_refused(tmp_path, sequence, n, match):
-    """H4: a plan written before revisions were recorded (766f510 wrote
-    ``A[Formula:H-2]K/2`` at 110.0825 Th, now 108.5708, and HEAD read it
-    with a conditional M0 share of 1.000345) is read only where nothing
-    since changes it."""
-    _one(sequence, n=n).write(tmp_path / "p")
-    with pytest.raises(ValueError, match=match):
+def test_a_legacy_plan_of_fragment_isotopes_is_refused(tmp_path):
+    """H4: fragment isotope channels were placed otherwise before revisions
+    were recorded (on the ¹³C spacing, then batch-dependent)."""
+    _one("PEPTIDEMK", n=3).write(tmp_path / "p")
+    with pytest.raises(ValueError, match="fragment isotope"):
         QueryPlan.read(_as_legacy(tmp_path / "p"))
 
 
@@ -1164,7 +1164,9 @@ def test_a_plan_s_channels_moved_between_ions_are_refused():
     # The identity of one row of a block changed, its place kept.
     pos = c.column("position").to_numpy().copy()
     pos[1] += 1
-    with pytest.raises(ValueError, match="one ion's per block"):
+    # (Its evidence key is no longer its ion's: refused by that check, which
+    # since the Claude review of §1.3 comes first, or by the block's.)
+    with pytest.raises(ValueError, match="one ion's per block|evidence keys"):
         QueryPlan.from_tables(q, c.set_column(c.schema.get_field_index("position"), "position", pa.array(pos)))
 
 
@@ -1320,18 +1322,40 @@ class _ShadowCells:
                          "exposed_hits": c.shadow_exposed_hits[keep], "dense_exposed": dense}, schema=self.schema)
 
 
+def _own_count(mz: float, charge: int, isotope: int, bottom: int, top: int) -> int:
+    """How many of a channel's 40 positions lie on its ion's own isotopes,
+    by a loop: one its plan places (``bottom..top``), or one it has
+    physically (from 0 up, or anywhere when the plan places isotopes below
+    0) whose m/z, the channel's + k·δ/z, lies within the position's ±20 ppm."""
+    from constellation.core.chem.elements import ISOTOPE_MASS_DIFF
+    from constellation.massspec.sweep.shadows import MASS_CLUSTER_SPACING, SHADOW_SHIFTS
+
+    n = 0
+    for k in SHADOW_SHIFTS:
+        j = isotope + k
+        pos = mz + k * MASS_CLUSTER_SPACING / charge
+        near = abs(mz + k * ISOTOPE_MASS_DIFF / charge - pos) <= 20e-6 * pos
+        n += bool(bottom <= j <= top or ((j >= 0 or bottom < 0) and near))
+    return n
+
+
 def test_an_ion_s_own_isotopes_are_not_its_shadows(tmp_path):
     """M7: with five fragment isotopes, PEPTIDEMK's y8⁺ M0 and M+4 each
     counted the other as background (counts 1 and 1, means 100,000 and
-    100). A shadow on the ion's own isotopes is neither a hit nor exposed:
-    each has 39 positions, and a point at M0 + 5 steps is one hit of M0's."""
+    100). A shadow on the ion's own isotopes, placed or physical (S2), is
+    neither a hit nor exposed: M0 has 37 positions (M+4 placed, M+5 and M+6
+    physical within ±20 ppm), M+4 36 (M0 placed, M+8..M+10), and a point at
+    M0 + 7 steps, past M0's own isotopes and no position of M+4's, is one
+    hit of M0's."""
     from constellation.massspec.sweep.shadows import MASS_CLUSTER_SPACING
 
     p = _one("PEPTIDEMK", n=5)
     ch = p.fragments
     y8 = np.flatnonzero((ch.ion_type == Y) & (ch.position == 0) & (ch.fragment_charge == 1))
     m0, m4 = float(ch.mz[y8[0]]), float(ch.mz[y8[4]])
-    for name, extra, counts in (("own", [], [0, 0]), ("other", [m0 + 5 * MASS_CLUSTER_SPACING], [1, 0])):
+    exposed = [40 - _own_count(m0, 1, 0, 0, 4), 40 - _own_count(m4, 1, 4, 0, 4)]
+    assert exposed == [37, 36]
+    for name, extra, counts in (("own", [], [0, 0]), ("other", [m0 + 7 * MASS_CLUSTER_SPACING], [1, 0])):
         mz = np.array(sorted([m0, m4] + extra))
         scans = [dict(scan=2, level=2, rt=1.0, mz=mz, intensity=np.where(mz == m0, 1e5, 100.0),
                       isolation_lower=np.nan, isolation_upper=np.nan, precursor_mz=p.precursor_mz[0],
@@ -1343,4 +1367,4 @@ def test_an_ion_s_own_isotopes_are_not_its_shadows(tmp_path):
                   reducers=[reducer]).table("sh").sort_by("isotope")  # fmt: skip
         assert t["isotope"].to_pylist() == [0, 4]
         assert t["count"].to_pylist() == counts and t["exposed_hits"].to_pylist() == counts, (name, t)
-        assert t["exposed"].to_pylist() == [39, 39] and t["dense_exposed"].to_pylist() == [39.0, 39.0]
+        assert t["exposed"].to_pylist() == exposed and t["dense_exposed"].to_pylist() == [float(x) for x in exposed]

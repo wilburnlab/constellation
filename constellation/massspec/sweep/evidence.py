@@ -141,15 +141,28 @@ def possible_channels(plan, channels: Channels, channel_at: np.ndarray, channel_
     monoisotopic channel always; fragment isotope i where its joint share
     can be above 0, judged by structure, never by a computed share (which
     the transform leaves at 10⁻¹⁸ where it is exactly 0): the fragment can
-    carry i extra neutrons (i at most its reach, ``plan.fragment_reach``)
-    and the window transmits (weight above 0) a precursor isotope k of the
-    query's modelled envelope with k − i in [0, the complement's reach]. A
-    channel whose composition is not known keeps the window's alone (some
-    transmitted k ≥ i), and a query whose envelope is not modelled
-    (``plan.isolation_envelope.modelled``) keeps every channel, nothing
-    being known against it. Until Codex's re-review of §1.3 the window was
-    the whole test, so b1 M+9 of G + 24 W + K (its glycine can carry
-    eight) and M+20 of ions that can carry 19 passed the gate."""
+    carry i extra neutrons (i at most its reach,
+    ``plan.fragment_reach_at``) and the window transmits (weight above 0) a
+    precursor isotope k of the query's modelled envelope with k − i in [0,
+    the complement's reach]. A channel whose composition is not known keeps
+    the window's alone (some transmitted k ≥ i). A query whose envelope is
+    not modelled (``plan.isolation_envelope.modelled``) has nothing known
+    of its window, so the window is no test there, but the fragment's
+    reach still is wherever it is known: until the Claude review of §1.3
+    (M1) such a query kept every channel, and M+20 of ions that can carry
+    19 passed again under ``Isolation(envelope="monoisotopic")``. Until Codex's re-review of §1.3 the window was the whole
+    test, so that channel and M+20 of ions that can carry 19 passed the
+    gate.
+
+    A monoisotopic channel is not judged: it is evidence in every window,
+    though by the same rule it needs a transmitted k in [0, its
+    complement's reach], which a window sending only isotopes past that
+    reach does not have (y(n−1) of G + 30 W + K at 4+, whose complement
+    b1 = G reaches 8, in a window sending M+9..M+17; the Claude review of
+    §1.3, F2). Holding M0 to it would compose every ion of every plan,
+    fragment isotopes or none, for windows that cut a precursor's lightest
+    isotopes away, where only an ion with a G, A or S complement can fall
+    out: a PI decision (``ladder-evidence.md`` §1.3), not done."""
     from constellation.massspec.sweep.isolation import transmission
 
     iso = channels.isotope[channel_at].astype(np.int64)
@@ -167,8 +180,9 @@ def possible_channels(plan, channels: Channels, channel_at: np.ndarray, channel_
     np.cumsum(weight > 0, out=sent[1:])
     at = np.searchsorted(qs, channel_query[ask])
     i = iso[ask]
-    reach_f, reach_c = plan.fragment_reach
-    rf, rc = reach_f[channel_at[ask]], reach_c[channel_at[ask]]
+    # Only the asked channels' ions are composed (the Claude review of
+    # §1.3, F1: the whole plan's, in each worker, was 83 % of a sweep).
+    rf, rc = plan.fragment_reach_at(channel_at[ask], channel_query[ask])
     known = rf >= 0
     top = k[at] - 1  # the envelope's last isotope
     hi = np.where(known, np.minimum(i + rc, top), top)
@@ -177,8 +191,8 @@ def possible_channels(plan, channels: Channels, channel_at: np.ndarray, channel_
     base = offsets[at]
     any_sent = np.zeros(ask.size, bool)
     any_sent[inside] = (sent[base[inside] + hi[inside] + 1] - sent[base[inside] + lo[inside]]) > 0
-    possible = any_sent & (~known | (i <= rf))
-    ok[ask] = ~env.modelled[channel_query[ask]] | possible
+    reachable = ~known | (i <= rf)
+    ok[ask] = np.where(env.modelled[channel_query[ask]], any_sent & reachable, reachable)
     return ok
 
 

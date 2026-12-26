@@ -45,6 +45,7 @@ import constellation.core.progress
 import constellation.core.manifests
 import constellation.core.revisions
 import constellation.core.stages
+import constellation.core.validate
 import constellation.core.nn
 import constellation.core.optim
 import constellation.core.sequence

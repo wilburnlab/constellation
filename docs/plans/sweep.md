@@ -1495,7 +1495,7 @@ whose sum over i is the transmitted share S.
   the precursor envelope's length K, each row computed at a fixed width so its values are its own
   whatever it is computed beside; the fragment's own `extent` at 1 − `tail` and the `truncated` share
   past it), `joint_shares` (a loop over the shift k − i, never over ions). A global label on H or O
-  is refused with the reason. Other ion types, neutral-loss ions and peptides with a bare mass delta
+  is refused with the reason (since the Claude review: not modelled, reason `label_refused`). Other ion types, neutral-loss ions and peptides with a bare mass delta
   are NaN with a reason code (`REASONS`).
 - **Fragment isotope channels:** `ChannelSettings.fragment_isotopes` (default 1, today's channels).
   With n > 1 each fragment channel the selection kept is followed by its isotopes 1..n − 1, at
@@ -1534,7 +1534,40 @@ whose sum over i is the transmitted share S.
   isotope channel to what its ion and complement can carry. A shadow on the ion's own isotopes is
   neither a hit nor exposed (M7, `shadows.own_positions`), in the map, cells and the dense view; with
   isotopes to M+3 nothing changes. The co-isolation share of a query whose envelope is not known is
-  unknown. No sweep schema version moved: no table's columns changed.
+  unknown. No sweep schema version moved: no table's columns changed (the Claude review below found
+  that the shadow values had changed, and moved it).
+- **After the Claude review of §1.3 (2026-12-25; the ladder-evidence plan's §1.3 decisions
+  19–25).** For the sweep:
+  - **Shadows (decision 20; §1.5's S2 made here).** A shadow position on the ion's own isotope is
+    neither a hit nor exposed wherever the plan places that isotope (now at both ends: an MS1 plan
+    with negative `isotope_offsets` counted its own M−4) and wherever the ion has it physically
+    within the position's tolerance (above the plan's highest; below its lowest where that is
+    negative): `shadows.own_positions(isotope, bottom, top, mz, charge, settings)` with
+    `shadows.isotope_bounds(channels, at, fragment_isotopes)`, computed for the asked channels only
+    (`QueryPlan.isotope_top` and `shadows.isotope_tops` are gone). The positions excluded for a
+    monoisotopic channel are the table in "Decisions after the Claude review of §1.5" above, held by
+    a test; an ion alone with its envelope at 1000 Th 2+ read h = 11 and now 0. **A PI decision:
+    the prototype's chance count included these positions**, so its numbers need the positions
+    kept, and a ladder `feature_version` that counts shadows bumps (PR A's, on merge).
+    `count="points"` and the parity tests are unchanged. `SWEEP_SCHEMA_VERSION` 13 (values of the
+    shadow table changed, not its columns).
+  - **The gate (decisions 21, 22).** The reach rule holds wherever the reach is known, an
+    unmodelled envelope relaxing only the window test; the reach is composed for the window group's
+    queries alone and kept (`QueryPlan.fragment_reach_at`), not for the whole plan in every worker
+    (17.7 s and 2.2 GB at 400,000 queries before, 0.017 s and nothing measurable after, for a group
+    of 50). A monoisotopic channel is not judged against its complement's reach (recorded, not
+    checked).
+  - **Plans (decisions 19, 23).** A plan without a chemistry revision, or of other chemistry data
+    (`x.massspec.sweep.chemistry_data`), is recomputed (derived precursor m/z, MS1 channels, fragment
+    m/z, envelope) and refused where it differs; `targets.parquet` is bound by a digest
+    (`x.massspec.sweep.targets_digest`) that a plan of a revision must have; a plan's channels and
+    envelope carry their source; copies are frozen; `from_tables` refuses channel rows that
+    contradict their query. A read at 200,000 queries: 2.3 → 3.1–3.4 s, peak RSS unchanged. The
+    plan digest (7.1 s at 1M queries, each read) is left as it is.
+  - **`QueryBatch`**: `eligible`, `header`, `cells`, `shadows_of` and `eligible_cells_of` take the
+    batch's queries alone, ascending; `fragment_envelope` gives a globally H/O-labelled query NaN
+    with `label_refused` instead of raising for the batch, and envelopes are exactly 0 past their
+    reach.
 
 ## Still to do
 

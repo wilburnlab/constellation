@@ -14,6 +14,7 @@ import pyarrow as pa
 import pytest
 
 from _massspec_fixtures import write_bundle, write_bundle_manifest
+from constellation.core.chem.elements import ISOTOPE_MASS_DIFF
 from constellation.massspec.precursor_major import build_precursor_major
 from constellation.massspec.quant.schemas import XIC_TARGET_TABLE
 from constellation.massspec.sweep import compile_queries
@@ -310,11 +311,14 @@ class _ShadowRows:
 _MS2_RANGE = (100.0, 2000.0)
 
 
-def _brute_shadows(points, mz, charge, how: ShadowSettings, acquired=_MS2_RANGE):
+def _brute_shadows(points, mz, charge, how: ShadowSettings, acquired=_MS2_RANGE, isotope=0, bottom=0, top=0):
     """(count, mean intensity, hits, positions acquired, positions acquired
     and hit) of one cell by a loop over its scan's points; None for a cell
     whose channel its scan did not acquire, which has no shadows (Codex's
-    second review of §1.5)."""
+    second review of §1.5). A position on the ion's own isotope (one its
+    plan places, ``bottom..top``, or one it has physically, at the channel's
+    m/z + k·δ/z within the position's tolerance; the Claude review of §1.3)
+    is neither hit nor exposed."""
     pmz, pint = points
     lo, hi = acquired
     if not lo <= mz <= hi:
@@ -328,8 +332,13 @@ def _brute_shadows(points, mz, charge, how: ShadowSettings, acquired=_MS2_RANGE)
     count, tops, hits, exposed, exposed_hits = 0, [], 0, 0, 0
     for j, k in enumerate(how.shifts):
         pos = mz + k * (how.spacing / max(abs(charge), 1))
-        exposed += lo <= pos <= hi
         half = how.tolerance_ppm * pos * 1e-6
+        own_isotope = isotope + k
+        physical = own_isotope >= 0 or bottom < 0
+        if bottom <= own_isotope <= top or (physical and abs(mz + k * ISOTOPE_MASS_DIFF / max(abs(charge), 1) - pos)
+                                            <= half):  # fmt: skip
+            continue
+        exposed += lo <= pos <= hi
         inside = (pmz >= pos - half) & (pmz <= pos + half)
         if inside.any():
             count += 1

@@ -399,6 +399,7 @@ def score_acquisition(
     from constellation.massspec.peptide.channels import ChannelSettings
     from constellation.massspec.sweep import compile_queries
     from constellation.massspec.sweep.engine import SweepSettings, sweep
+    from constellation.massspec.sweep.queries import CHEMISTRY_REVISION, chemistry_data_digest
     from constellation.massspec.sweep.rules import Nearest
 
     from constellation.massspec.acquisition_structure import read_acquired_ranges
@@ -425,6 +426,10 @@ def score_acquisition(
         "isolation": plan.isolation.describe(),
         "pass": pass_,
         "role": role,
+        # The chemistry its masses, channels and envelopes were computed
+        # under (the Claude review of §1.3, L1: a signed formula's candidates
+        # changed under one key).
+        "chemistry": {"revision": CHEMISTRY_REVISION, "data": chemistry_data_digest()},
     }
     stamp = {
         b"x.massspec.feature_set": json.dumps(FEATURE_SET).encode(),

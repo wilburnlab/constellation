@@ -56,6 +56,7 @@ __all__ = [
     "MODELLED",
     "COMPOSITION_UNKNOWN",
     "ISOTOPE_REFERENCE",
+    "LABEL_REFUSED",
     "NO_ENVELOPE",
     "FragmentCompositions",
     "FragmentEnvelopes",
@@ -71,9 +72,14 @@ __all__ = [
 #: ``isotope_reference``: the peptide holds an element whose lightest
 #: natural isotope is not its monoisotopic one (selenium, iron), so the
 #: binned distribution does not start at the ladder's M0 (Codex's review).
+#: ``label_refused``: the peptide has a global label on H or O (below);
+#: until the Claude review of §1.3 such a peptide raised, so one ``<18O>``
+#: target in a sweep took every other query's J with it (appended, so the
+#: codes before it keep their numbers).
 REASONS = ("modelled", "no_peptide", "ion_type", "neutral_loss", "composition_unknown", "no_envelope",
-           "isotope_reference")  # fmt: skip
-MODELLED, NO_PEPTIDE, ION_TYPE, NEUTRAL_LOSS, COMPOSITION_UNKNOWN, NO_ENVELOPE, ISOTOPE_REFERENCE = range(len(REASONS))
+           "isotope_reference", "label_refused")  # fmt: skip
+(MODELLED, NO_PEPTIDE, ION_TYPE, NEUTRAL_LOSS, COMPOSITION_UNKNOWN, NO_ENVELOPE, ISOTOPE_REFERENCE,
+ LABEL_REFUSED) = range(len(REASONS))  # fmt: skip
 
 #: The width every row's distribution is computed at (doubled for a row
 #: that needs more): fixed, never the batch's widest, because
@@ -235,11 +241,20 @@ def fragment_compositions(
     an internal ``G[Label:18O(2)]``, glycine holding one oxygen in a chain
     though two as a peptide of its own); ``isotope_reference`` for a
     peptide holding an element whose lightest isotope is not its
-    monoisotopic one (:data:`REASONS`). Refused (``ValueError``): a global
-    label on H or O, and a peptidoform the linear fragment ladder refuses."""
-    peptide = np.asarray(peptide, np.int64)
-    ion_type = np.asarray(ion_type, np.int64)
-    position = np.asarray(position, np.int64)
+    monoisotopic one; ``label_refused`` for a peptide with a global label on
+    H or O (:data:`REASONS`), which every caller then treats alike (it
+    raised here, while ``isotope_defects`` and the gate's reach masked it).
+    Refused (``ValueError``): a peptidoform the linear fragment ladder
+    refuses, and ions given by numbers that are not whole."""
+    from constellation.core.validate import integral_array
+
+    peptide = integral_array("peptide", peptide)
+    ion_type = integral_array("ion_type", ion_type)
+    position = integral_array("position", position)
+    if loss is not None:
+        loss = integral_array("loss", loss, lo=0)
+    if not (peptide.shape == ion_type.shape == position.shape) or (loss is not None and loss.shape != peptide.shape):
+        raise ValueError("peptide, ion_type, position and loss are one value per ion")
     n = peptide.size
     n_el = len(ELEMENTS)
     reason = np.zeros(n, np.int8)
@@ -253,18 +268,17 @@ def fragment_compositions(
     why = np.zeros(used.size, np.int8)
     for u, p in enumerate(used.tolist()):
         pf = peptidoforms[p]
-        for label in pf.global_isotopes:
-            if parse_isotope_label(label)[1] in _REFUSED_LABEL_ELEMENTS:
-                raise ValueError(
-                    f"{label!r}: a global label on H or O is not modelled by the fragment isotope envelope. "
-                    "A b ion's composition is its prefix less the water it loses, taken as natural atoms, "
-                    "which under such a label would come off the labelled chain; and deuterium on "
-                    "exchangeable hydrogens is not fixed by the label"
-                )
         _validate_linear_peptidoform(pf)
+        # A global label on H or O is not modelled: a b ion's composition is
+        # its prefix less the water it loses, taken as natural atoms, which
+        # under such a label would come off the labelled chain; and
+        # deuterium on exchangeable hydrogens is not fixed by the label.
+        refused = any(parse_isotope_label(label)[1] in _REFUSED_LABEL_ELEMENTS for label in pf.global_isotopes)
         pf = _placed(pf)
         placed.append(pf)
-        if _bare_mass(pf):
+        if refused:
+            why[u] = LABEL_REFUSED
+        elif _bare_mass(pf):
             why[u] = COMPOSITION_UNKNOWN
     which = np.searchsorted(used, peptide)
     ok = reason == MODELLED
@@ -407,28 +421,42 @@ def _units(peptidoforms: Sequence[Peptidoform]) -> tuple[np.ndarray, list[Peptid
                                      global_isotopes=labels))  # fmt: skip
         return got
 
-    parts = []
-    for pf in peptidoforms:
-        labels = tuple(pf.global_isotopes)
-        table = plain.get(labels)
-        if table is None:
-            table = plain[labels] = np.full(256, -1, np.int64)
-        letters = np.frombuffer(pf.sequence.encode("latin-1"), np.uint8)
-        missing = np.unique(letters[table[letters] < 0])
-        for b in missing.tolist():
+    # Every residue by its letter, a label set at a time: one lookup over all
+    # of that set's residues (until the Claude review of §1.3, F5, an
+    # ``np.unique`` per peptide: 122,812 calls, 3.6 s of a 26.9 s compile at
+    # 200,000 queries).
+    lengths = np.fromiter((len(pf.sequence) for pf in peptidoforms), np.int64, len(peptidoforms))
+    starts = np.zeros(len(peptidoforms) + 1, np.int64)
+    np.cumsum(lengths, out=starts[1:])
+    out = np.empty(int(starts[-1]), np.int64)
+    by_labels: dict[tuple, list[int]] = {}
+    for i, pf in enumerate(peptidoforms):
+        by_labels.setdefault(tuple(pf.global_isotopes), []).append(i)
+    for labels, members in by_labels.items():
+        table = plain[labels] = np.full(256, -1, np.int64)
+        letters = np.frombuffer("".join(peptidoforms[i].sequence for i in members).encode("latin-1"), np.uint8)
+        for b in np.unique(letters).tolist():
             table[b] = unit(chr(b), (), (), (), labels)
-        idx = table[letters].copy()
+        m = np.asarray(members, np.int64)
+        n = lengths[m]
+        within = np.arange(int(n.sum()), dtype=np.int64) - np.repeat(np.cumsum(n) - n, n)
+        out[np.repeat(starts[m], n) + within] = table[letters]
+    # Then each modified residue's own unit.
+    for i, pf in enumerate(peptidoforms):
+        if not (pf.residue_mods or pf.n_term_mods or pf.c_term_mods):
+            continue
+        labels = tuple(pf.global_isotopes)
         last = len(pf.sequence) - 1
         special = set(pf.residue_mods)
         if pf.n_term_mods:
             special.add(0)
         if pf.c_term_mods:
             special.add(last)
-        for j in special:
-            idx[j] = unit(pf.sequence[j], tuple(pf.residue_mods.get(j, ())), pf.n_term_mods if j == 0 else (),
-                          pf.c_term_mods if j == last else (), labels)  # fmt: skip
-        parts.append(idx)
-    return (np.concatenate(parts) if parts else np.zeros(0, np.int64)), units
+        for j in sorted(special):
+            out[starts[i] + j] = unit(pf.sequence[j], tuple(pf.residue_mods.get(j, ())),
+                                      pf.n_term_mods if j == 0 else (), pf.c_term_mods if j == last else (),
+                                      labels)  # fmt: skip
+    return out, units
 
 
 def _distinct_rows(a: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -462,20 +490,16 @@ def isotope_defects(
     placed at m/z + (i·Δ + defect_i) / z. Until Codex's review it was placed
     on the ladder, which put PEPTIDEMK's y2 M+2 31 ppm from where its
     isotopologues are (mostly ³⁴S): no point within 20 ppm."""
-    peptide = np.asarray(peptide, np.int64).copy()
+    from constellation.core.validate import integral, integral_array
+
+    peptide = integral_array("peptide", peptide)
+    n = integral("n", n, lo=0)
     m = peptide.size
     out = np.zeros((m, n))
     if m == 0 or n <= 1:
         return out
-    # Peptides labelled on H or O, judged once each and masked in one step
-    # (until Codex's re-review of §1.3 the whole array was scanned again for
-    # each such peptide).
-    used = np.unique(peptide[peptide >= 0])
-    refused = np.fromiter((any(parse_isotope_label(label)[1] in _REFUSED_LABEL_ELEMENTS
-                               for label in peptidoforms[p].global_isotopes) for p in used.tolist()),
-                          bool, used.size)  # fmt: skip
-    if refused.any():
-        peptide[np.isin(peptide, used[refused])] = -1
+    # A peptide labelled on H or O is not modelled (``label_refused``,
+    # :func:`fragment_compositions`'s reason, as every caller reads it).
     key = np.column_stack([peptide, np.asarray(ion_type, np.int64), np.asarray(position, np.int64),
                            np.zeros(m, np.int64) if loss is None else np.asarray(loss, np.int64)])  # fmt: skip
     ions, ion_of = _distinct_rows(key)
@@ -548,10 +572,18 @@ def fragment_envelopes(
     modelled or not, so that a caller's ``(n, K)`` transmission fits
     whatever the rows are (Codex's review: it was the modelled rows'
     widest). ``tail`` cuts the fragment's own envelope for ``extent`` and
-    ``truncated`` (``Isolation.tail``, 10⁻⁶, by default)."""
+    ``truncated`` (``Isolation.tail``, 10⁻⁶, by default).
+
+    P_F is exactly 0 past the fragment's reach and P_C past the
+    complement's (:func:`isotope_reach`, the atoms' structure): the
+    transform leaves noise of up to 10⁻¹⁶ there (1,764 of 2,981 such
+    entries at width 40, the Claude review of §1.3), so J was positive at
+    channels the gate holds impossible. A width is a whole number."""
+    from constellation.core.validate import integral_array
+
     if not 0.0 < tail < 1.0:
         raise ValueError(f"tail must be in (0, 1); got {tail}")
-    width = np.asarray(width, np.int64)
+    width = integral_array("width", width)
     n = width.size
     if n != compositions.reason.size:
         raise ValueError(f"{n} widths for {compositions.reason.size} ions")
@@ -568,6 +600,7 @@ def fragment_envelopes(
         return FragmentEnvelopes(p_f, p_c, width, extent, truncated, reason)
     k = width[rows]
     computed = _compute_width(k)
+    reach_f, reach_c = isotope_reach(compositions)
     # Every fragment and complement row with its computing width, each
     # distinct one computed once.
     pooled = np.concatenate([compositions.fragment_counts[rows], compositions.complement_counts[rows]])
@@ -594,6 +627,9 @@ def fragment_envelopes(
         c = dist[place[c_of[here]]]
         r = rows[here]
         kk = width[r]
+        # Nothing past an ion's reach: its atoms cannot carry more neutrons.
+        f = np.where(np.arange(wv)[None, :] <= reach_f[r][:, None], f, 0.0)
+        c = np.where(np.arange(wv)[None, :] <= reach_c[r][:, None], c, 0.0)
         mm = min(wv, k_max)  # a row's width is at most its computing width
         inside = np.arange(mm)[None, :] < kk[:, None]
         p_f[r] = 0.0
@@ -626,19 +662,22 @@ def joint_shares(
     whether a modelled one shared its batch). The sum runs over the shift
     d = k − i in increasing order, one vectorized step a shift, so a row's
     value is the same bits in either form and whatever its padding."""
-    p_f = np.asarray(p_fragment, np.float64)
-    p_c = np.asarray(p_complement, np.float64)
-    t = np.asarray(transmission, np.float64)
+    from constellation.core.validate import integral_array, probability_array
+
+    # Shares and transmissions are probabilities (a row of P wholly NaN: not
+    # modelled), and isotopes whole numbers: T = 5 gave J = 4.14 and an
+    # isotope of 2.7 was read as 2 (the Claude review of §1.3).
+    p_f = probability_array("P_F", p_fragment, nan_rows=True, slack=1e-9)
+    p_c = probability_array("P_C", p_complement, nan_rows=True, slack=1e-9)
+    t = probability_array("the transmissions", transmission, slack=1e-9)
     if p_f.shape != p_c.shape or p_f.shape != t.shape or p_f.ndim != 2:
         raise ValueError(f"P_F, P_C and T must be (n, K) arrays of one shape; got {p_f.shape}, {p_c.shape}, "
                          f"{t.shape}")  # fmt: skip
     n, k = p_f.shape
     if isotope is not None:
-        iso = np.asarray(isotope, np.int64)
+        iso = integral_array("a fragment isotope", isotope, lo=0)
         if iso.shape != (n,):
             raise ValueError(f"isotope must be one value per row; got {iso.shape} for {n} rows")
-        if (iso < 0).any():
-            raise ValueError("a fragment isotope is >= 0")
     if k == 0:
         return np.full(n if isotope is not None else (n, 0), np.nan)
     unmodelled = np.isnan(p_f).any(axis=1)

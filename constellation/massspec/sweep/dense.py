@@ -455,7 +455,7 @@ def dense_view(batch: QueryBatch, level: int, *, queries: np.ndarray | None = No
     # shadows are judged (a match outside is kept, and acquired below).
     measured = acquired.copy() if batch.settings.shadows_for(level) is not None else None
     acquired |= matched
-    shadows = _shadows(batch, level, qs, qpos, pr, slot, n_s, n_c, matched, measured, values, row, mz,
+    shadows = _shadows(batch, level, qs, qpos, pr, slot, n_s, n_c, matched, measured, values, row, mz, c_at,
                        per_channel)  # fmt: skip
 
     def t(a: np.ndarray, dtype_: torch.dtype | None = None) -> torch.Tensor:
@@ -498,14 +498,14 @@ def dense_view(batch: QueryBatch, level: int, *, queries: np.ndarray | None = No
     )
 
 
-def _shadows(batch, level, qs, qpos, pr, slot, n_s, n_c, matched, measured, values, row, mz,
+def _shadows(batch, level, qs, qpos, pr, slot, n_s, n_c, matched, measured, values, row, mz, c_at,
              per_channel) -> dict[str, np.ndarray]:  # fmt: skip
     """``Dense.shadow_count``, ``shadow_intensity``, ``shadow_exposed`` and
     ``shadow_exposed_hits`` (none at a level without shadows): on every cell given shadows (one
     whose channel its scan acquired, ``measured``, and under
     ``cells="matched"`` matched) 0, NaN and its exposure, then each shadow
     row laid onto its cell."""
-    from constellation.massspec.sweep.shadows import exposure, own_positions
+    from constellation.massspec.sweep.shadows import exposure, isotope_bounds, own_positions
 
     shadowed = batch.settings.shadows_for(level)
     if shadowed is None:
@@ -522,8 +522,8 @@ def _shadows(batch, level, qs, qpos, pr, slot, n_s, n_c, matched, measured, valu
         channels = batch.plan.channels_for_level(level)
         charge = per_channel(channels.fragment_charge if level > 1 else channels.precursor_charge, 0, np.int64)
         isotope = per_channel(channels.isotope, 0, np.int64)
-        top = per_channel(batch.plan.isotope_top(level), -1, np.int64)
-        own = own_positions(isotope[gq, gc], top[gq, gc], shadowed)
+        bottom, top = isotope_bounds(channels, c_at[gq, gc], batch.plan.settings.fragment_isotopes)
+        own = own_positions(isotope[gq, gc], bottom, top, mz[gq, gc], charge[gq, gc], shadowed)
         exposed[gq, gs, gc] = exposure(batch.scans, row[gq, gs], mz[gq, gc], charge[gq, gc], shadowed, own=own)
     sh = batch.shadows_of(level, qs)
     if sh.n:

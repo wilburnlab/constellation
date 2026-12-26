@@ -187,6 +187,9 @@ class IsolationEnvelope:
     share: np.ndarray  # float64
     truncated: np.ndarray  # float64, (n,)
     modelled: np.ndarray  # bool, (n,)
+    #: Per query, a digest of what its envelope was computed from, set by
+    #: the first query plan it is part of (``Channels.source``'s rule).
+    source: np.ndarray | None = field(default=None, repr=False, compare=False)
 
     @property
     def n_queries(self) -> int:
@@ -198,7 +201,7 @@ class IsolationEnvelope:
         re-review of §1.3 found that done for every window group)."""
         if queries is None:
             return np.diff(self.offsets)
-        queries = np.asarray(queries, np.int64)
+        queries = _query_numbers(queries, self.n_queries)
         return self.offsets[queries + 1] - self.offsets[queries]
 
     def query_of(self) -> np.ndarray:
@@ -206,13 +209,13 @@ class IsolationEnvelope:
         return np.repeat(np.arange(self.n_queries, dtype=np.int64), self.counts())
 
     def take(self, queries: np.ndarray) -> IsolationEnvelope:
-        queries = np.asarray(queries, np.int64)
+        queries = _query_numbers(queries, self.n_queries)
         n = self.counts(queries)
         at = ragged_arange(self.offsets[queries], n)
         offsets = np.zeros(queries.size + 1, np.int64)
         np.cumsum(n, out=offsets[1:])
         return IsolationEnvelope(offsets, self.mz[at], self.share[at], self.truncated[queries],
-                                 self.modelled[queries])  # fmt: skip
+                                 self.modelled[queries], None if self.source is None else self.source[queries])  # fmt: skip
 
     @staticmethod
     def concat(parts: Sequence[IsolationEnvelope]) -> IsolationEnvelope:
@@ -225,6 +228,7 @@ class IsolationEnvelope:
             np.concatenate([p.share for p in parts]) if parts else np.empty(0),
             np.concatenate([p.truncated for p in parts]) if parts else np.empty(0),
             np.concatenate([p.modelled for p in parts]) if parts else np.empty(0, bool),
+            np.concatenate([p.source for p in parts]) if parts and all(p.source is not None for p in parts) else None,
         )
 
     def table(self) -> pa.Table:
@@ -295,6 +299,12 @@ class IsolationEnvelope:
         return q[by], mz[by], queries[n == 0]
 
 
+def _query_numbers(queries, n: int) -> np.ndarray:
+    from constellation.massspec.peptide.channels import _query_numbers as check
+
+    return check(queries, n)
+
+
 class _Points(tuple):
     """:meth:`IsolationEnvelope.points`, a ``(query, mz, none)`` tuple that
     remembers its envelope, so a subset of queries is gathered from their
@@ -353,11 +363,20 @@ def isolation_envelopes(
             shares = np.where(known[:, None], shares, 0.0)
             shares[~known, 0] = 1.0
         width = ENVELOPE_WIDTH
+        # A row that holds no share, or NaN, never reaches the tail, and the
+        # widening below would double without end (the Claude review of §1.3:
+        # with the line above removed, a selenium plan exhausted memory rather
+        # than failing); so would a fault elsewhere, which the cap stops.
+        if np.isnan(shares).any() or (shares.sum(axis=1) <= 0).any():
+            raise RuntimeError("an envelope with no share, or a NaN one, after the unknown envelopes were set aside: "
+                               "a fault")  # fmt: skip
         while True:
             reached = np.cumsum(shares, axis=1) >= 1.0 - isolation.tail
             short = ~reached.any(axis=1)
             if not short.any():
                 break
+            if width >= _ENVELOPE_WIDTH_CAP:
+                raise RuntimeError(f"an envelope does not reach 1 − tail within {_ENVELOPE_WIDTH_CAP} isotopes: a fault")
             width *= 2
             wide_m, wide_s = neutral_envelopes([peptidoforms[p] for p in used[short].tolist()], n_peaks=width)
             masses = np.pad(masses, ((0, 0), (0, width - masses.shape[1])))
@@ -390,6 +409,11 @@ def isolation_envelopes(
         np.add.at(sums, np.repeat(qs, k), share[at])
         truncated[qs] = np.maximum(0.0, 1.0 - sums[qs])
     return IsolationEnvelope(offsets, mz, share, truncated, modelled)
+
+
+#: The widest envelope :func:`isolation_envelopes` widens to: far wider than
+#: a peptide's needs, a bound on a fault rather than a model.
+_ENVELOPE_WIDTH_CAP = 1 << 14
 
 
 def _restrict(points, queries: np.ndarray):

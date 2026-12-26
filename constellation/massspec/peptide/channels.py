@@ -176,6 +176,11 @@ class ChannelSettings:
                 raise ValueError(f"{name} must be a finite m/z >= 0; got {value}")
         if not self.ion_types:
             raise ValueError("ion_types must name at least one ion series")
+        # Each series once: (B, B, Y) made every b ion twice, which a plan
+        # read back takes for an expanded plan rewritten by an older reader
+        # (the Claude review of §1.3).
+        if len({IonType(t) for t in self.ion_types}) != len(self.ion_types):
+            raise ValueError(f"ion_types names a series more than once: {self.ion_types!r}")
         check_fragment_isotopes(self.fragment_isotopes)
 
     def offsets(self) -> tuple[int, ...]:
@@ -259,6 +264,11 @@ class Channels:
     #: ladder-evidence §1.5). None: the level's, for every channel.
     tolerance: np.ndarray | None = None
     tolerance_unit: str | None = None
+    #: Per query, a digest of what its channels were computed from, set by
+    #: the first query plan they are part of (``sweep.queries.QueryPlan``),
+    #: which refuses them under other targets after; carried by
+    #: :meth:`take` and :func:`concat_channels`. None: not yet part of one.
+    source: np.ndarray | None = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if (self.tolerance is None) != (self.tolerance_unit is None):
@@ -281,7 +291,7 @@ class Channels:
         re-review of §1.3 found that done for every window group)."""
         if queries is None:
             return np.diff(self.offsets)
-        queries = np.asarray(queries, np.int64)
+        queries = _query_numbers(queries, self.offsets.size - 1)
         return self.offsets[queries + 1] - self.offsets[queries]
 
     def query_of(self) -> np.ndarray:
@@ -295,15 +305,25 @@ class Channels:
     def take(self, queries: np.ndarray) -> Channels:
         """The channels of ``queries`` (positions, in the order given), as
         queries 0, 1, ... of a new set."""
-        queries = np.asarray(queries, dtype=np.int64)
+        queries = _query_numbers(queries, self.offsets.size - 1)
         counts = self.counts(queries)
         rows = _ragged(self.offsets[queries], counts)
         return replace(
             self,
             offsets=_offsets(counts),
+            source=None if self.source is None else self.source[queries],
             tolerance=None if self.tolerance is None else self.tolerance[rows],
             **{name: getattr(self, name)[rows] for name in _PER_CHANNEL},
         )
+
+
+def _query_numbers(queries, n: int) -> np.ndarray:
+    """``queries`` as query numbers of a set of ``n``: whole numbers in [0,
+    n). ``counts([-1])`` gave −168, the offsets' last less their first (the
+    Claude review of §1.3); before it, the last query's count."""
+    from constellation.core.validate import integral_array
+
+    return integral_array("query numbers", queries, lo=0, hi=n - 1)
 
 
 #: The per-channel arrays of :class:`Channels`.
@@ -329,8 +349,10 @@ def concat_channels(parts: Sequence[Channels]) -> Channels:
     units = {c.tolerance_unit for c in parts}
     if len(units) != 1:
         raise ValueError(f"channels with tolerances of their own and without, or in several units: {units}")
+    sources = [c.source for c in parts]
     return replace(
         parts[0],
+        source=np.concatenate(sources) if all(x is not None for x in sources) else None,
         tolerance=None if parts[0].tolerance is None else np.concatenate([c.tolerance for c in parts]),
         offsets=_offsets(counts),
         loss_ids=loss_ids,

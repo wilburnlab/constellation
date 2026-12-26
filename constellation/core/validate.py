@@ -1,0 +1,71 @@
+"""Boundary checks shared by every public entry point: whole numbers and
+probabilities, refused rather than cast. A cast truncates (``int(2.7)`` is 2)
+and treats ``True`` as 1, so an impossible input became a plausible one
+(the Claude review of ladder-evidence §1.3: ``isotope_mass_defects`` read
+10.7 atoms as 10 and ``n_peaks=True`` as one peak, where its sibling
+``isotope_distributions`` raised). Leaf module: numpy only."""
+
+from __future__ import annotations
+
+import numbers
+
+import numpy as np
+
+__all__ = ["integral", "integral_array", "probability_array"]
+
+
+def integral(name: str, value, *, lo: int | None = None, hi: int | None = None) -> int:
+    """``value`` as an int: a whole number (an int, or a float equal to
+    one), never a bool, within [``lo``, ``hi``] where given."""
+    if isinstance(value, (bool, np.bool_)):
+        raise TypeError(f"{name} is a whole number, not a bool ({value!r})")
+    if isinstance(value, numbers.Integral):
+        out = int(value)
+    elif isinstance(value, numbers.Real) and np.isfinite(float(value)) and float(value) == int(float(value)):
+        out = int(float(value))
+    else:
+        raise TypeError(f"{name} is a whole number, not {value!r}")
+    if (lo is not None and out < lo) or (hi is not None and out > hi):
+        raise ValueError(f"{name} must be in [{lo}, {hi}]; got {out}")
+    return out
+
+
+def integral_array(name: str, values, *, lo: int | None = None, hi: int | None = None) -> np.ndarray:
+    """``values`` as an int64 array: integers, or floats each equal to a
+    whole number, never bools, each within [``lo``, ``hi``] where given."""
+    a = np.asarray(values)
+    if a.dtype == np.bool_:
+        raise TypeError(f"{name} are whole numbers, not bools")
+    if a.dtype.kind == "u":
+        if a.size and a.max() > np.iinfo(np.int64).max:
+            raise ValueError(f"{name} exceed int64")
+        out = a.astype(np.int64)
+    elif a.dtype.kind == "i":
+        out = a.astype(np.int64)
+    elif a.dtype.kind == "f":
+        if not np.isfinite(a).all() or (a != np.trunc(a)).any():
+            raise ValueError(f"{name} are whole numbers; got a value that is not")
+        if a.size and (np.abs(a).max() >= 2.0**63):
+            raise ValueError(f"{name} exceed int64")
+        out = a.astype(np.int64)
+    elif a.size == 0:
+        out = a.astype(np.int64)
+    else:
+        raise TypeError(f"{name} are whole numbers, not {a.dtype}")
+    if out.size and ((lo is not None and out.min() < lo) or (hi is not None and out.max() > hi)):
+        raise ValueError(f"{name} must be in [{lo}, {hi}]")
+    return out
+
+
+def probability_array(name: str, values, *, nan_rows: bool = False, slack: float = 0.0) -> np.ndarray:
+    """``values`` as float64, each finite and in [0, 1] (above 1 by at most
+    ``slack``: a computed share's rounding). With ``nan_rows``, a row (the
+    last axis) wholly NaN is allowed too: a quantity not modelled there."""
+    a = np.asarray(values, np.float64)
+    bad = ~(np.isfinite(a) & (a >= 0.0) & (a <= 1.0 + slack))
+    if nan_rows and a.ndim >= 1 and a.size:
+        unmodelled = np.isnan(a).all(axis=-1, keepdims=True)
+        bad &= ~np.broadcast_to(unmodelled, a.shape)
+    if bad.any():
+        raise ValueError(f"{name} are probabilities: finite, in [0, 1]")
+    return a

@@ -51,7 +51,14 @@ from constellation.core.io.schemas import register_schema
 #: hit (``exposed_hits``, never more than ``exposed``); the scan ledger's
 #: acquired ranges are on the m/z axis the sweep corrected by (its digest
 #: in the table's metadata), and nested ranges are merged.
-SWEEP_SCHEMA_VERSION: int = 12
+#: 13 (2026-12-25, the Claude review of §1.3): a shadow position on the
+#: cell's ion's own isotopes, placed by its plan (M7, and below an MS1
+#: plan's 0 where it places negative isotopes, M2) or physical within the
+#: position's tolerance (S2), is neither a hit nor exposed: ``count``,
+#: ``hits``, ``exposed`` and ``exposed_hits`` change for a lone ion's cells
+#: above about 600 Th at 1+ (and lower at higher charges); no column
+#: changed. A ladder ``feature_version`` that counts shadows moves with it.
+SWEEP_SCHEMA_VERSION: int = 13
 
 
 def _meta(name: str) -> dict[bytes, bytes]:

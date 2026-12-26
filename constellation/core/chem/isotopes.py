@@ -378,7 +378,10 @@ def isotope_distributions(counts: np.ndarray, n_peaks: int) -> np.ndarray:
     so a peptide's shares moved in the 15th digit with what it was
     compiled beside, and an isotope at a threshold could be eligible in
     one chunking and not another (review by Codex)."""
-    counts = np.asarray(counts, dtype=np.int64)
+    from constellation.core.validate import integral, integral_array
+
+    counts = integral_array("a composition's atom counts", counts, lo=0)
+    n_peaks = integral("n_peaks", n_peaks, lo=0)
     n = counts.shape[0]
     out = np.zeros((n, n_peaks), dtype=np.float64)
     if n == 0:
@@ -573,14 +576,21 @@ def isotope_mass_defects(counts: np.ndarray, n_peaks: int) -> np.ndarray:
     matched in one chunking and not in another.
 
     NaN where :func:`reference_offsets` is not 0 (bin 0 is not the
-    monoisotopic isotopologue)."""
-    counts = np.asarray(counts, dtype=np.int64)
+    monoisotopic isotopologue).
+
+    The series are multiplied term by term, so the cost grows with the
+    square of ``n_peaks``: 3.6 s for 100,000 compositions at 12 peaks,
+    73 s at 48 and 290 s at 96 (the Claude review of §1.3); a plan's
+    ``fragment_isotopes`` asks for that many. Atom counts and ``n_peaks``
+    are whole numbers (``core.validate``): 10.7 atoms were read as 10 and
+    ``n_peaks=True`` as 1, where :func:`isotope_distributions` raised."""
+    from constellation.core.validate import integral, integral_array
+
+    counts = integral_array("a composition's atom counts", counts, lo=0)
     if counts.ndim != 2 or counts.shape[1] != len(ELEMENT_SYMBOLS):
         raise ValueError(f"counts must be (N, {len(ELEMENT_SYMBOLS)}); got {counts.shape}")
-    if (counts < 0).any():
-        raise ValueError("a composition's atom counts are >= 0")
     n = counts.shape[0]
-    k = int(n_peaks)
+    k = integral("n_peaks", n_peaks, lo=0)
     out = np.zeros((n, k))
     if n == 0 or k == 0:
         return out

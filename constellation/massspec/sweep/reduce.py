@@ -797,6 +797,7 @@ class QueryBatch:
         stands for the query's cells in that scan. Only eligible pairs are
         built, so the cost is theirs, not the batch's queries × scans."""
         s = self.scans
+        queries = self._subset(queries, "eligible")
         qs = self.queries if queries is None else queries
         q_parts, r_parts = [], []
         for q, r, start, count in _eligible_ranges(self.plan, s, level, qs):
@@ -851,7 +852,9 @@ class QueryBatch:
         """``queries`` checked as a strictly ascending subset of the batch's
         (None stays None: all of them). Until Codex's review of §1.3
         :meth:`fragment_envelope` took any numbers, so a reducer could read
-        queries outside its batch, and -1 gave rows of query 0."""
+        queries outside its batch, and -1 gave rows of query 0; until the
+        Claude review of §1.3 (L2) :meth:`eligible`, :meth:`header`,
+        :meth:`cells` and :meth:`shadows_of` did the same."""
         if queries is None:
             return None
         qs = np.asarray(queries)
@@ -874,7 +877,7 @@ class QueryBatch:
         says. ``HeaderMatch.matches(tolerance_ppm)`` gives the flag."""
         if level != 2:
             raise ValueError(f"a scan's header names a query's precursor at MS2, not MS{level}")
-        q, r = self.eligible(level, queries)
+        q, r = self.eligible(level, self._subset(queries, "header"))
         return header_match(self.scans, self.plan.precursor_mz, self.plan.precursor_charge, q, r)
 
     def eligible_counts(self, level: int) -> np.ndarray:
@@ -958,12 +961,13 @@ class QueryBatch:
         measured; :meth:`eligible_cells`). A rule
         that gives several points a cell (``all``) gives several rows, each
         with what the cell has (its shadows among them)."""
-        cells = self._with_shadows(self._cells(level, fill=fill, queries=queries))
+        cells = self._with_shadows(self._cells(level, fill=fill, queries=self._subset(queries, "cells")))
         # A plan with fragment isotope channels names each fragment's isotope.
         return replace(cells, fragment_isotopes=True) if self.plan.settings.fragment_isotopes > 1 else cells
 
     def shadows_of(self, level: int, queries: np.ndarray | None = None) -> Shadows:
         """The shadow rows at ``level`` (of ``queries``, an ascending subset)."""
+        queries = self._subset(queries, "shadows_of")
         sh = self.shadows
         keep = sh.level == level
         if queries is not None:
@@ -978,7 +982,7 @@ class QueryBatch:
         an unmatched cell was given none (-1, NaN, 0, -1), nor was a cell
         whose channel its scan did not acquire (a match there is kept as a
         cell, but no shadow is judged around a channel never measured)."""
-        from constellation.massspec.sweep.shadows import exposure, own_positions
+        from constellation.massspec.sweep.shadows import exposure, isotope_bounds, own_positions
 
         shadowed = self.settings.shadows_for(cells.level)
         if shadowed is None:
@@ -1001,9 +1005,11 @@ class QueryBatch:
         if rest.size:
             kind = "fragment_charge" if cells.level > 1 else "precursor_charge"
             idx = cells.channel_index[rest]
-            own = own_positions(cells.channels.isotope[idx], self.plan.isotope_top(cells.level)[idx], shadowed)
-            exposed[rest] = exposure(self.scans, cells.row[rest], cells.channels.mz[idx],
-                                     getattr(cells.channels, kind)[idx], shadowed, own=own)  # fmt: skip
+            charge = getattr(cells.channels, kind)[idx]
+            bottom, top = isotope_bounds(cells.channels, idx, self.plan.settings.fragment_isotopes)
+            own = own_positions(cells.channels.isotope[idx], bottom, top, cells.channels.mz[idx], charge, shadowed)
+            exposed[rest] = exposure(self.scans, cells.row[rest], cells.channels.mz[idx], charge, shadowed,
+                                     own=own)  # fmt: skip
         return replace(cells, shadow_count=count, shadow_intensity=intensity, shadow_hits=hits,
                        shadow_exposed=exposed, shadow_exposed_hits=exposed_hits)  # fmt: skip
 
@@ -1110,7 +1116,7 @@ class QueryBatch:
 
     def eligible_cells_of(self, level: int, queries: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """:meth:`eligible_cells` for ``queries``, an ascending subset."""
-        q, r = self.eligible(level, queries)
+        q, r = self.eligible(level, self._subset(queries, "eligible_cells_of"))
         return self._acquired_cells(level, q, r)
 
 
