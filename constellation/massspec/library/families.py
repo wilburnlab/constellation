@@ -174,6 +174,15 @@ def _labelled_elements(peptidoforms: list[Peptidoform], vocab: ModVocab) -> list
     # <34S>PEP[+12.3]TIDEK was PEP[+12.3]TIDEK; Codex's third review of §2,
     # M16).
     known = [not _unresolved(pf) for pf in peptidoforms]
+    # A global label beside an isotope-label modification has no mass, and
+    # no family (core's one rule, _refuse_label_with_heavy_modification;
+    # until the fourth Claude review of §2 it had one; science F7).
+    from constellation.core.sequence.protein import _refuse_label_with_heavy_modification
+
+    memo: dict = {}
+    for pf in peptidoforms:
+        if pf.global_isotopes:
+            _refuse_label_with_heavy_modification(pf, vocab, memo=memo)
     out: list[frozenset[str] | None] = [None] * len(peptidoforms)
     todo = [i for i, k in enumerate(known) if k]
     try:
@@ -470,7 +479,12 @@ def _refuse_impossible(rows: list, forms: list, vocab: ModVocab) -> None:
         if modref not in vectors:
             try:
                 vectors[modref] = taken_atoms(modref, vocab)
-            except KeyError:  # not this vocabulary's: a name, as the families take it
+            except (KeyError, NotImplementedError, ValueError):
+                # not this vocabulary's (a name, as the families take it), a
+                # glycan, a charged formula: of no composition the families
+                # judge, as before the third Claude review of §2 (until the
+                # fourth, one such peptide stopped a library's families;
+                # boundaries F4, science F5)
                 vectors[modref] = None
         return vectors[modref]
 
@@ -482,7 +496,10 @@ def _refuse_impossible(rows: list, forms: list, vocab: ModVocab) -> None:
     n = None
     for (pid, _modseq, _d, _s), (key, _unplaced, _where, parsed) in zip(rows, forms, strict=True):
         if parsed is None:
-            if "[" not in key:
+            # A key whose only modifications are labile ({...}) is judged
+            # too (until the fourth Claude review of §2 it was skipped, and
+            # {Formula:S-1}AAAK had a family; science F6).
+            if "[" not in key and "{" not in key and "<" not in key:
                 continue
             if not _NOT_SUMMED.search(key):
                 taking = [v for v in map(token, _MOD_TOKEN.findall(key)) if v is not None]
@@ -537,6 +554,19 @@ def _family_rows(library: Library, vocab: ModVocab) -> tuple[list[str], list[str
     rows = list(zip(*(peptides.column(c).to_pylist() for c in columns), strict=True))
     forms = [_family_form(modseq, vocab) for _pid, modseq, _d, _s in rows]
     _refuse_impossible(rows, forms, vocab)
+    # A global label beside a fixed declaration of an isotope-label
+    # modification is refused as the masses refuse it, placed or not: the
+    # key drops a declaration that lands nowhere (<15N><[Label:13C(6)]@K>Y
+    # is <15N>Y), so the declaration is judged as written (the fourth Claude
+    # review of §2's oracle fuzz; science F7).
+    from constellation.core.sequence.protein import _refuse_label_with_heavy_modification
+
+    memo: dict = {}
+    for _pid, modseq, _d, _s in rows:
+        if "<[" in modseq:
+            written = parse_proforma(modseq)
+            if not isinstance(written, MultiPeptidoform) and written.global_isotopes:
+                _refuse_label_with_heavy_modification(written, vocab, memo=memo)
     # Every label's effect in one batch (its chemistry, for the labelled only).
     labelled = [i for i, f in enumerate(forms) if "<" in f[0]]
     covered: dict[int, frozenset[str] | None] = {}

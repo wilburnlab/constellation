@@ -954,6 +954,15 @@ def assign_ids(
                 raise ValueError(
                     f"modified_sequence {modseq!r} holds several chains ('//'); a library peptide is one chain"
                 )
+            if parsed.charge is not None or parsed.adducts:
+                # ``PEPTIDEK/2``: a precursor's charge, not a peptide's (it
+                # was kept, and families merged it with ``PEPTIDEK`` while
+                # content ids refused the pair; the fourth Claude review of
+                # §2, boundaries I2).
+                raise ValueError(
+                    f"modified_sequence {modseq!r} holds a charge ('/'); a library peptide has none, its "
+                    "precursors their charge"
+                )
             seq = parsed.sequence
             if supplied is not None and supplied != seq:
                 raise ValueError(f"sequence {supplied!r} is not that of modified_sequence {modseq!r} ({seq!r})")

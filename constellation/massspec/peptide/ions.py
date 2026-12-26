@@ -52,7 +52,10 @@ from constellation.core.sequence.proforma import (
 )
 from constellation.core.sequence.protein import (
     _CV_ALIASES,
+    ImpossibleCompositionError,
     _count_fixed_mod_locations,
+    _heavy_excess,
+    _refuse_label_with_heavy_modification,
     _modref_contribution,
     _modref_lookup_key,
     fits_every_site,
@@ -577,10 +580,25 @@ def _modref_extra(
             if hit is not None:
                 return hit
     d_comp, d_mass = _modref_contribution(modref, vocab, monoisotopic=True)
+    take = _modref_take(modref, vocab, cache)
+    shift = 0.0
+    if isotopes:
+        removed = d_comp.counts.clamp(max=0)
+        if take is not None:
+            n = len(take[0]) // 3
+            gone = np.minimum(take[0][2 * n :], 0)
+            if gone.any():
+                # A heavy atom it removes (UNIMOD:1419's 15N) its mass
+                # prices heavy already: until the fourth Claude review of
+                # ladder-evidence §2 the label's shift took it off again,
+                # and b ions of <15N>[UNIMOD:1419]-C... were 0.997 Da light
+                # (science F1).
+                removed = removed - torch.from_numpy(gone).to(removed.dtype)
+        shift = _isotope_shift_for_composition(Composition(removed), isotopes)
     value = (
-        d_comp.mass + d_mass + _mod_isotope_shift(d_comp, isotopes),
+        d_comp.mass + d_mass + shift,
         _modref_canonical_id(modref, vocab),
-        _modref_take(modref, vocab, cache),
+        take,
     )
     if cache is not None:
         cache[key] = value
@@ -654,6 +672,14 @@ def _prepare_linear_inputs(
                 f"modification index {pos} out of range for length-{L} peptide"
             )
     isotopes = peptidoform.global_isotopes
+    if isotopes:
+        # One rule for a global label beside an isotope-label modification:
+        # refused, as the masses refuse it (until the fourth Claude review
+        # of ladder-evidence §2 the ladders gave ions of a molecule without
+        # a mass; science F7, boundaries F7).
+        _refuse_label_with_heavy_modification(
+            peptidoform, vocab, memo=None if cache is None else cache.setdefault("label-heavy", {})
+        )
 
     masses = _residue_masses(isotopes)
     pos_mass: list[float] = [masses[r] for r in seq]
@@ -753,13 +779,29 @@ def _prepare_linear_inputs(
                 for info, count in alone.values()
             ) or any(not fits_every_site(v[: len(v) // 3]) for v in several.values())
         if judge:
-            refuse_impossible_composition(
-                peptidoform,
-                vocab=vocab,
-                taken_of=lambda m: _modref_taken(m, vocab, cache),
-                where="" if item is None else f" (item {item})",
-                memo=None if cache is None else cache.setdefault("impossible", {}),
-            )
+            try:
+                refuse_impossible_composition(
+                    peptidoform,
+                    vocab=vocab,
+                    taken_of=lambda m: _modref_taken(m, vocab, cache),
+                    where="" if item is None else f" (item {item})",
+                    memo=None if cache is None else cache.setdefault("impossible", {}),
+                )
+            except ImpossibleCompositionError as exc:
+                exc.item = item  # the row, for a caller that names it otherwise
+                raise
+        # A removal from a residue a label made heavy takes heavy atoms
+        # (core.sequence.protein._heavy_excess, as the masses price it;
+        # the fourth Claude review of §2, science F2).
+        # Only a row that takes an isotope's atoms (judge) can hold a label.
+        n3 = len(taking[0][0][0]) // 3
+        if judge and any(info[1] and (info[0][n3 : 2 * n3] < 0).any() for info, _c, _s in taking) and any(
+            (info[0][:n3] < 0).any() for info, _c, _s in taking
+        ):
+            for site, (_excess, delta) in _heavy_excess(
+                peptidoform, vocab, lambda m: _modref_taken(m, vocab, cache)
+            ).items():
+                pos_mass[site] += delta
 
     return _LinearInputs(
         seq=seq,

@@ -225,6 +225,7 @@ def _cmd_search_space(args: argparse.Namespace) -> int:
         SEARCH_SPACE_METADATA_KEY,
         SearchSpaceBudgetError,
         build_search_space,
+        check_search_space,
         search_space_key,
     )
 
@@ -252,6 +253,15 @@ def _cmd_search_space(args: argparse.Namespace) -> int:
     key = search_space_key(args.fasta, settings)
     out = args.output_dir
     if is_done(out):
+        # What the build would refuse for these proteins (a rule possible
+        # only under labels they lack) is refused before a finished space
+        # is kept: until the fourth Claude review of §2, a light space with
+        # UNIMOD:1419 made by older code was "already built" (boundaries F1).
+        try:
+            check_search_space(args.fasta, settings)
+        except ValueError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
         if is_done(out, key) and args.resume:
             print(f"already built: {out}")
             return 0

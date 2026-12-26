@@ -98,6 +98,7 @@ def test_every_unimod_rule_parses_to_the_sites_unimod_lists():
     # gave it. Every entry, in both forms, as either kind.
     refused_for_links = 0
     impossible: set[str] = set()
+    losses: set[str] = set()
     for mod in UNIMOD:
         forms = {mod.id: _expected_sites(mod.specificities or mod.hidden_specificities),
                  mod.id + "@*": _expected_sites(mod.all_specificities)}  # fmt: skip
@@ -112,12 +113,16 @@ def test_every_unimod_rule_parses_to_the_sites_unimod_lists():
                     if "takes more atoms than the site holds" in str(exc):
                         impossible.add(mod.id)  # a placement no molecule has
                         continue
+                    if "which removes its residue" in str(exc):
+                        losses.add(mod.id)  # on a residue (the fourth Claude review of §2)
+                        continue
                     assert not expected, (text, kind, exc)
                     continue
                 assert list(rule.sites) == expected, (text, kind)
                 assert "U" not in rule.sites
     assert refused_for_links  # the half-link and the intact cross-linkers
     assert impossible == {"UNIMOD:1971"}  # Fe3H-7O: an E holds 7 H, a D 5
+    assert losses == {"UNIMOD:313"}  # Lys-loss, listed on K "Anywhere"
 
 
 def test_the_cli_takes_a_rule_unimod_lists_on_selenocysteine(tmp_path):
@@ -290,7 +295,8 @@ def test_what_no_site_holds_is_still_compared_with_the_chain(modseq):
     # pin: an unknown position, a range and a labile modification take two
     # sulfurs off a chain of one; a range is judged on its residues since the
     # third Claude review of §2 (science F6)
-    with pytest.raises(ImpossibleCompositionError, match="off its (chain|range's residues)"):
+    # (a labile one is judged at every site since the fourth Claude review)
+    with pytest.raises(ImpossibleCompositionError, match="off (its|every site of its) (chain|range's residues)"):
         peptide_mass(parse_proforma(modseq))
     # a range over two cysteines holds them
     assert peptide_mass(parse_proforma("A(CC)[Formula:S-2]DEK")) == pytest.approx(

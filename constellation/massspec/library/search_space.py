@@ -76,6 +76,7 @@ from constellation.core.sequence.protein import (
     N_TERM,
     PROTEIN_C_TERM,
     PROTEIN_N_TERM,
+    RESIDUE_LOSSES,
     CleavageSpecificity,
     ImpossibleCompositionError,
     SiteContext,
@@ -84,6 +85,7 @@ from constellation.core.sequence.protein import (
     enumerate_modforms,
     peptide_masses,
     refuse_impossible_composition,
+    warn_experimental,
 )
 from constellation.core.stages import file_sha256
 from constellation.massspec.library.decoys import DecoySet, il_key, peptide_decoys, reverse_protein
@@ -104,6 +106,7 @@ __all__ = [
     "build_search_space",
     "check_rule",
     "check_rule_combinations",
+    "check_search_space",
     "check_search_space_layout",
     "count_search_space",
     "deletions_of",
@@ -160,7 +163,17 @@ SEARCH_SPACE_LAYOUT = 2
 #:
 #: ``reverse_protein`` 1 (2026-12-25, Codex's review of §2, H2): a target's
 #: form that a reversed protein also makes is not the decoy protein's.
-MODE_REVISIONS: Mapping[str, int] = {"deletions": 1, "reverse_protein": 1}
+#:
+#: ``residue_chemistry`` 1 (2026-12-26, the fourth Claude review of §2): a
+#: residue a residue loss removes takes its modifications with it
+#: (``core.sequence.protein.RESIDUE_LOSSES``; boundaries F5); a heavy atom a
+#: modification removes is priced once under a global label (UNIMOD:1419
+#: under ``<15N>``, 0.997 Da; F2 / science F1); a removal from a residue an
+#: isotope label made heavy takes heavy atoms (science F2); a ``Label:``
+#: combination takes light atoms (science F3). Recorded for a space whose
+#: rules hold a residue loss, a heavy atom's loss under a label, or an
+#: isotope label beside a rule that takes atoms (:func:`_chemistry_revised`).
+MODE_REVISIONS: Mapping[str, int] = {"deletions": 1, "reverse_protein": 1, "residue_chemistry": 1}
 
 
 def search_space_revisions(settings: SearchSpaceSettings | Mapping[str, Any]) -> dict[str, int]:
@@ -174,7 +187,30 @@ def search_space_revisions(settings: SearchSpaceSettings | Mapping[str, Any]) ->
         out["deletions"] = MODE_REVISIONS["deletions"]
     if any(isinstance(d, Mapping) and d.get("method") == "reverse-protein" for d in settings.get("decoys") or ()):
         out["reverse_protein"] = MODE_REVISIONS["reverse_protein"]
+    if _chemistry_revised(settings):
+        out["residue_chemistry"] = MODE_REVISIONS["residue_chemistry"]
     return out
+
+
+def _chemistry_revised(settings: Mapping[str, Any], vocab: ModVocab = UNIMOD) -> bool:
+    """Whether a space made with ``settings`` (as recorded) is one the
+    fourth Claude review of §2 changed: its rules hold a residue loss, a
+    modification removing a heavy atom under a label, or an isotope label
+    (a substitution, a ``Label:`` combination) beside a rule that takes
+    atoms."""
+    mods = []
+    for r in settings.get("rules") or ():
+        key = r.get("modification") if isinstance(r, Mapping) else None
+        if isinstance(key, str) and key in vocab:
+            mods.append(vocab[key])
+    if any(m.id in RESIDUE_LOSSES for m in mods):
+        return True
+    if settings.get("labels") and any(int(c) < 0 for m in mods for c in m.heavy_atoms.values()):
+        return True
+    labels = any(m.heavy_atoms and (m.is_isotopic_substitution or any(a.startswith("Label:") for a in m.aliases))
+                 for m in mods)  # fmt: skip
+    takes = any(int(c) < 0 for m in mods for c in m.delta_composition.atoms.values())
+    return labels and takes
 
 
 def search_space_key(fasta: Sequence[Path | str], settings: SearchSpaceSettings) -> str:
@@ -504,15 +540,60 @@ def check_rule(
         if not _listed_anywhere(mod, site):
             raise ValueError(f"UNIMOD lists no placement of {mod.id} ({mod.name}) at {site!r} (rule {name!r})")
     _refuse_links(mod, name)
+    if mod.id in RESIDUE_LOSSES:
+        on_residue = [site for site in rule.sites if site in _CANONICAL]
+        if on_residue:
+            end = next((sp.position for sp in mod.all_specificities if sp.position in _TERMINAL_SPECIFICITIES), "")
+            what = (
+                "on a terminal residue and on its terminus at once"
+                if len(on_residue) < len(rule.sites)
+                else f"on residue {', '.join(on_residue)}, removing it from a peptide's interior"
+            )
+            raise ValueError(
+                f"rule {name!r} places {mod.id} ({mod.name}), which removes its residue, {what}; "
+                f"name '{mod.id}@{end}'"
+            )
     ref = _modref_of(mod.id)
     for site in rule.sites:
-        for form in _placements(mod, site, ref):
-            why = _impossible(form, vocab, states)
-            if why is not None:
-                raise ValueError(
-                    f"rule {name!r} places {mod.id} ({mod.name}) where it takes more atoms than the site holds, "
-                    f"so no molecule: {why}"
-                )
+        forms = _placements(mod, site, ref)
+        whys = [_impossible(form, vocab, states) for form in forms]
+        # A residue's placement is one; a terminus's, one beside each
+        # residue UNIMOD lists, refused only where none of them is possible
+        # (the build leaves out the others, _skipped_placements): until
+        # the fourth Claude review of §2, UNIMOD:1971@C-term, possible
+        # beside 15 residues, was refused for aspartate (science F8).
+        if forms and all(why is not None for why in whys):
+            raise ValueError(
+                f"rule {name!r} places {mod.id} ({mod.name}) where it takes more atoms than the site holds, "
+                f"so no molecule: {whys[0]}"
+            )
+
+
+#: UNIMOD's terminal positions, as a residue loss names its terminus.
+_TERMINAL_SPECIFICITIES = ("Protein N-term", "Protein C-term", "Any N-term", "Any C-term")
+
+
+def _skipped_placements(
+    rules: Sequence[ModRule], vocab: ModVocab, states: Sequence[tuple[str, ...]] | None
+) -> frozenset[tuple[str, str, str]]:
+    """The (modification, terminus, residue) placements of the rules' terminal
+    sites that are no molecule under a label state of ``states``
+    (:func:`_impossible`): left out of every form, so that a terminal rule
+    possible beside some residue places nothing beside the others."""
+    out: set[tuple[str, str, str]] = set()
+    for rule in rules:
+        if rule.modification not in vocab:
+            continue
+        mod = vocab[rule.modification]
+        ref = _modref_of(mod.id)
+        for site in rule.sites:
+            if site in _CANONICAL:
+                continue
+            end = N_TERM if site in (N_TERM, PROTEIN_N_TERM) else C_TERM
+            for form in _placements(mod, site, ref):
+                if _impossible(form, vocab, states) is not None:
+                    out.add((mod.id, end, form.sequence[0] if end == N_TERM else form.sequence[-1]))
+    return frozenset(out)
 
 
 #: Under no label state given, a placement is possible if it is so
@@ -583,8 +664,16 @@ def check_rule_combinations(
             if end_rule.modification not in vocab:
                 continue
             mod = vocab[end_rule.modification]
+            if mod.id in RESIDUE_LOSSES:
+                # It removes the residue and what is on it (PI, 2026-12-26):
+                # the forms that carry it carry nothing there.
+                continue
             end = (TaggedMod(mod=_modref_of(mod.id)),)
             for x in _terminal_residues(mod, site):
+                alone = Peptidoform(f"{x}G", n_term_mods=end) if site in (N_TERM, PROTEIN_N_TERM) else Peptidoform(
+                    f"G{x}", c_term_mods=end)  # fmt: skip
+                if _impossible(alone, vocab, states) is not None:
+                    continue  # never placed beside x (_skipped_placements)
                 for rule in rules:
                     if x not in rule.sites or rule.modification not in vocab:
                         continue
@@ -1013,6 +1102,63 @@ def _enumeration_args(rules: Sequence[ModRule]) -> tuple[dict, dict, list, dict]
     return fixed, variable, limits, rules_of
 
 
+def check_search_space(
+    fastas: Sequence[str | Path], settings: SearchSpaceSettings, *, vocab: ModVocab = UNIMOD
+) -> None:
+    """Refuses settings :func:`build_search_space` would refuse for these
+    FASTA files: what needs their proteins (the labels each binds, the
+    label states each rule is checked under), so that ``--resume`` never
+    takes a space the build would now refuse for finished. Until the fourth
+    Claude review of §2 the states' checks ran only in the build, and a
+    light space with UNIMOD:1419 made by older code passed ``--resume``
+    (boundaries F1)."""
+    proteins, _inputs = _read_proteins(fastas)
+    _check_with_proteins(proteins, settings, vocab)
+
+
+def _check_with_proteins(
+    proteins: list[_Protein], s: SearchSpaceSettings, vocab: ModVocab
+) -> list[tuple[str, ...]]:
+    """The rules' and labels' checks over the proteins read (their states
+    set here); the proteins' label states, sorted."""
+    for rule in s.rules:
+        check_rule(rule, vocab)
+    for p in proteins:
+        p.states = _states(p, s.labels)
+    unmatched = [t for t, _ in s.labels if not any(t in {q.accession, parse_header(q.accession).accession, *q.sources} for q in proteins)]
+    if unmatched:
+        raise ValueError(f"labels name no FASTA or protein given: {unmatched}")
+    unmatched = [
+        acc for acc, _, _ in s.protein_termini
+        if not any(acc in {q.accession, parse_header(q.accession).accession} for q in proteins)
+    ]
+    if unmatched:
+        raise ValueError(f"protein termini name no protein given: {sorted(set(unmatched))}")
+    # An isotope label's rule, a substitution or a Label: combination, as
+    # core's one rule reads them (_refuse_label_with_heavy_modification;
+    # until the fourth Claude review of §2 a combination was left to the
+    # masses, which stopped the build part way; science F7).
+    substitutions = [r.name or r.modification for r in s.rules if r.modification in vocab and vocab[r.modification].heavy_atoms
+                     and (vocab[r.modification].is_isotopic_substitution
+                          or any(a.startswith("Label:") for a in vocab[r.modification].aliases))]  # fmt: skip
+    if substitutions and any(any(state) for p in proteins for state in p.states):
+        raise ValueError(
+            f"isotopic substitutions ({', '.join(substitutions)}) and whole-protein labels would "
+            "label one residue's atoms twice; give the labelled proteins their own search space"
+        )
+    # Each rule, and each pair on a terminus, possible under every label
+    # state a protein has (check_rule took them under some, for want of
+    # the proteins): a heavy atom's loss on a light protein is refused here.
+    states = sorted({state for p in proteins for state in p.states})
+    for rule in s.rules:
+        check_rule(rule, vocab, states=states)
+    check_rule_combinations(s.rules, vocab, states=states)
+    if substitutions or any(any(state) for state in states):
+        warn_experimental("the search space", "isotope labels (" + ", ".join(
+            substitutions + sorted({"".join(f"<{i}>" for i in state) for state in states if state})) + ")")  # fmt: skip
+    return states
+
+
 def build_search_space(
     fastas: Sequence[str | Path],
     settings: SearchSpaceSettings | None = None,
@@ -1032,37 +1178,13 @@ def build_search_space(
     )
 
     s = settings or SearchSpaceSettings()
-    for rule in s.rules:
-        check_rule(rule, vocab)
     d = s.digestion
     counts: dict[str, Any] = {}
 
     # ── proteins, target then decoy ───────────────────────────────────
     proteins, inputs = _read_proteins(fastas)
-    for p in proteins:
-        p.states = _states(p, s.labels)
-    unmatched = [t for t, _ in s.labels if not any(t in {q.accession, parse_header(q.accession).accession, *q.sources} for q in proteins)]
-    if unmatched:
-        raise ValueError(f"labels name no FASTA or protein given: {unmatched}")
-    unmatched = [
-        acc for acc, _, _ in s.protein_termini
-        if not any(acc in {q.accession, parse_header(q.accession).accession} for q in proteins)
-    ]
-    if unmatched:
-        raise ValueError(f"protein termini name no protein given: {sorted(set(unmatched))}")
-    substitutions = [r.name or r.modification for r in s.rules if r.modification in vocab and vocab[r.modification].is_isotopic_substitution]
-    if substitutions and any(any(state) for p in proteins for state in p.states):
-        raise ValueError(
-            f"isotopic substitutions ({', '.join(substitutions)}) and whole-protein labels would "
-            "label one residue's atoms twice; give the labelled proteins their own search space"
-        )
-    # Each rule, and each pair on a terminus, possible under every label
-    # state a protein has (check_rule took them under some, for want of
-    # the proteins): a heavy atom's loss on a light protein is refused here.
-    states = sorted({state for p in proteins for state in p.states})
-    for rule in s.rules:
-        check_rule(rule, vocab, states=states)
-    check_rule_combinations(s.rules, vocab, states=states)
+    states = _check_with_proteins(proteins, s, vocab)
+    skipped = _skipped_placements(s.rules, vocab, states)
     targets = list(proteins)
     for ds in s.decoys:
         if ds.level != "protein":
@@ -1113,6 +1235,7 @@ def build_search_space(
         vocab=vocab,
         skip_unlicensed=True,
         limit_groups=limits or None,
+        skip_placements=skipped or None,
     )
     # One count per (sequence, context): the label does not change the
     # forms. Counted as groups are made, and the budget checked as each is

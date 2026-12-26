@@ -125,13 +125,17 @@ def test_the_cli_refuses_such_a_rule_and_never_resumes_it(tmp_path, monkeypatch,
 
 
 def test_two_rules_that_together_take_more_than_a_terminal_residue_holds_are_refused():
-    # Met-loss removes the initiator M whose side chain Dethiomethyl takes:
-    # no molecule; refused when the settings are made, not mid-build
+    # The a-ion and the proline's oxidation both take the C-terminal
+    # proline's carbonyl: no molecule; refused when the settings are made,
+    # not mid-build. (This test's first pair, Met-loss with Dethiomethyl on
+    # the methionine it removes, is a rule set since the fourth Claude
+    # review of §2: the removed residue takes its modifications with it.)
     with pytest.raises(ValueError, match="together place"):
-        SearchSpaceSettings(rules=(ModRule.parse("UNIMOD:765", "variable"), ModRule.parse("UNIMOD:526@M", "variable")))
+        SearchSpaceSettings(rules=(ModRule.parse("UNIMOD:140@C-term", "variable"),
+                                   ModRule.parse("UNIMOD:360@P", "variable")))  # fmt: skip
     # pin: each alone
-    SearchSpaceSettings(rules=(ModRule.parse("UNIMOD:765", "variable"),))
-    SearchSpaceSettings(rules=(ModRule.parse("UNIMOD:526@M", "variable"),))
+    SearchSpaceSettings(rules=(ModRule.parse("UNIMOD:140@C-term", "variable"),))
+    SearchSpaceSettings(rules=(ModRule.parse("UNIMOD:360@P", "variable"),))
 
 
 # ── science F1: a terminal residue is judged with its terminal group ─────

@@ -35,7 +35,6 @@ needs abundances that rank: refused for unmodelled or uniform fragments.
 from __future__ import annotations
 
 import json
-import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any, Protocol
@@ -43,7 +42,7 @@ from typing import Any, Protocol
 import numpy as np
 
 from constellation.core.chem.modifications import UNIMOD, ModVocab
-from constellation.core.sequence.proforma import Peptidoform
+from constellation.core.sequence.proforma import Peptidoform, format_proforma
 from constellation.core.sequence.protein import ImpossibleCompositionError
 from constellation.core.stats.units import ISOTOPE_MASS_DIFF
 from constellation.massspec.peptide.envelope import neutral_envelopes
@@ -602,11 +601,18 @@ def fragment_channels(
     except ImpossibleCompositionError as exc:
         # The ladder names its own row, an index into the distinct peptides
         # used; the caller's is an index into peptidoforms (the third Claude
-        # review of ladder-evidence §2, science F8).
-        def caller(m: re.Match) -> str:
-            return f" (peptidoforms[{int(used[int(m.group(1))])}])"
-
-        raise ImpossibleCompositionError(re.sub(r" \(item (\d+)\)", caller, str(exc), count=1)) from exc
+        # review of ladder-evidence §2, science F8). The row is the
+        # exception's, and its name the one after the form: until the fourth
+        # Claude review of §2 the first "(item i)" of the message was
+        # rewritten, an INFO note's among them (boundaries F8).
+        item = getattr(exc, "item", None)
+        if item is None:
+            raise
+        head, tag = format_proforma(peptides[item]), f" (item {item})"
+        message = str(exc)
+        if message.startswith(head + tag):
+            message = f"{head} (peptidoforms[{int(used[item])}]){message[len(head) + len(tag):]}"
+        raise ImpossibleCompositionError(message) from exc
     model = tuple(dict.fromkeys(abundance.model_losses()))
     if model and peptides:
         ladder = _with_model_losses(peptides, ladder, settings, model, vocab=vocab)
