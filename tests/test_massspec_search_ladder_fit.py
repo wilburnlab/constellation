@@ -12,7 +12,7 @@ import pytest
 
 from constellation.massspec.search.ladder import fit as F
 from constellation.massspec.search.ladder.fit_pilot import _fit_pi
-from constellation.massspec.search.ladder.model import N_SHIFTS, SHADOW_PPM
+from constellation.massspec.search.ladder.model import N_SHIFTS, SHADOW_PPM, intensity_bins
 from constellation.massspec.search.ladder.parameters import ParameterSet
 
 # The synthetic rows carry no ladder stamp: every fit of them says so.
@@ -145,7 +145,12 @@ def synthetic(tmp_path_factory):
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         fit = _fit_ladder(d, pairs, runs, settings=SETTINGS, work_dir=d / "work")
-    assert not [w for w in caught if "calibration" in str(w.message)]
+    # The only calibration warnings are σ pins (F28) of bins below the
+    # planted ions' intensities (10^4..10^7), which hold chance alone.
+    floor = int(intensity_bins(np.array([1.0001e4]))[0])  # the first bin with real ions
+    assert all("σ of intensity bin" in str(w.message) for w in caught if "calibration" in str(w.message))
+    for prm in fit.parameters.params.values():
+        assert set(prm.extra["calibration"]["sigma_pinned"]) <= set(range(floor))
     return ions, pairs, runs, d, fit
 
 
@@ -208,16 +213,21 @@ def _objectives(trace, stage, group):
 
 
 def test_calibration_and_selected_objectives_never_fall(synthetic):
-    """Calibration is exact ECM per training fold; the selected model is
-    generalized EM (a π proposal that lowers the objective is refused)."""
+    """Calibration is exact ECM per training fold, so its objective never
+    falls. The selected model takes the hierarchy's π (§3.9 F27), which
+    maximizes no objective: its objective is traced, not required to rise,
+    and each fit records the estimator and its distance from the fixed
+    point."""
     trace = synthetic[4].trace
     for k in (0, 1):
         obj = _objectives(trace, "calibration", f"trained on fold {k}")
         assert obj.size > 3
         assert np.all(np.diff(obj) >= -1e-9 * np.abs(obj[:-1]))
         sel = _objectives(trace, "selected", f"{MODE}|trained on fold {k}")
-        assert sel.size > 3
-        assert np.all(np.diff(sel) >= -1e-9 * np.abs(sel[:-1]))
+        assert sel.size > 3 and np.all(np.isfinite(sel))
+    for p in synthetic[4].parameters.params.values():
+        assert p.extra["pi_estimator"] == "hierarchy" and p.extra["converged"]
+        assert 0 <= p.extra["pi_fixed_point_gap"] < 1e-3
 
 
 def test_parameters_score_the_other_fold_and_round_trip(synthetic, tmp_path):
@@ -790,39 +800,6 @@ def test_a_held_out_offset_is_the_same_alone_or_beside_any_runs(tmp_path):
     assert weights == {fit.parameters.meta["runs"]["100"]["held_out_weight"]}
 
 
-def test_a_refused_pi_proposal_takes_its_conditional_m_step(tmp_path):
-    """Re-review 4: the hierarchy's +0.5 pseudo-count on eleven two-cell
-    bins makes its proposal lower the objective at every step; π had stayed
-    at its start (0.5) and the fit had been reported converged. Now π takes
-    the exact conditional M-step: bin 0 at its raw fraction 260/478, the
-    objective 1.83 nats higher (Codex's figure), converged under strict."""
-    ions, pairs, runs = _gem_rows(260)
-    fit = _fit(tmp_path, ions, pairs, runs,
-               settings=F.FitSettings(supply="purity", strict=True, ms1_tolerance=(10.0, "ppm")))  # fmt: skip
-    p = fit.parameters.params[(MODE, 0)]
-    pi = 1 / (1 + np.exp(-(p.a[0] + p.beta)))
-    assert pi[0] == pytest.approx(260 / 478, abs=2e-3)
-    assert p.extra["converged"] and not p.extra["stalled"]
-    assert p.extra["pi_refused"] >= 1 and p.extra["pi_mstep"] >= 1
-    assert p.extra["objective"] > 334.6  # 332.82 at π = 0.5
-
-
-def test_pi_m_step_raises_q():
-    rng = np.random.default_rng(9)
-    n = rng.integers(0, 30, (360, 12)).astype(float)
-    n[200:] = 0
-    r = rng.uniform(0, 1, n.shape) * n
-    a0, b0 = rng.normal(0, 1, 360), rng.normal(0, 1, 12)
-
-    def q(a, b):
-        p = 1 / (1 + np.exp(-(a[:, None] + b[None, :])))
-        return float(np.sum(r * np.log(p) + (n - r) * np.log1p(-p)))
-
-    a, b = F._pi_mstep(r, n, a0, b0)
-    assert q(a, b) > q(a0, b0)
-    np.testing.assert_array_equal(a[200:], a0[200:])  # no channels: kept
-
-
 def test_a_weak_run_does_not_shrink_the_widths(tmp_path):
     """Re-review 5: a weak run's one training point centred on itself had
     driven its fold's σ to 0.25 ppm, which then moved a strong run of the
@@ -965,7 +942,8 @@ def test_the_plan_says_how_each_mode_and_fold_is_scored(tmp_path):
 def test_hits_of_a_finished_fit_are_not_read(tmp_path):
     """Re-review 3: an E-step reads only the hit files of fits still
     iterating (it had decoded every file and then masked its rows)."""
-    sel = F._Selection(h_counts=np.zeros((2, 360, F._NC)), hits=np.zeros((2, 360)), null_pct=np.zeros((2, 10)),
+    sel = F._Selection(h_counts=np.zeros((2, 360, F._NC)), hits=np.zeros((2, 360)), hits_n0=np.zeros((2, 360)),
+                       null_pct=np.zeros((2, 10)),
                        n_null=np.zeros(2), miss_g=np.zeros((2, 360, 6)), miss_h=np.zeros((2, 360, F._NC)),
                        exposure=np.zeros((2, 360, 6)),
                        hit_parts=[(tmp_path / "absent.parquet", np.array([1]))])  # fmt: skip
@@ -999,7 +977,8 @@ def test_rows_of_another_feature_set_are_refused(synthetic, tmp_path):
     from constellation.massspec.search.ladder.scorer import FEATURE_SET
 
     ions = synthetic[0]
-    rec = {"raw_ppm": SETTINGS.raw_ppm, "context": {"window_ppm": SETTINGS.window_ppm, "g": SETTINGS.supply}}
+    rec = _record(100, "run0", SETTINGS.supply, SETTINGS.raw_ppm, SETTINGS.window_ppm)
+    del rec["feature_set"]
     for fs, ok in ((None, False), ({"name": "ladder-evidence", "version": 1}, False), (FEATURE_SET, True)):
         stamp = {b"x.massspec.ladder": json.dumps(rec).encode(), b"x.massspec.ladder.key": b"k"}
         if fs is not None:
@@ -1007,7 +986,9 @@ def test_rows_of_another_feature_set_are_refused(synthetic, tmp_path):
         path = tmp_path / f"fs-{fs and fs['version']}.parquet"
         pq.write_table(ions.slice(0, 10).replace_schema_metadata(stamp), path)
         if ok:
-            assert F._stamps([path], SETTINGS, False) == (["k"], 0, {None})  # a scan stamp: no MS1 tolerance (F26)
+            keys, unstamped, tols, ids = F._stamps([path], SETTINGS, False)
+            assert (keys, unstamped, tols) == (["k"], 0, {None})  # a scan stamp: no MS1 tolerance (F26)
+            assert ids == {path: F._Stamped(run="run0", analyzer="FTMS", acquisition_id=100, fold=-1)}
         else:
             with pytest.raises(ValueError, match="feature set"):
                 F._stamps([path], SETTINGS, False)
@@ -1051,7 +1032,7 @@ def test_an_out_of_reach_class_kappa_is_recorded_as_pinned():
     h[0, 1, code] = 3000  # class 1: one in ten
     hits = np.zeros((1, 360))
     hits[0, 0], hits[0, 1] = 3000, 300
-    sel = F._Selection(h_counts=h, hits=hits, null_pct=np.ones((1, 10)), n_null=np.array([6000.0]),
+    sel = F._Selection(h_counts=h, hits=hits, hits_n0=np.zeros((1, 360)), null_pct=np.ones((1, 10)), n_null=np.array([6000.0]),
                        miss_g=np.zeros((1, 360, 6)), miss_h=np.zeros((1, 360, F._NC)), exposure=np.zeros((1, 360, 6)),
                        hit_parts=[])  # fmt: skip
     data = SimpleNamespace(n_fit=1, modes=[MODE])
@@ -1065,20 +1046,32 @@ def test_an_out_of_reach_class_kappa_is_recorded_as_pinned():
 # ── F26: a purity fit records the MS1 tolerance its rows were swept at ──
 
 
-def _stamped(tmp_path, ions, name, g="purity", tol=(10.0, "ppm"), **extra):
-    """``ions`` written with a ladder stamp as ``ladder_ion_rows`` writes it,
-    of supply ``g`` swept at MS1 ``tol`` (a key of ``None`` drops it)."""
-    import json
-
+def _record(acq: int, run: str, g: str = "scan", raw_ppm: float = 30.0, window_ppm: float = 20.0, **extra) -> dict:
+    """A stamp's record as ``ladder_ion_rows`` writes it, for one run."""
     from constellation.massspec.search.ladder.scorer import FEATURE_SET
 
-    rec = {"raw_ppm": 30.0, "context": {"window_ppm": 20.0, "g": g}, "feature_set": FEATURE_SET, **extra}
-    if tol != "absent":
-        rec["ms1_tolerance"] = None if tol is None else list(tol)
-    stamp = {b"x.massspec.ladder": json.dumps(rec).encode(), b"x.massspec.ladder.key": name.encode()}
-    path = tmp_path / f"{name}.parquet"
-    pq.write_table(ions.replace_schema_metadata(stamp), path)
-    return path
+    return {"raw_ppm": raw_ppm, "context": {"window_ppm": window_ppm, "g": g, "parameters": None, "fold": -1},
+            "feature_set": FEATURE_SET, "run": run, "analyzer": "FTMS", "acquisition_id": int(acq),
+            "outputs": {"ladder_ions": "4"}, **extra}  # fmt: skip
+
+
+def _stamped(tmp_path, ions, name, g="purity", tol=(10.0, "ppm"), run=lambda acq: f"r{acq}", **extra):
+    """``ions`` written as ``ladder_ion_rows`` writes them, a file per
+    acquisition stamped with its run (``run(acq)``, the runs table's source
+    by default), of supply ``g`` swept at MS1 ``tol`` (a key of ``None``
+    drops it); returns their directory."""
+    import json
+
+    d = tmp_path / name
+    d.mkdir()
+    for acq in pa.compute.unique(ions.column("acquisition_id")).to_pylist():
+        rec = _record(acq, run(acq), g, **extra)
+        if tol != "absent":
+            rec["ms1_tolerance"] = None if tol is None else list(tol)
+        stamp = {b"x.massspec.ladder": json.dumps(rec).encode(), b"x.massspec.ladder.key": name.encode()}
+        part = ions.filter(pa.compute.equal(ions.column("acquisition_id"), acq))
+        pq.write_table(part.replace_schema_metadata(stamp), d / f"acq-{acq}.parquet")
+    return d
 
 
 def test_a_purity_fit_records_the_ms1_tolerance_of_its_rows(tmp_path):

@@ -2177,12 +2177,13 @@ after nine high findings, each fixed here with a test that fails on the code bef
   only the hit files of fits still iterating (each run's file records the fits it holds). Codex's
   one-run probe (32,000 rows per fragment): peak RSS 22.7 / 143 / 414 MiB at 1 / 8 / 32 fragments
   before, 28.6 / 109 / 239 MiB now. **Deferred:** the second pass still holds one run's training and
-  null rows (about 230 bytes a row); bounding it by a batch needs an external merge with complete-cell
+  null rows (about 330 bytes a row, measured by the Claude review of PR B, X3: 44 MB per 134k rows
+  added to a run, marginal; the 230 first written here was an estimate); bounding it by a batch needs an external merge with complete-cell
   carryover and point ownership partitioned by scan. A run's fitting rows are its training and null
   pairs' cells, so this is O(largest run), not O(dataset), unless one run is the whole job.
   `ladder_ion_rows` still streams the sweep's parts into one file (no memory cost, but one file where
   invariant 3 prefers parts); that is the scorer's side (below).
-- **F18. The selected model is a safeguarded generalized EM.** π's hierarchy, run on the E-step's
+- **F18 (superseded by F27). The selected model is a safeguarded generalized EM.** π's hierarchy, run on the E-step's
   counts, is a proposal (the prototype's empirical-Bayes shrinkage, which no fixed objective has as
   its maximum). A proposal that lowers the observed penalized objective is refused, and π then takes
   the exact conditional M-step of its binomial Q, Σ r log π + (n − r) log(1 − π) with logit π =
@@ -2299,8 +2300,10 @@ after nine high findings, each fixed here with a test that fails on the code bef
       red on the merge, and they are the tests of this fix.
   - **Ion rows always name their run.** Since §1.5's Claude review, a sweep reads the run's identity only
     for a reducer that joins by run. The ion rows' stamp therefore recorded `"run": null`. A fit keys
-    every run's offset and fold by that identity, so `LadderIonReducer.joins_by_run` is always true,
-    at the cost of reading the bundle twice for each extraction of a fit's rows.
+    every run's offset and fold by that identity, so `LadderIonReducer.joins_by_run` is always true.
+    Its cost depends on the layout (the Claude review of PR B, X6, measured): scan-major reads the bundle
+    twice for each extraction (939 MiB hashed against 0, 29 s against 30 s warm), precursor-major (the
+    default) reads it once with or without it (469 MiB either way).
   - **A purity fit records the MS1 tolerance its rows were swept at (D44).**
     - Purity parameter sets had all said 10 ppm, whatever their rows were swept at, so a scoring sweep
       at 10 ppm was admitted for parameters fitted on rows of 30 ppm.
@@ -2320,11 +2323,127 @@ after nine high findings, each fixed here with a test that fails on the code bef
     is the stamp's, as in F25.
   - **Not done, noted:** the runs table's `source` is the caller's. A stamp's `run` could be checked
     against it per acquisition, a check between a supplied and a derived value, which is left for the
-    fit's own review.
+    fit's own review. (Done by F30.)
   - D28: the fit stores per-fold parameters only; `scoring_fold` gives a known run its own fold, so
     under `resolve`'s strict folds its pairs never reach pooled parameters, deployment asked for or
     not. A run the parameters do not know, under per-fold parameters, still needs a fold or
     `fit_offsets`. No change in behaviour, the docstring says so.
+- **F27. π is the hierarchy's fixed point; the fit makes no monotonicity claim (the Claude review of
+  PR B, S1 and S5; for the PI and Codex's sign-off).**
+  - **What F18 did.** The hierarchy is not monotone, so near its own fixed point a proposal could lower the
+    observed objective by more than 1e-12 relative and be refused. From the conditional M-step's π every
+    later proposal shrinks away from the conditional optimum and lowers the objective, so it was refused
+    for good: one refusal put a fit at the MLE, none left it at the hierarchy. On the science review's
+    generator, seeds 2 and 3, fold 0's parameters ended at the MLE (14 and 17 refusals) and fold 1's at
+    the hierarchy (0 refusals), 0.79 and 0.97 nats apart with max |Δπ| 0.018 and 0.020, both "converged"
+    with no warning. Which estimator a fit used depended on its path, and `max_iter` or `tolerance` could
+    flip it.
+  - **Considered first: a MAP prior** whose maximum is the hierarchy's shrinkage, with a monotone EM. It
+    is not clean: the prototype's hierarchy (moment-matched Beta per class, k = 100 pseudo-counts, its +½
+    pseudo-count per bin, the production fallbacks of F11) is an empirical-Bayes plug-in that no fixed
+    prior on (a, β) has as its maximum. A MAP form would be a new model with its own hyperpriors, which is
+    the PI's design question, and would break parity with the prototype's π.
+  - **Decided: the hierarchy is accepted unconditionally**, as in the prototype. Every step takes the
+    hierarchy's π on the E-step's counts with σ's and f_R's exact M-steps, so a fit ends at the
+    hierarchy's fixed point: π equal to the hierarchy of its own E-step. The refusal, the conditional
+    M-step (`_pi_mstep`, `_pi_gradient`), `stalled`, `pi_refused` and `pi_mstep` are gone.
+  - **What it does not maximize.** The observed penalized objective (the log likelihood of the training
+    cells plus the f_R prior) is still computed and traced each step, but not required to rise, and a fall
+    is no longer a problem. The hierarchy maximizes no objective; at its fixed point π sits 0.6–1.0 nats
+    of objective below the conditional MLE on the generator above. Calibration (stage 1) is unchanged:
+    exact ECM, monotone, a fall still a problem.
+  - **Recorded per parameters:** `pi_estimator` ("hierarchy") and `pi_fixed_point_gap`, the largest
+    |π − hierarchy(E-step at π)| over the (class, bin) cells with exposure.
+  - **Convergence (S5).** A fit converges when its parameters and objective stop moving. a and β are
+    logits, and their change is now absolute near 0 (relative to max(|x|, 1)): a logit of 0.002 moved by
+    the hierarchy's own solve precision (1e-9) had changed 5e-7 relative. `FitSettings` refuses a
+    `tolerance` below `MIN_TOLERANCE` = 1e-7, because σ's bounded solve ends within about √ε ≈ 1.5e-8
+    relative of its optimum. At 1e-8 a fit at its fixed point (gap 1e-10) had run 1,000 iterations
+    unconverged.
+  - **Measured** (the science probe `probe_tol.py`, run on this code as
+    `scratchpad/fixb/s1_probe.py`, seeds 2 and 3): every fit is at the hierarchy. Fold 0 of seed 2 now
+    sits 0.752 nats below the MLE (max |π − π_MLE| 0.018); fold 0 of seed 3 sits 0.620 nats below (0.016).
+    Fold 1 is unchanged: 0.794 and 0.972 nats. π agrees to 1e-4 across (tolerance, max_iter) =
+    (1e-6, 200), (1e-7, 1000) and (1e-6, 15). Every converging fit takes 28–35 iterations, its gap
+    ≤ 3.7e-9. Codex's 12-bin case (F18's test) now ends at the hierarchy, π₀ shrunk from 260/478, and
+    converges under strict.
+  - **Pilot parity is unaffected.** `fit_pilot` is the prototype's own loop, which takes the hierarchy
+    at every step.
+  - **For the PI:** whether π should become a MAP estimate with explicit hyperpriors (a monotone EM, an
+    objective that is maximized). **For Codex's sign-off:** this replaces F18, which Codex's re-review
+    asked for.
+- **F28. σ of an intensity bin without data, and σ at a bound (the Claude review of PR B, S2).**
+  - A bin with no weight (Σw < 1e-9) had kept σ's start, 3.0 ppm. It now takes the fit's pooled σ, solved
+    on every bin's statistics summed, in calibration and in the selected model (one helper,
+    `_sigma_bins`). The bin adds nothing to the objective, so no likelihood changes, only what a scorer
+    gives a cell of that bin. The bins pooled are recorded (`sigma_pooled` in `extra` and in
+    `extra["calibration"]`).
+  - A bin with data whose σ ends at a bound of [0.25, 15] ppm keeps its MLE, so the objective is still
+    the one maximized. Every σ is now a bracketed solve in the trace (`parameter` "sigma", whose `pinned`
+    column marks the bounds; before, no row recorded a σ pin). Bins pinned with data are recorded
+    (`sigma_pinned`) and warned. The warning is a note `strict` does not raise: a σ at a bound is its
+    bin's MLE, and on the science review's data and the test generator it marks bins of chance points
+    alone (real ions planted from log10 I = 4, chance from 3), not a failed fit.
+  - Pooling a pinned bin with its neighbours, or a prior on σ(I), would change the model (σ's bounds
+    are the prototype's). That is the PI's question; until then the pin is said, not hidden.
+- **F29. κ's moment equation is over cells with exposure (the Claude review of PR B, S4).** A null cell
+  of n = 0 (chance code 0) has D26's prior rate alone, p = ½, which says nothing of κ. In the equation
+  it pulled κ, and so every other cell's q, towards that prior: κ 0.92 → 0.83 → 0.59 at 0 / 5 / 20 %
+  of cells with n = 0, a chance match in a full-exposure cell credited 0.42 nats too much at 20 %.
+  The fit now drops those cells and their hits (`_Selection.hits_n0`) from the global and per-class
+  solves. Scoring still gives an n = 0 cell the prior's rate × κ. Recorded per fit: `kappa_cells`,
+  `kappa_hits` and `null_hits_exposure_0` beside `exposure_0`. The Jeffreys/Jensen bias of
+  −log(1 − (h + ½)/41) that κ absorbs (0.92 at no contamination) is noted, not changed. It belongs to
+  E's null (D39, D45) and is the PI's question.
+- **F30. The fit reads only what a sweep of the named run wrote (the Claude review of PR B, H1, S3, X1,
+  M2, M3, L4–L9, X2).**
+  - **Run identity.** Every stamp must name its run, analyzer, acquisition and fold. Per acquisition the
+    stamped (run, analyzer) must equal the runs table's (source, analyzer). The stamp's acquisition must
+    equal its rows'. One run under two acquisitions is refused, and so are two runs under one
+    acquisition (two bundles swept under `ladder_ion_rows`' default acquisition 0). One check,
+    `_check_runs`, serves `fit_ladder` and `fit_offsets`.
+    - The registry (`meta["runs"]`) therefore holds the stamped run, so `fit_offsets` (F21's
+      `_check_identity`) refuses a known run under a new acquisition or a known acquisition under a new
+      source.
+    - Each run records `identity_checked`. It is false only for an acquisition no stamped rows name:
+      unstamped rows under `unverified`, or a run with no rows.
+    - Before, a runs table of file stems lost every fitted offset at scoring (μ = 0, `mu_source`
+      "none"), and `scoring_fold` admitted the fold trained on the run (X1, end to end through two bundle
+      sweeps: −4.91 ppm fitted, 0 applied).
+  - **Rows a scorer wrote** (a stamp of a context with parameters) are refused, and so is any row whose
+    `parameters` is not null, whose `feature_version` is not the fit's, or whose `fold` is not its
+    stamp's (M2).
+  - **Parameters of another feature set** are refused by `LadderScorer`, by `LadderIonReducer` and by
+    `fit_offsets` (`scorer.check_feature_set`; a production set without the record is refused too), with
+    an "older version; fit them again" message (M3). `meta["code"]` and each `offsets_added` entry record
+    `__version__+git.<describe --always --dirty>`, or say the commit is unknown outside a checkout.
+  - **Lows.**
+    - L4: unstamped purity rows need `FitSettings.ms1_tolerance` even beside stamped rows.
+    - L5: `offsets_added` records its settings (`min_anchors` and the rest) and code.
+    - L6: `FitSettings` keeps one canonical type per value (floats through `check_number`, counts that
+      must be ints, a bool `strict`, a known supply, non-empty names), so 20 and 20.0 give one key and
+      True is not 1 ppm.
+    - L7: ids must be integer-typed, and an empty pairs table is refused with that said.
+    - L8: `fit_pilot` refuses masks that are not boolean (a NaN had become True) and folds other than 0
+      or 1 (`check_fold` admits 2..127 and −1, which the pilot's two folds skipped silently).
+    - L9: `ladder_p0` refuses null counts and a numeric mask.
+  - **X2.** Tests now hold three of F25's pieces that mutations had undone with every test green: a
+    cell's rows agreeing on their shadow exposure and hits, the fit's q equal to `model.q_prob` with its
+    clip, and `exposure_0`. The second `needs_run` refusals (`evidence.py` in the offset branch,
+    `score_ladder`) were unreachable: `_ladder_cells` refuses first, and the sweep reads the identity for
+    any reducer that joins by run, reduced or not. They are removed, and the one in `_ladder_cells` kept.
+  - **Recorded, not changed.**
+    - X5: pass 1 joins each batch to its acquisitions' whole membership, O(rows/1M × pairs) per run:
+      65 ms to 2.7 s per 1M-row batch from 0.25M to 16M pairs. That is negligible at plausible training
+      plus null sizes. A sorted merge in pass 2 (O(rows + pairs)) is the fix if both grow.
+    - X4: about 30 MB and linear time per mode at fixed rows.
+    - The science review's parity check of the prototype's driver (mode order, reference fallback, the
+      κ/f_N borrow, skipping) against `fit_pilot` gave identical parameters and E to 8.9e-15. It needs
+      protostar's source (it imports the pilot read-only from
+      `~/projects/protostar/pipelines/experiments/pilots`) and pandas, so it stays a probe and not a test:
+      `PYTHONPATH=<this checkout> python /var/tmp/claude-review/prB-science/probe_pilot_driver.py`.
+      Promoting it to a test means freezing the prototype driver's outputs as the fit's fixture already
+      freezes its `fit` (`scripts/freeze-ladder-pilot-fit-fixture.py`).
 - **Not done in PR B.**
   - The bench against protostar's `params.json` (`scripts/bench-ladder-fit.py`) needs the full
     local DDA set and is left for the PI's protostar run.
@@ -2817,6 +2936,13 @@ Still open:
   rate, and an explicit low-exposure stratum. Which one, and whether before or after B's held-out
   checks (null and decoy E by occupancy, by range edge), is for the PI. Until then E stays a ranking
   statistic (D39).
+- **π as a MAP estimate (F27).** The fit now takes the prototype's hierarchy at every step and ends at its
+  fixed point, which maximizes no objective. A prior on (a, β) whose MAP is the shrinkage would make the
+  selected model a monotone EM with a stated objective. It would also need hyperpriors in place of k = 100
+  and would depart from the prototype's π.
+- **σ of chance-dominated bins (F28).** A bin whose weight is mostly chance points ends at the 15 ppm bound,
+  and a scorer gives its hits a flattened error density (+0.29 instead of −0.32 at 18 ppm). The options
+  are pooling with neighbours, or a prior on σ(I).
 - **CLI.** Verbs (fit, score, propose, accept) with each part, or after protostar's SLURM use settles
   them? To be decided later; the library API is the deliverable until then.
 
