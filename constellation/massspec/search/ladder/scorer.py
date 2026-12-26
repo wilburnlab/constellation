@@ -796,6 +796,10 @@ def _ladder_run(bundle, setup: _Setup, reducer, *, layout, workers, work_dir, sp
     from constellation.core.stages import stage_key
     from constellation.massspec.sweep.engine import sweep
 
+    # ``extra`` is plain JSON, never coerced: a numpy or bool pass written by
+    # ``default=str`` was another key for the same rows (the Claude review of
+    # PR C, F3).
+    extra = json.loads(json.dumps(extra, allow_nan=False))
     result = sweep(bundle, setup.plan, setup.settings, reducers=[reducer], layout=layout, workers=workers,
                    work_dir=work_dir, spill_dir=spill_dir)  # fmt: skip
     ctx = getattr(reducer, "context", setup.context)
@@ -807,8 +811,11 @@ def _ladder_run(bundle, setup: _Setup, reducer, *, layout, workers, work_dir, sp
     else:
         mu, source = ctx.mu_run, ctx.mu_source
         if mu is None:
-            if ctx.needs_run and scans.source is None:
-                raise ValueError("the sweep read no run identity for the parameters' fitted offsets")
+            # The reducer refuses a run without an identity (evidence.py,
+            # ``_ladder_cells``), and every ladder reducer is reduced for each
+            # query, matched or not (``zero_fills``), so it is reached before
+            # this: the backstop that stood here could not be (the Claude
+            # review of PR C, execution F4; removed as PR B removed its own).
             mu = parameters.offset(scans.source, analyzer)
             source = "fitted" if mu is not None else "none"
         applied = {"mu_run": 0.0 if mu is None else float(mu) + 0.0, "mu_source": source}

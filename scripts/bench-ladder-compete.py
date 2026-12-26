@@ -6,7 +6,7 @@ both passes, on one bundle.
     bench-ladder-compete.py --out OUT (--bundle BUNDLE | --synthetic N_SCANS)
                             [--random N] [--family-size 4] [--k 20]
                             [--rt-window MIN] [--layout precursor_major] [--workers 1]
-                            [--mode score|compete|compete-localize]
+                            [--modes score,compete,compete-localize]
 
 ``--random N`` makes N random tryptic sequences (charge 2 or 3) with RT
 centres spread over the run, in identity families of ``--family-size``
@@ -15,8 +15,12 @@ which measures cost, not identification. ``--synthetic N_SCANS`` writes a
 bundle of N_SCANS MS1/MS2 pairs under OUT with wide isolation windows (so
 every target is eligible at every MS2 scan: the worst case for a merge) and
 one planted ladder per MS2 scan; it uses the test suite's bundle writer, so
-run it from a checkout. Each mode runs in a process of its own (its RSS is
-its own), on disk under OUT; ``run.json`` there holds the numbers.
+run it from a checkout. Each mode runs in a process of its own, on disk
+under OUT; ``run.json`` there holds the numbers. Peak RSS is the process
+tree's (the mode's process and its sweep workers, summed, sampled every 50
+ms; the execution review of PR C, F6), beside the process's own high-water
+mark, its largest child's and the most swap seen; each record names the
+commit, the bundle and its scans.
 """
 
 from __future__ import annotations
@@ -26,6 +30,7 @@ import json
 import resource
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -105,6 +110,68 @@ def params():
     return ParameterSet({("*", ALL_FOLDS): p}, fallbacks={"*": "*"})
 
 
+class TreeMemory:
+    """The process tree's resident and swapped memory, sampled: this process
+    and every descendant (sweep workers), summed at each sample; the peak of
+    the sums."""
+
+    def __init__(self, interval: float = 0.05):
+        import psutil
+
+        self.me, self.interval = psutil.Process(), interval
+        self.peak_rss = self.peak_swap = 0
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+
+    def _sample(self) -> None:
+        import psutil
+
+        rss = swap = 0
+        for p in [self.me, *self.me.children(recursive=True)]:
+            try:
+                m = p.memory_full_info()
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                continue
+            rss += m.rss
+            swap += getattr(m, "swap", 0)
+        self.peak_rss, self.peak_swap = max(self.peak_rss, rss), max(self.peak_swap, swap)
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            self._sample()
+            self._stop.wait(self.interval)
+
+    def __enter__(self):
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        self._stop.set()
+        self._thread.join()
+        self._sample()
+
+
+def _status_kb(field: str) -> int:
+    for line in Path("/proc/self/status").read_text().splitlines():
+        if line.startswith(field + ":"):
+            return int(line.split()[1])
+    return 0
+
+
+def provenance(bundle: Path) -> dict:
+    """The commit measured (and whether the tree was clean), the bundle and
+    its scans."""
+    import pyarrow.parquet as pq
+
+    here = Path(__file__).resolve().parent
+    commit = subprocess.run(["git", "-C", str(here), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+    dirty = subprocess.run(["git", "-C", str(here), "status", "--porcelain", "--untracked-files=no"],
+                           capture_output=True, text=True).stdout.strip()  # fmt: skip
+    level = pq.read_table(bundle / "scan_metadata.parquet", columns=["level"]).column("level").to_numpy()
+    return {"commit": commit or None, "dirty": bool(dirty), "bundle": str(bundle.resolve()),
+            "scans": int(level.size), "ms2_scans": int((level == 2).sum())}  # fmt: skip
+
+
 def _parts(result) -> dict:
     """Rows and bytes of every output a sweep left in its parts on disk."""
     import pyarrow.parquet as pq
@@ -127,27 +194,34 @@ def one(args) -> dict:
     bundle = Path(args.bundle)
     targets, families = random_targets(bundle, args.random, args.family_size)
     rt_window = args.rt_window * 60.0 if args.rt_window else None
-    t0 = time.perf_counter()
     common = dict(mu_run=0.0, layout=args.layout, workers=args.workers, work_dir=out / "work", rt_window=rt_window)
-    if args.mode == "score":
-        r = score_ladder(bundle, targets, params(), **common)
-        wall = time.perf_counter() - t0
-        record = {"sweep": _parts(r)}
-    else:
-        comp = compete_ladder(bundle, targets, families, params(), k=args.k,
-                              localization=args.mode == "compete-localize", **common)  # fmt: skip
-        wall = time.perf_counter() - t0
-        written = comp.write(out / "result")
-        record = {"pass1": _parts(comp.first), "pass2": _parts(comp.second),
-                  "candidates": {"rows": comp.candidates.num_rows,
-                                 "bytes": (written / "candidates.parquet").stat().st_size},
-                  "leader_ions": {"rows": comp.leader_ions.num_rows,
-                                  "bytes": (written / "leader_ions.parquet").stat().st_size}}  # fmt: skip
-    self_kb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-    child_kb = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
+    with TreeMemory() as tree:
+        t0 = time.perf_counter()
+        if args.mode == "score":
+            r = score_ladder(bundle, targets, params(), **common)
+            wall = time.perf_counter() - t0
+            record = {"sweep": _parts(r)}
+        else:
+            import pyarrow.parquet as pq
+
+            comp = compete_ladder(bundle, targets, families, params(), k=args.k,
+                                  localization=args.mode == "compete-localize", **common)  # fmt: skip
+            wall = time.perf_counter() - t0
+            written = comp.write(out / "result")
+            write_s = time.perf_counter() - t0 - wall
+            ions = written / "leader_ions.parquet"
+            record = {"pass1": _parts(comp.first), "pass2": _parts(comp.second), "write_s": round(write_s, 2),
+                      "candidates": {"rows": comp.candidates.num_rows,
+                                     "bytes": (written / "candidates.parquet").stat().st_size},
+                      "leader_ions": {"rows": pq.ParquetFile(ions).metadata.num_rows,
+                                      "bytes": ions.stat().st_size}}  # fmt: skip
+    gb = 2**20
     return {"mode": args.mode, "targets": targets.num_rows, "family_size": args.family_size, "k": args.k,
-            "wall_s": round(wall, 2), "peak_rss_gb": round(max(self_kb, child_kb) / 2**20, 3), **record,
-            "layout": args.layout, "workers": args.workers, "rt_window_min": args.rt_window}  # fmt: skip
+            "wall_s": round(wall, 2), "peak_rss_gb": round(tree.peak_rss / 2**30, 3),
+            "self_hwm_gb": round(_status_kb("VmHWM") / gb, 3),
+            "largest_child_gb": round(resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss / gb, 3),
+            "peak_swap_gb": round(tree.peak_swap / 2**30, 3), **record, "layout": args.layout,
+            "workers": args.workers, "rt_window_min": args.rt_window, **provenance(bundle)}  # fmt: skip
 
 
 def main(argv=None) -> None:
@@ -161,7 +235,8 @@ def main(argv=None) -> None:
     ap.add_argument("--rt-window", type=float, default=0.0, help="± minutes around rt_center; 0 for none")
     ap.add_argument("--layout", default="precursor_major")
     ap.add_argument("--workers", type=int, default=1)
-    ap.add_argument("--mode", choices=MODES)
+    ap.add_argument("--mode", choices=MODES, help="run one mode in this process (what the driver does)")
+    ap.add_argument("--modes", default=",".join(MODES), help="the modes to run, each in a process of its own")
     args = ap.parse_args(argv)
     argv = list(argv if argv is not None else sys.argv[1:])
     if args.mode:
@@ -173,10 +248,19 @@ def main(argv=None) -> None:
         argv += ["--bundle", str(bundle)]
     elif not args.bundle:
         ap.error("give --bundle or --synthetic")
+    modes = [m for m in args.modes.split(",") if m]
+    if set(modes) - set(MODES):
+        ap.error(f"unknown modes {sorted(set(modes) - set(MODES))}")
+    argv = [a for i, a in enumerate(argv) if a != "--modes" and (i == 0 or argv[i - 1] != "--modes")
+            and not a.startswith("--modes=")]  # fmt: skip
     results = []
-    for mode in MODES:
+    for mode in modes:
         cmd = [sys.executable, __file__, *argv, "--mode", mode]
-        got = subprocess.run(cmd, check=True, capture_output=True, text=True).stdout.strip().splitlines()[-1]
+        done = subprocess.run(cmd, capture_output=True, text=True)
+        if done.returncode:
+            sys.stderr.write(done.stderr)
+            raise SystemExit(f"mode {mode} failed (exit {done.returncode})")
+        got = done.stdout.strip().splitlines()[-1]
         results.append(json.loads(got))
         print(got, flush=True)
     (Path(args.out) / "run.json").write_text(json.dumps(results, indent=2))

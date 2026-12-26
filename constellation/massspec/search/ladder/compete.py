@@ -13,6 +13,8 @@ scored (``ladder_scored_queries``: what proves the partitions disjoint, the
 counts' precondition; Codex's review of PR C, M3). Order: E descending,
 then precursor id (a null one after every value), target id and query
 ascending, so every tie breaks the same way in every partition and layout.
+A candidate with no channel in range (E 0 by convention) is counted apart
+and never ranked: an absent ladder is no score (C20).
 
 **The merge** (:func:`merge_partials`) groups the partitions' rows by scan:
 - the global top K is exact, because each partition kept its own top K;
@@ -26,6 +28,8 @@ Keeping is associative (the keep of kept partitions is the keep of their
 union), so the driver merges the partitions as a stream, part by part, held
 to about the result's own size (H2). A candidate with no other identity
 family at its scan gets a null margin and the reason ``none eligible``.
+One decoy set competes with the targets (``library.decoys``: set 0, unless
+another is named; C21).
 
 **Pass 2** (:class:`LadderLocalizer`, optional) sweeps the members of the
 top-K candidates' identity families again, on the pass-1 plan narrowed to
@@ -37,7 +41,7 @@ minus the best E of a member of its identity family with another
 localization family at the same scan. Positional isomers share a precursor
 mass, so pass 1 scored them too; pass 2 exists because a partition need not
 have kept them. It writes ion rows for the rank-1 candidates only
-(``ladder_leader_ions``).
+(``ladder_leader_ions``), merged into their canonical order as a stream.
 
 Families come from ``library.families.peptide_families`` (§2), joined to
 targets by ``peptide_id``. A target without a family is refused, and so is
@@ -49,6 +53,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import tempfile
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -59,7 +64,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from constellation.core.chem.elements import PROTON_MASS
-from constellation.massspec.library.families import check_family_population
+from constellation.massspec.library.families import _as_table, check_family_population
 from constellation.massspec.search.ladder.evidence import LadderContext, ladder_cells
 from constellation.massspec.search.ladder.schemas import (
     LADDER_CANDIDATE_TABLE,
@@ -69,7 +74,9 @@ from constellation.massspec.search.ladder.schemas import (
     LADDER_SCORED_QUERY_TABLE,
 )
 from constellation.massspec.search.ladder.scorer import (
+    _check_acquisition,
     _check_max_queries,
+    _check_role,
     _chunks,
     _co_isolation,
     _evidence_rows,
@@ -78,6 +85,7 @@ from constellation.massspec.search.ladder.scorer import (
     _ladder_run,
     _ladder_setup,
     _plan_digest,
+    check_feature_set,
     check_population,
     check_sweep,
 )
@@ -90,7 +98,11 @@ __all__ = [
     "compete_ladder",
     "localize",
     "merge_partials",
+    "read_competition",
 ]
+
+#: Pass 2's role (C13): reserved for it, refused as a search's.
+_LOCALIZATION = "localization"
 
 _PAIR = np.dtype([("a", "<i8"), ("b", "<i8")])
 
@@ -116,41 +128,148 @@ def _isin_sorted(keys: np.ndarray, sorted_keys: np.ndarray) -> np.ndarray:
 
 
 def _check_k(k) -> int:
-    if isinstance(k, bool) or not isinstance(k, (int, np.integer)) or int(k) < 1:
-        raise ValueError(f"k must be an integer >= 1; got {k!r}")
+    if isinstance(k, (bool, np.bool_)) or not isinstance(k, (int, np.integer)) or not 1 <= int(k) <= 2**31 - 1:
+        raise ValueError(f"k must be an integer in 1..2^31-1; got {k!r}")
     return int(k)
 
 
-@dataclass(frozen=True)
+def _check_decoy_set(value) -> int:
+    """The decoy set that competes (C21): an integer in 0..32767, the range
+    of ``PEPTIDE_TABLE.decoy_set``."""
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)) or not 0 <= int(value) <= 32767:
+        raise ValueError(f"decoy_set must be an integer in 0..32767; got {value!r}")
+    return int(value)
+
+
+def _integers(values, what: str) -> np.ndarray:
+    """``values`` as int64, refused unless integers exactly (C24: a float id
+    21.7 was truncated to 21, and a bool is no id) and one-dimensional."""
+    a = np.asarray(values)
+    if a.ndim != 1:
+        raise ValueError(f"{what} must be one-dimensional; got shape {a.shape}")
+    if a.dtype == np.bool_ or not np.issubdtype(a.dtype, np.integer):
+        raise ValueError(f"{what} must be integers; got {a.dtype}")
+    if a.dtype == np.uint64 and a.size and int(a.max()) > np.iinfo(np.int64).max:
+        raise ValueError(f"{what} does not fit int64")
+    return a.astype(np.int64)
+
+
+def _int_column(table: pa.Table, name: str, what: str) -> np.ndarray:
+    """An integer column (dictionary-encoded or not, as a hive partition is
+    read back) as int64; a float column is refused, never truncated (C24).
+    Nulls are refused before."""
+    col = table.column(name)
+    if pa.types.is_dictionary(col.type):
+        col = col.cast(col.type.value_type)
+    if not pa.types.is_integer(col.type):
+        raise ValueError(f"{what}: {name} must be integers; got {col.type}")
+    return np.asarray(col.to_numpy(), np.int64)
+
+
+# ── families ──────────────────────────────────────────────────────────
+
+
+def _check_families(identity: np.ndarray, localization: np.ndarray, is_decoy: np.ndarray) -> None:
+    """C10: no identity family of targets and decoys, no localization family
+    in two identity families."""
+    fam = np.unique(_pairs(identity, is_decoy.astype(np.int64)))["a"]
+    if fam.size and (fam[1:] == fam[:-1]).any():
+        bad = fam[1:][fam[1:] == fam[:-1]][:3].tolist()
+        raise ValueError(f"identity families of targets and decoys alike (e.g. {bad}): a decoy is a family of "
+                         f"its own, or its margin is no target-decoy competition")  # fmt: skip
+    lf = np.unique(_pairs(localization, identity))["a"]
+    if lf.size and (lf[1:] == lf[:-1]).any():
+        bad = lf[1:][lf[1:] == lf[:-1]][:3].tolist()
+        raise ValueError(f"localization families in two identity families (e.g. {bad}): a localization family "
+                         f"refines one identity")  # fmt: skip
+
+
+def _index_digest(arrays) -> str:
+    h = hashlib.blake2b(digest_size=16)
+    for a in arrays:
+        h.update(np.ascontiguousarray(a, np.int64).tobytes())
+    return h.hexdigest()
+
+
+#: A spilled index, loaded once per process (C24): a sweep job unpickles a
+#: path and a digest, not the arrays.
+_LOADED: dict[tuple[str, str], tuple[np.ndarray, ...]] = {}
+
+_INDEX_FIELDS = ("target_id", "identity", "localization", "is_decoy")
+
+
+def _load_index(path: str, digest: str) -> tuple[np.ndarray, ...]:
+    key = (path, digest)
+    if key not in _LOADED:
+        stacked = np.load(path)
+        arrays = (stacked[0], stacked[1], stacked[2], stacked[3].astype(bool))
+        if _index_digest(arrays) != digest:
+            raise ValueError(f"the family index at {path} is not the one the competition wrote")
+        for a in arrays:
+            a.flags.writeable = False
+        _LOADED[key] = arrays
+    return _LOADED[key]
+
+
+@dataclass(frozen=True, eq=False)
 class FamilyIndex:
-    """Each target's identity and localization family, by ``target_id``."""
+    """Each target's identity and localization family, and whether it is a
+    decoy, by ``target_id``. Every construction is checked (C10, C24): the
+    arrays are integers of one length, a target is named once, and no family
+    mixes targets and decoys or spans identities. :meth:`spill` writes it
+    beside the plan, after which a sweep job unpickles its path, not its
+    arrays (C24)."""
 
     target_id: np.ndarray
     identity: np.ndarray
     localization: np.ndarray
+    is_decoy: np.ndarray
+    _file: str | None = field(default=None, init=False, repr=False)
+    _digest: str = field(default="", init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        tid = _integers(self.target_id, "the family index's target_id")
+        ident = _integers(self.identity, "the family index's identity families")
+        loc = _integers(self.localization, "the family index's localization families")
+        dec = np.asarray(self.is_decoy)
+        if dec.ndim != 1 or dec.dtype != np.bool_:
+            raise ValueError(f"the family index's is_decoy must be booleans; got {dec.dtype}")
+        if not tid.size == ident.size == loc.size == dec.size:
+            raise ValueError("the family index's arrays must be of one length, one entry per target")
+        o = np.argsort(tid, kind="stable")
+        tid, ident, loc, dec = tid[o], ident[o], loc[o], dec[o]
+        if tid.size and (tid[1:] == tid[:-1]).any():
+            raise ValueError("targets name a target_id twice")
+        _check_families(ident, loc, dec)
+        for name, a in zip(_INDEX_FIELDS, (tid, ident, loc, dec), strict=True):
+            a.flags.writeable = False
+            object.__setattr__(self, name, a)
+        object.__setattr__(self, "_digest", _index_digest((tid, ident, loc, dec)))
 
     @classmethod
-    def of(cls, targets: pa.Table, families: pa.Table) -> FamilyIndex:
+    def of(cls, targets: pa.Table, families) -> FamilyIndex:
         """Join ``targets`` (``target_id``, ``peptide_id``, ``is_decoy``) to
-        ``families`` (``PEPTIDE_FAMILY_TABLE``) by ``peptide_id``, refusing
-        what would merge a decoy into a target's family or make a false
-        rival (Codex's review of PR C, M7): a null family, an identity
-        family of targets and decoys, a localization family in two
-        identity families."""
-        for name in ("target_id", "peptide_id"):
+        ``families`` (``PEPTIDE_FAMILY_TABLE``: a table, or a dataset of its
+        partitions, C24) by ``peptide_id``, refusing what would merge a decoy
+        into a target's family or make a false rival (Codex's review of PR
+        C, M7): a null family, an identity family of targets and decoys, a
+        localization family in two identity families."""
+        families = _as_table(families)
+        for name in ("target_id", "peptide_id", "is_decoy"):
             if name not in targets.column_names or targets.column(name).null_count:
-                raise ValueError(f"every competing target needs a {name}: its family is its peptide's")
+                raise ValueError(f"every competing target needs a {name}: its family is its peptide's, and a "
+                                 f"family is of targets or of decoys")  # fmt: skip
         for name in ("peptide_id", "identity_family", "localization_family"):
             if name not in families.column_names:
                 raise ValueError(f"the families table has no {name!r} column")
             if families.column(name).null_count:
                 raise ValueError(f"the families table has a null {name}: every peptide has a family of its own")
-        pid = np.asarray(families.column("peptide_id").to_numpy(), np.int64)
+        pid = _int_column(families, "peptide_id", "the families table")
         if np.unique(pid).size != pid.size:
             raise ValueError("the families table names a peptide twice")
         order = np.argsort(pid, kind="stable")
         pid = pid[order]
-        want = np.asarray(targets.column("peptide_id").to_numpy(), np.int64)
+        want = _int_column(targets, "peptide_id", "the targets")
         at = np.searchsorted(pid, want)
         ok = at < pid.size
         ok[ok] = pid[at[ok]] == want[ok]
@@ -158,27 +277,10 @@ class FamilyIndex:
             missing = np.unique(want[~ok])[:5].tolist()
             raise ValueError(f"targets of peptides with no family (e.g. {missing}): compute the families of the "
                              f"library the targets came from")  # fmt: skip
-        tid = np.asarray(targets.column("target_id").to_numpy(), np.int64)
-        if np.unique(tid).size != tid.size:
-            raise ValueError("targets name a target_id twice")
-        ident = np.asarray(families.column("identity_family").to_numpy(), np.int64)[order][at]
-        loc = np.asarray(families.column("localization_family").to_numpy(), np.int64)[order][at]
-        if "is_decoy" in targets.column_names:
-            if targets.column("is_decoy").null_count:
-                raise ValueError("a competing target's is_decoy is null")
-            decoy = targets.column("is_decoy").to_numpy(zero_copy_only=False).astype(np.int64)
-            fam = np.unique(_pairs(ident, decoy))["a"]
-            if fam.size and (fam[1:] == fam[:-1]).any():
-                bad = fam[1:][fam[1:] == fam[:-1]][:3].tolist()
-                raise ValueError(f"identity families of targets and decoys alike (e.g. {bad}): a decoy is a family of "
-                                 f"its own, or its margin is no target-decoy competition")  # fmt: skip
-        lf = np.unique(_pairs(loc, ident))["a"]
-        if lf.size and (lf[1:] == lf[:-1]).any():
-            bad = lf[1:][lf[1:] == lf[:-1]][:3].tolist()
-            raise ValueError(f"localization families in two identity families (e.g. {bad}): a localization family "
-                             f"refines one identity")  # fmt: skip
-        o2 = np.argsort(tid, kind="stable")
-        return cls(tid[o2], ident[o2], loc[o2])
+        ident = _int_column(families, "identity_family", "the families table")[order][at]
+        loc = _int_column(families, "localization_family", "the families table")[order][at]
+        decoy = targets.column("is_decoy").to_numpy(zero_copy_only=False).astype(bool)
+        return cls(_int_column(targets, "target_id", "the targets"), ident, loc, decoy)
 
     def lookup(self, target_id) -> tuple[np.ndarray, np.ndarray]:
         target_id = np.asarray(target_id, np.int64)
@@ -189,15 +291,121 @@ class FamilyIndex:
             raise KeyError("a target the family index does not hold")
         return self.identity[at], self.localization[at]
 
+    def subset(self, target_id) -> FamilyIndex:
+        """The index of ``target_id`` alone (pass 2's, narrowed to its plan)."""
+        target_id = np.unique(_integers(target_id, "a subset's target_id"))
+        if not _isin_sorted(target_id, self.target_id).all():
+            raise KeyError("a target the family index does not hold")
+        at = np.searchsorted(self.target_id, target_id)
+        return FamilyIndex(target_id, self.identity[at], self.localization[at], self.is_decoy[at])
+
+    def spill(self, directory: Path | str) -> FamilyIndex:
+        """This index written to ``directory`` (once per content), returned
+        file-backed: pickled as its path and digest, loaded once per worker
+        process and checked against the digest (execution F2: every sweep job
+        pickled every target's index)."""
+        directory = Path(directory).resolve()
+        directory.mkdir(parents=True, exist_ok=True)
+        path = directory / f"family-index-{self._digest}.npy"
+        if not path.exists():
+            tmp = directory / f".{path.name}.tmp"
+            with open(tmp, "wb") as fh:
+                np.save(fh, np.stack([self.target_id, self.identity, self.localization,
+                                      self.is_decoy.astype(np.int64)]))  # fmt: skip
+            tmp.replace(path)
+        out = object.__new__(FamilyIndex)
+        out.__dict__.update(self.__dict__)
+        object.__setattr__(out, "_file", str(path))
+        return out
+
+    def __getstate__(self) -> dict:
+        if self._file is not None:
+            return {"_file": self._file, "_digest": self._digest}
+        return dict(self.__dict__)
+
+    def __setstate__(self, state: dict) -> None:
+        if "target_id" not in state:
+            arrays = _load_index(state["_file"], state["_digest"])
+            state = {**dict(zip(_INDEX_FIELDS, arrays, strict=True)), **state}
+        for name, value in state.items():
+            object.__setattr__(self, name, value)
+
 
 def _family_digest(target_id: np.ndarray, identity: np.ndarray, localization: np.ndarray) -> str:
     """A digest of the families the competing targets were given (M2): a
     change of family scheme or assignment changes the competition's key."""
-    h = hashlib.blake2b(digest_size=16)
     o = np.argsort(target_id, kind="stable")
-    for a in (target_id[o], identity[o], localization[o]):
-        h.update(np.ascontiguousarray(a, np.int64).tobytes())
-    return h.hexdigest()
+    return _index_digest((target_id[o], identity[o], localization[o]))
+
+
+# ── the rows a competition reads ──────────────────────────────────────
+
+
+def _conform(t: pa.Table, schema: pa.Schema, what: str) -> pa.Table:
+    """``t`` as ``schema``, its columns in its order: refused if it records
+    another version of it (C25: an older table failed with a KeyError), lacks
+    a column, or holds a null in a non-nullable column or a negative count
+    (F6: a null ``is_decoy`` was ranked as a target, a null family made a
+    garbage key, counts of −3 were summed)."""
+    name, version = schema.metadata[b"schema_name"], schema.metadata[b"schema_version"]
+    md = t.schema.metadata or {}
+    have_name, have = md.get(b"schema_name", name), md.get(b"schema_version", version)
+    if have_name != name or have != version:
+        raise ValueError(f"{what} is {have_name.decode()} v{have.decode()}; this code reads {name.decode()} "
+                         f"v{version.decode()}: make it again with this version")  # fmt: skip
+    missing = [f.name for f in schema if f.name not in t.column_names]
+    if missing:
+        raise ValueError(f"{what} has no {missing}: not a {name.decode()} v{version.decode()}")
+    cols = []
+    for f in schema:
+        col = t.column(f.name)
+        if col.type != f.type:
+            col = col.cast(f.type)
+        if not f.nullable and col.null_count:
+            raise ValueError(f"{what} has a null {f.name}, which {name.decode()} never holds")
+        if f.name.startswith("n_") and len(col) and pc.min(col).as_py() < 0:
+            raise ValueError(f"{what} has a negative {f.name}")
+        cols.append(col)
+    return pa.table(cols, schema=schema)
+
+
+def _one(t: pa.Table, name: str, what: str):
+    """The one value of ``t``'s column ``name``, refused if several."""
+    seen = pc.unique(t.column(name)).to_pylist()
+    if len(seen) != 1:
+        raise ValueError(f"{what} holds rows of {len(seen)} {name} values ({seen[:4]}): one competition is of one")
+    return seen[0]
+
+
+def _decoy_sets(t: pa.Table) -> np.ndarray:
+    """Each row's decoy set: a decoy's, 0 where it records none (as
+    ``quant.targets`` writes a decoy of no set); −1 for a target."""
+    decoy = t.column("is_decoy").to_numpy(zero_copy_only=False).astype(bool)
+    sets = pc.fill_null(t.column("decoy_set"), 0).to_numpy().astype(np.int64)
+    return np.where(decoy, sets, -1)
+
+
+def _check_decoy_sets(*tables: pa.Table, what: str) -> None:
+    """One decoy set competes with the targets (C21; ``library.decoys``: the
+    extra sets are entrapment, and which compete is the FDR's choice): rows
+    of decoys of two sets are refused, never ranked together."""
+    seen = np.unique(np.concatenate([_decoy_sets(t) for t in tables]))
+    seen = seen[seen >= 0]
+    if seen.size > 1:
+        raise ValueError(f"{what} holds decoys of sets {seen.tolist()}: one decoy set competes with the targets; "
+                         f"compete each set apart (compete_ladder(decoy_set=))")  # fmt: skip
+
+
+def _check_ranked(t: pa.Table, what: str) -> None:
+    """C20: a candidate with no channel in range has no score to rank."""
+    if t.num_rows and pc.min(t.column("n_in_range")).as_py() < 1:
+        raise ValueError(f"{what} ranks a candidate with no channel in range: its E of 0 is no evidence (count it "
+                         f"in n_uninformative)")  # fmt: skip
+
+
+def _ranked(t: pa.Table) -> pa.Table:
+    """The rows with a channel in range (C20)."""
+    return t.filter(pc.greater_equal(t.column("n_in_range"), 1))
 
 
 # ── order and selection ───────────────────────────────────────────────
@@ -271,12 +479,20 @@ def _select(t: pa.Table, k: int) -> dict[str, np.ndarray]:
 
 
 def _keep(t: pa.Table, k: int) -> pa.Table:
-    """What a partition keeps of its rows (module docstring), in row order."""
+    """What a partition keeps of its rows (module docstring), in row order,
+    each marked with the K it was kept at (C22). Rows already kept at a
+    smaller K cannot be kept at a larger one."""
     if t.num_rows == 0:
         return t
+    kept_at = t.column("k")
+    if kept_at.null_count < t.num_rows and pc.min(kept_at).as_py() < k:
+        raise ValueError(f"rows kept at K={pc.min(kept_at).as_py()} cannot be kept at k={k}: their partitions "
+                         f"dropped what ranks below K")  # fmt: skip
     s = _select(t, k)
     keep = s["top"] | (s["fam_best"] & (s["family_rank"] >= 0) & (s["family_rank"] < 2)) | s["decoy_best"]
-    return t.filter(pa.array(keep))
+    out = t.filter(pa.array(keep))
+    i = out.schema.get_field_index("k")
+    return out.set_column(i, out.schema.field(i), pa.array(np.full(out.num_rows, k, np.int32), pa.int32()))
 
 
 def _keep_localization(t: pa.Table) -> pa.Table:
@@ -313,6 +529,7 @@ def _partial_rows(ev: pa.Table, plan, local: np.ndarray, families: FamilyIndex) 
         "precursor_mz": pa.array(np.asarray(plan.precursor_mz, np.float64)[local]),
         "identity_family": pa.array(ident.astype(np.int64)),
         "localization_family": pa.array(loc.astype(np.int64)),
+        "k": pa.nulls(ev.num_rows, pa.int32()),
     }  # fmt: skip
     out = pa.table({f.name: col[f.name] for f in LADDER_PARTIAL_TABLE}, schema=LADDER_PARTIAL_TABLE)
     _check_finite(out, "competition")
@@ -320,14 +537,24 @@ def _partial_rows(ev: pa.Table, plan, local: np.ndarray, families: FamilyIndex) 
 
 
 def _counts(t: pa.Table) -> pa.Table:
+    """Per (acquisition, scan): the ranked candidates and decoys, and the
+    eligible with no channel in range (C20), of every row scored."""
     if t.num_rows == 0:
         return LADDER_SCAN_COUNT_TABLE.empty_table()
-    g = t.group_by(["acquisition_id", "scan"]).aggregate([("evidence", "count"), ("is_decoy", "sum")])
+    ranked = pc.greater_equal(t.column("n_in_range"), 1)
+    x = pa.table({
+        "acquisition_id": t.column("acquisition_id"), "scan": t.column("scan"),
+        "c": pc.cast(ranked, pa.int64()),
+        "d": pc.cast(pc.and_(ranked, t.column("is_decoy")), pa.int64()),
+        "u": pc.cast(pc.invert(ranked), pa.int64()),
+    })  # fmt: skip
+    g = x.group_by(["acquisition_id", "scan"]).aggregate([("c", "sum"), ("d", "sum"), ("u", "sum")])
     return pa.table({
         "acquisition_id": g.column("acquisition_id"),
         "scan": g.column("scan"),
-        "n_candidates": pc.cast(g.column("evidence_count"), pa.int64()),
-        "n_decoys": pc.cast(pc.fill_null(g.column("is_decoy_sum"), 0), pa.int64()),
+        "n_candidates": g.column("c_sum"),
+        "n_decoys": g.column("d_sum"),
+        "n_uninformative": g.column("u_sum"),
     }, schema=LADDER_SCAN_COUNT_TABLE)  # fmt: skip
 
 
@@ -335,28 +562,55 @@ def _sum_counts(t: pa.Table) -> pa.Table:
     """Counts summed per (acquisition, scan)."""
     if t.num_rows == 0:
         return LADDER_SCAN_COUNT_TABLE.empty_table()
-    g = t.group_by(["acquisition_id", "scan"]).aggregate([("n_candidates", "sum"), ("n_decoys", "sum")])
+    names = ("n_candidates", "n_decoys", "n_uninformative")
+    g = t.group_by(["acquisition_id", "scan"]).aggregate([(n, "sum") for n in names])
     return pa.table({
         "acquisition_id": g.column("acquisition_id"),
         "scan": g.column("scan"),
-        "n_candidates": pc.cast(g.column("n_candidates_sum"), pa.int64()),
-        "n_decoys": pc.cast(g.column("n_decoys_sum"), pa.int64()),
+        **{n: pc.cast(g.column(f"{n}_sum"), pa.int64()) for n in names},
     }, schema=LADDER_SCAN_COUNT_TABLE)  # fmt: skip
 
 
 def _scored_queries(t: pa.Table) -> pa.Table:
+    """Each query scored and at how many scans (C22), of every row scored."""
     if t.num_rows == 0:
         return LADDER_SCORED_QUERY_TABLE.empty_table()
-    g = t.group_by(["acquisition_id", "query"]).aggregate([])
-    return pa.table({"acquisition_id": g.column("acquisition_id"), "query": g.column("query")},
+    g = t.group_by(["acquisition_id", "query"]).aggregate([("scan", "count")])
+    return pa.table({"acquisition_id": g.column("acquisition_id"), "query": g.column("query"),
+                     "n_scans": pc.cast(g.column("scan_count"), pa.int64())},
                     schema=LADDER_SCORED_QUERY_TABLE)  # fmt: skip
+
+
+def _check_reducer(reducer, pass_, role) -> None:
+    """What both competition reducers check of themselves (C25): parameters
+    of this code's feature set (as the scorer's reducers), a checked family
+    index, an acquisition id, a pass and role as the scorer checks them (one
+    implementation, ``scorer._check_role``); then their own copy of the
+    parameters and its key (D36)."""
+    if reducer.context.parameters is None:
+        raise ValueError("competition scores with parameters")
+    check_feature_set(reducer.context.parameters)
+    if not isinstance(reducer.families, FamilyIndex):
+        raise TypeError(f"families must be a FamilyIndex; got {type(reducer.families).__name__}")
+    object.__setattr__(reducer, "acquisition_id", _check_acquisition(reducer.acquisition_id))
+    pass_, role = _check_role(pass_, role)
+    object.__setattr__(reducer, "pass_", pass_)
+    object.__setattr__(reducer, "max_queries", _check_max_queries(reducer.max_queries))
+    # The reducer's own copy of the parameters and its key, checked again
+    # before every batch, as LadderScorer does (Codex's second re-review of
+    # PR A, B; D36).
+    snapshot = reducer.context.parameters.snapshot()
+    object.__setattr__(reducer, "context", replace(reducer.context, parameters=snapshot))
+    object.__setattr__(reducer, "_key", snapshot.key())
+    if reducer.context.g == "purity" and reducer.totals is None:
+        raise ValueError("these parameters' g is the purity's: give the run's window totals (totals=...)")
 
 
 @dataclass(frozen=True)
 class LadderCompetitor:
     """Pass 1 as a sweep reducer (module docstring). ``k`` is the number of
     candidates kept per scan; ``totals`` as for ``LadderScorer``;
-    ``pass_`` / ``role`` the search's (M9)."""
+    ``pass_`` / ``role`` the search's (M9; ``localization`` is pass 2's)."""
 
     context: LadderContext
     families: FamilyIndex
@@ -381,18 +635,11 @@ class LadderCompetitor:
         return self.totals is not None or self.context.needs_run
 
     def __post_init__(self) -> None:
-        if self.context.parameters is None:
-            raise ValueError("competition scores with parameters")
-        object.__setattr__(self, "max_queries", _check_max_queries(self.max_queries))
+        _check_reducer(self, self.pass_, self.role)
+        if self.role == _LOCALIZATION:
+            raise ValueError("role 'localization' is pass 2's (LadderLocalizer): a search's candidates have a role "
+                             "of their own")  # fmt: skip
         object.__setattr__(self, "k", _check_k(self.k))
-        # The reducer's own copy of the parameters and its key, checked again
-        # before every batch, as LadderScorer does (Codex's second re-review
-        # of PR A, B; D36).
-        snapshot = self.context.parameters.snapshot()
-        object.__setattr__(self, "context", replace(self.context, parameters=snapshot))
-        object.__setattr__(self, "_key", snapshot.key())
-        if self.context.g == "purity" and self.totals is None:
-            raise ValueError("these parameters' g is the purity's: give the run's window totals (totals=...)")
 
     @property
     def outputs(self) -> dict[str, pa.Schema]:
@@ -405,13 +652,14 @@ class LadderCompetitor:
         kept, counts, queries = [], [], []
         # Each chunk on a batch of its own, as LadderScorer scores (Codex's
         # review of PR A, M9), its populations checked where rows are made,
-        # and kept as it is made (keeping is associative).
+        # and kept as it is made (keeping is associative). Every row scored
+        # is counted; only those with a channel in range are ranked (C20).
         for sub in _chunks(batch, self.max_queries):
             check_population(sub.plan, sub.queries)
             lc = ladder_cells(sub, self.context, co_isolation=_co_isolation(sub, self.totals))
             ev = _evidence_rows(sub, lc, self.context, self.acquisition_id, self.pass_, self.role, self._key)
             rows = _partial_rows(ev, sub.plan, lc.query, self.families)
-            kept.append(_keep(rows, self.k))
+            kept.append(_keep(_ranked(rows), self.k))
             counts.append(_counts(rows))
             queries.append(_scored_queries(rows))
         if not kept:
@@ -426,7 +674,7 @@ class LadderCompetitor:
 # ── the merge ─────────────────────────────────────────────────────────
 
 
-_NP = {pa.int64(): np.int64, pa.int8(): np.int8, pa.float64(): np.float64}
+_NP = {pa.int64(): np.int64, pa.int8(): np.int8, pa.int16(): np.int16, pa.float64(): np.float64}
 
 
 def _opt(values, typ: pa.DataType, mask: np.ndarray) -> pa.Array:
@@ -441,24 +689,21 @@ def _neutral(mz: np.ndarray, z: np.ndarray) -> np.ndarray:
         return np.where(z > 0, (mz - PROTON_MASS) * z, np.nan)
 
 
-def _check_disjoint(queries) -> None:
-    """The partitions' scored queries (``ladder_scored_queries`` of every
-    partition) name no query twice: what makes the counts additive (M3)."""
-    q = queries.column("query") if isinstance(queries, pa.Table) else queries
-    if isinstance(q, pa.ChunkedArray):
-        q = q.combine_chunks()
-    if isinstance(q, pa.Array):
-        q = q.to_numpy(zero_copy_only=False)
-    q = np.asarray(q, np.int64)
-    if np.unique(q).size != q.size:
-        raise ValueError("a query was scored in two partitions: the counts would count it twice (partials of two "
-                         "sweeps mixed, or overlapping partitions)")  # fmt: skip
+@dataclass(frozen=True)
+class _Scored:
+    """What the partitions' ``ladder_scored_queries`` say (M3, C22): which
+    queries were scored, at how many (query, scan) pairs in all, and in
+    which acquisitions."""
+
+    contains: Callable[[np.ndarray], np.ndarray]
+    n_scans: int
+    acquisitions: frozenset
 
 
 def _check_counts(t: pa.Table, counts: pa.Table, acquisition: int) -> pa.Table:
     """``counts`` summed per scan, checked against the partials (M4): one
-    acquisition, every partial scan counted, no count without partials, no
-    scan with more kept rows or decoys than it counted."""
+    acquisition, every partial scan counted, no ranked count without
+    partials, no scan with more kept rows or decoys than it counted."""
     if counts.num_rows:
         acq = np.unique(counts.column("acquisition_id").to_numpy())
         if acq.size != 1 or int(acq[0]) != acquisition:
@@ -470,6 +715,7 @@ def _check_counts(t: pa.Table, counts: pa.Table, acquisition: int) -> pa.Table:
     cs = cs[co]
     n_cand = cnt.column("n_candidates").to_numpy()[co]
     n_dec = cnt.column("n_decoys").to_numpy()[co]
+    n_unin = cnt.column("n_uninformative").to_numpy()[co]
     scan = t.column("scan").to_numpy()
     us, n_rows = np.unique(scan, return_counts=True)
     at = np.searchsorted(cs, us)
@@ -478,14 +724,17 @@ def _check_counts(t: pa.Table, counts: pa.Table, acquisition: int) -> pa.Table:
     if not ok.all():
         raise ValueError(f"scan {int(us[~ok][0])} has partial rows and no count: give the same sweep's "
                          f"ladder_scan_counts")  # fmt: skip
-    extra = np.setdiff1d(cs, us)
-    if extra.size:
-        raise ValueError(f"scan {int(extra[0])} is counted and has no partial rows: counts of another sweep?")
+    # A scan whose every candidate had no channel in range is counted and
+    # has no partial rows (C20); one with ranked candidates must have some.
+    extra = ~_isin_sorted(cs, us) & (n_cand > 0)
+    if extra.any():
+        raise ValueError(f"scan {int(cs[extra][0])} is counted and has no partial rows: counts of another sweep?")
     decoy = t.column("is_decoy").to_numpy(zero_copy_only=False).astype(bool)
     n_dec_rows = np.bincount(np.searchsorted(us, scan[decoy]), minlength=us.size)
     if (n_rows > n_cand[at]).any() or (n_dec_rows > n_dec[at]).any() or (n_dec > n_cand).any():
         raise ValueError("counts below what the partials hold: counts of another sweep?")
-    return pa.table({"scan": pa.array(cs), "n_candidates": pa.array(n_cand), "n_decoys": pa.array(n_dec)})
+    return pa.table({"scan": pa.array(cs), "n_candidates": pa.array(n_cand), "n_decoys": pa.array(n_dec),
+                     "n_uninformative": pa.array(n_unin)})  # fmt: skip
 
 
 _REGIME_COLUMNS = ("parameters", "fold", "feature_version")
@@ -507,36 +756,83 @@ def _regime(t: pa.Table, what: str) -> tuple | None:
     return tuple(seen.column(c)[0].as_py() for c in _REGIME_COLUMNS)
 
 
-def merge_partials(partials: pa.Table, counts: pa.Table, queries, *, k: int = 20) -> pa.Table:
+def _check_scored(counts: pa.Table, scored: _Scored) -> None:
+    """The scored queries account for every (query, scan) pair the counts
+    count (C22): a query left out of them, or named in a table deduplicated
+    after two partitions both scored it, no longer sums."""
+    counted = sum(int(pc.sum(counts.column(n)).as_py() or 0) for n in ("n_candidates", "n_uninformative"))
+    if counted != scored.n_scans:
+        raise ValueError(f"the scored queries account for {scored.n_scans} (query, scan) pairs and the counts for "
+                         f"{counted}: a query scored in two partitions, or queries left out of "
+                         f"ladder_scored_queries")  # fmt: skip
+
+
+def merge_partials(partials: pa.Table, counts: pa.Table, queries: pa.Table, *, k: int = 20) -> pa.Table:
     """:data:`LADDER_CANDIDATE_TABLE` from pass 1's partitions (module
     docstring): their ``ladder_partials``, ``ladder_scan_counts`` and
-    ``ladder_scored_queries`` (a table, or the queries), with localization
-    fields null and reason ``not scored``. The partitions must be disjoint,
-    and ``queries`` is what proves it (M3)."""
+    ``ladder_scored_queries``, with localization fields null and reason
+    ``not scored``. The partitions must be disjoint, and ``queries`` is what
+    proves it (M3): a query named twice is refused, and so is a table that
+    leaves a query out (its pairs no longer sum to the counts', C22), names
+    another acquisition, or lacks a query a partial row names. ``k`` may
+    not exceed the K the partitions kept (C22)."""
     k = _check_k(k)
-    _check_disjoint(queries)
-    return _merge(partials, counts, k)
+    q = _conform(queries, LADDER_SCORED_QUERY_TABLE, "the scored queries")
+    qq = q.column("query").to_numpy()
+    if np.unique(qq).size != qq.size:
+        raise ValueError("a query was scored in two partitions: the counts would count it twice (partials of two "
+                         "sweeps mixed, or overlapping partitions)")  # fmt: skip
+    sq = np.sort(qq)
+    scored = _Scored(lambda x: _isin_sorted(np.asarray(x, np.int64), sq),
+                     int(pc.sum(q.column("n_scans")).as_py() or 0),
+                     frozenset(pc.unique(q.column("acquisition_id")).to_pylist()))  # fmt: skip
+    return _merge(partials, counts, k, scored)
 
 
-def _merge(partials: pa.Table, counts: pa.Table, k: int) -> pa.Table:
+def _merge(partials: pa.Table, counts: pa.Table, k: int, scored: _Scored) -> pa.Table:
+    partials = _conform(partials, LADDER_PARTIAL_TABLE, "the merge's partials")
+    counts = _conform(counts, LADDER_SCAN_COUNT_TABLE, "the merge's counts")
     if partials.num_rows == 0:
         if counts.num_rows and pc.sum(counts.column("n_candidates")).as_py():
             raise ValueError("counts without partial rows: give the same sweep's ladder_partials")
+        _check_scored(counts, scored)
         return LADDER_CANDIDATE_TABLE.empty_table()
     t = partials.combine_chunks()
     _check_finite(t, "the merge")
+    _check_ranked(t, "the merge")
+    if _LOCALIZATION in pc.unique(t.column("role")).to_pylist():
+        raise ValueError("the merge's partials hold pass 2's rows (role 'localization'): they are localize's")
     _regime(t, "the merge's partials")
+    _check_decoy_sets(t, what="the merge's partials")
     acq = np.unique(t.column("acquisition_id").to_numpy())
     if acq.size > 1:
         raise ValueError("partials of several acquisitions: merge one acquisition at a time")
+    if scored.acquisitions - {int(acq[0])}:
+        raise ValueError(f"scored queries of acquisition(s) {sorted(scored.acquisitions - {int(acq[0])})} for "
+                         f"partials of acquisition {int(acq[0])}: give the same sweep's ladder_scored_queries")  # fmt: skip
+    if not scored.contains(t.column("query").to_numpy()).all():
+        raise ValueError("a partial row's query is not among the scored queries: give the same sweep's "
+                         "ladder_scored_queries")  # fmt: skip
+    kept_at = t.column("k")
+    if kept_at.null_count:
+        raise ValueError("partial rows no partition kept (k null): keep them at K (pass 1's) before merging")
+    lo, hi = pc.min(kept_at).as_py(), pc.max(kept_at).as_py()
+    if lo != hi:
+        raise ValueError(f"partials kept at K from {lo} to {hi}: merge partitions kept at one K")
+    if k > lo:
+        raise ValueError(f"partials kept at K={lo} cannot be merged at k={k}: their partitions dropped what ranks "
+                         f"below K")  # fmt: skip
     dup = t.group_by(["scan", "query"]).aggregate([("evidence", "count")])
     if pc.max(dup.column("evidence_count")).as_py() > 1:
         raise ValueError("a (scan, query) pair is in two partitions: partials of two sweeps mixed?")
     cnt = _check_counts(t, counts, int(acq[0]))
+    _check_scored(counts, scored)
     s = _select(t, k)
     scan = t.column("scan").to_numpy()
     ev = t.column("evidence").to_numpy()
     fam = t.column("identity_family").to_numpy()
+    is_decoy = t.column("is_decoy").to_numpy(zero_copy_only=False).astype(bool)
+    dset = _decoy_sets(t)
     # The two best families per scan: their best rows.
     first = np.flatnonzero(s["fam_best"] & (s["family_rank"] == 0))
     second = np.flatnonzero(s["fam_best"] & (s["family_rank"] == 1))
@@ -563,19 +859,20 @@ def _merge(partials: pa.Table, counts: pa.Table, k: int) -> pa.Table:
 
     cs = cnt.column("scan").to_numpy()
     at = np.searchsorted(cs, scan[top])
-    n_cand = cnt.column("n_candidates").to_numpy()[at]
-    n_dec = cnt.column("n_decoys").to_numpy()[at]
     rows = t.take(pa.array(top))
     db_i = dbest[si]
     db_has = db_i >= 0
+    dbi = np.maximum(db_i, 0)
     prec = pc.fill_null(t.column("precursor_id"), 0).to_numpy()
     prec_null = t.column("precursor_id").is_null().to_numpy(zero_copy_only=False)
     dm = mass[ci] - mass[top]
     col = {f.name: rows.column(f.name) for f in LADDER_PARTIAL_TABLE}
     col.update({
+        "k": pa.array(np.full(top.size, k, np.int32), pa.int32()),
         "rank": pa.array((s["rank"][top] + 1).astype(np.int32)),
-        "n_candidates": pa.array(n_cand.astype(np.int64)),
-        "n_decoys": pa.array(n_dec.astype(np.int64)),
+        "n_candidates": pa.array(cnt.column("n_candidates").to_numpy()[at].astype(np.int64)),
+        "n_decoys": pa.array(cnt.column("n_decoys").to_numpy()[at].astype(np.int64)),
+        "n_uninformative": pa.array(cnt.column("n_uninformative").to_numpy()[at].astype(np.int64)),
         "identity_margin": _opt(ev[top] - ev[ci], pa.float64(), has),
         "identity_competitor_query": _opt(t.column("query").to_numpy()[ci], pa.int64(), has),
         "identity_competitor_target_id": _opt(t.column("target_id").to_numpy()[ci], pa.int64(), has),
@@ -583,12 +880,13 @@ def _merge(partials: pa.Table, counts: pa.Table, k: int) -> pa.Table:
         "identity_competitor_evidence": _opt(ev[ci], pa.float64(), has),
         "identity_competitor_charge": _opt(z[ci], pa.int8(), has & (z[ci] > 0)),
         "identity_competitor_delta_mass": _opt(dm, pa.float64(), has & np.isfinite(dm)),
-        "identity_competitor_is_decoy": pa.array(t.column("is_decoy").to_numpy(zero_copy_only=False)[ci],
-                                                 mask=~has),
+        "identity_competitor_is_decoy": pa.array(is_decoy[ci], mask=~has),
+        "identity_competitor_decoy_set": _opt(dset[ci], pa.int16(), has & is_decoy[ci]),
         "identity_reason": pa.array(np.where(has, None, "none eligible").tolist(), pa.string()),
         "localization_reason": pa.array(["not scored"] * top.size, pa.string()),
-        "best_decoy_target_id": _opt(t.column("target_id").to_numpy()[np.maximum(db_i, 0)], pa.int64(), db_has),
-        "best_decoy_evidence": _opt(ev[np.maximum(db_i, 0)], pa.float64(), db_has),
+        "best_decoy_target_id": _opt(t.column("target_id").to_numpy()[dbi], pa.int64(), db_has),
+        "best_decoy_evidence": _opt(ev[dbi], pa.float64(), db_has),
+        "best_decoy_set": _opt(dset[dbi], pa.int16(), db_has),
     })  # fmt: skip
     for n, typ in (("query", pa.int64()), ("target_id", pa.int64()), ("precursor_id", pa.int64()),
                    ("evidence", pa.float64()), ("charge", pa.int8()), ("delta_mass", pa.float64())):  # fmt: skip
@@ -629,6 +927,10 @@ class _Running:
         return self.kept
 
 
+def _cast(table, schema: pa.Schema) -> pa.Table:
+    return pa.table({c.name: table.column(c.name).cast(c.type) for c in schema}, schema=schema)
+
+
 def _stream(result, name: str) -> Iterator[pa.Table]:
     """A sweep output's tables, part by part on disk (record batches of
     each), without filling the result's whole-table cache (H2)."""
@@ -640,29 +942,51 @@ def _stream(result, name: str) -> Iterator[pa.Table]:
         return
     for f in result.parts.get(name, []):
         for batch in pq.ParquetFile(f).iter_batches():
-            yield pa.table({c.name: batch.column(c.name).cast(c.type) for c in schema}, schema=schema)
+            yield _cast(batch, schema)
 
 
 def _merge_result(first, k: int, n_queries: int) -> pa.Table:
     """Pass 1's outputs merged as a stream (H2): partials kept and counts
     summed as they come, and the scored queries checked disjoint against a
-    bitmap of the plan's queries (M3)."""
+    bitmap of the plan's queries (M3), their pairs summed (C22)."""
     seen = np.zeros(int(n_queries), bool)
+    n_scans, acquisitions = 0, set()
     for t in _stream(first, "ladder_scored_queries"):
         q = t.column("query").to_numpy()
+        if q.size and (q.min() < 0 or q.max() >= seen.size):
+            raise ValueError("a scored query outside the plan: outputs of another sweep?")
         if np.unique(q).size != q.size or seen[q].any():
             raise ValueError("a query was scored in two partitions: the counts would count it twice")
         seen[q] = True
+        n_scans += int(pc.sum(t.column("n_scans")).as_py() or 0)
+        acquisitions.update(pc.unique(t.column("acquisition_id")).to_pylist())
+
+    def contains(x: np.ndarray) -> np.ndarray:
+        x = np.asarray(x, np.int64)
+        ok = (x >= 0) & (x < seen.size)
+        ok[ok] = seen[x[ok]]
+        return ok
+
     partials = _Running(lambda t: _keep(t, k), LADDER_PARTIAL_TABLE.empty_table())
     for t in _stream(first, "ladder_partials"):
         partials.add(t)
     counts = _Running(_sum_counts, LADDER_SCAN_COUNT_TABLE.empty_table())
     for t in _stream(first, "ladder_scan_counts"):
         counts.add(t)
-    return _merge(partials.result(), counts.result(), k)
+    return _merge(partials.result(), counts.result(), k, _Scored(contains, n_scans, frozenset(acquisitions)))
 
 
 # ── pass 2 ────────────────────────────────────────────────────────────
+
+
+def _requests(a, b, what: str) -> np.ndarray:
+    """Pass 2's requests as unique pairs: integer arrays of one length (C24:
+    a short array was broadcast, a float truncated)."""
+    a = _integers(a, f"{what}'s first array")
+    b = _integers(b, f"{what}'s second array")
+    if a.size != b.size:
+        raise ValueError(f"{what}: arrays of {a.size} and {b.size} entries; one per request")
+    return np.unique(_pairs(a, b))
 
 
 @dataclass(frozen=True)
@@ -689,7 +1013,7 @@ class LadderLocalizer:
     schema: ClassVar[pa.Schema] = LADDER_PARTIAL_TABLE
     gated: ClassVar[bool] = False
     zero_fills: ClassVar[bool] = True
-    role: ClassVar[str] = "localization"
+    role: ClassVar[str] = _LOCALIZATION
 
     @property
     def joins_by_run(self) -> bool:
@@ -700,19 +1024,9 @@ class LadderLocalizer:
         return self.totals is not None or self.context.needs_run
 
     def __post_init__(self) -> None:
-        if self.context.parameters is None:
-            raise ValueError("competition scores with parameters")
-        object.__setattr__(self, "max_queries", _check_max_queries(self.max_queries))
-        # The reducer's own copy of the parameters and its key, checked again
-        # before every batch, as LadderScorer does (Codex's second re-review
-        # of PR A, B; D36).
-        snapshot = self.context.parameters.snapshot()
-        object.__setattr__(self, "context", replace(self.context, parameters=snapshot))
-        object.__setattr__(self, "_key", snapshot.key())
-        if self.context.g == "purity" and self.totals is None:
-            raise ValueError("these parameters' g is the purity's: give the run's window totals (totals=...)")
-        object.__setattr__(self, "_groups", np.unique(_pairs(self.group_scan, self.group_family)))
-        object.__setattr__(self, "_leaders", np.unique(_pairs(self.leader_scan, self.leader_target)))
+        _check_reducer(self, self.pass_, self.role)
+        object.__setattr__(self, "_groups", _requests(self.group_scan, self.group_family, "the requested groups"))
+        object.__setattr__(self, "_leaders", _requests(self.leader_scan, self.leader_target, "the leaders"))
 
     @property
     def outputs(self) -> dict[str, pa.Schema]:
@@ -726,7 +1040,7 @@ class LadderLocalizer:
             check_population(sub.plan, sub.queries)
             lc = ladder_cells(sub, self.context, co_isolation=_co_isolation(sub, self.totals))
             ev = _evidence_rows(sub, lc, self.context, self.acquisition_id, self.pass_, self.role, self._key)
-            part = _partial_rows(ev, sub.plan, lc.query, self.families)
+            part = _ranked(_partial_rows(ev, sub.plan, lc.query, self.families))
             want = _isin_sorted(_pairs(part.column("scan").to_numpy(), part.column("identity_family").to_numpy()),
                                 self._groups)  # fmt: skip
             rows.append(_keep_localization(part.filter(pa.array(want))))
@@ -740,21 +1054,73 @@ class LadderLocalizer:
                 "ladder_leader_ions": pa.concat_tables(ions) if ions else LADDER_ION_TABLE.empty_table()}  # fmt: skip
 
 
+def _own_rows(second: pa.Table, scan: np.ndarray, key: np.ndarray, by: str) -> tuple[np.ndarray, np.ndarray]:
+    """Each candidate's own row in ``second`` by (scan, ``by``): whether
+    there is one, and its index. ``second`` holds each pair once."""
+    k2 = _pairs(second.column("scan").to_numpy(), second.column(by).to_numpy())
+    o = np.argsort(k2, kind="stable")
+    if k2.size and (k2[o][1:] == k2[o][:-1]).any():
+        raise ValueError(f"pass 2 holds a (scan, {by}) twice: rows of two sweeps mixed?")
+    kc = _pairs(scan, key)
+    own = _isin_sorted(kc, k2[o])
+    idx = np.zeros(kc.size, np.int64)
+    idx[own] = o[np.searchsorted(k2[o], kc[own])]
+    return own, idx
+
+
 def localize(candidates: pa.Table, second: pa.Table) -> pa.Table:
     """Localization margins for ``candidates`` (from :func:`merge_partials`)
-    from ``second``, pass 2's rows (``LADDER_PARTIAL_TABLE``: every member
-    of the candidates' identity families scored at their scans, or what
-    :class:`LadderLocalizer` kept of them). Refuses a candidate pass 2 did
-    not score (L2): its (scan, identity family) missing, a better E in pass
-    1 than any of the group's, or its own row with another E."""
+    from ``second``, pass 2's rows (``LADDER_PARTIAL_TABLE``, role
+    ``localization``: every member of the candidates' identity families
+    scored at their scans, or what :class:`LadderLocalizer` kept of them).
+    Refuses a pass 2 of another acquisition, pass, regime or decoy set
+    (C23), and a candidate pass 2 did not score (L2): its (scan, identity
+    family) missing, a better E in pass 1 than any of the group's, or its
+    own row with another E, query, m/z or family (C23: the candidate had
+    become its own localization competitor)."""
+    candidates = _conform(candidates, LADDER_CANDIDATE_TABLE, "the candidates")
     if candidates.num_rows == 0:
         return candidates
-    second = second.combine_chunks()
+    second = _conform(second, LADDER_PARTIAL_TABLE, "pass 2").combine_chunks()
+    _check_finite(candidates, "the candidates")
     _check_finite(second, "pass 2")
+    _check_ranked(candidates, "the candidates")
+    _check_ranked(second, "pass 2")
+    acq = _one(candidates, "acquisition_id", "the candidates")
+    pass_ = _one(candidates, "pass", "the candidates")
+    if _one(candidates, "role", "the candidates") == _LOCALIZATION:
+        raise ValueError("the candidates are pass 2's rows (role 'localization'): localize pass 1's candidates")
+    if second.num_rows:
+        if (other := _one(second, "acquisition_id", "pass 2")) != acq:
+            raise ValueError(f"pass 2 of acquisition {other} for candidates of acquisition {acq}")
+        if (other := _one(second, "pass", "pass 2")) != pass_:
+            raise ValueError(f"pass 2 of pass {other} for candidates of pass {pass_}")
+        if (other := _one(second, "role", "pass 2")) != _LOCALIZATION:
+            raise ValueError(f"pass 2's rows have role {other!r}, not 'localization': pass 1's partials are not "
+                             f"pass 2's sufficient statistic (a partition dropped positional isomers)")  # fmt: skip
+    _check_decoy_sets(candidates, second, what="the candidates and pass 2")
     first, other = _regime(candidates, "the candidates"), _regime(second, "pass 2")
     if other is not None and other != first:
         raise ValueError(f"pass 2 was scored in another regime than pass 1's candidates ({other} against {first}): "
                          "localize with the same parameters, fold and feature version")  # fmt: skip
+    cs = candidates.column("scan").to_numpy()
+    ci = candidates.column("identity_family").to_numpy()
+    cl = candidates.column("localization_family").to_numpy()
+    ctid = candidates.column("target_id").to_numpy()
+    cq = candidates.column("query").to_numpy()
+    cmz = candidates.column("precursor_mz").to_numpy()
+    ev = candidates.column("evidence").to_numpy()
+    # Where pass 2 scored a candidate's own pair it is the candidate's: one
+    # query, target, E, m/z and pair of families (C23).
+    own, at = _own_rows(second, cs, ctid, "target_id")
+    for name, want in (("query", cq), ("evidence", ev), ("precursor_mz", cmz), ("localization_family", cl),
+                       ("identity_family", ci)):  # fmt: skip
+        if (second.column(name).to_numpy()[at[own]] != want[own]).any():
+            raise ValueError(f"a candidate's own row in pass 2 has another {name} than in pass 1: the passes "
+                             f"disagree")  # fmt: skip
+    own_q, at_q = _own_rows(second, cs, cq, "query")
+    if (second.column("target_id").to_numpy()[at_q[own_q]] != ctid[own_q]).any():
+        raise ValueError("a candidate's query names another target in pass 2: the passes disagree")
     kept = _keep_localization(second)
     scan2 = kept.column("scan").to_numpy()
     ident2 = kept.column("identity_family").to_numpy()
@@ -774,11 +1140,6 @@ def localize(candidates: pa.Table, second: pa.Table) -> pa.Table:
     has2[has2] = ~start[nxt[has2]]
     g_second = np.where(has2, o[np.minimum(nxt, max(o.size - 1, 0))], -1)
 
-    cs = candidates.column("scan").to_numpy()
-    ci = candidates.column("identity_family").to_numpy()
-    cl = candidates.column("localization_family").to_numpy()
-    ctid = candidates.column("target_id").to_numpy()
-    ev = candidates.column("evidence").to_numpy()
     ck = _pairs(cs, ci)
     found = _isin_sorted(ck, gkeys)
     if not found.all():
@@ -789,13 +1150,6 @@ def localize(candidates: pa.Table, second: pa.Table) -> pa.Table:
     g1 = g_first[g]
     if (ev2[g1] < ev).any():
         raise ValueError("a candidate's family scored below the candidate in pass 2: the passes disagree")
-    # Where pass 2 kept the candidate's own row, its E is pass 1's.
-    k2 = _pairs(scan2, tid2)
-    ko = np.argsort(k2, kind="stable")
-    kc = _pairs(cs, ctid)
-    own = _isin_sorted(kc, k2[ko])
-    if own.any() and (ev2[ko[np.searchsorted(k2[ko], kc[own])]] != ev[own]).any():
-        raise ValueError("a candidate's E in pass 2 is not its E in pass 1: the passes disagree")
     g2 = g_second[g]
     comp = np.where(loc2[g1] != cl, g1, g2)
     has = comp >= 0
@@ -806,7 +1160,7 @@ def localize(candidates: pa.Table, second: pa.Table) -> pa.Table:
     z2 = pc.fill_null(kept.column("precursor_charge"), 0).to_numpy().astype(np.int64)
     mz2 = kept.column("precursor_mz").to_numpy()
     zc = pc.fill_null(candidates.column("precursor_charge"), 0).to_numpy().astype(np.int64)
-    dm = _neutral(mz2[c], z2[c]) - _neutral(candidates.column("precursor_mz").to_numpy(), zc)
+    dm = _neutral(mz2[c], z2[c]) - _neutral(cmz, zc)
     out = {name: candidates.column(name) for name in candidates.column_names}
     out.update({
         "localization_margin": _opt(ev - ev2[c], pa.float64(), has),
@@ -821,7 +1175,117 @@ def localize(candidates: pa.Table, second: pa.Table) -> pa.Table:
     return pa.table({f.name: out[f.name] for f in LADDER_CANDIDATE_TABLE}, schema=LADDER_CANDIDATE_TABLE)
 
 
+# ── the leaders' ions, in their canonical order ───────────────────────
+
+_ION_ORDER = [("scan", "ascending"), ("query", "ascending"), ("channel", "ascending")]
+_ION_KEY = np.dtype([("scan", "<i8"), ("query", "<i8"), ("channel", "<i8")])
+#: Rows held across the sorted runs while merging them (C26), and the
+#: least a run's batch holds.
+_ION_MERGE_ROWS = 1 << 18
+_ION_MIN_BATCH = 256
+
+
+def _ion_key(t: pa.Table) -> np.ndarray:
+    out = np.empty(t.num_rows, _ION_KEY)
+    for name in _ION_KEY.names:
+        out[name] = t.column(name).to_numpy()
+    return out
+
+
+def _sorted_runs(files, directory: Path, batch_rows: int) -> list[Path]:
+    """Each part sorted by (scan, query, channel) on its own and written to
+    ``directory`` as an Arrow file of ``batch_rows``-row batches: one part
+    held at a time (a reduce call's output), never the whole output."""
+    import pyarrow.parquet as pq
+
+    runs = []
+    for i, f in enumerate(files):
+        t = _cast(pq.read_table(f), LADDER_ION_TABLE)
+        if t.num_rows == 0:
+            continue
+        t = t.sort_by(_ION_ORDER)
+        path = directory / f"run-{i:05d}.arrow"
+        with pa.OSFile(str(path), "wb") as sink, pa.ipc.new_file(sink, LADDER_ION_TABLE) as writer:
+            for b in t.to_batches(max_chunksize=batch_rows):
+                writer.write_batch(b)
+        runs.append(path)
+        del t
+    return runs
+
+
+def _merge_runs(runs: list[Path]) -> Iterator[pa.Table]:
+    """The sorted runs merged into one sorted stream (a k-way merge, C26):
+    each run's next batch held, and at each step every held row up to the
+    least of the runs' last held keys given, sorted. What is held is a batch
+    per run."""
+    files = [pa.OSFile(str(p), "rb") for p in runs]
+    try:
+        readers = [pa.ipc.open_file(f) for f in files]
+        nxt = [0] * len(readers)
+        held: list[pa.Table | None] = [None] * len(readers)
+        keys: list[np.ndarray | None] = [None] * len(readers)
+        while True:
+            for i, r in enumerate(readers):
+                while (held[i] is None or held[i].num_rows == 0) and nxt[i] < r.num_record_batches:
+                    held[i] = pa.Table.from_batches([r.get_batch(nxt[i])], schema=LADDER_ION_TABLE)
+                    keys[i] = _ion_key(held[i])
+                    nxt[i] += 1
+            active = [i for i in range(len(readers)) if held[i] is not None and held[i].num_rows]
+            if not active:
+                return
+            bound = np.array([min((keys[i][-1] for i in active), key=lambda x: tuple(x.tolist()))], _ION_KEY)
+            pieces = []
+            for i in active:
+                n = int(np.searchsorted(keys[i], bound, side="right")[0])
+                if n:
+                    pieces.append(held[i].slice(0, n))
+                    held[i], keys[i] = held[i].slice(n), keys[i][n:]
+            piece = pa.concat_tables(pieces).combine_chunks()
+            yield piece.take(pa.array(np.argsort(_ion_key(piece), kind="stable")))
+    finally:
+        for f in files:
+            f.close()
+
+
+class _LeaderIons:
+    """The leaders' ion rows in canonical order (L3: scan, query, channel),
+    given as a stream: from the sweep's parts, each sorted on its own and
+    merged (C26: the parts were read whole, concatenated and sorted, the
+    competition's peak at scale), or from a table in memory."""
+
+    def __init__(self, schema: pa.Schema, *, table: pa.Table | None = None, runs=()):
+        self.schema, self._table, self._runs = schema, table, list(runs)
+
+    @classmethod
+    def of(cls, result, name: str, schema: pa.Schema, directory: Path | None) -> _LeaderIons:
+        files = [] if name in result.tables else list(result.parts.get(name, []))
+        if not files:
+            table = result.tables.get(name)
+            if table is None or table.num_rows == 0:
+                return cls(schema, table=schema.empty_table())
+            return cls(schema, table=_cast(table, LADDER_ION_TABLE).sort_by(_ION_ORDER))
+        base = directory if directory is not None else Path(files[0]).resolve().parent
+        out = Path(tempfile.mkdtemp(dir=base, prefix="leader-ions-"))
+        return cls(schema, runs=_sorted_runs(files, out, max(_ION_MIN_BATCH, _ION_MERGE_ROWS // len(files))))
+
+    def pieces(self) -> Iterator[pa.Table]:
+        if self._table is not None:
+            if self._table.num_rows:
+                yield self._table.replace_schema_metadata(self.schema.metadata)
+            return
+        for piece in _merge_runs(self._runs):
+            yield piece.replace_schema_metadata(self.schema.metadata)
+
+    def table(self) -> pa.Table:
+        pieces = list(self.pieces())
+        if not pieces:
+            return self.schema.empty_table()
+        return pa.concat_tables(pieces)
+
+
 # ── the driver ────────────────────────────────────────────────────────
+
+_COMPETITION_KEY = b"x.massspec.ladder.competition.key"
 
 
 @dataclass(frozen=True)
@@ -829,44 +1293,97 @@ class Competition:
     """What :func:`compete_ladder` gives: the candidate table, the leaders'
     per-ion rows (empty without pass 2), both stamped with the competition's
     provenance (M2), and each pass's sweep result (outputs on disk stay in
-    their parts: nothing is read whole into them)."""
+    their parts: nothing is read whole into them). The leaders' ions are a
+    stream (:meth:`iter_leader_ions`, what :meth:`write` writes);
+    :attr:`leader_ions` reads them whole, each time it is asked (C26)."""
 
     candidates: pa.Table
-    leader_ions: pa.Table
     first: Any
     second: Any = None
+    ions: Any = field(default=None, repr=False)
+
+    @property
+    def leader_ions(self) -> pa.Table:
+        return self.ions.table()
+
+    def iter_leader_ions(self) -> Iterator[pa.Table]:
+        return self.ions.pieces()
 
     def write(self, out: Path | str) -> Path:
         """``candidates.parquet`` and ``leader_ions.parquet`` in ``out``,
-        each with its stamps: the terminal outputs, bounded by scans × K."""
+        each with its stamps, the leaders' ions written as they stream. Both
+        are written before either replaces what is there, and both carry the
+        competition's key, which :func:`read_competition` compares (C27)."""
         import pyarrow.parquet as pq
 
         out = Path(out)
         out.mkdir(parents=True, exist_ok=True)
-        for name, table in (("candidates", self.candidates), ("leader_ions", self.leader_ions)):
-            dest = out / f"{name}.parquet"
-            tmp = dest.with_name(f".{dest.name}.tmp")
-            pq.write_table(table, tmp)
-            tmp.replace(dest)
+        dest = {name: out / f"{name}.parquet" for name in ("candidates", "leader_ions")}
+        tmp = {name: path.with_name(f".{path.name}.tmp") for name, path in dest.items()}
+        pq.write_table(self.candidates, tmp["candidates"])
+        with pq.ParquetWriter(tmp["leader_ions"], self.ions.schema) as writer:
+            for piece in self.iter_leader_ions():
+                writer.write_table(piece)
+        for name in ("candidates", "leader_ions"):
+            tmp[name].replace(dest[name])
         return out
+
+
+def read_competition(out: Path | str) -> tuple[pa.Table, pa.Table]:
+    """The candidates and leader ions :meth:`Competition.write` wrote to
+    ``out``, refused unless both are one competition's (C27: a failure
+    between the two replacements, or files of two competitions side by
+    side)."""
+    import pyarrow.parquet as pq
+
+    out = Path(out)
+    tables = [pq.read_table(out / f"{name}.parquet") for name in ("candidates", "leader_ions")]
+    keys = [(t.schema.metadata or {}).get(_COMPETITION_KEY) for t in tables]
+    if keys[0] is None or keys[0] != keys[1]:
+        raise ValueError(f"{out}'s candidates and leader ions are not one competition's (keys {keys[0]!r} and "
+                         f"{keys[1]!r}): write the competition again")  # fmt: skip
+    return tables[0], tables[1]
 
 
 def _stamp(table: pa.Table, result, name: str, record: dict) -> pa.Table:
     """``table`` with its pass's ladder stamps (``result``'s for ``name``)
-    and the competition's record and ``core.stages`` key (M2)."""
+    and the competition's record and ``core.stages`` key (M2). The record
+    is plain JSON, never coerced (C25: a numpy pass was written as a string,
+    under another key)."""
     from constellation.core.stages import stage_key
 
     meta = {k: v for k, v in result.metadata.get(name, {}).items() if k.startswith(b"x.massspec.")}
-    rec = json.loads(json.dumps(record, default=str))
+    rec = json.loads(json.dumps(record, allow_nan=False))
     meta[b"x.massspec.ladder.competition"] = json.dumps(rec).encode()
-    meta[b"x.massspec.ladder.competition.key"] = stage_key(**rec).encode()
+    meta[_COMPETITION_KEY] = stage_key(**rec).encode()
     return table.replace_schema_metadata({**(table.schema.metadata or {}), **meta})
+
+
+def _competing(targets: pa.Table, decoy_set: int) -> pa.Table:
+    """The targets and the decoys of ``decoy_set`` (C21): the other sets'
+    decoys are left out before the sweep, so they cost nothing and rival
+    nothing. Targets holding decoys of other sets and none of this one are
+    refused: the set named is not theirs."""
+    if "is_decoy" not in targets.column_names or targets.column("is_decoy").null_count:
+        raise ValueError("every competing target needs is_decoy: a family is of targets or of decoys")
+    decoy = targets.column("is_decoy").to_numpy(zero_copy_only=False).astype(bool)
+    sets = (pc.fill_null(targets.column("decoy_set"), 0).to_numpy().astype(np.int64)
+            if "decoy_set" in targets.column_names else np.zeros(targets.num_rows, np.int64))  # fmt: skip
+    other = decoy & (sets != decoy_set)
+    if other.any() and not (decoy & (sets == decoy_set)).any():
+        raise ValueError(f"the targets hold decoys of sets {np.unique(sets[other]).tolist()} and none of set "
+                         f"{decoy_set}: name the set that competes (decoy_set=)")  # fmt: skip
+    return targets.filter(pa.array(~other)) if other.any() else targets
+
+
+def _version(schema: pa.Schema) -> str:
+    return schema.metadata[b"schema_version"].decode()
 
 
 def compete_ladder(
     bundle: Path | str,
     targets: pa.Table,
-    families: pa.Table,
+    families,
     parameters,
     *,
     k: int = 20,
@@ -888,20 +1405,38 @@ def compete_ladder(
     pass_: int = 1,
     role: str = "search",
     max_queries: int = 2048,
+    decoy_set: int = 0,
+    library=None,
+    expected: str | None = None,
 ) -> Competition:
     """Every target eligible at each MS2 scan of ``bundle`` scored and
     ranked (module docstring). ``families`` is ``PEPTIDE_FAMILY_TABLE`` of
-    the library ``targets`` came from; the other settings are
-    ``score_ladder``'s (``parity_offset`` among them, for the parity
-    configuration: M6), and pass 2 uses the same. ``pass_`` / ``role`` are
-    the search's, on every candidate (M9); pass 2's rows have a role of
-    their own, ``localization``."""
+    the library ``targets`` came from (a table, or a dataset of its
+    partitions), checked against ``library`` (that library) or ``expected``
+    (its population fingerprint) where given: without either, families
+    computed over another population pass on their own stamp (C24). The
+    other settings are ``score_ladder``'s (``parity_offset`` among them, for
+    the parity configuration: M6), and pass 2 uses the same. ``pass_`` /
+    ``role`` are the search's, on every candidate (M9); pass 2's rows have a
+    role of their own, ``localization``. The targets compete with the decoys
+    of ``decoy_set`` alone (C21)."""
     k = _check_k(k)
+    pass_, role = _check_role(pass_, role)
+    if role == _LOCALIZATION:
+        raise ValueError("role 'localization' is pass 2's: a search's candidates have a role of their own")
+    acquisition_id = _check_acquisition(acquisition_id, required=True)
+    max_queries = _check_max_queries(max_queries)
+    decoy_set = _check_decoy_set(decoy_set)
+    if not isinstance(localization, (bool, np.bool_)):
+        raise ValueError(f"localization must be True or False; got {localization!r}")
     # Families are closed over a whole population (§2, H6 of Codex's
     # second review): only a table that records the population it was
-    # computed over is taken, and that population goes into the stamp, so
-    # two competitions over differently computed families never compare.
-    population = check_family_population(families)
+    # computed over is taken, against the search's library where given, and
+    # that population goes into the stamp, so two competitions over
+    # differently computed families never compare.
+    families = _as_table(families)
+    population = check_family_population(families, library=library, expected=expected)
+    targets = _competing(targets, decoy_set)
     index = FamilyIndex.of(targets, families)
     common = dict(configuration=None, acquisition_id=acquisition_id, raw_ppm=raw_ppm, channels=channels,
                   rt_window=rt_window, isolation=isolation, mu_run=mu_run, mu_source=mu_source,
@@ -910,28 +1445,44 @@ def compete_ladder(
     plan = setup.plan
     plan_tid = np.asarray(plan.targets.column("target_id").to_numpy(), np.int64)
     plan_ident, plan_loc = index.lookup(plan_tid)
-    competition = {"k": k, "families": _family_digest(plan_tid, plan_ident, plan_loc), "family_population": population,
-                   "localization": bool(localization), "max_queries": int(max_queries)}  # fmt: skip
-    reducer = LadderCompetitor(context=setup.context, families=index, totals=setup.totals,
-                               acquisition_id=acquisition_id, k=k, max_queries=max_queries, pass_=pass_,
-                               role=role)  # fmt: skip
+    # What the rows depend on, and nothing else (C25): not max_queries (a
+    # chunk size), and whether pass 2 runs only in the record of both.
+    checked = [n for n, v in (("library", library), ("expected", expected)) if v is not None]
+    competition = {"k": k, "decoy_set": decoy_set, "families": _family_digest(plan_tid, plan_ident, plan_loc),
+                   "family_population": population, "population_checked": checked,
+                   "outputs": {"candidates": _version(LADDER_CANDIDATE_TABLE),
+                               "leader_ions": _version(LADDER_ION_TABLE)}}  # fmt: skip
+    # The family index travels to sweep jobs as a file beside the plan,
+    # where there is a work directory (C24).
+    store = None
+    if work_dir is not None:
+        Path(work_dir).mkdir(parents=True, exist_ok=True)
+        store = Path(tempfile.mkdtemp(dir=Path(work_dir).resolve(), prefix="competition-"))
+    reducer = LadderCompetitor(context=setup.context, families=index.spill(store) if store else index,
+                               totals=setup.totals, acquisition_id=acquisition_id, k=k, max_queries=max_queries,
+                               pass_=pass_, role=role)  # fmt: skip
     first = _ladder_run(bundle, setup, reducer, layout=layout, workers=workers, work_dir=work_dir,
                         spill_dir=spill_dir,
                         extra={"pass": pass_, "role": role, "competition": {**competition, "stage": 1}})  # fmt: skip
     first_key = first.metadata["ladder_partials"][b"x.massspec.ladder.key"].decode()
     cands = _merge_result(first, k, plan.n_queries)
-    record = {"competition": competition, "first": first_key, "second": None}
+    record = {"competition": {**competition, "localization": bool(localization)}, "first": first_key,
+              "second": None}  # fmt: skip
     if not localization or cands.num_rows == 0:
-        return Competition(_stamp(cands, first, "ladder_partials", record),
-                           _stamp(LADDER_ION_TABLE.empty_table(), first, "ladder_partials", record), first)  # fmt: skip
+        schema = _stamp(LADDER_ION_TABLE.empty_table(), first, "ladder_partials", record).schema
+        return Competition(_stamp(cands, first, "ladder_partials", record), first,
+                           ions=_LeaderIons(schema, table=schema.empty_table()))  # fmt: skip
     # Pass 2 on the pass-1 plan narrowed to the candidates' families: every
-    # query keeps its number (QueryPlan.take; H1) and its compiled m/z (M1).
+    # query keeps its number (QueryPlan.take; H1) and its compiled m/z (M1),
+    # and its family index is narrowed with it (C24).
     wanted = np.unique(cands.column("identity_family").to_numpy())
     plan2 = plan.take(np.flatnonzero(np.isin(plan_ident, wanted)))
     setup2 = replace(setup, plan=plan2, record={**setup.record, "targets": _plan_digest(plan2)})
+    index2 = index.subset(plan2.targets.column("target_id").to_numpy())
     lead = cands.filter(pc.equal(cands.column("rank"), 1))
     localizer = LadderLocalizer(
-        context=setup.context, families=index, totals=setup.totals, acquisition_id=acquisition_id, pass_=pass_,
+        context=setup.context, families=index2.spill(store) if store else index2, totals=setup.totals,
+        acquisition_id=acquisition_id, pass_=pass_,
         group_scan=cands.column("scan").to_numpy(), group_family=cands.column("identity_family").to_numpy(),
         leader_scan=lead.column("scan").to_numpy(), leader_target=lead.column("target_id").to_numpy(),
         max_queries=max_queries,
@@ -944,11 +1495,9 @@ def compete_ladder(
     for t in _stream(second, "ladder_localization"):
         kept.add(t)
     cands = localize(cands, kept.result())
-    # The leaders' ions only (bounded by the leaders), in a canonical order
-    # (L3): by scan, query, channel.
-    pieces = list(_stream(second, "ladder_leader_ions"))
-    ions = pa.concat_tables(pieces) if pieces else LADDER_ION_TABLE.empty_table()
-    ions = ions.sort_by([("scan", "ascending"), ("query", "ascending"), ("channel", "ascending")])
     record["second"] = second.metadata["ladder_localization"][b"x.massspec.ladder.key"].decode()
-    return Competition(_stamp(cands, first, "ladder_partials", record),
-                       _stamp(ions, second, "ladder_leader_ions", record), first, second)  # fmt: skip
+    # The leaders' ions only (bounded by the leaders), in a canonical order
+    # (L3: by scan, query, channel), merged from sorted parts (C26).
+    schema = _stamp(LADDER_ION_TABLE.empty_table(), second, "ladder_leader_ions", record).schema
+    ions = _LeaderIons.of(second, "ladder_leader_ions", schema, store)
+    return Competition(_stamp(cands, first, "ladder_partials", record), first, second, ions=ions)

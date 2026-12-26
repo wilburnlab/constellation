@@ -55,6 +55,12 @@ def _rows(rng, n_scans=6, n_per=40, n_fam=12, ties=False):
     return _tab(rows)
 
 
+def _pass2(t: pa.Table) -> pa.Table:
+    """``t`` as pass 2's rows: role ``localization`` (C23)."""
+    i = t.schema.get_field_index("role")
+    return t.set_column(i, t.schema.field(i), pa.array(["localization"] * t.num_rows, pa.string()))
+
+
 def _order(r):
     """The rank order written out independently of the module: E
     descending; a precursor id before none, ascending; target; query."""
@@ -104,7 +110,7 @@ def test_the_merge_of_partitions_is_exact(seed, ties):
     parts = [t.filter(pa.array(part == p)) for p in range(6)]
     got = _merge(parts, k)
     part2 = rng.integers(0, 4, t.num_rows)
-    second = pa.concat_tables([C._keep_localization(t.filter(pa.array(part2 == p))) for p in range(4)])
+    second = _pass2(pa.concat_tables([C._keep_localization(t.filter(pa.array(part2 == p))) for p in range(4)]))
     got = C.localize(got, second)
     want = _brute(t, k)
     assert got.num_rows == len(want)
@@ -142,7 +148,7 @@ def test_no_other_family_is_a_null_margin_with_a_reason():
 def test_a_pair_in_two_partitions_is_refused():
     t = _rows(np.random.default_rng(5), n_scans=1, n_per=5)
     with pytest.raises(ValueError, match="two partitions"):
-        C.merge_partials(pa.concat_tables([t, t]), C._counts(t), C._scored_queries(t), k=20)
+        C.merge_partials(pa.concat_tables([C._keep(t, 20)] * 2), C._counts(t), C._scored_queries(t), k=20)
 
 
 def test_a_query_both_partitions_discarded_is_still_refused():
@@ -157,15 +163,16 @@ def test_a_query_both_partitions_discarded_is_still_refused():
 def test_counts_of_another_acquisition_or_scan_are_refused():
     """M4: counts are joined by (acquisition, scan) and checked against the
     partials."""
-    t = _tab([_row(query=1, target_id=1, evidence=3.0), _row(query=2, target_id=2, evidence=2.0)])
-    q = C._scored_queries(t)
+    raw = _tab([_row(query=1, target_id=1, evidence=3.0), _row(query=2, target_id=2, evidence=2.0)])
+    q = C._scored_queries(raw)
+    t = C._keep(raw, 2)
     other = C._counts(_tab([_row(acquisition_id=10, query=1, target_id=1, evidence=3.0)]))
     with pytest.raises(ValueError, match="acquisition"):
         C.merge_partials(t, other, q, k=1)
-    extra = pa.concat_tables([C._counts(t), C._counts(_tab([_row(scan=99, query=5, target_id=5)]))])
+    extra = pa.concat_tables([C._counts(raw), C._counts(_tab([_row(scan=99, query=5, target_id=5)]))])
     with pytest.raises(ValueError, match="no partial rows"):
         C.merge_partials(t, extra, q, k=1)
-    short = C._counts(t.slice(0, 1))
+    short = C._counts(raw.slice(0, 1))
     with pytest.raises(ValueError, match="below"):
         C.merge_partials(t, short, q, k=1)
 
@@ -199,12 +206,12 @@ def test_empty_inputs_are_refused_with_a_reason():
     with pytest.raises(ValueError, match="no family"):
         C.FamilyIndex.of(t, fam)
     with pytest.raises(ValueError, match="no count"):
-        C.merge_partials(t, C._counts(t).slice(0, 0), C._scored_queries(t), k=1)
+        C.merge_partials(C._keep(t, 1), C._counts(t).slice(0, 0), C._scored_queries(t), k=1)
     cands = _merge([t], 1)
     with pytest.raises(ValueError, match="did not score"):
         C.localize(cands, t.slice(0, 0))
     with pytest.raises(ValueError, match="did not score"):
-        C.localize(cands, _tab([_row(scan=8, query=1, target_id=1, evidence=3.0)]))
+        C.localize(cands, _pass2(_tab([_row(scan=8, query=1, target_id=1, evidence=3.0)])))
 
 
 def test_malformed_families_are_refused():
@@ -241,7 +248,7 @@ def test_partials_and_candidates_carry_pass_and_role():
     (C18) the regime it was scored in."""
     for schema in (LADDER_PARTIAL_TABLE, LADDER_CANDIDATE_TABLE):
         assert {"pass", "role", "fold", "parameters", "feature_version"} <= set(schema.names)
-        assert schema.metadata[b"schema_version"] == b"3"
+        assert schema.metadata[b"schema_version"] == b"4"
     got = _merge([_tab([_row(query=1, target_id=1, evidence=3.0, **{"pass": 2, "role": "calibrant"})])], 1)
     assert got.select(["pass", "role"]).to_pylist() == [{"pass": 2, "role": "calibrant"}]
 
@@ -267,6 +274,10 @@ def run(tmp_path_factory):
     iso = base.slice(0, 1).to_pylist()[0]
     iso.update(target_id=3, modified_sequence="LVNETLEFAK", precursor_id=13, peptide_id=23)
     targets = pa.concat_tables([base, pa.Table.from_pylist([iso], schema=base.schema)])
+    # The decoy in set 0, the set that competes (C21).
+    i = targets.schema.get_field_index("decoy_set")
+    sets = pc.if_else(targets.column("is_decoy"), pa.scalar(0, pa.int16()), pa.scalar(None, pa.int16()))
+    targets = targets.set_column(i, targets.schema.field(i), sets)
     families = pa.table({"peptide_id": pa.array([21, 22, 23], pa.int64()),
                          "is_deletion": [False, False, False],
                          "identity_family": pa.array([1, 2, 1], pa.int64()),
@@ -501,14 +512,14 @@ def library_run(tmp_path_factory):
         s.update(isolation_lower=150.0, isolation_upper=700.0)
         scans.extend([T._ms1(2 * j + 1, rt, pmz, rng), s])
     bundle = T._bundle(root, T.with_scan_stats(scans))
-    return bundle, targets, families, T._params_set(rng)
+    return bundle, targets, families, T._params_set(rng), lib
 
 
 @pytest.mark.parametrize("k", [1, 4])
 def test_real_families_compete_and_localize(library_run, k):
     """H1 on §2's own families: every competitor query is its target's, pass
     2's E is the scoring sweep's, and the planted spectra win."""
-    bundle, targets, families, ps = library_run
+    bundle, targets, families, ps, _ = library_run
     comp = C.compete_ladder(bundle, targets, families, ps, mu_run=0.0, layout="scan_major", k=k)
     cand = comp.candidates
     ev = _evidence(bundle, targets, ps, mu_run=0.0)
@@ -552,7 +563,7 @@ def test_families_must_record_the_population_they_were_computed_over(run):
 
 
 def test_real_families_carry_their_population_into_the_stamp(library_run):
-    bundle, targets, families, ps = library_run
+    bundle, targets, families, ps, _ = library_run
     comp = C.compete_ladder(bundle, targets, families, ps, mu_run=0.0, layout="scan_major", k=1)
     assert _stamped_population(comp.candidates) == family_population(families) is not None
 
@@ -658,3 +669,590 @@ def test_candidates_of_two_regimes_are_not_ranked_together():
     # One regime merges and localizes as before.
     cand = _merge([_tab([one])], 1)
     assert C.localize(cand, _tab([_row(query=1, target_id=1, evidence=3.0, role="localization")])).num_rows == 1
+
+
+# ── the Claude review of PR C (plan §3.10, C20–C28) ───────────────────
+
+
+def _key(table: pa.Table) -> bytes:
+    return table.schema.metadata[b"x.massspec.ladder.competition.key"]
+
+
+def _first_key(comp) -> bytes:
+    return comp.first.metadata["ladder_partials"][b"x.massspec.ladder.key"]
+
+
+def _with(table: pa.Table, name: str, values, typ) -> pa.Table:
+    i = table.schema.get_field_index(name)
+    return table.set_column(i, table.schema.field(i), pa.array(values, typ))
+
+
+def test_a_candidate_with_no_channel_in_range_is_counted_not_ranked(tmp_path):
+    """C20 (science F1): AAGGK and SAPPGLTK have no ion in the scans'
+    acquired range (700–1500), so E is 0 by convention. They led the noise
+    scan and set every real candidate's margin; now they are counted in
+    ``n_uninformative`` and never ranked, and every leader has ion rows."""
+    import test_massspec_search_ladder as T
+
+    from constellation.massspec.quant.schemas import XIC_TARGET_TABLE
+
+    rng = np.random.default_rng(5)
+    real = "LVNELTEFAK"
+    pmz = T._pmz(real, 2)
+    theo = T._ladder(real)[-1]
+    lo, hi = 700.0, 1500.0
+    lad = theo[(theo >= lo) & (theo <= hi)] * (1 + 2e-6)
+    noise = rng.uniform(lo, hi, 60)
+    scans = [T._ms1(1, 600.0, pmz, rng),
+             T._ms2(2, 600.5, np.r_[lad, noise], np.r_[np.full(lad.size, 3e5), 10 ** rng.uniform(2.5, 4.5, 60)], pmz,
+                    lo=lo, hi=hi),
+             T._ms1(3, 601.0, pmz, rng),
+             T._ms2(4, 601.5, rng.uniform(lo, hi, 60), 10 ** rng.uniform(2.5, 4.5, 60), pmz, lo=lo, hi=hi),
+             T._ms1(5, 602.0, pmz, rng)]  # fmt: skip
+    for s in scans:
+        if s["level"] == 2:
+            s.update(isolation_lower=150.0, isolation_upper=1200.0)
+    bundle = T._bundle(tmp_path, T.with_scan_stats(scans))
+    seqs = [(1, real, False), (2, "LAFETLENVK", True), (3, "AAGGK", False), (4, "PEPTIDEK", False),
+            (5, "SAPPGLTK", False)]  # fmt: skip
+    targets = pa.Table.from_pylist(
+        [{"target_id": t, "modified_sequence": s, "precursor_charge": 2, "precursor_mz": T._pmz(s, 2),
+          "rt_center": 601.0, "rt_start": 590.0, "rt_end": 610.0, "precursor_id": 10 + t, "peptide_id": 20 + t,
+          "is_decoy": d, "decoy_set": 0 if d else None} for t, s, d in seqs], schema=XIC_TARGET_TABLE)  # fmt: skip
+    fam = stamp_families(pa.table({"peptide_id": pa.array([21, 22, 23, 24, 25], pa.int64()),
+                                   "identity_family": pa.array([1, 2, 3, 4, 5], pa.int64()),
+                                   "localization_family": pa.array([11, 22, 33, 44, 55], pa.int64())}), "probe")  # fmt: skip
+    ps = T._params_set(np.random.default_rng(3))
+    ev = _evidence(bundle, targets, ps, mu_run=0.0)
+    blank = {(r["scan"], r["target_id"]) for r in ev.to_pylist() if r["n_in_range"] == 0}
+    assert {t for _, t in blank} == {3, 5}  # the fixture: two candidates with nothing in range
+    comp = C.compete_ladder(bundle, targets, fam, ps, mu_run=0.0, layout="scan_major", k=5)
+    cand = comp.candidates.to_pylist()
+    assert cand and all(r["n_in_range"] >= 1 for r in cand)
+    for r in cand:
+        assert r["identity_competitor_target_id"] not in (3, 5)
+        assert r["n_uninformative"] == sum(1 for s, _ in blank if s == r["scan"])
+        assert r["n_candidates"] == sum(1 for x in ev.to_pylist() if x["scan"] == r["scan"] and x["n_in_range"])
+    ions = comp.leader_ions
+    for r in cand:
+        if r["rank"] == 1:
+            assert r["scan"] in ions.column("scan").to_pylist()
+    # AAGGK in LVNELTEFAK's identity family (another localization): pass 2
+    # must not make it a localization competitor either.
+    fam2 = stamp_families(_with(_with(fam, "identity_family", [1, 2, 1, 4, 5], pa.int64()), "localization_family",
+                                [11, 22, 12, 44, 55], pa.int64()), "probe")  # fmt: skip
+    loc = C.compete_ladder(bundle, targets, fam2, ps, mu_run=0.0, layout="scan_major", k=5).candidates
+    for r in loc.to_pylist():
+        assert r["localization_competitor_target_id"] != 3
+        if r["target_id"] == 1:
+            assert r["localization_reason"] == "none eligible"
+    # A hand-made row with nothing in range is refused at the merge and by
+    # localize; a scan whose every candidate had none is counted, not ranked.
+    t = _tab([_row(query=1, target_id=1, evidence=3.0), _row(query=2, target_id=2, evidence=0.0, n_in_range=0,
+                                                              identity_family=2)])  # fmt: skip
+    with pytest.raises(ValueError, match="no channel in range"):
+        C.merge_partials(_with(t, "k", [1, 1], pa.int32()), C._counts(t), C._scored_queries(t), k=1)
+    good = _merge([t.slice(0, 1)], 1)
+    with pytest.raises(ValueError, match="no channel in range"):
+        C.localize(good, _pass2(t))
+    with pytest.raises(ValueError, match="no channel in range"):
+        C.localize(_with(good, "n_in_range", [0], pa.int32()), _pass2(t.slice(0, 1)))
+    blank = _tab([_row(scan=9, query=3, target_id=3, evidence=0.0, n_in_range=0)])
+    both = pa.concat_tables([t.slice(0, 1), blank])
+    got = C.merge_partials(C._keep(t.slice(0, 1), 1), C._counts(both), C._scored_queries(both), k=1)
+    assert got.column("scan").to_pylist() == [7] and got.column("n_uninformative").to_pylist() == [0]
+
+
+def test_one_decoy_set_competes_with_the_targets(run):
+    """C21 (science F2, boundaries F11): a decoy of set 1 (entrapment) beside
+    the set-0 decoy competed with the targets, led and was the best decoy.
+    Now the targets compete with one set, 0 by default or the one named; the
+    decoy columns say which; partials of two sets are refused."""
+    bundle, targets, families, ps, _ = run
+    rows = targets.to_pylist()
+    dec = next(r for r in rows if r["is_decoy"])
+    extra = dict(dec, target_id=9, precursor_id=19, peptide_id=29, decoy_set=1)
+    tt = pa.Table.from_pylist([*rows, extra], schema=targets.schema)
+    fam = families.to_pylist() + [{"peptide_id": 29, "is_deletion": False, "identity_family": 9,
+                                   "localization_family": 99}]  # fmt: skip
+    fam = stamp_families(pa.Table.from_pylist(fam, schema=families.schema), _POPULATION)
+
+    def names(c):
+        out = set()
+        for r in c.to_pylist():
+            out |= {r["target_id"], r["identity_competitor_target_id"], r["best_decoy_target_id"]}
+        return out - {None}
+
+    zero = C.compete_ladder(bundle, tt, fam, ps, mu_run=0.0, layout="scan_major", k=20).candidates
+    assert 9 not in names(zero) and dec["target_id"] in names(zero)
+    assert set(zero.column("best_decoy_set").to_pylist()) <= {0, None}
+    one = C.compete_ladder(bundle, tt, fam, ps, mu_run=0.0, layout="scan_major", k=20, decoy_set=1).candidates
+    assert dec["target_id"] not in names(one) and 9 in names(one)
+    assert set(one.column("best_decoy_set").to_pylist()) - {None} == {1}
+    assert _key(zero) != _key(one)
+    # The decoy's set is reported wherever a decoy is a competitor.
+    r = next(r for r in one.to_pylist() if r["identity_competitor_is_decoy"])
+    assert r["identity_competitor_decoy_set"] == 1
+    t = _tab([_row(query=1, target_id=1, evidence=3.0, is_decoy=True, decoy_set=0),
+              _row(query=2, target_id=2, evidence=2.0, is_decoy=True, decoy_set=1, identity_family=2)])  # fmt: skip
+    with pytest.raises(ValueError, match="decoys of sets"):
+        _merge([t], 1)
+    only_one = pa.Table.from_pylist([r for r in tt.to_pylist() if not (r["is_decoy"] and r["decoy_set"] == 0)],
+                                    schema=tt.schema)  # fmt: skip
+    with pytest.raises(ValueError, match="none of set 0"):
+        C.compete_ladder(bundle, only_one, fam, ps, mu_run=0.0, layout="scan_major", k=20)
+
+
+def test_a_merge_above_the_kept_k_is_refused():
+    """C22 (boundaries F2, science F3): partitions kept at K=1 merged at k=3
+    reported the true rank 4 as rank 2; K is now a column of the partials."""
+    t = _tab([_row(query=1, target_id=1, evidence=10.0), _row(query=2, target_id=2, evidence=9.0),
+              _row(query=3, target_id=3, evidence=8.0),
+              _row(query=4, target_id=4, evidence=5.0, identity_family=2)])  # fmt: skip
+    kept = C._keep(t, 1)
+    with pytest.raises(ValueError, match="cannot be merged at k=3"):
+        C.merge_partials(kept, C._counts(t), C._scored_queries(t), k=3)
+    assert C.merge_partials(kept, C._counts(t), C._scored_queries(t), k=1).column("k").to_pylist() == [1]
+    with pytest.raises(ValueError, match="cannot be kept at k=3"):
+        C._keep(kept, 3)
+    mixed = pa.concat_tables([C._keep(t.slice(0, 2), 1), C._keep(t.slice(2), 2)])
+    with pytest.raises(ValueError, match="K from 1 to 2"):
+        C.merge_partials(mixed, C._counts(t), C._scored_queries(t), k=1)
+    with pytest.raises(ValueError, match="no partition kept"):
+        C.merge_partials(t, C._counts(t), C._scored_queries(t), k=1)
+    want = _brute(t, 3)
+    got = C.merge_partials(C._keep(t, 3), C._counts(t), C._scored_queries(t), k=3)
+    assert [want[(r["scan"], r["query"])]["rank"] for r in got.to_pylist()] == got.column("rank").to_pylist()
+
+
+def test_the_merge_refuses_nulls_and_negative_counts():
+    """C22 (boundaries F6, science F4): a null is_decoy was ranked as a
+    target, a null family made a garbage key, a null query was copied into a
+    non-nullable column, and counts of 5 and −3 summed to 2."""
+    t = _tab([_row(query=1, target_id=1, evidence=3.0), _row(query=2, target_id=2, evidence=2.0, is_decoy=True,
+                                                              identity_family=2)])  # fmt: skip
+    q, cnt = C._scored_queries(t), C._counts(t)
+    kept = C._keep(t, 2)
+    for name, typ in (("is_decoy", pa.bool_()), ("identity_family", pa.int64()), ("query", pa.int64())):
+        bad = _with(kept, name, [kept.column(name)[0].as_py(), None], typ)
+        with pytest.raises(ValueError, match=f"null {name}"):
+            C.merge_partials(bad, cnt, q, k=2)
+    neg = pa.concat_tables([cnt, _with(cnt, "n_candidates", [-3], pa.int64())])
+    with pytest.raises(ValueError, match="negative n_candidates"):
+        C.merge_partials(kept, neg, q, k=2)
+
+
+def test_the_scored_queries_must_account_for_the_counts():
+    """C22 (boundaries F5): Codex's M3 case, query 3 scored by both
+    partitions and kept by neither. The honest tables are refused; so are an
+    empty table, the table with its duplicate dropped, another
+    acquisition's, and one missing a query a partial row names."""
+    a = _tab([_row(query=1, target_id=1, evidence=3.0), _row(query=3, target_id=3, evidence=1.0)])
+    b = _tab([_row(query=2, target_id=2, evidence=2.0), _row(query=3, target_id=3, evidence=1.0)])
+    kept = pa.concat_tables([C._keep(a, 1), C._keep(b, 1)])
+    counts = pa.concat_tables([C._counts(a), C._counts(b)])
+    honest = pa.concat_tables([C._scored_queries(a), C._scored_queries(b)])
+    with pytest.raises(ValueError, match="two partitions"):
+        C.merge_partials(kept, counts, honest, k=1)
+    with pytest.raises(ValueError, match="not among the scored queries"):
+        C.merge_partials(kept, counts, C.LADDER_SCORED_QUERY_TABLE.empty_table(), k=1)
+    with pytest.raises(ValueError, match="account for"):
+        C.merge_partials(kept, counts, honest.slice(0, 3), k=1)  # the duplicate dropped
+    t = _tab([_row(query=1, target_id=1, evidence=3.0), _row(query=2, target_id=2, evidence=2.0)])
+    q = C._scored_queries(t)
+    with pytest.raises(ValueError, match="acquisition"):
+        C.merge_partials(C._keep(t, 1), C._counts(t), _with(q, "acquisition_id", [9, 9], pa.int64()), k=1)
+    with pytest.raises(ValueError, match="not among the scored queries"):
+        C.merge_partials(C._keep(t, 2), C._counts(t), _with(q, "query", [1, 5], pa.int64()), k=1)
+
+
+def test_tables_of_another_version_are_refused_by_their_version():
+    """C25 (boundaries F10): an older partial or candidate table failed with
+    a KeyError, or was read as this version's."""
+    t = _tab([_row(query=1, target_id=1, evidence=3.0)])
+    kept = C._keep(t, 1)
+    old = kept.replace_schema_metadata({**kept.schema.metadata, b"schema_version": b"3"})
+    with pytest.raises(ValueError, match="LadderPartialTable v3; this code reads LadderPartialTable v4"):
+        C.merge_partials(old, C._counts(t), C._scored_queries(t), k=1)
+    cands = C.merge_partials(kept, C._counts(t), C._scored_queries(t), k=1)
+    oldc = cands.replace_schema_metadata({**cands.schema.metadata, b"schema_version": b"3"})
+    with pytest.raises(ValueError, match="LadderCandidateTable v3"):
+        C.localize(oldc, _pass2(t))
+    with pytest.raises(ValueError, match="has no"):
+        C.localize(cands.drop_columns(["best_decoy_set"]), _pass2(t))
+
+
+def test_localize_checks_pass_two_against_the_candidates():
+    """C23 (boundaries F4, science F4): pass 2 of another acquisition, pass
+    or role was taken; the candidate's own row under another query, or in
+    another localization family (which made it its own localization
+    competitor, margin 0), was taken; a NaN candidate m/z and a null pass-2
+    family were taken."""
+    rows = [_row(query=1, target_id=1, evidence=5.0, localization_family=10),
+            _row(query=2, target_id=2, evidence=3.0, localization_family=11),
+            _row(query=3, target_id=3, evidence=1.0, identity_family=2, localization_family=20)]  # fmt: skip
+    t = _tab(rows)
+    cands = _merge([t], 2)
+    second = _pass2(t)
+    good = C.localize(cands, second)
+    assert good.column("localization_competitor_target_id").to_pylist()[0] == 2
+    cases = {
+        "acquisition": _with(second, "acquisition_id", [5] * 3, pa.int64()),
+        "pass 2 of pass": _with(second, "pass", [2] * 3, pa.int8()),
+        "role 'search'": t,
+        "another query": _with(second, "query", [7, 2, 3], pa.int64()),
+        "another localization_family": _with(second, "localization_family", [11, 11, 20], pa.int64()),
+        "null localization_family": _with(second, "localization_family", [10, None, 20], pa.int64()),
+        "another precursor_mz": _with(second, "precursor_mz", [401.0, 400.0, 400.0], pa.float64()),
+        "another evidence": _with(second, "evidence", [5.5, 3.0, 1.0], pa.float64()),
+        "twice": pa.concat_tables([second, second.slice(1, 1)]),
+    }  # fmt: skip
+    for match, bad in cases.items():
+        with pytest.raises(ValueError, match=match):
+            C.localize(cands, bad)
+    # From here the candidates hold a decoy of set 0 as well.
+    u = pa.concat_tables([t, _tab([_row(query=5, target_id=5, evidence=0.1, is_decoy=True, decoy_set=0,
+                                        identity_family=4, localization_family=40)])])  # fmt: skip
+    cands = C.merge_partials(C._keep(u, 2), C._counts(u), C._scored_queries(u), k=2)
+    entrapment = _pass2(_tab([_row(query=4, target_id=4, evidence=0.5, is_decoy=True, decoy_set=1,
+                                   identity_family=3, localization_family=30)]))  # fmt: skip
+    with pytest.raises(ValueError, match="decoys of sets"):
+        C.localize(cands, pa.concat_tables([_pass2(u), entrapment]))
+    nan = _with(cands, "precursor_mz", [float("nan")] * cands.num_rows, pa.float64())
+    with pytest.raises(ValueError, match="not finite"):
+        C.localize(nan, second)
+    two = pa.concat_tables([cands, _with(cands, "acquisition_id", [3] * cands.num_rows, pa.int64())])
+    with pytest.raises(ValueError, match="acquisition_id"):
+        C.localize(two, second)
+    # Never its own competitor: a candidate whose query names another target.
+    swapped = _with(second, "target_id", [1, 3, 2], pa.int64())
+    with pytest.raises(ValueError, match="disagree"):
+        C.localize(cands, swapped)
+    # The candidate's own (scan, target) row absent, and its (scan, query)
+    # row naming another target: that row would have been its competitor.
+    renamed = _with(second, "target_id", [1, 7, 3], pa.int64())
+    with pytest.raises(ValueError, match="names another target"):
+        C.localize(cands, renamed)
+
+
+def test_the_merge_refuses_pass_two_rows():
+    """C23: pass 2's rows (role 'localization') are localize's input; merged
+    as pass 1's partials they were ranked as search candidates."""
+    t = _tab([_row(query=1, target_id=1, evidence=3.0), _row(query=2, target_id=2, evidence=2.0)])
+    loc = _pass2(t)
+    with pytest.raises(ValueError, match="role 'localization'"):
+        C.merge_partials(C._keep(loc, 1), C._counts(t), C._scored_queries(t), k=1)
+
+
+def test_families_are_checked_against_the_library_and_may_be_a_dataset(library_run, tmp_path):
+    """C24 (boundaries F1, F8; science F5): families of library X with the
+    targets of Y (X less a bridging deletion) changed margins unseen; a
+    partitioned family table crashed."""
+    from constellation.massspec.library.families import population_fingerprint
+    from constellation.massspec.quant.targets import targets_from_library
+
+    bundle, targets, families, ps, lib = library_run
+    kw = dict(mu_run=0.0, layout="scan_major", k=4)
+    base = C.compete_ladder(bundle, targets, families, ps, library=lib, **kw)
+    bridge = lib.peptides.filter(pc.equal(lib.peptides.column("modified_sequence"), "EPTIDEK")).column("peptide_id")
+    keep = lib.precursors.filter(pc.invert(pc.is_in(lib.precursors.column("peptide_id"),
+                                                    bridge.combine_chunks()))).column("precursor_id")  # fmt: skip
+    sub = lib.subset_precursors(keep)
+    with pytest.raises(ValueError, match="library"):
+        C.compete_ladder(bundle, targets_from_library(sub), families, ps, library=sub, **kw)
+    with pytest.raises(ValueError):
+        C.compete_ladder(bundle, targets, families, ps, expected=population_fingerprint(sub), **kw)
+    same = C.compete_ladder(bundle, targets, families, ps, expected=population_fingerprint(lib), **kw)
+    assert same.candidates.drop_columns([]).equals(base.candidates)
+    record = __import__("json").loads(base.candidates.schema.metadata[b"x.massspec.ladder.competition"])
+    assert record["competition"]["population_checked"] == ["library"]
+
+
+def test_a_partitioned_family_table_competes(library_run, tmp_path):
+    """C24 (boundaries F8): §2 tells competition to take a family table
+    written as partitions; it crashed with an AttributeError."""
+    import pyarrow.dataset as pads
+
+    bundle, targets, families, ps, lib = library_run
+    kw = dict(mu_run=0.0, layout="scan_major", k=4)
+    base = C.compete_ladder(bundle, targets, families, ps, **kw)
+    root = tmp_path / "families"
+    root.mkdir()
+    half = families.num_rows // 2
+    pq.write_table(families.slice(0, half), root / "part-0.parquet")
+    pq.write_table(families.slice(half), root / "part-1.parquet")
+    ds = C.compete_ladder(bundle, targets, pads.dataset(root), ps, **kw)
+    assert ds.candidates.equals(base.candidates)
+
+
+def test_every_family_index_and_request_is_checked():
+    """C24 (boundaries F7): a FamilyIndex built directly put a decoy in a
+    target's family; a float peptide id was truncated; a short request array
+    was broadcast and float requests truncated."""
+    t = pa.table({"target_id": pa.array([1, 2], pa.int64()), "peptide_id": pa.array([21.0, 22.7]),
+                  "is_decoy": [False, False]})  # fmt: skip
+    fam = pa.table({"peptide_id": pa.array([21, 22], pa.int64()), "identity_family": pa.array([1, 2], pa.int64()),
+                    "localization_family": pa.array([11, 22], pa.int64())})  # fmt: skip
+    with pytest.raises(ValueError, match="must be integers"):
+        C.FamilyIndex.of(t, fam)
+    with pytest.raises(ValueError, match="targets and decoys"):
+        C.FamilyIndex(np.array([1, 2]), np.array([1, 1]), np.array([11, 12]), np.array([False, True]))
+    with pytest.raises(ValueError, match="one length"):
+        C.FamilyIndex(np.array([1, 2]), np.array([1]), np.array([11, 12]), np.array([False, False]))
+    with pytest.raises(ValueError, match="must be integers"):
+        C.FamilyIndex(np.array([1.5, 2]), np.array([1, 2]), np.array([11, 12]), np.array([False, False]))
+    assert C._requests([2, 4], [1, 1], "g").tolist() == [(2, 1), (4, 1)]
+    with pytest.raises(ValueError, match="one per request"):
+        C._requests([2, 4], [1], "g")
+    with pytest.raises(ValueError, match="must be integers"):
+        C._requests([2.9], [1], "g")
+
+
+def test_the_family_index_travels_as_a_file_and_pass_two_is_narrowed(run, tmp_path, monkeypatch):
+    """C24 (execution F2): every sweep job pickled every target's family
+    index (24 B a target), and pass 2's index was the whole plan's. With a
+    work directory the index is a file beside the plan; pass 2's holds its
+    own plan's targets."""
+    import pickle
+
+    bundle, targets, families, ps, _ = run
+    rows = targets.to_pylist()
+    inert = [dict(rows[0], target_id=1000 + i, precursor_id=5000 + i, peptide_id=9000 + i, precursor_charge=1,
+                  modified_sequence="GASGLKD" * 3 + "K", precursor_mz=None) for i in range(3000)]  # fmt: skip
+    tt = pa.Table.from_pylist([*rows, *inert], schema=targets.schema)
+    fam = families.to_pylist() + [{"peptide_id": 9000 + i, "is_deletion": False, "identity_family": 10_000 + i,
+                                   "localization_family": 20_000 + i} for i in range(3000)]  # fmt: skip
+    fam = stamp_families(pa.Table.from_pylist(fam, schema=families.schema), _POPULATION)
+    seen = []
+    orig = C._ladder_run
+
+    def spy(bundle, setup, reducer, **kw):
+        seen.append(reducer)
+        return orig(bundle, setup, reducer, **kw)
+
+    monkeypatch.setattr(C, "_ladder_run", spy)
+    comp = C.compete_ladder(bundle, tt, fam, ps, mu_run=0.0, layout="scan_major", k=2, work_dir=tmp_path)
+    assert comp.candidates.num_rows and len(seen) == 2
+    competitor, localizer = seen
+    assert competitor.families.target_id.size == tt.num_rows
+    assert localizer.families.target_id.size < 10  # pass 2's plan, not the 3,003 targets
+    for red in seen:
+        blob = pickle.dumps(red)
+        assert len(pickle.dumps(red.families)) < 1000 and len(blob) < 1_000_000
+        back = pickle.loads(blob)
+        assert np.array_equal(back.families.target_id, red.families.target_id)
+        assert np.array_equal(back.families.lookup(red.families.target_id)[0], red.families.identity)
+    unspilled = C.FamilyIndex.of(tt, fam)
+    assert len(pickle.dumps(unspilled)) > 3000 * 24
+    small = C.FamilyIndex(np.array([1, 2]), np.array([1, 2]), np.array([11, 22]), np.array([False, False]))
+    blob = pickle.dumps(small.spill(tmp_path / "idx"))
+    other = C.FamilyIndex(np.array([1, 2]), np.array([1, 3]), np.array([11, 33]), np.array([False, False]))
+    np.save(tmp_path / "idx" / f"family-index-{small._digest}.npy",
+            np.stack([other.target_id, other.identity, other.localization, other.is_decoy.astype(np.int64)]))  # fmt: skip
+    with pytest.raises(ValueError, match="not the one the competition wrote"):
+        pickle.loads(blob)
+
+
+def test_pass_role_acquisition_and_feature_set_are_checked_as_the_scorer_checks_them(run):
+    """C25 (boundaries F3; the merge neighbour of PR B's M3): pass 0, 2.7
+    (written as 2), a null or empty role and pass 2's role were taken by
+    competition, which the scorer refuses; a numpy or bool pass made another
+    key for the same rows; production parameters of another feature set
+    were taken by the competition reducers."""
+    from constellation.massspec.search.ladder.evidence import LadderContext
+    from constellation.massspec.search.ladder.model import thaw_json
+    from constellation.massspec.search.ladder.scorer import FEATURE_SET
+
+    bundle, targets, families, ps, _ = run
+    kw = dict(mu_run=0.0, layout="scan_major", k=2)
+    for bad in ({"pass_": 0}, {"pass_": 2.7}, {"pass_": True}, {"pass_": 300}, {"role": None}, {"role": ""},
+                {"role": "localization"}, {"acquisition_id": 1.5}, {"decoy_set": -1}, {"localization": 1}):  # fmt: skip
+        with pytest.raises(ValueError):
+            C.compete_ladder(bundle, targets, families, ps, **kw, **bad)
+    a = C.compete_ladder(bundle, targets, families, ps, **kw)
+    b = C.compete_ladder(bundle, targets, families, ps, pass_=np.int64(1), acquisition_id=np.int64(0), **kw)
+    assert a.candidates.equals(b.candidates)
+    assert _key(a.candidates) == _key(b.candidates) and _first_key(a) == _first_key(b)
+    index = C.FamilyIndex.of(targets, families)
+    ctx = LadderContext(parameters=ps, configuration=ps.objective, mu_run=0.0)
+    for bad in ({"pass_": 0}, {"role": None}, {"role": "localization"}, {"acquisition_id": True}):
+        with pytest.raises(ValueError):
+            C.LadderCompetitor(context=ctx, families=index, **bad)
+    empty = np.zeros(0, np.int64)
+    req = dict(group_scan=empty, group_family=empty, leader_scan=empty, leader_target=empty)
+    with pytest.raises(ValueError):
+        C.LadderLocalizer(context=ctx, families=index, pass_=0, **req)
+    with pytest.raises(TypeError):
+        C.LadderCompetitor(context=ctx, families=families)
+    old = dataclasses.replace(ps, meta={**thaw_json(ps.meta), "fit": "production",
+                                        "feature_set": {**FEATURE_SET, "version": FEATURE_SET["version"] - 1}})  # fmt: skip
+    ctx = LadderContext(parameters=old, configuration=old.objective, mu_run=0.0)
+    with pytest.raises(ValueError, match="older version"):
+        C.LadderCompetitor(context=ctx, families=index)
+    with pytest.raises(ValueError, match="older version"):
+        C.LadderLocalizer(context=ctx, families=index, **req)
+
+
+def test_a_sweep_record_is_plain_json():
+    """C25 (boundaries F3): ``_ladder_run`` wrote ``extra`` with
+    ``default=str``, so a numpy pass became the string "1", another key."""
+    from constellation.massspec.search.ladder.scorer import _ladder_run
+
+    with pytest.raises(TypeError):
+        _ladder_run(None, None, None, layout="scan_major", workers=1, work_dir=None, spill_dir=None,
+                    extra={"pass": np.int64(1)})  # fmt: skip
+
+
+def test_competition_keys_cover_the_outputs_versions_and_ignore_chunking(run):
+    """C25 (boundaries F9, execution F3): max_queries (a chunk size) and
+    whether pass 2 runs changed pass 1's key for the same rows; the
+    candidate and leader-ion versions were in no key."""
+    import json
+
+    bundle, targets, families, ps, _ = run
+    kw = dict(mu_run=0.0, layout="scan_major", k=2)
+    a = C.compete_ladder(bundle, targets, families, ps, **kw)
+    b = C.compete_ladder(bundle, targets, families, ps, max_queries=1, **kw)
+    c = C.compete_ladder(bundle, targets, families, ps, localization=False, **kw)
+    assert a.candidates.equals(b.candidates)
+    assert _key(a.candidates) == _key(b.candidates) and _first_key(a) == _first_key(b)
+    assert _first_key(a) == _first_key(c) and _key(a.candidates) != _key(c.candidates)
+    rec = json.loads(a.candidates.schema.metadata[b"x.massspec.ladder.competition"])
+    assert rec["competition"]["outputs"] == {"candidates": "4", "leader_ions": "4"}
+    assert "max_queries" not in rec["competition"]
+
+
+def test_leader_ions_are_merged_from_sorted_parts_in_bounded_pieces(run, tmp_path, monkeypatch):
+    """C26 (execution F1): the leaders' ion parts were read whole,
+    concatenated and sorted, which set the competition's peak at scale. Now
+    each part is sorted alone and the parts are merged a batch per part at a
+    time: what is held is bounded by the merge budget, the order is the
+    canonical one, and the rows are the sweep's."""
+    bundle, targets, families, ps, _ = run
+    _small_units(monkeypatch, unit_cells=1, reduce_rows=10)
+    monkeypatch.setattr(C, "_ION_MERGE_ROWS", 8)
+    monkeypatch.setattr(C, "_ION_MIN_BATCH", 1)
+    sizes = []
+    orig = C._merge_runs
+
+    def spy(runs):
+        for piece in orig(runs):
+            sizes.append((piece.num_rows, len(runs)))
+            yield piece
+
+    monkeypatch.setattr(C, "_merge_runs", spy)
+    comp = C.compete_ladder(bundle, targets, families, ps, mu_run=0.0, layout="precursor_major", k=2,
+                            work_dir=tmp_path)  # fmt: skip
+    ions = comp.leader_ions
+    whole = comp.second.table("ladder_leader_ions").sort_by(C._ION_ORDER)
+    assert ions.num_rows == whole.num_rows > 0
+    assert ions.equals(whole.replace_schema_metadata(ions.schema.metadata))
+    assert len(sizes) > 1
+    assert all(n <= max(1, 8 // runs) * runs for n, runs in sizes)
+    written = comp.write(tmp_path / "out")
+    assert pq.read_table(written / "leader_ions.parquet").equals(ions)
+    # Parts arrive in any order (a reduce call's output is not sorted): each
+    # is sorted before the merge, and the merge gives the in-memory order.
+    rng = np.random.default_rng(3)
+    shuffled = whole.take(pa.array(rng.permutation(whole.num_rows)))
+    half = whole.num_rows // 2
+    parts = []
+    for i, piece in enumerate((shuffled.slice(0, half), shuffled.slice(half))):
+        parts.append(tmp_path / f"part-{i}.parquet")
+        pq.write_table(piece, parts[-1])
+    (tmp_path / "runs").mkdir()
+    merged = pa.concat_tables(list(orig(C._sorted_runs(parts, tmp_path / "runs", 2))))
+    assert merged.equals(whole.replace_schema_metadata(merged.schema.metadata))
+
+
+def test_a_written_competition_is_read_back_as_one_pair(run, tmp_path):
+    """C27 (boundaries F12): the two files are written before either is
+    replaced, and :func:`read_competition` refuses a pair of two
+    competitions (a failure between the replacements, or files mixed)."""
+    import shutil
+
+    bundle, targets, families, ps, _ = run
+    a = C.compete_ladder(bundle, targets, families, ps, mu_run=0.0, layout="scan_major", k=2)
+    b = C.compete_ladder(bundle, targets, families, ps, mu_run=0.0, layout="scan_major", k=1)
+    out = a.write(tmp_path / "a")
+    cands, ions = C.read_competition(out)
+    assert cands.equals(a.candidates) and ions.equals(a.leader_ions)
+    shutil.copy(b.write(tmp_path / "b") / "candidates.parquet", out / "candidates.parquet")
+    with pytest.raises(ValueError, match="not one competition's"):
+        C.read_competition(out)
+    assert not list(out.glob(".*.tmp"))
+
+
+def test_fitted_offsets_without_the_run_are_refused_by_the_reducer(run, monkeypatch):
+    """C28 (execution F4): ``_ladder_run``'s backstop could not be reached:
+    a competition reducer is reduced for every query, eligible or not
+    (``zero_fills``), and refuses fitted offsets the sweep read no run for
+    before the driver could. So it is removed, as PR B removed its own, and
+    this is the refusal that stands, even with no eligible target."""
+    from constellation.massspec.sweep.engine import run_identity
+
+    bundle, targets, families, ps, _ = run
+    fitted = ParameterSet(dict(ps.params), run_offsets={run_identity(bundle): {"FTMS": 2.0}})
+    far = _with(targets, "rt_center", [1e6] * targets.num_rows, pa.float64())
+    monkeypatch.setattr(C.LadderCompetitor, "joins_by_run", property(lambda self: False))
+    for t in (targets, far):
+        with pytest.raises(ValueError, match="must join by run"):
+            C.compete_ladder(bundle, t, families, fitted, layout="scan_major", k=1, rt_window=1.0)
+
+
+@pytest.fixture(scope="module")
+def crowded(tmp_path_factory):
+    """The execution review's adversarial fixture (F5): 30 MS2 scans where
+    every one of 120 targets is eligible, null and shared precursor ids,
+    exact E twins across localization families and across identity
+    families, two localization families per identity family, every other
+    family decoys: many leaders, ties, and partitions that disagree."""
+    import importlib.util
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parents[1] / "scripts" / "bench-ladder-compete.py"
+    spec = importlib.util.spec_from_file_location("bench_ladder_compete", path)
+    B = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(B)
+    bundle = B.synthetic_bundle(tmp_path_factory.mktemp("crowded"), 30)
+    targets, fam = B.random_targets(bundle, 120, 4, seed=5)
+    rows, fr = targets.to_pylist(), fam.to_pylist()
+    for i, r in enumerate(rows):
+        if i % 7 == 0:
+            r["precursor_id"] = None
+        if i % 11 == 5:
+            r["precursor_id"] = rows[i - 1]["precursor_id"]
+        if i % 4 == 2:
+            r["modified_sequence"], r["precursor_charge"] = rows[i - 2]["modified_sequence"], rows[i - 2]["precursor_charge"]
+        if i % 8 == 6 and i >= 8:
+            r["modified_sequence"], r["precursor_charge"] = rows[i - 8]["modified_sequence"], rows[i - 8]["precursor_charge"]
+    for i, f in enumerate(fr):
+        f["localization_family"] = 100_000 + i // 2
+    targets = pa.Table.from_pylist(rows, schema=targets.schema)
+    families = stamp_families(pa.Table.from_pylist(
+        [{k: f[k] for k in ("peptide_id", "identity_family", "localization_family")} for f in fr]), "crowded")  # fmt: skip
+    return bundle, targets, families, B.params()
+
+
+@pytest.mark.parametrize(("layout", "workers", "units"), [
+    ("precursor_major", 2, {"unit_cells": 1, "reduce_rows": 10}),
+    ("scan_major", 2, {"memory_rows": 1, "reduce_rows": 10}),
+    ("scan_major", 1, {"memory_rows": 1, "reduce_rows": 10}),
+])  # fmt: skip
+def test_every_layout_gives_the_same_crowded_competition(crowded, layout, workers, units, tmp_path, monkeypatch):
+    """F5 of the execution review: the three-target parity test passed on
+    code with the H1 and L3 defects. On a crowded fixture the partitions are
+    many (asserted: the fan-out happened), and candidates and leader ions
+    equal the reference row for row."""
+    bundle, targets, families, ps = crowded
+    kw = dict(mu_run=0.0, k=3)
+    a = C.compete_ladder(bundle, targets, families, ps, layout="scan_major", **kw)
+    assert a.candidates.num_rows > 60 and a.leader_ions.num_rows > 0
+    assert len(set(a.candidates.filter(pc.equal(a.candidates.column("rank"), 1)).column("scan").to_pylist())) == 30
+    assert pc.sum(pc.equal(a.candidates.column("localization_margin"), 0.0)).as_py() > 0  # localization twins
+    _small_units(monkeypatch, **units)
+    b = C.compete_ladder(bundle, targets, families, ps, layout=layout, workers=workers, work_dir=tmp_path,
+                         spill_dir=tmp_path, **kw)  # fmt: skip
+    assert len(b.first.parts["ladder_partials"]) > 10 and len(b.second.parts["ladder_leader_ions"]) > 1
+    assert a.candidates.equals(b.candidates)
+    assert a.leader_ions.equals(b.leader_ions)

@@ -232,26 +232,37 @@ LADDER_PARTIAL_TABLE: pa.Schema = pa.schema(
         pa.field("feature_version", pa.int16(), nullable=False),
         pa.field("identity_family", pa.int64(), nullable=False),
         pa.field("localization_family", pa.int64(), nullable=False),
+        # The K the partition kept this row at (pass 1; C22): a merge at a
+        # larger k than its partitions kept is refused. Null in pass 2's
+        # rows, which are kept by localization family, not by rank. In
+        # ``LADDER_CANDIDATE_TABLE``, the k of the ranking.
+        pa.field("k", pa.int32(), nullable=True),
+        # E is ranked only with a channel in range (n_in_range ≥ 1; C20).
         pa.field("evidence", pa.float64(), nullable=False),
         pa.field("n_in_range", pa.int32(), nullable=False),
         pa.field("n_matched", pa.int32(), nullable=False),
         pa.field("header_match", pa.int8(), nullable=True),
     ],
     # v2: ``pass`` and ``role`` (Codex's review of PR C, M9). v3: the
-    # regime, ``fold`` / ``parameters`` / ``feature_version`` (C18).
-    metadata={b"schema_name": b"LadderPartialTable", b"schema_version": b"3"},
+    # regime, ``fold`` / ``parameters`` / ``feature_version`` (C18). v4:
+    # ``k`` (the Claude review of PR C, C22).
+    metadata={b"schema_name": b"LadderPartialTable", b"schema_version": b"4"},
 )
 
 #: Each partition's count of the eligible candidates it scored at a scan;
-#: the merge sums them.
+#: the merge sums them. ``n_candidates`` and ``n_decoys`` count the ranked
+#: (a channel in range); ``n_uninformative`` the eligible with no channel in
+#: range, E 0 by convention, never ranked (C20).
 LADDER_SCAN_COUNT_TABLE: pa.Schema = pa.schema(
     [
         pa.field("acquisition_id", pa.int64(), nullable=False),
         pa.field("scan", pa.int64(), nullable=False),
         pa.field("n_candidates", pa.int64(), nullable=False),
         pa.field("n_decoys", pa.int64(), nullable=False),
+        pa.field("n_uninformative", pa.int64(), nullable=False),
     ],
-    metadata={b"schema_name": b"LadderScanCountTable", b"schema_version": b"1"},
+    # v2: ``n_uninformative`` (C20).
+    metadata={b"schema_name": b"LadderScanCountTable", b"schema_version": b"2"},
 )
 
 #: Each partition's scored queries, one row per query: the proof that the
@@ -261,8 +272,13 @@ LADDER_SCORED_QUERY_TABLE: pa.Schema = pa.schema(
     [
         pa.field("acquisition_id", pa.int64(), nullable=False),
         pa.field("query", pa.int64(), nullable=False),
+        # The scans the partition scored the query at: summed, the counts'
+        # total, so a table with a query left out (or deduplicated) is
+        # refused (C22).
+        pa.field("n_scans", pa.int64(), nullable=False),
     ],
-    metadata={b"schema_name": b"LadderScoredQueryTable", b"schema_version": b"1"},
+    # v2: ``n_scans`` (C22).
+    metadata={b"schema_name": b"LadderScoredQueryTable", b"schema_version": b"2"},
 )
 
 _COMPETITOR = [
@@ -289,9 +305,13 @@ LADDER_CANDIDATE_TABLE: pa.Schema = pa.schema(
         pa.field("rank", pa.int32(), nullable=False),
         pa.field("n_candidates", pa.int64(), nullable=False),
         pa.field("n_decoys", pa.int64(), nullable=False),
+        pa.field("n_uninformative", pa.int64(), nullable=False),
         pa.field("identity_margin", pa.float64(), nullable=True),
         *[pa.field(f"identity_competitor_{n}", t, nullable=True) for n, t in _COMPETITOR],
         pa.field("identity_competitor_is_decoy", pa.bool_(), nullable=True),
+        # A decoy's set (0 where a decoy records none, as targets_from_library
+        # writes it); null for a target. One set competes (C21).
+        pa.field("identity_competitor_decoy_set", pa.int16(), nullable=True),
         # "none eligible": no candidate of another identity family at the scan.
         pa.field("identity_reason", pa.string(), nullable=True),
         pa.field("localization_margin", pa.float64(), nullable=True),
@@ -301,10 +321,12 @@ LADDER_CANDIDATE_TABLE: pa.Schema = pa.schema(
         pa.field("localization_reason", pa.string(), nullable=True),
         pa.field("best_decoy_target_id", pa.int64(), nullable=True),
         pa.field("best_decoy_evidence", pa.float64(), nullable=True),
+        pa.field("best_decoy_set", pa.int16(), nullable=True),
     ],
     # v2: ``pass`` and ``role`` from the partials (M9). v3: the regime from
-    # the partials (C18).
-    metadata={b"schema_name": b"LadderCandidateTable", b"schema_version": b"3"},
+    # the partials (C18). v4: ``k``, ``n_uninformative`` and the decoy sets
+    # (the Claude review of PR C: C20–C22).
+    metadata={b"schema_name": b"LadderCandidateTable", b"schema_version": b"4"},
 )
 
 

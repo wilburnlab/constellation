@@ -2559,6 +2559,148 @@ joined to targets by `peptide_id`).
     - Without that, competition with fitted offsets was refused for want of the run's identity.
     - `_ladder_run` refuses a fitted offset the sweep read no run for.
     - The leaders' ion rows name their parameters' key (D42).
+- **Decisions after the Claude review of PR C** (three reviewers of 354b034: boundaries, science,
+  execution; fixed on 7ab389f, the merge of PR B's fixes). Each has a test that fails on 7ab389f
+  unless marked a guard.
+  - C20. **A candidate with no channel in range is counted, never ranked** (science F1). Its E is 0 by
+    convention (§3.6 keeps such pairs for the ladder score's p0), and as a score it led noise scans
+    and set every real candidate's margin. An absent ladder is no score, as an absent competitor is
+    no evidence (§3.5).
+    - Both reducers drop pairs with `n_in_range = 0` before keeping, so they never lead and are never
+      an identity or a localization competitor.
+    - `LADDER_SCAN_COUNT_TABLE` (v2) and `LADDER_CANDIDATE_TABLE` count them in `n_uninformative`.
+      `n_candidates` and `n_decoys` count the ranked.
+    - A scan whose every candidate had none in range is counted and has no candidate rows.
+    - The merge and `localize` refuse such a row in their inputs.
+    - The general case, few ions in range pulling E toward 0, stays D39's open question.
+  - C21. **One decoy set competes with the targets** (science F2, boundaries F11).
+    - `library.decoys` says set 0 competes and sets 1 and up are entrapment, and which compete is the
+      FDR's choice. A pooled competition had let a set-1 decoy lead, set the targets' margins and be
+      the best decoy, after which no choice was left.
+    - `compete_ladder(decoy_set=0)` competes the targets with the decoys of that set alone. The other
+      sets' decoys are left out of the plan before the sweep, so they cost nothing.
+    - Entrapment is a competition of its own: `decoy_set=1`, and so on. Per-set columns in one table
+      were the alternative. They would have kept every target row once per set and made each margin
+      a function of the set; separate competitions keep the table's meaning unchanged.
+    - A decoy that records no set is set 0, as `quant.targets` writes one. Targets that hold decoys
+      of other sets and none of the named one are refused.
+    - `LADDER_CANDIDATE_TABLE` (v4) adds `best_decoy_set` and `identity_competitor_decoy_set`. The
+      competition record names the set, so the key differs per set.
+    - The merge and `localize` refuse rows of decoys of two sets.
+  - C22. **The merge checks what it is given** (boundaries F2, F5, F6; science F3, F4).
+    - **K.** `LADDER_PARTIAL_TABLE` (v4) has a `k` column, the K the partition kept each row at (null
+      in pass 2's rows). The merge refuses partials no partition kept, partials kept at two K, and a
+      merge at a k above K: kept at 1 and merged at 3, the true rank 4 had been reported as rank 2.
+      `_keep` refuses keeping rows at a larger K than they were kept at. The candidates' `k` is the k
+      of their ranking.
+    - **Nulls and counts.** Every non-nullable column of the partials, counts, scored queries,
+      candidates and pass-2 rows is checked for nulls, and every count for a negative value, in one
+      function (`_conform`). A null `is_decoy` had been ranked as a target, and a null family had
+      been cast to a garbage key.
+    - **Disjointness.** `LADDER_SCORED_QUERY_TABLE` (v2) gives each query's number of scored scans.
+      Summed, they must equal the counts' pairs (ranked plus uninformative). So a table that leaves
+      a query out, or drops the duplicate row of a query two partitions scored, is refused, and Codex's
+      M3 case no longer passes with an empty or deduplicated table. A partial row's query must be
+      among the scored queries, which must be of the partials' acquisition.
+    - **Limit.** A table whose rows were re-aggregated by summing `n_scans` across partitions is
+      indistinguishable from one partition's output, so the check proves accounting, not provenance.
+      The driver also checks the scored queries against a bitmap of the plan, as before.
+  - C23. **`localize` checks pass 2 against the candidates in every respect** (boundaries F4, science
+    F4).
+    - One acquisition, the candidates' pass, role `localization` (pass 1's partials are not pass 2's
+      statistic), one regime and one decoy set.
+    - Where pass 2 holds a candidate's own (scan, target), it must have the candidate's query, E,
+      m/z and families. Where it holds the candidate's (scan, query), that row must be the candidate's
+      target. A pair held twice is refused.
+    - The own-row check is what keeps a candidate from being its own localization competitor: it had
+      been one, at margin 0, when its pass-2 row came in another localization family.
+    - A NaN candidate m/z and a null pass-2 family are refused, by C11's and C22's checks applied to
+      the candidates as well.
+  - C24. **Families are checked wherever they are built, and travel as a file** (boundaries F1, F7,
+    F8; science F5; execution F2).
+    - `compete_ladder(library=, expected=)` forwards both to `check_family_population`, and the record
+      names which was checked (`population_checked`). Neither is required: §2's handoff asks for the
+      library "where it is at hand", and a hand-built table has none. Without either, families of
+      another population still pass on their own stamp; with `library=`, X's families for the targets
+      of Y (X without a bridging deletion) are refused.
+    - A family table may be a `pyarrow.dataset` of its partitions. It is read once, with §2's
+      `_as_table`, before both the population check and the join. It had crashed.
+    - `FamilyIndex` holds `is_decoy` too and checks itself in `__post_init__`, so every construction
+      goes through C10's checks; `FamilyIndex.of` is one route to it. Ids must be integers: a float
+      21.7 had been truncated to 21, and a dictionary-encoded column, as a hive partition is read
+      back, is decoded. Pass 2's request arrays must be integer arrays of one length; a short one had
+      been broadcast.
+    - With a work directory, the index is written beside the sweep (`competition-*/family-index-<digest>.npy`).
+      A sweep job then unpickles its path and digest (217 bytes, against 75 KB for an index of 3,000 targets held whole) and loads the file once per
+      worker process, checked against the digest. Before, every job pickled 24 bytes per target: 4.6
+      MB at 200,000 targets, about 230 MB projected for the human search space. Without a work
+      directory the sweep runs in memory and the index is passed as it is.
+    - Pass 2's index is narrowed to pass 2's plan.
+    - The localizer's request arrays are still pickled per job. They are bounded by the candidates
+      (scans × K), not the plan.
+  - C25. **Pass, role, acquisition, feature set, versions and keys** (boundaries F3, F9, F10;
+    execution F3; the merge neighbour of PR B's M3).
+    - Both reducers and `compete_ladder` validate `pass_` and `role` through the scorer's
+      `_check_role` (one implementation), and the acquisition through `_check_acquisition`.
+      `localization` is reserved for pass 2.
+    - Both reducers call `check_feature_set`, as PR B made `LadderScorer` and `LadderIonReducer` do.
+    - Keys are canonical. `extra` and the competition record are plain JSON, never `default=str`: a
+      numpy pass had made another key for the same rows. `_ladder_run` refuses a non-JSON `extra`.
+    - The keys leave out what does not change rows. `max_queries` (a chunk size) is out of both. Pass
+      1's record no longer says whether pass 2 runs; the candidates' record does.
+    - The competition record names the candidate and leader-ion table versions.
+    - The merge and `localize` refuse a table that records another schema version, naming both
+      versions. An older table had failed with a `KeyError`.
+  - C26. **The leaders' ions stream into their order** (execution F1).
+    - They were read whole, concatenated and sorted, so pieces and sorted copy were held at once.
+      That was the competition's peak at scale: 2.91 GB at C4, where the merge of PR B's per-row
+      regime had grown the table.
+    - Now each part (one reduce call's output) is sorted alone and written as an Arrow file in
+      batches. The files are merged k-way, holding a batch of each, at most 2^18 rows in all.
+    - `Competition.write` writes the merged stream, so writing does not hold the table.
+      `Competition.leader_ions` still reads it whole, on each access, for a caller that wants the
+      table. `iter_leader_ions()` gives the stream.
+    - The per-competition constants (`role`, `mode`, `g_source`, `fold`, `mu_run`, `parameters`,
+      `feature_version`) stay on every row: **decided, no schema change.** `LADDER_ION_TABLE` is
+      the scorer's per-ion table too, and the fit's input. Its per-row regime (D42) is how a reader
+      refuses rows of two regimes after files are concatenated; metadata does not survive a
+      concatenation. The execution review measured them at about 0.25 GB of the 3.48M leader-ion rows
+      of 2,000 RF30 targets (`parameters` 119 MB, `role` 53, `mode` 50, `g_source` 27). Dictionary
+      encoding would save most of that, but it changes the scorer's and the fit's table, so it is
+      left to the PI.
+  - C27. **`Competition.write` writes a pair** (boundaries F12). Both files are written to temporary
+    names before either replaces what is there. Both carry the competition's key, and
+    `read_competition(out)` refuses a pair whose keys differ: a failure between the two replacements,
+    or files of two competitions side by side.
+  - C28. **The run-identity backstop in `_ladder_run` is removed** (execution F4), as PR B removed its
+    own. A competition reducer is `zero_fills`: it is reduced for every query, eligible or not. So
+    the reducer's guard (`evidence.py`: the sweep read no run for parameters that look runs up)
+    refuses before the driver could. The test that stands is the guard's own, for a reducer that
+    does not join by run, with eligible targets and with none (a guard test; it passes on 7ab389f).
+  - **Tests.** The layout-parity test passed on code with the H1 and L3 defects (execution F5). A
+    crowded fixture now joins it: 30 scans where all 120 targets are eligible, with null and shared
+    precursor ids and E twins across both kinds of family. It is run precursor-major with two
+    workers, and scan-major with one and two workers and spill, and asserts the fan-out (more than 10
+    pass-1 parts, several leader-ion parts). The bench records the process tree's peak RSS (summed,
+    sampled every 50 ms), the process's own high-water mark, its largest child's, the peak swap, the
+    commit, the bundle and its scans (execution F6). `--modes` runs a subset of the modes.
+  - **Fails before.** The new and changed tests were overlaid on 7ab389f (`git archive`): of the file's 59 tests,
+    18 fail and 41 pass. The 18 are 17 of the 19 new tests and the version assertion of
+    `test_partials_and_candidates_carry_pass_and_role` (5 by assertion, 8 by not raising, 4 by a missing
+    API: `library=`, a dataset family table, the sweep record, `read_competition`, and 1 by
+    `_ION_MERGE_ROWS` not existing). The two new tests that pass there are guards: the reducer's
+    run-identity guard (C28) and the crowded layout-parity test. The crowded fixture was also run under
+    9bd089e's code, which had the H1 and L3 defects. There precursor-major with two workers gives other
+    leader ions than scan-major (L3), so the fixture now tells layouts apart. Its candidates agree in
+    all three configurations, so H1 stays covered only by its dedicated test.
+  - **Mutations.** 50 mutants of `compete.py` and `scorer.py`, each removing one check or step of
+    this round, were run against the compete tests. 47 were killed at first. The three survivors were
+    real gaps, now tested, and all three are killed:
+    - a candidate whose (scan, query) row in pass 2 names another target, with its own row absent;
+    - a leader-ion part that arrives unsorted (each part is sorted before the k-way merge; the sweep's
+      parts happened to be sorted);
+    - `merge_partials` given pass 2's rows.
+    50 of 50 are killed.
 - **Measured** (`scripts/bench-ladder-compete.py --synthetic 200 --random 2000 --family-size 4`):
   200 MS2 scans, with every target eligible at every scan, the worst case for the merge;
   precursor-major, one worker.
@@ -2570,6 +2712,13 @@ joined to targets by `peptide_id`).
   | Both passes | 11.8 s | 1.14 GB | 14,266 localization rows; 2,495 ion rows, the leaders' alone |
 
   Not measured: a real run (RF30's scorer bench took 732 s per mode).
+- **Measured after the Claude review of PR C** (RF30, `--random 2000 --rt-window 2 --modes compete-localize`,
+  precursor-major, one worker; `/var/tmp/bench-ladder/C5` against `C4`). Both passes and the merge took
+  545 s, against 503 s. Another job ran beside it for part of the time, so 545 s is an upper bound. The
+  process tree peaked at 2.07 GB of resident memory: the driver 2.07 GB, its largest sweep worker
+  0.47 GB, no swap. C4 measured 2.91 GB with the same rows: 193,419 candidates and 3,478,828
+  leader-ion rows. Writing took 11 s. The leader-ion file is 56.7 MB, against 28.2 MB, because it is
+  written a merged piece at a time (smaller row groups compress less).
 - **Not done.**
   - Rank-1 agreement with the prototype's `percand` on a real run needs protostar's output; the PI
     runs it.
