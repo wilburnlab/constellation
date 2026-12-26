@@ -1740,6 +1740,51 @@ widening now reaches) and review 6's `test_l6_…` (its stand-in for `_build_par
   API: `windows.{UNCORRECTED_AXIS_ERROR, UNKNOWN_UNCORRECTED_AXIS_ERROR}`,
   `WindowTotals.unapplied_axis`; `finish_precursor_major` takes no `key=` and needs `read=`.
 
+### The fifth Claude review of §1.5 (2026-12-26)
+
+One Claude reviewer read 5f62ecf..539bbf4 for boundaries, science and execution at once (`s15e-combined.md`
+under `/var/tmp/ladder-review/claude/`, probes under `/var/tmp/claude-review/s15e-combined/probes/`). Its
+independent oracle of the reach agreed with the code on all 2,720 runs it made; it found one low-to-medium
+issue in the stored-curve rule, a low regression, three untested lines and a nit. Every finding is fixed,
+with tests in `tests/test_massspec_sweep_review9.py`. Of its 28 cases, 25 fail on 539bbf4 (the file run on an
+archive of it, `/var/tmp/s15-fix5/fails_before.log`). The 3 that pass there pin rules already in place: the
+shift still widens the side it reads toward, and F3's two. A mutation check (`/var/tmp/s15-fix5/mut/mutate.py`,
+log `log.txt`) ran the review's mutants, re-pointed at the changed code, and this round's, at least one per
+fix: 26 mutants against reviews 9 to 6 and the m/z axis tests. It killed 25. The survivor,
+`finish_keep_metadata`, is equivalent: the `group_by(...).aggregate` that follows drops schema metadata anyway.
+Two of this round's mutants on the hull's high side (`hull_high_signed`, `no_clamp_high`) survived
+until the two `test_f1_…reach_up…` tests were added. Those tests use a plan whose channels are M+1 to M+3, so
+that an isotope without a channel lies below the window.
+
+| # | Finding | Fix | Before → after | Test |
+|---|---|---|---|---|
+| F1 | A curve stored and not applied was trusted as a signed offset. The reach moved wholly to the curve's side, or was empty where the shift exceeded the match tolerance. An Orbitrap curve of ±0.03 Th, which S1-a judged too jagged to read as an offset, so made the reach one-sided. On the reviewer's probe, an M+3 without a channel, 3 ppm beyond the window and read 4 ppm low inside it, was counted as the rest's in a share called complete | The reach is the hull of the uncorrected position and the shifted one, `[min(0, s) − e, max(0, s) + e]`, inside the match tolerance (the reviewer's first remedy; decided below). It is never empty, so the empty-reach guard is removed | 0.980 complete → null, `no_channel` (FTMS at +0.005, ±0.03 Th; ion trap at −0.5 Th) | `test_f1_…` (five, 13 cases) |
+| F2 | Since 539bbf4, `window_totals` on no curve reads the stored curve. A malformed one raised `TypeError`, `AttributeError` or `KeyError`, not the `ValueError` that marks a curve refused, so the totals failed where 5f62ecf computed them | `load_mz_axis` refuses a file without `x.massspec.mz_axis` metadata, and `MzAxis` refuses parameters that are not a mapping and a table without `level`, `mz` or `shift_th`, each as a `ValueError`. `window_totals` then takes the curve as none, and `summarize_bundle` names it among the curves refused | error → none | `test_f2_…` (four, 12 cases) |
+| F3 | Two changed lines were untested: the MS1 branch of a curve whose levels differ, and an MS2-only curve counting as none | A test for each (both pin 539bbf4's behaviour) | — | `test_f3_…` (two) |
+| F4 | `finish_precursor_major` given another bundle's read said its points "changed while … built", because its own stat check ran first | The seal and own-files check (`_check_own_read`, shared with `check_digests`) runs first, then the stat check, then `layout_key` | wrong reason → "not of its own peak parts" | `test_f4_…` |
+
+### Decisions after the fifth Claude review of §1.5 (2026-12-26)
+
+- **F1, decided by the session leading the review round, for the PI to confirm.** This replaces the signed
+  rule of the fourth pass. A curve stored and not applied says how far the axis may read off, but nothing
+  checks it against this run's points. The reach therefore spans both positions:
+  `[max(−a, min(0, s) − e), min(a, max(0, s) + e)]`, where `s` is the curve's MS1 shift at the isotope's m/z,
+  `e` is the analyzer's error (`OBSERVATION_ERROR`, as on a corrected axis), and `a` is half the match
+  tolerance. It keeps the signed rule's gain on the side the axis reads toward. On the other side it costs
+  the analyzer's own error, which is the rule for a corrected axis. On RF30, whose curve reads low
+  everywhere (−0.153 to −0.103 Th), it changes nothing: the reviewer's population re-run with the hull
+  (`/var/tmp/s15-fix5/prev/prevalence5.py`, logs `hull.log` and `after.log`) gives 1,650 complete M0–M2
+  shares and 0.7 expected mis-counted under both rules, and 14,738 complete with M0–M7. Only 2 eligible
+  (window, isotope) pairs without a channel change their reach, both in shares already incomplete. The
+  reviewer's other remedy, the signed rule for trusted analyzers only, was not taken: it needs a judgement
+  of which curves to trust that the data do not yet support.
+- **F2.** One error type, `ValueError`, for every malformed curve, so every caller's rule "a curve refused
+  on reading counts as none" holds.
+- **Schema and version changes:** `WINDOW_TOTALS_VERSION` 10 (`CoIsolation`'s `complete` and `status`
+  change where a curve is stored and not applied; the totals' values do not). API: no change in names.
+  `MzAxis` and `load_mz_axis` raise `ValueError` where they raised other errors or accepted a malformed
+  curve.
+
 ## Still to do
 
 - P7: the two-pass gate is built inside a precursor-major unit (`gate_first`, above); the scan-major

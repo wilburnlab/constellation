@@ -424,6 +424,18 @@ def _stat_stamp(files) -> tuple:
     return tuple(out)
 
 
+def _check_own_read(bundle: Path, read) -> None:
+    """``read`` is :func:`read_bundle`'s, sealed in this process, and of
+    ``bundle``'s own files (not their stat: :func:`check_digests`)."""
+    if not isinstance(read, BundleRead) or read._seal != _seal_of(read.bundle, read.digests, read.stamp):
+        raise ValueError(f"{bundle}: a bundle's files are given as read_bundle read them (its BundleRead, "
+                         f"made in this process), not as digests and a stat put together")  # fmt: skip
+    own = [os.path.abspath(f) for f in bundle_files(bundle)]
+    given = [os.path.abspath(f) for f, _ in read.digests]
+    if read.bundle != os.path.abspath(bundle) or given != own:
+        raise ValueError(f"{bundle}: the file digests given are not of its own peak parts and scan metadata")
+
+
 def check_digests(bundle: Path | str, read: BundleRead) -> None:
     """Refuse ``read`` (:func:`read_bundle`'s) unless it is of ``bundle``'s
     own files, each in its place (:func:`bundle_files`), as they are now.
@@ -436,13 +448,7 @@ def check_digests(bundle: Path | str, read: BundleRead) -> None:
     peaks were replaced, judged its stale layout current). And anything not
     made by :func:`read_bundle` in this process: digests and a stat given
     apart could pair stale digests with a stat taken now (its third pass)."""
-    if not isinstance(read, BundleRead) or read._seal != _seal_of(read.bundle, read.digests, read.stamp):
-        raise ValueError(f"{bundle}: a bundle's files are given as read_bundle read them (its BundleRead, "
-                         f"made in this process), not as digests and a stat put together")  # fmt: skip
-    own = [os.path.abspath(f) for f in bundle_files(bundle)]
-    given = [os.path.abspath(f) for f, _ in read.digests]
-    if read.bundle != os.path.abspath(bundle) or given != own:
-        raise ValueError(f"{bundle}: the file digests given are not of its own peak parts and scan metadata")
+    _check_own_read(bundle, read)
     if stat_stamp(bundle) != read.stamp:
         raise ValueError(f"{bundle}: its peak parts or scan metadata changed since the file digests given were "
                          f"read: read them again")  # fmt: skip
@@ -484,6 +490,10 @@ def finish_precursor_major(bundle: Path | str, counts: Iterable[pa.Table], *, re
     if not isinstance(read, BundleRead):
         raise TypeError("finish_precursor_major needs the read the build took before it read the parts "
                         "(read_bundle's)")  # fmt: skip
+    # The read judged as this bundle's first, its stat after: until the
+    # Claude review of §1.5, its fifth pass, the stat came first and named
+    # another bundle's read a change during the build.
+    _check_own_read(bundle, read)
     if stat_stamp(bundle) != read.stamp:
         raise ValueError(f"{bundle}: its peak parts or scan metadata changed while its precursor-major layout was "
                          f"built from them: build it again on a bundle no one is writing")  # fmt: skip

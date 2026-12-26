@@ -104,9 +104,14 @@ query's own alike (Codex's second review of §1.5):
   within its analyzer's error of it (``OBSERVATION_ERROR``, the larger of
   the brackets of positive weight), never wider than the match tolerance
   (until the third pass the tolerance itself). On an axis no curve
-  corrects, that error is widened by ``UNCORRECTED_AXIS_ERROR``, or, where
-  the bundle stores a curve the sweep does not apply, moved by its shift at
-  the isotope's m/z (its fourth pass: RF30's MS1 reads 0.10–0.15 Th low).
+  corrects, that error is widened by ``UNCORRECTED_AXIS_ERROR`` (its fourth
+  pass: RF30's MS1 reads 0.10–0.15 Th low), or, where the bundle stores a
+  curve the sweep does not apply, taken about both the uncorrected position
+  and the curve's shift s at the isotope's m/z, ``[min(0, s) − e,
+  max(0, s) + e]`` (its fifth pass: a stored curve is not trusted at face
+  value; until then the reach was ``[s − e, s + e]``, one-sided for an
+  Orbitrap curve too jagged to read as an offset, and empty for a shift
+  beyond the tolerance).
 
   The interpolation weight of the bracket after is
   ``f = (t − t_prev) / (t_next − t_prev)`` (½ where the two share a time).
@@ -197,7 +202,9 @@ __all__ = [
 #: corrects, that error is widened by ``UNCORRECTED_AXIS_ERROR`` (or moved
 #: by a stored curve not applied), and it is judged on the brackets of
 #: positive weight only.
-WINDOW_TOTALS_VERSION = 9
+#: 10 (its fifth pass): a stored curve not applied widens the reach to
+#: span both the uncorrected position and its shift, never moving it.
+WINDOW_TOTALS_VERSION = 10
 
 WINDOW_TOTAL_TABLE: pa.Schema = pa.schema(
     [
@@ -814,8 +821,8 @@ class WindowTotals:
     axis: object | None = field(default=None, compare=False, repr=False)
     #: The curve the bundle stores, when the totals are on none
     #: (``mz_axis`` None) and it has one whose MS1 branch is determined: not
-    #: applied, but where an MS1 point lies from its ion is its shift
-    #: (:func:`co_isolation`, which otherwise widens by
+    #: applied, but an MS1 point may lie at its shift as well as where no
+    #: curve moves it (:func:`co_isolation`, which otherwise widens by
     #: :data:`UNCORRECTED_AXIS_ERROR`). Found again by every
     #: :func:`window_totals`, so it is not in the totals' key.
     unapplied_axis: object | None = field(default=None, compare=False, repr=False)
@@ -1201,16 +1208,24 @@ def co_isolation(batch, totals: WindowTotals, *, level: int = 2, queries: np.nda
         # 0.10–0.15 Th low, beyond the ion trap's 0.1 Th, and an M+3 0.1 to
         # 0.2 Th beyond the window, observed inside it, was the rest's in a
         # share called complete).
+        # A curve stored and not applied is not trusted at face value: the
+        # point may lie at the shifted position or at the uncorrected one, so
+        # the reach spans both, [min(0, s) − e, max(0, s) + e] (the Claude
+        # review of §1.5, its fifth pass: an Orbitrap curve of ±0.03 Th, too
+        # jagged to read as an offset, moved a 5 ppm reach wholly to one side,
+        # and a shift beyond the tolerance emptied it, so an M+3 observed
+        # inside the window was the rest's in a share called complete).
         offset = np.zeros(a_mz.size)
         if totals.mz_axis is None:
             if totals.unapplied_axis is not None:
                 offset = totals.unapplied_axis.shift(1, a_mz)
             else:
                 error = error + _uncorrected_half(scans, used, a_mz)
-        low = np.maximum(-a_half, offset - error)
-        high = np.minimum(a_half, offset + error)
-        reach_ok[near] = (low <= high) & (a_mz + high >= scans.lower[r[a_pair]]) & \
-            (a_mz + low <= scans.upper[r[a_pair]])  # fmt: skip
+        # Never empty: the uncorrected position (0) is always in it, so the
+        # guard against low > high a reach about s alone needed is gone.
+        low = np.maximum(-a_half, np.minimum(0.0, offset) - error)
+        high = np.minimum(a_half, np.maximum(0.0, offset) + error)
+        reach_ok[near] = (a_mz + high >= scans.lower[r[a_pair]]) & (a_mz + low <= scans.upper[r[a_pair]])
     need = (share >= plan.isolation.epsilon) & ((tr.weight > 0) | reach_ok)
     pair, k = pair[need], k[need]
     if k.size and int(k.max()) > 62:

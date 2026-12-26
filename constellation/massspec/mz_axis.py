@@ -40,6 +40,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from importlib import resources
@@ -130,6 +131,16 @@ class MzAxis:
     parameters: dict[str, Any]
 
     def __post_init__(self) -> None:
+        # A curve of the shape the module writes, or a ValueError, so that
+        # whoever takes an unreadable curve as none catches one kind of
+        # error (the Claude review of §1.5, its fifth pass: parameters not a
+        # mapping, or a column missing, gave AttributeError and KeyError and
+        # broke ``window_totals`` on a bundle storing such a file).
+        if not isinstance(self.parameters, Mapping):
+            raise ValueError(f"m/z axis {self.key!r}: its parameters are not a mapping")
+        missing = [n for n in ("level", "mz", "shift_th") if n not in self.table.column_names]
+        if missing:
+            raise ValueError(f"m/z axis {self.key!r}: no {', '.join(missing)} column")
         # Every knot a finite m/z and shift, checked where a curve is made,
         # read or saved: a knot of NaN shift made every corrected m/z NaN,
         # refused by the sweep (``Ledger.on_axis``) but read as NaN spectra
@@ -491,7 +502,10 @@ def load_mz_axis(bundle_dir: Path | str, key: str = LATEST) -> MzAxis | None:
     if not path.is_file():
         raise ValueError(f"{Path(bundle_dir).name} has no m/z axis {key!r}: it has {list_mz_axes(bundle_dir)}")
     table = pq.read_table(path)
-    parameters = json.loads(table.schema.metadata[b"x.massspec.mz_axis"].decode())
+    raw = (table.schema.metadata or {}).get(b"x.massspec.mz_axis")
+    if raw is None:
+        raise ValueError(f"{Path(bundle_dir).name}: m/z axis {key!r} records no parameters")
+    parameters = json.loads(raw.decode())
     return MzAxis(key=key, table=table, parameters=parameters)
 
 
