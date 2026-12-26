@@ -270,6 +270,11 @@ class Modification:
 # ──────────────────────────────────────────────────────────────────────
 
 
+#: How far a custom modification's mass may lie from what its heavy atoms
+#: imply (Da; ``ModVocab.register_custom``).
+HEAVY_ATOM_MASS_TOLERANCE = 5e-4
+
+
 @dataclass(slots=True)
 class ModVocab:
     """Registry of `Modification` objects, indexable by id or alias.
@@ -396,7 +401,31 @@ class ModVocab:
         with `"CUSTOM:"` to make non-UNIMOD provenance obvious in logs.
         Typical use is in notebooks or per-project init scripts —
         constellation never auto-loads custom mods at import time.
-        ``heavy_atoms`` names its heavy isotopes (:attr:`Modification.heavy_atoms`)."""
+        ``heavy_atoms`` names its heavy isotopes (:attr:`Modification.heavy_atoms`),
+        whose excess over their elements' monoisotopic masses its mass must
+        carry: ``mass_override`` (or the composition's mass) equal to the
+        composition's mass plus that excess, within
+        :data:`HEAVY_ATOM_MASS_TOLERANCE` Da, as every packaged UNIMOD label's
+        does (within 2·10⁻⁶ Da). A ³⁴S label registered with no mass had its
+        peptide at ³²S's m/z while its isotopes were modelled as ³⁴S's (the
+        fourth Claude review of §1.3, S-E)."""
+        if heavy_atoms:
+            from constellation.core.chem.elements import ELEMENTS
+            from constellation.core.sequence.proforma import parse_isotope_label
+
+            excess = 0.0
+            for label, count in dict(heavy_atoms).items():
+                mass_number, symbol = parse_isotope_label(str(label))
+                element = ELEMENTS[symbol]
+                excess += int(count) * (element.isotope_mass(mass_number) - element.monoisotopic_mass)
+            implied = delta_composition.mass + excess
+            given = delta_composition.mass if mass_override is None else float(mass_override)
+            if abs(given - implied) > HEAVY_ATOM_MASS_TOLERANCE:
+                raise ValueError(
+                    f"{id}: heavy_atoms {dict(heavy_atoms)} put its mass at {implied:.6f} Da (its composition's "
+                    f"{delta_composition.mass:.6f} plus their excess {excess:.6f}), and it is given as {given:.6f}: "
+                    f"give mass_override={implied:.6f}, or heavy atoms its mass carries"
+                )
         mod = Modification(
             id=id,
             name=name,

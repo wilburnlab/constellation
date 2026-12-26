@@ -1587,6 +1587,17 @@ whose sum over i is the transmitted share S.
     for; a part's source cannot be cleared; caller arrays are copied; impossible fragment charges
     and abundances are refused. `XIC_TRACE_SCHEMA_VERSION` 4 (gated traces follow the reach rule).
 
+- **After the fourth Claude review of §1.3 (2026-12-26; the ladder-evidence plan's §1.3 decisions
+  35–47).** For the sweep: a labelled ion's lighter forms are floored by each labelled atom's
+  enrichment (`ShadowSettings.enrichment`, 99 atom %, `label_enrichment` per label) and convolved
+  with its natural isotopes; every label path is **experimental; needs SILAC test data** (a sweep
+  warns once with `core.warnings.ExperimentalWarning` and stamps `x.massspec.sweep.experimental`);
+  own positions are computed at an internal tail (the floor × 10⁻⁶), not `Isolation.tail`; the
+  sweep's files are read with `partitioning=None` (a `work_dir` holding `=` failed);
+  `QueryPlan.verified` is the chemistry it was given under, across pickling; `with_bounds` moves
+  RT, MS1 bounds and assigned scans and keeps it; `sweep_precursor_major` verifies.
+  `SWEEP_SCHEMA_VERSION` stays 14.
+
 ## Still to do
 
 - P7: the two-pass gate is built inside a precursor-major unit (`gate_first`, above); the scan-major

@@ -332,7 +332,7 @@ def _own_shifts_of(plan) -> dict:
     tops = {}
     for q, seq in enumerate(seqs):
         tops[q] = O.envelope_top(O.precursor_atoms(seq)[0])
-        assert bool(env.modelled[q]) and tops[q] == int(env.counts()[q]) - 1
+        assert bool(env.modelled[q]) and O.envelope_top(O.precursor_atoms(seq)[0], tail=1e-6) == int(env.counts()[q]) - 1
     out = {}
     for c in range(ch.n):
         assert int(ch.loss[c]) == 0 and int(ch.isotope[c]) == 0

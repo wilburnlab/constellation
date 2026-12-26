@@ -432,7 +432,7 @@ def window_totals(bundle, *, isolation=None, mz_axis: str | None = None, store: 
     if recompute:
         store = False
     elif stages.is_done(where, key):
-        table = pq.read_table(where / "totals.parquet")
+        table = pq.read_table(where / "totals.parquet", partitioning=None)
         meta = table.schema.metadata or {}
         return _kept(WindowTotals(table, key, source=meta[_SOURCE_KEY].decode(), mz_axis=axis_key,
                                   transmission=json.loads(meta[_TRANSMISSION_KEY]), mz_axis_digest=axis_digest,
@@ -703,7 +703,7 @@ def _kept_table(path: Path, key: str) -> pa.Table:
     token = (str(path), key)
     found = _TABLES.get(token)
     if found is None:
-        found = pq.read_table(path)
+        found = pq.read_table(path, partitioning=None)
         if (found.schema.metadata or {}).get(b"x.massspec.sweep.window_totals_key", b"").decode() != key:
             raise ValueError(f"{path} holds window totals of another key than {key}")
         _TABLES[token] = found

@@ -132,9 +132,8 @@ def _top(plan: QueryPlan, precursor_nat: dict, q: int = 0) -> int:
     plan's."""
     if plan.isolation.envelope == "monoisotopic":
         return 0
-    top = O.envelope_top(precursor_nat)
-    assert top == int(plan.isolation_envelope.counts()[q]) - 1
-    return top
+    assert O.envelope_top(precursor_nat, tail=1e-6) == int(plan.isolation_envelope.counts()[q]) - 1
+    return O.envelope_top(precursor_nat)
 
 
 def _own(plan: QueryPlan, level: int, at) -> list[list[int]]:
@@ -294,7 +293,7 @@ def test_pi_a_placed_isotope_past_the_ion_s_reach_is_not_its_own(tmp_path, floor
     seq = "<13C><15N>GGG" + "M" * 40 + "GGG"
     p = compile_queries(_targets([(seq, 2)]), levels=[2], channels=ChannelSettings(fragment_isotopes=21))
     top = _top(p, O.precursor_atoms("GGG" + "M" * 40 + "GGG", labels=("13C", "15N"))[0])
-    assert top == 22
+    assert O.envelope_top(O.precursor_atoms("GGG" + "M" * 40 + "GGG", labels=("13C", "15N"))[0], tail=1e-6) == 22
     ch = p.fragments
     pick = np.flatnonzero((ch.ion_type == B) & (ch.position < 3) & (ch.fragment_charge == 1) & (ch.isotope == 0))
     mz = np.sort(ch.mz[pick])
@@ -314,7 +313,10 @@ def test_pi_a_placed_isotope_past_the_ion_s_reach_is_not_its_own(tmp_path, floor
         assert rows[local]["exposed"] == 40 - len(want) and rows[local]["dexp"] == 40.0 - len(want)
         assert all(k <= O.reach(nat) for k in want)
         lighter += [k for k in want if k < 0]
-    assert lighter  # the labels' lighter forms are among them
+    # The labels' lighter forms are among them unfloored; at the floor, b2⁺ and
+    # b3⁺ lack at most 3 of their neutrons above it at 99 atom % (the fourth
+    # Claude review of §1.3, the PI's purity floor), none at k ≤ −4.
+    assert bool(lighter) == (floor == 0)
     b1 = int(pick[np.argmin(ch.position[pick])] - ch.offsets[0])
     assert rows[b1]["exposed"] == (40 if floor else 38)
 

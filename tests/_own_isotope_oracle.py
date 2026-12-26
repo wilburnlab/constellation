@@ -71,6 +71,10 @@ MODS = {
     # Natural C2 and four deuterium added (none replaced): CH2 twice, as CHD2.
     "Dimethyl:2H(4)": ("C2", [(None, "2H", 4)]),
     "Delta:S(-1)Se(1)": ("S-1Se", []),
+    # Isobaric tags (UNIMOD's compositions): natural atoms and heavy ones
+    # added, none replaced (the fourth Claude review of §1.3, F2).
+    "TMT6plex": ("C8H20NO2", [(None, "13C", 4), (None, "15N", 1)]),
+    "TMTpro": ("C8H25NO3", [(None, "13C", 7), (None, "15N", 2)]),
     # A custom label of one ³⁴S for a natural S (registered by the test).
     "CUSTOM:34S": ("", [("S", "34S", 1)]),
 }
@@ -257,7 +261,7 @@ def exact_joint_bruteforce(fnat, cnat, T):
 FLOOR = 1e-6
 
 
-def lighter_masses(heavy, s):
+def lighter_masses(heavy, s):  # kept for reference; own_shifts uses lighter_ways
     """The masses (Da) a labelled ion lacks in each of its forms lacking
     ``s`` neutrons: each of its fixed heavy atoms (``heavy``, labels) its
     element's lightest isotope or not, the neutrons they lack summing to
@@ -274,9 +278,31 @@ def lighter_masses(heavy, s):
     return [m for m, r in zip(out, need) if r == s]
 
 
-def envelope_top(nat, tail=1e-6, nbins=200):
+def lighter_ways(heavy, enrichment=0.99):
+    """Every way a labelled ion's fixed heavy atoms (``heavy``) can lack
+    neutrons, each atom its element's lightest isotope with probability
+    1 − p (``enrichment``: one atom fraction, or a dict by label): (neutrons
+    lacked, mass lacked in Da, its probability over the fully labelled
+    form's). Written for the fourth Claude review of §1.3 (the PI's purity
+    floor) from the binomial, independently of production."""
+    kinds = {}
+    for h in heavy:
+        kinds[h] = kinds.get(h, 0) + 1
+    ways = [(0, 0.0, 1.0)]
+    for h, n in sorted(kinds.items()):
+        p = enrichment.get(h, 0.99) if isinstance(enrichment, dict) else enrichment
+        lost = HEAVY[h] - lightest(HEAVY_ELEMENT[h])[1]
+        step = [(c * EXCESS[h], c * lost, math.comb(n, c) * ((1 - p) / p) ** c if c else 1.0) for c in range(n + 1)]
+        ways = [(s + a, m + b, r * q) for s, m, r in ways for a, b, q in step]
+    return [w for w in ways if w[0] > 0 and w[2] > 0]
+
+
+def envelope_top(nat, tail=FLOOR * 1e-6, nbins=200):
     """The last isotope (from M0) of a precursor's isolation envelope: where
-    its cumulative share from M0 first reaches 1 − ``tail``."""
+    its cumulative share from M0 first reaches 1 − ``tail``. By default at
+    the own rule's tail, the floor × 10⁻⁶ (decision (d) of the fourth
+    Claude review of §1.3); the plan's own envelope stops at
+    ``Isolation.tail``, 1e-6 by default."""
     P, _ = envelope(nat, nbins)
     total = 0.0
     for j, p in enumerate(P[offset(nat):]):
@@ -297,7 +323,7 @@ def joint_shares(nat, complement, top, nbins):
 
 
 def own_shifts(nat, heavy, mz, charge, isotope, bottom, top, shifts, spacing, *, on_spacing, ppm=20.0, nbins=None,
-               floor=FLOOR, envelope_top=None, complement=None):
+               floor=FLOOR, envelope_top=None, complement=None, enrichment=0.99):
     """The shifts k at which a channel's shadow position (``mz + k·spacing /
     charge``) lies on its ion's own isotope j = ``isotope + k`` (from its
     monoisotopic isotopologue, M0): one the ion can have that its plan
@@ -306,17 +332,25 @@ def own_shifts(nat, heavy, mz, charge, isotope, bottom, top, shifts, spacing, *,
     The ion is ``nat`` (its natural atoms by element) and ``heavy`` (its
     fixed heavy atoms, labels; 0 or None for none). It can have isotopes
     from its lightest form (each heavy atom its element's lightest isotope,
-    or an element whose monoisotopic isotope is not its lightest, such as
-    selenium, at its lightest) to its reach above M0, and, for a fragment
-    whose precursor's envelope sends M0..M0 + ``envelope_top``, no more
-    than that. An isotope its natural atoms give (j at or above the
-    lightest natural one) whose share is below ``floor`` of the apex is not
-    its own: the share P_F, or for such a fragment its joint share over
-    that envelope with its ``complement``'s atoms. A lighter form of the
-    heavy atoms has no floor, and is within tolerance where any of its ways
-    of lacking those neutrons is. Its channel of isotope ``isotope`` is at
-    ``mz``, on the ¹³C spacing from M0 (``on_spacing``, an MS1 channel) or
-    at that isotope's mean (a fragment's)."""
+    and an element whose monoisotopic isotope is not its lightest, such as
+    selenium, at its lightest: their depths summed) to its reach above M0.
+    A fragment (``envelope_top`` not None) carries no more than its
+    precursor's envelope sends plus what its ``complement`` can lie below
+    its own M0 (selenium's six): ``envelope_top`` 0 is the monoisotopic
+    isolation, where the floor is on its joint share J over M0 with its
+    complement; above 0 a modelled envelope, whose top the oracle takes at
+    the own rule's tail (the floor × 10⁻⁶) from the precursor's atoms (the
+    fragment's and its complement's), and the floor on the fragment's own
+    P_F. An isotope its natural atoms give whose share is below ``floor``
+    of the apex is not its own. A lighter form lacking s neutrons
+    (:func:`lighter_ways`, from each label's ``enrichment``) is convolved
+    with the ion's natural bins: its component at natural bin t is isotope
+    t − s, at M0 + (bin mean − M0 − mass lacked) / z, own where within
+    tolerance and its share (the way's probability over the full form's
+    times P(t) over the natural apex) is at least ``floor`` (above 0 at a
+    floor of 0). Its channel of isotope ``isotope`` is at ``mz``, on the
+    ¹³C spacing from M0 (``on_spacing``, an MS1 channel) or at that
+    isotope's mean (a fragment's)."""
     heavy = list(heavy or [])
     shifts = list(shifts)
     ref = offset(nat)
@@ -324,14 +358,23 @@ def own_shifts(nat, heavy, mz, charge, isotope, bottom, top, shifts, spacing, *,
              for el, n in nat.items() if n)
     nb = nbins or max(isotope + max(shifts) + 2, 40, int(mu + 6 * math.sqrt(max(mu, 1.0)) + 3)) + ref
     P, mean = envelope(nat, nb)
+    apex_p = max(P)
     if envelope_top is None:
         share = P
         upper = reach(nat) - ref
+    elif envelope_top == 0:
+        share = joint_shares(nat, complement, 0, nb)
+        upper = min(reach(nat) - ref, offset(complement))
     else:
-        share = joint_shares(nat, complement, envelope_top, nb)
-        upper = min(reach(nat) - ref, envelope_top)
+        precursor = dict(nat)
+        for el, n in complement.items():
+            precursor[el] = precursor.get(el, 0) + n
+        share = P
+        upper = min(reach(nat) - ref, globals()["envelope_top"](precursor, tail=floor * 1e-6) + offset(complement)
+                    if floor > 0 else reach(nat) - ref)
     apex = max(share)
-    low = min(-sum(EXCESS[h] for h in heavy), -ref)
+    ways = lighter_ways(heavy, enrichment)
+    low = -sum(EXCESS[h] for h in heavy) - ref
     mono_nat = sum(n * mono(el)[1] for el, n in nat.items() if n)
     at_m0 = mean[0] if ref == 0 else mono_nat
     if on_spacing:
@@ -344,17 +387,24 @@ def own_shifts(nat, heavy, mz, charge, isotope, bottom, top, shifts, spacing, *,
         pos = mz + k * spacing / charge
         if not (low <= j <= upper):
             continue
-        b = j + ref
-        if 0 <= b < nb and share[b] < floor * apex:
-            continue
         tol = ppm * 1e-6 * pos
-        if 0 <= b < nb and P[b] > 0:
+        b = j + ref
+        natural = 0 <= b < nb and P[b] > 0 and (j >= 0 or ref > 0)
+        faint = 0 <= b < nb and share[b] < floor * apex
+        near = False
+        if natural and not faint:
             near = abs(m0 + (mean[b] - at_m0) / charge - pos) <= tol
-        elif b >= 0:
+        elif b >= 0 and not faint and j >= 0:
             near = abs(m0 + j * DELTA / charge - pos) <= tol
-        else:
-            near = any(abs(m0 - lost / charge - pos) <= tol for lost in lighter_masses(heavy, -j))
-        if bottom <= j <= top or near:
+        if j < 0:
+            for s, lost, r in ways:
+                t = j + s + ref
+                if s < -j - ref or not 0 <= t < nb or P[t] <= 0:
+                    continue
+                if (r * P[t] / apex_p >= floor if floor > 0 else r > 0) and \
+                        abs(m0 + (mean[t] - at_m0 - lost) / charge - pos) <= tol:
+                    near = True
+        if (bottom <= j <= top and not faint) or near:
             out.append(k)
     return out
 

@@ -98,8 +98,10 @@ def _ms2_mismatches(case: str, floor: float, isolation: str) -> list:
     if isolation == "monoisotopic":
         top = 0
     elif env.modelled[0]:
+        # The plan's envelope stops at its isolation's tail; the own rule's
+        # at its own (decision (d) of the fourth Claude review of §1.3).
+        assert O.envelope_top(pnat, tail=1e-6) == int(env.counts()[0]) - 1
         top = O.envelope_top(pnat)
-        assert top == int(env.counts()[0]) - 1
     else:
         top = None
     bad = []
@@ -163,18 +165,23 @@ def test_s5_a_fragment_of_an_m0_precursor_has_no_own_isotope_above_m0(sequence, 
 
 
 def test_s6_a_silac_partner_s_lighter_forms_have_no_floor():
-    """S6 (kept for the PI): label purity is not modelled, so a heavy
-    partner's lighter forms are its own whatever their share: SILAC K8's
-    M0 excludes k = −8..−4 (every way of lacking 4 to 8 of its ¹³C₆ ¹⁵N₂
-    neutrons lies within 20 ppm of its position, at their own spacing; on
-    the ¹³C spacing it was −6..−4) and exposes 35 of 40 below M0 where its
-    light partner exposes all."""
+    """S6, as the PI decided it (2026-12-26, the fourth Claude review of
+    §1.3): a heavy partner's lighter forms have the shares its label's
+    enrichment gives them (99 atom % by default) and the 10⁻⁶ floor holds
+    them as it holds any isotope. SILAC K8's M0 at 99 % lacks at most 3 of
+    its 8 neutrons above the floor, so it excludes nothing at k ≤ −4 and
+    exposes all 20 below M0, as its light partner does; unfloored
+    (``own_floor=0``) every way of lacking 4 to 8 is its own, k = −8..−4
+    (each within 20 ppm of its position at its own spacing; on the ¹³C
+    spacing it was −6..−4)."""
     heavy = compile_queries(_targets([("PEPTIDEK[Label:13C(6)15N(2)]", 2)]), levels=[1],
                             channels=ChannelSettings(isotope_offsets=(0, 1, 2)))  # fmt: skip
     light = compile_queries(_targets([("PEPTIDEK", 2)]), levels=[1], channels=ChannelSettings(isotope_offsets=(0, 1, 2)))
     h = _shifts(heavy.own_positions_at(1, np.array([0]), ShadowSettings())[0])
+    unfloored = _shifts(heavy.own_positions_at(1, np.array([0]), ShadowSettings(own_floor=0.0))[0])
     l_ = _shifts(light.own_positions_at(1, np.array([0]), ShadowSettings())[0])
-    assert [k for k in h if k < 0] == [-8, -7, -6, -5, -4] and [k for k in l_ if k < 0] == []
+    assert [k for k in h if k < 0] == [] and [k for k in l_ if k < 0] == []
+    assert [k for k in unfloored if k < 0] == [-8, -7, -6, -5, -4]
 
 
 def test_s3_a_34s_label_lacks_two_neutrons_not_four(monkeypatch):
@@ -186,7 +193,8 @@ def test_s3_a_34s_label_lacks_two_neutrons_not_four(monkeypatch):
     from constellation.massspec.peptide.fragment_envelope import lighter_steps, precursor_compositions
 
     vocab = _fresh_vocab(monkeypatch)
-    vocab.register_custom("CUSTOM:34S", "Label34S", Composition.from_formula("H0"), heavy_atoms={"34S": 1})
+    vocab.register_custom("CUSTOM:34S", "Label34S", Composition.from_formula("H0"), mass_override=1.995796,
+                          heavy_atoms={"34S": 1})
     _, types, fixed, ok = precursor_compositions([parse_proforma("PEPTIDEM[CUSTOM:34S]K")])
     assert bool(ok[0]) and int(-(fixed @ lighter_steps(types)[0])[0]) == -2
     p = compile_queries(_targets([("PEPTIDEM[CUSTOM:34S]K", 2)]), levels=[1],

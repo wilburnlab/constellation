@@ -53,7 +53,14 @@ from constellation.massspec.bundle import (
 from constellation.massspec.sweep.claims import Claims, claims_table, find_claims
 from constellation.massspec.sweep.evidence import Evidence, EvidenceGate, count_evidence, decide, possible_channels
 from constellation.massspec.sweep.kernel import match_group
-from constellation.massspec.sweep.queries import FRAGMENTS, QueryPlan, custom_registrations
+from constellation.massspec.sweep.queries import (
+    _EXPERIMENTAL_WARNED,
+    EXPERIMENTAL_KEY,
+    FRAGMENTS,
+    QueryPlan,
+    custom_registrations,
+    warn_experimental,
+)
 from constellation.massspec.sweep.reduce import (
     AXIS_DIGEST_KEY,
     RUN_KEY,
@@ -254,8 +261,8 @@ class SweepResult:
             files = self.parts[name]
             schema = self.schemas[name]
             self.tables[name] = (
-                pq.read_table(files[0]) if len(files) == 1
-                else pa.concat_tables([pq.read_table(f) for f in files])
+                pq.read_table(files[0], partitioning=None) if len(files) == 1
+                else pa.concat_tables([pq.read_table(f, partitioning=None) for f in files])
                 if files else schema.empty_table()
             )  # fmt: skip
         table = self.tables[name]
@@ -436,7 +443,7 @@ def _scan_metadata(bundle: Path, window: tuple[int, int] | None = None, *, sourc
     its corrected m/z (``Ledger.on_axis``)."""
     path = bundle / "scan_metadata.parquet"
     context = [c for c in _SCAN_CONTEXT if c in pq.read_schema(path).names]
-    t = pq.read_table(path, columns=["scan", "level", "rt", "isolation_lower", "isolation_upper", *context]).sort_by("scan")
+    t = pq.read_table(path, columns=["scan", "level", "rt", "isolation_lower", "isolation_upper", *context], partitioning=None).sort_by("scan")
     n = t.num_rows
 
     def opt(name):
@@ -1396,13 +1403,24 @@ def sweep(
             read = layout_stamp(Path(source))
     joined = digests is not None and any(map(joins_by_run, reducers))
     settings = replace(settings, _run=run_identity(Path(source), digests=digests) if joined else None)
-    if layout == "precursor_major":
-        from constellation.massspec.sweep.precursor_major import sweep_precursor_major
+    # A labelled plan takes experimental paths (PI, 2026-12-26: no labelled
+    # test data): warned once a sweep, here, and named in every output's
+    # metadata; its parts and workers do not warn again.
+    experimental = plan.experimental_paths(
+        levels=plan.levels, shadows=any(lv in plan.levels for lv in (settings.shadows or {})))  # fmt: skip
+    warn_experimental(experimental)
+    warned = _EXPERIMENTAL_WARNED.set(True)
+    try:
+        if layout == "precursor_major":
+            from constellation.massspec.sweep.precursor_major import sweep_precursor_major
 
-        result = sweep_precursor_major(source, plan, settings, reducers, workers, work_dir, progress, window,
-                                       spill_dir=spill_dir, digests=digests)  # fmt: skip
-    else:
-        result = _sweep(source, plan, settings, reducers, workers, work_dir, progress, window, spill_dir=spill_dir)
+            result = sweep_precursor_major(source, plan, settings, reducers, workers, work_dir, progress, window,
+                                           spill_dir=spill_dir, digests=digests)  # fmt: skip
+        else:
+            result = _sweep(source, plan, settings, reducers, workers, work_dir, progress, window,
+                            spill_dir=spill_dir)  # fmt: skip
+    finally:
+        _EXPERIMENTAL_WARNED.reset(warned)
     if read is not None or settings._run is not None:
         # The points read are the run named: read again, after the workers
         # (Codex's fourth review of §1.5: points replaced after the parent
@@ -1441,6 +1459,8 @@ def sweep(
         # stamp alone); a sweep of one rule is stamped as before.
         stamp[b"x.massspec.sweep.rules"] = json.dumps(
             {str(lv): settings.rule_for(lv).name for lv in sorted(set(plan.levels))}).encode()  # fmt: skip
+    if experimental:
+        stamp[EXPERIMENTAL_KEY] = json.dumps(experimental).encode()
     if settings.shadows:
         stamp[b"x.massspec.sweep.shadows"] = json.dumps(
             {str(lv): sh.describe() for lv, sh in sorted(settings.shadows.items())}).encode()  # fmt: skip
@@ -1465,7 +1485,7 @@ def _window(source, scan_range, rt_range) -> tuple[int, int] | None:
     if isinstance(source, pa.Table):
         scan, rt = source.column("scan").to_numpy(), _f64(source.column("rt"))
     else:
-        meta = pq.read_table(Path(source) / "scan_metadata.parquet", columns=["scan", "rt"])
+        meta = pq.read_table(Path(source) / "scan_metadata.parquet", columns=["scan", "rt"], partitioning=None)
         scan, rt = meta.column("scan").to_numpy(), _f64(meta.column("rt"))
     inside = scan[(rt >= t0) & (rt <= t1)]
     if inside.size == 0:
@@ -1615,7 +1635,7 @@ def _spill_estimate(bundle: Path, ledger: Ledger, held: int, window, matched_cel
     total = None
     path = bundle / "scan_metadata.parquet"
     if "peak_count" in pq.read_schema(path).names:
-        t = pq.read_table(path, columns=["scan", "peak_count"])
+        t = pq.read_table(path, columns=["scan", "peak_count"], partitioning=None)
         scan = t.column("scan").to_numpy().astype(np.int64)
         count = t.column("peak_count").to_numpy(zero_copy_only=False)
         if not np.isnan(count.astype(np.float64)).any():
@@ -1821,6 +1841,12 @@ def _init_worker(registrations=None) -> None:
 
     torch.set_num_threads(1)
     _die_with_parent()
+    # The run's experimental warning is the parent's, given once.
+    import warnings
+
+    from constellation.core.warnings import ExperimentalWarning
+
+    warnings.simplefilter("ignore", ExperimentalWarning)
     # The caller's custom modifications and losses, which a spawned process
     # does not run (the third Claude review of §1.3, L-1).
     if registrations is not None:
@@ -1874,7 +1900,7 @@ def _worker_plan(work: Path) -> QueryPlan:
 
 
 def _read_ledger(path: Path) -> Ledger:
-    t = pq.read_table(path)
+    t = pq.read_table(path, partitioning=None)
     scan = t.column("scan").to_numpy().astype(np.int64)
     ledger = Ledger(
         scan=scan,
@@ -2356,7 +2382,7 @@ def _on_disk_stages(executor, bundle, plan, settings, reducers, work: Path, prog
         meta, blocks, held = resume
         _map_stream(work, 0, plan, meta, blocks, settings, pending=held)
     for f in sorted((work / "scans").glob("shard-*.parquet")):
-        t = pq.read_table(f)
+        t = pq.read_table(f, partitioning=None)
         rows = ledger.rows_of(t.column("scan").to_numpy().astype(np.int64))
         ledger.n_points[rows] = t.column("n_points").to_numpy()
         found = pc.is_valid(t.column("floor")).to_numpy(zero_copy_only=False)
@@ -2365,7 +2391,7 @@ def _on_disk_stages(executor, bundle, plan, settings, reducers, work: Path, prog
     _write(ledger.table(), work / "scans.parquet")
     counts = np.zeros(plan.n_queries, dtype=np.int64)
     for f in sorted((work / "matches").glob("shard-*.parquet")):
-        q = pq.read_table(f, columns=["query"]).column("query").to_numpy()
+        q = pq.read_table(f, columns=["query"], partitioning=None).column("query").to_numpy()
         counts += np.bincount(q, minlength=plan.n_queries)
     buckets = _buckets(_reduce_weights(plan, ledger, settings, reducers, counts), settings.reduce_rows)
     paths = _run(executor, _reduce_bucket,

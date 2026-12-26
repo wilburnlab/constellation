@@ -928,18 +928,22 @@ are placed on the ¹³C spacing by the compile and read so).
       cumulative sums), not P_F. Positions this frees, as the reviewer counted them (fragment M0
       channels under the monoisotopic isolation, positions on isotopes ≥ M+4): PEPTIDEMK 2+
       94 of 1,280 → 0, LVNELTEFAK 2+ 82 of 1,440 → 0, YLYEIARRHPYFYAPELLYYANK 3+ 491 of 3,520 → 0,
-      M₁₆K 3+ 552 of 2,560 → 0; the gate and the own positions now agree.
+      M₁₆K 3+ 552 of 2,560 → 0; the gate and the own positions now agree. **Revised by decisions
+      38–40:** the floor is on J only under the monoisotopic isolation; over a modelled envelope
+      it is on P_F, the bound computed at an internal tail (these counts hold under the
+      monoisotopic isolation only; under the default envelope a narrow window frees nothing:
+      decision 40).
   32. **Lighter forms at their own spacing (S6, S3, S4).** A labelled ion's lighter forms are
       enumerated per label isotope (²H, ¹³C, ¹⁵N, ¹⁸O, ³⁴S, …: `fragment_envelope.heavy_isotopes`,
       `lighter_steps`), each way of lacking s neutrons at its own mass, near if any way lies
       within tolerance; ³⁴S lacks 2 (it counted 4); a selenium ion (whose M0 is ⁸⁰Se) has its
       natural lighter isotopologues and upper isotopes at their means (`OwnIons.reference`;
       `isotope_mass_defects(from_lightest=True)`), so a SeMet peptide alone with its isotopes
-      counts 0 chance hits at M0, M+1, M+2 (3, 4, 5 before). Lighter forms stay unfloored: label
-      purity is not modelled (**for the PI**: a heavy SILAC partner's M0 now exposes 30 of 40
-      positions (K8, k = −8..−4) and 28 (R10, k = −10..−4) where its light partner exposes 35;
-      on the ¹³C spacing the reviewer had 35–37 against 40, and at 98–99 % purity most of those
-      forms lie below 10⁻⁶ of the apex; a stated minimum purity would floor them). Dimethyl-d4 ×2
+      counts 0 chance hits at M0, M+1, M+2 (3, 4, 5 before). Lighter forms stayed unfloored here
+      (a heavy SILAC partner's M0 exposed 30 of 40 positions, K8, and 28, R10, where its light
+      partner exposes 35); **superseded by decision 35** (the PI's purity floor, 2026-12-26: each
+      way's share from 99 atom % enrichment, the 10⁻⁶ floor on it, convolved with the natural
+      bins: K8 and R10 expose 35, as their light partners). Dimethyl-d4 ×2
       now excludes nothing below M0 (its D-loss forms lie 23–34 ppm away); ¹⁸O(2) excludes k = −4.
   33. **Plans are verified once, wherever made (M-1, L-4, L-7, M-2).** A plan is `verified` when
       compiled, read whole under its digest, read and verified from given tables, taken or
@@ -951,7 +955,10 @@ are placed on the ¹³C spacing by the compile and read so).
       `Channels`, or `replace(part, source=UNBOUND_SOURCE)`) is verified against the targets it
       joins. A fragment isotope row above M0 carries no abundance (NaN). A fragment abundance
       source gives shares only where its `describe()` names one of the share sources; one that
-      names none gives intensities (its plan was refused on read and by every worker).
+      names none gives intensities (its plan was refused on read and by every worker). **Revised
+      by decisions 41–43:** the mark is the chemistry it was given under, not a bool; what it
+      covers is each channel's values and the selection's bounds, not that the selection is
+      whole.
   34. **Identity and inputs (L-1, L-2, L-5, L-6, L-9, L-10, L-12).** The chemistry digest of a
       plan covers only the registrations its sequences (id, name or alias, case ignored) and loss
       ids can name, each with what its names resolve to here; a sweep hands its spawned workers
@@ -971,12 +978,16 @@ are placed on the ¹³C spacing by the compile and read so).
 
     | Ask (MS2, 100k plan) | Channels | First ask | Cached | Peak added | 1b6a0ed (same machine) | 66ba85b (reviewer) |
     |---|---|---|---|---|---|---|
-    | 2,000 queries | 375k | 0.93–1.02 s | 20–29 ms | +47–48 MiB | 0.32–0.44 s, +0 | 2.55 s |
-    | 5,000 | 923k | 2.1–3.4 s | 70–97 ms | +61–66 MiB | 0.89–2.1 s, +126–340 MiB | 5.7 s, +2.7 GB |
-    | 10,000 | 1.85M | 4.0–7.4 s | 124–214 ms | +85–101 MiB | | 11.5 s, +4.7 GB |
-    | 20,000 | 3.72M | 12.0 s | 332 ms | +207 MiB | 7.2–10.2 s, +4.3–4.4 GB | 43.7 s, +9.5 GB |
+    | 2,000 queries | 375k | 0.93–1.02 s | 20–29 ms | +47–48 MiB | 0.65 s, +603 MiB | 2.55 s |
+    | 5,000 | 923k | 2.1–3.4 s | 70–97 ms | +61–66 MiB | 1.64 s, +1,485 MiB | 5.7 s, +2.7 GB |
+    | 10,000 | 1.85M | 4.0–7.4 s | 124–214 ms | +85–101 MiB | 3.23 s, +2,989 MiB | 11.5 s, +4.7 GB |
+    | 20,000 | 3.72M | 12.0 s | 332 ms | +207 MiB | 7.12 s, +6,002 MiB | 43.7 s, +9.5 GB |
 
-    At 400,000 queries: 2,000 asked 1.47 s (+45 MiB), 20,000 13.5 s (+135 MiB). MS1: 2,000 queries
+    The 1b6a0ed column is corrected by the fourth Claude review (E1): it was measured in-process after
+    `compile_queries` without resetting the high-water mark, so its transient hid under the compile's
+    peak (+0, +126–340 MiB, +4.3–4.4 GB); each ask in a fresh process, the plan read and the peak reset
+    (`/proc/self/clear_refs`), 1b6a0ed adds +603, +1,485, +2,989 and +6,002 MiB (the reviewer's
+    `x/cost_1b6.py`, unloaded). At 400,000 queries: 2,000 asked 1.47 s (+45 MiB), 20,000 13.5 s (+135 MiB). MS1: 2,000 queries
     189 ms (+2 MiB), 20,000 1.31 s (+21 MiB). The peak no longer grows with the window group; the
     time is 2.3–2.9× 1b6a0ed's at 2,000 queries (the review asked ≤ 2×), the difference being the
     joint J (decision 31: P_F and P_C to the envelope's last isotope, 0.37 of 1.5 s profiled) and
@@ -1014,6 +1025,169 @@ are placed on the ¹³C spacing by the compile and read so).
     `QueryPlan.verified`; `chemistry_data_digest(modified_sequences=None, loss_ids=None)`; its ladder
     `feature_version` bumps again (S5 and S6 move shadow counts). No schema changes:
     `SWEEP_SCHEMA_VERSION` 14 stands.
+
+**The fourth Claude review of §1.3 (2026-12-26)** (`f13d-boundaries.md`: M-1, M-2, L-1 … L-8;
+`f13d-boundaries-2.md`, a second instance: M-A, M-B, L-A … L-F; `f13d-science-exec.md`: F1 … F4, E1,
+N1; `f13d-science-exec-3.md`: S-A … S-E, E1), with the PI's decisions of the same day. Each fix has a
+test in `tests/test_massspec_fragment_envelope_claude_review4.py`; the oracle
+(`tests/_own_isotope_oracle.py`) takes the purity floor, the convolution, the internal tail and P_F,
+and TMT6plex / TMTpro.
+
+  35. **A purity floor for labelled lighter forms (PI, 2026-12-26).** Each labelled atom has an
+      enrichment (`ShadowSettings.enrichment`, 99 atom % by default; `label_enrichment={"13C": 0.98,
+      ...}` per label isotope), and a way of lacking m of a label's n atoms has the share
+      C(n, m)·((1 − p)/p)^m of the fully labelled form's, its ways multiplied across label isotopes.
+      Each way is convolved with the ion's natural bins (F1 of the duplicate science review: a form
+      lacking s neutrons carries the natural isotopes too, so ¹⁸O(2) M−3 and M−1 were counted as
+      chance), each component at M0 + (natural offset − lost mass)/z, and the 10⁻⁶ floor applies to
+      the component's share (the way's ratio times its natural bin's share of the apex; for a
+      fragment an upper bound, P_F). Below the floor a form is chance like any natural isotope.
+      Exposure (default settings; MS1 M0 channel: own positions below M0 of 20, exposed of 40;
+      fragment M0 channels: own positions below M0, mean and most; `probes/exposure.py`):
+
+      | Peptide | e29988d | This round |
+      |---|---|---|
+      | PEPTIDEK 2+ | 0 / 35; 0, 0 | 0 / 35; 0, 0 |
+      | PEPTIDEK[Label:13C(6)15N(2)] 2+ (K8) | 5 / 30; 2.0, 5 | 0 / 35; 0, 0 |
+      | LVNELTEFAK 2+ | 0 / 35; 0, 0 | 0 / 35; 0, 0 |
+      | LVNELTEFAR[Label:13C(6)15N(4)] 2+ (R10) | 7 / 28; 3.5, 7 | 0 / 35; 0, 0 |
+      | TMT6plex ×2, 2+ | 7 / 27; 1.9, 2 | 1 / 33; 0, 0 |
+      | TMTpro ×2, 2+ | 15 / 19; 5.5, 6 | 1 / 33; 0, 0 |
+      | TMTpro ×3, 3+ | 20 / 13; 9.6, 15 | 2 / 31; 0.5, 1 |
+      | ¹⁸O(2), 1+ | 1 / 34; 0.4, 1 | 1 / 34; 0.4, 1 |
+
+      SILAC partners now expose what their light partners do: a K8 or R10 form lacking one ¹³C is
+      at 6 % (K8: 6·0.01/0.99) of the apex and is the ion's own, but it lies 1.003 Da below M0,
+      where no shadow is (shadows start at |k| = 4), and the forms lacking 4 or more neutrons are
+      below 10⁻⁶. TMT keeps one or two positions (its ¹³C(4)¹⁵N or ¹³C(7)¹⁵N(2) per tag, 10 to 27
+      labelled atoms an ion). At `own_floor=0` every way stays (K8 owns k = −8..−4, as before).
+  36. **Label paths are experimental (PI, 2026-12-26: "anything related to SILAC probably needs a
+      big flashing warning light").** There is no labelled test data, so wherever a plan takes a
+      label-specific path (`QueryPlan.labelled`: a bracketed name resolving to a modification with
+      heavy atoms, or a global label `<13C>`): a sweep warns once
+      (`constellation.core.warnings.ExperimentalWarning`, a `UserWarning`, new; its message starts
+      "EXPERIMENTAL; needs SILAC test data"), its workers do not warn again, and every output's
+      metadata carries `x.massspec.sweep.experimental` (a JSON list of the paths:
+      lighter forms and their purity floor among shadow positions' own isotopes; labelled precursor
+      and fragment envelopes). `own_positions_at` outside a sweep warns once a plan. The §2 branch
+      uses the same class and module.
+  37. **(a) confirmed (PI):** a fragment's shadow reach is bounded by its envelope with the 10⁻⁶
+      floor (decisions 26, 31); the time (2.2–2.9× 1b6a0ed) is accepted for about 30× less peak.
+  38. **Own positions do not depend on `Isolation.tail` (the author's decision (d), for the PI to
+      confirm; L-5).** Over a modelled envelope, a fragment's limit is its precursor's last isotope
+      before what is left is at most the floor × 10⁻⁶ (`_precursor_tops`), whatever tail the user
+      gives the isolation (338 of 624 masks moved at a tail of 10⁻⁴; now equal at 10⁻⁴, 10⁻⁶ and
+      10⁻¹²); at floor 0 there is no bound. It binds only an ion of unknown composition (a loss):
+      a known ion's own P_F floor holds it below already (decision 47). The gate's envelope still
+      follows `Isolation.tail`.
+  39. **P_F over a modelled envelope, J under the monoisotopic one (the author's decision (e), for
+      the PI to confirm; S-C).** J over a modelled envelope differed from P_F only by the envelope's
+      own tail cut, and 108 of 1,562 channels lost a position at 1.0–2.3·10⁻⁶ of the apex; the floor
+      is now on the fragment's own P_F there, and on J (exact, the plan's value) where the isolation
+      sends M0 alone. Decision 31's counts hold under the monoisotopic isolation.
+  40. **No per-window cap (the author's decision (f), for the PI to confirm; S-B).** No code change:
+      the envelope-bounded reach is the most any window can send, so in a window narrower than the
+      envelope it over-excludes about 5.4 positions per fragment M0 channel (the reviewer's DDA
+      windows: 94 / 80 / 485 / 542 positions, as before decision 31). A cap per window from the
+      gate's transmission would remove them, at a cache per (query, window) instead of per query.
+  41. **The verified mark is the chemistry it was given under (M-1, M-A).** `verified` is true only
+      while `(CHEMISTRY_REVISION, chemistry_data_digest(sequences, losses))` recorded at verification
+      equals the process's now; pickle carries the recorded key, not a verdict. A plan unpickled
+      where a modification it names is another formula, whose alias a later registration re-bound,
+      or under other package data, is unverified, so `write` and `sweep` verify it or refuse it
+      (it had been written as current, its MS1 7.0 Th off). An old pickle's bool is dropped.
+  42. **Plans read without partitioning, and the same sources in and out of workers (M-2, M-B,
+      L-1, L-2, L-3).** Every `pq.read_table` of the sweep's own files passes `partitioning=None`
+      (a `work_dir` path holding `=` was read as a hive key, and every on-disk sweep there failed;
+      a branch regression). A compile whose source names a share source and gives more than 1 is
+      refused (it ran in memory and failed in workers); a description is held to plain JSON with a
+      string `source`, so what a worker reads is what the compile took. `sweep_precursor_major`,
+      exported, verifies as `sweep` does.
+  43. **Settings that choose channels are held to them (L-4).** A plan's fragment channels must be
+      of its settings' ion series, at or above `min_fragment_mz`, outside `precursor_exclusion_th`,
+      and no more than `top_fragments` a query; an edit to any of those without its channels is
+      refused where the plan is read or verified. **Scope:** `verified` covers each channel's values
+      and these bounds; it does not say the selection is whole (a loss or series the settings now
+      name that the plan lacks, or which ions an abundance source ranks first): only a compile with
+      that source can.
+  44. **Bounds, immutability, names (L-6, L-7, L-E, L-8, L-B, L-A, L-F).** `QueryPlan.with_bounds`
+      changes RT, MS1 bounds and assigned scans and keeps the mark (`replace` re-verified the whole
+      plan: 19.2 s at 20,000 queries); the constructor and it hold one value a query, no lower bound
+      above its upper, and a scan a whole number in [−1, 2³¹ − 1] (2⁴⁰ was written as int32 and read
+      back 0). A plan with MS1 channels has level 1 and one with fragments a level ≥ 2 (they were
+      dropped on write). `fragment_abundance` is a frozen dict (its lists frozen lists, equal to
+      lists); arrays are sealed (a read-only view
+      of a read-only owner, so `setflags(write=True)` is refused) and `query_ids` with them. The
+      digest's names match under Unicode case folding, as `ModVocab` resolves them.
+      `shadows.own_positions` checks its settings first and an ion's row, and `OwnIons` its shapes.
+  45. **Chemistry (F1, S-A / F3, S-D / L-C, S-E / F4).** Lighter forms are convolved (decision 35).
+      A fragment's cap is its limit plus its complement's natural lighter isotopologues (a b ion
+      opposite SeMet carries M+4 under the monoisotopic isolation, J 10⁻³ of its apex); the gate is
+      unchanged (modelled envelopes hold no Se, and the monoisotopic gate already keeps a fragment's
+      isotopes to its reach). Se and a label together: the lightest is their sum (−label − ref),
+      and the forms are judged in addition to Se's tabled bins. `ModVocab.register_custom` refuses
+      heavy atoms whose excess the given mass does not carry (within 5·10⁻⁴ Da; every packaged label
+      agrees within 2·10⁻⁶; the third round's S3 test registered ³⁴S at the ³²S mass, and now gives
+      its mass). **Not modelled:** a complement's label lighter forms widen neither a fragment's cap
+      nor J; fragment compositions carry no complement fixed counts (open question).
+  46. **Versions (L-D).** `SWEEP_SCHEMA_VERSION` stays 14: no output of the earlier own counts left
+      this unpushed branch, the stack numbers from 14, and `ShadowSettings.describe()` now carries
+      `enrichment` and `label_enrichment`, which name the rule in every output.
+  47. **Cost (E1).** The result is gathered straight into the int64 output a chunk at a time; the
+      asked channels are not copied and their queries are found a chunk at a time (a uint8 buffer,
+      an int64 copy, the call's queries and the gather's index arrays were 39 B a channel).
+      tracemalloc's peak of one ask (`x/cost_tm.py`, 100k plan): 2,000 queries 55 → 55 MiB, 20,000
+      178 → 106 MiB (16 B a further channel: the output and the cache). Of the time, decision 39's P_F
+      (computed for every modelled row, where e29988d computed J there) costs more than J; the
+      envelope's bound itself is computed only for queries holding an ion of unknown composition
+      (a known ion's P_F floor already holds it: its isotope j above the precursor's last has
+      P_F(j) ≤ P(precursor ≥ j) ≤ floor × 10⁻⁶; 0 masks of 1.1M differ, `probes/eq_bound.py`, SILAC,
+      losses, `<13C>`, both isolations, floors 10⁻⁶, 10⁻⁴ and 0). Each ask in a fresh process, the
+      plan read and the peak reset (`x/cost.py`, `x/cost_1b6.py`, the three revisions back to back,
+      load 4–7):
+
+      | MS2 ask, 100k plan | Channels | This round: first / cached / peak | e29988d | 1b6a0ed |
+      |---|---|---|---|---|
+      | 2,000 | 375k | 1.45 s / 30 ms / +48 MiB | 0.88 s, +48 MiB | 0.54 s, +603 MiB |
+      | 5,000 | 923k | 2.78 s / 61 ms / +62 MiB | 2.47 s, +63 MiB | 1.28 s, +1,485 MiB |
+      | 10,000 | 1.85M | 6.37 s / 143 ms / +72 MiB | 4.96 s, +83 MiB | 2.86 s, +2,989 MiB |
+      | 20,000 | 3.72M | 12.4 s / 301 ms / +130 MiB | 9.87 s, +129 MiB | 7.87 s, +6,002 MiB |
+
+      1.6–2.7× 1b6a0ed's time (the PI accepted 2.2–2.9×) and 1.1–1.65× e29988d's, at 12–46× less
+      peak than 1b6a0ed. At 400,000 queries: 2,000 asked 1.88 s (+45 MiB), 20,000 13.2 s (+128 MiB).
+      MS1 (100k plan): 2,000 queries 155 ms (+2 MiB), 20,000 1.24 s (+23 MiB).
+
+  - **Fails-before, by machine** (`git archive e29988d` with this round's test files and oracle
+    overlaid, and `core/warnings.py`, which only defines the class; junit classification,
+    `/var/tmp/f13-fix4/fb_base.xml`, and the two items added after it run alone): 86 of 218 items fail. Of the 64 new items, 56 fail; the 8
+    that pass are pins: the MS1 lighter forms at floor 0 for SILAC K8, R10, TMT6plex, TMTpro ×2 and
+    ×3 and for Se + K8 at the floor (every way kept at floor 0, as before; F1 is held by the ¹⁸O(2)
+    cases and the floor by the floored ones), the pair budget's equality (N1), and precursor-major
+    workers seeing a custom modification (the duplicate review's E1: a gap in tests, the code was
+    right). Of the 31 edited items elsewhere, 23 fail; the 8 that pass are pins (Dimethyl-d4 and Se
+    MS2 cases the round does not move, the S3 test now giving ³⁴S its mass, and the points-mode
+    brute-force counts). 7 unedited items fail with the changed oracle (`test_s6_s4_…` for SILAC
+    K8 / R10, ¹⁸O(2), ¹⁵N and ¹³C¹⁵N at the floor, and review 2's l8[−4]): labelled cases the
+    purity floor moves.
+
+  - **Mutants** (`/var/tmp/f13-fix4/mut/mutate.py`, 34 on this round's lines, each against eight
+    test files with `-x`): 33 killed, among them the reviewers' gaps (the precursor-major verify,
+    the Se + label sum, the chunked gather) and an unknown ion's bound (`bound_never`). Two survived
+    the first pass and were killed once the round's last two tests were added (the envelope's
+    bound for an ion of unknown composition; E1's bytes a channel at 1.8M asked, now < 13 B). One
+    survives and is equivalent: J in place of P_F where the bound is computed (only queries holding
+    an unknown ion now), since at the internal tail of 10⁻¹² the two differ by at most 10⁻¹² of the
+    total.
+
+  - **What PR A needs on merge-up (in addition to the above):** `OwnIons(..., form_ratio,
+    natural_offset, natural_share)`; `ShadowSettings.enrichment`, `.label_enrichment`,
+    `.enrichment_of`, and `describe()` with both; `QueryPlan.with_bounds`, `.labelled`,
+    `.experimental_paths`; `verified` keyed by chemistry; `fragment_abundance` a frozen dict
+    (`dict(...)` to edit); `_own_tables(..., joint=)`; `constellation.core.warnings.
+    ExperimentalWarning` and `x.massspec.sweep.experimental` in sweep metadata (a ladder output
+    of a labelled plan should carry it too); `register_custom` refuses heavy atoms its mass does not
+    carry; its ladder `feature_version` bumps again (labelled ions' own counts move, and the
+    enrichment must be named with the floor).
 
 
 ### 1.4 Point features
@@ -1758,13 +1932,21 @@ Answered 2026-12-24:
   out; a gamma-Poisson likelihood with amplitude; Codex's MS1 contamination term; no proposals from
   losing candidates without an identity margin (§4, §3.5, §5.1).
 
+Answered 2026-12-26 (§1.3, the fourth Claude review): a fragment's shadow reach is bounded by its
+envelope with the 10⁻⁶ floor, at 2.2–2.9× 1b6a0ed's time for about 30× less peak memory (decisions
+26, 31, 47); labelled lighter forms floored by each labelled atom's enrichment, 99 atom % by
+default and settable per label (decision 35); every label path experimental, with a warning and a
+mark in the outputs, until there is SILAC test data (decision 36).
+
 Still open:
-- **Own isotopes of a fragment (§1.3 decision 31, the third Claude review's S5):** follow what the
-  precursor's isolation sends (none above M0 under the monoisotopic isolation; the floor on the joint
-  J). Decided by the fix round; to confirm.
-- **Lighter forms of labelled ions (§1.3 decision 32, S6):** unfloored while label purity is not
-  modelled (a heavy SILAC partner exposes 28–30 of 40 positions where its light partner exposes 35),
-  or floored at a stated minimum purity.
+- **The fourth Claude review's author decisions (§1.3 decisions 38–40), to confirm:** own positions
+  computed at an internal tail (the floor × 10⁻⁶), whatever `Isolation.tail`; the floor on P_F over a
+  modelled envelope and on J under the monoisotopic isolation; no per-window cap from the gate's
+  transmission (a fragment M0 channel in a window narrower than the envelope over-excludes about 5.4
+  positions).
+- **A complement's label lighter forms (§1.3, after decision 45):** not modelled; under the
+  monoisotopic isolation a b ion opposite a K8 at +1 (J about 2 %) counts as chance. Model it, or
+  leave it to the experimental label paths?
 - **CLI.** Verbs (fit, score, propose, accept) with each part, or after protostar's SLURM use settles
   them? To be decided later; the library API is the deliverable until then.
 

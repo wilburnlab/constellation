@@ -674,6 +674,10 @@ def sweep_precursor_major(source, plan: QueryPlan, settings, reducers: Sequence,
         own_dir,
     )
 
+    # Held to its queries' chemistry here too, as ``sweep`` holds it: this
+    # function is exported, and took a plan whose fragment m/z ``replace``
+    # had moved (the fourth Claude review of §1.3, L-3).
+    plan._verify()
     layout = _refuse(source, plan, settings, digests)
     bundle = Path(source)
     read_bundle_manifest(bundle)
