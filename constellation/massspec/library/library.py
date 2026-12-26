@@ -350,7 +350,9 @@ class Library:
         cols = ["accession", "decoy_set", "decoy_of", "parent_sequence", "position", "run_length", "residue"]
         distinct = rows.select(cols).group_by(cols).aggregate([])
         targets = self.proteins.filter(pc.invert(pc.fill_null(self.proteins.column("is_decoy"), False)))
-        targets = targets.select(["accession", "protein_id"]).rename_columns(["source_accession", "source_protein"])
+        targets = targets.select(["accession", "protein_id", "sequence"]).rename_columns(
+            ["source_accession", "source_protein", "source_sequence"]
+        )
         key = ["decoy_of", "source_protein", "parent_sequence", "position", "run_length", "residue"]
         held = self.peptide_deletions.filter(pc.is_valid(self.peptide_deletions.column("start")))
         held = held.select(["peptide_id", "protein_id", "parent_sequence", "position", "run_length", "residue"])
@@ -372,10 +374,15 @@ class Library:
             of_set = of_set.append_column(
                 "source_accession", pc.utf8_slice_codeunits(of_set.column("accession"), len(prefix))
             )
+            sourced = of_set.join(targets, keys="source_accession", join_type="inner")
+            # Where the source protein is held, its sequence holds the row's
+            # parent, whatever decoy_of says: a dangling decoy_of (999, not
+            # held) skipped the comparison below, and a decoy's rows moved to
+            # another protein's decoy then passed (the Claude review of §2's
+            # third fix round, boundaries F3).
+            self._check_parents_on_sources(sourced)
             # Where the source protein and the deletion are held, the row is one of the deletion's.
-            compared = of_set.join(targets, keys="source_accession", join_type="inner").filter(
-                pc.is_in(pc.field("decoy_of"), value_set=held_peptides)
-            )
+            compared = sourced.filter(pc.is_in(pc.field("decoy_of"), value_set=held_peptides))
             if not compared.num_rows:
                 continue
             missing = compared.select(key).join(held, keys=key, join_type="left anti")
@@ -384,6 +391,29 @@ class Library:
                     "decoys' deletion rows name runs their deletions have no row of on the source protein: "
                     f"{missing.slice(0, 3).to_pylist()}"
                 )
+
+    @staticmethod
+    def _check_parents_on_sources(sourced: pa.Table) -> None:
+        """Refuses a decoy's deletion row whose parent is not in the
+        sequence of the target protein its decoy protein names (where that
+        protein's sequence is held)."""
+        pairs = sourced.select(["source_accession", "source_sequence", "parent_sequence"])
+        pairs = pairs.filter(pc.is_valid(pairs.column("source_sequence"))).group_by(
+            ["source_accession", "source_sequence", "parent_sequence"]
+        ).aggregate([])
+        bad = [
+            (accession, parent)
+            for accession, sequence, parent in zip(
+                *(pairs.column(c).to_pylist() for c in ("source_accession", "source_sequence", "parent_sequence")),
+                strict=True,
+            )
+            if parent not in sequence
+        ]
+        if bad:
+            raise ValueError(
+                "decoys' deletion rows name parents their decoy protein's target protein does not hold "
+                f"(accession, parent): {bad[:3]}"
+            )
 
     # ── views ───────────────────────────────────────────────────────
     @property

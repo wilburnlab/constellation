@@ -746,7 +746,9 @@ Codex re-reviewed `f3834a3` (3 High, 5 Medium, 5 Low; request changes;
 
 12. **A search space made in a changed mode is rebuilt, not resumed** (H4).
     - `MODE_REVISIONS` (`deletions` 1, `reverse_protein` 1) enter the stage key and the metadata record
-      (`revisions`), but only for a space made in that mode. Every other space keeps main's key and bytes.
+      (`revisions`), but only for a space made in that mode. Every other space keeps main's key and bytes,
+      except a labelled one: decision 21 puts its labels' file bindings in its key, so a labelled space
+      main made is rebuilt once (its tables and metadata are main's).
     - `check_search_space_layout` warns when a space made in such a mode records an older revision, or
       none.
     - `Library` refuses a `PEPTIDE_DELETION_TABLE` that says it is version 1, instead of casting it to
@@ -804,10 +806,12 @@ Codex re-reviewed `f3834a3` (3 High, 5 Medium, 5 Low; request changes;
       bridges) and the indirect-competition rule. To inform that decision, report direct and closure
       margins side by side, and measure, on actual top-scoring queries, how often an indirect
       competitor is the runner-up and whether margins change sign, by target and decoy class.
-    - Built: `PEPTIDE_FAMILY_TABLE`'s schema metadata carries `x.constellation.family_population`, an
-      xxh3-128 over the scheme and every peptide's id, form, namespace and deletion parents (order-free).
-      Functions: `family_population(table)`, `check_family_population(*tables)` (refuses none or
-      different) and `population_fingerprint(library)`.
+    - Built: `PEPTIDE_FAMILY_TABLE`'s schema metadata carries `x.constellation.family_population`, its
+      fingerprint: since decision 22 the population digest and digests of the table's own rows, in the
+      form decision 29 gives (`v3.<population>.<families>.<is_deletion>.<family_explanations>`).
+      Functions: `population_fingerprint(library)`, `stamp_families(table, population)`,
+      `family_population(table)` and `check_family_population(*tables, expected=, library=)`, which
+      checks each table's rows against its stamp and the population against the library at hand.
     - Families are to be computed once over the whole candidate population and joined by `peptide_id`,
       never recomputed over a subset or partition.
 15. **A prediction never supplies the source's identity metadata** (M9). `attach_predictions` takes the
@@ -876,14 +880,16 @@ peptides and 808,815 deletion rows; build 69.6 s against 74.1 s on `f3834a3`, fa
 19.3 s (the fingerprint and the batched chemistry), peak RSS 3.39 GB against 3.23 GB. One run each, with
 the test suite running beside the second.
 
-**For PR C** (as of the second review; the third changes the stamp's form, decision 22):
-- The family table now carries its population fingerprint (schema metadata key
-  `x.constellation.family_population`; read it with `families.family_population`).
-- Competition should call `check_family_population` on the family tables it is given (every partition's
-  must agree), carry the fingerprint into `LADDER_CANDIDATE_TABLE`'s stamp, and never recompute families
-  per partition.
-- Columns, versions and `FAMILY_SCHEME` are unchanged. `cast_to_schema` keeps the key; a table rebuilt
-  from bare columns or Python rows under `PEPTIDE_FAMILY_TABLE` would not, so keep the table's own schema.
+**For PR C** (rewritten after the Claude review of the third fix round; decisions 22 and 29):
+- The family table carries its fingerprint (schema metadata key `x.constellation.family_population`;
+  read it with `families.family_population`).
+- Competition checks the family table it is given **whole**: `check_family_population(table)`, or
+  `check_family_population(dataset)` for a table written as partitions (the dataset of all of them,
+  never part by part: a partition is a slice, and its rows are refused), with `library=` the library the
+  queries were made from where it is at hand. It carries the fingerprint into its own stamp and never
+  recomputes families per partition. A schema is refused: it holds no rows to check.
+- `cast_to_schema` keeps the key; a table rebuilt from bare columns or Python rows under
+  `PEPTIDE_FAMILY_TABLE` would not, so keep the table's own schema.
 
 ### §2 after Codex's third review (2026-12-25)
 
@@ -904,7 +910,9 @@ change. Codex's seven adversarial tests (`test_third.py`) and its six earlier on
     whose accession the label names. The binding vector, even when empty, is now in the key of every
     space with a label; a space with no label keeps main's key and bytes. A fourth fixture
     (`label-7a7674b`, main's code, 44 KB) is resumed from a file of either name and rebuilt both ways.
-    Consequence: a labelled space made by any earlier code is rebuilt once on `--resume`, and
+    Consequence: a labelled space made by main is rebuilt once on `--resume` (one made by `f3834a3` or
+    `f50a2b7` whose label binds its file keeps its key, and its tables are a fresh build's: the Claude
+    boundaries review's 40-case resume matrix), and
     `test_without_deletions_the_output_is_mains` now expects `labelled_windowed`'s key to differ from
     main's (its tables and metadata are main's).
 22. **A family table's fingerprint is of its families, and its rows are checked against it** (H8, M14).
@@ -926,6 +934,7 @@ change. Codex's seven adversarial tests (`test_third.py`) and its six earlier on
       `peptide_id`; a table cut into partitions is checked before it is cut. Codex's checked
       join-and-merge helper was not built: the table is never merged from parts in this design.
     - Cost: stamping or checking 2M rows takes about 1.1 s each (sort and hash in Arrow and NumPy).
+      Decision 29 replaces this form and its costs.
 23. **A generated space's deletion decoys carry their whole provenance** (M15). In a search space,
     every spanless deletion row (a deletion decoy's) must name its decoy protein, its `decoy_of` and its
     decoy set; a null in any of them passed every comparison below it, and a protein subset then lost
@@ -944,6 +953,10 @@ change. Codex's seven adversarial tests (`test_third.py`) and its six earlier on
     than one form. A mapped and an unmapped form of one sequence now warn. On Codex's 100,000-edge
     probe the writer's traced Python allocations peak at 15.0 MB, against 116.5 MB at `f50a2b7` and
     37.3 MB before the warning (Arrow's own buffers are not traced). The rows written are as before.
+    Whole-process (the Claude execution review, F8; SQLite stubbed): growth is linear, and main's on
+    unique and repeated sequences (241 against 309 MB at 400,000 unique), but 1.45–1.7× main's on
+    libraries of many proteins per peptide (1,280 against 881 MB at 2M edges; `f50a2b7` 2,068 MB), from
+    the per-edge `forms` table and the sorted rows. Not bounded further here.
 27. **Charges the queries can hold; integer rule limits** (M19). A charge is at most 127
     (`MAX_CHARGE`: `XIC_TARGET_TABLE.precursor_charge` is int8; 128 built and then failed in
     `targets_from_library`). The CLI checks `--min-charge`..`--max-charge` before making the range.
@@ -957,6 +970,115 @@ change. Codex's seven adversarial tests (`test_third.py`) and its six earlier on
       before.
     - L13: an ambiguity group declaring its modification on two members is refused, as core refuses
       its mass; before, the family counted two.
+
+### §2 after the Claude review of the third fix round (2026-12-25)
+
+Three Claude reviewers (boundaries, science, execution; `scratchpad/review/claude/s2-*.md`) reviewed
+`e92ed30`: no High in the fix diff; one regression all three found (the fragment ladder, below), two
+Medium neighbours of the fixes and a High in core that predates the branch. Each finding is fixed with a
+test in `tests/test_search_space_deletions_fourth_review.py`, which fail on `e92ed30` except the nine
+marked pins. Overlaid on `e92ed30` (`git archive`), 35 of 44 fail, every one on behaviour: an assertion
+or a refusal not raised, or a crash of the old code (a dataset read as a schema, twice; a population of
+5; `expected=` a population); none on a missing symbol. The nine pins pass there.
+
+**Decisions**
+
+29. **A family table's fingerprint is a digest per column of canonical values, and is checked against
+    the rows and the library** (boundaries F2, execution F2, F3, F5). `FAMILY_FINGERPRINT_VERSION` 3:
+    `v3.<population>.<families>.<is_deletion>.<family_explanations>`.
+    - The families' digest covers peptide id, identity and localization together; each optional column
+      has its own (`-` where the table was stamped without it). A projection without an optional column
+      passes; a column the stamp was made without is refused; an edit of any covered column is refused
+      (the execution review's surviving mutants: a digest without `localization_family` or without the
+      optional columns).
+    - Values are made canonical before hashing: dictionaries decoded, integers widened to int64 (a value
+      that does not fit refused), a hive partition's `true` / `false` text read as the flag. A widened
+      `family_explanations`, a hive round trip and a projection were refused as "an edit" before.
+    - `check_family_population` takes a Table, a RecordBatch or a `pyarrow.dataset` (read whole in the
+      covered columns; a family table is a few narrow integer columns) and refuses a `pa.Schema`, which
+      holds no rows: a partition swapped for another population's passed as a schema before. `expected=`
+      takes the whole fingerprint or its population part (a `population_fingerprint`, which always
+      failed against the v2 form), and `library=` checks the population against the library at hand
+      (families computed over a subset passed alone). A population name is letters, digits, `-` and `_`.
+    - Repeated peptides are found by comparing neighbours after the sort, not `count_distinct`
+      (460 MB at 2M rows). `population_fingerprint` hashes Arrow buffers, length-framed, with nulls
+      framed, in place of a `repr` of every value.
+    - Measured (one process each, load ~3.5 on 10 cores): stamp / check 0.53 / 0.45 s at 2M rows and
+      3.6 / 3.6 s at 8M with 135 / 529 MB peak growth, against 1.1 / 1.2 s and 7.7 / 6.4 s with 541 /
+      1,750 MB at `e92ed30`; `population_fingerprint` 1.5 s / 145 MB at 1M peptides and 4.1 s / 369 MB at
+      2M, against 5.5 s / 229 MB and 16.7 s / 474 MB.
+    - Every fingerprint changes (version 3, new population digest). None is stored: families are
+      computed, not kept, and PR C's competition record is not merged.
+30. **One rule for where a fixed modification lands** (F1, all three reviewers). M17's fix reached core's
+    masses and the families but not the fragment ladder, which kept a copy in which an `INFO:` note held
+    its site: `<[Carbamidomethyl]@C>AC[INFO:note]DEK` had a carbamidomethylated precursor and unmodified
+    fragments (b + y 57.02 Da short of M + 2p, in `fragment_ladder` and the query plan's
+    `fragment_ladder_arrays_batch` alike). `core.sequence.protein.fixed_mod_residue_indices` and
+    `fixed_mod_on_terminal` are now that rule, and core's counts, the ladder and the families'
+    expansion all call them. Two more disagreements went with the copies: core matched a location rule's
+    residue case-sensitively and the families did not (a hand-built `@c` had a family's carbamidomethyl
+    and no mass's), and the families placed a terminal-residue rule (`<[Acetyl]@N-term:K>`) nowhere
+    where core refuses it; both now follow core (case-insensitive, refused). The MaxQuant reader's
+    fixed-modification placement is MaxQuant's own convention and is not this rule.
+31. **A formula's negative counts keep their sign** (science F3, in core, older than the branch).
+    `parse_formula` read `N-1` as one nitrogen, so ProForma's own `[Formula:HN-1O2]` was 28.006 Da heavy
+    and `[Formula:H-2S-1]` 66.968 Da; it now reads signed counts (and signed group multipliers) and
+    refuses text that is not a formula, which it read in part before (`N-`, `H2O]`, `[13C2]H2N`).
+    `Composition.formula`'s own output (`HNO-1`) now reads back. Its only production caller is a
+    ProForma `Formula:` modification (`core.sequence.protein`), so what changes is the mass, composition
+    and envelope of an imported or hand-written ProForma peptide whose formula has a negative count, and
+    a library whose formula text is not a formula is now refused where it was read in part. Search
+    spaces (UNIMOD rules only), content ids (of the canonical text) and the bundled data are unaffected.
+    `[Formula:H-2S-1]` and `[UNIMOD:368]` remain different identity families (the same molecule spelled
+    two ways); left for the canonical key, not done here.
+32. **Impossible chemistry is refused once, in core** (science F4). A peptidoform whose modifications
+    take more atoms off its chain than it holds (two Cys->Dha on one cysteine) has no mass and no
+    composition: `core.sequence.protein._batched` raises `ImpossibleCompositionError` (a `ValueError`),
+    so every mass, composition and label computation refuses it, and the families refuse it by that
+    error instead of a check of their own. The families compute chemistry only for labelled keys, so an
+    unlabelled impossible form still has a family; it has no mass, so it never becomes a query.
+33. **An `INFO:` alternative does not hide the modification** (science F5). Of a `|` list (ProForma
+    §4.2.10, alternative names of one entity), the parser takes the first entry that is not an `INFO:`
+    note (else the first), with its group label: `AC[INFO:x|Oxidation]DEK` read as a bare note before,
+    lost its oxidation and, after M17, took a fixed carbamidomethyl in its place.
+34. **A cross-link or branch within one chain has no family** (science F2, older). A `#XL` / `#BRANCH`
+    group was read as an ambiguity group with each declaration an edit, so
+    `PEPK[UNIMOD:1#XL1]TIDEK[UNIMOD:1#XL1]R` (one acetyl's mass, by core) shared a family with two
+    acetyls, 42.01 Da heavier; it is now refused (`NoCanonicalKeyError`), as the module docstring said.
+    L13's refusal no longer needs its exemption.
+35. **A decoy's deletion row is on a protein whose target holds its parent** (boundaries F3). M15's
+    comparison ran only where `decoy_of` named a held peptide, so a dangling `decoy_of` (999) with the
+    rows moved to `DECOY_B` passed and a subset of A lost the decoy. Where the target protein the decoy
+    protein names is held, its sequence must contain the row's parent, whatever `decoy_of` says. A
+    dangling `decoy_of` alone (its deletion subset away) is still a record.
+36. **The `.dlib` warning compares accession sets** (boundaries F4, execution F4). The forms of a
+    sequence agree iff every accession any of them has, all of them have, computed from distinct
+    (sequence, form, accession) rows: a `\x1f`-joined list let an accession holding `\x1f` pass for
+    two, and a protein row twice under one accession warned of a divergence that was not there. The rows
+    written and the whole-process memory are as at `e92ed30` (400,000 peptides on 5 proteins:
+    1,274 against 1,278 MB).
+37. **A rule names its sites** (boundaries F5). `ModRule` takes a non-empty tuple (or list) of residue
+    letters and the four terminal sentinels; a bare string was read one character at a time (`'N-term'`
+    placed nothing, `'MK'` two sites) and `()` placed nothing. A fixed rule takes no `max_per_peptide`
+    when built directly, as `ModRule.parse` already refused.
+38. **Documentation.** Decision 12 says a labelled space main made is rebuilt once (decision 21);
+    decision 21 says which earlier spaces are rebuilt; decision 14's "Built:" bullet and the PR C note
+    describe the current fingerprint and the whole-table check; decision 26 records whole-process
+    memory; massspec's guide says a labelled space's key differs from main's; the third-review test
+    file says which four of its failures before were missing symbols.
+
+**Still for the PI**, added: structurally one molecule, different identity families (science F6).
+pyro-Glu made from Q (`[UNIMOD:28]-Q…`) and from E (`[UNIMOD:27]-E…`) is one structure,
+pyroglutamate; deamidated N against D and deamidated Q against E are near-identical (isoAsp and Asp,
+γ-Glu and Glu). They are the same kind of case as the I/L twins (decision 1), and the target-deletion
+exclusion uses the same molecule key, so a deletion whose cyclised form is a target's is kept as its own
+candidate. Options: normalise pyro-Glu in the molecule key (both spellings one molecule), and decide
+whether deamidation is one with its acid (it is not one molecule: isoAsp differs; Codex and the PI to
+judge whether a search can tell). Nothing changed here.
+
+**Not done** (noted by the reviewers, outside this round): the charge set's order and repeats change the
+stage key without changing the output (a rebuild only); a long parent without a budget costs quadratic
+time and memory (budgets count peptidoforms, not residues).
 
 ## 3. The E scorer
 

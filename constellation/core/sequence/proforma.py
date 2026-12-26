@@ -737,11 +737,28 @@ class _ModInternal:
     """
     entries: list[tuple[ModRef, "_Label | None"]]
 
+    def _chosen(self) -> int:
+        """The entry that names the modification: the first that is not an
+        ``INFO:`` note (spec §4.2.10: the alternatives name one chemical
+        entity, and a note names none), else the first. Until 2026-12-25 it
+        was always the first, so ``[INFO:x|Oxidation]`` lost its oxidation
+        and read as a bare note (the Claude review of ladder-evidence §2's
+        third fix round, science F5)."""
+        for i, (modref, _label) in enumerate(self.entries):
+            if not (modref.cv == "INFO" or modref.info_text is not None):
+                return i
+        return 0
+
     def first_modref(self) -> ModRef:
-        return self.entries[0][0]
+        return self.entries[self._chosen()][0]
 
     def first_label(self) -> "_Label | None":
-        return self.entries[0][1]
+        """The chosen entry's group label, else the first label any entry
+        carries."""
+        label = self.entries[self._chosen()][1]
+        if label is not None:
+            return label
+        return next((lab for _m, lab in self.entries if lab is not None), None)
 
 
 @dataclass

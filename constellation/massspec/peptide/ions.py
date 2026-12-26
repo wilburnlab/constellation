@@ -55,6 +55,7 @@ from constellation.core.sequence.protein import (
     _count_fixed_mod_locations,
     _modref_contribution,
     _modref_lookup_key,
+    fixed_mod_residue_indices,
 )
 from constellation.massspec.peptide.mz import PROTON_MASS
 from constellation.massspec.peptide.neutral_losses import LOSS_REGISTRY
@@ -274,29 +275,6 @@ def _modref_canonical_id(modref: ModRef, vocab: ModVocab) -> str | None:
         except KeyError:
             return None
     return None
-
-
-def _iter_fixed_mod_residue_indices(
-    seq: str, location: str, p: Peptidoform
-) -> list[int]:
-    """Residue indices a fixed-mod location rule expands to (excluding
-    positions with explicit residue mods, which override per spec §4.6.2).
-
-    Returns an empty list for terminal locations (those go through
-    ``n_term_extra`` / ``c_term_extra`` in the linear backend, not
-    per-residue arrays).
-    """
-    if location in ("N-term", "C-term"):
-        return []
-    if location == "*":
-        return [i for i in range(len(seq)) if i not in p.residue_mods]
-    if len(location) == 1:
-        return [
-            i
-            for i, r in enumerate(seq)
-            if r == location and i not in p.residue_mods
-        ]
-    raise ValueError(f"unsupported fixed-mod location: {location!r}")
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -670,7 +648,7 @@ def _prepare_linear_inputs(
                 if cid is not None and count and L > 0:
                     pos_mod_ids[L - 1].append(cid)
             else:
-                for i in _iter_fixed_mod_residue_indices(seq, loc, peptidoform):
+                for i in fixed_mod_residue_indices(seq, loc, peptidoform):
                     pos_mass[i] += single_extra
                     if cid is not None:
                         pos_mod_ids[i].append(cid)
