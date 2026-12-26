@@ -1571,9 +1571,11 @@ whose sum over i is the transmitted share S.
 
 - **After the second Claude review of §1.3 (2026-12-26; the ladder-evidence plan's §1.3 decisions
   26–30).** For the sweep:
-  - **Shadows (decision 26, the PI's bound).** An ion's own isotopes run from its lightest form (0
+  - **Shadows (decision 26, the PI's bounds).** An ion's own isotopes run from its lightest form (0
     unlabelled, whatever offsets the plan places; its labels' spans when labelled) to its reach,
-    past which a position is chance even where the plan places the isotope; within that, a position
+    past which a position is chance even where the plan places the isotope, and none below
+    `OWN_ISOTOPE_FLOOR` (10⁻⁶) of its apex (`ShadowSettings.own_floor`, recorded with the shadow
+    settings; YLYEIARRHPYFYAPELLYYANK 3+/4+: 20 → 10 excluded); within that, a position
     is the ion's own where the plan places the isotope or where the isotope's own mean m/z
     (`isotope_mass_defects`) is within its tolerance. One computation for the map, cells and dense
     view, `QueryPlan.own_positions_at`, kept per plan for the queries asked (0.8–1.3 ms a query the

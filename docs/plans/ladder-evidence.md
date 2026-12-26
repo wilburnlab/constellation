@@ -788,7 +788,8 @@ Supersedes GE-4's text in [`global-extraction.md`](global-extraction.md).
   | M-B | Tables given to `from_tables` were checked only when legacy or of other data: GGGGGGGK's channels under PEPTIDEK's queries, and m/z moved by +0.5 Th, were read | Decision 27 | `test_mb_…` (7) |
   | Sci F1 = L-8 | Below M0, everything within tolerance was the ion's own wherever the plan placed a negative isotope: `for_scoring`'s M−1 hid a chance hit 6 steps below an unlabelled peptide (0 of 30 for 1 of 35), and a SILAC M−4 excluded M−9..M−17 | Decision 26 | `test_f1_…` (3), `test_l8_…` (2), `test_m2_…` (2, updated) |
   | Sci F2 | Isotopes the plan does not place were judged on the ¹³C spacing: S-rich M+4 at 1–2 % of the apex, 5–17 ppm from their positions, read as 21–29 ppm and counted as chance | Decision 26 | `test_f2_…` (2), and the updated shadow tests |
-  | PI | Exclusion past an ion's reach (where its envelope is exactly 0) | Decision 26 | `test_pi_…` |
+  | PI | Exclusion past an ion's reach (where its envelope is exactly 0) | Decision 26 | `test_pi_a_placed_…` |
+  | PI (follow-up) | Exclusion of isotopes below 10⁻⁶ of the ion's apex | Decision 26 (floor), after `dcf62e5` | `test_pi_an_own_isotope_below_the_floor_is_chance` (2) |
   | L-1 | A runtime modification (`UNIMOD.register_custom`) was not in the chemistry identity | Decision 28 | `test_l1_…` |
   | L-2 | A plan written by main (no targets digest) read another plan's targets of the same ids, and a targets digest bound nothing without a plan digest | Decision 28 | `test_l2_…` (2) |
   | L-3 | A refused construction left its fresh parts stamped; `replace(part, source=None)` unbound a part | Decision 28 | `test_l3_…` (4) |
@@ -799,11 +800,12 @@ Supersedes GE-4's text in [`global-extraction.md`](global-extraction.md).
   | Sci F4 | Mutants of the isotope bounds in the dense and cell views survived at 5 isotopes; T slightly above 1 untested | One computation for every view (decision 26), and tests | `test_f4_…` (2; T = 1.001 a pin) |
   | Sci F5 | Decision 22's "+0 MiB": the reach cache was 4 bytes a channel of the whole plan | Decision 30 | `test_f5_…` |
 
-  26. **An ion's own isotopes are its own physically, per ion, bounded by its reach (science F1,
-      F2, L-8; revises decision 20). Decided by the PI (2026-12-26): bounded by the reach, with no
-      separate abundance floor.** A shadow position k of a channel of isotope i is the ion's own
-      isotope i + k, neither a hit nor exposed, when the ion can have that isotope (from its
-      lightest form to its reach) and either the plan places it or its own m/z lies within the
+  26. **An ion's own isotopes are its own physically, per ion, bounded by its reach and by an
+      abundance floor (science F1, F2, L-8; revises decision 20). Decided by the PI (2026-12-26):
+      bounded by the reach, and, on top of it, a floor of 10⁻⁶ of the ion's apex.** A shadow
+      position k of a channel of isotope i is the ion's own isotope i + k, neither a hit nor
+      exposed, when the ion can have that isotope (from its lightest form to its reach, and at
+      least the floor of its apex) and either the plan places it or its own m/z lies within the
       position's tolerance:
       - **Lightest form:** 0 for an unlabelled ion, whatever isotope offsets the plan places; for a
         labelled one, minus its fixed heavy atoms' spans (`FragmentCompositions.lightest`, and
@@ -816,22 +818,39 @@ Supersedes GE-4's text in [`global-extraction.md`](global-extraction.md).
       - **Reach:** the most extra neutrons its natural atoms carry (`isotope_reach`, and at MS1 the
         peptide's natural atoms). Past it the envelope is exactly 0, so a position there is chance
         **even where the plan places the isotope**: `<13C><15N>GGG…`'s b1⁺ (natural H₃O, reach 5)
-        with 21 fragment isotopes had M+4..M+20 as its own, 23 of 40 positions exposed; now M+4 and
-        M+5, 38. **On the reviewer's case the reach frees nothing**: YLYEIARRHPYFYAPELLYYANK at 3+
+        with 21 fragment isotopes had M+4..M+20 as its own, 23 of 40 positions exposed; the reach
+        leaves M+4 and M+5 (38), and the floor neither (40). **On the reviewer's case the reach
+        frees nothing**: YLYEIARRHPYFYAPELLYYANK at 3+
         and 4+ (2.9 kDa) has a reach of 448, so its excluded positions are bounded by tolerance,
         not by reach. There the reviewer counted 7 of 40 positions excluded below 10⁻⁶ of the apex
         (17 excluded, on the spacing); judged at their own m/z (below) 20 are excluded, 10 of them
         below 10⁻⁶ and 7 below 10⁻⁹ (the oracle, `floor_count.py`); LVNELTEFAK 2+: 8 excluded, 3
-        below 10⁻⁶; DAEFRHDSGYEVHHQK 3+: 17, 10. **For the PI:** freeing those would need the
-        abundance floor the decision leaves out (the envelope's `tail`, 10⁻⁶, was the reviewer's
-        suggestion).
+        below 10⁻⁶; DAEFRHDSGYEVHHQK 3+: 17, 10. Hence the floor.
+      - **Floor (PI, 2026-12-26):** an isotope whose predicted share is below
+        `shadows.OWN_ISOTOPE_FLOOR` (10⁻⁶) of the ion's apex is not its own, wherever the plan
+        places it; a position on it is chance. The share is of the ion's own envelope (a
+        fragment's natural atoms, not the joint J; at MS1 the peptide's), the apex taken over the
+        envelope far enough to hold it (its mean plus six standard deviations); lighter forms and
+        ions not modelled have no floor. The floor is `ShadowSettings.own_floor` (default the
+        constant; 0 keeps every isotope to the reach), so it is in the shadow settings every sweep
+        output records (`x.massspec.sweep.shadows`) and in the plan's own-position cache key.
+        Positions it frees (`floor_frees.py`, the MS1 M0 channel, the oracle agreeing on each):
+        YLYEIARRHPYFYAPELLYYANK 3+ and 4+, 20 → 10 excluded (M+4..M+13 left); DAEFRHDSGYEVHHQK
+        3+, 17 → 7; PEPTIDEMK 2+, 12 → 6; LVNELTEFAK 2+, 8 → 5. PEPTIDEMK y8⁺ with five fragment
+        isotopes: its M0 exposes 34 positions (29 without the floor), its M+4 37 (29). On
+        `dcf62e5` (the commit before the floor) its test fails by assertion (2 of 2), and so do
+        the updated shadow tests (8 items; h9's precursor-major case, which reads no MS1 shadows,
+        passes); four mutants (the floor off, the constant at 10⁻⁹, the cache key without it, an
+        apex from four bins) are killed, 26 of 26 with the review's. The cost of the own positions
+        is unchanged within noise (0.8–1.1 ms a query at MS2 the first time).
       - **Own m/z:** each isotope at its abundance-weighted mean
         (`core.chem.isotopes.isotope_mass_defects`, every distinct ion composition once), from the
         ion's M0 (a fragment's isotope 0 channel; an MS1 channel less i ¹³C steps, as
         `neutral_envelopes` places MS1 channels), lighter forms on the ¹³C spacing. Isotope means
         drift onto the averagine lattice (`MASS_CLUSTER_SPACING`), so more is excluded than on the
-        spacing: PEPTIDEMK y8⁺ M0 excludes M+4..M+14 (M+4..M+6 before), PEPTIDEK 2+ MS1 M+8 and
-        M+9 (17 and 19 ppm). CMCMK 1+'s M+4 (2.3 %) is now its own. The §1.5 measured table
+        spacing: before the floor PEPTIDEMK y8⁺ M0 excluded M+4..M+14 (M+4..M+6 on the spacing),
+        PEPTIDEK 2+ MS1 M+8 and M+9 (17 and 19 ppm; M+9, at 2 × 10⁻⁷ of the apex, falls below the
+        floor). CMCMK 1+'s M+4 (2.3 %) is now its own. The §1.5 measured table
         (`docs/plans/sweep.md`) still holds where nothing is known of the ion.
       - One computation serves the map, the cell view and the dense view
         (`QueryPlan.own_positions_at(level, channel_at, settings)`, kept per plan for the queries
@@ -875,8 +894,11 @@ Supersedes GE-4's text in [`global-extraction.md`](global-extraction.md).
   - **The fails-before accounting of the first review** read 9 fail and 6 pass for the updated
     tests elsewhere; a machine recount gives 10 and 5 (corrected above).
   - **What PR A needs on merge-up:** its ladder `feature_version` bumps again (decision 26: shadow
-    counts change for S-rich, labelled and high-isotope cells); `shadows.own_positions` takes
-    `(isotope, bottom, top, mz, charge, settings, *, lightest, reach, own_mz, m0)` and a sweep path
+    counts change for S-rich, labelled and high-isotope cells, and with the abundance floor, which
+    the version must name: a change of `OWN_ISOTOPE_FLOOR` or `own_floor` moves it too);
+    `ShadowSettings.own_floor` and `describe()["own_floor"]`; `shadows.own_positions` takes
+    `(isotope, bottom, top, mz, charge, settings, *, lightest, reach, own_mz, m0, own_share)` and a
+    sweep path
     asks `QueryPlan.own_positions_at(level, channel_at, settings)` instead;
     `fragment_reach_at(channel_at, channel_query=None)`; `Channels.source` /
     `IsolationEnvelope.source` default to `UNBOUND_SOURCE` and refuse `None`;

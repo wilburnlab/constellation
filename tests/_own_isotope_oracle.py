@@ -237,7 +237,13 @@ def exact_joint_bruteforce(fnat, cnat, T):
 # ── Own isotopes at a shadow position (added for the shadow tests) ─────
 
 
-def own_shifts(nat, heavy, mz, charge, isotope, bottom, top, shifts, spacing, *, on_spacing, ppm=20.0, nbins=None):
+#: The PI's floor (2026-12-26): an isotope below this share of its ion's apex
+#: is not its own. Restated here, not imported.
+FLOOR = 1e-6
+
+
+def own_shifts(nat, heavy, mz, charge, isotope, bottom, top, shifts, spacing, *, on_spacing, ppm=20.0, nbins=None,
+               floor=FLOOR):
     """The shifts k at which a channel's shadow position (``mz + k·spacing /
     charge``) lies on its ion's own isotope ``isotope + k``: one the ion can
     have (from ``-heavy``, its labelled atoms each one lighter, to its reach)
@@ -245,10 +251,12 @@ def own_shifts(nat, heavy, mz, charge, isotope, bottom, top, shifts, spacing, *,
     m/z is within ``ppm`` of the position. The ion is ``nat`` (its natural
     atoms by element) and ``heavy`` labelled atoms; its channel of isotope
     ``isotope`` is at ``mz``, on the ¹³C spacing from M0 (``on_spacing``, an
-    MS1 channel) or at that isotope's mean (a fragment's)."""
+    MS1 channel) or at that isotope's mean (a fragment's). An isotope whose
+    share is below ``floor`` of the envelope's apex is not the ion's own."""
     shifts = list(shifts)
-    nb = nbins or max(isotope + max(shifts) + 2, 2)
+    nb = nbins or max(isotope + max(shifts) + 2, 40)
     P, mean = envelope(nat, nb)
+    apex = max(P)
     top_reach = reach(nat)
     if on_spacing or isotope < 0:
         m0 = mz - isotope * DELTA / charge
@@ -259,6 +267,8 @@ def own_shifts(nat, heavy, mz, charge, isotope, bottom, top, shifts, spacing, *,
         j = isotope + k
         pos = mz + k * spacing / charge
         if not (-heavy <= j <= top_reach):
+            continue
+        if 0 <= j < len(P) and P[j] < floor * apex:
             continue
         if j >= 0 and j < len(P) and P[j] > 0:
             own = m0 + (mean[j] - mean[0]) / charge

@@ -174,8 +174,8 @@ def test_f1_a_chance_point_below_an_unlabelled_m0_is_a_hit_with_and_without_m_mi
     """F1: LVNELTEFAK 2+ with its M0..M+2 and one foreign point 6 steps
     below M0: count 1 of 35 exposed without M−1, and 0 of 30 with it (the
     point and every position below M0 taken as its own). With its isotopes
-    judged at their own m/z (F2: M+4..M+11, the oracle's), 1 of 32
-    either way."""
+    judged at their own m/z (F2) and the PI's floor (M+4..M+8, the
+    oracle's), 1 of 35 either way."""
     t = _targets([("LVNELTEFAK", 2)])
     m0 = float(compile_queries(t, levels=[1], channels=ChannelSettings(n_isotopes=3)).isotopes.mz[0])
     pts = np.array([m0 - 6 * MASS_CLUSTER_SPACING / 2, m0, m0 + 1.00335 / 2, m0 + 2 * 1.00335 / 2])
@@ -183,7 +183,7 @@ def test_f1_a_chance_point_below_an_unlabelled_m0_is_a_hit_with_and_without_m_mi
     r = _ms1_m0(tmp_path, plan, pts, [1e4, 1e5, 6e4, 2e4])[0]
     nat, heavy = O.precursor_atoms("LVNELTEFAK")
     own = O.own_shifts(nat, heavy, m0, 2, 0, min(offsets), 2, SHADOW_SHIFTS, MASS_CLUSTER_SPACING, on_spacing=True)
-    assert own == list(range(4, 12))
+    assert own == list(range(4, 9))
     assert (r["count"], r["exposed"]) == (1, 40 - len(own))
     assert (r["dcount"], r["dexp"]) == (1.0, 40.0 - len(own))
 
@@ -267,8 +267,8 @@ def test_pi_a_placed_isotope_past_the_ion_s_reach_is_not_its_own(tmp_path):
     ion's reach, past which its envelope is exactly 0, even where the plan
     places the isotope. ``<13C><15N>GGG…`` b1⁺ to b3⁺ with 21 fragment
     isotopes: every placed M+4..M+20 was the ion's own (23 of 40 exposed),
-    where b1⁺ (natural H₃O: reach 5, the oracle's) has M+4 and M+5 alone
-    (38 exposed)."""
+    where b1⁺ (natural H₃O: reach 5, the oracle's) has M+4 and M+5 alone,
+    and those below the PI's floor of its apex too (40 exposed)."""
     seq = "<13C><15N>GGG" + "M" * 40 + "GGG"
     p = compile_queries(_targets([(seq, 2)]), levels=[2], channels=ChannelSettings(fragment_isotopes=21),
                         isolation=Isolation(envelope="monoisotopic"))  # fmt: skip
@@ -287,9 +287,9 @@ def test_pi_a_placed_isotope_past_the_ion_s_reach_is_not_its_own(tmp_path):
         want = O.own_shifts(nat, heavy, float(ch.mz[c]), 1, 0, 0, 20, SHADOW_SHIFTS, MASS_CLUSTER_SPACING,
                             on_spacing=False)  # fmt: skip
         assert rows[local]["exposed"] == 40 - len(want) and rows[local]["dexp"] == 40.0 - len(want)
-        assert max(want) == min(O.reach(nat), 20)
+        assert all(k <= O.reach(nat) for k in want)
     b1 = int(pick[np.argmin(ch.position[pick])] - ch.offsets[0])
-    assert rows[b1]["exposed"] == 38
+    assert rows[b1]["exposed"] == 40
 
 
 # ── L-1: runtime modifications are chemistry ────────────────────────────
@@ -569,3 +569,38 @@ def test_f5_the_reach_cache_holds_the_queries_asked():
     store = p.__dict__["_per_query_caches"]["reach"]
     assert store.used == at.size and store.values.nbytes <= 1024 * 2 * 2
     assert store.values.nbytes < p.fragments.n * 2 * 2
+
+
+# ── PI, 2026-12-26: and by an abundance floor ───────────────────────────
+
+
+@pytest.mark.parametrize("charge", [3, 4])
+def test_pi_an_own_isotope_below_the_floor_is_chance(tmp_path, charge):
+    """The PI's floor (2026-12-26): an own isotope below 10⁻⁶ of its ion's
+    apex is not its own. YLYEIARRHPYFYAPELLYYANK (2.9 kDa, reach 448) had 20
+    of its 40 positions excluded, 10 of them on isotopes below 10⁻⁶; now
+    M+4..M+13, the oracle's, and a point at M0 + 16 steps is a hit, which
+    ``own_floor=0`` keeps as its own."""
+    sequence = "YLYEIARRHPYFYAPELLYYANK"
+    t = _targets([(sequence, charge)])
+    plan = compile_queries(t, levels=[1], channels=ChannelSettings(n_isotopes=3))
+    m0 = float(plan.isotopes.mz[0])
+    nat, heavy = O.precursor_atoms(sequence)
+    want = O.own_shifts(nat, heavy, m0, charge, 0, 0, 2, SHADOW_SHIFTS, MASS_CLUSTER_SPACING, on_spacing=True)
+    assert want == list(range(4, 14))
+    assert _own(plan, 1, [0]) == [want]
+    assert len(O.own_shifts(nat, heavy, m0, charge, 0, 0, 2, SHADOW_SHIFTS, MASS_CLUSTER_SPACING, on_spacing=True,
+                            floor=0.0)) == 20  # fmt: skip
+    point = m0 + 16 * MASS_CLUSTER_SPACING / charge
+    scans = [dict(scan=1, level=1, rt=1.0, mz=np.array([m0, point]), intensity=np.array([1e5, 1e3]),
+                  scan_window_lower=300.0, scan_window_upper=1600.0)]  # fmt: skip
+    bundle = write_bundle_manifest(write_bundle(tmp_path, "run", scans))
+    for floor, count, exposed in ((None, 1, 30), (0.0, 0, 20)):
+        how = ShadowSettings(cells="eligible") if floor is None else ShadowSettings(cells="eligible", own_floor=floor)
+        s = SweepSettings(tolerances={1: (20.0, "ppm")}, shadows={1: how})
+        r = {x["iso"]: x for x in sweep(bundle, plan, s, reducers=[_Ms1Cells()]).table("r").to_pylist()}[0]
+        assert (r["count"], r["dcount"], r["exposed"], r["dexp"]) == (count, float(count), exposed, float(exposed))
+    from constellation.massspec.sweep.shadows import OWN_ISOTOPE_FLOOR
+
+    # One named constant, in the settings an output records.
+    assert OWN_ISOTOPE_FLOOR == 1e-6 and ShadowSettings().describe()["own_floor"] == OWN_ISOTOPE_FLOOR

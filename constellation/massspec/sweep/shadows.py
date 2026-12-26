@@ -95,6 +95,13 @@ SHADOW_SHIFTS: tuple[int, ...] = tuple(range(-23, -3)) + tuple(range(4, 24))
 #: The largest count the shadow table holds (``count`` is int16).
 MAX_CAP = 32767
 
+#: An ion's own isotope whose predicted share is below this fraction of its
+#: envelope's apex is not taken as its own among its shadows: a position on
+#: it is chance (PI, 2026-12-26, on top of the reach bound; a 2.9 kDa
+#: precursor at 3+ or 4+ had 10 of its 20 excluded positions on isotopes
+#: below 10⁻⁶ of its apex). ``ShadowSettings.own_floor``.
+OWN_ISOTOPE_FLOOR: float = 1e-6
+
 
 @dataclass(frozen=True)
 class ShadowSettings:
@@ -115,6 +122,10 @@ class ShadowSettings:
     #: table stores a count as (a larger count was stored negative on disk
     #: and whole in memory, until Codex's second review of §1.5).
     cap: int = 40
+    #: An own isotope below this share of its ion's apex is not its own
+    #: (:data:`OWN_ISOTOPE_FLOOR`, the PI's); 0 keeps every isotope to the
+    #: reach.
+    own_floor: float = OWN_ISOTOPE_FLOOR
 
     def __post_init__(self) -> None:
         if self.count not in ("positions", "points"):
@@ -147,11 +158,17 @@ class ShadowSettings:
             raise ValueError(f"a shadow count's cap is at most {MAX_CAP}, what the shadow table stores a count as "
                              f"(int16), and at least 1, not {cap}")  # fmt: skip
         object.__setattr__(self, "cap", int(cap))
+        floor = self.own_floor
+        if isinstance(floor, (bool, np.bool_)) or not isinstance(floor, (int, np.integer, float, np.floating)) \
+                or not np.isfinite(floor) or not 0.0 <= float(floor) < 1.0:  # fmt: skip
+            raise ValueError(f"a shadow's own_floor is a share of the apex in [0, 1), not {floor!r}")
+        object.__setattr__(self, "own_floor", float(floor))
 
     def describe(self) -> dict:
         """The settings as plain data, for an output's metadata."""
         return {"count": self.count, "cells": self.cells, "tolerance_ppm": self.tolerance_ppm,
-                "shifts": list(self.shifts), "spacing": self.spacing, "cap": self.cap}  # fmt: skip
+                "shifts": list(self.shifts), "spacing": self.spacing, "cap": self.cap,
+                "own_floor": self.own_floor}  # fmt: skip
 
 
 def normalize(shadows) -> dict[int, ShadowSettings]:
@@ -288,7 +305,7 @@ def isotope_bounds(channels, at: np.ndarray, fragment_isotopes: int) -> tuple[np
 def own_positions(isotope: np.ndarray, bottom: np.ndarray, top: np.ndarray, channel_mz: np.ndarray,
                   channel_charge: np.ndarray, settings: ShadowSettings, *, lightest: np.ndarray | None = None,
                   reach: np.ndarray | None = None, own_mz: np.ndarray | None = None,
-                  m0: np.ndarray | None = None) -> np.ndarray:  # fmt: skip
+                  m0: np.ndarray | None = None, own_share: np.ndarray | None = None) -> np.ndarray:  # fmt: skip
     """Per cell, a bit mask over the shifts: bit j where the j-th position
     lies on one of the cell's ion's own isotopes. Such a position is the ion
     itself, not chance, and is neither a hit nor exposed. Position k of a
@@ -315,7 +332,11 @@ def own_positions(isotope: np.ndarray, bottom: np.ndarray, top: np.ndarray, chan
       a position there is chance even where the plan places the isotope
       (PI, 2026-12-26: the exclusion is bounded by the reach, with no
       abundance floor; ``fragment_isotopes=21`` put M+4..M+20 of a
-      ``<13C><15N>`` b1⁺ with a reach of 5 out of its M0's count).
+      ``<13C><15N>`` b1⁺ with a reach of 5 out of its M0's count). Nor
+      is an isotope its envelope gives less than ``settings.own_floor``
+      (:data:`OWN_ISOTOPE_FLOOR`, 10⁻⁶) of its apex, ``own_share`` the
+      ion's isotopes as shares of its apex (NaN or beyond its columns: no
+      floor; PI, 2026-12-26).
     - Within tolerance: the isotope at its own m/z, ``own_mz[:, i + k]``
       (the ion's binned isotope means, ``core.chem.isotopes.
       isotope_mass_defects``; NaN or beyond its columns: on the ¹³C
@@ -348,6 +369,16 @@ def own_positions(isotope: np.ndarray, bottom: np.ndarray, top: np.ndarray, chan
     low = np.zeros((n, 1), np.int64) if lightest is None else np.asarray(lightest, np.int64)[:, None]
     high = np.full((n, 1), -1, np.int64) if reach is None else np.asarray(reach, np.int64)[:, None]
     physical = (at >= low) & ((high < 0) | (at <= high))
+    if own_share is not None and settings.own_floor > 0:
+        # Too faint to be its own (PI, 2026-12-26): an isotope whose share of
+        # the ion's apex is known and below the floor. Lighter forms and an
+        # ion not modelled (NaN) keep no floor.
+        share = np.asarray(own_share, np.float64)
+        width = share.shape[1]
+        if width:
+            inside = (at >= 0) & (at < width)
+            got = np.where(inside, share[np.arange(n)[:, None], np.clip(at, 0, width - 1)], np.nan)
+            physical &= ~(got < settings.own_floor)
     if own_mz is None and m0 is None:
         near = np.abs(shifts[None, :] * (ISOTOPE_MASS_DIFF - settings.spacing) / z) <= half
     else:

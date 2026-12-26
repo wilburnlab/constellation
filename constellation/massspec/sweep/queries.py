@@ -448,14 +448,15 @@ class QueryPlan:
         at, query = self._channels_asked(channels, channel_at, None)
         if at.size == 0 or settings.count == "points":
             return np.zeros(at.size, np.int64)
-        key = ("own", int(level), settings.tolerance_ppm, tuple(settings.shifts), settings.spacing)
+        key = ("own", int(level), settings.tolerance_ppm, tuple(settings.shifts), settings.spacing,
+               settings.own_floor)
 
         def compute(queries: np.ndarray) -> np.ndarray:
             rows = ragged_arange(channels.offsets[queries], channels.counts(queries))
-            iso, bottom, top, mz, charge, lightest, reach, own_mz, m0 = self._own_physics(channels, queries, rows,
-                                                                                         settings)  # fmt: skip
+            iso, bottom, top, mz, charge, lightest, reach, own_mz, m0, share = self._own_physics(
+                channels, queries, rows, settings)  # fmt: skip
             return own_positions(iso, bottom, top, mz, charge, settings, lightest=lightest, reach=reach,
-                                 own_mz=own_mz, m0=m0)[:, None]  # fmt: skip
+                                 own_mz=own_mz, m0=m0, own_share=share)[:, None]  # fmt: skip
 
         return self._per_query(key, channels, 1, np.int64, compute).at(at, query)[:, 0]
 
@@ -534,7 +535,7 @@ class QueryPlan:
         ion's lightest isotope, reach and isotope m/z (NaN where the ion's
         composition is not known)."""
         from constellation.core.chem.elements import ISOTOPE_MASS_DIFF
-        from constellation.core.chem.isotopes import isotope_mass_defects
+        from constellation.core.chem.isotopes import isotope_distributions, isotope_mass_defects
         from constellation.massspec.sweep.shadows import isotope_bounds
 
         isotope = channels.isotope[at].astype(np.int64)
@@ -548,6 +549,7 @@ class QueryPlan:
         lightest = np.zeros(n, np.int64)
         reach = np.full(n, -1, np.int64)
         own_mz = np.full((n, width), np.nan)
+        share = np.full((n, width), np.nan)
         if is_frag:
             comp, ion_of, per_ion = self._fragment_ions(queries, at)
             from constellation.massspec.peptide.fragment_envelope import isotope_reach
@@ -592,7 +594,16 @@ class QueryPlan:
             # so M0 is i steps below it; an isotope's own m/z is its binned mean.
             j = np.arange(width, dtype=np.float64)
             own_mz[good] = m0[good][:, None] + (j[None, :] * ISOTOPE_MASS_DIFF + defects) / z[good][:, None]
-        return isotope, bottom, top, mz, charge, lightest, reach, own_mz, m0
+            if settings.own_floor > 0:
+                # Each isotope as a share of its ion's apex, for the floor:
+                # the apex among its first ``width`` isotopes, or further
+                # where the envelope still rises there.
+                full = max(width, int(np.ceil(_apex_reach(distinct))))
+                dist = isotope_distributions(distinct, full)
+                apex = dist.max(axis=1, keepdims=True)
+                rel = np.divide(dist[:, :width], apex, out=np.full((dist.shape[0], width), np.nan), where=apex > 0)
+                share[good] = rel[of][inverse.reshape(-1)]
+        return isotope, bottom, top, mz, charge, lightest, reach, own_mz, m0, share
 
     @cached_property
     def isolation_points(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -898,6 +909,27 @@ class QueryPlan:
             isolation=isolation,
             envelope=envelope_of,
         )
+
+
+def _apex_reach(counts: np.ndarray) -> float:
+    """How many isotopes past M0 hold every composition's apex, with room:
+    its mean extra neutrons plus six standard deviations, from each atom's
+    natural isotopes (the apex lies within a standard deviation or so of
+    the mean)."""
+    from constellation.core.chem.elements import ELEMENT_SYMBOLS, ELEMENTS
+
+    mean = np.zeros(len(ELEMENT_SYMBOLS))
+    var = np.zeros(len(ELEMENT_SYMBOLS))
+    for e in np.flatnonzero(np.asarray(counts).any(axis=0)):
+        natural = [i for i in ELEMENTS[ELEMENT_SYMBOLS[e]].isotopes if i.abundance > 0]
+        if len(natural) < 2:
+            continue
+        a = np.array([i.abundance for i in natural]) / sum(i.abundance for i in natural)
+        k = np.array([i.mass_number for i in natural], np.float64) - min(i.mass_number for i in natural)
+        mean[e] = (a * k).sum()
+        var[e] = (a * k * k).sum() - mean[e] ** 2
+    c = np.asarray(counts, np.float64)
+    return float(np.max(c @ mean + 6.0 * np.sqrt(c @ var) + 2.0)) if c.size else 1.0
 
 
 class _PerQuery:

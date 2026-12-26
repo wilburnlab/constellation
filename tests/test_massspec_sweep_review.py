@@ -161,11 +161,11 @@ def test_h9_a_cell_on_a_curve_has_its_shadows_and_their_exposure(tmp_path, layou
     curve's axis the channel and every shadow position is acquired, at MS1
     and MS2 (it was count and exposure −1). At MS1 the plan's isotope
     channels reach M+7, so +4 to +7 are the precursor's own isotopes, not
-    chance, and are not exposed (M7, Codex's re-review of §1.3), nor are +8
-    and +9, its M+8 and M+9 at their own m/z within 17 and 19 ppm of their
-    positions (the second Claude review of §1.3, F2; the shadow is planted
-    at +10, 21 ppm from its M+10): 14 of the 20 positions above the
-    channel."""
+    chance, and are not exposed (M7, Codex's re-review of §1.3), nor is +8,
+    its M+8 at its own m/z within 17 ppm of its position (the second Claude
+    review of §1.3, F2; its M+9, 19 ppm away, is below the PI's floor of
+    10⁻⁶ of its apex, so chance; the shadow is planted at +10, 21 ppm from
+    its M+10): 15 of the 20 positions above the channel."""
     y, z = float(_PLAN.fragments.mz[5]), int(_PLAN.fragments.fragment_charge[5])
     s = _scans([_X + 0.003, _X + 0.003 + 10 * MASS_CLUSTER_SPACING / 2], [25.0, 25.0], start=_X + 0.001)
     s[1].update(mz=np.array([y + 0.003, y + 0.003 + 4 * MASS_CLUSTER_SPACING / z]), intensity=np.ones(2),
@@ -178,7 +178,7 @@ def test_h9_a_cell_on_a_curve_has_its_shadows_and_their_exposure(tmp_path, layou
           layout=layout)  # fmt: skip
     for level in levels:
         got = _Cells.seen[level]
-        exposed = {1: 14, 2: 20}[level]
+        exposed = {1: 15, 2: 20}[level]
         assert got["matched"] == [True] and got["shadow_count"] == [1] and got["shadow_exposed"] == [exposed], \
             (level, got)  # fmt: skip
         assert got["shadow_exposed_hits"] == [1]

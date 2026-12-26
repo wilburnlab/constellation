@@ -63,7 +63,8 @@ from constellation.core.io.schemas import register_schema
 #: spacing: S-rich M+4 and above, F2), below its monoisotope only as far as
 #: its labels reach (0 unlabelled, minus its heavy atoms' excess labelled,
 #: whatever offsets the plan places: F1 / L-8), and above it only as far as
-#: its atoms reach; ``count``, ``hits``, ``exposed`` and ``exposed_hits``
+#: its atoms reach, and none below 10⁻⁶ of its apex (PI: ``OWN_ISOTOPE_FLOOR``,
+#: recorded with the shadow settings); ``count``, ``hits``, ``exposed`` and ``exposed_hits``
 #: change for those cells, no column changed.
 SWEEP_SCHEMA_VERSION: int = 14
 

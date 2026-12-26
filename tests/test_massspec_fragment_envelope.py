@@ -1340,8 +1340,9 @@ def test_an_ion_s_own_isotopes_are_not_its_shadows(tmp_path):
     100). A shadow on the ion's own isotopes, placed or physical (S2), is
     neither a hit nor exposed. Since the second Claude review of §1.3 (F2)
     each is judged at its own mean m/z, which keeps within ±20 ppm of the
-    positions to M+14 (9 ppm at M+8, 14 at M+11): M0 has 29 positions
-    (M+4..M+14), M+4 29 (M0 placed, M+8..M+17), and a point at M0 − 7
+    positions to M+14 (9 ppm at M+8, 14 at M+11), and since the PI's floor
+    (2026-12-26) none below 10⁻⁶ of its apex is its own: M0 has 34
+    positions (M+4..M+9), M+4 37 (M0 placed, M+8, M+9), and a point at M0 − 7
     steps, below what the unlabelled ion can have, is one hit of each (at
     k = −11 of M+4's)."""
     import _own_isotope_oracle as O
@@ -1353,7 +1354,7 @@ def test_an_ion_s_own_isotopes_are_not_its_shadows(tmp_path):
     m0, m4 = float(ch.mz[y8[0]]), float(ch.mz[y8[4]])
     nat, heavy = O.fragment_atoms("PEPTIDEMK", "y", 0)
     exposed = [40 - _own_count(nat, heavy, m0, 1, 0, 0, 4), 40 - _own_count(nat, heavy, m4, 1, 4, 0, 4)]
-    assert exposed == [29, 29]
+    assert exposed == [34, 37]
     for name, extra, counts in (("own", [], [0, 0]), ("other", [m0 - 7 * MASS_CLUSTER_SPACING], [1, 1])):
         mz = np.array(sorted([m0, m4] + extra))
         scans = [dict(scan=2, level=2, rt=1.0, mz=mz, intensity=np.where(mz == m0, 1e5, 100.0),

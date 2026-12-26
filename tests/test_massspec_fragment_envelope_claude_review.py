@@ -274,26 +274,28 @@ def test_s2_a_lone_ion_s_envelope_is_not_its_own_chance(tmp_path):
     """S2 (the Claude review of §1.5, moved here): the lattice step and the
     ¹³C spacing part by 0.00286/z Th a step, so an ion alone with its
     envelope found its own isotopes at |k| = 4.. within ±20 ppm: h = 11 at
-    1000 Th 2+, rising with its own intensity. Every one of its 21 isotopes
-    in the scan, it now finds none; a point at a position away from M0
-    that is none of its isotopes (6 steps below the unlabelled ion's M0,
-    since the second Claude review of §1.3: its isotopes are judged at
-    their own m/z, within ±20 ppm of the positions to M+23 at 2+) is still
-    a hit."""
+    1000 Th 2+, rising with its own intensity. Every one of its isotopes
+    above the PI's floor (10⁻⁶ of its apex, 2026-12-26; the oracle's) in the
+    scan, it now finds none; a point at a position away from M0 that is
+    none of its isotopes (6 steps below the unlabelled ion's M0, since the
+    second Claude review of §1.3: its isotopes are judged at their own m/z)
+    is still a hit."""
     import _own_isotope_oracle as O
 
     sequence = "SAMPLERSAMPLERSAMPK"
     p = _plan(sequence, levels=(1,))
     z = 2
     m0 = float(p.isotopes.mz[0])
-    envelope = m0 + np.arange(21) * ISOTOPE_MASS_DIFF / z
-    t = _ms1_shadows(tmp_path / "a", p, envelope, np.full(21, 1e5))
+    nat, heavy = O.precursor_atoms(sequence)
+    shares, _ = O.envelope(nat, 40)
+    kept = int(np.flatnonzero(np.asarray(shares) >= O.FLOOR * max(shares)).max()) + 1
+    envelope = m0 + np.arange(kept) * ISOTOPE_MASS_DIFF / z
+    t = _ms1_shadows(tmp_path / "a", p, envelope, np.full(kept, 1e5))
     assert t["count"].to_pylist() == [0, 0, 0]
     top = int(p.isotopes.isotope.max())
-    nat, heavy = O.precursor_atoms(sequence)
     want = [40 - _own_count(nat, heavy, float(m), z, i, 0, top)
             for m, i in zip(t["mz"].to_pylist(), t["isotope"].to_pylist())]  # fmt: skip
-    assert t["exposed"].to_pylist() == want and min(want) <= 30
+    assert t["exposed"].to_pylist() == want and min(want) <= 32
     far = m0 - 6 * MASS_CLUSTER_SPACING / z
     t = _ms1_shadows(tmp_path / "b", p, np.r_[envelope[:3], far], np.full(4, 1e5))
     assert t["count"].to_pylist()[0] == 1
