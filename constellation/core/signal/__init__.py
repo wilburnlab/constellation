@@ -6,13 +6,18 @@ decimation for drawing (``decimate``); monotone paths through the mode
 of a gridded density (``modal_path``: EncyclopeDIA's greedy walk and a
 globally optimal dynamic-programming path); and monotone alignment of
 one axis onto another through their joint density (``alignment``), the
-retention-time alignment's generic core; and the phase of one periodic
-component of a signal (``phase``), the m/z axis's generic core.
+retention-time alignment's generic core; the phase of one periodic
+component of a signal (``phase``), the m/z axis's generic core; a
+polynomial phase applied to a complex signal (``phase_correction``, NMR's
+zero- and first-order phase); window shapes and ``apodize``
+(``windows``); and the apex of the tallest peak in a window, where a
+calibrant is (``calibration``).
 
 Batched, masked trace operations (2026-11-11; rows of ``[..., N]`` with a
 validity mask, irregular axes allowed): ``smooth`` (moving average,
 Gaussian, an exact masked Savitzky–Golay), ``baseline`` (rolling quantile,
-morphological opening, SNIP), ``noise`` (robust MADs), ``consensus``
+morphological opening, SNIP; polynomial, Whittaker and arPLS fits, and
+the samples that look like baseline), ``noise`` (robust MADs), ``consensus``
 (several traces made one), ``interpolate`` (brackets and per-row
 interpolation), and ``peaks``, peak detection as interchangeable stages
 composed by a ``PeakPicker`` (``docs/plans/peak-detection.md``).
@@ -22,7 +27,14 @@ and ``core.optim`` for fits.
 
 from __future__ import annotations
 
-from constellation.core.signal.baseline import opening, rolling_quantile, snip
+from constellation.core.signal.baseline import (
+    arpls,
+    baseline_anchors,
+    opening,
+    rolling_quantile,
+    snip,
+    whittaker,
+)
 from constellation.core.signal.consensus import collapse
 from constellation.core.signal.interpolate import Bracket, bracket, interp_rows
 from constellation.core.signal.noise import diff_mad, residual_mad, rolling_mad
@@ -36,6 +48,7 @@ from constellation.core.signal.alignment import (
     quantile_band,
     theil_sen,
 )
+from constellation.core.signal.calibration import find_peak_in_window
 from constellation.core.signal.decimate import decimate_trace
 from constellation.core.signal.matching import (
     bounds_within_tolerance,
@@ -44,6 +57,8 @@ from constellation.core.signal.matching import (
 )
 from constellation.core.signal.modal_path import PathPosterior, greedy_walk, monotone_path
 from constellation.core.signal.phase import PhaseFold, WindowPhase
+from constellation.core.signal.phase_correction import apply_polynomial_phase
+from constellation.core.signal.windows import apodize, sine_bell, tukey
 
 __all__ = [
     "decimate_trace",
@@ -68,6 +83,14 @@ __all__ = [
     "rolling_quantile",
     "opening",
     "snip",
+    "arpls",
+    "whittaker",
+    "baseline_anchors",
+    "find_peak_in_window",
+    "apply_polynomial_phase",
+    "apodize",
+    "sine_bell",
+    "tukey",
     "diff_mad",
     "residual_mad",
     "rolling_mad",
