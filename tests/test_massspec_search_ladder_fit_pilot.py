@@ -51,7 +51,7 @@ def test_one_modes_fit_is_the_pilots(frozen, k):
     assert prm.extra["n_ctl_ions"] == want["n_ctl_ions"]
     assert prm.extra["n_train_pairs"] == want["n_train_pairs"]
     _close(prm.extra["sig_n"], want["sig_n"])
-    assert prm.extra["n_ch"] == want["n_ch"]
+    assert prm.extra["n_ch"] == tuple(want["n_ch"])  # frozen provenance (D41)
 
 
 @pytest.mark.parametrize("k", [0, 1])

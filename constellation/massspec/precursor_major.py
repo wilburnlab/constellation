@@ -78,10 +78,15 @@ __all__ = [
     "PrecursorMajor",
     "PrecursorMajorWriter",
     "build_precursor_major",
+    "bundle_files",
+    "check_digests",
     "finish_precursor_major",
     "file_digests",
     "find_precursor_major",
     "layout_key",
+    "layout_stamp",
+    "read_bundle",
+    "stat_stamp",
 ]
 
 PRECURSOR_MAJOR_DIR = "precursor_major"
@@ -334,23 +339,55 @@ def _content_digest(path: Path) -> str:
 content_digest = _content_digest
 
 
+def bundle_files(bundle: Path | str) -> list[Path]:
+    """The files a bundle's run is made of, in the order their digests are
+    taken: its peak parts, then its scan metadata."""
+    bundle = Path(bundle)
+    return [*peak_paths(bundle), bundle / "scan_metadata.parquet"]
+
+
+def read_bundle(bundle: Path | str) -> tuple[list[tuple[Path, str]], tuple]:
+    """Each of :func:`bundle_files`' content digest (:func:`content_digest`),
+    and their stat (:func:`stat_stamp`) as they were read. Every file's stat
+    is taken before and after the whole is read, and a file that changed
+    meanwhile (its size, its times, or the file itself replaced) is refused:
+    the digests would be of no one state of the bundle."""
+    files = bundle_files(bundle)
+    before = _stat_stamp(files)
+    out = [(f, _content_digest(f)) for f in files]
+    if stat_stamp(bundle) != before:
+        raise ValueError(f"{bundle}: its peak parts or scan metadata changed while they were read")
+    return out, before
+
+
 def file_digests(bundle: Path | str) -> list[tuple[Path, str]]:
     """Each peak part's and the scan metadata's content digest
-    (:func:`content_digest`), in that order: what a bundle's run identity
+    (:func:`read_bundle`), in that order: what a bundle's run identity
     (``sweep.engine.run_identity``) and its precursor-major layout key
     (:func:`layout_key`) are both made from, so one operation reads the
     files once for both (until Codex's fourth review of §1.5 a sweep read
-    them once for each). Every file's stat is taken before and after the
-    whole is read, and a file that changed meanwhile (its size, its times,
-    or the file itself replaced) is refused: the digests would be of no one
-    state of the bundle."""
+    them once for each)."""
+    return read_bundle(bundle)[0]
+
+
+def stat_stamp(bundle: Path | str) -> tuple:
+    """Each of :func:`bundle_files`' path, device, inode, size and
+    modification and change times: free to take, and different after any
+    rewrite through new files (``convert --force`` replaces each part). It
+    does not say a file's bytes are the ones read (a write through a
+    writable memory mapping keeps it), so it is a check beside the digests,
+    never in their place."""
+    return _stat_stamp(bundle_files(bundle))
+
+
+def layout_stamp(bundle: Path | str) -> tuple:
+    """The stat (:func:`stat_stamp`'s fields) of what a precursor-major
+    sweep reads: the bundle's scan metadata and every file of its layout.
+    Taken when the layout is found current and again when the sweep ends,
+    it says the files read are the ones the layout's key was judged on."""
     bundle = Path(bundle)
-    files = [*peak_paths(bundle), bundle / "scan_metadata.parquet"]
-    before = _stat_stamp(files)
-    out = [(f, _content_digest(f)) for f in files]
-    if _stat_stamp([*peak_paths(bundle), bundle / "scan_metadata.parquet"]) != before:
-        raise ValueError(f"{bundle}: its peak parts or scan metadata changed while they were read")
-    return out
+    root = bundle / PRECURSOR_MAJOR_DIR
+    return _stat_stamp([bundle / "scan_metadata.parquet", *sorted(p for p in root.rglob("*") if p.is_file())])
 
 
 def _stat_stamp(files) -> tuple:
@@ -361,6 +398,18 @@ def _stat_stamp(files) -> tuple:
     return tuple(out)
 
 
+def check_digests(bundle: Path | str, digests: list[tuple[Path, str]]) -> None:
+    """Refuse ``digests`` that are not of ``bundle``'s own files, each in its
+    place (:func:`bundle_files`): another bundle's, or a list cut short. The
+    layout key took any list ending in a file named ``scan_metadata.parquet``
+    (the Claude review of §1.5: another copy's digests judged a stale layout
+    current), where the run identity refused another bundle's paths."""
+    own = [os.path.abspath(f) for f in bundle_files(bundle)]
+    given = [os.path.abspath(f) for f, _ in digests]
+    if given != own:
+        raise ValueError(f"{bundle}: the file digests given are not of its own peak parts and scan metadata")
+
+
 def layout_key(bundle: Path | str, *, digests: list[tuple[Path, str]] | None = None) -> str:
     """The stage key of a bundle's precursor-major layout: the layout
     version and a digest of every byte of each peak part and of the scan
@@ -368,13 +417,13 @@ def layout_key(bundle: Path | str, *, digests: list[tuple[Path, str]] | None = N
     for its bytes, and two intensities swapped inside a page kept both, so
     an obsolete layout passed as current (review by Codex). About a second
     for 2 GB of peaks, paid once by a sweep's parent and once by a build.
-    ``digests`` (:func:`file_digests`) are the bundle's own, read already."""
+    ``digests`` (:func:`file_digests`) must be the bundle's own
+    (:func:`check_digests`), read already."""
     bundle = Path(bundle)
     if digests is None:
         digests = file_digests(bundle)
+    check_digests(bundle, digests)
     parts = [[f.name, d] for f, d in digests[:-1]]
-    if digests[-1][0].name != "scan_metadata.parquet":
-        raise ValueError("a bundle's file digests end with its scan metadata's")
     return stages.stage_key(layout=LAYOUT_VERSION, peaks=parts, scan_metadata=digests[-1][1])
 
 
@@ -461,6 +510,10 @@ def find_precursor_major(bundle: Path | str, *, digests: list[tuple[Path, str]] 
     root = bundle / PRECURSOR_MAJOR_DIR
     if not (root / MANIFEST_FILENAME).exists():
         return None
+    if digests is not None:
+        # Refused, not taken for a missing layout: digests of another bundle
+        # are the caller's mistake (another copy's judged a stale layout current).
+        check_digests(bundle, digests)
     try:
         key = layout_key(bundle, digests=digests)
     except (OSError, ValueError):

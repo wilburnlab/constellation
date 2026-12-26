@@ -6,12 +6,12 @@ metadata and a ``core.stages`` key over all of it (ladder-evidence plan
 
 from __future__ import annotations
 
-import copy
 import hashlib
 import json
-import math
 from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import Any
+from collections.abc import Mapping
 
 import numpy as np
 import pyarrow as pa
@@ -22,10 +22,13 @@ from constellation.massspec.search.ladder.model import (
     PCT_EDGES,
     POS_EDGES,
     LadderParameters,
+    check_number,
+    freeze_json,
+    thaw_json,
 )
 from constellation.massspec.search.ladder.schemas import LADDER_PARAMETER_TABLE
 
-__all__ = ["ParameterSet", "mode_key", "ALL_FOLDS", "check_fold"]
+__all__ = ["ParameterSet", "mode_key", "ALL_FOLDS", "check_fold", "check_ms1_tolerance", "DEFAULT_MS1_TOLERANCE"]
 
 #: The fold of parameters fitted on every fold, which score any pair.
 ALL_FOLDS = -1
@@ -58,12 +61,27 @@ def check_fold(value, what: str = "fold") -> int:
 
 
 def _offset(x) -> float:
-    """A run offset (ppm): finite, and 0 without a sign (Codex's second
-    re-review of PR A, G and K)."""
-    v = float(x)
-    if not math.isfinite(v):
-        raise ValueError(f"a run offset must be finite, not {x!r}")
-    return v + 0.0
+    """A run offset (ppm): a finite number (not a bool or a string, D43),
+    and 0 without a sign (Codex's second re-review of PR A, G and K)."""
+    return check_number("a run offset", x)
+
+
+#: The MS1 tolerance of a purity g when none is given: the ladder preset's.
+DEFAULT_MS1_TOLERANCE = (10.0, "ppm")
+
+
+def check_ms1_tolerance(value) -> tuple[float, str]:
+    """An MS1 tolerance, exactly: (a finite positive number, "ppm" or "Da")
+    (Codex's re-review of PR A, #8: NaN and −1 ppm read every purity as
+    unknown). The one check, for a parameter set's and a sweep's alike."""
+    try:
+        v, unit = value
+    except (TypeError, ValueError):
+        raise ValueError(f"an MS1 tolerance is (value, unit), not {value!r}") from None
+    v = check_number("the MS1 tolerance", v, positive=True)
+    if not isinstance(unit, str) or unit not in ("ppm", "Da"):
+        raise ValueError(f"the MS1 tolerance is in ppm or Da, not {unit!r}")
+    return v, unit
 
 
 def mode_key(mode) -> str:
@@ -84,33 +102,67 @@ class ParameterSet:
     (raw R among them), the fold rule, the folds, the groups and the runs;
     the pilot's frozen set (``fit_pilot``, the parity fixture) says what it
     was frozen from. A hand-made set may hold none: scoring reads no meta
-    but ``skipped`` (B's replay)."""
+    but ``skipped`` (B's replay).
 
-    params: dict[tuple[str, int], LadderParameters]
-    fallbacks: dict[str, str] = field(default_factory=dict)
-    run_offsets: dict[str, dict[str, float]] = field(default_factory=dict)
-    meta: dict[str, Any] = field(default_factory=dict)
+    ``ms1_tolerance`` is the MS1 tolerance (value, "ppm" or "Da") a purity
+    g was fitted at, :data:`DEFAULT_MS1_TOLERANCE` when not given: part of
+    the key, and a sweep at another is refused (plan §3.7, D44: 10 and 30
+    ppm gave purity bins 0 and 2 under one key). A scan g has none.
+
+    A set cannot be changed once made (D40): its mappings are read-only,
+    its provenance frozen JSON (``freeze_json``), its parameters' arrays
+    frozen; a pickled copy is rebuilt through the constructor and checked
+    again. Its key is taken once."""
+
+    params: Mapping[tuple[str, int], LadderParameters]
+    fallbacks: Mapping[str, str] = field(default_factory=dict)
+    run_offsets: Mapping[str, Mapping[str, float]] = field(default_factory=dict)
+    meta: Mapping[str, Any] = field(default_factory=dict)
+    ms1_tolerance: tuple[float, str] | None = None
+    _key: str | None = field(default=None, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
-        # The set's own copies (Codex's re-review of PR A, #6): a caller's
-        # dict changed after construction would change what scores under the
-        # key already taken. Each LadderParameters holds read-only arrays.
+        # The set's own copies, read-only (Codex's re-review of PR A, #6,
+        # and its second re-review, B: a mode replaced through the
+        # snapshot's dict changed E under the key; D40).
         params = {}
         for (m, f), p in dict(self.params).items():
             key = (str(m), check_fold(f, f"the fold of mode {m!r}"))
             if key in params:
                 raise ValueError(f"({m}, fold {key[1]}) is given twice")
             params[key] = p
-        object.__setattr__(self, "params", params)
-        object.__setattr__(self, "fallbacks", {str(k): str(v) for k, v in dict(self.fallbacks).items()})
-        object.__setattr__(self, "run_offsets", {str(r): {str(a): _offset(x) for a, x in dict(v).items()}
-                                                 for r, v in dict(self.run_offsets).items()})  # fmt: skip
-        object.__setattr__(self, "meta", copy.deepcopy(dict(self.meta)))
+        object.__setattr__(self, "params", MappingProxyType(params))
+        object.__setattr__(self, "fallbacks",
+                           MappingProxyType({str(k): str(v) for k, v in dict(self.fallbacks).items()}))  # fmt: skip
+        object.__setattr__(self, "run_offsets", MappingProxyType(
+            {str(r): MappingProxyType({str(a): _offset(x) for a, x in dict(v).items()})
+             for r, v in dict(self.run_offsets).items()}))  # fmt: skip
+        object.__setattr__(self, "meta", freeze_json(self.meta, "ParameterSet.meta"))
         if not self.params:
             raise ValueError("a parameter set needs at least one mode's parameters")
         for (m, f), p in self.params.items():
             if not isinstance(p, LadderParameters):
                 raise TypeError(f"({m}, fold {f}): parameters must be LadderParameters")
+        g = next(iter(self.params.values())).g
+        if g == "purity":
+            tol = DEFAULT_MS1_TOLERANCE if self.ms1_tolerance is None else self.ms1_tolerance
+            object.__setattr__(self, "ms1_tolerance", check_ms1_tolerance(tol))
+        elif self.ms1_tolerance is not None:
+            raise ValueError("a scan g reads no MS1: a parameter set of one has no MS1 tolerance")
+        self.check()
+
+    def check(self) -> None:
+        """The set's invariants: every mode's own (``LadderParameters.
+        check``), one window, g and objective for every mode, fallbacks to
+        modes it holds, read-only mappings. Checked when the set is made and
+        again by a reducer before every batch (D40: a mode of another window
+        replaced through the snapshot moved E under an unchanged key, which
+        describes the window once because every mode shares it)."""
+        if not isinstance(self.params, MappingProxyType) or not isinstance(self.fallbacks, MappingProxyType) or \
+                not isinstance(self.run_offsets, MappingProxyType):  # fmt: skip
+            raise ValueError("a parameter set's mappings are read-only; this one's were replaced")
+        for p in self.params.values():
+            p.check()
         windows = {p.window_ppm for p in self.params.values()}
         gs = {p.g for p in self.params.values()}
         objectives = {p.objective for p in self.params.values()}
@@ -119,6 +171,16 @@ class ParameterSet:
         for mode, to in self.fallbacks.items():
             if not any(k[0] == to for k in self.params):
                 raise ValueError(f"mode {mode!r} falls back to {to!r}, which has no parameters")
+        if (self.g == "purity") != (self.ms1_tolerance is not None):
+            raise ValueError("a purity g's parameter set records its MS1 tolerance, and only it")
+
+    def __reduce__(self):
+        # Through the constructor (D40): a worker's copy is frozen and
+        # checked as the original; a protocol-4 pickle no longer leaves it
+        # writable (Codex's second re-review of PR A, B).
+        return (_rebuild_set, (dict(self.params), dict(self.fallbacks),
+                               {r: dict(v) for r, v in self.run_offsets.items()}, thaw_json(self.meta),
+                               self.ms1_tolerance))  # fmt: skip
 
     @property
     def window_ppm(self) -> float:
@@ -151,7 +213,7 @@ class ParameterSet:
         # A (mode, fold) the fit skipped is not scored by anything else: no
         # fallback stands in for it (Codex's re-review of PR B, #7).
         entry = (self.meta.get("plan") or {}).get(f"{mode}|{fold}")
-        if isinstance(entry, dict) and entry.get("status") == "skipped":
+        if isinstance(entry, Mapping) and entry.get("status") == "skipped":
             raise KeyError(f"the fit skipped mode {mode!r} in fold {fold} ({entry.get('reason') or 'no reason given'}): "
                            "its pairs cannot be scored by these parameters")  # fmt: skip
         chain = [mode, self.fallbacks.get(mode), self.fallbacks.get("*") if mode != "*" else None]
@@ -180,7 +242,7 @@ class ParameterSet:
         source and analyzer), whose pairs only the parameters stored under
         that fold may score; None for a run they do not know."""
         for v in (self.meta.get("runs") or {}).values():
-            if isinstance(v, dict) and v.get("source") == source and v.get("analyzer") == analyzer and "fold" in v:
+            if isinstance(v, Mapping) and v.get("source") == source and v.get("analyzer") == analyzer and "fold" in v:
                 return int(v["fold"])
         return None
 
@@ -213,8 +275,10 @@ class ParameterSet:
 
     # ── the table ──
     def describe(self) -> dict[str, Any]:
-        """Everything but the arrays, as plain data: what the metadata holds."""
-        return {
+        """Everything but the arrays, as plain data: what the metadata holds.
+        The window, g and objective once, since every mode shares them
+        (:meth:`check`); a purity g's MS1 tolerance (D44)."""
+        out = {
             "window_ppm": float(self.window_ppm),
             "g": self.g,
             "objective": self.objective,
@@ -222,18 +286,27 @@ class ParameterSet:
                       "position": POS_EDGES.tolist()},  # fmt: skip
             "mu": {f"{m}|{f}": float(p.mu) for (m, f), p in sorted(self.params.items())},
             "notes": {f"{m}|{f}": p.note for (m, f), p in sorted(self.params.items()) if p.note},
-            "extra": {f"{m}|{f}": p.extra for (m, f), p in sorted(self.params.items()) if p.extra},
+            "extra": {f"{m}|{f}": thaw_json(p.extra) for (m, f), p in sorted(self.params.items()) if p.extra},
             "fallbacks": dict(sorted(self.fallbacks.items())),
             "run_offsets": {r: {a: float(x) for a, x in sorted(v.items())} for r, v in sorted(self.run_offsets.items())},
-            "meta": self.meta,
+            "meta": thaw_json(self.meta),
         }
+        if self.ms1_tolerance is not None:
+            out["ms1_tolerance"] = list(self.ms1_tolerance)
+        return out
 
     def key(self) -> str:
-        """A ``core.stages`` key over the arrays and everything else."""
-        from constellation.core.stages import stage_key
+        """A ``core.stages`` key over the arrays and everything else, taken
+        once (the set cannot change; D40). Canonical (D41): zeros without a
+        sign, provenance as exact JSON (an array whole, never its truncated
+        print), keys sorted."""
+        if self._key is None:
+            from constellation.core.stages import stage_key
 
-        return stage_key(kind="ladder-parameters", values=_rows_digest(self._rows()),
-                         describe=json.loads(json.dumps(self.describe(), default=str)))  # fmt: skip
+            describe = json.loads(json.dumps(self.describe(), sort_keys=True))
+            object.__setattr__(self, "_key", stage_key(kind="ladder-parameters", values=_rows_digest(self._rows()),
+                                                       describe=describe))  # fmt: skip
+        return self._key
 
     def snapshot(self) -> ParameterSet:
         """A copy of the set, read back from its own table: what a scorer
@@ -243,7 +316,7 @@ class ParameterSet:
     def table(self) -> pa.Table:
         t = self._rows()
         meta = dict(t.schema.metadata or {})
-        meta[_META_KEY] = json.dumps(self.describe(), default=str, sort_keys=True).encode()
+        meta[_META_KEY] = json.dumps(self.describe(), sort_keys=True).encode()
         meta[_DIGEST_KEY] = _rows_digest(t).encode()
         meta[_KEY_KEY] = self.key().encode()
         return t.replace_schema_metadata(meta)
@@ -339,9 +412,10 @@ class ParameterSet:
                 objective=d["objective"], lam=vals.get("lam"), note=d.get("notes", {}).get(k, ""),
                 extra=d.get("extra", {}).get(k, {}),
             )  # fmt: skip
+        tol = d.get("ms1_tolerance")
         out = cls(params=params, fallbacks=dict(d.get("fallbacks", {})),
                   run_offsets={r: {a: float(x) for a, x in v.items()} for r, v in d.get("run_offsets", {}).items()},
-                  meta=d.get("meta", {}))  # fmt: skip
+                  meta=d.get("meta", {}), ms1_tolerance=None if tol is None else tuple(tol))  # fmt: skip
         want = meta.get(_DIGEST_KEY)
         if want is None:
             raise ValueError("a ladder parameter table without the digest of its rows cannot be checked whole")
@@ -366,6 +440,10 @@ class ParameterSet:
         import pyarrow.parquet as pq
 
         return cls.from_table(pq.read_table(path))
+
+
+def _rebuild_set(params, fallbacks, run_offsets, meta, ms1_tolerance) -> ParameterSet:
+    return ParameterSet(params, fallbacks, run_offsets, meta, ms1_tolerance)
 
 
 def _rows_digest(t: pa.Table) -> str:

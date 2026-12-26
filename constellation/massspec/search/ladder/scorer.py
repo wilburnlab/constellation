@@ -13,10 +13,16 @@ analyzer, matched by ``all`` at a finite raw tolerance R ≥ max(10 ppm,
 W + |μ|) in ppm, the point feature ``percentile`` and the pilot's shadows at
 MS2 (40 positions, 1.000495/z, ±20 ppm); the ladder of
 ``ChannelSettings.for_ladder()``; for a purity g, MS1 matched by ``nearest``
-or ``all`` with its window totals. Each reducer checks all of it, and each
-batch's targets (a parsed sequence, a positive charge, a population, a
-channel), before it scores anything (Codex's review of PR A; plan §3.7,
-D8–D25).
+at the parameters' MS1 tolerance, with its window totals. Each reducer
+checks all of it, and each batch's targets (a parsed sequence, a positive
+charge, a population, a channel), before it scores anything (Codex's review
+of PR A; plan §3.7, D8–D25, D44).
+
+E is a ranking statistic, not calibrated evidence (plan §3.7, D39, D45):
+its terms are the model's log-likelihood ratios under approximations the
+fit has not yet validated, so it orders candidates and is never read as a
+likelihood ratio, a probability or a PEP. ``FEATURE_SET["calibrated"]`` says
+so on every output.
 """
 
 from __future__ import annotations
@@ -42,7 +48,13 @@ from constellation.massspec.search.ladder.evidence import (
     ladder_cells,
 )
 from constellation.massspec.search.ladder.model import SHADOW_PPM, SHADOW_SHIFTS, SHADOW_SPACING
-from constellation.massspec.search.ladder.parameters import ParameterSet
+from constellation.massspec.search.ladder.parameters import (
+    ALL_FOLDS,
+    DEFAULT_MS1_TOLERANCE,
+    ParameterSet,
+    check_fold,
+    check_ms1_tolerance,
+)
 from constellation.massspec.search.ladder.schemas import LADDER_EVIDENCE_TABLE, LADDER_ION_TABLE
 
 __all__ = [
@@ -52,6 +64,7 @@ __all__ = [
     "check_population",
     "check_sweep",
     "ladder_cells",
+    "ladder_engine",
     "ladder_plan",
     "ladder_sweep_settings",
     "score_ladder",
@@ -60,8 +73,12 @@ __all__ = [
 
 #: The feature definition the rows are of. v2 (Codex's re-review of PR A,
 #: #4 and #5): production's chance rate is over the shadow positions the
-#: scan acquired, and only a point of measured intensity is a shadow hit.
-FEATURE_SET = {"name": "ladder-evidence", "version": 2}
+#: scan acquired, and only a point of measured intensity is a shadow hit. v3
+#: (plan §3.7, D46): an MS2 scan with one MS1 bracket takes its MS1 there
+#: (``sweep.windows.with_ms1_brackets``, §1.5's fourth review), which
+#: changes a purity g. ``calibrated`` False: E ranks, it is not evidence
+#: (D39, D45).
+FEATURE_SET = {"name": "ladder-evidence", "version": 3, "calibrated": False}
 #: The sweep's raw MS2 tolerance by default (ppm): the prototype's nearest
 #: window, wider than any scoring window so an offset can be applied after.
 DEFAULT_RAW_PPM = 30.0
@@ -86,11 +103,15 @@ def _check_role(pass_, role) -> tuple[int, str]:
     return int(pass_), role
 
 
-def _check_acquisition(value) -> int | None:
+def _check_acquisition(value, *, required: bool = False) -> int | None:
     """An acquisition id, exactly: an integer (not a bool, not a float)
     within int64 (Codex's second re-review of PR A, E: 1.7 and True were
-    written as acquisition 1)."""
+    written as acquisition 1). None only where a reducer takes the sweep's
+    (not ``required``); a sweep's own is required (D43: None failed deep in
+    the reducer)."""
     if value is None:
+        if required:
+            raise ValueError("acquisition_id must be an integer; got None: one acquisition, one id")
         return None
     if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)):
         raise ValueError(f"acquisition_id must be an integer; got {value!r}")
@@ -105,7 +126,7 @@ def _acquisition(batch, given: int | None) -> int:
     carry), which a reducer's, when given, must equal (Codex's re-review of
     PR A, #1: a sweep of acquisition 72 wrote fit rows of acquisition 0).
     The sweep's is checked as exactly (E)."""
-    swept = _check_acquisition(batch.settings.acquisition_id)
+    swept = _check_acquisition(batch.settings.acquisition_id, required=True)
     if given is not None and given != swept:
         raise ValueError(f"the reducer's acquisition_id ({given}) is not the sweep's ({swept}): one acquisition, one "
                          "id")  # fmt: skip
@@ -168,10 +189,12 @@ def _evidence_rows(batch, lc: LadderCells, ctx: LadderContext, acquisition_id: i
 
 
 def _ion_rows(batch, lc: LadderCells, ctx: LadderContext, acquisition_id: int, pass_: int, role: str, *,
-              candidates: bool) -> pa.Table:  # fmt: skip
+              candidates: bool, parameters: str | None) -> pa.Table:  # fmt: skip
     """The selected row of every in-range cell, or (``candidates``) every
     candidate and every empty cell, unscored; each with its pair's identity
-    and covariates (M5)."""
+    and covariates (M5), and its regime: the fold, the feature version and
+    the parameters' key (null for unscored rows made without parameters;
+    D42)."""
     plan, scans = batch.plan, batch.scans
     window_ppm = ctx.window_ppm
     ch = plan.fragments
@@ -228,6 +251,8 @@ def _ion_rows(batch, lc: LadderCells, ctx: LadderContext, acquisition_id: int, p
         "fold": pa.array(np.full(cell.size, lc.fold, np.int8)),
         "mu_run": pa.array(np.asarray(lc.mu_run, np.float64)[pair]),
         "llr": _opt(llr),
+        "parameters": pa.array([parameters] * cell.size, pa.string()),
+        "feature_version": pa.array(np.full(cell.size, FEATURE_SET["version"], np.int16)),
     }  # fmt: skip
     return pa.table({f.name: col[f.name] for f in LADDER_ION_TABLE}, schema=LADDER_ION_TABLE)
 
@@ -301,13 +326,17 @@ def _chunks(batch, size: int):
 
 def _check_unchanged(parameters: ParameterSet | None, key: str) -> None:
     """Refuse parameters that are no longer those a reducer took the key of
-    (Codex's second re-review of PR A, B): the snapshot's mappings are a
-    frozen dataclass's ordinary dicts, and an array's read-only flag does
-    not survive a protocol-4 pickle, so a value replaced through the
-    reducer, or in a worker's copy, changed E under the old key. The key is
-    taken again before every batch is scored: a change is refused, never
-    scored."""
-    if parameters is not None and parameters.key() != key:
+    (Codex's second re-review of PR A, B; plan §3.7, D40). A set cannot be
+    changed through its API (read-only mappings, arrays that cannot be made
+    writable, a pickled copy rebuilt by its constructor), so this is the
+    backstop: before every batch the set's invariants are checked again
+    (``ParameterSet.check``: one window, g and objective for every mode) and
+    the set must still be the one keyed (a set replaced on the context is
+    refused). The key is taken once per set, not per batch."""
+    if parameters is None:
+        return
+    parameters.check()
+    if parameters.key() != key:
         raise ValueError("the reducer's parameters changed after it took their key: E would be written under a "
                          "key that is not its parameters'; make a new reducer")  # fmt: skip
 
@@ -339,6 +368,14 @@ class LadderScorer:
     gated: ClassVar[bool] = False
     zero_fills: ClassVar[bool] = True
     _key: str = field(default="", init=False, repr=False, compare=False)
+
+    @property
+    def joins_by_run(self) -> bool:
+        """The sweep reads the run's identity (``sweep.engine.joins_by_run``)
+        when a batch is joined to the run's window totals by scan number, or
+        when the run's offset is looked up in the parameters by the run
+        (``LadderContext.needs_run``)."""
+        return self.totals is not None or self.context.needs_run
 
     def __post_init__(self) -> None:
         from dataclasses import replace as _replace
@@ -377,7 +414,8 @@ class LadderScorer:
             lc = _ladder_cells(sub, self.context, co_isolation=_co_isolation(sub, self.totals))
             evidence.append(_evidence_rows(sub, lc, self.context, acq, self.pass_, self.role, self._key))
             if self.per_ion:
-                ions.append(_ion_rows(sub, lc, self.context, acq, self.pass_, self.role, candidates=False))
+                ions.append(_ion_rows(sub, lc, self.context, acq, self.pass_, self.role, candidates=False,
+                                      parameters=self._key))  # fmt: skip
         out = {"ladder_evidence": pa.concat_tables(evidence) if evidence else LADDER_EVIDENCE_TABLE.empty_table()}
         if self.per_ion:
             out["ladder_ions"] = pa.concat_tables(ions) if ions else LADDER_ION_TABLE.empty_table()
@@ -402,6 +440,14 @@ class LadderIonReducer:
     gated: ClassVar[bool] = False
     zero_fills: ClassVar[bool] = True
     _key: str = field(default="", init=False, repr=False, compare=False)
+
+    @property
+    def joins_by_run(self) -> bool:
+        """Always: ion rows are a fit's, which keys every run's offset and
+        fold by the run's identity, so their stamp names the run (F26; the
+        sweep reads it only for a reducer that joins by run since §1.5's
+        Claude review, and the stamp's run had become null)."""
+        return True
 
     def __post_init__(self) -> None:
         from dataclasses import replace as _replace
@@ -429,22 +475,15 @@ class LadderIonReducer:
         for sub in _chunks(batch, self.max_queries):
             check_population(sub.plan, sub.queries)
             lc = _ladder_cells(sub, self.context, co_isolation=_co_isolation(sub, self.totals))
-            parts.append(_ion_rows(sub, lc, self.context, acq, self.pass_, self.role, candidates=True))
+            parts.append(_ion_rows(sub, lc, self.context, acq, self.pass_, self.role, candidates=True,
+                                   parameters=self._key or None))  # fmt: skip
         return pa.concat_tables(parts) if parts else LADDER_ION_TABLE.empty_table()
 
 
 def _check_ms1_tolerance(ms1_tolerance) -> tuple[float, str]:
-    """An MS1 tolerance (value, unit): finite and positive, in ppm or Da
-    (Codex's re-review of PR A, #8: NaN and −1 ppm read every purity as
-    unknown, and changed E without an error)."""
-    try:
-        value, unit = ms1_tolerance
-    except (TypeError, ValueError):
-        raise ValueError(f"ms1_tolerance must be (value, unit), not {ms1_tolerance!r}") from None
-    value = _finite_positive("the MS1 tolerance", value)
-    if str(unit) not in ("ppm", "Da"):
-        raise ValueError(f"the MS1 tolerance is in ppm or Da, not {unit!r}")
-    return value, str(unit)
+    """An MS1 tolerance (value, unit): ``parameters.check_ms1_tolerance``,
+    the one check (Codex's re-review of PR A, #8)."""
+    return check_ms1_tolerance(ms1_tolerance)
 
 
 def ladder_sweep_settings(
@@ -452,16 +491,18 @@ def ladder_sweep_settings(
     raw_ppm: float = DEFAULT_RAW_PPM,
     acquisition_id: int = 0,
     purity: bool = False,
-    ms1_tolerance: tuple[float, str] = (10.0, "ppm"),
+    ms1_tolerance: tuple[float, str] = DEFAULT_MS1_TOLERANCE,
     shadow_cells: str = "matched",
     **extra,
 ):
     """The ``SweepSettings`` a ladder scorer reads (module docstring): its
-    shadows count only points of measured intensity (``measured``, D27)."""
+    shadows count only points of measured intensity (``measured``, D27).
+    For a purity g, MS1 at ``ms1_tolerance``, which must be the parameters'
+    (``ParameterSet.ms1_tolerance``; D44)."""
     from constellation.massspec.sweep.engine import SweepSettings
     from constellation.massspec.sweep.shadows import ShadowSettings
 
-    acquisition_id = _check_acquisition(acquisition_id)
+    acquisition_id = _check_acquisition(acquisition_id, required=True)
     tolerances = {2: (_finite_positive("raw_ppm", raw_ppm), "ppm")}
     rules = {2: "all"}
     if purity:
@@ -644,7 +685,7 @@ def score_ladder(
     spill_dir: Path | str | None = None,
     pass_: int = 1,
     role: str = "search",
-    ms1_tolerance: tuple[float, str] = (10.0, "ppm"),
+    ms1_tolerance: tuple[float, str] | None = None,
 ):
     """Score ``targets`` in one acquisition with ``parameters`` (module
     docstring): compile their queries (:func:`ladder_plan`, the plan a fit
@@ -655,9 +696,10 @@ def score_ladder(
     Codex's review of PR A, H4) in their metadata. ``configuration`` is the
     parameters' objective by default. ``fold`` is the fold the run's pairs
     are held out of (scored by the parameters fitted without it); None, the
-    default, is pooled deployment (``ALL_FOLDS``, D28)."""
+    default, is pooled deployment (``ALL_FOLDS``, D28). A purity g's MS1 is
+    swept at the parameters' MS1 tolerance; ``ms1_tolerance``, when given,
+    must be it (D44)."""
     from constellation.core.stages import stage_key
-    from constellation.massspec.search.ladder.parameters import ALL_FOLDS
     from constellation.massspec.sweep.engine import sweep
 
     configuration = configuration or parameters.objective
@@ -672,6 +714,8 @@ def score_ladder(
         raise ValueError(f"raw_ppm ({raw_ppm}) must be finite and at least the matching window ({ctx.window_ppm} "
                          f"ppm) and the tight window ({ctx.tight_ppm} ppm)")  # fmt: skip
     purity = ctx.g == "purity"
+    if ms1_tolerance is None:
+        ms1_tolerance = parameters.ms1_tolerance if purity else DEFAULT_MS1_TOLERANCE
     ms1_tolerance = _check_ms1_tolerance(ms1_tolerance)
     lp = ladder_plan(bundle, targets, supply=ctx.g, channels=channels, rt_window=rt_window, isolation=isolation)
     plan, channels, totals = lp.plan, lp.channels, lp.totals
@@ -689,6 +733,8 @@ def score_ladder(
     else:
         mu, source = ctx.mu_run, ctx.mu_source
         if mu is None:
+            if ctx.needs_run and scans.source is None:
+                raise ValueError("the sweep read no run identity for the parameters' fitted offsets")
             mu = ctx.parameters.offset(scans.source, analyzer)
             source = "fitted" if mu is not None else "none"
         applied = {"mu_run": 0.0 if mu is None else float(mu) + 0.0, "mu_source": source}
@@ -840,10 +886,24 @@ def ladder_ion_rows(
 
 _SCORE_COLUMNS = ("acquisition_id", "pass", "role", "precursor_id", "modified_sequence", "precursor_charge",
                   "is_decoy", "decoy_set", "evidence", "scan", "fold", "feature_version")  # fmt: skip
-#: What a precursor score's rows must agree on beyond its key (Codex's
-#: second re-review of PR A, A): the fold they were scored in (held-out k,
-#: or pooled -1) and the feature definition's version.
-_REGIME = ["fold", "feature_version"]
+def ladder_engine(parameters: str, fold: int, feature_version: int) -> str:
+    """The engine a precursor score of ladder evidence is written under:
+    ``ladder-evidence/v<feature version>/<held-out|pooled>:<parameters'
+    key>`` (D42). Scores of two regimes are never under one name, so tables
+    reduced apart and joined later cannot mix them; held-out scores of
+    different folds (different acquisitions, cross-fitted) share one, as
+    cross-validation pools them."""
+    regime = "pooled" if check_fold(fold) == ALL_FOLDS else "held-out"
+    return f"{FEATURE_SET['name']}/v{int(feature_version)}/{regime}:{parameters}"
+
+
+def _engines(t: pa.Table) -> pa.Array:
+    """:func:`ladder_engine` of every row of ``t`` (its ``parameters``,
+    ``fold`` and ``feature_version``)."""
+    regime = pc.if_else(pc.equal(t.column("fold"), ALL_FOLDS), "pooled", "held-out")
+    version = pc.cast(t.column("feature_version"), pa.string())
+    return pc.binary_join_element_wise(f"{FEATURE_SET['name']}/v", version, "/", regime, ":",
+                                       t.column("parameters"), "")  # fmt: skip
 
 
 def _batches(evidence, columns: list[str], max_rows: int):
@@ -933,7 +993,8 @@ def ladder_precursor_scores(evidence, *, engine: str | None = None, max_rows: in
     batches of at most ``max_rows`` and reduced to one row per key as it is
     read; M10): one per ``search.PRECURSOR_SCORE_KEY``, its score the best E
     over its rows (ties to the earlier scan), q-value and PEP null. A query
-    whose every pair is out of range still has E = 0.
+    whose every pair is out of range still has E = 0. The score is a ranking
+    statistic (module docstring; D39, D45), as its engine's feature set says.
 
     The rows held are reduced again whenever they reach twice what the last
     reduction left (and at least ``max_rows``), so each row is sorted a
@@ -941,20 +1002,26 @@ def ladder_precursor_scores(evidence, *, engine: str | None = None, max_rows: in
     of PR A, #11: past ``max_rows`` keys every batch re-sorted every winner,
     quadratic in the keys).
 
-    The engine is ``ladder-evidence:<parameters' key>``, read row by row from
-    the ``parameters`` column, or ``engine`` when given: rows of several
-    parameter sets are never relabelled as one (M4). Refused (H5, H6, #14):
-    a row of unknown population, an E that is not finite, rows lacking the
-    ``parameters`` column with no ``engine``, an empty parameters key or
-    engine, and one key that names two precursors.
+    The engine names the parameters and the regime, row by row
+    (:func:`ladder_engine`; D42): rows of several parameter sets are never
+    relabelled as one (M4), and a held-out and a pooled score, or two
+    feature versions, never share a name. ``engine``, when given, is the
+    name of every row; its rows must then be of one parameter set (Codex's
+    review of PR A, M4: rows of two were relabelled and the max taken
+    across them). Refused (H5, H6, #14): a row of unknown population, an E
+    that is not finite, rows lacking the ``parameters`` column with no
+    ``engine``, an empty parameters key or engine, and one key that names
+    two precursors.
 
-    One key's rows are of one regime (Codex's second re-review of PR A, A):
-    one fold (a held-out k, or pooled deployment) and one feature version,
-    across every batch and file; rows of another are refused, never reduced
-    with them (a pooled 31.1 had replaced a held-out 23.6). Rows of different
-    acquisitions may be of different folds: the acquisition is in the key.
-    Every field the destination requires is checked before any row is
-    sorted (F)."""
+    One acquisition is scored in one regime by each parameter set (or under
+    each given engine): one fold (a held-out k, or pooled deployment) and one
+    feature version, across its targets and decoys, passes and roles, every
+    batch and file (Codex's second re-review of PR A, A, and D42: a target
+    held out of fold 0 and its decoy scored pooled were ranked against each
+    other). Different acquisitions may be of different folds. Every field
+    the destination requires is checked before any row is sorted (F)."""
+    import pyarrow.dataset as ds
+
     from constellation.massspec.search.schemas import PRECURSOR_SCORE_TABLE
     from constellation.massspec.search.search import PRECURSOR_SCORE_KEY
 
@@ -966,14 +1033,17 @@ def ladder_precursor_scores(evidence, *, engine: str | None = None, max_rows: in
     keys = ["modified_sequence", "precursor_charge", "acquisition_id", "engine", "is_decoy", "decoy_set", "pass",
             "role"]  # fmt: skip
     assert len(keys) == len(PRECURSOR_SCORE_KEY)
-    columns = list(_SCORE_COLUMNS) + ([] if engine is not None else ["parameters"])
+    if isinstance(evidence, (str, Path)):
+        evidence = ds.dataset(evidence, format="parquet")
+    names = evidence.schema.names if isinstance(evidence, (pa.Table, ds.Dataset)) else []
+    has_parameters = "parameters" in names
+    columns = list(_SCORE_COLUMNS) + (["parameters"] if engine is None or has_parameters else [])
     held: list[pa.Table] = []
     n_held = 0
     reduced = 0
-
-    # Rows are reduced per key, precursor and regime, so a key's rows of two
-    # regimes both survive to the end, where they are refused.
-    per = keys + ["precursor_id"] + _REGIME
+    regimes: dict[tuple, tuple] = {}  # (acquisition, parameters or engine) -> (fold, feature version)
+    given_parameters: set[str] = set()
+    per = keys + ["precursor_id"]
 
     def reduce_held() -> pa.Table:
         return _best_per_key(pa.concat_tables(held), per)
@@ -983,13 +1053,31 @@ def ladder_precursor_scores(evidence, *, engine: str | None = None, max_rows: in
         if t.num_rows == 0:
             continue
         _check_score_rows(t)
-        if engine is not None:
-            eng = pa.array([engine] * t.num_rows, pa.string())
-        else:
+        if "parameters" in t.column_names:
             params = t.column("parameters")
             if params.null_count or pc.any(pc.equal(pc.utf8_length(params), 0)).as_py():
-                raise ValueError("an evidence row names no parameters (null or empty): give engine=")
-            eng = pc.binary_join_element_wise(FEATURE_SET["name"], params, ":")
+                raise ValueError("an evidence row names no parameters (null or empty): give engine= only for rows "
+                                 "without the column")  # fmt: skip
+        if engine is not None:
+            eng = pa.array([engine] * t.num_rows, pa.string())
+            if "parameters" in t.column_names:
+                given_parameters.update(pc.unique(t.column("parameters")).to_pylist())
+                if len(given_parameters) > 1:
+                    raise ValueError(f"engine={engine!r} would name rows of {len(given_parameters)} parameter sets "
+                                     "as one: score them apart, or leave engine= out so each is named by its "
+                                     "parameters")  # fmt: skip
+        else:
+            eng = _engines(t)
+        base = eng if engine is not None else t.column("parameters")
+        seen = pa.table({"a": t.column("acquisition_id"), "b": base, "f": t.column("fold"),
+                         "v": t.column("feature_version")}).group_by(["a", "b", "f", "v"]).aggregate([])  # fmt: skip
+        for a, bb, f, v in zip(*(seen.column(c).to_pylist() for c in ("a", "b", "f", "v")), strict=True):
+            was = regimes.setdefault((a, bb), (f, v))
+            if was != (f, v):
+                raise ValueError(f"acquisition {a} holds rows of several folds or feature versions under one "
+                                 f"parameter set (fold {was[0]}, version {was[1]} and fold {f}, version {v}): a "
+                                 "held-out fold's, pooled deployment's or two feature definitions' scores of one "
+                                 "acquisition are not ranked together; reduce them apart")  # fmt: skip
         t = t.append_column("engine", eng).drop_columns([c for c in ("parameters",) if c in t.column_names])
         held.append(_best_per_key(t, per))
         n_held += held[-1].num_rows
@@ -998,12 +1086,7 @@ def ladder_precursor_scores(evidence, *, engine: str | None = None, max_rows: in
             n_held = reduced = held[0].num_rows
     if not held:
         return PRECURSOR_SCORE_TABLE.empty_table()
-    per_regime = reduce_held()
-    per_precursor = _best_per_key(per_regime, keys + ["precursor_id"])
-    if per_precursor.num_rows != per_regime.num_rows:
-        raise ValueError("one precursor score key (sequence, charge, acquisition, engine, population, pass, role) "
-                         "holds rows of several folds or feature versions (a held-out fold's and pooled "
-                         "deployment's, or two feature definitions'): reduce them apart")  # fmt: skip
+    per_precursor = reduce_held()
     best = _best_per_key(per_precursor, keys)
     if best.num_rows != per_precursor.num_rows:
         raise ValueError("one precursor score key (sequence, charge, acquisition, engine, population, pass, role) "

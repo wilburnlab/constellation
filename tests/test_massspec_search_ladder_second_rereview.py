@@ -1,7 +1,10 @@
 """Regression tests for Codex's second re-review of the ladder scorer (PR A,
-2026-12-25; ladder-evidence plan §3.7, D35 onwards), findings A–N. Each
-fails on the code before its fix (0ee7d96) unless its docstring says it
-pins behaviour that was already right."""
+2026-12-25; ladder-evidence plan §3.7, D35 onwards), findings A–N. 42 of the
+49 fail on the code before the fix (0ee7d96), counted by overlaying them on
+it. The seven that pass there pin behaviour that was already right: H's
+arithmetic (two cases), M's interval convention, and four permissions and
+positive controls around refusals (different folds for different
+acquisitions, fold −2 refused, the Parquet round trip, h > n refused)."""
 
 from __future__ import annotations
 
@@ -113,7 +116,7 @@ def test_evidence_rows_carry_the_feature_version():
     assert LADDER_EVIDENCE_TABLE.field("feature_version").type == pa.int16()
     for name in ("modified_sequence", "precursor_charge", "is_decoy", "fold", "feature_version"):
         assert not LADDER_EVIDENCE_TABLE.field(name).nullable, name
-    assert FEATURE_SET["version"] == 2
+    assert FEATURE_SET["version"] == 3  # 2 at this review; 3 since D46
 
 
 # ── B: the scorer's parameters cannot change under its key ─────────────
@@ -135,7 +138,11 @@ def test_parameters_changed_through_the_scorer_are_refused(run):
     plan, st = _plan(pmz), ladder_sweep_settings()
     first = sweep(bundle, plan, st, reducers=[red]).table(E)
     assert first.num_rows > 0
-    red.context.parameters.params[(MODE, ALL_FOLDS)] = replace(p, a=np.full(360, 5.0))
+    # Since D40 the set's mappings are read-only: the replacement itself is
+    # refused, and a set swapped on the context is refused before scoring.
+    with pytest.raises(TypeError):
+        red.context.parameters.params[(MODE, ALL_FOLDS)] = replace(p, a=np.full(360, 5.0))
+    object.__setattr__(red.context, "parameters", _ps(replace(p, a=np.full(360, 5.0))))
     with pytest.raises(ValueError, match="changed after it took their key"):
         sweep(bundle, plan, st, reducers=[red])
 
@@ -150,7 +157,11 @@ def test_a_deserialized_scorer_keeps_its_parameters_read_only_and_checked(run, p
     red = pickle.loads(pickle.dumps(LadderScorer(LadderContext(parameters=_ps(p), mu_run=0.0)), protocol=protocol))
     held = red.context.parameters.params[(MODE, ALL_FOLDS)]
     assert not held.a.flags.writeable and not held.sigma.flags.writeable
-    red.context.parameters.params[(MODE, ALL_FOLDS)] = replace(p, a=np.full(360, 5.0))
+    with pytest.raises(ValueError):
+        held.a.setflags(write=True)  # D40: frozen for good, after unpickling too
+    with pytest.raises(TypeError):
+        red.context.parameters.params[(MODE, ALL_FOLDS)] = replace(p, a=np.full(360, 5.0))
+    object.__setattr__(red.context, "parameters", _ps(replace(p, a=np.full(360, 5.0))))
     with pytest.raises(ValueError, match="changed after it took their key"):
         sweep(bundle, _plan(pmz), ladder_sweep_settings(), reducers=[red])
 

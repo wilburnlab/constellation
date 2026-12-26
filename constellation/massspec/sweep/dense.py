@@ -435,14 +435,19 @@ def dense_view(batch: QueryBatch, level: int, *, queries: np.ndarray | None = No
     # range, or matched, which proves it was measured).
     lo = per_slot(scans.scan_lower, np.nan, np.float64)[:, :, None]
     hi = per_slot(scans.scan_upper, np.nan, np.float64)[:, :, None]
+    # ``Ledger.acquired``'s rule, laid out [Q, S, C]: inside the range,
+    # inclusive, at a finite m/z, and not in a gap.
     acquired = np.less(mz[:, None, :], lo)
     acquired |= np.greater(mz[:, None, :], hi)
     np.logical_not(acquired, out=acquired)
+    acquired &= np.isfinite(mz)[:, None, :]
     acquired &= valid[:, :, None]
     acquired &= c_valid[:, None, :]
     if scans.gap_offsets is not None:
-        # A scan of several ranges did not acquire between them.
-        gapped = valid & (np.diff(scans.gap_offsets)[at] > 0)
+        # A scan of several ranges did not acquire between them. The gap
+        # counts of the slots' rows only (a diff over the whole ledger was
+        # 8 bytes a scan of the run per call: the Claude review of §1.5).
+        gapped = valid & ((scans.gap_offsets[at + 1] - scans.gap_offsets[at]) > 0)
         qi, si = np.nonzero(gapped)
         if qi.size:
             acquired[qi, si] &= ~scans.in_gap(row[qi, si][:, None], mz[qi])

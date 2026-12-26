@@ -695,10 +695,15 @@ def test_out_of_domain_rows_are_refused(synthetic, tmp_path, column, value, matc
         _fit(tmp_path, _set(ions, column, col), pairs, runs)
 
 
-def test_the_ion_table_is_version_3():
+def test_the_ion_table_is_version_4():
+    """v3 added the shadows' exposure (F25); v4 (PR A's D42) each row's
+    regime: the parameters key, the feature version and a fold never null."""
     from constellation.massspec.search.ladder.schemas import LADDER_ION_TABLE
 
-    assert LADDER_ION_TABLE.metadata[b"schema_version"] == b"3"
+    assert LADDER_ION_TABLE.metadata[b"schema_version"] == b"4"
+    assert not LADDER_ION_TABLE.field("fold").nullable
+    assert not LADDER_ION_TABLE.field("feature_version").nullable
+    assert LADDER_ION_TABLE.field("parameters").nullable  # unscored rows (a fit's) have none
 
 
 def test_the_chance_model_is_fitted_over_the_positions_each_scan_acquired(tmp_path):
@@ -792,7 +797,8 @@ def test_a_refused_pi_proposal_takes_its_conditional_m_step(tmp_path):
     the exact conditional M-step: bin 0 at its raw fraction 260/478, the
     objective 1.83 nats higher (Codex's figure), converged under strict."""
     ions, pairs, runs = _gem_rows(260)
-    fit = _fit(tmp_path, ions, pairs, runs, settings=F.FitSettings(supply="purity", strict=True))
+    fit = _fit(tmp_path, ions, pairs, runs,
+               settings=F.FitSettings(supply="purity", strict=True, ms1_tolerance=(10.0, "ppm")))  # fmt: skip
     p = fit.parameters.params[(MODE, 0)]
     pi = 1 / (1 + np.exp(-(p.a[0] + p.beta)))
     assert pi[0] == pytest.approx(260 / 478, abs=2e-3)
@@ -1001,7 +1007,7 @@ def test_rows_of_another_feature_set_are_refused(synthetic, tmp_path):
         path = tmp_path / f"fs-{fs and fs['version']}.parquet"
         pq.write_table(ions.slice(0, 10).replace_schema_metadata(stamp), path)
         if ok:
-            assert F._stamps([path], SETTINGS, False) == (["k"], 0)
+            assert F._stamps([path], SETTINGS, False) == (["k"], 0, {None})  # a scan stamp: no MS1 tolerance (F26)
         else:
             with pytest.raises(ValueError, match="feature set"):
                 F._stamps([path], SETTINGS, False)
@@ -1018,7 +1024,7 @@ def test_the_fit_records_its_chance_model_and_diagnostics(synthetic):
     meta = fit.parameters.meta
     assert meta["feature_set"] == FEATURE_SET
     cm = meta["chance_model"]
-    assert "D26" in cm["rate"] and cm["q_clip"] == [1e-4, 0.98]
+    assert "D26" in cm["rate"] and cm["q_clip"] == (1e-4, 0.98)  # frozen provenance (D41)
     assert cm["class_plus_half_min_cells"] == SETTINGS.min_kappa_cells
     assert cm["borrow_below_null_cells"] == SETTINGS.min_null_cells
     assert cm["deployment_gates"]
@@ -1054,3 +1060,85 @@ def test_an_out_of_reach_class_kappa_is_recorded_as_pinned():
     d = ch.diagnostics[0]
     assert d["classes_own"] == 2 and d["classes_pinned"] == [0]
     assert d["q_clipped_high"] == 3000 and not d["global_pinned"]
+
+
+# ── F26: a purity fit records the MS1 tolerance its rows were swept at ──
+
+
+def _stamped(tmp_path, ions, name, g="purity", tol=(10.0, "ppm"), **extra):
+    """``ions`` written with a ladder stamp as ``ladder_ion_rows`` writes it,
+    of supply ``g`` swept at MS1 ``tol`` (a key of ``None`` drops it)."""
+    import json
+
+    from constellation.massspec.search.ladder.scorer import FEATURE_SET
+
+    rec = {"raw_ppm": 30.0, "context": {"window_ppm": 20.0, "g": g}, "feature_set": FEATURE_SET, **extra}
+    if tol != "absent":
+        rec["ms1_tolerance"] = None if tol is None else list(tol)
+    stamp = {b"x.massspec.ladder": json.dumps(rec).encode(), b"x.massspec.ladder.key": name.encode()}
+    path = tmp_path / f"{name}.parquet"
+    pq.write_table(ions.replace_schema_metadata(stamp), path)
+    return path
+
+
+def test_a_purity_fit_records_the_ms1_tolerance_of_its_rows(tmp_path):
+    """PR A's D44 binds purity parameters to an MS1 tolerance; the fit had
+    passed none, so every purity set said 10 ppm whatever its rows were
+    swept at, and a scoring sweep at 10 ppm was admitted for rows of 30."""
+    ions, pairs, runs = _gem_rows(260)
+    s = F.FitSettings(supply="purity", strict=True)
+    a = F.fit_ladder(_stamped(tmp_path, ions, "a", tol=(30.0, "ppm")), pairs, runs, settings=s,
+                     work_dir=tmp_path / "wa")  # fmt: skip
+    assert a.parameters.ms1_tolerance == (30.0, "ppm")
+    b = F.fit_ladder(_stamped(tmp_path, ions, "b", tol=(0.01, "Da")), pairs, runs, settings=s,
+                     work_dir=tmp_path / "wb")  # fmt: skip
+    assert b.parameters.ms1_tolerance == (0.01, "Da") and b.parameters.key() != a.parameters.key()
+    # Rows with no stamp say nothing: the setting says it, never a default.
+    c = _fit(tmp_path, ions, pairs, runs, settings=F.FitSettings(supply="purity", ms1_tolerance=(5.0, "ppm")),
+             name="c")  # fmt: skip
+    assert c.parameters.ms1_tolerance == (5.0, "ppm")
+
+
+@pytest.mark.parametrize("case", ["two", "none", "absent", "contradicted", "unstamped"])
+def test_a_purity_fit_of_an_unknown_or_mixed_ms1_tolerance_is_refused(tmp_path, case):
+    ions, pairs, runs = _gem_rows(260)
+    s = F.FitSettings(supply="purity")
+    if case == "two":
+        d = tmp_path / "two"
+        d.mkdir()
+        half = ions.num_rows // 2
+        _stamped(d, ions.slice(0, half), "x", tol=(10.0, "ppm"))
+        _stamped(d, ions.slice(half), "y", tol=(20.0, "ppm"))
+        src, match = d, "MS1 tolerances"
+    elif case in ("none", "absent"):
+        src, match = _stamped(tmp_path, ions, "n", tol=None if case == "none" else "absent"), "no MS1 tolerance"
+    elif case == "contradicted":
+        src, match = _stamped(tmp_path, ions, "k", tol=(10.0, "ppm")), "the settings say"
+        s = F.FitSettings(supply="purity", ms1_tolerance=(20.0, "ppm"))
+    else:
+        src, match = tmp_path / "u.parquet", "needs the MS1 tolerance"
+        pq.write_table(ions, src)
+    with pytest.raises(ValueError, match=match):
+        F.fit_ladder(src, pairs, runs, settings=s, work_dir=tmp_path / "w", unverified=case == "unstamped")
+
+
+def test_a_scan_fit_takes_no_ms1_tolerance():
+    with pytest.raises(ValueError, match="scan g has none"):
+        F.FitSettings(supply="scan", ms1_tolerance=(10.0, "ppm"))
+    with pytest.raises(ValueError, match="MS1 tolerance"):
+        F.FitSettings(supply="purity", ms1_tolerance=(float("nan"), "ppm"))
+
+
+def test_offsets_are_added_from_rows_of_the_parameters_tolerance_and_supply(tmp_path):
+    """``fit_offsets`` had checked only the window: rows of another MS1
+    tolerance, or of another supply covariate, were read under the set."""
+    ions, pairs, runs = _gem_rows(260)
+    s = F.FitSettings(supply="purity", ms1_tolerance=(10.0, "ppm"))
+    fit = _fit(tmp_path, ions, pairs, runs, settings=s, name="f")
+    other = _stamped(tmp_path, ions, "o", tol=(30.0, "ppm"))
+    with pytest.raises(ValueError, match="fitted at"):
+        F.fit_offsets(other, pairs, runs, fit.parameters, settings=F.FitSettings(supply="purity"),
+                      work_dir=tmp_path / "o1")  # fmt: skip
+    with pytest.raises(ValueError, match="supply"):
+        F.fit_offsets(_stamped(tmp_path, ions, "sc", g="scan", tol="absent"), pairs, runs, fit.parameters,
+                      settings=F.FitSettings(supply="scan"), work_dir=tmp_path / "o2")  # fmt: skip

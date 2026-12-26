@@ -122,6 +122,16 @@ class MzAxis:
     table: pa.Table
     parameters: dict[str, Any]
 
+    def __post_init__(self) -> None:
+        # Every knot a finite m/z and shift, checked where a curve is made,
+        # read or saved: a knot of NaN shift made every corrected m/z NaN,
+        # refused by the sweep (``Ledger.on_axis``) but read as NaN spectra
+        # and empty XICs by ``massspec.scans`` (the Claude review of §1.5).
+        for name in ("mz", "shift_th"):
+            values = np.asarray(self.table.column(name).to_numpy(zero_copy_only=False), np.float64)
+            if not np.isfinite(values).all():
+                raise ValueError(f"m/z axis {self.key!r}: a knot of non-finite {name}")
+
     def knots(self, level: int) -> tuple[np.ndarray, np.ndarray]:
         at = np.flatnonzero(self.table.column("level").to_numpy() == level)
         return (
