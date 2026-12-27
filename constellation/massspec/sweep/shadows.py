@@ -105,6 +105,14 @@ MAX_CAP = 32767
 OWN_ISOTOPE_FLOOR: float = 1e-6
 
 
+#: The least enrichment a label is given: below it the labelled form is no
+#: longer the form, and its lighter forms' ratios against it, up to
+#: ((1 − q)/q)^s, leave floating point (the fifth Claude review of §1.3,
+#: L-5: an enrichment of 5e-324 overflowed and dropped the forms that
+#: dominate).
+MIN_ENRICHMENT = 0.01
+
+
 @dataclass(frozen=True)
 class ShadowSettings:
     """How one level's cells are given shadows."""
@@ -141,8 +149,8 @@ class ShadowSettings:
     def __post_init__(self) -> None:
         def fraction(name: str, value) -> float:
             if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer, float, np.floating)) \
-                    or not np.isfinite(value) or not 0.0 < float(value) <= 1.0:  # fmt: skip
-                raise ValueError(f"a label's {name} is an atom fraction in (0, 1], not {value!r}")
+                    or not np.isfinite(value) or not MIN_ENRICHMENT <= float(value) <= 1.0:  # fmt: skip
+                raise ValueError(f"a label's {name} is an atom fraction in [{MIN_ENRICHMENT}, 1], not {value!r}")
             return float(value)
 
         object.__setattr__(self, "enrichment", fraction("enrichment", self.enrichment))
@@ -151,14 +159,31 @@ class ShadowSettings:
             given = tuple(given.items())
         if not isinstance(given, (tuple, list)) or not all(isinstance(x, (tuple, list)) and len(x) == 2 for x in given):
             raise ValueError("label_enrichment maps a labelled isotope ('13C', '15N', '18O', ...) to its enrichment")
+        from constellation.core.chem.elements import ELEMENTS
         from constellation.core.sequence.proforma import parse_isotope_label
 
+        # Each a heavy isotope of an element, by its symbol's own case, named
+        # once whatever its spelling (the fifth Claude review of §1.3, L-5:
+        # {"13c": 0.6} was described in outputs and applied to nothing, 12C
+        # and 99C were taken, and 2H beside D kept whichever came last).
         named = {}
         for label, value in given:
             if not isinstance(label, str):
                 raise ValueError(f"label_enrichment names an isotope as '13C', not {label!r}")
-            mass_number, symbol = parse_isotope_label(label)
-            named[f"{int(mass_number)}{symbol}"] = fraction(f"enrichment ({label})", value)
+            try:
+                mass_number, symbol = parse_isotope_label(label)
+                element = ELEMENTS[symbol]
+            except (ValueError, KeyError):
+                raise ValueError(f"label_enrichment names a heavy isotope as '13C', '15N', '2H' or 'D', not "
+                                 f"{label!r}") from None  # fmt: skip
+            numbers = [int(i.mass_number) for i in element.isotopes]
+            if int(mass_number) not in numbers or int(mass_number) == min(numbers):
+                raise ValueError(f"label_enrichment's {label!r} is not a heavy isotope of {symbol} (its isotopes "
+                                 f"are {numbers}, the lightest {min(numbers)})")  # fmt: skip
+            key = f"{int(mass_number)}{symbol}"
+            if key in named:
+                raise ValueError(f"label_enrichment names {key} twice ({label!r} is another spelling of it)")
+            named[key] = fraction(f"enrichment ({label})", value)
         object.__setattr__(self, "label_enrichment", tuple(sorted(named.items())))
         if self.count not in ("positions", "points"):
             raise ValueError(f"shadow count must be 'positions' or 'points', got {self.count!r}")
@@ -402,6 +427,25 @@ class OwnIons:
         n = np.asarray(self.reference).reshape(-1).size
         if self.form_ratio is None:
             object.__setattr__(self, "form_ratio", np.ones(np.asarray(self.form_steps).size))
+        # Given without natural tables (the six fields of e29988d), an ion
+        # with lighter forms is convolved with its M0 alone, at M0 with all
+        # of its natural share: each form judged at M0 − mass/z, as there
+        # (the fifth Claude review of §1.3, L-8: such an ion silently had
+        # no lighter forms). A share table without offsets says nothing.
+        if self.natural_offset is None:
+            if self.natural_share is not None:
+                raise ValueError("OwnIons.natural_share needs natural_offset, the bins it is the share of")
+            forms = np.asarray(self.forms).reshape(-1)
+            if forms.size == n and (forms >= 0).any():
+                ref = np.asarray(self.reference, np.int64).reshape(-1)
+                width = int(ref.max()) + 1
+                offset = np.full((n, width), np.nan)
+                share = np.full((n, width), np.nan)
+                rows = np.flatnonzero(forms >= 0)
+                offset[rows, ref[rows]] = 0.0
+                share[rows, ref[rows]] = 1.0
+                object.__setattr__(self, "natural_offset", offset)
+                object.__setattr__(self, "natural_share", share)
         for name in ("natural_offset", "natural_share"):
             if getattr(self, name) is None:
                 object.__setattr__(self, name, np.zeros((n, 0)))
@@ -585,12 +629,32 @@ def own_positions(isotope: np.ndarray, bottom: np.ndarray, top: np.ndarray, chan
         # are judged beside those, not instead (the fourth Claude review of
         # §1.3, S-D: a tabled selenium bin never tried a label's forms).
         natural = ~(known & (j < 0) & ~(inside & np.isfinite(exact)))
-        near = natural & natural_ok & (np.abs(pos - own) <= half)
+        within = np.abs(pos - own) <= half
+        near = natural & natural_ok & within
+        placed_any = placed
+        placed = placed & natural_ok
         if has_form.any():
-            near[has_form] |= _lighter_near(ions, row[has_form], j[has_form], base[cell[has_form]],
-                                            z[cell[has_form]], pos[has_form], half[has_form], settings.own_floor,
-                                            budget)  # fmt: skip
-        placed &= natural_ok
+            # Below M0 a labelled ion's isotope j is its lighter forms'
+            # components there (each way of lacking s neutrons with natural
+            # bin j + s) beside any natural bin it has (selenium's), floored
+            # on their sum as a natural isotope is on its bin's, not one
+            # fine-structure way at a time (the fifth Claude review of §1.3,
+            # F-2: R10's and TMT6plex×2's M−4, both 2.2·10⁻⁶ of the apex,
+            # were chance and own as their atoms split between ¹³C and
+            # ¹⁵N); placed or not (F-1: an M−4 its plan placed was its own
+            # at 7·10⁻⁷, which a natural isotope placed below the floor is
+            # not). Near: the components within the position's tolerance.
+            hf = np.flatnonzero(has_form)
+            near_share, total_share = _lighter_shares(ions, row[hf], j[hf], base[cell[hf]], z[cell[hf]], pos[hf],
+                                                      half[hf], budget)  # fmt: skip
+            bin_here = natural[hf] & inside[hf]
+            if settings.own_floor > 0:
+                g = np.where(bin_here, ions.share[at_row[hf], at_col[hf]], 0.0) if width else np.zeros(hf.size)
+                g = np.nan_to_num(g, nan=0.0)
+                near[hf] = (np.where(within[hf], g, 0.0) + near_share) >= settings.own_floor
+                placed[hf] = placed_any[hf] & ((g + total_share) >= settings.own_floor)
+            else:
+                near[hf] = (natural[hf] & within[hf]) | (near_share > 0)
         mine = placed | near
         if mine.any():
             bits = np.left_shift(np.int64(1), shift[mine])
@@ -599,23 +663,25 @@ def own_positions(isotope: np.ndarray, bottom: np.ndarray, top: np.ndarray, chan
     return out
 
 
-def _lighter_near(ions: OwnIons, row: np.ndarray, j: np.ndarray, m0: np.ndarray, z: np.ndarray, pos: np.ndarray,
-                  half: np.ndarray, floor: float = 0.0, budget: int = OWN_PAIRS) -> np.ndarray:  # fmt: skip
-    """Whether a lighter form of each pair's ion lies at its isotope ``j``
-    (below M0) within ``half`` of ``pos``: any way of lacking s neutrons
-    (``OwnIons.form_steps``) convolved with the ion's natural bin t = j + s
-    (``OwnIons.natural_offset``; t from −``reference``), at M0 + (natural offset −
-    mass) / z, whose share (the way's ratio times the bin's share) is at
-    least ``floor`` (above 0 where the floor is 0). Ways are taken a
+def _lighter_shares(ions: OwnIons, row: np.ndarray, j: np.ndarray, m0: np.ndarray, z: np.ndarray,
+                    pos: np.ndarray, half: np.ndarray, budget: int = OWN_PAIRS) -> tuple[np.ndarray, np.ndarray]:  # fmt: skip
+    """Per pair, its ion's lighter forms' share at its isotope ``j`` (below
+    M0): every way of lacking s neutrons (``OwnIons.form_steps``) convolved
+    with the ion's natural bin t = j + s (``OwnIons.natural_offset``; t from
+    −``reference``) is a component at M0 + (natural offset − mass) / z, its
+    share the way's ratio times the bin's share (the ratio alone where the
+    ion has no shares, at floor 0). Returns the components' summed share
+    within ``half`` of ``pos`` and over all of them. Ways are taken a
     bounded number at a time (``budget``)."""
     from constellation.massspec.sweep.schedule import ragged_arange
 
     form = ions.forms[row] if ions.forms.size else np.full(row.size, -1, np.int64)
-    out = np.zeros(row.size, bool)
+    near = np.zeros(row.size)
+    total = np.zeros(row.size)
     has = form >= 0
     nat_o = np.asarray(ions.natural_offset)
     if not has.any() or ions.form_steps.size == 0 or nat_o.shape[1] == 0:
-        return out
+        return near, total
     nat_s = np.asarray(ions.natural_share)
     # Ways lacking s with natural bin t = j + s at or above the ion's
     # lightest (−``reference``: selenium's lighter isotopologues too).
@@ -637,16 +703,15 @@ def _lighter_near(ions: OwnIons, row: np.ndarray, j: np.ndarray, m0: np.ndarray,
         c = np.clip(col, 0, width - 1)
         offset = np.where(ok, nat_o[r, c], np.nan)
         ok &= np.isfinite(offset)
-        ratio = ions.form_ratio[way]
-        if floor > 0 and nat_s.size:
-            ok &= ratio * np.where(ok, nat_s[r, c], 0.0) >= floor
-        else:
-            ok &= ratio > 0
+        share = ions.form_ratio[way] * (np.where(ok, nat_s[r, c], 0.0) if nat_s.size else 1.0)
+        ok &= np.isfinite(share) & (share > 0)
+        share = np.where(ok, share, 0.0)
         own = m0[pair] + (offset - ions.form_mass[way]) / z[pair]
         hit = ok & (np.abs(pos[pair] - own) <= half[pair])
-        np.logical_or.at(out, pair[hit], True)
+        np.add.at(total, pair, share)
+        np.add.at(near, pair[hit], share[hit])
         a = b
-    return out
+    return near, total
 
 
 def _bits(mask: np.ndarray, k: int) -> np.ndarray:

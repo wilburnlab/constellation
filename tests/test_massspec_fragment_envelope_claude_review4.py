@@ -477,7 +477,10 @@ def test_f2_tmt_exposure_at_the_purity_floor():
         m0 = int(np.flatnonzero(p.isotopes.isotope == 0)[0])
         below[case] = len([k for k in _shifts(got[m0]) if k < 0])
     assert below["tmt6"] < 7 and below["tmtpro"] < 15 and below["tmtpro3"] < 20
-    assert below["silac-k8"] == 0 and below["silac-r10"] == 0
+    # R10's M−4 is its own since the fifth Claude review of §1.3 (F-2): its
+    # lighter forms there sum to 2.2·10⁻⁶ of the apex, over the floor,
+    # though no one way of splitting them between ¹³C and ¹⁵N is.
+    assert below["silac-k8"] == 0 and below["silac-r10"] == 1
 
 
 @pytest.mark.parametrize("isolation", ["isotopes", "monoisotopic"])

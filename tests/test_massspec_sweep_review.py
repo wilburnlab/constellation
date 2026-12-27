@@ -426,9 +426,10 @@ def test_m11_the_share_of_an_assigned_batch_costs_its_batch(tmp_path):
     ledger = engine._scan_metadata(b)
     ledger.n_points[:] = ledger.peak_count
     totals = w.window_totals(b)
-    plan = _PLAN.take(np.zeros(100000, np.int64))
+    # A plan's arrays are sealed (the fifth Claude review of §1.3, M-1): the
+    # scan is assigned through ``with_bounds``.
+    plan = _PLAN.take(np.zeros(100000, np.int64)).with_bounds(assigned_scan=np.full(100000, 2))
     plan.isolation_points  # noqa: B018 (made once, as a sweep has it)
-    plan.assigned_scan[:] = 2
     batch = QueryBatch(plan=plan, queries=np.array([0]), matches=Matches.empty(), scans=ledger,
                        scan_order=ledger.order(), settings=SweepSettings(w._TOL))  # fmt: skip
     w.co_isolation(batch, totals)

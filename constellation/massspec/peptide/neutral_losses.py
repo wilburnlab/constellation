@@ -73,6 +73,11 @@ class NeutralLoss:
 # ──────────────────────────────────────────────────────────────────────
 
 
+#: How many losses this process has registered, in any registry (as
+#: ``core.chem.modifications.REGISTRATIONS``).
+REGISTRATIONS = 0
+
+
 @dataclass(slots=True)
 class LossRegistry:
     """Indexable registry of `NeutralLoss` objects.
@@ -85,8 +90,10 @@ class LossRegistry:
     _by_id: dict[str, NeutralLoss] = field(default_factory=dict)
 
     def add(self, loss: NeutralLoss) -> None:
+        global REGISTRATIONS
         if loss.id in self._by_id:
             raise KeyError(f"neutral-loss id already registered: {loss.id}")
+        REGISTRATIONS += 1
         self._by_id[loss.id] = loss
 
     def get(self, key: str) -> NeutralLoss:

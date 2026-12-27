@@ -254,7 +254,11 @@ def test_m2_an_isotope_placed_below_0_is_the_ion_s_own(tmp_path, lowest):
     lightest is past the tolerance of its position, and is its own because
     the plan places it. Since the second Claude review of §1.3 (L-8, F2)
     nothing below M−8 is (the ion has 8 labelled atoms; M−4 had excluded
-    M−9..M−17), and above M0 its isotopes are judged at their own m/z."""
+    M−9..M−17), and above M0 its isotopes are judged at their own m/z.
+    Since the fifth Claude review of §1.3 (F-1) a placed lighter form is
+    held to the purity floor as a placed natural isotope is: K8's M−4 is
+    7.3·10⁻⁷ of its apex, so M0 counts its point as chance (M−8's point
+    lies past the tolerance of M0's position)."""
     import _own_isotope_oracle as O
 
     offsets = tuple(range(lowest, 1))
@@ -262,7 +266,7 @@ def test_m2_an_isotope_placed_below_0_is_the_ion_s_own(tmp_path, lowest):
     ch = p.isotopes
     t = _ms1_shadows(tmp_path, p, [ch.mz[0], ch.mz[-1]], [100.0, 1e5])
     t = t.filter(pa.compute.is_in(t["isotope"], pa.array([lowest, 0], pa.int64())))
-    assert t["count"].to_pylist() == [0, 0]
+    assert t["count"].to_pylist() == ([0, 1] if lowest == -4 else [0, 0])
     nat, heavy = O.precursor_atoms("PEPTIDEK", mods={7: ("Label:13C(6)15N(2)",)})
     assert len(heavy) == 8  # its labels (the oracle names them since the third Claude review of §1.3)
     want = [40 - _own_count(nat, heavy, float(m), 2, i, lowest, 0) for m, i in zip(t["mz"].to_pylist(), [lowest, 0])]

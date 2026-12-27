@@ -59,7 +59,7 @@ from constellation.massspec.sweep.queries import (
     FRAGMENTS,
     QueryPlan,
     custom_registrations,
-    warn_experimental,
+    begin_experimental,
 )
 from constellation.massspec.sweep.reduce import (
     AXIS_DIGEST_KEY,
@@ -1406,10 +1406,7 @@ def sweep(
     # A labelled plan takes experimental paths (PI, 2026-12-26: no labelled
     # test data): warned once a sweep, here, and named in every output's
     # metadata; its parts and workers do not warn again.
-    experimental = plan.experimental_paths(
-        levels=plan.levels, shadows=any(lv in plan.levels for lv in (settings.shadows or {})))  # fmt: skip
-    warn_experimental(experimental)
-    warned = _EXPERIMENTAL_WARNED.set(True)
+    experimental, warned = begin_experimental(plan, any(lv in plan.levels for lv in (settings.shadows or {})))
     try:
         if layout == "precursor_major":
             from constellation.massspec.sweep.precursor_major import sweep_precursor_major
@@ -1420,7 +1417,8 @@ def sweep(
             result = _sweep(source, plan, settings, reducers, workers, work_dir, progress, window,
                             spill_dir=spill_dir)  # fmt: skip
     finally:
-        _EXPERIMENTAL_WARNED.reset(warned)
+        if warned is not None:
+            _EXPERIMENTAL_WARNED.reset(warned)
     if read is not None or settings._run is not None:
         # The points read are the run named: read again, after the workers
         # (Codex's fourth review of §1.5: points replaced after the parent

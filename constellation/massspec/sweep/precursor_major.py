@@ -42,6 +42,7 @@ of points, and a bundle without a current layout.
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import tempfile
@@ -663,6 +664,32 @@ def sweep_precursor_major(source, plan: QueryPlan, settings, reducers: Sequence,
     """The sweep, read precursor-major (module docstring). ``digests``: the
     bundle's files as the parent read them for the run's identity, so the
     layout's key is made from the same read (``file_digests``)."""
+    # Held to its queries' chemistry here too, as ``sweep`` holds it: this
+    # function is exported, and took a plan whose fragment m/z ``replace``
+    # had moved (the fourth Claude review of §1.3, L-3).
+    plan._verify()
+    # Its experimental warning and mark, as ``sweep`` gives them, where no
+    # sweep around it has (the fifth Claude review of §1.3, L-1).
+    from constellation.massspec.sweep.queries import _EXPERIMENTAL_WARNED, begin_experimental
+
+    experimental, warned = begin_experimental(plan, any(lv in plan.levels for lv in (settings.shadows or {})))
+    try:
+        result = _sweep_precursor_major(source, plan, settings, reducers, workers, work_dir, progress, window,
+                                        spill_dir=spill_dir, digests=digests)  # fmt: skip
+    finally:
+        if warned is not None:
+            _EXPERIMENTAL_WARNED.reset(warned)
+    if experimental:
+        from constellation.massspec.sweep.queries import EXPERIMENTAL_KEY
+
+        for name in result.schemas:
+            result.metadata[name] = {**result.metadata.get(name, {}), EXPERIMENTAL_KEY: json.dumps(experimental).encode()}
+    return result
+
+
+def _sweep_precursor_major(source, plan: QueryPlan, settings, reducers: Sequence, workers: int,
+                           work_dir, progress, window, *, spill_dir=None, digests=None):  # fmt: skip
+    """:func:`sweep_precursor_major` once its warning is given."""
     from constellation.massspec.bundle import read_bundle_manifest
     from constellation.massspec.sweep.engine import (
         SweepResult,
@@ -674,10 +701,6 @@ def sweep_precursor_major(source, plan: QueryPlan, settings, reducers: Sequence,
         own_dir,
     )
 
-    # Held to its queries' chemistry here too, as ``sweep`` holds it: this
-    # function is exported, and took a plan whose fragment m/z ``replace``
-    # had moved (the fourth Claude review of §1.3, L-3).
-    plan._verify()
     layout = _refuse(source, plan, settings, digests)
     bundle = Path(source)
     read_bundle_manifest(bundle)

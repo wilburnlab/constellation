@@ -28,6 +28,7 @@ from __future__ import annotations
 import contextvars
 import functools
 import json
+import re
 from typing import Any
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -38,7 +39,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from constellation.core.io.schemas import cast_to_schema
-from constellation.core.sequence.proforma import Peptidoform, parse_proforma
+from constellation.core.sequence.proforma import Peptidoform, ProFormaError, parse_proforma
 from constellation.core.sequence.protein import peptide_masses
 from constellation.massspec.peptide.channels import (
     FRAGMENTS,
@@ -128,6 +129,22 @@ def chemistry_data_digest(modified_sequences=None, loss_ids=None) -> str:
     h = hashlib.blake2b(digest_size=16)
     h.update(_chemistry_data_digest().encode() + b"\0" + custom)
     return h.hexdigest()
+
+
+def _registry_state() -> tuple:
+    """What :func:`chemistry_data_digest` depends on beyond a plan's own
+    sequences, cheaply: the code's revision, the package data's digest, and
+    which registries are in use and what has been registered in them (each
+    registration counts, so an alias re-bound by a later one is seen; the
+    registries' tables by identity and size, so a table swapped for another
+    is too)."""
+    from constellation.core.chem import modifications as mods
+    from constellation.massspec.peptide import neutral_losses as losses
+
+    vocab, registry = mods.UNIMOD, losses.LOSS_REGISTRY
+    return (CHEMISTRY_REVISION, _chemistry_data_digest(), mods.REGISTRATIONS, losses.REGISTRATIONS, id(vocab),
+            id(vocab._by_id), len(vocab._by_id), id(vocab._by_alias), len(vocab._by_alias), id(vocab._by_folded),
+            len(vocab._by_folded), id(registry), id(registry._by_id), len(registry._by_id))  # fmt: skip
 
 
 def _custom_entries() -> tuple[list, list]:
@@ -259,8 +276,11 @@ _DATA_DIGEST: str | None = None
 #: formula counts (``Formula:H-2`` had added a hydrogen), selenium and iron
 #: not binned onto the ¹³C ladder, fragment isotope channels at their bins'
 #: mean masses computed independently of the batch, and a substitution
-#: judged residue by residue in the chain. A plan written under another
-#: revision is refused, to be compiled again. One written before revisions
+#: judged residue by residue in the chain. 3 since the fifth Claude review
+#: of §1.3 (2026-12-26): ``[INFO:x|Oxidation]`` is Oxidation (it was the
+#: INFO tag alone, at the unmodified m/z), so a sequence spelled so names
+#: other chemistry. A plan written under another revision is refused, to be
+#: compiled again. One written before revisions
 #: were recorded (1, no marker), or under other chemistry data
 #: (:func:`chemistry_data_digest`), is read only where what it holds is
 #: what its queries give now (:func:`_verify_chemistry`: its derived
@@ -272,7 +292,7 @@ _DATA_DIGEST: str | None = None
 #: (``A[Formula:H-2]K``'s M0 conditional share came out 1.00035); until
 #: the Claude review of §1.3 a pattern over formulas judged it, which
 #: missed ``formula:`` in another case and every MS1-only plan.
-CHEMISTRY_REVISION = 2
+CHEMISTRY_REVISION = 3
 
 
 @dataclass(frozen=True)
@@ -335,12 +355,7 @@ class QueryPlan:
         # query no scan scan-major and made a precursor-major unit's span
         # NaN, which took every other query's MS1 with it (Codex's third
         # review of §1.5).
-        for name, unbounded in (("rt_lo", -np.inf), ("rt_hi", np.inf)):
-            values = np.asarray(getattr(self, name), np.float64)
-            if np.isnan(values).any():
-                values = np.where(np.isnan(values), unbounded, values)
-            if values is not getattr(self, name):
-                object.__setattr__(self, name, values)
+        _own_where(self)
         _check_where(self)
         # One envelope for every path: a plan with a fragment level and no
         # envelope has it computed here, as a plan read from disk had it
@@ -432,7 +447,8 @@ class QueryPlan:
         if not _TRUSTED.get():
             queries, channels = self.to_tables()
             _check_channel_values(channels, channels.column("kind").to_numpy(), queries, self.settings,
-                                  fragment_shares=_gives_shares(self.fragment_abundance))  # fmt: skip
+                                  fragment_shares=_gives_shares(self.fragment_abundance),
+                                  losses=_made_losses(self.settings, self.fragment_abundance))  # fmt: skip
         _freeze(self)
         if unbound_given:
             self._verify()
@@ -457,9 +473,19 @@ class QueryPlan:
 
     def _chemistry_key(self) -> tuple[int, str]:
         """The chemistry the plan's values are computed under now: this
-        code's revision and the data its sequences and losses name."""
+        code's revision and the data its sequences and losses name. Kept
+        while the registries are as they were (:func:`_registry_state`):
+        with a custom modification registered, every ``verified`` and
+        ``take`` digested the whole plan's sequences again, 173 and 201 ms
+        at 200,000 queries (the fifth Claude review of §1.3, L-7)."""
+        state = _registry_state()
+        cached = self.__dict__.get("_chemistry_cache")
+        if cached is not None and cached[0] == state:
+            return cached[1]
         loss_ids = self.fragments.loss_ids if self.fragments is not None else ()
-        return (CHEMISTRY_REVISION, chemistry_data_digest(self.targets.column("modified_sequence"), loss_ids))
+        key = (CHEMISTRY_REVISION, chemistry_data_digest(self.targets.column("modified_sequence"), loss_ids))
+        object.__setattr__(self, "_chemistry_cache", (state, key))
+        return key
 
     def _verify(self) -> None:
         """Hold the plan to what its queries give under this code's
@@ -512,8 +538,9 @@ class QueryPlan:
         # is (the fourth Claude review of §1.3, M-1, M-A).
         state = {name: self.__dict__[name] for name in _FIELD_NAMES if name in self.__dict__}
         state["_verified_key"] = self.__dict__.get("_verified_key")
-        # A plan handed on by a run has had its run's experimental warning.
-        state["_warned"] = self.__dict__.get("_warned", False)
+        # Not whether it has warned: a run's warning is the run's, and a plan
+        # loaded in a later process warns again there (the fifth Claude
+        # review of §1.3, L-1); a sweep's workers do not warn.
         return state
 
     def __setstate__(self, state: dict) -> None:
@@ -888,8 +915,12 @@ class QueryPlan:
         dimethyl-d₄) or a global isotope label (``<13C>``): what makes its
         own isotopes, envelopes and fragment shares take the label paths,
         which are experimental (PI, 2026-12-26: no labelled test data;
-        :class:`~constellation.core.warnings.ExperimentalWarning`)."""
-        return _names_labels(self.targets.column("modified_sequence"))
+        :class:`~constellation.core.warnings.ExperimentalWarning`). Decided
+        from what its sequences resolve to, however a label is spelled (the
+        fifth Claude review of §1.3, M-2: ``[Label:13C(6)15N(2)|INFO:x]``
+        took the label paths, its name unmatched, with no warning and no
+        mark)."""
+        return _resolves_labels(self.targets.column("modified_sequence"))
 
     def experimental_paths(self, levels=None, shadows: bool = False) -> list[str]:
         """The experimental paths a sweep of the plan takes (at ``levels``,
@@ -1196,7 +1227,8 @@ class QueryPlan:
 
         _check_channel_order(channels, kinds)
         described = json.loads(meta[_ABUNDANCE_KEY].decode()) if _ABUNDANCE_KEY in meta else dict(UNMODELLED.describe())
-        _check_channel_values(channels, kinds, queries, settings, fragment_shares=_gives_shares(described))
+        _check_channel_values(channels, kinds, queries, settings, fragment_shares=_gives_shares(described),
+                              losses=_made_losses(settings, described))  # fmt: skip
         if revision is None:
             _check_legacy(settings, queries, channels, kinds)
         if settings.fragment_isotopes > 1:
@@ -1336,7 +1368,7 @@ def _own_tables(columns: np.ndarray, natural: np.ndarray, complement: np.ndarray
     computed at a width of its own and its offsets are a prefix of the
     same series however many are computed, so neither moves with what
     else is asked."""
-    from math import lgamma, log
+    from math import lgamma, log, log1p
 
     from constellation.core.chem.isotopes import _reference_offsets
     from constellation.massspec.peptide.fragment_envelope import _SPANS, _distinct_rows, lighter_steps
@@ -1419,8 +1451,15 @@ def _own_tables(columns: np.ndarray, natural: np.ndarray, complement: np.ndarray
     if most and with_forms.size:
         deepest = most + int(np.maximum(reach[with_forms], 0).max())
         enrich = settings.enrichment_of(isotopes)
-        log_odds = np.array([log((1.0 - q) / q) if q < 1.0 else -np.inf for q in enrich.tolist()])
-        least = log(floor) if floor > 0 else -np.inf
+        log_odds = np.array([log1p(-q) - log(q) if q < 1.0 else -np.inf for q in enrich.tolist()])
+        # Ways are kept down to a share of FORM_TAIL times the floor, and
+        # judged by the floor where they are summed (``own_positions``: an
+        # isotope's components together, as a natural bin is), so a way
+        # below the floor still counts in its isotope's sum (the fifth
+        # Claude review of §1.3, F-2). Cut only once a way is whole: a
+        # later atom's factor C(n, m)·((1 − p)/p)^m can exceed 1, so a
+        # partial way below the cut could end above it.
+        least = log(floor * FORM_TAIL) if floor > 0 else -np.inf
         kinds, kind_of = _distinct_rows(held[with_forms])
         forms[rows[with_forms]] = kind_of
         keys, lacks, shares_of = [], [], []
@@ -1437,8 +1476,10 @@ def _own_tables(columns: np.ndarray, natural: np.ndarray, complement: np.ndarray
                 ways_s = (ways_s[:, None] + take[None, :] * excess[t_]).reshape(-1)
                 ways_m = (ways_m[:, None] + take[None, :] * lost[t_]).reshape(-1)
                 ways_l = (ways_l[:, None] + (choose + odds)[None, :]).reshape(-1)
-                keep = (ways_s <= deepest) & (ways_l >= least) & np.isfinite(ways_l)
+                keep = (ways_s <= deepest) & np.isfinite(ways_l)
                 ways_s, ways_m, ways_l = ways_s[keep], ways_m[keep], ways_l[keep]
+            keep = ways_l >= least
+            ways_s, ways_m, ways_l = ways_s[keep], ways_m[keep], ways_l[keep]
             some = ways_s > 0
             keys.append(f * FORM_KEY + ways_s[some])
             lacks.append(ways_m[some])
@@ -1843,7 +1884,7 @@ _EXPERIMENTAL_WARNED: contextvars.ContextVar[bool] = contextvars.ContextVar(
 EXPERIMENTAL_KEY = b"x.massspec.sweep.experimental"
 
 
-def warn_experimental(paths: Sequence[str]) -> None:
+def warn_experimental(paths: Sequence[str], stacklevel: int = 3) -> None:
     """The experimental warning for a label path (PI, 2026-12-26)."""
     import warnings
 
@@ -1853,38 +1894,135 @@ def warn_experimental(paths: Sequence[str]) -> None:
         warnings.warn(f"EXPERIMENTAL; needs SILAC test data: labelled peptides take {'; '.join(paths)}, which no "
                       f"labelled test data has evaluated (the purity floor assumes each labelled atom at its "
                       f"enrichment, 99 atom % by default, ShadowSettings.enrichment)",
-                      ExperimentalWarning, stacklevel=3)  # fmt: skip
+                      ExperimentalWarning, stacklevel=stacklevel)  # fmt: skip
 
 
-def _names_labels(modified_sequences) -> bool:
-    """Whether any sequence names a modification with fixed heavy atoms or
-    a global isotope label: each distinct bracketed name resolved once."""
-    import re
+def begin_experimental(plan: QueryPlan, shadows: bool) -> tuple[list[str] | None, contextvars.Token | None]:
+    """A sweep's experimental warning, given once for the run: where no
+    sweep around this one has given it, the paths the plan takes (warned
+    here, to be named in every output's metadata, :data:`EXPERIMENTAL_KEY`)
+    and the token that ends the run (``_EXPERIMENTAL_WARNED.reset``); inside
+    one, ``(None, None)``: the outer sweep warns and marks. What ``sweep``
+    and ``sweep_precursor_major`` both call (the fifth Claude review of
+    §1.3, L-1: the latter, called directly, warned once a unit or not at all
+    and marked nothing)."""
+    if _EXPERIMENTAL_WARNED.get():
+        return None, None
+    paths = plan.experimental_paths(levels=plan.levels, shadows=shadows)
+    warn_experimental(paths, stacklevel=4)
+    return paths, _EXPERIMENTAL_WARNED.set(True)
 
-    from constellation.core.chem.modifications import UNIMOD
+
+def _resolves_labels(modified_sequences) -> bool:
+    """Whether any sequence's precursor holds fixed heavy atoms once its
+    chemistry is resolved (``precursor_compositions``: a modification's
+    ``heavy_atoms``, a substitution, a global isotope label), each distinct
+    sequence with a bracket or a label once. A sequence whose composition
+    is not known holds none unless it names a labelled atom anyway
+    (:func:`_names_heavy_atoms`); a bare mass names none. Decided from the
+    resolved chemistry, not by matching names (the fifth Claude review of
+    §1.3, M-2: ``[Label:13C(6)15N(2)|INFO:x]`` took the label path with no
+    warning)."""
+    from constellation.massspec.peptide.fragment_envelope import precursor_compositions
 
     seqs = modified_sequences
     if isinstance(seqs, pa.ChunkedArray):
         seqs = seqs.combine_chunks() if seqs.num_chunks != 1 else seqs.chunk(0)
     if len(seqs) == 0:
         return False
-    text = "\n".join(pc.unique(pc.fill_null(seqs, "")).to_pylist())
-    if re.search(r"<\s*(\d+\s*[A-Za-z]{1,2}|[DT])\s*>", text):
-        return True
-    for name in set(re.findall(r"\[([^\[\]]*)\]", text)):
-        for key in (name, name.split(":", 1)[1] if name[:2].upper() in ("U:", "M:") else name):
+    seqs = pc.unique(pc.fill_null(seqs, ""))
+    seqs = _label_candidates(seqs.filter(pc.match_substring_regex(seqs, r"[\[<]")).to_pylist())
+    # Resolved a few first, then more: a labelled plan is found in its first
+    # few (the grammar parses a label's name at about 25 ms a sequence; all
+    # 100,000 of a SILAC plan took 116 s), and an unlabelled one has none.
+    start, size = 0, 16
+    while start < len(seqs):
+        parsed = []
+        for m in seqs[start:start + size]:
             try:
-                mod = UNIMOD.get(key)
-            except (KeyError, ValueError, LookupError):
+                parsed.append(_peptidoform(m))
+            except (ValueError, LookupError, ProFormaError):  # not one this module compiles; its compile says so
                 continue
-            if any(int(c) > 0 for c in dict(mod.heavy_atoms).values()):
+        start, size = start + size, min(size * 4, 4096)
+        if parsed:
+            _, _, fixed, known = precursor_compositions(parsed)
+            if fixed.size and (fixed > 0).any():
                 return True
+            if any(_names_heavy_atoms(parsed[i]) for i in np.flatnonzero(~known).tolist()):
+                return True
+    return False
+
+
+#: A bracket's contents (innermost), and a part of it that is a mass alone.
+_BRACKET = re.compile(r"\[([^\[\]]*)\]")
+_MASS_PART = re.compile(r"(?i)^(obs:)?[+-]?\d+(\.\d*)?$")
+
+
+def _label_candidates(seqs: list[str]) -> list[str]:
+    """The sequences that can hold fixed heavy atoms, each a candidate the
+    resolution then decides: one with a global label or fixed-modification
+    rule (``<``), or a bracket any ``|``-separated part of which names a
+    modification with heavy atoms or names nothing the vocabulary knows (a
+    formula, a CV this module cannot read: resolved to say). A bracket of
+    known light modifications, INFO tags and masses alone holds none, so
+    an unlabelled plan resolves nothing."""
+    from constellation.core.chem.modifications import UNIMOD
+
+    verdict: dict[str, bool] = {}
+
+    def heavy_or_unknown(token: str) -> bool:
+        if token not in verdict:
+            out = False
+            for part in token.split("|"):
+                part = part.strip()
+                if not part or part[:5].casefold() == "info:" or _MASS_PART.match(part):
+                    continue
+                try:
+                    if any(int(c) > 0 for c in UNIMOD.get(part).heavy_atoms.values()):
+                        out = True
+                except (KeyError, LookupError, ValueError):
+                    out = True
+                if out:
+                    break
+            verdict[token] = out
+        return verdict[token]
+
+    return [m for m in seqs if "<" in m or any(heavy_or_unknown(t) for t in _BRACKET.findall(m))]
+
+
+def _names_heavy_atoms(peptidoform) -> bool:
+    """Whether a peptidoform whose composition is not known names a
+    labelled atom anyway (a modification with ``heavy_atoms``, a global
+    isotope label): its m/z holds the label though no path models it
+    (``[Label:13C(6)15N(2)]-PEPTIDEK``: the label's atoms are not the
+    first residue's), so it is warned of as labelled."""
+    from constellation.core.chem.modifications import UNIMOD
+    from constellation.core.sequence.protein import _modref_lookup_key, _walk_modrefs
+
+    if peptidoform.global_isotopes:
+        return True
+    for modref in _walk_modrefs(peptidoform):
+        if modref.cv == "INFO" or modref.formula is not None or (modref.accession is None and modref.name is None):
+            continue
+        try:
+            heavy = UNIMOD.get(_modref_lookup_key(modref)).heavy_atoms
+        except (KeyError, LookupError, ValueError):
+            continue
+        if any(int(c) > 0 for c in heavy.values()):
+            return True
     return False
 
 
 #: Where a plan's queries are looked for, which is not its chemistry
 #: (:meth:`QueryPlan._with_where`).
 _WHERE = ("rt_lo", "rt_hi", "ms1_rt_lo", "ms1_rt_hi", "assigned_scan")
+
+
+#: A labelled ion's lighter-form ways are kept down to this fraction of the
+#: own floor (``ShadowSettings.own_floor``) and dropped below it: those
+#: dropped add at most this times the floor per way to any isotope's sum,
+#: which the floor judges (``_own_tables``; a few hundred ways an ion).
+FORM_TAIL = 1e-9
 
 
 #: A plan's per-query arrays that say what its channels were computed from,
@@ -1950,8 +2088,9 @@ def _freeze(plan: QueryPlan) -> None:
     unpickling (``__setstate__``): pickle and deepcopy give writable
     arrays."""
     # Where a query is looked for (RT bounds, an assigned scan) is not its
-    # chemistry and may be set after; what its channels are computed from is.
-    for name in _PER_QUERY + ("source_digest",):
+    # chemistry and is replaced by ``with_bounds``, never in place: sealed
+    # too (the fifth Claude review of §1.3, M-1).
+    for name in _PER_QUERY + ("source_digest",) + _WHERE:
         value = getattr(plan, name, None)
         if isinstance(value, np.ndarray):
             object.__setattr__(plan, name, _sealed(value))
@@ -2345,6 +2484,40 @@ def _gives_shares(described: dict) -> bool:
     return isinstance(source, str) and source in _SHARE_SOURCES
 
 
+def _own_where(plan: QueryPlan) -> None:
+    """Where the plan's queries are looked for, as arrays of its own: each
+    of :data:`_WHERE` copied from what it was given (a list or an array),
+    of real numbers (no bool, complex, text or object), one value a query
+    of its targets; a NaN ordinary bound bounds nothing, as
+    ``compile_queries`` reads a target's (``_rt_bounds``: a plan built or
+    read with one gave its query no scan scan-major and made a
+    precursor-major unit's span NaN, which took every other query's MS1
+    with it, Codex's third review of §1.5). Sealed by :func:`_freeze`, so
+    a caller's array changed after the plan is made changes nothing (the
+    fifth Claude review of §1.3, M-1: three plans made in a loop over one
+    buffer by ``with_bounds`` all held its last window, verified, and a scan
+    of 2⁴⁰ set after the check was written and read back as 0; L-2: one
+    value for a plan of two queries was taken, and a list stayed a list)."""
+    n = plan.targets.num_rows
+    for name in _WHERE:
+        value = getattr(plan, name)
+        if value is None and name in ("ms1_rt_lo", "ms1_rt_hi"):
+            continue
+        given = np.asarray(value)
+        if given.dtype.kind not in "iuf":
+            raise ValueError(f"a plan's {name} holds real numbers, one a query, not {given.dtype} values")
+        if given.shape != (n,):
+            raise ValueError(f"a plan's {name} holds one value a query of its {n} targets, not {given.shape}")
+        if name == "assigned_scan":
+            # Whole numbers are checked by ``_check_where`` before the cast.
+            object.__setattr__(plan, name, np.array(given, copy=True))
+            continue
+        values = np.array(given, np.float64, copy=True)
+        if name in ("rt_lo", "rt_hi"):
+            values[np.isnan(values)] = -np.inf if name == "rt_lo" else np.inf
+        object.__setattr__(plan, name, values)
+
+
 def _check_where(plan: QueryPlan) -> None:
     """Refuse where a plan's queries are looked for, where it cannot be (the
     fourth Claude review of §1.3, L-7 and L-E: ``_with_where`` took bounds
@@ -2378,8 +2551,25 @@ def _check_where(plan: QueryPlan) -> None:
         object.__setattr__(plan, "assigned_scan", scan.astype(np.int64))
 
 
+def _made_losses(settings: ChannelSettings, described: dict) -> frozenset[str] | None:
+    """The neutral losses a compile under ``settings`` gives a plan's
+    fragments with its abundance source (``described``): those the settings
+    name, and a library's model losses (its ``coverage``, which a library
+    source adds at every bond, ``peptide.channels._with_model_losses``).
+    None where the source is not one of :data:`_SHARE_SOURCES`: another
+    source may name model losses its description does not list."""
+    source = described.get("source") if isinstance(described, dict) else None
+    if not isinstance(source, str) or source not in _SHARE_SOURCES:
+        return None
+    made = set(settings.neutral_losses or ())
+    if source == "library":
+        made |= {str(x) for x in ((described.get("coverage") or {}).get("losses") or ())}
+    return frozenset(made)
+
+
 def _check_channel_values(channels: pa.Table, kinds: np.ndarray, queries: pa.Table, settings: ChannelSettings,
-                          *, rows: int = _CHECK_ROWS, fragment_shares: bool = True) -> None:  # fmt: skip
+                          *, rows: int = _CHECK_ROWS, fragment_shares: bool = True,
+                          losses: frozenset[str] | None = None) -> None:  # fmt: skip
     """Refuse channel rows that contradict their query or cannot be (the
     Claude review of §1.3: ``from_tables`` took them as they stood): an m/z
     that is not finite and positive; an MS1 abundance outside [0, 1] (NaN:
@@ -2393,6 +2583,17 @@ def _check_channel_values(channels: pa.Table, kinds: np.ndarray, queries: pa.Tab
     plan's (they were 0.3 GB at 200,000 queries)."""
     qcharge = queries.column("precursor_charge").fill_null(-1).to_numpy().astype(np.int64)
     qmz = queries.column("precursor_mz").fill_null(np.nan).to_numpy().astype(np.float64)
+    if losses is not None and channels.num_rows:
+        # A fragment channel's loss is one its settings (or its library's
+        # model) make (the fifth Claude review of §1.3, L-4: a plan with H2O
+        # and NH3 channels under settings naming no loss was verified,
+        # written and read, 78 of its 126 channels losses the settings do
+        # not make; ion series were held to them, losses were not).
+        named = pc.unique(pc.drop_null(channels.column("loss_id"))).to_pylist()
+        extra = sorted(set(named) - set(losses))
+        if extra:
+            raise ValueError(f"a plan's fragment channels carry the neutral loss {extra[0]!r}, which its settings "
+                             f"(neutral_losses={sorted(losses) or None}) do not make")  # fmt: skip
     n = channels.num_rows
     query = channels.column("query").to_numpy()
     if n and (int(query.min()) < 0 or int(query.max()) >= qcharge.size):
@@ -3115,6 +3316,18 @@ def _compile(
         if isinstance(report, dict):  # the abundance source's report of this compile
             report["no_fragment_candidates"] = int((~frag).sum())
     described = _frozen_description(fragment_abundance.describe())
+    if fragments is not None:
+        # Any source's values are finite and not negative (NaN where not
+        # modelled), as a plan's read holds them: refused here, not run in
+        # memory and refused by its workers (the fifth Claude review of
+        # §1.3, L-3: a source giving inf, or 1e308, which a channel stores
+        # as inf, swept with one worker and failed with two).
+        ab = np.asarray(fragments.abundance, np.float64)
+        if np.isinf(ab).any() or (ab < 0).any():
+            bad = float(ab[np.isinf(ab) | (ab < 0)][0])
+            raise ValueError(f"the fragment abundance source ({described.get('source', 'unnamed')!r}) gives {bad}: "
+                             f"abundances are finite and not negative (NaN where not modelled), and stored in "
+                             f"float32")  # fmt: skip
     if fragments is not None and _gives_shares(described):
         # A source that names a share source gives shares, as a plan's read
         # holds them, so a compiled plan is refused here rather than run in

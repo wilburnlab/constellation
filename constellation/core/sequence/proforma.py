@@ -730,18 +730,28 @@ class _SeqData:
 class _ModInternal:
     """Result of parsing one bracket payload — possibly multi-CV via `|`.
 
-    The first entry's ModRef is the canonical one for downstream code that
-    only cares about identity. Other entries are alternative CV references
+    The first entry's ModRef that is not an INFO tag is the canonical one
+    for downstream code that only cares about identity. Other entries are alternative CV references
     to the same chemical entity (spec §4.2.10) — kept here for round-trip
     fidelity but rarely consumed beyond that.
     """
     entries: list[tuple[ModRef, "_Label | None"]]
 
+    def _primary(self) -> tuple[ModRef, "_Label | None"]:
+        # The first entry that names the chemistry: an INFO tag is a comment
+        # on it, not another reference to it, so `[INFO:x|Oxidation]` is
+        # Oxidation (it was the INFO tag alone, the oxidation dropped; the
+        # fifth Claude review of §1.3, M-2's aside). All INFO: the first.
+        for entry in self.entries:
+            if entry[0].cv != "INFO":
+                return entry
+        return self.entries[0]
+
     def first_modref(self) -> ModRef:
-        return self.entries[0][0]
+        return self._primary()[0]
 
     def first_label(self) -> "_Label | None":
-        return self.entries[0][1]
+        return self._primary()[1]
 
 
 @dataclass

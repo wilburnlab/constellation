@@ -1598,6 +1598,16 @@ whose sum over i is the transmitted share S.
   RT, MS1 bounds and assigned scans and keeps it; `sweep_precursor_major` verifies.
   `SWEEP_SCHEMA_VERSION` stays 14.
 
+- **After the fifth Claude review of §1.3 (2026-12-26; the ladder-evidence plan's §1.3 decisions
+  48–58).** For the sweep: a labelled ion's isotope below M0 is floored on the sum of its lighter
+  forms' components there, as a natural isotope is on its bin, whether the plan places it or not
+  (R10 2+ owns its M−4); a plan's RT bounds and assigned scans are copied and sealed and held to its
+  query count; `labelled` is decided from the resolved chemistry (a pipe-tagged label warns), and
+  `sweep_precursor_major` warns and marks as `sweep` does (`queries.begin_experimental`); a source's
+  inf, a loss the settings do not make and an enrichment that cannot apply are refused; heavy atoms
+  are checked in `Modification` itself; `verified` keeps its chemistry key while the registries
+  stand. `CHEMISTRY_REVISION` 3 (`[INFO:x|Mod]` is `Mod`); `SWEEP_SCHEMA_VERSION` stays 14.
+
 ## Still to do
 
 - P7: the two-pass gate is built inside a precursor-major unit (`gate_first`, above); the scan-major

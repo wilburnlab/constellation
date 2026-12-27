@@ -21,6 +21,7 @@ need, design a structured JSON/YAML schema then.
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from importlib import resources
@@ -93,6 +94,82 @@ _PROTEIN_TERM_POSITIONS = frozenset({"Protein N-term", "Protein C-term"})
 TERMINI = ("N-term", "C-term")
 
 
+def _isotope_label(label: str) -> tuple[int, str]:
+    """An isotope as ``(mass number, symbol)`` from ``"13C"``, or ``D`` /
+    ``T`` for ²H / ³H (as ``core.sequence.proforma.parse_isotope_label``
+    reads them, which ``chem`` may not import)."""
+    if label in ("D", "T"):
+        return (2 if label == "D" else 3, "H")
+    digits = len(label) - len(label.lstrip("0123456789"))
+    symbol = label[digits:]
+    if not digits or not symbol.isalpha():
+        raise ValueError(f"unrecognized isotope label: {label!r}")
+    return int(label[:digits]), symbol
+
+
+def _checked_heavy_atoms(mod: "Modification") -> dict[str, int]:
+    """``mod.heavy_atoms`` as ``{"13C": 6, ...}``, or refused: each key a
+    heavy isotope that exists (another than its element's monoisotopic one,
+    whose count says nothing), each count a whole number other than 0 (a
+    negative count is a heavy atom the modification removes, as UNIMOD:1419
+    removes a ¹⁵N, and its composition removes at least as many atoms of
+    its element), and the excess they carry over their elements'
+    monoisotopic masses carried by the modification's mass: its
+    ``mass_override`` (or its composition's mass) the composition's plus
+    that excess, within :data:`HEAVY_ATOM_MASS_TOLERANCE` Da, as every
+    packaged UNIMOD label's is (within 2·10⁻⁶ Da). A ³⁴S label with no mass
+    had its peptide at ³²S's m/z while its isotopes were modelled as ³⁴S's
+    (the fourth Claude review of §1.3, S-E)."""
+    from constellation.core.chem.elements import ELEMENTS
+
+    if not isinstance(mod.heavy_atoms, Mapping):
+        raise ValueError(f"{mod.id}: heavy_atoms maps an isotope ('13C') to a count, not {mod.heavy_atoms!r}")
+    out: dict[str, int] = {}
+    excess = 0.0
+    for label, count in mod.heavy_atoms.items():
+        try:
+            mass_number, symbol = _isotope_label(str(label))
+            element = ELEMENTS[symbol]
+            isotope_mass = element.isotope_mass(mass_number)
+        except (ValueError, KeyError):
+            raise ValueError(f"{mod.id}: heavy_atoms names {label!r}, which is not an isotope") from None
+        if abs(isotope_mass - element.monoisotopic_mass) < 1e-9:
+            raise ValueError(f"{mod.id}: heavy_atoms names {label!r}, {symbol}'s monoisotopic isotope, which is not "
+                             f"a heavy atom")  # fmt: skip
+        if isinstance(count, bool) or not isinstance(count, int) and not (
+                hasattr(count, "dtype") and getattr(count.dtype, "kind", "") in "iu"):  # fmt: skip
+            raise ValueError(f"{mod.id}: heavy_atoms counts {label!r} as {count!r}, not a whole number")
+        if int(count) == 0:
+            raise ValueError(f"{mod.id}: heavy_atoms counts {label!r} as 0; leave it out")
+        if int(count) < 0 and mod.delta_composition.atoms.get(symbol, 0) > int(count):
+            # A heavy atom is removed only with an atom of its element: the
+            # composition must lose at least as many (the fifth Claude
+            # review of §1.3, L-6: −6 ¹³C on an empty composition put a
+            # peptide 8 Da light with no label path to say so).
+            raise ValueError(f"{mod.id}: heavy_atoms counts {label!r} as {int(count)}, a heavy atom removed, but its "
+                             f"composition removes {max(0, -mod.delta_composition.atoms.get(symbol, 0))} {symbol}")  # fmt: skip
+        key = f"{int(mass_number)}{symbol}"
+        if key in out:
+            raise ValueError(f"{mod.id}: heavy_atoms names {key} twice ({label!r} is another spelling of it)")
+        out[key] = int(count)
+        excess += int(count) * (isotope_mass - element.monoisotopic_mass)
+    implied = mod.delta_composition.mass + excess
+    given = mod.delta_composition.mass if mod.mass_override is None else float(mod.mass_override)
+    if abs(given - implied) > HEAVY_ATOM_MASS_TOLERANCE:
+        raise ValueError(
+            f"{mod.id}: heavy_atoms {out} put its mass at {implied:.6f} Da (its composition's "
+            f"{mod.delta_composition.mass:.6f} plus their excess {excess:.6f}), and it is given as {given:.6f}: "
+            f"give mass_override={implied:.6f}, or heavy atoms its mass carries"
+        )
+    return out
+
+
+#: How many modifications this process has registered, in any vocabulary:
+#: what a cache of what names resolve to compares to know it is current
+#: (``massspec.sweep.queries``; the fifth Claude review of §1.3, L-7).
+REGISTRATIONS = 0
+
+
 @dataclass(frozen=True, slots=True)
 class Modification:
     """A named composition delta — e.g. UNIMOD:35 (Oxidation).
@@ -131,6 +208,18 @@ class Modification:
     #: modification removes (UNIMOD:1419). Empty for a modification with
     #: none (added 2026-11-11; review of 2026-11-10, C8).
     heavy_atoms: Mapping[str, int] = field(default_factory=dict, hash=False)
+
+    def __post_init__(self) -> None:
+        # One check of a modification's heavy atoms for every way one is
+        # made (``ModVocab.add``, ``register_custom``, a vocabulary read
+        # from JSON): the fifth Claude review of §1.3, L-6, where ``add``
+        # took a ³⁴S label at ³²S's mass and ``register_custom`` took a NaN
+        # mass, a count of 6.7 (used as 6), "6", and ¹²C.
+        if self.mass_override is not None:
+            if isinstance(self.mass_override, bool) or not math.isfinite(float(self.mass_override)):
+                raise ValueError(f"{self.id}: its mass_override is a finite mass in Da, not {self.mass_override!r}")
+        if self.heavy_atoms:
+            object.__setattr__(self, "heavy_atoms", _checked_heavy_atoms(self))
 
     @property
     def all_specificities(self) -> tuple[Specificity, ...]:
@@ -298,8 +387,10 @@ class ModVocab:
 
     # ── core registry ────────────────────────────────────────────
     def add(self, mod: Modification) -> None:
+        global REGISTRATIONS
         if mod.id in self._by_id:
             raise KeyError(f"modification id already registered: {mod.id}")
+        REGISTRATIONS += 1
         self._by_id[mod.id] = mod
         for a in mod.aliases:
             # Aliases may collide across mods (e.g. multiple TMT plexes
@@ -408,24 +499,8 @@ class ModVocab:
         :data:`HEAVY_ATOM_MASS_TOLERANCE` Da, as every packaged UNIMOD label's
         does (within 2·10⁻⁶ Da). A ³⁴S label registered with no mass had its
         peptide at ³²S's m/z while its isotopes were modelled as ³⁴S's (the
-        fourth Claude review of §1.3, S-E)."""
-        if heavy_atoms:
-            from constellation.core.chem.elements import ELEMENTS
-            from constellation.core.sequence.proforma import parse_isotope_label
-
-            excess = 0.0
-            for label, count in dict(heavy_atoms).items():
-                mass_number, symbol = parse_isotope_label(str(label))
-                element = ELEMENTS[symbol]
-                excess += int(count) * (element.isotope_mass(mass_number) - element.monoisotopic_mass)
-            implied = delta_composition.mass + excess
-            given = delta_composition.mass if mass_override is None else float(mass_override)
-            if abs(given - implied) > HEAVY_ATOM_MASS_TOLERANCE:
-                raise ValueError(
-                    f"{id}: heavy_atoms {dict(heavy_atoms)} put its mass at {implied:.6f} Da (its composition's "
-                    f"{delta_composition.mass:.6f} plus their excess {excess:.6f}), and it is given as {given:.6f}: "
-                    f"give mass_override={implied:.6f}, or heavy atoms its mass carries"
-                )
+        fourth Claude review of §1.3, S-E); checked where any modification is
+        made (``Modification``), so ``add`` holds it too."""
         mod = Modification(
             id=id,
             name=name,

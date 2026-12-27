@@ -1042,21 +1042,27 @@ and TMT6plex / TMTpro.
       chance), each component at M0 + (natural offset − lost mass)/z, and the 10⁻⁶ floor applies to
       the component's share (the way's ratio times its natural bin's share of the apex; for a
       fragment an upper bound, P_F). Below the floor a form is chance like any natural isotope.
-      Exposure (default settings; MS1 M0 channel: own positions below M0 of 20, exposed of 40;
-      fragment M0 channels: own positions below M0, mean and most; `probes/exposure.py`):
+      **Since the fifth Claude review of §1.3 (decision 49) the floor is on the sum** of an
+      isotope's components (and any natural bin there), near on those within the position's
+      tolerance and placed on all of them, as a natural isotope is floored on its bin; at 93a741d
+      it was on each way. Exposure (default settings; MS1 M0 channel: own positions below M0 of
+      20, exposed of 40; fragment M0 channels: own positions below M0, mean and most;
+      `probes/exposure.py`, rerun for the fifth review as `/var/tmp/f13-fix5/probes/exposure.py`):
 
-      | Peptide | e29988d | This round |
-      |---|---|---|
-      | PEPTIDEK 2+ | 0 / 35; 0, 0 | 0 / 35; 0, 0 |
-      | PEPTIDEK[Label:13C(6)15N(2)] 2+ (K8) | 5 / 30; 2.0, 5 | 0 / 35; 0, 0 |
-      | LVNELTEFAK 2+ | 0 / 35; 0, 0 | 0 / 35; 0, 0 |
-      | LVNELTEFAR[Label:13C(6)15N(4)] 2+ (R10) | 7 / 28; 3.5, 7 | 0 / 35; 0, 0 |
-      | TMT6plex ×2, 2+ | 7 / 27; 1.9, 2 | 1 / 33; 0, 0 |
-      | TMTpro ×2, 2+ | 15 / 19; 5.5, 6 | 1 / 33; 0, 0 |
-      | TMTpro ×3, 3+ | 20 / 13; 9.6, 15 | 2 / 31; 0.5, 1 |
-      | ¹⁸O(2), 1+ | 1 / 34; 0.4, 1 | 1 / 34; 0.4, 1 |
+      | Peptide | e29988d | 93a741d | Fifth review |
+      |---|---|---|---|
+      | PEPTIDEK 2+ | 0 / 35; 0, 0 | 0 / 35; 0, 0 | 0 / 35; 0, 0 |
+      | PEPTIDEK[Label:13C(6)15N(2)] 2+ (K8) | 5 / 30; 2.0, 5 | 0 / 35; 0, 0 | 0 / 35; 0, 0 |
+      | LVNELTEFAK 2+ | 0 / 35; 0, 0 | 0 / 35; 0, 0 | 0 / 35; 0, 0 |
+      | LVNELTEFAR[Label:13C(6)15N(4)] 2+ (R10) | 7 / 28; 3.5, 7 | 0 / 35; 0, 0 | 1 / 34; 0.4, 1 |
+      | TMT6plex ×2, 2+ | 7 / 27; 1.9, 2 | 1 / 33; 0, 0 | 1 / 33; 0, 0 |
+      | TMTpro ×2, 2+ | 15 / 19; 5.5, 6 | 1 / 33; 0, 0 | 1 / 33; 0.8, 1 |
+      | TMTpro ×3, 3+ | 20 / 13; 9.6, 15 | 2 / 31; 0.5, 1 | 2 / 31; 0.8, 1 |
+      | ¹⁸O(2), 1+ | 1 / 34; 0.4, 1 | 1 / 34; 0.4, 1 | 1 / 34; 0.4, 1 |
 
-      SILAC partners now expose what their light partners do: a K8 or R10 form lacking one ¹³C is
+      SILAC partners now expose what their light partners do (R10 2+ one position fewer since the
+      fifth review: its M−4, 2.2·10⁻⁶ of the apex summed over 25 ways, none of them above the
+      floor alone, is its own, as TMT6plex ×2's at the same sum already was): a K8 or R10 form lacking one ¹³C is
       at 6 % (K8: 6·0.01/0.99) of the apex and is the ion's own, but it lies 1.003 Da below M0,
       where no shadow is (shadows start at |k| = 4), and the forms lacking 4 or more neutrons are
       below 10⁻⁶. TMT keeps one or two positions (its ¹³C(4)¹⁵N or ¹³C(7)¹⁵N(2) per tag, 10 to 27
@@ -1129,7 +1135,17 @@ and TMT6plex / TMTpro.
       heavy atoms whose excess the given mass does not carry (within 5·10⁻⁴ Da; every packaged label
       agrees within 2·10⁻⁶; the third round's S3 test registered ³⁴S at the ³²S mass, and now gives
       its mass). **Not modelled:** a complement's label lighter forms widen neither a fragment's cap
-      nor J; fragment compositions carry no complement fixed counts (open question).
+      nor J; fragment compositions carry no complement fixed counts. Left unmodelled under the
+      experimental label paths (the fifth Claude review of §1.3, Q, measured by its science
+      reviewer against an oracle that adds them to P_C): it binds in two places only. (1) A
+      complement holding both selenium and a label: its ⁷⁶Se and ⁷⁷Se bins with the label lacking
+      one or two neutrons triple P_C(−5), and 6 of 268 MS2 channels at the default
+      `fragment_isotopes=1` (`PEPTIDEM[Se]K[K8]` b5–b7, 1+ and 2+) lose one own position at
+      k = +5. (2) `fragment_isotopes` of 6 or more under the monoisotopic isolation: at 8, 360 of
+      2,144 channels (17 %) lose one to three own positions, all on channels at M+5..M+7 (k ≤ −4
+      reaches j = +1..+3 only from there), whose own J is 10⁻⁹ or less of the apex (an empty
+      cell). For a label-only complement at the default settings it changes nothing: J(4) needs
+      the complement to lack four neutrons, about 10⁻⁹ of the apex for K8.
   46. **Versions (L-D).** `SWEEP_SCHEMA_VERSION` stays 14: no output of the earlier own counts left
       this unpushed branch, the stack numbers from 14, and `ShadowSettings.describe()` now carries
       `enrichment` and `label_enrichment`, which name the rule in every output.
@@ -1159,7 +1175,7 @@ and TMT6plex / TMTpro.
 
   - **Fails-before, by machine** (`git archive e29988d` with this round's test files and oracle
     overlaid, and `core/warnings.py`, which only defines the class; junit classification,
-    `/var/tmp/f13-fix4/fb_base.xml`, and the two items added after it run alone): 86 of 218 items fail. Of the 64 new items, 56 fail; the 8
+    `/var/tmp/f13-fix4/fb_base.xml`, and the two items added after it run alone): 86 of 218 items fail. Of the 64 new items, 56 fail (12 of them only on a name the round adds: `with_bounds` ×8, `label_enrichment`, `EXPERIMENTAL_KEY`, `labelled` and `own_positions` given a dict; the fifth review's N-1); the 8
     that pass are pins: the MS1 lighter forms at floor 0 for SILAC K8, R10, TMT6plex, TMTpro ×2 and
     ×3 and for Se + K8 at the floor (every way kept at floor 0, as before; F1 is held by the ¹⁸O(2)
     cases and the floor by the floored ones), the pair budget's equality (N1), and precursor-major
@@ -1188,6 +1204,151 @@ and TMT6plex / TMTpro.
     of a labelled plan should carry it too); `register_custom` refuses heavy atoms its mass does not
     carry; its ladder `feature_version` bumps again (labelled ions' own counts move, and the
     enrichment must be named with the floor).
+
+**The fifth Claude review of §1.3 (2026-12-26)** (`f13e-boundaries.md`: M-1, M-2, L-1 … L-8;
+`f13e-science-exec.md`: F-1, F-2, Q, N-1), with the session lead's decisions for the PI to confirm.
+Each fix has a test in `tests/test_massspec_fragment_envelope_claude_review5.py`; the science
+reviewer's oracle is vendored as `tests/_own_isotope_oracle_f13e.py` (numpy and math only, its
+`summed` rule added) and is the reference for MS1 (16 peptides, offsets down to −6, floors 10⁻⁶, 0
+and 10⁻⁴) and MS2 (b and y of nine peptides, four fragment isotopes, both isolations, floors 10⁻⁶
+and 0); `tests/_own_isotope_oracle.py` takes the summed rule too.
+
+  48. **Where a plan looks is its own (M-1, L-2).** `rt_lo`, `rt_hi`, `assigned_scan`,
+      `ms1_rt_lo` and `ms1_rt_hi` are copied and sealed before they are checked, in the
+      constructor and in `with_bounds` alike (`_own_where`, then `_check_where`): plans made in a
+      loop from one buffer held the last window, a scan of 2⁴⁰ written after the check was read
+      back as 0, and an `rt_hi` set below its `rt_lo` after the call was written and could not be
+      read. Each is one real number a query of the plan's targets (one value for two queries was
+      verified, `n_queries` 1; complex, str and bool times are refused), and a list scan becomes an
+      int64 array.
+  49. **A labelled isotope below M0 is floored on its sum (F-1, F-2; for the PI to confirm).** An
+      isotope j < 0 of a labelled ion is its lighter forms' components there (every way of lacking
+      s neutrons convolved with natural bin j + s), beside any natural bin it has (selenium's). It
+      is near where the components within the position's tolerance, with that bin where it is
+      within tolerance, sum to the floor, and placed-own where the plan places it and all of them
+      sum to the floor: as a natural isotope is floored on its bin, which sums every fine-structure
+      isotopologue at its nominal mass. Before, the floor was per way and bound only `near`: a
+      placed M−4 of K8 2+ was its own at 7.3·10⁻⁷ of the apex (48 of 144 MS1 channels at offsets
+      −6..2 disagreed with the oracle), and R10 2+ and TMT6plex ×2 2+, whose M−4 both sum to
+      2.2·10⁻⁶, got opposite verdicts by how their atoms split between ¹³C and ¹⁵N (largest ways
+      9.4·10⁻⁷ and 1.17·10⁻⁶). The ways are kept down to `FORM_TAIL` (10⁻⁹) of the floor, cut only
+      once a way is whole (a later atom's factor C(n, m)·((1 − p)/p)^m can exceed 1, the review's
+      note on pruning partial ways), so a way below the floor still counts in its isotope's sum.
+      At floor 0 nothing changes. Exposure moves for R10 2+ (decision 35's table).
+  50. **Labelled is the resolved chemistry (M-2; the session lead's decision).**
+      `QueryPlan.labelled` is true where a sequence's precursor holds fixed heavy atoms once
+      `precursor_compositions` resolves it (each distinct bracketed sequence once, 4,096 at a
+      time), or, where its composition is not known, where it names a modification with heavy atoms
+      or a global label (`[Label:13C(6)15N(2)]-PEPTIDEK`: the label is in its m/z, its atoms are not
+      the first residue's, and no path models it). Only candidates are resolved: a sequence with
+      `<`, or a bracket any `|`-separated part of which names a modification with heavy atoms or
+      nothing the vocabulary knows (light modifications, INFO tags and masses are not); a few
+      first, then more, since the grammar parses a label's name at about 25 ms a sequence (100,000
+      SILAC peptides took 116 s resolved whole; now 0.33 s, and 0.03 s for 100,000 unlabelled).
+      `[Label:13C(6)15N(2)|INFO:x]` and
+      `…|Obs:+8.0142]` took the label path with no warning and no mark: names had been matched by a
+      regular expression. **ProForma (core):** `[INFO:x|Oxidation]` was read as the INFO tag alone
+      (464.73474 for `PEPTIDEK[INFO:x|Label:…]`, the label dropped); a modification's primary
+      entry is now its first that is not an INFO tag (`core.sequence.proforma._ModInternal`), as
+      ProForma 2.0 reads `|`-separated tags as one modification. Because a sequence so spelled now
+      names other chemistry, `CHEMISTRY_REVISION` is 3 and a plan written under 2 is refused, to be
+      compiled again.
+  51. **`sweep_precursor_major` warns and marks as `sweep` does (L-1).** One helper,
+      `queries.begin_experimental(plan, shadows)`, gives the warning once for the run, sets
+      `_EXPERIMENTAL_WARNED` (so the units' taken plans and the workers do not warn again) and returns
+      the paths every output names under `x.massspec.sweep.experimental`; both functions call it
+      (called directly, precursor-major warned 0, 4 or 0 times by shadows and workers and marked
+      nothing). A plan's `_warned` is not pickled: a plan loaded in a later process warns there.
+  52. **A share source's values are finite or refused at compile (L-3).** Any source giving ±inf
+      (or a value that is inf in float32, 1e308) or a negative abundance is refused when it is
+      compiled, as the read refuses it (it ran with one worker and failed with two).
+  53. **Loss channels are held to `neutral_losses` (L-4).** A fragment channel of a loss that the
+      plan's settings do not make (with a library source, the library's own model losses too) is
+      refused where the plan is made, read or verified; scope: the sources whose channels the
+      compile makes (`unmodelled`, `uniform`, `library`), since another may add losses its
+      description does not list.
+  54. **`label_enrichment` names real heavy isotopes (L-5).** Each key is read as an isotope label,
+      its element resolved case-sensitively, and must be a heavier-than-lightest isotope of it
+      (`13c`, `12C` and `99C` are refused; `D` is `2H`, and a key given twice under any spelling is
+      refused). An enrichment is in [`MIN_ENRICHMENT`, 1] (0.01: 5·10⁻³²⁴ overflowed the odds and
+      dropped every lighter form), and the odds are `log1p(−q) − log(q)`.
+  55. **Heavy atoms are checked wherever a modification is made (L-6).** `Modification.__post_init__`
+      checks them (so `ModVocab.add`, `register_custom` and the packaged vocabulary alike): a
+      mapping of real isotopes, not the monoisotopic one, each count a whole number other than 0 (a
+      bool, 6.7 or "6" refused), each named once, and the mass carrying their excess; a
+      `mass_override` must be finite. **Deviation from the directive (negative counts):** a negative
+      count is kept where the modification's composition removes at least as many atoms of its
+      element, because the packaged UNIMOD:1419 (loss of ammonia, ¹⁵N) is `{"15N": -1}` with `N-1`;
+      a negative count with nothing removed (−6 ¹³C on an empty composition, which put a peptide 8 Da
+      light with no label path to say so) is refused. All 132 packaged labels pass.
+  56. **The chemistry key is kept while the registries stand (L-7).** `QueryPlan._chemistry_key`
+      caches its key beside a cheap state (`_registry_state`: the revision, the data digest, a count
+      of registrations in each of `modifications` and `neutral_losses`, and the registries' tables
+      by identity and size), so a registration, an alias re-bound, a table swapped and a data change
+      each recompute it. At 200,000 MS1 queries with one unused custom modification registered:
+      `verified` 0.0 ms a call and `take(10)` 1.6 ms (173 and 201 ms at 93a741d; 0.9 ms with no
+      registration).
+  57. **The six-field `OwnIons` is migrated (L-8).** Given without natural tables, an ion with
+      lighter forms is convolved with its M0 alone (offset 0, share 1), so each form is judged at
+      M0 − mass/z as at e29988d (it silently had none); `natural_share` without `natural_offset` is
+      refused.
+  58. **Q is left unmodelled** (decision 45 records where it binds), and **N-1** is corrected in the
+      fourth round's fails-before line.
+
+  - **Fails-before, by machine** (`git archive 93a741d` with this round's test files and both
+    oracles overlaid; `core/warnings.py` is unchanged; junit `/var/tmp/f13-fix5/fb_base.xml`):
+    of the 84 new items, 70 fail. 7 of the 70 fail only on a name the round adds
+    (`_resolves_labels` ×6, `MIN_ENRICHMENT`). The 14 that pass are pins: the oracle at floor 0
+    (MS1 three offset sets, MS2 both isolations), R10 and TMT6plex both chance at 3·10⁻⁶, the
+    layout and worker parity of the shadows under both isolations, the unpiped N-terminal label
+    (found by name before), `assigned_scan=[None, None]` and a library source's inf (refused
+    before), ³⁴S at the ³²S mass through `register_custom` (S-E), and UNIMOD:1419 kept. Of the four
+    edited items elsewhere, 3 fail (review 4's exposure record, now 1 for R10; review 1's
+    M2[−4], whose M−4 is now chance; and its M2[−8] through the oracle); the fourth
+    (`test_m11_…`, sealed arrays) passes, its edit only to stop writing a sealed array. 9 unedited
+    items fail with the changed oracles (labelled cases the summed floor moves: review 4's R10,
+    per-label enrichment and TMTpro MS2; review 3's R10 and ¹³C¹⁵N MS2; review 2's L-8 at −4 and
+    −8).
+
+  - **Mutants** (`/var/tmp/f13-fix5/mut/mutate.py`, 22 on this round's lines, each against
+    review 5 and review 4 with `-x`): all 22 killed, `placed_nofloor` among them (the science
+    reviewer's survivor: a placed lighter form not held to the floor), with a per-way maximum in
+    place of the sum, the ways pruned at the floor, the natural bin left out of the sum, the
+    where-fields unsealed or uncopied, the shape check, the INFO primary, the unknown-composition
+    label, the candidate filter, precursor-major's mark, a pickled `_warned`, the inf, loss,
+    duplicate-isotope and least-enrichment checks, the heavy-atom check in `Modification`, its
+    negative-count and NaN-mass rules, the chemistry key uncached or never invalidated, and the
+    six-field `OwnIons` migration.
+
+  - **Cost** (`/var/tmp/f13-fix5/probes/cost.py`, the science reviewer's; MS2 asks of a 100k plan,
+    each in a fresh process, back to back, load 2–3; the plan compiled anew under each revision,
+    since `CHEMISTRY_REVISION` 3 refuses the old file): unlabelled, 2,000 asked 0.95 s against
+    0.87 s at 93a741d (+50 / +49 MiB), 20,000 8.56 s against 8.13 s (+110 / +111 MiB). The same
+    peptides with K8 / R10 labels: 2,000 asked 83.7 s against 86.7 s (+273 / +247 MiB), 20,000
+    849 s against 836 s (+327 / +276 MiB). **Outside this round, for the PI:** a labelled ask costs
+    about 42 ms a query at both revisions, almost all of it ProForma's grammar parsing
+    `Label:13C(6)15N(2)` (about 25 ms a sequence; the regular-expression fast path does not take
+    it), and the compile of that plan took about 15 minutes; a per-plan cache of the parsed
+    peptidoforms, or the fast path reading `Label:` names, would remove it. Before the candidate
+    filter of decision 50 the label test alone added 38 s to a labelled plan's first ask.
+
+  - **Parity:** the MS2 shadows of K8, R10, TMT6plex ×2 and Se + K8 (four fragment isotopes) are
+    identical scan-major and precursor-major with 1 and 2 workers under both isolations (in the
+    review 5 file); the boundary reviewer's probes rerun on this tree (warnings: 1 and marked on
+    every route, layout and worker count).
+
+  - **Versions:** `SWEEP_SCHEMA_VERSION` stays 14 (no output schema changes; the own counts move on
+    an unpushed branch, decision 46). `CHEMISTRY_REVISION` 2 → 3 (decision 50).
+
+  - **What PR A needs on merge-up (in addition to the above):** its ladder `feature_version` bumps
+    again (labelled ions' own counts move with the summed floor, and `FORM_TAIL` joins the rule);
+    `queries.begin_experimental` for any entry point that sweeps (a ladder output of a labelled
+    plan should carry the mark); `shadows._lighter_shares` (it replaces `_lighter_near`);
+    `OwnIons` without natural tables is migrated, not refused. **Core files this round touches**
+    (the §2 branch touches core files too; merge with care): `core/chem/modifications.py`
+    (`_checked_heavy_atoms` in `Modification.__post_init__`, `REGISTRATIONS`),
+    `core/sequence/proforma.py` (the primary entry), and `massspec/peptide/neutral_losses.py`
+    (`REGISTRATIONS`). `core/warnings.py` is unchanged and byte-identical to the §2 branch's.
 
 
 ### 1.4 Point features

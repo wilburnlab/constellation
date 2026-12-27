@@ -345,10 +345,11 @@ def own_shifts(nat, heavy, mz, charge, isotope, bottom, top, shifts, spacing, *,
     of the apex is not its own. A lighter form lacking s neutrons
     (:func:`lighter_ways`, from each label's ``enrichment``) is convolved
     with the ion's natural bins: its component at natural bin t is isotope
-    t − s, at M0 + (bin mean − M0 − mass lacked) / z, own where within
-    tolerance and its share (the way's probability over the full form's
-    times P(t) over the natural apex) is at least ``floor`` (above 0 at a
-    floor of 0). Its channel of isotope ``isotope`` is at ``mz``, on the
+    t − s, at M0 + (bin mean − M0 − mass lacked) / z, its share the way's
+    probability over the full form's times P(t) over the natural apex; an
+    isotope below M0 is near where its components within tolerance (and a
+    natural bin there) sum to at least ``floor``, and placed where all of
+    them do (any component above 0 at a floor of 0). Its channel of isotope ``isotope`` is at ``mz``, on the
     ¹³C spacing from M0 (``on_spacing``, an MS1 channel) or at that
     isotope's mean (a fragment's)."""
     heavy = list(heavy or [])
@@ -396,15 +397,31 @@ def own_shifts(nat, heavy, mz, charge, isotope, bottom, top, shifts, spacing, *,
             near = abs(m0 + (mean[b] - at_m0) / charge - pos) <= tol
         elif b >= 0 and not faint and j >= 0:
             near = abs(m0 + j * DELTA / charge - pos) <= tol
-        if j < 0:
+        placed = bottom <= j <= top and not faint
+        if j < 0 and ways:
+            # Below M0 a labelled ion's isotope j is its natural bin there
+            # (selenium's) beside every lighter form's component there,
+            # floored on their sum, near on the part within tolerance and
+            # placed on the whole (the fifth Claude review of §1.3, F-1/F-2).
+            g = share[b] / apex if natural else 0.0
+            g_near = g if natural and abs(m0 + (mean[b] - at_m0) / charge - pos) <= tol else 0.0
+            near_sum = total = 0.0
+            any_near = False
             for s, lost, r in ways:
                 t = j + s + ref
-                if s < -j - ref or not 0 <= t < nb or P[t] <= 0:
+                if not 0 <= t < nb or P[t] <= 0:
                     continue
-                if (r * P[t] / apex_p >= floor if floor > 0 else r > 0) and \
-                        abs(m0 + (mean[t] - at_m0 - lost) / charge - pos) <= tol:
-                    near = True
-        if (bottom <= j <= top and not faint) or near:
+                c = r * P[t] / apex_p
+                total += c
+                if abs(m0 + (mean[t] - at_m0 - lost) / charge - pos) <= tol:
+                    near_sum += c
+                    any_near = any_near or c > 0
+            if floor > 0:
+                near = g_near + near_sum >= floor
+                placed = bottom <= j <= top and g + total >= floor
+            else:
+                near = near or any_near
+        if placed or near:
             out.append(k)
     return out
 
