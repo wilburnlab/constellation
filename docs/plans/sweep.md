@@ -1829,6 +1829,26 @@ there pin rules already in place, as their docstrings say. A mutation check (`/v
   `ambiguous_levels`, a non-integer or null level, a non-numeric or null m/z or shift);
   `summarize_bundle`'s `coherence` may be null.
 
+### The seventh Claude review of §1.5 (2026-12-26)
+
+One Claude reviewer read 83cd895..3fc5751 for boundaries, science and execution (`s15g-combined.md`;
+probes under `/var/tmp/claude-review/s15g-combined/probes/`). Its oracle of the reach under the hull rule
+agreed with 3fc5751 on all 3,840 runs, window totals resumed between versions 10 and 11 in both directions,
+and the package's own RF30 curve round-tripped with the same digest; 9 mutants of the round's lines were all
+killed. It found no High or Medium defect and no regression, only three Lows on hand-made curve files and
+stale comments, fixed in the session leading the round with tests in `tests/test_massspec_sweep_review11.py`
+(8 of its 9 cases fail on 3fc5751; the ninth pins a numeric coherence still being read).
+
+| # | Finding | Fix | Test |
+|---|---|---|---|
+| L1 | A curve whose `coherence` column is text was taken by `MzAxis` (which does not ask for one), and `summarize_bundle` raised `ValueError` | The summary reads coherence only from a numeric column, otherwise describes the curve with none | `test_l1_…` |
+| L2 | `MzAxis` took a float16 `mz` or `shift_th`; the curve applied, but the summary's fit raised `TypeError` (numpy's linear algebra refuses float16) | Only float32, float64 and integer columns are numbers | `test_l2_…` (two) |
+| L3 | A duplicated `level` (or `mz`, `shift_th`, `coherence`) column passed the presence check and gave `KeyError` on direct construction | Refused as a `ValueError` | `test_l3_…` (five) |
+| L4 | Three comments in `sweep/windows.py` still said a stored curve replaced the uncorrected-axis widening | Reworded: U applies on no curve, stored curve or not, and a stored curve adds its shift | — |
+
+No version changes: `MzAxis` refuses curves it accepted (float16 columns, duplicated columns), which window
+totals already took as none when stored.
+
 ## Still to do
 
 - P7: the two-pass gate is built inside a precursor-major unit (`gate_first`, above); the scan-major

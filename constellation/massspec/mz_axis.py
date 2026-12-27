@@ -123,7 +123,10 @@ STEEPEST_SHIFT = 0.5
 
 
 def _is_number(t: pa.DataType) -> bool:
-    return pa.types.is_floating(t) or pa.types.is_integer(t)
+    # Not float16: numpy's linear algebra refuses it, so a curve of it loaded
+    # and applied but broke ``summarize`` (the Claude review of §1.5, its
+    # seventh pass).
+    return pa.types.is_float32(t) or pa.types.is_float64(t) or pa.types.is_integer(t)
 
 
 @dataclass(frozen=True)
@@ -145,6 +148,11 @@ class MzAxis:
         missing = [n for n in ("level", "mz", "shift_th") if n not in self.table.column_names]
         if missing:
             raise ValueError(f"m/z axis {self.key!r}: no {', '.join(missing)} column")
+        # One of each: a duplicated column gave a KeyError from
+        # ``table.column`` (the Claude review of §1.5, its seventh pass).
+        twice = [n for n in ("level", "mz", "shift_th", "coherence") if self.table.column_names.count(n) > 1]
+        if twice:
+            raise ValueError(f"m/z axis {self.key!r}: more than one {', '.join(twice)} column")
         # Each column of its kind and without nulls, and the levels left
         # undetermined a list of integers (the Claude review of §1.5, its
         # sixth pass: a string level matched no level, so the curve applied

@@ -22,7 +22,7 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 from constellation.massspec.bundle import read_bundle_manifest
-from constellation.massspec.mz_axis import MzAxis, load_mz_axis, scale_error_ppm
+from constellation.massspec.mz_axis import MzAxis, _is_number, load_mz_axis, scale_error_ppm
 from constellation.massspec.scans import open_acquisition
 
 #: The width of the m/z bins a curve is shown in, in Th. Its knots are finer.
@@ -58,10 +58,12 @@ def _binned_curve(axis: MzAxis, level: int, profile: MzAxis | None) -> dict[floa
     mz = axis.table.column("mz").to_numpy()[at]
     shift = axis.table.column("shift_th").to_numpy()[at]
     # Coherence is the module's own measure, not part of what makes a curve
-    # (``MzAxis`` does not ask for it): a curve without it is described
-    # with none (the Claude review of §1.5, its sixth pass: a KeyError).
-    coherence = (np.asarray(axis.table.column("coherence").to_numpy(zero_copy_only=False), np.float64)[at]
-                 if "coherence" in axis.table.column_names else np.full(at.size, np.nan))  # fmt: skip
+    # (``MzAxis`` does not ask for it): a curve without it, or with one that
+    # is not a number, is described with none (the Claude review of §1.5,
+    # its sixth pass: a KeyError; its seventh: text gave a ValueError).
+    coherence = np.full(at.size, np.nan)
+    if "coherence" in axis.table.column_names and _is_number(axis.table.column("coherence").type):
+        coherence = np.asarray(axis.table.column("coherence").to_numpy(zero_copy_only=False), np.float64)[at]
     bias = np.full(mz.shape, np.nan)
     # A profile curve whose branch is undetermined at this level has no shift
     # to compare with (``summarize`` raised there; review A9).

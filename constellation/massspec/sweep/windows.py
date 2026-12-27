@@ -829,8 +829,9 @@ class WindowTotals:
     #: The curve the bundle stores, when the totals are on none
     #: (``mz_axis`` None) and it has one whose MS1 branch is determined: not
     #: applied, but an MS1 point may lie at its shift as well as where no
-    #: curve moves it (:func:`co_isolation`, which otherwise widens by
-    #: :data:`UNCORRECTED_AXIS_ERROR`). Found again by every
+    #: curve moves it (:func:`co_isolation`, whose reach on none is widened
+    #: by :data:`UNCORRECTED_AXIS_ERROR` either way, and with a stored curve
+    #: spans its shift too). Found again by every
     #: :func:`window_totals`, so it is not in the totals' key.
     unapplied_axis: object | None = field(default=None, compare=False, repr=False)
     #: Set by :func:`window_totals` alone, so a copy with another table
@@ -1064,8 +1065,9 @@ OBSERVATION_ERROR: dict[str, tuple[float, str]] = {
 }
 UNKNOWN_OBSERVATION_ERROR: tuple[float, str] = (0.1, "Da")
 #: How far an axis no curve corrects can read off, by analyzer, added to
-#: :data:`OBSERVATION_ERROR` when the sweep is on no curve and the bundle
-#: stores none (a stored curve, not applied, gives its own shift instead).
+#: :data:`OBSERVATION_ERROR` whenever the sweep is on no curve, whether or
+#: not the bundle stores one (a stored curve, not applied, adds its shift to
+#: the reach, never narrowing it: :func:`co_isolation`).
 #: The ion trap's is measured: RF30's MS1 reads 0.103 to 0.153 Th low
 #: (``estimate_mz_axis``; the Claude review of §1.5, its fourth pass, where
 #: an uncorrected RF30 left about 84 of 1,820 complete shares counting an
@@ -1208,10 +1210,10 @@ def co_isolation(batch, totals: WindowTotals, *, level: int = 2, queries: np.nda
         used = [np.where(use[a_pair], rows[a_pair], -1) for use, rows in ((use_p, rows_p), (use_n, rows_n))]
         error = _observed_half(scans, used, a_mz)
         # Where the point lies from its ion: on a curve the sweep applies,
-        # the analyzer's scatter alone; on none, the shift of a curve the
-        # bundle stores (observed = true + shift), or, with none stored, the
-        # analyzer's error widened by how far an uncorrected axis can read
-        # off (the Claude review of §1.5, its fourth pass: RF30's MS1 reads
+        # the analyzer's scatter alone; on none, the analyzer's error widened
+        # by how far an uncorrected axis can read off, and with a curve the
+        # bundle stores, by its shift as well (observed = true + shift; the
+        # rule below) (the Claude review of §1.5, its fourth pass: RF30's MS1 reads
         # 0.10–0.15 Th low, beyond the ion trap's 0.1 Th, and an M+3 0.1 to
         # 0.2 Th beyond the window, observed inside it, was the rest's in a
         # share called complete).
