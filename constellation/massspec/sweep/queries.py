@@ -817,7 +817,7 @@ class QueryPlan:
         if channels is None:
             raise ValueError(f"the plan has no channels at MS{level}")
         at, query = self._channels_asked(channels, channel_at, None, with_query=False)
-        if at.size == 0 or settings.count == "points":
+        if at.size == 0 or settings.count == "points" or not settings.exclude_own:
             return np.zeros(at.size, np.int64)
         key = ("own", level, settings.tolerance_ppm, tuple(settings.shifts), settings.spacing, settings.own_floor,
                settings.enrichment, settings.label_enrichment)  # fmt: skip

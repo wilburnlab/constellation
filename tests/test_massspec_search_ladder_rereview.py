@@ -249,7 +249,7 @@ def test_the_feature_set_is_version_4():
     own isotopes left the shadows (D48)."""
     from constellation.massspec.search.ladder import FEATURE_SET
 
-    assert FEATURE_SET == {"name": "ladder-evidence", "version": 4, "calibrated": False}
+    assert FEATURE_SET == {"name": "ladder-evidence", "version": 5, "calibrated": False}
 
 
 # ── #6: parameters cannot change under their key ───────────────────────

@@ -151,6 +151,12 @@ class ShadowSettings:
     #: lighter forms.
     enrichment: float = 0.99
     label_enrichment: Any = ()
+    #: Whether a position on the ion's own isotopes is left out of its count
+    #: (:func:`own_positions`; the default). False counts every position, as
+    #: the pilot the ladder's parity configuration reproduces did (the
+    #: Claude review of PR A after the §1.3 merge, science F2: parity's
+    #: chance rate is (h + ½)/41 over all 40 positions, so h is out of 40).
+    exclude_own: bool = True
 
     def __post_init__(self) -> None:
         def fraction(name: str, value) -> float:
@@ -228,6 +234,9 @@ class ShadowSettings:
         if not isinstance(self.measured, (bool, np.bool_)):
             raise ValueError(f"a shadow's measured must be True or False, not {self.measured!r}")
         object.__setattr__(self, "measured", bool(self.measured))
+        if not isinstance(self.exclude_own, (bool, np.bool_)):
+            raise ValueError(f"a shadow's exclude_own must be True or False, not {self.exclude_own!r}")
+        object.__setattr__(self, "exclude_own", bool(self.exclude_own))
         floor = self.own_floor
         if isinstance(floor, (bool, np.bool_)) or not isinstance(floor, (int, np.integer, float, np.floating)) \
                 or not np.isfinite(floor) or not 0.0 <= float(floor) < 1.0:  # fmt: skip
@@ -246,7 +255,10 @@ class ShadowSettings:
                 "shifts": list(self.shifts), "spacing": self.spacing, "cap": self.cap,
                 "measured": self.measured,
                 "own_floor": self.own_floor, "enrichment": self.enrichment,
-                "label_enrichment": dict(self.label_enrichment)}  # fmt: skip
+                "label_enrichment": dict(self.label_enrichment),
+                # Only when off, so the description (and every key made of
+                # it) of settings that exclude, as all did before, is as it was.
+                **({} if self.exclude_own else {"exclude_own": False})}  # fmt: skip
 
     def enrichment_of(self, isotopes: np.ndarray) -> np.ndarray:
         """Per fixed heavy isotope (``(T, 2)``: element index in
@@ -549,7 +561,7 @@ def own_positions(isotope: np.ndarray, bottom: np.ndarray, top: np.ndarray, chan
         raise TypeError("own_positions takes ShadowSettings")
     isotope = np.asarray(isotope, np.int64)
     n = isotope.size
-    if settings.count == "points" or n == 0:
+    if settings.count == "points" or not settings.exclude_own or n == 0:
         return np.zeros(n, np.int64)
     bottom = np.asarray(bottom, np.int64)
     top = np.asarray(top, np.int64)

@@ -2831,7 +2831,80 @@ otherwise.
   - **Not changed.** E's purity g for a labelled precursor uses the sweep's co-isolation share, which
     models the isolation envelope from M0 up. A labelled precursor's lighter forms are not in it. That
     is §1.3's isolation model, and it is experimental like every label path.
+  - **Open, for the PI (the Claude review after the merge, science F3).** An ion's own H₂O and NH₃
+    losses sit on the lower shadow shifts (−18 to −14 steps for a 1+ ion), which this rule calls never
+    own, so a point of the ion's own loss counts as chance. Whether to treat them as own positions is
+    the PI's decision; nothing here changes them.
+  - **Corrected after the review (D50).** "Nothing else changed E" held for production only: under
+    parity the own positions left h while the rate stayed over 40. Parity counts every position again
+    (feature version 5).
   - Tests: `tests/test_massspec_search_ladder_merge_f13.py`.
+
+### PR A after the §1.3 merge: the Claude review (2026-12-27)
+
+Two Claude reviewers read 9ba7866 (boundaries and execution, `prA-m-boundaries.md`; science and execution,
+`prA-m-science-exec.md`). Each fix has a test in `tests/test_massspec_search_ladder_merge_f13_review.py`
+that fails on 9ba7866 (37 of its 39; the other 2 pin fields the old check already compared).
+
+- **D49. The ladder's channels and shadows are compared field by field** (both reviewers' F1;
+  boundaries F2).
+  - `_check_channels` compares every `ChannelSettings` attribute with `for_ladder()`'s, not `to_dict()`.
+    `to_dict()` leaves `fragment_isotopes` out at 1, so 2 and 3 were scored as the ladder: their M+1 and
+    M+2 channels took the monoisotopic ions' classes.
+  - Only the MS1 fields (`n_isotopes`, `isotope_offsets`, `top_isotopes`, `charge_range`,
+    `fallback_charge_range`) are free, so a field added later is refused until it is named there.
+  - The channel pass also refuses any fragment channel of isotope above 0, whatever the settings say.
+  - The check is reached by `ladder_plan`, `score_ladder`, both reducers and `ladder_cells`
+    (`check_sweep`, `check_population`).
+  - `check_sweep` holds the MS2 shadows to `evidence.ladder_shadows(configuration)` on every field but
+    `cells`, by attribute. Before, `own_floor`, `enrichment`, `label_enrichment` and `cap` were not
+    compared, so a fit and a score could count chance under different floors.
+- **D50. Parity counts all 40 positions, as the pilot did; feature version 5** (science F2).
+  - Under parity, h had lost its own positions (D48) while the rate stayed (h + ½)/41 over all 40, so λ
+    was biased low by up to 5/40 for large ions.
+  - `ShadowSettings.exclude_own` (default true) is the sweep's option. When false, no position is
+    own: `own_positions` and `QueryPlan.own_positions_at` return none, and the sweep's experimental
+    mark leaves out the own-isotope path. `describe()` names it only when false, so every existing
+    description and key is unchanged.
+  - The ladder's parity shadows have `exclude_own=False` (`ladder_shadows("parity")`;
+    `ladder_sweep_settings(configuration=...)`, which `score_ladder` passes). Production's are
+    unchanged, as is the sweep's default.
+  - Parity's rows change, so `FEATURE_SET["version"]` is 5. Production's rows are unchanged apart
+    from the version. Version 4 was never released.
+  - The test oracle already counted every position under parity; its comment and the schema's
+    `chance_count` / `shadow_exposed` comments now say what each counts under each configuration
+    (science F5).
+- **D51. The precursor scores keep the mark whatever their input** (boundaries F3, science F4).
+  - Arrow keeps only the first table's metadata in `pa.concat_tables` and in an in-memory dataset,
+    so the mark cannot be read from metadata there.
+  - Each evidence row now carries it: `experimental`, the JSON list of paths, null for none
+    (`LadderEvidenceTable` v4).
+  - `ladder_precursor_scores` takes the paths the rows name, then those in the metadata of every
+    table, dataset, union child and file. An empty result is marked from metadata.
+  - It also takes a list of tables, datasets and paths, each read with its own metadata.
+  - Cost on 2,000 files: the metadata pass is 0.94 s cold (0.89 s at 9ba7866), and the whole call is
+    3.4–3.5 s at both.
+- **D52. A sweep's part files carry the mark and the feature set** (boundaries F4).
+  - The sweep writes parts with each reducer's declared output schema, so both ladder reducers declare
+    their outputs with `x.massspec.feature_set` and, when given `experimental` (`score_ladder` gives the
+    whole plan's paths), the mark.
+  - No change to the sweep was needed. The ladder key (`x.massspec.ladder.key`) is not on the parts,
+    because it names the run, its analyzer and the offset applied, which are known only after the
+    sweep. It stays on `SweepResult.table` / `write` and `result.metadata`.
+  - A reducer used without `experimental` marks its rows from each batch's plan, but not its parts.
+- **D53. A parameter set records the feature version it was fitted on** (boundaries F6, science note
+  2).
+  - `ParameterSet.feature_version` is part of the description, so it is part of the key, when given.
+    It survives the table, a pickle and a snapshot.
+  - `LadderContext` refuses a set of another version, so every scoring path refuses it.
+  - None (the pilot's frozen parity set, a hand-made set) is not checked, and its key is unchanged, so
+    the parameter table's schema is not bumped. An older reader refuses a set that records one, by its
+    key.
+  - **For PR B:** `fit_ladder` should pass `feature_version=` the version of the ion rows it read (at
+    fit.py:1823), and refuse rows of several versions.
+- **F5 (boundaries).** The directory case of `test_the_precursor_scores_keep_the_experimental_mark`
+  puts the marked file first, in the middle of three, and last, and its rows' own mark is dropped, so
+  reading only the first or only the last file fails it.
 
 ## 4. The Counter's joint MS1+MS2 fit
 

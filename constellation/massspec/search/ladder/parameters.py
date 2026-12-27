@@ -109,6 +109,14 @@ class ParameterSet:
     the key, and a sweep at another is refused (plan §3.7, D44: 10 and 30
     ppm gave purity bins 0 and 2 under one key). A scan g has none.
 
+    ``feature_version`` is the ladder feature version (``scorer.
+    FEATURE_SET["version"]``) of the rows the set was fitted on: part of the
+    key when given, and a scorer of another version refuses the set (the
+    Claude review of PR A after the §1.3 merge, F6, D53: a set fitted on v4
+    rows scored v5 features under an unchanged key). None, the default, is
+    a set that records none (the pilot's frozen parity set, a hand-made
+    set), which scores under any version; its key is as before.
+
     A set cannot be changed once made (D40): its mappings are read-only,
     its provenance frozen JSON (``freeze_json``), its parameters' arrays
     frozen; a pickled copy is rebuilt through the constructor and checked
@@ -119,6 +127,7 @@ class ParameterSet:
     run_offsets: Mapping[str, Mapping[str, float]] = field(default_factory=dict)
     meta: Mapping[str, Any] = field(default_factory=dict)
     ms1_tolerance: tuple[float, str] | None = None
+    feature_version: int | None = None
     _key: str | None = field(default=None, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -149,6 +158,11 @@ class ParameterSet:
             object.__setattr__(self, "ms1_tolerance", check_ms1_tolerance(tol))
         elif self.ms1_tolerance is not None:
             raise ValueError("a scan g reads no MS1: a parameter set of one has no MS1 tolerance")
+        fv = self.feature_version
+        if fv is not None:
+            if isinstance(fv, (bool, np.bool_)) or not isinstance(fv, (int, np.integer)) or int(fv) < 1:
+                raise ValueError(f"a parameter set's feature_version is a positive whole number or None, not {fv!r}")
+            object.__setattr__(self, "feature_version", int(fv))
         self.check()
 
     def check(self) -> None:
@@ -180,7 +194,7 @@ class ParameterSet:
         # writable (Codex's second re-review of PR A, B).
         return (_rebuild_set, (dict(self.params), dict(self.fallbacks),
                                {r: dict(v) for r, v in self.run_offsets.items()}, thaw_json(self.meta),
-                               self.ms1_tolerance))  # fmt: skip
+                               self.ms1_tolerance, self.feature_version))  # fmt: skip
 
     @property
     def window_ppm(self) -> float:
@@ -256,6 +270,10 @@ class ParameterSet:
         }
         if self.ms1_tolerance is not None:
             out["ms1_tolerance"] = list(self.ms1_tolerance)
+        # Only when recorded, so a set that records none (the pilot's) keeps
+        # its key (F6).
+        if self.feature_version is not None:
+            out["feature_version"] = self.feature_version
         return out
 
     def key(self) -> str:
@@ -378,7 +396,8 @@ class ParameterSet:
         tol = d.get("ms1_tolerance")
         out = cls(params=params, fallbacks=dict(d.get("fallbacks", {})),
                   run_offsets={r: {a: float(x) for a, x in v.items()} for r, v in d.get("run_offsets", {}).items()},
-                  meta=d.get("meta", {}), ms1_tolerance=None if tol is None else tuple(tol))  # fmt: skip
+                  meta=d.get("meta", {}), ms1_tolerance=None if tol is None else tuple(tol),
+                  feature_version=d.get("feature_version"))  # fmt: skip
         want = meta.get(_DIGEST_KEY)
         if want is None:
             raise ValueError("a ladder parameter table without the digest of its rows cannot be checked whole")
@@ -405,8 +424,8 @@ class ParameterSet:
         return cls.from_table(pq.read_table(path))
 
 
-def _rebuild_set(params, fallbacks, run_offsets, meta, ms1_tolerance) -> ParameterSet:
-    return ParameterSet(params, fallbacks, run_offsets, meta, ms1_tolerance)
+def _rebuild_set(params, fallbacks, run_offsets, meta, ms1_tolerance, feature_version=None) -> ParameterSet:
+    return ParameterSet(params, fallbacks, run_offsets, meta, ms1_tolerance, feature_version)
 
 
 def _rows_digest(t: pa.Table) -> str:

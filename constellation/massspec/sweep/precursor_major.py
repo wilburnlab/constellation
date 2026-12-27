@@ -672,7 +672,8 @@ def sweep_precursor_major(source, plan: QueryPlan, settings, reducers: Sequence,
     # sweep around it has (the fifth Claude review of §1.3, L-1).
     from constellation.massspec.sweep.queries import _EXPERIMENTAL_WARNED, begin_experimental
 
-    experimental, warned = begin_experimental(plan, any(lv in plan.levels for lv in (settings.shadows or {})))
+    experimental, warned = begin_experimental(plan, any(lv in plan.levels and sh.exclude_own
+                                                              for lv, sh in (settings.shadows or {}).items()))
     try:
         result = _sweep_precursor_major(source, plan, settings, reducers, workers, work_dir, progress, window,
                                         spill_dir=spill_dir, read=read)  # fmt: skip

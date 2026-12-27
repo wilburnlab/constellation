@@ -77,6 +77,7 @@ __all__ = [
     "sequence_facts",
     "check_sweep",
     "check_population",
+    "ladder_shadows",
     "check_raw_tolerance",
 ]
 
@@ -91,7 +92,15 @@ PARITY_RAW_SLACK = 2.0**-20
 #: 1..min(2, max(1, z − 1)), every one of them (Codex's review of PR A, M6).
 _LADDER_FRAGMENTS = {"ion_types": ["B", "Y"], "max_fragment_charge": 2, "fragment_charge_below_precursor": 1,
                      "neutral_losses": None, "top_fragments": None, "min_fragment_mz": None,
-                     "precursor_exclusion_th": None}  # fmt: skip
+                     "precursor_exclusion_th": None, "fragment_isotopes": 1}  # fmt: skip
+#: The ``ChannelSettings`` fields of MS1 alone, which the ladder's
+#: fragments do not depend on (a purity's isotopes are its own). Every other
+#: field is held to ``ChannelSettings.for_ladder()``'s, attribute by
+#: attribute, so a field added later is refused until it is named here (the
+#: Claude review of PR A after the §1.3 merge, F1: ``to_dict()`` leaves out
+#: ``fragment_isotopes`` at 1, so 2 and 3 were scored as the ladder).
+_LADDER_MS1_FIELDS = frozenset({"n_isotopes", "isotope_offsets", "top_isotopes", "charge_range",
+                                "fallback_charge_range"})  # fmt: skip
 
 
 def _finite_positive(name: str, value) -> float:
@@ -195,6 +204,15 @@ class LadderContext:
                 raise ValueError(f"the window ({self.window} ppm) is not the parameters' ({p.window_ppm} ppm)")
             if self.supply is not None and self.supply != p.g:
                 raise ValueError(f"the supply covariate ({self.supply!r}) is not the parameters' ({p.g!r})")
+            # Parameters fitted on rows of another feature definition score
+            # features they were not fitted on (F6, D53); a set that records
+            # no version (the pilot's) is not checked.
+            from constellation.massspec.search.ladder.scorer import FEATURE_SET
+
+            fv = getattr(p, "feature_version", None)
+            if fv is not None and fv != FEATURE_SET["version"]:
+                raise ValueError(f"these parameters were fitted on ladder features of version {fv}; this code's are "
+                                 f"version {FEATURE_SET['version']}: fit them again on its rows")  # fmt: skip
         elif self.window is None or self.supply is None:
             raise ValueError("without parameters, give the matching window (window) and the supply covariate (supply)")
         if self.supply not in (None, "scan", "purity"):
@@ -393,10 +411,21 @@ def _check_channels(plan, *, channels: bool = True) -> None:
     model scores as misses), per-channel tolerances (H7). ``channels``
     checks the channels themselves too (a pass over them: a chunk's plan,
     never the whole plan per batch)."""
-    d = plan.settings.to_dict()
-    got = {k: (sorted(d[k]) if k == "ion_types" else d[k]) for k in _LADDER_FRAGMENTS}
-    if got != _LADDER_FRAGMENTS:
-        diff = {k: got[k] for k in got if got[k] != _LADDER_FRAGMENTS[k]}
+    import dataclasses
+
+    from constellation.massspec.peptide.channels import ChannelSettings
+
+    got_settings, ladder = plan.settings, ChannelSettings.for_ladder()
+    diff = {}
+    for f in dataclasses.fields(ChannelSettings):
+        if f.name in _LADDER_MS1_FIELDS:
+            continue
+        a, b = getattr(got_settings, f.name, None), getattr(ladder, f.name)
+        if f.name == "ion_types":
+            a, b = sorted(str(getattr(x, "name", x)) for x in (a or ())), sorted(x.name for x in b)
+        if a != b:
+            diff[f.name] = a
+    if diff:
         raise ValueError(f"the ladder model scores the b/y ladder of ChannelSettings.for_ladder(); this plan's "
                          f"fragments differ: {diff}")  # fmt: skip
     fr = plan.fragments
@@ -407,6 +436,48 @@ def _check_channels(plan, *, channels: bool = True) -> None:
                          "gives its channels tolerances of their own")  # fmt: skip
     if channels and fr.n and (np.any(fr.loss != 0) or not np.all((fr.ion_type == 1) | (fr.ion_type == 4))):
         raise ValueError("the ladder's channels are b and y ions without losses")
+    # A fragment's isotope channel is not a ladder class: the model's classes
+    # are monoisotopic ions (F1; ``search.score._refuse_fragment_isotopes``).
+    if channels and fr.n and np.any(np.asarray(fr.isotope) != 0):
+        raise ValueError("the ladder's channels are monoisotopic fragment ions: this plan has fragment isotope "
+                         "channels (ChannelSettings.fragment_isotopes > 1)")  # fmt: skip
+
+
+def ladder_shadows(configuration: str, cells: str = "matched"):
+    """The MS2 ``ShadowSettings`` the ladder model's chance rate was built
+    on: the pilot's 40 positions at ±``SHADOW_PPM`` ppm, counted by
+    position, of measured points only (D27), on ``cells``. Under parity a
+    position on the ion's own isotopes is counted (``exclude_own=False``),
+    as the pilot counted it, its rate (h + ½)/41 over all 40 (the Claude
+    review of PR A after the §1.3 merge, science F2, D50); under production
+    it is not, its rate (h + ½)/(exposed + 1) over the rest. Every other
+    field is ``ShadowSettings``' default."""
+    from constellation.massspec.sweep.shadows import ShadowSettings
+
+    if configuration not in ("parity", "production"):
+        raise ValueError(f"configuration must be 'parity' or 'production', got {configuration!r}")
+    return ShadowSettings(cells=cells, shifts=SHADOW_SHIFTS, spacing=SHADOW_SPACING, tolerance_ppm=SHADOW_PPM,
+                          measured=True, exclude_own=configuration != "parity")  # fmt: skip
+
+
+def _check_shadows(sh, configuration: str) -> None:
+    """Refuse MS2 shadows other than :func:`ladder_shadows`, field by field
+    (``cells`` aside: the scorer's are matched, a fit's eligible, checked by
+    each), so a fit and a score cannot count chance under different floors,
+    enrichments or own-isotope rules, and a field added later is refused
+    until it is named here (the Claude review of PR A after the §1.3 merge,
+    F2: own_floor, enrichment and label_enrichment were not compared)."""
+    import dataclasses
+
+    want = ladder_shadows(configuration)
+    diff = {f.name: getattr(sh, f.name, None) for f in dataclasses.fields(want)
+            if f.name != "cells" and getattr(sh, f.name, None) != getattr(want, f.name)}  # fmt: skip
+    if diff:
+        raise ValueError(f"the ladder model's chance rate assumes the pilot's shadows ({N_SHIFTS} positions at "
+                         f"steps {SHADOW_SHIFTS[0]}..{SHADOW_SHIFTS[-1]} of {SHADOW_SPACING}/z, ±{SHADOW_PPM} ppm, "
+                         f"counted by position, of measured points only, own isotopes "
+                         f"{'counted' if configuration == 'parity' else 'excluded'} under {configuration}, at "
+                         f"the default floor and enrichments: ladder_shadows()); these differ: {diff}")  # fmt: skip
 
 
 def check_sweep(batch, ctx: LadderContext) -> None:
@@ -430,11 +501,7 @@ def check_sweep(batch, ctx: LadderContext) -> None:
     sh = settings.shadows_for(2)
     if sh is None:
         raise ValueError("the ladder scorer needs MS2 shadows (SweepSettings.shadows)")
-    if (sh.count != "positions" or tuple(sh.shifts) != SHADOW_SHIFTS or float(sh.spacing) != SHADOW_SPACING
-            or float(sh.tolerance_ppm) != SHADOW_PPM or not sh.measured):  # fmt: skip
-        raise ValueError(f"the ladder model's chance rate assumes the pilot's shadows ({N_SHIFTS} positions at "
-                         f"steps {SHADOW_SHIFTS[0]}..{SHADOW_SHIFTS[-1]} of {SHADOW_SPACING}/z, ±{SHADOW_PPM} ppm, "
-                         f"counted by position, of measured points only)")  # fmt: skip
+    _check_shadows(sh, ctx.configuration)
     if ctx.g == "purity":
         if 1 not in settings.tolerances:
             raise ValueError("a purity g needs MS1: sweep level 1")

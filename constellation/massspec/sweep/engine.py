@@ -1443,7 +1443,8 @@ def sweep(
     # A labelled plan takes experimental paths (PI, 2026-12-26: no labelled
     # test data): warned once a sweep, here, and named in every output's
     # metadata; its parts and workers do not warn again.
-    experimental, warned = begin_experimental(plan, any(lv in plan.levels for lv in (settings.shadows or {})))
+    experimental, warned = begin_experimental(plan, any(lv in plan.levels and sh.exclude_own
+                                                              for lv, sh in (settings.shadows or {}).items()))
     try:
         if layout == "precursor_major":
             from constellation.massspec.sweep.precursor_major import sweep_precursor_major

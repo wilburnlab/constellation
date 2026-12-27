@@ -97,12 +97,19 @@ LADDER_EVIDENCE_TABLE: pa.Schema = pa.schema(
         # second re-review of PR A, A: rows of feature sets 1 and 2 under one
         # parameters key were reduced as one).
         pa.field("feature_version", pa.int16(), nullable=False),
+        # The experimental paths the row's sweep took (a labelled plan, §1.3;
+        # ``sweep.queries.EXPERIMENTAL_KEY``), as their JSON list; null where
+        # it took none. Row by row, so the mark survives what schema metadata
+        # does not: ``pa.concat_tables`` and an in-memory dataset keep only
+        # their first table's (the Claude review of PR A after the §1.3
+        # merge, F3, D51).
+        pa.field("experimental", pa.string(), nullable=True),
     ],
     # v2 (Codex's review of PR A): ``purity_complete``, ``parameters``, and
     # ``mu_run`` the offset applied (0, not null, under "none"). v3 (its
     # second re-review, A and F): ``feature_version``; the sequence, charge,
-    # population and fold never null.
-    metadata={b"schema_name": b"LadderEvidenceTable", b"schema_version": b"3"},
+    # population and fold never null. v4 (D51): ``experimental``.
+    metadata={b"schema_name": b"LadderEvidenceTable", b"schema_version": b"4"},
 )
 
 #: One row per (query, MS2 scan, ion) with a cell; for the ion-row reducer,
@@ -149,11 +156,17 @@ LADDER_ION_TABLE: pa.Schema = pa.schema(
         # Whether another ion of the pair selected the same point (each still
         # counted; the flag is of the selection, matched or not).
         pa.field("shared", pa.bool_(), nullable=False),
-        # The cell's chance count h (the pilot's, out of its 40 positions);
-        # null where the sweep gave the cell none (an empty cell under
-        # matched shadows: not a count of 0). Then how many of those
-        # positions its scan acquired and how many of those held a point:
-        # production's chance rate is exposed_hits over exposed (D26).
+        # The cell's chance count h: how many of its 40 shadow positions
+        # held a measured point, less those on the ion's own isotopes where
+        # the sweep excluded them (production; under parity none is
+        # excluded, so h is the pilot's, out of all 40: D50); null where the
+        # sweep gave the cell none (an empty cell under matched shadows: not
+        # a count of 0). Then how many positions its scan acquired, own
+        # isotopes never among them where excluded, and how many of those
+        # held a point (``shadow_exposed_hits``, which is h where the scan
+        # acquired every position): production's chance rate is
+        # (h + ½)/(exposed + 1), parity's (h + ½)/41 (D26, the Claude review
+        # of PR A after the §1.3 merge, science F5).
         pa.field("chance_count", pa.int16(), nullable=True),
         pa.field("shadow_exposed", pa.int16(), nullable=True),
         pa.field("shadow_exposed_hits", pa.int16(), nullable=True),

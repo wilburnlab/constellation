@@ -401,7 +401,8 @@ def _expected_e(scan: dict, seq: str, z: int, params: LadderParameters, mu_run: 
         inside = (sh >= lo) & (sh <= hi)
         # A position on the ion's own isotopes is neither a hit nor exposed
         # (§1.3), from the independent oracle; the pilot's parity count keeps
-        # every position.
+        # every position, own isotopes among them (the parity sweep's
+        # ``exclude_own=False``, D50).
         if production:
             mine = own_shifts(seq, int(it[k]), int(num[k]), int(fz[k]), float(theo[k]))
             other = ~np.isin(SHIFTS, sorted(mine))
@@ -699,7 +700,7 @@ def test_precursor_scores_take_each_querys_best_scan(planted):
         best[r["precursor_id"]] = max(best.get(r["precursor_id"], -np.inf), r["evidence"])
     for r in out.to_pylist():
         assert r["score"] == best[r["precursor_id"]]
-        assert r["engine"].startswith("ladder-evidence/v4/pooled:")
+        assert r["engine"].startswith("ladder-evidence/v5/pooled:")
         assert r["qvalue"] is None and r["pep"] is None
     assert {r["precursor_id"]: r["is_decoy"] for r in out.to_pylist()} == {11: False, 12: True}
 

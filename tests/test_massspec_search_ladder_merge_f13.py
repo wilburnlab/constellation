@@ -60,15 +60,15 @@ def _experimental(warned) -> list:
 # ── v4: an ion's own isotopes are not its shadows ──────────────────────
 
 
-def test_the_feature_set_is_version_4_on_every_row(tmp_path):
+def test_the_feature_set_is_version_4_or_later_on_every_row(tmp_path):
     from constellation.massspec.search.ladder.scorer import FEATURE_SET
 
-    assert FEATURE_SET["version"] == 4  # 3 before §1.3
+    assert FEATURE_SET["version"] == 5  # 3 before §1.3; 5 since D50
     bundle, pmz = _scan(tmp_path, "v4", PEPTIDE)
     r = _sc(bundle, _target(PEPTIDE, precursor_mz=pmz), _ps(_flat(np.random.default_rng(1))), mu_run=0.0)
     for name in (E, I):
-        assert set(r.table(name).column("feature_version").to_pylist()) == {4}
-    assert all("/v4/" in e for e in ladder_precursor_scores(r.table(E)).column("engine").to_pylist())
+        assert set(r.table(name).column("feature_version").to_pylist()) == {5}
+    assert all("/v5/" in e for e in ladder_precursor_scores(r.table(E)).column("engine").to_pylist())
 
 
 @pytest.mark.parametrize("k", [0, 1, 6, 8])
@@ -154,7 +154,8 @@ def test_an_unlabelled_target_neither_warns_nor_is_marked(tmp_path):
 def test_the_precursor_scores_keep_the_experimental_mark(tmp_path):
     """From a table, a file, and a directory whose first file is
     unlabelled (a dataset's schema is its first file's): the mark was
-    dropped by every one."""
+    dropped by every one. The rows' own mark (``experimental``, D51) is
+    dropped here so that the files' metadata alone must carry it."""
     ps = _ps(_flat(np.random.default_rng(6)))
     lab_bundle, lab_pmz = _scan(tmp_path, "lab", LABELLED)
     plain_bundle, plain_pmz = _scan(tmp_path, "plain", PEPTIDE)
@@ -163,15 +164,22 @@ def test_the_precursor_scores_keep_the_experimental_mark(tmp_path):
         lab = score_ladder_at(lab_bundle, LABELLED, lab_pmz, ps).table(E)
     plain = score_ladder_at(plain_bundle, PEPTIDE, plain_pmz, ps).table(E)
     want = lab.schema.metadata[EXPERIMENTAL]
+    if "experimental" in lab.column_names:
+        lab, plain = (t.drop_columns(["experimental"]) for t in (lab, plain))
     assert ladder_precursor_scores(lab).schema.metadata[EXPERIMENTAL] == want
     pq.write_table(lab, tmp_path / "lab.parquet")
     assert ladder_precursor_scores(tmp_path / "lab.parquet").schema.metadata[EXPERIMENTAL] == want
-    d = tmp_path / "mixed"
-    d.mkdir()
-    pq.write_table(plain, d / "part-00000.parquet")
-    pq.write_table(lab, d / "part-00001.parquet")
-    out = ladder_precursor_scores(d)
-    assert out.num_rows == 2 and out.schema.metadata[EXPERIMENTAL] == want
+    # The marked file first, in the middle of three, and last (the Claude
+    # review of PR A after the §1.3 merge, F5: with it last only, reading
+    # the last file alone passed; in the middle, neither the first nor the
+    # last alone does).
+    for at in (0, 1, 2):
+        d = tmp_path / f"mixed{at}"
+        d.mkdir()
+        for i in range(3):
+            pq.write_table(lab if i == at else plain, d / f"part-{i:05d}.parquet")
+        out = ladder_precursor_scores(d)
+        assert out.num_rows == 2 and out.schema.metadata[EXPERIMENTAL] == want, at
     # Its destination's own metadata is kept beside it.
     from constellation.massspec.search.schemas import PRECURSOR_SCORE_TABLE
 

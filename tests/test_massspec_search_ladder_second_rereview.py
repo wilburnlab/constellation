@@ -112,11 +112,11 @@ def test_evidence_rows_carry_the_feature_version():
     from constellation.massspec.search.ladder import FEATURE_SET
     from constellation.massspec.search.ladder.schemas import LADDER_EVIDENCE_TABLE
 
-    assert LADDER_EVIDENCE_TABLE.metadata[b"schema_version"] == b"3"
+    assert LADDER_EVIDENCE_TABLE.metadata[b"schema_version"] == b"4"  # 3 until D51
     assert LADDER_EVIDENCE_TABLE.field("feature_version").type == pa.int16()
     for name in ("modified_sequence", "precursor_charge", "is_decoy", "fold", "feature_version"):
         assert not LADDER_EVIDENCE_TABLE.field(name).nullable, name
-    assert FEATURE_SET["version"] == 4  # 2 at this review; 3 since D46; 4 since D48
+    assert FEATURE_SET["version"] == 5  # 2 at this review; 3 since D46; 4 since D48; 5 since D50
 
 
 # ── B: the scorer's parameters cannot change under its key ─────────────
