@@ -211,8 +211,10 @@ def test_a_declared_met_loss_alone_is_the_clipped_peptide():
 # ── boundaries F3: a revision only where the bytes change ───────────────
 
 
-#: Their keys at 9eacac0 (the fixes changed no byte of these spaces;
-#: 400f44c revised them anyway and gave each a new key).
+#: Their keys at 9eacac0 (the fifth review's fixes changed no byte of
+#: these spaces). Since the sixth Claude review of §2 every space with a
+#: residue loss is revised (residue_chemistry 3: a loss placed only where
+#: min_length residues are left), so neither keeps it.
 KEYS_9EACAC0 = {
     "metloss_acetyl": "f07c67ceb12f3bd0198b2ac422f2d881",
     "lysloss_alone": "85b0b77efd71a2f8db04d7ecd1d8de93",
@@ -221,15 +223,22 @@ UNCHANGED = {
     "metloss_acetyl": ((("UNIMOD:765", "variable"), ("Acetyl@Protein N-term", "variable")), False),
     "lysloss_alone": ((("UNIMOD:313@Protein C-term", "variable"), ("Oxidation@M", "variable")), True),
 }
+#: A space with no residue loss whose bytes no round changed keeps its key.
+UNCHANGED_NO_LOSS = ((("Oxidation@M", "variable"), ("Acetyl@Protein N-term", "variable")), False)
 
 
 @pytest.mark.parametrize("name", sorted(UNCHANGED))
-def test_a_space_whose_bytes_are_unchanged_keeps_its_key(tmp_path, name):
+def test_a_residue_loss_space_is_revised_by_the_sixth_review(tmp_path, name):
     rules, excise = UNCHANGED[name]
     fasta = _fasta(tmp_path, "MPEPTIDEKAAGRLLKSTEK")
     s = _settings(*rules, excise=excise)
-    assert search_space_revisions(s) == {}
-    assert search_space_key([fasta], s) == KEYS_9EACAC0[name]
+    assert search_space_revisions(s) == {"residue_chemistry": 3}
+    assert search_space_key([fasta], s) != KEYS_9EACAC0[name]
+
+
+def test_a_space_whose_bytes_are_unchanged_keeps_its_key(tmp_path):
+    rules, excise = UNCHANGED_NO_LOSS
+    assert search_space_revisions(_settings(*rules, excise=excise)) == {}
 
 
 @pytest.mark.parametrize(
@@ -239,7 +248,8 @@ def test_a_space_whose_bytes_are_unchanged_keeps_its_key(tmp_path, name):
         ((("UNIMOD:259@K", "fixed"), ("UNIMOD:267@R", "fixed"), ("Deamidated@N,Q", "variable")), (), False),
         ((("UNIMOD:259@K", "fixed"), ("UNIMOD:267@R", "fixed"), ("Gln->pyro-Glu", "variable")), (), False),
         ((("UNIMOD:185", "variable"), ("Deamidated@N,Q", "variable")), (), False),
-        ((("UNIMOD:313@Protein C-term", "variable"),), (("p.fa", ("13C",)),), False),
+        # every residue loss since the sixth review (residue_chemistry 3)
+        ((("UNIMOD:313@Protein C-term", "variable"),), (("p.fa", ("13C",)),), True),
         # a combination and a rule on its residue are alternatives in one slot
         ((("UNIMOD:1005@R", "variable"), ("UNIMOD:372", "variable")), (), False),
         # the other direction, pins (400f44c revised them too): these meet
@@ -263,7 +273,7 @@ def test_an_unchanged_space_older_code_made_is_not_warned_about(tmp_path):
     # Read as 9eacac0 wrote it (no revisions): no "older code" warning for
     # an unchanged space; one for a space the fixes changed.
     fasta = _fasta(tmp_path, "MPEPTIDEKAAGRLLKSTEK")
-    rules, excise = UNCHANGED["metloss_acetyl"]
+    rules, excise = UNCHANGED_NO_LOSS
     library = build_search_space([fasta], _settings(*rules, excise=excise))
     library.metadata["x.constellation.search_space"].pop("revisions", None)
     with warnings.catch_warnings():
@@ -276,11 +286,11 @@ def test_an_unchanged_space_older_code_made_is_not_warned_about(tmp_path):
 
 
 def test_a_space_400f44c_revised_and_this_round_changes_is_stale():
-    # residue_chemistry 2: a space 400f44c made (revision 1) whose bytes
-    # this round changes is rebuilt
-    assert MODE_REVISIONS["residue_chemistry"] == 2
+    # residue_chemistry 2 (3 since the sixth review): a space 400f44c made
+    # (revision 1) whose bytes this round changes is rebuilt
+    assert MODE_REVISIONS["residue_chemistry"] == 3
     s = _settings(("UNIMOD:765", "variable"), ("Oxidation@M", "variable"), excise=True)
-    assert search_space_revisions(s)["residue_chemistry"] == 2
+    assert search_space_revisions(s)["residue_chemistry"] == 3
 
 
 # ── boundaries F4: combined residue losses under a global label ──────────
@@ -292,7 +302,8 @@ def test_a_space_400f44c_revised_and_this_round_changes_is_stale():
         ("<13C>[UNIMOD:766]-MPEPTIDEK", "<13C>[UNIMOD:1]-PEPTIDEK"),
         ("<2H>[UNIMOD:766]-MPEPTIDEK", "<2H>[UNIMOD:1]-PEPTIDEK"),
         ("<15N>[UNIMOD:766]-MPEPTIDEK", "<15N>[UNIMOD:1]-PEPTIDEK"),
-        ("<15N>PEPTIDEG-[UNIMOD:822]", "<15N>PEPTIDE-[UNIMOD:2]"),
+        # (not under 15N since the sixth review: 822's amide nitrogen is the
+        # glycine's, labelled; an amidation's is the modification's)
         ("<13C>PEPTIDEG-[UNIMOD:822]", "<13C>PEPTIDE-[UNIMOD:2]"),
         ("<2H>PEPTIDEG-[UNIMOD:822]", "<2H>PEPTIDE-[UNIMOD:2]"),
     ],
@@ -311,7 +322,8 @@ def test_a_combined_residue_loss_prices_the_residue_heavy_and_its_chemistry_ligh
 def test_the_named_masses_of_the_combined_losses():
     assert mass("<13C>[UNIMOD:766]-MPEPTIDEK") == pytest.approx(1009.599685, abs=2e-6)
     assert mass("<2H>[UNIMOD:766]-MPEPTIDEK") == pytest.approx(1034.873480, abs=2e-6)
-    assert mass("<15N>PEPTIDEG-[UNIMOD:822]") == pytest.approx(805.355193, abs=2e-6)
+    # 806.352228 since the sixth review (science F1; 400f44c's value)
+    assert mass("<15N>PEPTIDEG-[UNIMOD:822]") == pytest.approx(806.352228, abs=2e-6)
 
 
 def test_a_plain_residue_loss_under_a_label_is_unchanged():
@@ -608,9 +620,13 @@ def test_a_met_loss_is_not_built_beside_its_excised_twins_deletions(tmp_path):
 
 def test_a_met_loss_without_an_excised_twin_is_kept(tmp_path):
     # pin: the clipped span is too short to be made, so the Met-loss form is
-    # its only route; with excision off every Met-loss form is kept
+    # its only route (since the sixth review it too must leave min_length
+    # residues: at 6 it is not made, at 5 it is); with excision off every
+    # Met-loss form is kept
     fasta = _fasta(tmp_path, "MPEPTK")
     library = build_search_space([fasta], _settings(("UNIMOD:765", "variable"), excise=True, min_length=6))
+    assert "[UNIMOD:765]-MPEPTK" not in _forms(library)
+    library = build_search_space([fasta], _settings(("UNIMOD:765", "variable"), excise=False, min_length=5))
     assert "[UNIMOD:765]-MPEPTK" in _forms(library)
     library = build_search_space([_fasta(tmp_path, "MPEPTIDEK")], _settings(("UNIMOD:765", "variable")))
     assert "[UNIMOD:765]-MPEPTIDEK" in _forms(library)

@@ -55,6 +55,7 @@ from constellation.core.sequence.protein import (
     ImpossibleCompositionError,
     _count_fixed_mod_locations,
     _chain_taken,
+    _is_residue_loss,
     _heavy_excess,
     _refuse_label_with_heavy_modification,
     _modref_contribution,
@@ -63,6 +64,7 @@ from constellation.core.sequence.protein import (
     taken_atoms,
     fixed_mod_residue_indices,
     refuse_impossible_composition,
+    dead_bonds,
     removed_residues,
     warn_experimental,
 )
@@ -492,8 +494,8 @@ class _LinearInputs:
     n_term_extra: float
     c_term_extra: float
     isotopes: tuple[str, ...]
-    #: Bonds with no fragment: beside a residue a residue loss removes, the
-    #: fragment holding only it and its complement, the whole molecule.
+    #: Bonds with no fragment (:func:`~constellation.core.sequence.protein.dead_bonds`):
+    #: where a residue loss leaves a fragment with no residue of its own.
     dead_bonds: tuple[int, ...] = ()
 
 
@@ -570,7 +572,7 @@ def _check_residues(seq: str) -> None:
 
 def _modref_extra(
     modref: ModRef, vocab: ModVocab, isotopes: tuple[str, ...], cache: dict | None
-) -> tuple[float, str | None, tuple[np.ndarray, bool, bool] | None]:
+) -> tuple[float, str | None, _Take | None]:
     """A modification's mass contribution (with the labels' shift on the
     atoms it removes), its canonical id and what it takes off its site
     (:func:`_modref_take`). ``cache`` holds them for one call over a batch
@@ -617,6 +619,12 @@ def _modref_extra(
     return value
 
 
+#: What :func:`_modref_take` gives a modification: its taken-atoms vector and
+#: five flags (an isotope's atoms; fits any site; makes atoms heavy; a residue
+#: loss; removes atoms).
+_Take = tuple[np.ndarray, bool, bool, bool, bool, bool]
+
+
 def _modref_taken(modref: ModRef, vocab: ModVocab, cache: dict | None) -> np.ndarray | None:
     """What a modification takes off its site (:func:`taken_atoms`, a (3E,)
     int64), or None where it takes and adds no atom of an isotope and
@@ -634,13 +642,17 @@ def _modref_taken(modref: ModRef, vocab: ModVocab, cache: dict | None) -> np.nda
     return value
 
 
-def _modref_take(modref: ModRef, vocab: ModVocab, cache: dict | None) -> tuple[np.ndarray, bool, bool] | None:
-    """:func:`_modref_taken` with two answers the ladder's fast path needs,
+def _modref_take(modref: ModRef, vocab: ModVocab, cache: dict | None) -> _Take | None:
+    """:func:`_modref_taken` with the answers the ladder's fast path needs,
     decided once per modification: whether it takes an isotope's light or
-    heavy atoms, and whether what it takes, alone, fits any site
-    (``fits_every_site``). None where it takes nothing. A row's numpy work
-    is then only for rows with several such modifications (the third
-    Claude review of §2, science F3: 10 µs a deamidated row)."""
+    heavy atoms, whether what it takes, alone, fits any site
+    (``fits_every_site``), whether it makes light atoms heavy (a label's
+    path), whether it is a residue loss, and whether it removes atoms.
+    None where it takes nothing. A row's numpy work is then only for rows
+    with several such modifications (the third Claude review of §2, science
+    F3: 10 µs a deamidated row); the last three since the sixth, whose per
+    row tests had made a ladder 12–22 % dearer than 400f44c's (science
+    F7)."""
     key = ("take", modref)
     if cache is not None:
         try:
@@ -652,7 +664,8 @@ def _modref_take(modref: ModRef, vocab: ModVocab, cache: dict | None) -> tuple[n
     value = None
     if vec is not None:
         n = len(vec) // 3
-        value = (vec, bool((vec[n:] < 0).any()), fits_every_site(vec[:n]))
+        value = (vec, bool((vec[n:] < 0).any()), fits_every_site(vec[:n]), bool((vec[n : 2 * n] < 0).any()),
+                 _is_residue_loss(modref, vocab), bool((vec[:n] < 0).any()))  # fmt: skip
     if cache is not None:
         cache[key] = value
     return value
@@ -705,7 +718,7 @@ def _prepare_linear_inputs(
     # which site (a residue's index; a terminus is its terminal residue's
     # site, as refuse_impossible_composition judges them): gathered in
     # these loops, not a second pass.
-    taking: list[tuple[tuple[np.ndarray, bool, bool], int, int]] = []
+    taking: list[tuple[_Take, int, int]] = []
 
     for pos, taggedmods in peptidoform.residue_mods.items():
         for tm in taggedmods:
@@ -777,7 +790,7 @@ def _prepare_linear_inputs(
     # every row, and on every row with two such modifications (science F3).
     if taking:
         judge = False
-        alone: dict[int, tuple[tuple[np.ndarray, bool, bool], int]] = {}
+        alone: dict[int, tuple[_Take, int]] = {}
         several: dict[int, np.ndarray] = {}
         for info, count, site in taking:
             if info[1]:
@@ -811,9 +824,8 @@ def _prepare_linear_inputs(
         # (core.sequence.protein._heavy_excess, as the masses price it;
         # the fourth Claude review of §2, science F2).
         # Only a row that takes an isotope's atoms (judge) can hold a label.
-        n3 = len(taking[0][0][0]) // 3
-        if judge and any(info[1] and (info[0][n3 : 2 * n3] < 0).any() for info, _c, _s in taking) and any(
-            (info[0][:n3] < 0).any() for info, _c, _s in taking
+        if judge and any(info[1] and info[3] for info, _c, _s in taking) and any(
+            info[5] for info, _c, _s in taking
         ):
             for site, (_excess, delta) in _heavy_excess(
                 peptidoform, vocab, lambda m: _modref_taken(m, vocab, cache)
@@ -823,17 +835,16 @@ def _prepare_linear_inputs(
     # A label's path (a global label, or a modification making a residue's
     # light atoms heavy) is experimental: warned, as the masses warn (PI,
     # 2026-12-26; the fifth Claude review of §2, F5 of both reviews).
-    if isotopes or any((info[0][len(info[0]) // 3 : 2 * len(info[0]) // 3] < 0).any() for info, _c, _s in taking):
+    if isotopes or any(info[3] for info, _c, _s in taking):
         warn_experimental(what, "a global isotope label or an isotope-label modification")
 
     # A residue a residue loss removes leaves no fragment of its own: the
     # bond beside it would give a proton b1 and the whole molecule as its y
-    # (the fifth Claude review of §2, science F3).
-    dead_bonds: tuple[int, ...] = ()
-    if taking:
-        gone = removed_residues(peptidoform, vocab)
-        if gone:
-            dead_bonds = tuple(sorted({0 for i in gone if i == 0} | {L - 2 for i in gone if i == L - 1}))
+    # (the fifth Claude review of §2, science F3), or, inside the chain,
+    # the ion its neighbour gives (the sixth, science F5; dead_bonds).
+    dead: tuple[int, ...] = ()
+    if any(info[4] for info, _c, _s in taking):
+        dead = dead_bonds(L, removed_residues(peptidoform, vocab))
 
     return _LinearInputs(
         seq=seq,
@@ -842,7 +853,7 @@ def _prepare_linear_inputs(
         n_term_extra=n_term_extra,
         c_term_extra=c_term_extra,
         isotopes=isotopes,
-        dead_bonds=dead_bonds,
+        dead_bonds=dead,
     )
 
 
@@ -1272,6 +1283,7 @@ def fragment_ladder_arrays_batch(
     neutral_losses: Sequence[str] | None = None,
     loss_rules: bool = True,
     vocab: ModVocab = UNIMOD,
+    dense: bool = False,
     _what: str = "fragment ladders",
 ) -> LadderArrays:
     """:func:`fragment_ladder_indices_batch` as flat arrays, for callers
@@ -1283,7 +1295,13 @@ def fragment_ladder_arrays_batch(
     bond and ion type, whatever residues and modifications the rules ask
     for: the m/z of a loss ion someone else has named (a predictor's), so
     each peptide's rows are a full grid of position × ion type × charge ×
-    loss."""
+    loss.
+
+    ``dense=True`` keeps every row of that grid, m/z NaN where there is no
+    ion (a bond a residue loss leaves without a fragment,
+    :func:`~constellation.core.sequence.protein.dead_bonds`; a loss its
+    rules do not license), so a caller can look ions up by index on any
+    peptide. Without it those rows are left out, as they always were."""
     if max_fragment_charge < 1:
         raise ValueError(
             f"max_fragment_charge must be ≥ 1; got {max_fragment_charge}"
@@ -1323,7 +1341,7 @@ def fragment_ladder_arrays_batch(
             loss_ids=loss_ids,
             loss_rules=loss_rules,
         )
-        finite = torch.isfinite(mz_batch)
+        finite = torch.ones_like(mz_batch, dtype=torch.bool) if dense else torch.isfinite(mz_batch)
         b, p, t, c, lo = (x.numpy() for x in torch.where(finite))
         mz = mz_batch[finite].numpy().astype(np.float64, copy=False)
         counts[indices] = np.bincount(b, minlength=len(items))

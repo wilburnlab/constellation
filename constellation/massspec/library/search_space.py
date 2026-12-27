@@ -189,10 +189,19 @@ SEARCH_SPACE_LAYOUT = 2
 #: (:func:`_chemistry_revised`): a space whose bytes are what older code
 #: wrote keeps its key (boundaries F3).
 #:
+#: ``residue_chemistry`` 3 (2026-12-26, the sixth Claude review of §2): a
+#: residue loss is placed only where ``min_length`` residues are left (for
+#: a deletion, its parent's minimum less one); a fixed C-terminal loss an
+#: N-terminal one displaces leaves its residue's modifications; a Met-loss
+#: is not placed where another route of the build makes its molecule, and
+#: is where a fixed N-terminal modification makes that route's another;
+#: UNIMOD:822 keeps its glycine's nitrogen under ``<15N>``. Recorded for
+#: every space with a residue loss.
+#:
 #: ``labels`` 1 (2026-12-26, the fifth Claude review of §2, F5): a space
 #: with an isotope label records ``x.massspec.search_space.experimental``
 #: (:data:`EXPERIMENTAL_METADATA_KEY`), so one made before is rebuilt.
-MODE_REVISIONS: Mapping[str, int] = {"deletions": 1, "reverse_protein": 1, "residue_chemistry": 2, "labels": 1}
+MODE_REVISIONS: Mapping[str, int] = {"deletions": 1, "reverse_protein": 1, "residue_chemistry": 3, "labels": 1}
 
 #: Met-loss (UNIMOD:765): the initiator Met taken off, which
 #: initiator-Met excision also does (the fifth Claude review of §2, science F7).
@@ -244,8 +253,13 @@ def _rule_mods(settings: Mapping[str, Any], vocab: ModVocab) -> list[tuple[Modif
 
 def _labelled(settings: Mapping[str, Any], vocab: ModVocab = UNIMOD) -> bool:
     """Whether a space made with ``settings`` (as recorded) has an isotope
-    label: a whole-protein label, or a label's rule."""
-    return bool(settings.get("labels")) or any(_is_label(m) for m, _s, _k in _rule_mods(settings, vocab))
+    label: a whole-protein label with an isotope, or a label's rule. A
+    light-only ``--label`` (``X=light``) labels nothing: until the sixth
+    Claude review of §2 it revised the space and marked it experimental
+    (boundaries F4)."""
+    return any(len(entry) > 1 and entry[1] for entry in settings.get("labels") or ()) or any(
+        _is_label(m) for m, _s, _k in _rule_mods(settings, vocab)
+    )
 
 
 def experimental_record(settings: SearchSpaceSettings, vocab: ModVocab = UNIMOD) -> dict[str, Any] | None:
@@ -256,7 +270,7 @@ def experimental_record(settings: SearchSpaceSettings, vocab: ModVocab = UNIMOD)
     fifth Claude review of §2, F5)."""
     rules = sorted({r.name or r.modification for r in settings.rules
                     if r.modification in vocab and _is_label(vocab[r.modification])})  # fmt: skip
-    labels = [f"{target}={','.join(isotopes)}" for target, isotopes in settings.labels]
+    labels = [f"{target}={','.join(isotopes)}" for target, isotopes in settings.labels if isotopes]
     if not (rules or labels):
         return None
     return {
@@ -302,19 +316,6 @@ def _residues_of(mod: Modification, sites: Sequence[str]) -> set[str]:
     return out
 
 
-def _loss_departs(mod: Modification) -> set[str]:
-    """The elements where a combined residue loss's net composition is not
-    its residue's removal (UNIMOD:766 adds an acetyl, 822 an amide): what
-    the fifth Claude review of §2 re-priced under a global label
-    (boundaries F4)."""
-    from constellation.core.sequence.protein import RESIDUE_LOSS_RESIDUE
-
-    assert AA.compositions is not None
-    residue = AA.compositions[RESIDUE_LOSS_RESIDUE[mod.id]].atoms
-    net = mod.delta_composition.atoms
-    return {e for e in set(net) | set(residue) if int(net.get(e, 0)) != -int(residue.get(e, 0))}
-
-
 def _chemistry_revised(settings: Mapping[str, Any], vocab: ModVocab = UNIMOD) -> bool:
     """Whether a space made with ``settings`` (as recorded) is one the
     fourth or fifth Claude review of §2 changed the bytes of: rules that can
@@ -336,26 +337,30 @@ def _chemistry_revised(settings: Mapping[str, Any], vocab: ModVocab = UNIMOD) ->
     - a residue loss where a peptide of one or two residues, or a
       deletion of one, can be made (no form loses every residue; fifth
       review, science F3);
-    - a Met-loss beside initiator-Met excision (fifth review, science F7).
+    - a Met-loss beside initiator-Met excision (fifth review, science F7);
+    - since revision 3 (the sixth review), any residue loss: placed only
+      where ``min_length`` residues are left (boundaries I2), a displaced
+      fixed C-terminal loss leaving its residue's modifications (science
+      F2), a Met-loss not placed where another route makes its molecule
+      and placed where a fixed N-terminal modification makes that one
+      another (boundaries F3, science F3 and F6), UNIMOD:822 keeping its
+      glycine's nitrogen (science F1). This takes in every earlier clause
+      of a residue loss.
     """
     rules = _rule_mods(settings, vocab)
     labels = [i for entry in settings.get("labels") or () for i in (entry[1] if len(entry) > 1 else ())]
     label_elements = {_element(i) for i in labels}
-    digestion = settings.get("digestion") if isinstance(settings.get("digestion"), Mapping) else {}
-    deletions = settings.get("deletions") if isinstance(settings.get("deletions"), Mapping) else None
-    for mod, sites, _kind in rules:
+    for mod, _sites, _kind in rules:
         if mod.id in RESIDUE_LOSSES:
-            removed = _residues_of(mod, sites)
-            if any(other is not mod and removed & {x for x in s if x in _CANONICAL} for other, s, _k in rules):
-                return True
-            if label_elements & _loss_departs(mod):
-                return True
-            if int(digestion.get("min_length", 6)) <= 2 or (
-                deletions is not None and int(deletions.get("min_parent_length", 6)) <= 3
-            ):
-                return True
-            if mod.id == _MET_LOSS and digestion.get("excise_initiator_met", True):
-                return True
+            # Every revision-1 and -2 clause of a residue loss (a rule on the
+            # residue it removes, a label of an element it adds or keeps, a
+            # peptide of one or two residues, a Met-loss beside excision) is
+            # inside this one since revision 3: its forms are placed only
+            # where min_length residues are left, a fixed C-terminal one an
+            # N-terminal one displaces leaves its residue's modifications,
+            # and a Met-loss is not placed where any route makes its
+            # molecule (the sixth Claude review of §2).
+            return True
         if label_elements & {_element(i) for i, c in mod.heavy_atoms.items() if int(c) < 0}:
             return True
     for label, label_sites, _k in rules:
@@ -375,6 +380,22 @@ def _chemistry_revised(settings: Mapping[str, Any], vocab: ModVocab = UNIMOD) ->
             if on & reach:
                 return True
     return False
+
+
+def _met_loss_molecule(form: Peptidoform) -> Peptidoform | None:
+    """The molecule a Met-loss form ([UNIMOD:765]-M…) is, spelled without
+    it: its sequence less the methionine, with what stays on the rest (the
+    loss takes the methionine's own); None for any other form."""
+    if not any(tm.mod is not None and f"{tm.mod.cv}:{tm.mod.accession}" == _MET_LOSS for tm in form.n_term_mods):
+        return None
+    if len(form.sequence) < 2 or form.sequence[0] != "M":
+        return None
+    return replace(
+        form,
+        sequence=form.sequence[1:],
+        residue_mods={i - 1: t for i, t in form.residue_mods.items() if i > 0},
+        n_term_mods=(),
+    )
 
 
 def search_space_key(fasta: Sequence[Path | str], settings: SearchSpaceSettings) -> str:
@@ -1127,9 +1148,14 @@ class SearchSpaceSettings:
         # is kept only where excision does not make its molecule.
         met_loss = [r for r in self.rules if r.kind == "fixed" and r.modification == _MET_LOSS]
         if met_loss and self.digestion.excise_initiator_met:
+            # Named by the rule's own sites: UNIMOD places it only at a
+            # protein's N-terminus, which a rule on ``N-term`` reaches too
+            # (the sixth Claude review of §2, boundaries I3).
+            sites = ", ".join(met_loss[0].sites) or "UNIMOD's sites"
             raise ValueError(
-                f"rule {met_loss[0].name or met_loss[0].modification!r} is a fixed Met-loss, and initiator-Met "
-                "excision already makes every protein N-terminal span without its Met; turn excision off "
+                f"rule {met_loss[0].name or met_loss[0].modification!r} is a fixed Met-loss on {sites}, which "
+                "UNIMOD places only at a protein's N-terminal methionine; initiator-Met excision already makes "
+                "every span starting at that methionine without it; turn excision off "
                 "(--no-initiator-met-excision) to keep the Met-loss, or make it variable"
             )
         # A set is one method's decoys: its index is what an FDR names it by
@@ -1421,23 +1447,16 @@ def build_search_space(
 
     # ── groups: one enumeration per (sequence, protein-terminal context, label) ──
     fixed, variable, limits, rules_of = _enumeration_args(s.rules)
-    # A span whose Met-clipped twin is a span too (initiator-Met excision):
-    # its Met-loss form is the twin's molecule, so it is not placed there
-    # (the fifth Claude review of §2, science F7: [UNIMOD:765]-MPEPTIDEK
-    # beside PEPTIDEK, one molecule under two keys). Its group is apart.
-    twin_spans: set[int] = set()
-    if d.excise_initiator_met and any(r.modification == _MET_LOSS for r in s.rules):
-        have = {(pi, sp.start, sp.end) for pi, sp in span_rows}
-        twin_spans = {
-            si for si, (pi, sp) in enumerate(span_rows)
-            if sp.start == 0 and sp.sequence.startswith("M") and (pi, 1, sp.end) in have
-        }  # fmt: skip
-    groups: dict[tuple[str, bool, bool, tuple[str, ...], bool], list[int]] = {}
+    # Span groups and deletion groups, keyed by (sequence, protein N- and
+    # C-terminal, label state); and whether a target's span (or a target
+    # span's deletion) is among each one's.
+    groups: dict[tuple[str, bool, bool, tuple[str, ...]], list[int]] = {}
+    group_target: dict[tuple[str, bool, bool, tuple[str, ...]], bool] = {}
     for si, (pi, sp) in enumerate(span_rows):
         for state in proteins[pi].states:
-            groups.setdefault(
-                (sp.sequence, sp.n_term == "protein", sp.c_term == "protein", state, si in twin_spans), []
-            ).append(si)
+            g = (sp.sequence, sp.n_term == "protein", sp.c_term == "protein", state)
+            groups.setdefault(g, []).append(si)
+            group_target[g] = group_target.get(g, False) or not proteins[pi].is_decoy
     kw = dict(
         fixed=fixed or None,
         variable=variable or None,
@@ -1447,26 +1466,109 @@ def build_search_space(
         limit_groups=limits or None,
         skip_placements=skipped or None,
     )
-    kw_twin = dict(kw, skip_placements=frozenset(skipped or ()) | {(_MET_LOSS, N_TERM, "M")})
-    # One count per (sequence, context): the label does not change the
-    # forms. Counted as groups are made, and the budget checked as each is
-    # counted, so a space over budget is refused before its deletions are
-    # all held (until 2026-12-25 every deletion row, group and count was
-    # made first: 3.1 GB before a budget of 1 was refused; Codex's review
-    # of §2, M8).
-    counted: dict[tuple[str, bool, bool, bool], int] = {}
+    # A residue loss is placed only where the molecule left is as long as
+    # a span may be, or for a deletion as its parent less one residue may be
+    # (the sixth Claude review of §2, boundaries I2: [UNIMOD:765]-MAK-[313],
+    # a lone A, was built at min_length 2).
+    del_min = min(d.min_length, s.deletions.min_parent_length - 1) if s.deletions is not None else d.min_length
+    kw_of = {False: dict(kw, min_remaining=d.min_length), True: dict(kw, min_remaining=del_min)}
+
+    # One molecule, built once (the sixth Claude review of §2, boundaries
+    # F3, science F3 and F6): a Met-loss form ([UNIMOD:765]-M…) is the
+    # molecule its sequence less the methionine is. Where other routes of
+    # this build (spans, initiator-Met excision's included, and deletions:
+    # of the methionine itself, or of anything) make every one of a group's
+    # Met-loss molecules, with the same label state, the Met-loss spelling
+    # is not placed, in the count and the build alike, and the plain one
+    # stands. Where a fixed modification holds the other route's N-terminus
+    # (Acetyl@Protein N-term, TMT@N-term), or its C-terminus differs, the
+    # molecules differ and both are built. A target's Met-loss form yields
+    # only to a target's route (a span, or a deletion of one), so none
+    # becomes a decoy's alone. Until the fifth review a span beside its
+    # excised twin made both; the fifth skipped it there whatever was fixed
+    # (decision 87, revised by decision 90).
+    met_loss = any(r.modification == _MET_LOSS and r.kind == "variable" for r in s.rules)
+    kw_twin = {
+        k: dict(v, skip_placements=frozenset(skipped or ()) | {(_MET_LOSS, N_TERM, "M")}) for k, v in kw_of.items()
+    }
+    # (sequence, state) → {(protein N-terminal, C-terminal, a deletion's): a target's route}
+    routes: dict[tuple[str, tuple[str, ...]], dict[tuple[bool, bool, bool], bool]] = {}
+
+    def add_route(g: tuple[str, bool, bool, tuple[str, ...]], is_deletion: bool, target: bool) -> None:
+        here = routes.setdefault((g[0], g[3]), {})
+        here[(g[1], g[2], is_deletion)] = here.get((g[1], g[2], is_deletion), False) or target
+
+    molecules: dict[tuple[str, bool, bool, bool], frozenset[str]] = {}
+
+    def molecules_of(seq: str, pn: bool, pc_: bool, is_deletion: bool) -> frozenset[str]:
+        """A route's molecules (unlabelled; a route's own Met-loss forms are
+        a shorter sequence's and never meet another's here)."""
+        k = (seq, pn, pc_, is_deletion)
+        if k not in molecules:
+            made = enumerate_modforms(seq, context=SiteContext(pn, pc_), **kw_of[is_deletion])
+            molecules[k] = frozenset(canonical_peptide_key(format_proforma(f), vocab=vocab) for f in made)
+        return molecules[k]
+
+    lost: dict[tuple[str, bool, bool, bool], frozenset[str]] = {}
+
+    def met_loss_molecules(seq: str, pn: bool, pc_: bool, is_deletion: bool) -> frozenset[str]:
+        """The molecules of a group's Met-loss forms: its sequence less the
+        methionine, with what stays on the rest."""
+        k = (seq, pn, pc_, is_deletion)
+        if k not in lost:
+            out = set()
+            for f in enumerate_modforms(seq, context=SiteContext(pn, pc_), **kw_of[is_deletion]):
+                rest = _met_loss_molecule(f)
+                if rest is not None:
+                    out.add(canonical_peptide_key(format_proforma(rest), vocab=vocab))
+            lost[k] = frozenset(out)
+        return lost[k]
+
+    def skips_met_loss(g: tuple[str, bool, bool, tuple[str, ...]], is_deletion: bool, target: bool) -> bool:
+        seq, pn, pc_, state = g
+        if not met_loss or len(seq) < 2 or seq[0] != "M":
+            return False
+        others = [(pn2, pc2, del2) for (pn2, pc2, del2), r_target in routes.get((seq[1:], state), {}).items()
+                  if r_target or not target]  # fmt: skip
+        if not others:
+            return False
+        wanted = met_loss_molecules(seq, pn, pc_, is_deletion)
+        if not wanted:
+            return False
+        made: set[str] = set()
+        for route in others:
+            made |= molecules_of(seq[1:], *route)
+            if wanted <= made:
+                return True
+        return False
+
+    for g, target in group_target.items():
+        add_route(g, False, target)
+    twin_of: dict[tuple[tuple[str, bool, bool, tuple[str, ...]], bool], bool] = {}
+    # One count per (sequence, context, kind, skip): the label does not
+    # change the forms. Counted as groups are made, and the budget checked
+    # as each is counted, so a space over budget is refused before its
+    # deletions are all held (until 2026-12-25 every deletion row, group
+    # and count was made first: 3.1 GB before a budget of 1 was refused;
+    # Codex's review of §2, M8). A group's skip is decided from the routes
+    # known when it is counted, and again once every deletion is made: it
+    # only ever turns on, so the early counts bound the final ones.
+    counted: dict[tuple[str, bool, bool, bool, bool], int] = {}
     planned = 0
     del_rows: list[tuple[int, int, int, str]] = []
-    del_groups: dict[tuple[str, bool, bool, tuple[str, ...], bool], list[int]] = {}
+    del_groups: dict[tuple[str, bool, bool, tuple[str, ...]], list[int]] = {}
+    del_target: dict[tuple[str, bool, bool, tuple[str, ...]], bool] = {}
 
-    def plan(seq: str, pn: bool, pc_: bool, twin: bool) -> None:
-        nonlocal planned
-        c = counted.get((seq, pn, pc_, twin))
+    def count_of(g: tuple[str, bool, bool, tuple[str, ...]], is_deletion: bool, twin: bool) -> int:
+        seq, pn, pc_, _state = g
+        c = counted.get((seq, pn, pc_, is_deletion, twin))
         if c is None:
-            c = counted[(seq, pn, pc_, twin)] = count_modforms(
-                seq, context=SiteContext(pn, pc_), **(kw_twin if twin else kw)
+            c = counted[(seq, pn, pc_, is_deletion, twin)] = count_modforms(
+                seq, context=SiteContext(pn, pc_), **(kw_twin if twin else kw_of)[is_deletion]
             )
-        planned += c
+        return c
+
+    def check_budget() -> None:
         if s.max_peptidoforms is not None and planned > s.max_peptidoforms:
             raise SearchSpaceBudgetError(
                 f"the search space would hold over {s.max_peptidoforms:,} peptidoforms, its budget "
@@ -1477,8 +1579,14 @@ def build_search_space(
                 "or raise max_peptidoforms"
             )
 
-    for seq, pn, pc_, _state, twin in groups:
-        plan(seq, pn, pc_, twin)
+    def plan(g: tuple[str, bool, bool, tuple[str, ...]], is_deletion: bool, target: bool) -> None:
+        nonlocal planned
+        twin = twin_of[(g, is_deletion)] = skips_met_loss(g, is_deletion, target)
+        planned += count_of(g, is_deletion, twin)
+        check_budget()
+
+    for g, target in group_target.items():
+        plan(g, False, target)
 
     # ── single-residue deletions (off by default) ─────────────────────
     # (span index, run's first position, run length, deletion sequence). A
@@ -1499,9 +1607,6 @@ def build_search_space(
         # strings were made first (8,000 of 8,000 residues, 64 MB, before a
         # budget of 1 was refused; Codex's second review of §2, M11).
         runs_of: dict[str, list[tuple[int, int, str]]] = {}
-        # The deletions of a twin span's Met-clipped twin: a deletion of the
-        # span that keeps its Met is, Met-lost, one of them (science F7).
-        twin_deletions: dict[str, frozenset[str]] = {}
         too_short = 0
         for si, (pi, sp) in enumerate(span_rows):
             if len(sp.sequence) < s.deletions.min_parent_length:
@@ -1512,11 +1617,6 @@ def build_search_space(
             made: list[tuple[int, int, str]] | None = [] if cached is None else None
             decoy_span = proteins[pi].is_decoy
             pn, pc_ = sp.n_term == "protein", sp.c_term == "protein"
-            clipped: frozenset[str] = frozenset()
-            if si in twin_spans and len(sp.sequence) - 1 >= s.deletions.min_parent_length:
-                clipped = twin_deletions.get(sp.sequence[1:]) or frozenset()
-                if not clipped:
-                    clipped = twin_deletions[sp.sequence[1:]] = frozenset(d for _p, _r, d in _iter_deletions(sp.sequence[1:]))
             for position, run, dseq in runs:
                 if made is not None:
                     made.append((position, run, dseq))
@@ -1524,12 +1624,17 @@ def build_search_space(
                     continue
                 di = len(del_rows)
                 del_rows.append((si, position, run, dseq))
-                twin = dseq.startswith("M") and dseq[1:] in clipped
                 for state in proteins[pi].states:
-                    group = del_groups.get((dseq, pn, pc_, state, twin))
+                    g = (dseq, pn, pc_, state)
+                    group = del_groups.get(g)
                     if group is None:
-                        group = del_groups[(dseq, pn, pc_, state, twin)] = []
-                        plan(dseq, pn, pc_, twin)
+                        group = del_groups[g] = []
+                        del_target[g] = not decoy_span
+                        add_route(g, True, not decoy_span)
+                        plan(g, True, not decoy_span)
+                    elif not decoy_span and not del_target[g]:
+                        del_target[g] = True
+                        add_route(g, True, True)
                     group.append(di)
             if made is not None:
                 runs_of[sp.sequence] = made
@@ -1537,6 +1642,13 @@ def build_search_space(
         counts["deletions"] = len(del_rows)
         counts["deletion_parents_too_short"] = too_short
         counts["deletion_sequences"] = len({d for si, _p, _r, d in del_rows if not proteins[span_rows[si][0]].is_decoy})
+        # Every route now known: each group's skip again, and the count.
+        planned = 0
+        for is_deletion, table in ((False, group_target), (True, del_target)):
+            for g, target in table.items():
+                twin = twin_of[(g, is_deletion)] = skips_met_loss(g, is_deletion, target)
+                planned += count_of(g, is_deletion, twin)
+        check_budget()
     counts["enumeration_groups"] = len(groups)
     if s.deletions is not None:
         counts["deletion_enumeration_groups"] = len(del_groups)
@@ -1566,15 +1678,16 @@ def build_search_space(
 
     edges: list[tuple[int, int]] = []  # (span index, peptide index)
     del_edges: list[tuple[int, int]] = []  # (deletion row, peptide index)
-    enumerated: dict[tuple[str, bool, bool, bool], list] = {}
-    for is_deletion, ((seq, pn, pc_, state, twin), span_ids) in itertools.chain(
+    enumerated: dict[tuple[str, bool, bool, bool, bool], list] = {}
+    for is_deletion, ((seq, pn, pc_, state), span_ids) in itertools.chain(
         ((False, g) for g in groups.items()),
         ((True, g) for g in del_groups.items()),
     ):
-        base = enumerated.get((seq, pn, pc_, twin))
+        twin = twin_of[((seq, pn, pc_, state), is_deletion)]
+        base = enumerated.get((seq, pn, pc_, is_deletion, twin))
         if base is None:
-            base = enumerated[(seq, pn, pc_, twin)] = enumerate_modforms(
-                seq, context=SiteContext(pn, pc_), return_origin=True, **(kw_twin if twin else kw)
+            base = enumerated[(seq, pn, pc_, is_deletion, twin)] = enumerate_modforms(
+                seq, context=SiteContext(pn, pc_), return_origin=True, **(kw_twin if twin else kw_of)[is_deletion]
             )
         for form, placed in base:
             if state:
@@ -1646,7 +1759,19 @@ def build_search_space(
         target_molecules = set(
             observable_keys([keys[k] for k in targets_k], [forms[k] for k in targets_k], vocab=vocab)
         )
-        molecules = observable_keys([keys[k] for k in candidates], [forms[k] for k in candidates], vocab=vocab)
+        # A target's Met-loss form is its sequence less the methionine: a
+        # deletion of that methionine is that molecule (a fixed Met-loss,
+        # which the build never skips; the sixth Claude review of §2).
+        lost_k = [(k, m) for k in targets_k.tolist() if (m := _met_loss_molecule(forms[k])) is not None]
+        if lost_k:
+            target_molecules |= set(observable_keys(
+                [canonical_peptide_key(format_proforma(m), vocab=vocab) for _k, m in lost_k],
+                [m for _k, m in lost_k], vocab=vocab,
+            ))  # fmt: skip
+        spelled = [_met_loss_molecule(forms[k]) or forms[k] for k in candidates.tolist()]
+        molecules = observable_keys(
+            [canonical_peptide_key(format_proforma(f), vocab=vocab) for f in spelled], spelled, vocab=vocab
+        )
         equal = [int(k) for k, m in zip(candidates, molecules, strict=True) if m in target_molecules]
         del target_molecules, molecules
     from_deletion = from_target_deletion & ~from_target

@@ -24,7 +24,7 @@ import bisect
 import functools
 import itertools
 import json
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from importlib import resources
 from operator import itemgetter
@@ -624,6 +624,12 @@ class _Conflict:
     keys: frozenset[str]
     fixed_in: bool
     only: frozenset[str] | None = None
+    #: Whether the count and the walk hold to it (:func:`_guarding`). A
+    #: fixed C-terminal loss that an N-terminal one may displace is applied
+    #: by the build alone, after the displacement; the count and the walk
+    #: hold to its inverse, which says when it stands (the sixth Claude
+    #: review of §2, science F2).
+    counted: bool = True
 
     def takes(self, key: str) -> bool:
         """Whether a modification ``key`` in a guarded slot is refused."""
@@ -682,6 +688,7 @@ def _plan_modforms(
     skip_unlicensed: bool,
     limit_groups: Sequence[tuple[str, Sequence[str], int]] | None = None,
     skip_placements: frozenset[tuple[str, str, str]] | None = None,
+    min_remaining: int = 1,
 ) -> _ModPlan:
     """Validate a modification spec against one peptide and lay out its
     slots. Shared by :func:`enumerate_modforms` and :func:`count_modforms`."""
@@ -689,6 +696,8 @@ def _plan_modforms(
         validate(peptide, AA)
     if max_variable < 0:
         raise ValueError(f"max_variable must be >= 0, got {max_variable}")
+    if min_remaining < 1:
+        raise ValueError(f"min_remaining must be >= 1, got {min_remaining}")
 
     fixed_spec = _normalize_mod_spec(fixed)
     var_spec = _normalize_mod_spec(variable)
@@ -727,9 +736,12 @@ def _plan_modforms(
             )
 
     def licensed(key: str, site: str, pos: int | str) -> bool:
-        # A residue loss needs a residue to be left: never on a one-residue
-        # peptide (the fifth Claude review of ladder-evidence §2, science F3).
-        if len(peptide) == 1 and pos in (N_TERM, C_TERM) and key in RESIDUE_LOSSES:
+        # A residue loss needs ``min_remaining`` residues to be left: never
+        # on a one-residue peptide (the fifth Claude review of
+        # ladder-evidence §2, science F3), nor where the molecule left is
+        # shorter than a search space's shortest peptide (the sixth,
+        # boundaries I2: [UNIMOD:765]-MK at min_length 2 is a lone K).
+        if len(peptide) - 1 < min_remaining and pos in (N_TERM, C_TERM) and key in RESIDUE_LOSSES:
             return False
         if skip_placements and pos in (N_TERM, C_TERM) and peptide:
             if (key, pos, peptide[0] if pos == N_TERM else peptide[-1]) in skip_placements:
@@ -803,28 +815,54 @@ def _plan_modforms(
     conflicts: list[_Conflict] = []
     if peptide:
         last = len(peptide) - 1
-        rules: list[tuple[_Slot, tuple[_Slot, ...], frozenset[str], frozenset[str] | None]] = [
+        rules: list[tuple[_Slot, tuple[_Slot, ...], frozenset[str], frozenset[str] | None]] = []
+        # Losses at both termini that would leave fewer than
+        # ``min_remaining`` residues (none, on a dipeptide; the fifth Claude
+        # review of ladder-evidence §2, science F3): the N-terminal one
+        # excludes the C-terminal one. First, so that the build drops a
+        # C-terminal loss the N-terminal one displaces before that loss
+        # takes its residue's modifications (the sixth, science F2:
+        # [UNIMOD:765]-MR without the fixed R[UNIMOD:267]).
+        displaces = len(peptide) - 2 < min_remaining
+        if displaces:
+            rules.append((_N_SLOT, (_C_SLOT,), RESIDUE_LOSSES, RESIDUE_LOSSES))
+        rules += [
             (_N_SLOT, ((_CHEM, 0),), SIDE_CHAIN_CYCLIZATIONS | RESIDUE_LOSSES, None),
             (_N_SLOT, ((_LABEL, 0),), RESIDUE_LOSSES, None),
             (_C_SLOT, ((_CHEM, last), (_LABEL, last)), RESIDUE_LOSSES, None),
         ]
-        if len(peptide) == 2:
-            # Losses at both termini of a dipeptide would leave no residue
-            # (the fifth Claude review of ladder-evidence §2, science F3):
-            # the N-terminal one excludes the C-terminal one.
-            rules.append((_N_SLOT, (_C_SLOT,), RESIDUE_LOSSES, RESIDUE_LOSSES))
+        n_fixed = fixed_slots.get(_N_SLOT, ("",))[0]
+        n_offered = [k for k, _ in candidates.get(_N_SLOT, ())]
         for term, guarded, keys, only in rules:
             fixed_in = fixed_slots.get(term, ("",))[0] in keys
             offered = [k for k, _ in candidates.get(term, ())]
             if not (fixed_in or any(k in keys for k in offered)):
                 continue
-            if fixed_in and all(k in keys for k in offered):
+            # A fixed C-terminal loss that an N-terminal loss (fixed, or
+            # offered) displaces: the residue it would take is kept in the
+            # forms that lose the N-terminal residue, with what is on it.
+            displaced = (
+                displaces and term == _C_SLOT and fixed_in and only is None
+                and (n_fixed in RESIDUE_LOSSES or any(k in RESIDUE_LOSSES for k in n_offered))
+            )  # fmt: skip
+            if fixed_in and all(k in keys for k in offered) and not displaced:
                 # Every form keeps such a modification, which takes the slots.
                 for slot in guarded:
                     if only is None:
                         candidates.pop(slot, None)
                     elif slot in candidates:
                         candidates[slot] = [(k, s) for k, s in candidates[slot] if k not in only]
+            if displaced and all(k in keys for k in offered):
+                # It stands unless the N-terminus holds a loss: the count and
+                # the walk hold to that inverse (its terminus the N-terminus,
+                # its keys what may stand there other than a loss), and the
+                # build to the C-terminal loss itself, after the displacement.
+                conflicts.append(_Conflict(term, guarded, keys, fixed_in, only, counted=False))
+                stays = frozenset(k for k in (n_fixed, *n_offered) if k and k not in RESIDUE_LOSSES)
+                if stays or n_fixed not in RESIDUE_LOSSES:
+                    conflicts.append(_Conflict(_N_SLOT, guarded, stays, n_fixed not in RESIDUE_LOSSES, None,
+                                               counted=True))  # fmt: skip
+                continue
             conflicts.append(_Conflict(term, guarded, keys, fixed_in, only))
     candidates = {slot: c for slot, c in candidates.items() if c}
     groups = {
@@ -851,7 +889,7 @@ def _guarding(plan: _ModPlan) -> tuple[list[_Conflict], dict[_Slot, list[int]], 
     """A plan's conflicts that guard a slot it may fill (those whose
     guarded slots are all empty constrain nothing), and per slot the
     indices of those it is the terminus or a guarded slot of."""
-    live = [c for c in plan.conflicts if any(g in plan.candidates for g in c.guarded)]
+    live = [c for c in plan.conflicts if c.counted and any(g in plan.candidates for g in c.guarded)]
     term_of: dict[_Slot, list[int]] = {}
     guard_of: dict[_Slot, list[int]] = {}
     for i, c in enumerate(live):
@@ -1009,6 +1047,7 @@ def count_modforms(
     skip_unlicensed: bool = False,
     limit_groups: Sequence[tuple[str, Sequence[str], int]] | None = None,
     skip_placements: frozenset[tuple[str, str, str]] | None = None,
+    min_remaining: int = 1,
 ) -> int:
     """How many forms :func:`enumerate_modforms` would return with these
     arguments, without building them (so a budget can be checked first).
@@ -1028,6 +1067,7 @@ def count_modforms(
             skip_unlicensed=skip_unlicensed,
             limit_groups=limit_groups,
             skip_placements=skip_placements,
+            min_remaining=min_remaining,
         )
     )
 
@@ -1049,6 +1089,7 @@ def enumerate_modforms(
     return_origin: bool = False,
     limit_groups: Sequence[tuple[str, Sequence[str], int]] | None = None,
     skip_placements: frozenset[tuple[str, str, str]] | None = None,
+    min_remaining: int = 1,
 ) -> list[Peptidoform] | list[tuple[Peptidoform, tuple[PlacedMod, ...]]]:
     """Enumerate the modified forms of one peptide.
 
@@ -1088,7 +1129,10 @@ def enumerate_modforms(
     molecule (UNIMOD:1971 at a C-terminus beside aspartate). A residue loss
     (:data:`RESIDUE_LOSSES`) at a terminus takes its residue's
     modifications, chemical and isotopic, as a cyclization takes residue
-    0's chemical one.
+    0's chemical one; it is placed only where ``min_remaining`` residues
+    are left (both losses of a form included: where they would leave fewer,
+    the N-terminal one excludes the C-terminal one, and a fixed C-terminal
+    one stands only in the forms that keep the N-terminal residue).
 
     Returns forms ordered by increasing variable-mod count, the
     fixed-only form first. Mod keys are validated against ``vocab``, and
@@ -1125,6 +1169,7 @@ def enumerate_modforms(
         skip_unlicensed=skip_unlicensed,
         limit_groups=limit_groups,
         skip_placements=skip_placements,
+        min_remaining=min_remaining,
     )
     if max_forms is not None:
         total = _count_planned(plan)
@@ -1665,8 +1710,9 @@ def removed_residues(peptidoform: Peptidoform, vocab: ModVocab = UNIMOD) -> dict
     """The residues a residue loss (:data:`RESIDUE_LOSSES`) removes, each
     with the loss that removes it: the loss at the residue's terminus
     (written there, or a fixed declaration that lands there,
-    :func:`fixed_mod_on_terminal`) or written on the residue itself. A
-    group's loss is not counted. Until the fifth Claude review of §2 a
+    :func:`fixed_mod_on_terminal`) or on the residue itself (written there,
+    or a fixed declaration of a residue that lands there,
+    :func:`fixed_mod_residue_indices`). A group's loss is not counted. Until the fifth Claude review of §2 a
     fixed declaration was not, and ``<[UNIMOD:765]@N-term>M[Oxidation]…``
     had a mass 15.995 Da above the molecule with the methionine gone
     (boundaries F2)."""
@@ -1683,13 +1729,42 @@ def removed_residues(peptidoform: Peptidoform, vocab: ModVocab = UNIMOD) -> dict
         if not _is_residue_loss(modref, vocab):
             continue
         for loc in locations:
-            if loc in ("N-term", "C-term") and fixed_mod_on_terminal(loc, peptidoform):
-                removed.setdefault(0 if loc == "N-term" else last, modref)
+            if loc in ("N-term", "C-term"):
+                if fixed_mod_on_terminal(loc, peptidoform):
+                    removed.setdefault(0 if loc == "N-term" else last, modref)
+            else:
+                # A fixed declaration on a residue (``<[UNIMOD:765]@M>``)
+                # removes each residue it lands on, as one written there
+                # does (the sixth Claude review of §2, boundaries F2: until
+                # then ``<[UNIMOD:765]@M>M`` was water, accepted).
+                for i in fixed_mod_residue_indices(sequence, loc, peptidoform):
+                    removed.setdefault(i, modref)
     for i, tms in peptidoform.residue_mods.items():
         for tm in tms:
             if tm.mod is not None and tm.group_id is None and _is_residue_loss(tm.mod, vocab):
                 removed.setdefault(i, tm.mod)
     return removed
+
+
+def dead_bonds(length: int, removed: Iterable[int]) -> tuple[int, ...]:
+    """The bonds of a chain of ``length`` residues that give no fragment when
+    the residues ``removed`` (:func:`removed_residues`) are gone: bond ``j``
+    (between residues ``j`` and ``j + 1``, the 0-based index the ladders
+    use) gives one only if residue ``j`` remains, so that its N-terminal
+    fragment holds a residue its neighbour's does not, and a residue after
+    it remains, so that its C-terminal fragment holds one. Until the sixth
+    Claude review of §2 only the terminal bonds beside a terminal loss were
+    dead, and ``PEPM[UNIMOD:765]TIDEK`` gave b3 and b4 at one m/z (science
+    F5)."""
+    gone = set(removed)
+    if not gone:
+        return ()
+    out = []
+    last_kept = max((i for i in range(length) if i not in gone), default=-1)
+    for j in range(length - 1):
+        if j in gone or last_kept <= j:
+            out.append(j)
+    return tuple(out)
 
 
 def _refuse_on_removed_residue(
@@ -1709,6 +1784,8 @@ def _refuse_on_removed_residue(
     for i, by in sorted(removed.items()):
         others = [m for m in on_residue.get(i, ()) if not _is_residue_loss(m, vocab)]
         for modref, locations in peptidoform.fixed_mods:
+            if _is_residue_loss(modref, vocab):
+                continue  # a second loss there is the atom check's
             if any(loc not in ("N-term", "C-term") and i in fixed_mod_residue_indices(sequence, loc, peptidoform)
                    for loc in locations):  # fmt: skip
                 others.append(modref)
@@ -1774,14 +1851,6 @@ def taken_atoms(modref: ModRef, vocab: ModVocab = UNIMOD) -> np.ndarray | None:
     return out if out.any() else None
 
 
-#: ``Label:`` combinations whose heavy atoms are the chemistry's own, not
-#: the residue's: UNIMOD:923, ``Label:13C(4)15N(2)+GG``, whose label is
-#: exactly the diglycine's four carbons and two nitrogens (no SILAC lysine
-#: is 13C(4)15N(2)), so heavy ubiquitin's remnant on a light lysine. Read as
-#: before, the residue making none heavy (for the PI to confirm; the fifth
-#: Claude review of §2, science F2).
-_HEAVY_CHEMISTRY = frozenset({"UNIMOD:923"})
-
 _LABEL_PART = regex.compile(r"(\d+)([A-Z][a-z]?)\((\d+)\)")
 
 
@@ -1803,14 +1872,18 @@ def _label_part(mod) -> dict[str, int] | None:
     of ``Label:13C(6)+Acetyl``: SILAC lysine K6, then acetylated): the
     chemistry's atoms are light, or carry isotopes of their own
     (``+Methyl:2H(3)13C(1)``, ``+TMT6plex``). None where it has no such
-    title, or its heavy atoms are the chemistry's (:data:`_HEAVY_CHEMISTRY`).
+    title. UNIMOD:923 (``Label:13C(4)15N(2)+GG``), classified by UNIMOD an
+    isotopic label, is read so too: four carbons and two nitrogens of its
+    lysine made heavy. From the fifth Claude review of §2 to the sixth it
+    was read as heavy diglycine on a light lysine in the masses and ladders
+    while the search space counted it a label, so neither its warnings nor
+    its atoms agreed with its record (boundaries F4; for the PI to
+    confirm).
     Until the fifth Claude review of §2 the heavy atoms its skeleton did
     not add were taken as the residue's (four carbons for
     ``Label:13C(6)+Acetyl``, whose acetyl adds two), so its two spellings
     (``K[UNIMOD:835]``, ``K[Label:13C(6)][Acetyl]``) differed in mass beside
     a removal, and two of it fitted one lysine (science F2)."""
-    if mod.id in _HEAVY_CHEMISTRY:
-        return None
     for alias in mod.aliases:
         if alias.startswith("Label:") and "+" in alias:
             found = _label_part_of(mod.id, alias)
@@ -2190,15 +2263,32 @@ def _chain_taken(modref: ModRef, counts: np.ndarray, removed: np.ndarray | None,
     ):
         return removed
     try:
-        residue = RESIDUE_LOSS_RESIDUE.get(vocab.get(_modref_lookup_key(modref)).id)
+        mod_id = vocab.get(_modref_lookup_key(modref)).id
     except KeyError:
         return removed
+    residue = RESIDUE_LOSS_RESIDUE.get(mod_id)
     if residue is None:
         return removed
     residue_comp, _ = _residue_matrix()
-    whole = residue_comp[_RESIDUE_INDEX[ord(residue)]].astype(np.int64)
+    whole = residue_comp[_RESIDUE_INDEX[ord(residue)]].astype(np.int64) - _loss_keeps(mod_id)
     off = -whole + np.minimum(counts.astype(np.int64) + whole, 0)
     return off if off.any() else None
+
+
+#: Atoms of its residue a residue loss leaves on the chain: UNIMOD:822's
+#: glycine leaves its nitrogen, the amide's (``-NH-CH2-CO-OH`` becomes
+#: ``-NH2``). Until the sixth Claude review of §2 the glycine was taken
+#: whole and a light nitrogen added back, so ``<15N>PEPTIDEG-[822]`` was
+#: 0.997 Da light (805.355 against 806.352; science F1).
+_LOSS_KEEPS: Mapping[str, Mapping[str, int]] = {"UNIMOD:822": {"N": 1}}
+
+
+@functools.cache
+def _loss_keeps(mod_id: str) -> np.ndarray:
+    out = np.zeros(len(ELEMENTS), dtype=np.int64)
+    for symbol, count in _LOSS_KEEPS.get(mod_id, {}).items():
+        out[ELEMENTS.index(symbol)] = count
+    return out
 
 
 #: The label paths warned about in this process (:func:`warn_experimental`).

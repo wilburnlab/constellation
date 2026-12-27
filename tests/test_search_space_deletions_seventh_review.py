@@ -605,10 +605,10 @@ def test_label_paths_warn_once_as_experimental(tmp_path, monkeypatch):
 @pytest.mark.parametrize(
     ("rules", "labels", "revised"),
     [
-        # A residue loss alone changes no byte: revised until the fifth
-        # Claude review of §2 narrowed the revision to rules that meet
-        # (boundaries F3); with a rule on the lysine it removes, it is.
-        (("UNIMOD:313@Protein C-term",), (), False),
+        # A residue loss alone changed no byte at the fifth Claude review
+        # of §2, which narrowed the revision to rules that meet (boundaries
+        # F3); the sixth changes every residue loss's (min_length).
+        (("UNIMOD:313@Protein C-term",), (), True),
         (("UNIMOD:313@Protein C-term", "UNIMOD:1@K"), (), True),
         (("UNIMOD:765", "UNIMOD:35@M"), (), True),
         (("UNIMOD:1419@N-term",), (("p.fa", ("15N",)),), True),
