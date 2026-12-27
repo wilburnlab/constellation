@@ -110,12 +110,6 @@ RUN_KEY = b"x.massspec.sweep.run"
 #: The m/z curve a ledger's acquired ranges are on (``Ledger.mz_axis_digest``).
 AXIS_DIGEST_KEY = b"x.massspec.sweep.ledger_mz_axis_digest"
 
-#: The steepest a curve's shift may rise between knots, in Th per Th, for
-#: its correction to keep the order of m/z values (``Ledger.on_axis``): a
-#: measured curve moves by hundredths of a Th over tens of Th.
-_STEEPEST_SHIFT = 0.5
-
-
 @dataclass(frozen=True)
 class Ledger:
     """The scans the sweep read, in stored order, those without points included."""
@@ -464,25 +458,17 @@ class Ledger:
         must keep the order of m/z values (its shift rising by less than
         half a Th per Th), so a corrected point lies inside a corrected range
         exactly where its stored m/z lies inside the stored one, up to a
-        tie within one floating step of a bound; and the point and the bound
+        tie within one floating step of a bound (``MzAxis`` holds every curve
+        to that, ``mz_axis.STEEPEST_SHIFT``); and the point and the bound
         go through the same arithmetic, so a point on a bound stays on it.
         The ranges recorded are those of the ledger given, never corrected
         twice."""
         if self.mz_axis_digest is not None:
             raise ValueError("this ledger's acquired ranges are already on an m/z axis")
         levels = [int(lv) for lv in np.unique(self.level) if axis.is_determined(int(lv))]
-        for lv in levels:
-            xs, ys = axis.knots(lv)
-            xs, ys = np.asarray(xs, np.float64), np.asarray(ys, np.float64)
-            # Every knot is a finite m/z and shift (``MzAxis`` refuses another
-            # where it is made; Codex's fourth review of §1.5 found one of NaN
-            # read as acquiring everything and counting nothing).
-            if xs.size > 1:
-                with np.errstate(divide="ignore", invalid="ignore"):
-                    slope = np.diff(ys) / np.diff(xs)
-                if not (np.all(np.diff(xs) > 0) and np.all(np.isfinite(slope)) and np.all(slope < _STEEPEST_SHIFT)):
-                    raise ValueError(f"m/z axis {axis.key!r}: its MS{lv} curve does not keep the order of m/z values "
-                                     f"(knots out of order, or a shift rising by {_STEEPEST_SHIFT} Th per Th or more)")  # fmt: skip
+        # Every knot finite, in order, and the shift's slope bounded: ``MzAxis``
+        # refuses another curve where it is made (the Claude review of §1.5,
+        # its second pass, moved the order and slope rule there from here).
         # In float64 whatever they were given in: a float32 bound kept its
         # dtype, and corrected in it lay below the corrected point it was
         # recorded at (an integer one lost its fraction, 464 for 464.997;

@@ -516,12 +516,12 @@ def _scan_metadata(bundle: Path, window: tuple[int, int] | None = None, *, sourc
 RUN_IDENTITY_FILE = ".run_identity.json"
 
 
-def run_identity(bundle: Path, *, digests: list | None = None) -> str:
+def run_identity(bundle: Path, *, read=None) -> str:
     """The run a bundle's scans are of (``Ledger.source``): an xxh3-128
-    digest over the content digests (``precursor_major.file_digests``, every
+    digest over the content digests (``precursor_major.read_bundle``, every
     byte) of its peak parts and scan metadata, so two bundles are one run
     only when their points and scans are. Read afresh at every call (or
-    from ``digests``, the bundle's files read already by the caller): a
+    from ``read``, the bundle's files read already by the caller): a
     sweep asks once, in its parent, hands its workers the identity, and
     reads the files again before it returns (:func:`verify_run`), as window
     totals do before they are kept. On RF30 (4.5 GB of peaks) a read is 4
@@ -542,18 +542,19 @@ def run_identity(bundle: Path, *, digests: list | None = None) -> str:
     trusted to."""
     import xxhash
 
-    from constellation.massspec.precursor_major import bundle_files, check_digests, file_digests
+    from constellation.massspec.precursor_major import bundle_files, check_digests, read_bundle
 
     bundle = Path(bundle)
-    if digests is None:
-        digests = file_digests(bundle)
-    check_digests(bundle, digests)
+    if read is None:
+        read = read_bundle(bundle)
+    # Given, it must be current, and read_bundle's (its stat sealed with it).
+    check_digests(bundle, read)
     names = [f.relative_to(bundle).as_posix() for f in bundle_files(bundle)]
-    described = json.dumps({"files": [[name, d] for name, (_, d) in zip(names, digests, strict=True)]})
+    described = json.dumps({"files": [[name, d] for name, (_, d) in zip(names, read.digests, strict=True)]})
     return xxhash.xxh3_128_hexdigest(described.encode())
 
 
-def verify_run(bundle: Path, identity: str, what: str, *, stamp: tuple | None = None) -> None:
+def verify_run(bundle: Path, identity: str, what: str, *, read=None) -> None:
     """Refuse a bundle whose files are no longer the run ``identity`` was
     read from: what was made from them (``what``) mixes two states of it.
     Codex's fourth review of §1.5 replaced the peak parts after a sweep's
@@ -561,14 +562,14 @@ def verify_run(bundle: Path, identity: str, what: str, *, stamp: tuple | None = 
     window totals had been hashed and before they were summed: each result
     named one run and held another's points (22 over 21), and the totals
     were kept under the first run's key, where a later sweep of it found
-    them. ``stamp`` (``precursor_major.read_bundle``'s, taken when the
-    identity was read) must also be unchanged: a rewrite through new files
+    them. ``read`` (``precursor_major.read_bundle``'s, taken when the
+    identity was read): the files' stat it holds must also be unchanged: a rewrite through new files
     that ends in the same bytes (``convert --force`` replaces each part)
     can have been read half-way by a worker and still give the same
     digests (the Claude review of §1.5)."""
     from constellation.massspec.precursor_major import stat_stamp
 
-    if stamp is not None and stat_stamp(bundle) != stamp:
+    if read is not None and stat_stamp(bundle) != read.stamp:
         raise ValueError(f"{bundle}: its peak parts or scan metadata changed during {what} (their files were "
                          f"replaced or their times changed), so it may hold points of two states of the run: run it "
                          f"again on a bundle no one is writing")  # fmt: skip
@@ -1394,15 +1395,23 @@ def sweep(
     # run when it was found current, and a layout rebuilt under the sweep
     # changes its files (the Claude review of §1.5: the peaks, which it does
     # not read, were read again, and the layout it read was not checked).
-    digests, stamp, read = None, None, None
+    bundle_read, read = None, None
     if not isinstance(source, pa.Table) and (layout == "precursor_major" or any(map(joins_by_run, reducers))):
         from constellation.massspec.precursor_major import layout_stamp, read_bundle
 
-        digests, stamp = read_bundle(Path(source))
+        bundle_read = read_bundle(Path(source))
         if layout == "precursor_major":
             read = layout_stamp(Path(source))
-    joined = digests is not None and any(map(joins_by_run, reducers))
-    settings = replace(settings, _run=run_identity(Path(source), digests=digests) if joined else None)
+            # The scan metadata the layout's stat holds is the one digested:
+            # its stat when digested (the last of ``stamp``) and now (the
+            # first of ``read``) agree (the Claude review of §1.5, its second
+            # pass: a scan metadata replaced between the two was read by the
+            # workers under the first's identity).
+            if read[0] != bundle_read.stamp[-1]:
+                raise ValueError(f"{source}: its scan metadata changed as the sweep began: run it again on a "
+                                 f"bundle no one is writing")  # fmt: skip
+    joined = bundle_read is not None and any(map(joins_by_run, reducers))
+    settings = replace(settings, _run=run_identity(Path(source), read=bundle_read) if joined else None)
     # A labelled plan takes experimental paths (PI, 2026-12-26: no labelled
     # test data): warned once a sweep, here, and named in every output's
     # metadata; its parts and workers do not warn again.
@@ -1412,7 +1421,7 @@ def sweep(
             from constellation.massspec.sweep.precursor_major import sweep_precursor_major
 
             result = sweep_precursor_major(source, plan, settings, reducers, workers, work_dir, progress, window,
-                                           spill_dir=spill_dir, digests=digests)  # fmt: skip
+                                           spill_dir=spill_dir, read=bundle_read)  # fmt: skip
         else:
             result = _sweep(source, plan, settings, reducers, workers, work_dir, progress, window,
                             spill_dir=spill_dir)  # fmt: skip
@@ -1424,17 +1433,25 @@ def sweep(
         # (Codex's fourth review of §1.5: points replaced after the parent
         # read them gave a result naming one run and holding another's),
         # and their files the ones read (a rewrite ending in the same bytes).
-        # Precursor-major: the files it read unchanged (above).
+        # Precursor-major: the files it read unchanged (above), and where a
+        # reducer joins by run, the scan metadata it read (the run's scans,
+        # under the identity) read again by its bytes, which a write through
+        # a memory mapping changes and its stat does not (the Claude review
+        # of §1.5, its second pass); the peaks it does not read.
         try:
             if read is not None:
-                from constellation.massspec.precursor_major import layout_stamp
+                from constellation.massspec.precursor_major import content_digest, layout_stamp
 
                 if layout_stamp(Path(source)) != read:
                     raise ValueError(f"{source}: its precursor-major layout or scan metadata changed during the "
                                      f"sweep, so it may hold points of two states of the run: run it again on a "
                                      f"bundle no one is writing")  # fmt: skip
+                if settings._run is not None and content_digest(Path(source) / "scan_metadata.parquet") != \
+                        bundle_read.digests[-1][1]:  # fmt: skip
+                    raise ValueError(f"{source}: its scan metadata changed during the sweep, so the scans read "
+                                     f"are not the run named: run it again on a bundle no one is writing")  # fmt: skip
             else:
-                verify_run(Path(source), settings._run, "the sweep", stamp=stamp)
+                verify_run(Path(source), settings._run, "the sweep", read=bundle_read)
         except BaseException:
             if result.work is not None:
                 shutil.rmtree(result.work, ignore_errors=True)

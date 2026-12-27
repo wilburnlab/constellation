@@ -75,7 +75,7 @@ _CACHE: dict[str, Any] = {}
 _STATS: dict[str, int] = {}
 
 
-def _refuse(source, plan: QueryPlan, settings, digests=None) -> PrecursorMajor:
+def _refuse(source, plan: QueryPlan, settings, read=None) -> PrecursorMajor:
     if isinstance(source, pa.Table):
         raise ValueError("a table of points has no precursor-major layout: give a bundle, or sweep scan-major")
     if settings.claims:
@@ -102,7 +102,7 @@ def _refuse(source, plan: QueryPlan, settings, digests=None) -> PrecursorMajor:
             "unit's MS1 points within its channels' tolerance: sweep with layout='scan_major' for them at MS1"
         )
     bundle = Path(source)
-    layout = find_precursor_major(bundle, digests=digests)
+    layout = find_precursor_major(bundle, read=read)
     if layout is None:
         raise ValueError(
             f"{bundle} has no current precursor-major layout: write it with `constellation massspec "
@@ -660,10 +660,10 @@ def _unit_task(work: str, index: int, unit: QueryPlan, blocks: list, ledger: Led
 
 
 def sweep_precursor_major(source, plan: QueryPlan, settings, reducers: Sequence, workers: int,
-                          work_dir, progress, window, *, spill_dir=None, digests=None):  # fmt: skip
-    """The sweep, read precursor-major (module docstring). ``digests``: the
+                          work_dir, progress, window, *, spill_dir=None, read=None):  # fmt: skip
+    """The sweep, read precursor-major (module docstring). ``read``: the
     bundle's files as the parent read them for the run's identity, so the
-    layout's key is made from the same read (``file_digests``)."""
+    layout's key is made from the same read (``precursor_major.read_bundle``)."""
     # Held to its queries' chemistry here too, as ``sweep`` holds it: this
     # function is exported, and took a plan whose fragment m/z ``replace``
     # had moved (the fourth Claude review of §1.3, L-3).
@@ -675,7 +675,7 @@ def sweep_precursor_major(source, plan: QueryPlan, settings, reducers: Sequence,
     experimental, warned = begin_experimental(plan, any(lv in plan.levels for lv in (settings.shadows or {})))
     try:
         result = _sweep_precursor_major(source, plan, settings, reducers, workers, work_dir, progress, window,
-                                        spill_dir=spill_dir, digests=digests)  # fmt: skip
+                                        spill_dir=spill_dir, read=read)  # fmt: skip
     finally:
         if warned is not None:
             _EXPERIMENTAL_WARNED.reset(warned)
@@ -688,7 +688,7 @@ def sweep_precursor_major(source, plan: QueryPlan, settings, reducers: Sequence,
 
 
 def _sweep_precursor_major(source, plan: QueryPlan, settings, reducers: Sequence, workers: int,
-                           work_dir, progress, window, *, spill_dir=None, digests=None):  # fmt: skip
+                           work_dir, progress, window, *, spill_dir=None, read=None):  # fmt: skip
     """:func:`sweep_precursor_major` once its warning is given."""
     from constellation.massspec.bundle import read_bundle_manifest
     from constellation.massspec.sweep.engine import (
@@ -701,7 +701,7 @@ def _sweep_precursor_major(source, plan: QueryPlan, settings, reducers: Sequence
         own_dir,
     )
 
-    layout = _refuse(source, plan, settings, digests)
+    layout = _refuse(source, plan, settings, read)
     bundle = Path(source)
     read_bundle_manifest(bundle)
     axis = _load_axis(bundle, settings)
