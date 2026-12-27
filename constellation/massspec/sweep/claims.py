@@ -130,6 +130,9 @@ def claims_table(claims: Claims, plan, ledger, acquisition_id: int) -> pa.Table:
     if n == 0:
         return SWEEP_POINT_CLAIM_TABLE.empty_table()
     iso = c.level == 1
+    # A fragment's isotope is named where the plan makes fragment isotope
+    # channels, and null otherwise, as before them.
+    named = iso | (plan.settings.fragment_isotopes > 1)
     theo = np.empty(n)
     charge = np.empty(n, np.int8)
     isotope = np.zeros(n, np.int8)
@@ -144,9 +147,8 @@ def claims_table(claims: Claims, plan, ledger, acquisition_id: int) -> pa.Table:
         g = channels.offsets[c.query[at]] + c.channel[at]
         theo[at] = channels.mz[g]
         charge[at] = channels.precursor_charge[g]
-        if kind_iso:
-            isotope[at] = channels.isotope[g]
-        else:
+        isotope[at] = channels.isotope[g]
+        if not kind_iso:
             ion_type[at] = channels.ion_type[g]
             position[at] = channels.position[g]
             frag_charge[at] = channels.fragment_charge[g]
@@ -169,7 +171,7 @@ def claims_table(claims: Claims, plan, ledger, acquisition_id: int) -> pa.Table:
             "query": pa.array(np.asarray(plan.global_query(c.query)).astype(np.int32)),
             "modified_sequence": plan.targets.column("modified_sequence").take(query),
             "precursor_charge": pa.array(charge),
-            "isotope": pa.array(isotope, mask=~iso),
+            "isotope": pa.array(isotope, mask=~named),
             "ion_type": pa.array(ion_type, mask=iso),
             "position": pa.array(position, mask=iso),
             "fragment_charge": pa.array(frag_charge, mask=iso),

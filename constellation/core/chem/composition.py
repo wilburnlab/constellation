@@ -39,8 +39,12 @@ from constellation.core.chem.elements import ELEMENT_SYMBOLS, ELEMENTS
 # Formula parsing
 # ──────────────────────────────────────────────────────────────────────
 
-_TOKEN_RE = re.compile(r"([A-Z][a-z]?)(\d*)")
+# A count may be negative (ProForma 2.0 §4.2.5: ``Formula:HN-1O2``); until
+# Codex's review of ladder-evidence §1.3 the sign was not read, so H-2 added
+# one hydrogen and ``A[Formula:H-2]K`` had six on b1 where three are left.
+_TOKEN_RE = re.compile(r"([A-Z][a-z]?)(-?\d*)")
 _GROUP_RE = re.compile(r"\(([^()]+)\)(\d*)")
+_FORMULA_RE = re.compile(r"(?:[A-Z][a-z]?(?:-?\d+)?)*")
 
 
 def _expand_parens(formula: str) -> str:
@@ -56,6 +60,13 @@ def _expand_parens(formula: str) -> str:
             return formula
         inner = m.group(1)
         mult = int(m.group(2)) if m.group(2) else 1
+        # The whole group read as a formula of its own before it is
+        # expanded: until Codex's re-review of ladder-evidence §1.3 only its
+        # tokens were, so ``(H-)2`` became H2, ``([13C2])2H4`` C4H4 and
+        # ``(C!H)2`` C2H2.
+        if _FORMULA_RE.fullmatch(inner) is None:
+            raise ValueError(f"cannot parse formula group {m.group(0)!r}: element symbols with optional (signed) "
+                             "counts are read; isotopes in brackets and other characters are not")  # fmt: skip
         # Multiply each element count inside the group.
         expanded_parts = []
         for sym, count in _TOKEN_RE.findall(inner):
@@ -70,10 +81,13 @@ def parse_formula(formula: str) -> dict[str, int]:
     """Parse a chemical formula into `{symbol: count}`.
 
     Supports element symbols (uppercase + optional lowercase), integer
-    multipliers, and single- or multi-level parenthesized groups.
-    Empty string and whitespace are tolerated. Unknown element symbols
-    are passed through — call sites that care should validate against
-    `ELEMENTS`.
+    multipliers, negative ones among them (``H-2``, as ProForma's
+    ``Formula:`` writes a loss), and single- or multi-level parenthesized
+    groups. Empty string and whitespace are tolerated. Unknown element
+    symbols are passed through — call sites that care should validate
+    against `ELEMENTS`. Anything else (an isotope in brackets, ``[13C2]``,
+    a sign without a number) raises ``ValueError`` rather than being
+    skipped, as it was until Codex's review of ladder-evidence §1.3.
 
     Examples:
         parse_formula("H2O")        → {"H": 2, "O": 1}
@@ -81,9 +95,13 @@ def parse_formula(formula: str) -> dict[str, int]:
         parse_formula("Ca(OH)2")    → {"Ca": 1, "O": 2, "H": 2}
         parse_formula("Fe(CN)6")    → {"Fe": 1, "C": 6, "N": 6}
     """
+    given = formula
     formula = formula.replace(" ", "")
     if "(" in formula:
         formula = _expand_parens(formula)
+    if _FORMULA_RE.fullmatch(formula) is None:
+        raise ValueError(f"cannot parse formula {given!r}: element symbols with optional (signed) counts and "
+                         "parenthesized groups are read; isotopes in brackets are not")  # fmt: skip
     counts: dict[str, int] = {}
     for sym, count in _TOKEN_RE.findall(formula):
         if not sym:

@@ -408,7 +408,10 @@ def _trace_table(plan, s, scan_order, parts, acquisition_id) -> pa.Table:
         cols["channel"].append(ch)
         cols["point"].append(point)
         cols["charge"].append(channels.precursor_charge[g])
-        cols["isotope"].append(np.ma.masked_array(channels.isotope[g], mask=np.full(n, frag)))
+        # A fragment's isotope where the plan makes fragment isotope channels;
+        # null otherwise, as before them.
+        named = not frag or plan.settings.fragment_isotopes > 1
+        cols["isotope"].append(np.ma.masked_array(channels.isotope[g], mask=np.full(n, not named)))
         for name, values in (("ion_type", channels.ion_type), ("position", channels.position),
                              ("fragment_charge", channels.fragment_charge)):  # fmt: skip
             cols[name].append(np.ma.masked_array(values[g], mask=np.full(n, not frag)))

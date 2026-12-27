@@ -40,6 +40,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from importlib import resources
@@ -114,6 +115,20 @@ class MzAxisSettings:
     isolation_margin_th: float = 1.0
 
 
+#: A curve's shift may rise by less than this many Th per Th: the corrected
+#: m/z then keeps the order of the stored (the correction's slope stays
+#: above 0.5), as every use of it assumes. A measured curve moves by
+#: hundredths of a Th over tens of Th.
+STEEPEST_SHIFT = 0.5
+
+
+def _is_number(t: pa.DataType) -> bool:
+    # Not float16: numpy's linear algebra refuses it, so a curve of it loaded
+    # and applied but broke ``summarize`` (the Claude review of §1.5, its
+    # seventh pass).
+    return pa.types.is_float32(t) or pa.types.is_float64(t) or pa.types.is_integer(t)
+
+
 @dataclass(frozen=True)
 class MzAxis:
     """A measured curve, per MS level."""
@@ -123,6 +138,40 @@ class MzAxis:
     parameters: dict[str, Any]
 
     def __post_init__(self) -> None:
+        # A curve of the shape the module writes, or a ValueError, so that
+        # whoever takes an unreadable curve as none catches one kind of
+        # error (the Claude review of §1.5, its fifth pass: parameters not a
+        # mapping, or a column missing, gave AttributeError and KeyError and
+        # broke ``window_totals`` on a bundle storing such a file).
+        if not isinstance(self.parameters, Mapping):
+            raise ValueError(f"m/z axis {self.key!r}: its parameters are not a mapping")
+        missing = [n for n in ("level", "mz", "shift_th") if n not in self.table.column_names]
+        if missing:
+            raise ValueError(f"m/z axis {self.key!r}: no {', '.join(missing)} column")
+        # One of each: a duplicated column gave a KeyError from
+        # ``table.column`` (the Claude review of §1.5, its seventh pass).
+        twice = [n for n in ("level", "mz", "shift_th", "coherence") if self.table.column_names.count(n) > 1]
+        if twice:
+            raise ValueError(f"m/z axis {self.key!r}: more than one {', '.join(twice)} column")
+        # Each column of its kind and without nulls, and the levels left
+        # undetermined a list of integers (the Claude review of §1.5, its
+        # sixth pass: a string level matched no level, so the curve applied
+        # nothing without a word; a null level, a string m/z or
+        # ``ambiguous_levels`` of 1 or ["x"] gave a TypeError where a
+        # malformed curve is to be a ValueError, taken as none).
+        types = {"level": pa.types.is_integer, "mz": _is_number, "shift_th": _is_number}
+        for name, ok in types.items():
+            column = self.table.column(name)
+            if not ok(column.type):
+                raise ValueError(f"m/z axis {self.key!r}: its {name} column is {column.type}, not a number"
+                                 + (" of integer type" if name == "level" else ""))  # fmt: skip
+            if column.null_count:
+                raise ValueError(f"m/z axis {self.key!r}: a knot of null {name}")
+        ambiguous = self.parameters.get("ambiguous_levels", ())
+        if not isinstance(ambiguous, (list, tuple)) or not all(
+            isinstance(v, (int, np.integer)) and not isinstance(v, (bool, np.bool_)) for v in ambiguous
+        ):
+            raise ValueError(f"m/z axis {self.key!r}: its ambiguous_levels are {ambiguous!r}, not a list of levels")
         # Every knot a finite m/z and shift, checked where a curve is made,
         # read or saved: a knot of NaN shift made every corrected m/z NaN,
         # refused by the sweep (``Ledger.on_axis``) but read as NaN spectra
@@ -131,6 +180,28 @@ class MzAxis:
             values = np.asarray(self.table.column(name).to_numpy(zero_copy_only=False), np.float64)
             if not np.isfinite(values).all():
                 raise ValueError(f"m/z axis {self.key!r}: a knot of non-finite {name}")
+        # And every level's knots in increasing m/z, the shift rising by less
+        # than STEEPEST_SHIFT Th per Th, so the correction keeps the order of
+        # m/z values (``np.interp`` gives undefined values for knots out of
+        # order, and a repeated knot emptied an XIC): checked here, where a
+        # curve is made, read or saved, and not by the sweep alone
+        # (``Ledger.on_axis`` until the Claude review of §1.5, its second
+        # pass; ``scans.spectrum`` and ``scans.xic`` applied such curves).
+        level = np.asarray(self.table.column("level").to_numpy(zero_copy_only=False))
+        mz = np.asarray(self.table.column("mz").to_numpy(zero_copy_only=False), np.float64)
+        shift = np.asarray(self.table.column("shift_th").to_numpy(zero_copy_only=False), np.float64)
+        for lv in np.unique(level):
+            at = np.flatnonzero(level == lv)
+            xs, ys = mz[at], shift[at]
+            if xs.size < 2:
+                continue
+            dx = np.diff(xs)
+            with np.errstate(divide="ignore", invalid="ignore"):
+                slope = np.diff(ys) / dx
+            if not (np.all(dx > 0) and np.all(np.isfinite(slope)) and np.all(slope < STEEPEST_SHIFT)):
+                raise ValueError(f"m/z axis {self.key!r}: its MS{int(lv)} curve does not keep the order of m/z values "
+                                 f"(knots out of order or repeated, or a shift rising by {STEEPEST_SHIFT} Th per Th "
+                                 f"or more)")  # fmt: skip
 
     def knots(self, level: int) -> tuple[np.ndarray, np.ndarray]:
         at = np.flatnonzero(self.table.column("level").to_numpy() == level)
@@ -462,7 +533,10 @@ def load_mz_axis(bundle_dir: Path | str, key: str = LATEST) -> MzAxis | None:
     if not path.is_file():
         raise ValueError(f"{Path(bundle_dir).name} has no m/z axis {key!r}: it has {list_mz_axes(bundle_dir)}")
     table = pq.read_table(path)
-    parameters = json.loads(table.schema.metadata[b"x.massspec.mz_axis"].decode())
+    raw = (table.schema.metadata or {}).get(b"x.massspec.mz_axis")
+    if raw is None:
+        raise ValueError(f"{Path(bundle_dir).name}: m/z axis {key!r} records no parameters")
+    parameters = json.loads(raw.decode())
     return MzAxis(key=key, table=table, parameters=parameters)
 
 

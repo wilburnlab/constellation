@@ -42,6 +42,7 @@ of points, and a bundle without a current layout.
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import tempfile
@@ -61,7 +62,7 @@ import pyarrow.parquet as pq
 from constellation.core import stages
 from constellation.core.progress import emit_done, emit_progress, emit_start
 from constellation.massspec.precursor_major import PrecursorMajor, find_precursor_major
-from constellation.massspec.sweep.queries import QueryPlan
+from constellation.massspec.sweep.queries import QueryPlan, custom_registrations
 from constellation.massspec.sweep.reduce import Ledger, eligible_counts
 
 __all__ = ["LAYOUT_KEY", "sweep_precursor_major", "precursor_units"]
@@ -74,7 +75,7 @@ _CACHE: dict[str, Any] = {}
 _STATS: dict[str, int] = {}
 
 
-def _refuse(source, plan: QueryPlan, settings, digests=None) -> PrecursorMajor:
+def _refuse(source, plan: QueryPlan, settings, read=None) -> PrecursorMajor:
     if isinstance(source, pa.Table):
         raise ValueError("a table of points has no precursor-major layout: give a bundle, or sweep scan-major")
     if settings.claims:
@@ -101,7 +102,7 @@ def _refuse(source, plan: QueryPlan, settings, digests=None) -> PrecursorMajor:
             "unit's MS1 points within its channels' tolerance: sweep with layout='scan_major' for them at MS1"
         )
     bundle = Path(source)
-    layout = find_precursor_major(bundle, digests=digests)
+    layout = find_precursor_major(bundle, read=read)
     if layout is None:
         raise ValueError(
             f"{bundle} has no current precursor-major layout: write it with `constellation massspec "
@@ -659,10 +660,36 @@ def _unit_task(work: str, index: int, unit: QueryPlan, blocks: list, ledger: Led
 
 
 def sweep_precursor_major(source, plan: QueryPlan, settings, reducers: Sequence, workers: int,
-                          work_dir, progress, window, *, spill_dir=None, digests=None):  # fmt: skip
-    """The sweep, read precursor-major (module docstring). ``digests``: the
+                          work_dir, progress, window, *, spill_dir=None, read=None):  # fmt: skip
+    """The sweep, read precursor-major (module docstring). ``read``: the
     bundle's files as the parent read them for the run's identity, so the
-    layout's key is made from the same read (``file_digests``)."""
+    layout's key is made from the same read (``precursor_major.read_bundle``)."""
+    # Held to its queries' chemistry here too, as ``sweep`` holds it: this
+    # function is exported, and took a plan whose fragment m/z ``replace``
+    # had moved (the fourth Claude review of §1.3, L-3).
+    plan._verify()
+    # Its experimental warning and mark, as ``sweep`` gives them, where no
+    # sweep around it has (the fifth Claude review of §1.3, L-1).
+    from constellation.massspec.sweep.queries import _EXPERIMENTAL_WARNED, begin_experimental
+
+    experimental, warned = begin_experimental(plan, any(lv in plan.levels for lv in (settings.shadows or {})))
+    try:
+        result = _sweep_precursor_major(source, plan, settings, reducers, workers, work_dir, progress, window,
+                                        spill_dir=spill_dir, read=read)  # fmt: skip
+    finally:
+        if warned is not None:
+            _EXPERIMENTAL_WARNED.reset(warned)
+    if experimental:
+        from constellation.massspec.sweep.queries import EXPERIMENTAL_KEY
+
+        for name in result.schemas:
+            result.metadata[name] = {**result.metadata.get(name, {}), EXPERIMENTAL_KEY: json.dumps(experimental).encode()}
+    return result
+
+
+def _sweep_precursor_major(source, plan: QueryPlan, settings, reducers: Sequence, workers: int,
+                           work_dir, progress, window, *, spill_dir=None, read=None):  # fmt: skip
+    """:func:`sweep_precursor_major` once its warning is given."""
     from constellation.massspec.bundle import read_bundle_manifest
     from constellation.massspec.sweep.engine import (
         SweepResult,
@@ -674,7 +701,7 @@ def sweep_precursor_major(source, plan: QueryPlan, settings, reducers: Sequence,
         own_dir,
     )
 
-    layout = _refuse(source, plan, settings, digests)
+    layout = _refuse(source, plan, settings, read)
     bundle = Path(source)
     read_bundle_manifest(bundle)
     axis = _load_axis(bundle, settings)
@@ -698,7 +725,8 @@ def sweep_precursor_major(source, plan: QueryPlan, settings, reducers: Sequence,
         work, temporary = own_dir(work_dir), False
     try:
         pool = (
-            ProcessPoolExecutor(max_workers=workers, mp_context=get_context("spawn"), initializer=_init_worker)
+            ProcessPoolExecutor(max_workers=workers, mp_context=get_context("spawn"), initializer=_init_worker,
+                                initargs=(custom_registrations(),))  # fmt: skip
             if workers > 1
             else _Inline()
         )
