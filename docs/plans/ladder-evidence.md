@@ -1406,11 +1406,8 @@ production on 1,360 MS1 and 6,432 MS2 channels, and the vendored oracle had not 
       live *packaged* modification (G2); `object.__setattr__` on a frozen field; an entry
       registered under a packaged id after the table was swapped, which counts as packaged and is
       neither digested nor sent to workers (G3); the sweep's own frozen fragment-abundance
-      description refilled by `__init__` (G7); and, on `write` and a sweep, a custom loss's changed
-      triggers: the plan is marked unverified (decision 80), but both verify it again by its values
-      (`from_tables`), which do not judge whether the triggers license its loss channels, so it is
-      written verified with the channels the old triggers licensed (26 where a fresh compile gives
-      21; `write` did the same at 8042aa1).
+      description refilled by `__init__` (G7). A custom loss's changed triggers, once listed here,
+      are judged since decision 88.
   60. **A labile label is a label (M-2).** The prefilter and the candidate scan read braces too:
       `{Label:13C(6)15N(2)}PEPTIDEK`, `{TMT6plex}PEPTIDEK` and `{Dimethyl:2H(4)}PEPTIDEK` took the
       label envelopes at MS1 with no warning and no mark, and now warn once and are marked.
@@ -1716,6 +1713,48 @@ bypasses of Python's guards (listed as not guarded in decision 59 instead).
       alive), as are a modification's counts replaced and its fields set again.
   87. **Revision 6 (versions).** What compiles changed (decisions 82 and 83), so plans written under
       5 are refused, to be compiled again. Pinned.
+  88. **A plan's loss channels are held to their triggers (the PI, after the eighth review).** Verifying
+      a plan by its values (`from_tables`: what `write` and a sweep do with an unverified plan, and
+      what a read does under other chemistry data) checked each fragment channel against a ladder of
+      every loss at every bond, so a loss's channels were never held to its rules. A plan compiled
+      while a custom loss had other triggers was read, written and swept as verified with the
+      channels those triggers licensed: written under E and read where the same loss is registered
+      with K (a kernel restarted, a worker), 26 channels where a compile now gives 21; K then E, 21
+      against 26; K then E and K, 21 against 27; and triggers set again in this process, 26 against
+      21 on `write`. `register_custom` refuses an id it holds, so a cell run again cannot change a
+      loss; another process registering it otherwise can. Now, where the abundance source says
+      which losses it placed by rule (the settings' losses, less a library's model losses, which it
+      places at every bond), the check's one ladder is laid out as the compile lays it out: those
+      losses by their rules now, the rest at every bond; a source that does not describe its model
+      losses keeps every loss at every bond, unjudged. A channel of a rule loss that its rule does
+      not license is then an ion the ladder lacks, refused with the loss named. Where every
+      licensed ion is made (no `top_fragments`), a query must also hold every licensed ion the
+      compile would have kept: within its fragment charge ceiling, not near the precursor, and
+      inside the m/z its own fragment channels span (the acquired range is one interval a query,
+      holds every channel made, and is not recorded, so an ion outside that span may have been left
+      out as not acquired and is not judged; every channel is at or above `min_fragment_mz`, so the
+      span covers that rule too). Every channel kept is licensed and passes those tests, so this is
+      a count of M0 rows a query (`_verify_loss_completeness`), not a second join. A plan this code
+      compiles passes it: what it refuses is a plan whose channels are not what the rules give, so
+      no revision is needed (`CHEMISTRY_REVISION` stays 6). The loss of each channel is now looked
+      up by value set, not a Python loop over its rows, which pays for the check: on 200,000
+      random tryptic precursors at MS2 (`/var/tmp/f13-losstrig-scratch/cost.py`, one run each, base
+      then this code), verifying by values took 28.9 → 23.6 s with no losses (10.4M channels) and
+      72.4 → 57.9 s with H2O and NH3 (26.2M), and `write` of the unverified plan 34.2 → 28.9 s and
+      83.9 → 74.5 s. Tests: 23 in the review-8 file (`d88`), 11 of which fail on 67077c0 (five
+      trigger pairs read in another process, the same with fragment isotopes ×2, triggers set again on `write` and in both
+      layouts' sweeps, and a licensed channel removed); the 12 that pass are pins (the same
+      triggers ×4, ions left out below `min_fragment_mz`, near the precursor, outside the acquired
+      range or all three, above the charge ceiling, a library's model losses with and without top
+      N, and a source that does not describe its losses). Mutants
+      (`/var/tmp/f13-losstrig-scratch/mutate.py`, 14 on these lines against the review-6 and -8,
+      fragment-abundance and query files): 11 killed. Three survive, none reachable: the span
+      widened by 1e-9 for float rounding; the settings' ion types added to the ladder's (a plan's
+      types are already held to the settings', so they differ only for a type with no channel); and
+      the refusal of a loss name the ladder does not hold, which `_channels_from_table` refuses
+      first (the check it replaces was as unreachable). A filter by ion type, which the second made
+      dead, and a `min_fragment_mz` test, which the span implies, were first written into the check
+      and are removed.
 
   - **Fails-before, by machine** (`git worktree` of 0e93656 with this round's test file overlaid;
     `/var/tmp/f13-fix8/fb.txt`): of 137 items, 114 fail, each on its defect. The 23 that pass are

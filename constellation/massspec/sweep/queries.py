@@ -1386,7 +1386,7 @@ class QueryPlan:
         # What the channels are, before whether this chemistry gives them.
         _check_fragment_isotope_channels(fragments, settings)
         if verify:
-            _verify_chemistry(queries, channels, kinds, settings, levels, loss_ids)
+            _verify_chemistry(queries, channels, kinds, settings, levels, loss_ids, described=described)
 
         # Verified: held to this code's chemistry here, or read whole from
         # files a verified plan wrote under their digest.
@@ -2502,7 +2502,8 @@ _ABUNDANCE_ATOL = 1e-6
 
 
 def _verify_chemistry(queries: pa.Table, channels: pa.Table, kinds: np.ndarray, settings: ChannelSettings,
-                      levels: tuple[int, ...], loss_ids: tuple[str, ...]) -> None:  # fmt: skip
+                      levels: tuple[int, ...], loss_ids: tuple[str, ...], *,
+                      described: dict | None = None) -> None:  # fmt: skip
     """Refuse a plan whose chemistry is not this code's: each derived
     precursor m/z, every MS1 channel (its charges, isotopes, m/z and
     abundances, NaN where not modelled) and every fragment channel's m/z
@@ -2577,15 +2578,34 @@ def _verify_chemistry(queries: pa.Table, channels: pa.Table, kinds: np.ndarray, 
         types = tuple(IonType(t) for t in np.unique(ion_type).tolist() if t in {int(x) for x in IonType})
         if len(types) != np.unique(ion_type).size or (fcharge < 1).any():
             raise ValueError("the plan's fragment channels name an ion series or charge the ladder does not make")
-        ladder = fragment_ladder_arrays_batch([parsed[p] for p in used.tolist()], ion_types=types,
-                                              max_fragment_charge=int(fcharge.max()), neutral_losses=loss_ids,
-                                              loss_rules=False)  # fmt: skip
+        # The losses a compile placed by their rules are laid out by those
+        # rules now, the rest at every bond (decision 88): a plan compiled
+        # under a custom loss's other triggers was read, written and swept as
+        # verified with the channels those triggers licensed. Where the
+        # source does not describe its model losses, every loss at every bond.
+        rule = _rule_placed_losses(settings, described) if loss_ids else ()
+        peps = [parsed[p] for p in used.tolist()]
+        if rule:
+            types = tuple(dict.fromkeys(types + tuple(settings.ion_types)))
+            top_z = max(int(fcharge.max()), int(settings.max_fragment_charge))
+            ladder = fragment_ladder_arrays_batch(peps, ion_types=types, max_fragment_charge=top_z,
+                                                  neutral_losses=rule)  # fmt: skip
+            elsewhere = tuple(x for x in loss_ids if x not in rule)
+            if elsewhere:
+                from constellation.massspec.peptide.channels import _with_model_losses
+
+                ladder = _with_model_losses(peps, ladder, replace(settings, ion_types=types, max_fragment_charge=top_z),
+                                            elsewhere)  # fmt: skip
+        else:
+            ladder = fragment_ladder_arrays_batch(peps, ion_types=types, max_fragment_charge=int(fcharge.max()),
+                                                  neutral_losses=loss_ids, loss_rules=False)  # fmt: skip
         names = ("",) + ladder.loss_ids
-        loss_name = pc.fill_null(rows.column("loss_id"), "").to_pylist()
-        try:
-            loss = np.fromiter((names.index(x) for x in loss_name), np.int64, len(loss_name))
-        except ValueError:
-            raise ValueError("the plan's fragment channels name a loss its metadata does not") from None
+        # By value set, not a Python loop over every row (0.7 s at 20,000
+        # queries with two losses).
+        at_name = pc.index_in(pc.fill_null(rows.column("loss_id"), ""), value_set=pa.array(names, pa.string()))
+        if at_name.null_count:
+            raise ValueError("the plan's fragment channels name a loss its metadata does not")
+        loss = at_name.to_numpy(zero_copy_only=False).astype(np.int64)
         lp = np.repeat(np.arange(used.size, dtype=np.int64), np.diff(ladder.offsets))
         lkey = np.column_stack([lp, ladder.ion_type.astype(np.int64), ladder.position.astype(np.int64),
                                 ladder.charge.astype(np.int64), ladder.loss.astype(np.int64)])  # fmt: skip
@@ -2596,6 +2616,11 @@ def _verify_chemistry(queries: pa.Table, channels: pa.Table, kinds: np.ndarray, 
         at[inverse[: lkey.shape[0]]] = np.arange(lkey.shape[0])
         found = at[inverse[lkey.shape[0]:]]
         if (found < 0).any():
+            first = int(np.flatnonzero(found < 0)[0])
+            if rule and names[int(loss[first])] in rule:
+                raise ValueError(f"query {int(q[first])} has a {names[int(loss[first])]} channel its rules do not license "
+                                 f"under this code's registry (the loss's triggers or ion types changed since it "
+                                 f"was compiled): compile its queries again")  # fmt: skip
             bad = int(q[np.flatnonzero(found < 0)[0]])
             raise ValueError(f"query {bad}'s fragment channels name an ion its sequence does not have: compile its "
                              f"queries again")  # fmt: skip
@@ -2626,6 +2651,78 @@ def _verify_chemistry(queries: pa.Table, channels: pa.Table, kinds: np.ndarray, 
             now = ladder.mz[found[heads]][ion] + (iso * ISOTOPE_MASS_DIFF + defects[ion, iso]) / z
             now = np.where(mono, ladder.mz[found[heads]][ion], now)
             _held(stored[~mono], now[~mono], q[~mono], "fragment isotope m/z")
+        # And the losses placed by their rules where those rules place them now
+        # (decision 88): the ladder above takes every loss at every bond, so a
+        # plan compiled under a custom loss's other triggers (registered so in
+        # another process, or set again in this one) was read, written and
+        # swept as verified with the channels the old triggers licensed, 26
+        # where a compile now gives 21, or 21 where it gives 27.
+        if rule and settings.top_fragments is None:
+            _verify_loss_completeness(ladder, used, rule, q, peptide, mono, loss, stored, queries, settings)
+
+
+def _rule_placed_losses(settings: ChannelSettings, described: dict | None) -> tuple[str, ...] | None:
+    """The losses a compile under ``settings`` places by their rules (a
+    loss's triggers and ion types) for a plan of fragment abundance
+    ``described``: those the settings name, less a library's model losses,
+    which it places at every bond. None where the source is not one of
+    :data:`_SHARE_SOURCES`: another source's model losses are not listed in
+    its description, so which losses its plan placed by rule is unknown."""
+    if not settings.neutral_losses:
+        return ()
+    made = _made_losses(settings, described if isinstance(described, dict) else {})
+    if made is None:
+        return None
+    model = set()
+    if isinstance(described, dict) and described.get("source") == "library":
+        model = {str(x) for x in ((described.get("coverage") or {}).get("losses") or ())}
+    return tuple(x for x in settings.neutral_losses if x not in model)
+
+
+def _verify_loss_completeness(ladder, used: np.ndarray, rule: tuple[str, ...], q: np.ndarray,
+                              peptide: np.ndarray, mono: np.ndarray, loss: np.ndarray, stored_mz: np.ndarray,
+                              queries: pa.Table, settings: ChannelSettings) -> None:  # fmt: skip
+    """Refuse a plan without an ion a loss's rule licenses now that the
+    compile would have kept (decision 88), where every licensed ion is kept
+    (no ``top_fragments``). ``ladder`` is the plan's peptides' (``used``)
+    ladder with ``rule``'s losses placed by their rules. Kept means: within
+    the query's fragment charge ceiling, not near the precursor
+    (``precursor_exclusion_th``), and inside the m/z the query's fragment
+    channels span (the acquired range is one interval a query, holds every
+    channel made, and is not recorded; every channel is at or above
+    ``min_fragment_mz``, so the span covers that too). Every channel of a
+    rule loss was found licensed in ``ladder`` and passes those tests, so a
+    query lacks one exactly when it has fewer such channels (M0 rows) than
+    licensed ions that pass them: a count a query, not a join."""
+    n = queries.num_rows
+    ruled = np.flatnonzero(np.isin(np.asarray(ladder.loss_ids, dtype=object), np.asarray(rule, dtype=object))) + 1
+    sizes = np.diff(ladder.offsets)
+    with_pep = np.flatnonzero(np.isin(peptide, used))
+    which = np.searchsorted(used, peptide[with_pep])
+    take = ragged_arange(ladder.offsets[which], sizes[which])
+    fq = np.repeat(with_pep, sizes[which])
+    keep = np.isin(ladder.loss[take], ruled)
+    take, fq = take[keep], fq[keep]
+    charge = queries.column("precursor_charge").fill_null(-1).to_numpy().astype(np.int64)
+    mz = ladder.mz[take]
+    ok = ladder.charge[take] <= settings.fragment_charge_ceiling(charge)[fq]
+    if settings.precursor_exclusion_th is not None:
+        pmz = queries.column("precursor_mz").fill_null(np.nan).to_numpy().astype(np.float64)
+        ok &= ~(np.abs(mz - pmz[fq]) <= float(settings.precursor_exclusion_th))
+    # The span widened past float rounding, so a kept ion at its edge is in.
+    lo = np.full(n, np.inf)
+    hi = np.full(n, -np.inf)
+    np.minimum.at(lo, q[mono], stored_mz[mono])
+    np.maximum.at(hi, q[mono], stored_mz[mono])
+    ok &= (mz >= lo[fq] * (1 - 1e-9)) & (mz <= hi[fq] * (1 + 1e-9))
+    have = mono & np.isin(loss, ruled)
+    short = np.flatnonzero(np.bincount(fq[ok], minlength=n) > np.bincount(q[have], minlength=n))
+    if short.size:
+        bad = int(short[0])
+        lacks = rule[0] if len(rule) == 1 else ", ".join(rule)
+        raise ValueError(f"query {bad} lacks a channel of {lacks} that its rules license under this code's "
+                         f"registry (the loss's triggers or ion types changed since it was compiled): compile its "
+                         f"queries again")  # fmt: skip
 
 
 def _held(stored: np.ndarray, now: np.ndarray, query: np.ndarray, what: str) -> None:
