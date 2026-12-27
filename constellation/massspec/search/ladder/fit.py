@@ -377,7 +377,7 @@ class _Stamped:
     fold: int
 
 
-def _stamps(sources: list[Path], s: FitSettings, unverified: bool) -> tuple[list[str], int, set, dict]:
+def _stamps(sources: list[Path], s: FitSettings, unverified: bool) -> tuple[list[str], int, set, dict, list[str]]:
     """The ladder stamps of the inputs (their keys), each complete and
     checked against the settings and the feature set the fit models (D26's
     chance rate is version 2's: rows of another version mean another
@@ -387,13 +387,23 @@ def _stamps(sources: list[Path], s: FitSettings, unverified: bool) -> tuple[list
     (:class:`_Stamped`), which the runs table must agree with
     (:func:`_check_runs`). Rows a scorer wrote (a stamp of a context with
     parameters) are not a fit's: they hold the selected candidate of each
-    cell, not every candidate within ±R (the Claude review of PR B, M2)."""
+    cell, not every candidate within ±R (the Claude review of PR B, M2).
+    Last, the experimental paths the rows' sweeps took (PR A's mark, D51 and
+    D52, ``sweep.queries.EXPERIMENTAL_KEY``), in the order first named,
+    stamped or not: a fit of labelled rows is experimental too (D54)."""
+    from constellation.massspec.sweep.queries import EXPERIMENTAL_KEY
+
     keys: set[str] = set()
+    experimental: list[str] = []
     tolerances: set = set()
     identities: dict[Path, _Stamped] = {}
     unstamped = 0
     for src in sources:
         schema = pq.read_schema(src)
+        raw_mark = (schema.metadata or {}).get(EXPERIMENTAL_KEY)
+        for path in [] if raw_mark is None else json.loads(raw_mark):
+            if path not in experimental:
+                experimental.append(path)
         missing = set(_IN_COLS) - set(schema.names)
         if missing:
             hint = (" (LADDER_ION_TABLE v1 rows have no mode: extract them again)" if "mode" in missing else
@@ -448,7 +458,24 @@ def _stamps(sources: list[Path], s: FitSettings, unverified: bool) -> tuple[list
         keys.add(schema.metadata[_STAMP_KEY].decode())
         tol = rec.get("ms1_tolerance")
         tolerances.add(None if tol is None else tuple(tol))
-    return sorted(keys), unstamped, tolerances, identities
+    return sorted(keys), unstamped, tolerances, identities, experimental
+
+
+def _warn_experimental(paths: list[str]) -> None:
+    """The experimental warning for a fit of labelled rows (D54), as a sweep
+    gives it (``sweep.queries.warn_experimental``)."""
+    if paths:
+        from constellation.massspec.sweep.queries import warn_experimental
+
+        warn_experimental(paths, stacklevel=4)
+
+
+def _mark(table: pa.Table, paths: list[str]) -> pa.Table:
+    """``table`` with the experimental mark in its metadata (D54)."""
+    from constellation.massspec.sweep.queries import EXPERIMENTAL_KEY
+
+    return table.replace_schema_metadata({**(table.schema.metadata or {}),
+                                          EXPERIMENTAL_KEY: json.dumps(list(paths)).encode()})  # fmt: skip
 
 
 def _ms1_tolerance(s: FitSettings, tolerances: set, unstamped: int = 0) -> tuple[float, str] | None:
@@ -1696,7 +1723,8 @@ def fit_ladder(ions, pairs: pa.Table, runs: pa.Table, *, settings: FitSettings |
     root = Path(work_dir)
     root.mkdir(parents=True, exist_ok=True)
     sources = _sources(ions)
-    stamp_keys, unstamped, tolerances, identities = _stamps(sources, s, unverified)
+    stamp_keys, unstamped, tolerances, identities, experimental = _stamps(sources, s, unverified)
+    _warn_experimental(experimental)
     ms1_tolerance = _ms1_tolerance(s, tolerances, unstamped)
     member = _membership(pairs)
     rs = _runs(runs, s)
@@ -1820,7 +1848,13 @@ def fit_ladder(ions, pairs: pa.Table, runs: pa.Table, *, settings: FitSettings |
             "warnings": list(problems.messages),
             "offsets_added": [],
         }
-        ps = ParameterSet(params, run_offsets=run_offsets, meta=meta, ms1_tolerance=ms1_tolerance)
+        if experimental:
+            meta["experimental"] = list(experimental)
+            table = _mark(table, experimental)
+        # The feature version the parameters were fitted on (PR A's D53): a
+        # scorer refuses them for rows of another version (D54).
+        ps = ParameterSet(params, run_offsets=run_offsets, meta=meta, ms1_tolerance=ms1_tolerance,
+                          feature_version=FEATURE_SET["version"])  # fmt: skip
         return LadderFit(parameters=ps, trace=table, skipped=tuple(skipped), weak_runs=tuple(weak_names),
                          warnings=tuple(notes + problems.messages))  # fmt: skip
     finally:
@@ -1883,7 +1917,8 @@ def fit_offsets(ions, pairs: pa.Table, runs: pa.Table, parameters: ParameterSet,
     root = Path(work_dir)
     root.mkdir(parents=True, exist_ok=True)
     sources = _sources(ions)
-    stamp_keys, unstamped, tolerances, identities = _stamps(sources, s, unverified)
+    stamp_keys, unstamped, tolerances, identities, experimental = _stamps(sources, s, unverified)
+    _warn_experimental(experimental)
     ms1_tolerance = _ms1_tolerance(s, tolerances, unstamped)
     if ms1_tolerance != parameters.ms1_tolerance:
         raise ValueError(f"the ion rows were swept at MS1 {ms1_tolerance}; the parameters were fitted at "
@@ -1958,6 +1993,12 @@ def fit_offsets(ions, pairs: pa.Table, runs: pa.Table, parameters: ParameterSet,
         # (the Claude review of PR B, L5), which may differ from the fit's.
         "settings": s.as_dict(), "code": _code_version(),
     }]  # fmt: skip
+    merged = list(meta.get("experimental") or [])
+    for path in experimental:
+        if path not in merged:
+            merged.append(path)
+    if merged:
+        meta["experimental"] = merged
     out = dataclasses.replace(parameters, run_offsets=offsets, meta=meta)
     return out, tuple(rs.source[r] for r in seen if weak[r])
 

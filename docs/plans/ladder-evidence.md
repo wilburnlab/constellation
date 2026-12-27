@@ -3424,6 +3424,32 @@ after nine high findings, each fixed here with a test that fails on the code bef
     [0.25, 100], σ in [0.5, 10]). The arithmetic is NumPy and SciPy (scalar bounded solves and
     bincount reductions), not torch; a benchmark at §6.5's scale decides whether that changes.
 
+### 3.9a The fit on PR A after the §1.3 merge (2026-12-27)
+
+PR A (82d0876) merged in (0ec0ef0): its rows are feature version 5 (own isotopes excluded from the
+chance count in production, every position counted under parity, D50), the evidence table v4 (an
+`experimental` column, D51), channel and shadow settings held field by field (D49).
+
+- **D54. A fitted set records its feature version and carries the rows' experimental mark.**
+  - `fit_ladder` passes `feature_version=FEATURE_SET["version"]` to `ParameterSet` (PR A's D53), so
+    `LadderContext` refuses the set for rows of any other version; `meta["feature_set"]` and
+    `check_feature_set` stay as they were. One version per fit was already enforced: every stamp's
+    feature set must be the code's, and every row's `feature_version` column too (`_check_regime`),
+    so rows of version 4 are refused with "extract the rows again".
+  - `_stamps` reads each input file's experimental mark (`x.massspec.sweep.experimental`, which PR A's
+    reducers put on their outputs and part files, D52), stamped or not, in the order first named.
+    A fit of marked rows warns once (`ExperimentalWarning`, the sweep's wording), records the paths
+    in `meta["experimental"]` (inside the parameters' key) and marks the trace table. `fit_offsets`
+    adds the paths of its rows to the set's own.
+  - Not done: a scorer using a marked set does not mark its own rows. An unlabelled plan scored
+    with parameters fitted on labelled rows is, strictly, experimental too; left for the PI.
+- **Fitted numbers.** No test fixture or pinned number of PR B came from version-4 rows: the pilot
+  fixtures (`tests/data/ladder_pilot*`) are the prototype's own rows and parity parameters, and the
+  production tests fit synthetic rows made in the test. On real rows the fit's inputs move as PR A's
+  science review measured on RF30: mean exposure 39.9 → 34.6 positions (by up to 12 for large 2+
+  fragments) and present ions' chance count 2.65 → 0.81, so λ falls for present ions and any set
+  fitted on version-4 rows must be fitted again (it is refused).
+
 ## 4. The Counter's joint MS1+MS2 fit
 
 Planned in a new Counter revision plan, to be written, which supersedes the MS2 parts (CR-D3) of

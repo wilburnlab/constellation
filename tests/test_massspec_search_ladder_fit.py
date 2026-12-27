@@ -986,8 +986,8 @@ def test_rows_of_another_feature_set_are_refused(synthetic, tmp_path):
         path = tmp_path / f"fs-{fs and fs['version']}.parquet"
         pq.write_table(ions.slice(0, 10).replace_schema_metadata(stamp), path)
         if ok:
-            keys, unstamped, tols, ids = F._stamps([path], SETTINGS, False)
-            assert (keys, unstamped, tols) == (["k"], 0, {None})  # a scan stamp: no MS1 tolerance (F26)
+            keys, unstamped, tols, ids, experimental = F._stamps([path], SETTINGS, False)
+            assert (keys, unstamped, tols, experimental) == (["k"], 0, {None}, [])  # a scan stamp: no MS1 tolerance (F26)
             assert ids == {path: F._Stamped(run="run0", analyzer="FTMS", acquisition_id=100, fold=-1)}
         else:
             with pytest.raises(ValueError, match="feature set"):
