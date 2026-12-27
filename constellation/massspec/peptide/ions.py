@@ -497,6 +497,10 @@ class _LinearInputs:
     #: Bonds with no fragment (:func:`~constellation.core.sequence.protein.dead_bonds`):
     #: where a residue loss leaves a fragment with no residue of its own.
     dead_bonds: tuple[int, ...] = ()
+    #: Residues a residue loss removes: they trigger no neutral loss (the
+    #: tenth Claude review of §2, science F4: the lysine PEPTIDEK-[UNIMOD:313]
+    #: lacks licensed NH3 on every fragment that held it).
+    removed: tuple[int, ...] = ()
 
 
 def _validate_linear_peptidoform(peptidoform: Peptidoform) -> None:
@@ -843,8 +847,10 @@ def _prepare_linear_inputs(
     # (the fifth Claude review of §2, science F3), or, inside the chain,
     # the ion its neighbour gives (the sixth, science F5; dead_bonds).
     dead: tuple[int, ...] = ()
+    gone: tuple[int, ...] = ()
     if any(info[4] for info, _c, _s in taking):
-        dead = dead_bonds(L, removed_residues(peptidoform, vocab))
+        gone = tuple(sorted(removed_residues(peptidoform, vocab)))
+        dead = dead_bonds(L, gone)
 
     return _LinearInputs(
         seq=seq,
@@ -854,6 +860,7 @@ def _prepare_linear_inputs(
         c_term_extra=c_term_extra,
         isotopes=isotopes,
         dead_bonds=dead,
+        removed=gone,
     )
 
 
@@ -959,6 +966,7 @@ def _run_linear_batch(
     loss_mask = _biochem_mask_batched(
         seqs=[inp.seq for inp in inputs],
         pos_mod_ids=[inp.pos_mod_ids for inp in inputs],
+        removed=[inp.removed for inp in inputs],
         ion_types=ion_types,
         loss_ids=loss_ids,
         n_pos=n_pos,
@@ -981,6 +989,7 @@ def _biochem_mask_batched(
     n_types: int,
     n_losses: int,
     type_is_n: torch.Tensor,
+    removed: Sequence[Sequence[int]] | None = None,
 ) -> torch.Tensor:
     """Batched version of ``_biochem_mask``. Returns
     ``(B, n_pos, n_types, n_losses)`` bool tensor."""
@@ -1030,6 +1039,11 @@ def _biochem_mask_batched(
                         continue
                     if any(m in loss.triggering_mods for m in mods_at_i):
                         mod_trigger[b, i, l_idx] = True
+        # a residue a residue loss removes is not in the molecule
+        if removed is not None and removed[b]:
+            gone = list(removed[b])
+            residue_trigger[b, gone] = False
+            mod_trigger[b, gone] = False
     joint_trigger = residue_trigger & mod_trigger
 
     def _cumor(t: torch.Tensor) -> torch.Tensor:

@@ -232,7 +232,8 @@ def test_a_residue_loss_space_is_revised_by_the_sixth_review(tmp_path, name):
     rules, excise = UNCHANGED[name]
     fasta = _fasta(tmp_path, "MPEPTIDEKAAGRLLKSTEK")
     s = _settings(*rules, excise=excise)
-    assert search_space_revisions(s) == {"residue_chemistry": 3}
+    # 4 since the tenth review (one molecule, one row)
+    assert search_space_revisions(s) == {"residue_chemistry": 4}
     assert search_space_key([fasta], s) != KEYS_9EACAC0[name]
 
 
@@ -286,11 +287,11 @@ def test_an_unchanged_space_older_code_made_is_not_warned_about(tmp_path):
 
 
 def test_a_space_400f44c_revised_and_this_round_changes_is_stale():
-    # residue_chemistry 2 (3 since the sixth review): a space 400f44c made
-    # (revision 1) whose bytes this round changes is rebuilt
-    assert MODE_REVISIONS["residue_chemistry"] == 3
+    # residue_chemistry 2 (3 since the sixth review, 4 since the tenth): a
+    # space 400f44c made (revision 1) whose bytes this round changes is rebuilt
+    assert MODE_REVISIONS["residue_chemistry"] == 4
     s = _settings(("UNIMOD:765", "variable"), ("Oxidation@M", "variable"), excise=True)
-    assert search_space_revisions(s)["residue_chemistry"] == 3
+    assert search_space_revisions(s)["residue_chemistry"] == 4
 
 
 # ── boundaries F4: combined residue losses under a global label ──────────
@@ -574,7 +575,7 @@ def test_a_labelled_space_records_that_it_is_experimental(tmp_path, rules, label
     got = library.metadata[EXPERIMENTAL_METADATA_KEY]
     assert {k: got[k] for k in ("labels", "rules")} == record
     assert got["what"] == "isotope labels" and "experimental" in got["reason"]
-    assert library.metadata["x.constellation.search_space"]["revisions"]["labels"] == 1
+    assert library.metadata["x.constellation.search_space"]["revisions"]["labels"] == 2  # 2: the tenth review
 
 
 def test_an_unlabelled_space_records_nothing_experimental(tmp_path):
@@ -606,7 +607,10 @@ def test_a_met_loss_is_not_built_beside_its_excised_twin(tmp_path):
     counts = library.metadata["x.constellation.search_space"]["counts"]
     counted = count_search_space([fasta], s)
     assert counted["peptidoforms_planned"] == counts["peptidoforms_planned"]
-    assert counts["peptidoforms_enumerated"] == counts["peptidoforms_planned"]
+    # the count is of forms as written, a bound since the tenth Claude
+    # review of §2: the Met-loss spelling is counted, and built as the row
+    # its excised twin spells
+    assert counts["peptidoforms_enumerated"] < counts["peptidoforms_planned"]
 
 
 def test_a_met_loss_is_not_built_beside_its_excised_twins_deletions(tmp_path):

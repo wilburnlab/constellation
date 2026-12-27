@@ -2016,6 +2016,185 @@ masses are +3 % by the medians and +7 % by the median round's ratio, inside the 
   by the same rule?
 - Decision 96: `min_length` bounds the molecule, not the written span.
 
+### §2 after the tenth Claude review (2026-12-27)
+
+Two Claude reviewers (boundaries; science and execution; `/var/tmp/ladder-review/claude/s2g-*.md`)
+reviewed the ninth fix round at `924c1db`. They found:
+- **decision 90's skip was too narrow and too coarse.** It joined only UNIMOD:765 to the molecule it makes, so
+  `[766]-M…` stood beside `[Acetyl]-…` (32,829 human protein-N-terminal spans), and 1287, 313 and 822 forms
+  beside the shorter span, the deletion of their residue, or `[Amidated]`. Skipping a whole Met-loss group
+  also lost the protein that made it (8 molecules of 3,000 human proteins), kept duplicates where only part
+  of a group was made elsewhere, and turned a target Met-loss into a deletion with no span. Its fixed form
+  stood beside another protein's span of its rest (232 human forms);
+- **a fixed residue loss that `min_length` forbids left the residue on** (`MK`, `MSK`, `GGK`, `MAGK`), and
+  `[765]-MK[Acetyl][259]` was not built beside a variable Amidated;
+- **the deletion floor** let a Met-loss deletion molecule fall below a deletion's own floor;
+- **neutral losses** were licensed by a residue a residue loss had removed (`PEPTIDEK-[313]`: 58 ions with
+  NH3 and H2O against PEPTIDE's 46);
+- **decoys** whose molecule was a target's (15 human pairs, excision off);
+- **smaller:** Koina's assembly statistics reported no dead-bond fragments, a light entry beside a label kept
+  an old key, `min_remaining` took NaN, and an old prediction's refusal did not name its layout;
+- **for the PI:** UNIMOD:923 read as a label (decision 91) refused `PEPK[259][923]R`.
+
+The PI made this the last fix round of §2: what a default or common build can produce is fixed; what is
+left under the experimental label warning is listed below. The session lead decided each fix (decisions
+100–112, for the PI to confirm). Each has a test in `tests/test_search_space_deletions_tenth_review.py`.
+
+**How `min_length` bounds a space** (stated once; decisions 96, 103 and 106): every molecule the space
+holds, written without its residue losses, has at least `min_length` residues, or, for a deletion, at
+least `max(min_length, min_parent_length) − 1`. A fixed residue loss that would leave fewer makes no form
+of that span or deletion; a variable modification offered at its slot may stand in for it.
+
+**Decisions**
+
+100. **One molecule, one peptide row, with every route's edges** (science F1–F3 and (a), boundaries F2 and
+     F6). This replaces decision 90's skip.
+     - **The rule.** Every form is filed under the canonical key of the molecule it is: a residue loss is
+       written as its residue's absence and what it leaves (765: nothing; 766: an N-terminal Acetyl; 313 and
+       1287: nothing; 822: a C-terminal Amidated, but see decision 104). Spans, excised spans and deletions,
+       of targets and decoys, all file there, in the count's groups and the build alike.
+     - **One row.** A molecule has one peptidoform row. Its spelling is its best route's: a target span's,
+       then a target deletion's, then a decoy span's, then a decoy deletion's; then the fewest residues
+       removed; then the canonical key. Only the spelling's modification rows are kept.
+     - **Every route's edge.** Every span and deletion that makes the molecule keeps its edge, so no protein
+       loses a peptide another route spells first (decision 101 records how).
+     - **Deletions and decoys** are compared with the targets as molecules: a deletion that is a target's
+       molecule is dropped and counted (`deletions_equal_to_target`); I/L twins are judged on the molecules'
+       sequences; a peptide-level decoy whose molecule is a target's, or one another set made, is not made.
+     - **Measured.** The reviewers' probes find no molecule twice (`t3_dupe.py`: 0 of 150 cases, 65 at
+       `924c1db`; `molfuzz`-style random builds in the new test, which held them at `924c1db`), no decoy
+       equal to a target on the whole human proteome (`humdec.py`, excision off: none; 16 decoy/target
+       pairs at `2c9e0df`), and every protein's claim kept (`g7_attrib.py` on 3,000 human proteins: the 8
+       molecules `924c1db` gave one protein have both again; nothing else changes).
+101. **An edge says which residue loss leaves its span's peptide** (with decision 100).
+     `SPAN_PEPTIDE_EDGE` and `PEPTIDE_DELETION_TABLE` gain nullable `n_loss` / `c_loss`: the span (or the
+     parent less the run), less the residue each removes, is the peptide (`[UNIMOD:765]` on `MPEPTIDEK` →
+     `PEPTIDEK`). `Library` checks it, as it checks a plain edge's sequence. Null on every edge of a space
+     with no residue loss; with them dropped, main's tables are byte-identical. A route spelled through a
+     loss the row's spelling cannot express (`[765]-MX` beside `XK-[313]`) is not recorded and is counted
+     (`routes_unrecorded`); none occurs on 3,000 human proteins under 765 + 313, or under 765, 766,
+     Protein-N-term Acetyl, 1287, 822 and Amidated, with or without excision.
+102. **The planned count is an upper bound.** `count_search_space` and the budget count forms as written;
+     merging can only reduce them. The build's exact count is `peptidoforms_enumerated`. An exact count
+     needs every form's molecule key, which is the build. Tested: planned equals the build's planned and
+     is at least its enumerated count, in random builds of every loss.
+103. **A fixed residue loss that `min_length` forbids makes no form** (boundaries F1; science (b)).
+     - **How.** Its slot is *required*: each form fills it with a variable modification offered there, or
+       the span has none. The count is an inclusion–exclusion over the required groups.
+     - **Both termini.** Where a loss at each end would leave too little, the plan splits in two: no
+       N-terminal loss; or an N-terminal loss and no C-terminal one, a fixed C-terminal loss becoming
+       required where the span has more than two residues (on a dipeptide it is displaced, decision 93).
+       This replaces rule A, "N excludes C" and the displacement's counting (`_Conflict.counted` is gone).
+     - **Examples.** Fixed 765: no `MK` at `min_length` 2, no `MSK` at 3. Fixed 313: no `GGK` at 3; `MAGK`
+       gives only `MAGK-[313]` at 3 and nothing at 4. `[765]-MK[Acetyl][259]` is built beside a variable
+       Amidated (196.130291).
+104. **UNIMOD:822 and Amidated are one molecule where they weigh the same** (with decisions 92 and 100). Its
+     amide keeps the glycine's nitrogen and hydrogen; whether a label makes them heavy is measured for each
+     label set (`_amide_differs`): under ¹⁵N they differ by 0.997035 and both are built; under ¹³C, ²H or
+     ¹⁸O they are one row. 766 equals its Acetyl spelling under every label set.
+105. **UNIMOD:923 is chemistry again** (science F6, for the PI; this reverses decision 91). It adds heavy
+     GlyGly to a lysine as it is, its classification notwithstanding, so it changes no atom of the chain:
+     `PEPK[259][923]R` = 753.419376, `PEPK[188][923]R` = 751.425306, `PEPK[923]R` = 745.405177, with no
+     experimental warning and no experimental record. 853, 885, 2122 and 2123 stay labels.
+106. **The deletion floor is `max(min_length, min_parent_length) − 1`** (boundaries F3): a deletion's
+     residue loss leaves at least that. At (7, 6) the shortest deletion molecule is 6 residues, a Met-loss
+     on a 7-residue deletion is built, and none is 5.
+107. **Neutral losses see the molecule's residues** (science F4). A residue a residue loss removes licenses
+     no loss: its residue and modification triggers are cleared (`_LinearInputs.removed`). `d2_losses.py`:
+     0 of 214 forms differ from their molecule written plainly (124 with losses at `924c1db`).
+108. **Koina's statistics count dead-bond fragments** (boundaries F4): `AssemblyStats.n_dead_bond_fragments`
+     is the report's `fragments_on_dead_bonds`.
+109. **Revisions.** `MODE_REVISIONS["residue_chemistry"]` is 4 (decisions 100, 103, 104 and 106 change which
+     forms are built); `["labels"]` is 2 (boundaries F5: a light entry beside a label left the experimental
+     record, so such a space is rebuilt; and decision 105).
+110. **`min_remaining` is an integer ≥ 1** (boundaries F7): a bool, a float (NaN included) or a string is
+     refused; NumPy integers are accepted.
+111. **A prediction records its layout** (boundaries I2): `x.massspec.prediction.layout`. A library whose
+     fragments describe other molecules than the query, predicted at another layout or with none recorded,
+     says so and asks for a new prediction.
+112. **A regression the fixer's own adversarial pass found.** `g7_attrib.py` on 3,000 human proteins built
+     a library that refused itself: an edge's loss was looked up by its row's index after rows out of m/z
+     range were dropped, so `MARGKAK`'s edge to `ARGKAK` said no loss. The loss is now looked up by the
+     form; tested with and without dropped rows.
+
+**Tests.** `tests/test_search_space_deletions_tenth_review.py` holds 47 tests; 37 fail on
+`924c1db` (counted by machine on an archive of it with the new file). The 10 that pass there are marked
+`pin`: a decoy Met-loss not a target's molecule, a fixed Met-loss target beside its Met's deletion, 822
+beside Amidated under ¹⁵N (two tests), two seeds of the random builds, a modification on the Met-loss rest
+(mutant V4), a neutral loss an R licenses, and two TMT ladders (mutant W1). The two of decision 112 fail on
+`924c1db` only because its tables lack the columns, so 35 fail there for the defect they test. Earlier files that pinned what this round changes:
+- `tests/test_search_space_deletions_ninth_review.py`: its random molecule-twice test now normalises every
+  residue loss (it fails on `924c1db`, seed 0); the Met-loss beside its Met's deletion, the deletion's
+  minimum, and the target not yielding to a decoy now expect one row per molecule; UNIMOD:923 is chemistry
+  (`AK[923][Formula:C-3]GGK` 543.330949) and the revision is 4.
+- `tests/test_search_space_deletions_eighth_review.py`: revision 4 and labels 2; enumerated may be fewer
+  than planned.
+- `tests/test_search_space_deletions.py`: the new edge columns are null without deletions and main's
+  digests hold with them dropped; a labelled space has labels revision 2.
+
+**Checks.**
+- **Mutation.** 21 mutants of the new lines, all killed: one or more per decision
+  (the molecule's 766 and 822 leaves and its index shift, the route ranking, the deletion floor (and the
+  reviewer's L3), the decoy's molecule check, I/L collisions by molecule, required slots, the
+  inclusion–exclusion's sign, the split's required C slot and its threshold, 923, `min_remaining`'s bool
+  check, both neutral-loss trigger masks, Koina's count, the layout record, the labels revision, the edge
+  validator's residue check), with the reviewer's V4, L3 and W1 (applied as they wrote W1). V2's mechanism,
+  the all-or-nothing skip, is gone; the form it dropped is asserted present. Decision 112's pre-fix code
+  fails its test.
+- **The reviewers' probes, rerun at this head.** None shows a defect of the kinds reported.
+  - Boundaries: `fixedshort.py` and `displace.py` (no form a fixed loss forbids), `metdel.py` (the target
+    Met-loss is a target with a span edge, variable and fixed), `ilgone.py` (`[765]-MSEPTLDEK` built for
+    A), `delmin.py` (floors as decision 106), `koinalib.py` (`n_dead_bond_fragments` 2 = the report),
+    `minrem.py`, `lightkey.py` (labels 2), `humdec.py` on the whole human proteome without excision (no
+    molecule twice among 2,525,549 peptides; 191 s, 7.8 GB).
+  - Science: `t3_dupe.py` (0 of 150), `t4_testpool.py` (none), `t1_twin.py` (no molecule twice; "count !=
+    build" in 23 of 34 cases is decision 102), `d2_losses.py` (0 of 214), `g1_822.py`, `g3_923.py`,
+    `g4_compound.py`, `g2_spell.py` (one row per molecule for 765 + Amidated and 766 + Acetyl), `g5_edges.py`
+    and `g7_attrib.py` (decision 100's claims; `g7` found decision 112). `e3_enum.py` (3 × 3,000 cases)
+    differs from its oracle in 2 cases, both a lone `R` under a fixed 1287: the oracle expects `R`, and
+    decision 103 builds nothing, as boundaries F1 asked.
+- **Bit identity against `924c1db`** (`o3_bitident.py`, `p9_rowdiff.py`). On the 20,000-form search-space sample and the 5,958-form chemistry
+  sample, every output (masses, the four compositions, heavy counts, the three ladders with H2O, NH3 and
+  H3PO4, both channel kinds, keys, ids and families, and per form) is byte-identical; the accepted
+  chemistry set is the same. Neither sample holds a form whose removed residue licensed a neutral loss or a
+  923 beside a SILAC lysine. What changes by design: every search space's `span_peptide` gains two
+  columns (null without a residue loss), `peptide_deletions` likewise, residue-loss spaces' rows
+  (decisions 100, 103, 104, 106), the ladders of forms like `PEPTIDEK-[313]` with losses, 923 beside a
+  label modification, and the keys of decision 109.
+- **Cost against `924c1db`** (the reviewer's `x6_build.py`: variable 765, 766, Protein-N-term Acetyl and
+  Oxidation; four pinned cores; alternating rounds on a machine other sessions were loading):
+
+  | build | head (s) | `924c1db` (s) | ratio per round | peak RSS |
+  |---|---|---|---|---|
+  | 3,000 human proteins, 3 rounds | 112.7, 100.7, 93.8 | 103.5, 83.2, 92.7 | 1.09, 1.21, 1.01 | 3.54 against 3.70 GB |
+  | 300 proteins with deletions, 2 rounds | 145.8, 141.4 | 149.0, 140.6 | 0.98, 1.01 | 5.76 against 5.86–5.93 GB |
+
+  The 3,000-protein build is about 9 % slower by the median round, inside the rounds' spread; a profile
+  puts the new work in every form's molecule key (made once per decoy since this round's own check: it
+  had been made three times, 21 s of 174 under the profiler). It holds 487,538 target peptidoforms
+  against 493,458, the 766 forms that are their Acetyl spelling now one row each. The deletion build is
+  unchanged.
+
+#### Known limits under the experimental warning (§2)
+
+Under labels, nothing a test could show wrong is left: 766, 313, 1287 and 765 weigh as their plain
+spellings under ¹³C, ¹⁵N, ²H, ¹⁸O and their combinations, and 822 beside Amidated is decided by mass for
+each label set (decision 104). What is left is outside the labels:
+- **A route through another loss than its row's spelling is not recorded** (decision 101). Example:
+  `[UNIMOD:765]-MX…` from one protein's N-terminus and `X…K-[UNIMOD:313]` from another's C-terminus are
+  the one molecule `X…`; the row is spelled through one loss, and the other route's edge cannot say which
+  residue leaves which, so that protein's claim is dropped and counted in `routes_unrecorded`. Reach:
+  none on 3,000 human proteins under 765 + 313, or 765, 766, Acetyl, 1287, 822 and Amidated, with and
+  without excision.
+- **The planned count is an upper bound** (decision 102). Example: 765 + 313 on 3,000 human proteins with
+  excision plans 344,642 forms and builds 339,761. A budget refuses at the planned count, so a space just
+  over its budget by forms that would merge is refused.
+
+**Still for the PI**, added:
+- Decision 102: the planned count, and the budget, are an upper bound; the build's count is exact.
+- Decision 105: UNIMOD:923 is chemistry again (decision 91 reversed).
+- Decision 104: 822 beside Amidated is one row or two by mass, per label set.
+
 ## 3. The E scorer
 
 A port of the prototype, held to it by parity (§6.1), with departures decided above: eligibility is

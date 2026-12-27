@@ -203,12 +203,20 @@ PEPTIDE_SPAN_TABLE: pa.Schema = pa.schema(
 
 # Which spans can make which peptidoform: the span's sequence is the
 # peptidoform's, and its context licenses the peptidoform's modifications.
+# ``n_loss`` / ``c_loss`` (nullable; the tenth Claude review of
+# ladder-evidence §2): the residue loss (UNIMOD accession) through which the
+# span makes the peptidoform, which is the molecule the span less that
+# terminal residue is, spelled as another route spells it (a span MPEPTIDEK
+# makes PEPTIDEK through UNIMOD:765); null where the span's sequence is the
+# peptidoform's.
 SPAN_PEPTIDE_EDGE: pa.Schema = pa.schema(
     [
         pa.field("protein_id", pa.int64(), nullable=False),
         pa.field("start", pa.int32(), nullable=False),
         pa.field("end", pa.int32(), nullable=False),
         pa.field("peptide_id", pa.int64(), nullable=False),
+        pa.field("n_loss", pa.string(), nullable=True),
+        pa.field("c_loss", pa.string(), nullable=True),
     ],
     metadata={b"schema_name": b"SpanPeptideEdge"},
 )
@@ -261,6 +269,11 @@ PEPTIDE_DELETION_TABLE: pa.Schema = pa.schema(
         pa.field("position", pa.int32(), nullable=False),
         pa.field("run_length", pa.int32(), nullable=False),
         pa.field("residue", pa.string(), nullable=False),
+        # as on SPAN_PEPTIDE_EDGE: the parent less the run, less the
+        # terminal residue these remove, is the peptidoform's sequence
+        # (the tenth Claude review of §2; null on every row before it)
+        pa.field("n_loss", pa.string(), nullable=True),
+        pa.field("c_loss", pa.string(), nullable=True),
     ],
     metadata={
         b"schema_name": b"PeptideDeletionTable",

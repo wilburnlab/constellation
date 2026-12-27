@@ -16,6 +16,7 @@ import warnings
 from dataclasses import dataclass, field
 
 import numpy as np
+import pyarrow.compute as pc
 import pytest
 
 from constellation.core.sequence.proforma import format_proforma, parse_proforma
@@ -378,21 +379,23 @@ def test_no_loss_channels_at_a_dead_bond():
 
 
 def test_a_met_loss_is_not_built_beside_the_deletion_of_its_met(tmp_path):
-    # 2c9e0df: [UNIMOD:765]-MPEPTIDEK beside the deletion PEPTIDEK
+    # 2c9e0df: [UNIMOD:765]-MPEPTIDEK beside the deletion PEPTIDEK. Since
+    # the tenth Claude review of §2 (boundaries F2) the molecule is one row,
+    # spelled by the target's span: the Met-loss without excision (the
+    # deletion is dropped as the target's, as under a fixed Met-loss), the
+    # excised span with it
     fasta = _fasta(tmp_path, "MPEPTIDEKAAGR", "MMSTDEQKGGGKR")
     for excise in (False, True):
         s = _settings(("UNIMOD:765", "variable"), excise=excise, deletions=Deletions(min_parent_length=4), missed=0)
         library = build_search_space([fasta], s)
         forms = _forms(library)
-        assert "[UNIMOD:765]-MPEPTIDEK" not in forms and "[UNIMOD:765]-MMSTDEQK" not in forms
-        # with excision, MSTDEQK is a span whose Met's deletion is STDEQK;
-        # without, a deletion whose Met-loss no other route makes
-        assert ("[UNIMOD:765]-MSTDEQK" in forms) is not excise
-        assert "PEPTIDEK" in forms and ("STDEQK" in forms if excise else "MSTDEQK" in forms)
-        # a deletion's Met-loss whose molecule no other route makes is kept
-        # (pin); with excision the twin's deletion PEPIDEK makes it
-        assert ("[UNIMOD:765]-MPEPIDEK" in forms) is not excise
+        assert ("[UNIMOD:765]-MPEPTIDEK" in forms) is not excise and ("PEPTIDEK" in forms) is excise
+        assert ("[UNIMOD:765]-MMSTDEQK" in forms) is not excise and ("MSTDEQK" in forms) is excise
+        families = {p["modified_sequence"]: p["peptide_id"] for p in library.peptides.to_pylist()}
+        deleted = set(library.peptide_deletions.column("peptide_id").to_pylist())
+        assert families.get("PEPTIDEK", families.get("[UNIMOD:765]-MPEPTIDEK")) not in deleted
         counts = library.metadata["x.constellation.search_space"]["counts"]
+        assert counts["deletions_equal_to_target"] >= 1
         assert count_search_space([fasta], s)["peptidoforms_planned"] == counts["peptidoforms_planned"]
 
 
@@ -438,40 +441,34 @@ def test_a_deletions_residue_loss_leaves_its_minimum_length(tmp_path):
     library = build_search_space([fasta], s)
     forms = _forms(library)
     assert "MAK" in forms and "MPK" in forms
-    assert not [f for f in forms if f.startswith("[UNIMOD:765]")]
+    # the span's Met-loss (APK, 3 residues) stands, spelled by the target's
+    # span, beside no deletion; no deletion's Met-loss (2 residues) is made
+    targets = [f for f in forms if f.startswith("[UNIMOD:765]")
+               and not library.peptides.filter(pc.equal(library.peptides.column("modified_sequence"), f))
+               .column("is_decoy")[0].as_py()]  # fmt: skip
+    assert targets == ["[UNIMOD:765]-MAPK"]
+    assert "APK" not in forms
     counts = library.metadata["x.constellation.search_space"]["counts"]
     assert count_search_space([fasta], s)["peptidoforms_planned"] == counts["peptidoforms_planned"]
 
 
 def test_a_target_met_loss_does_not_yield_to_a_decoy(tmp_path):
-    # pin: a decoy's route alone never takes a target's molecule (B's
-    # reversed protein, a decoy, holds PEPTIDEK; no target does)
+    # pin: a decoy's route never takes a target's molecule: B's reversed
+    # protein, a decoy, makes PEPTIDEK, which is the target's
+    # [UNIMOD:765]-MPEPTIDEK (since the tenth Claude review of §2 one row,
+    # the target's, which its decoy protein does not claim)
     fasta = _fasta(tmp_path, "MPEPTIDEKAAGR", "GGRKEDITPEP")
     s = _settings(("UNIMOD:765", "variable"), missed=0, decoys=(DecoySet("reverse-protein"),))
     library = build_search_space([fasta], s)
     rows = {p["modified_sequence"]: p["is_decoy"] for p in library.peptides.to_pylist()}
-    assert rows.get("PEPTIDEK") is True
+    assert "PEPTIDEK" not in rows
     assert rows.get("[UNIMOD:765]-MPEPTIDEK") is False
 
 
-_MET_LOSS_SPELLING = re.compile(r"^(<[^>]*>)*\[UNIMOD:765\]-M")
-
-
-def _molecule(modseq: str) -> str:
-    """A form's molecule, spelled without a Met-loss: its rest, with what
-    stays on it."""
-    form = parse_proforma(modseq)
-    if not _MET_LOSS_SPELLING.match(modseq):
-        return format_proforma(form)
-    from dataclasses import replace
-
-    rest = replace(
-        form,
-        sequence=form.sequence[1:],
-        residue_mods={i - 1: t for i, t in form.residue_mods.items() if i > 0},
-        n_term_mods=(),
-    )
-    return format_proforma(rest)
+# a form's molecule, every residue loss written as its residue's absence
+# (the tenth review generalised this from UNIMOD:765 alone: 924c1db held
+# EDITPEPK-[UNIMOD:313] beside EDITPEP, which a 765-only normaliser missed)
+from test_search_space_deletions_tenth_review import molecule as _molecule  # noqa: E402
 
 
 POOL = [("UNIMOD:765", "variable"), ("Oxidation@M", "variable"), ("Acetyl@Protein N-term", "fixed"),
@@ -596,35 +593,38 @@ def test_a_light_only_label_labels_nothing(tmp_path):
     assert experimental_record(s)["labels"] == ["p.fa=13C"]
 
 
-def test_unimod_923_is_a_label_everywhere():
-    # 2c9e0df: the search space read it as a label, the masses and ladders
-    # as heavy chemistry on a light lysine (no warning; K[188][923]
-    # accepted by atoms)
+def test_unimod_923_is_chemistry_again():
+    # Decision 91 (this file's first form of this test) read UNIMOD:923 as a
+    # label, refusing K[UNIMOD:259][UNIMOD:923]; the tenth review reversed
+    # it (decision 105): 923 adds heavy GlyGly to a lysine as it is, its
+    # classification notwithstanding, so it changes no atom of the chain
     from constellation.core.chem.modifications import UNIMOD
     from constellation.core.sequence import protein
 
     mod = UNIMOD["UNIMOD:923"]
     assert {s.classification for s in mod.all_specificities} == {"Isotopic label"}
-    assert _is_label(mod)
-    assert experimental_record(_settings(("UNIMOD:923@K", "variable")))["rules"]
-    for call, what in ((lambda: peptide_masses([parse_proforma("PEPTIDEK[UNIMOD:923]")]), "masses"),
-                       (lambda: fragment_ladder_arrays_batch([parse_proforma("PEPTIDEK[UNIMOD:923]")]), "ladders"),
-                       (lambda: fragment_channels([parse_proforma("PEPTIDEK[UNIMOD:923]")], np.array([0]),
-                                                  np.array([2]), ChannelSettings()), "channels")):  # fmt: skip
+    assert not _is_label(mod)
+    assert experimental_record(_settings(("UNIMOD:923@K", "variable"))) is None
+    for call in (lambda: peptide_masses([parse_proforma("PEPTIDEK[UNIMOD:923]")]),
+                 lambda: fragment_ladder_arrays_batch([parse_proforma("PEPTIDEK[UNIMOD:923]")]),
+                 lambda: fragment_channels([parse_proforma("PEPTIDEK[UNIMOD:923]")], np.array([0]),
+                                           np.array([2]), ChannelSettings())):  # fmt: skip
         protein._EXPERIMENTAL_WARNED.clear()
-        with pytest.warns(ExperimentalWarning):
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", ExperimentalWarning)
             call()
-    with pytest.raises(ImpossibleCompositionError):
-        mass("PEPTIDEK[UNIMOD:188][UNIMOD:923]")
-
-
-def test_unimod_923_beside_a_removal_takes_its_heavy_carbons():
-    # 2c9e0df: 543.330949 (923 read as heavy chemistry on a light lysine).
-    # The label made four of the lysine's six carbons heavy, so a removal
-    # of three takes one of them
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", ExperimentalWarning)
-        assert mass("AK[UNIMOD:923][Formula:C-3]GGK") == pytest.approx(542.327594, abs=2e-6)
+        assert mass("PEPTIDEK[UNIMOD:188][UNIMOD:923]") == pytest.approx(1053.525473, abs=2e-6)
+
+
+def test_unimod_923_beside_a_removal_takes_light_carbons():
+    # Under decision 91, 542.327594 (the removal taking one of the heavy
+    # carbons it read a label as making); 923 being chemistry again (decision
+    # 105), the lysine's six carbons are light and a removal takes three
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", ExperimentalWarning)
+        assert mass("AK[UNIMOD:923][Formula:C-3]GGK") == pytest.approx(543.330949, abs=2e-6)
 
 
 # ── science F1: UNIMOD:822's nitrogen is the glycine's ─────────────────
@@ -672,10 +672,10 @@ def test_the_glycine_losss_ions_keep_its_nitrogen():
      ((("UNIMOD:313@Protein C-term", "variable"),), dict())],
 )  # fmt: skip
 def test_every_residue_loss_space_carries_the_third_chemistry_revision(rules, digestion):
-    # 2c9e0df: revision 2 (and the third row none)
+    # 2c9e0df: revision 2 (and the third row none); 4 since the tenth review
     s = SearchSpaceSettings(digestion=Digestion(**digestion), rules=tuple(ModRule.parse(r, k) for r, k in rules))
-    assert MODE_REVISIONS["residue_chemistry"] == 3
-    assert search_space_revisions(s) == {"residue_chemistry": 3}
+    assert MODE_REVISIONS["residue_chemistry"] == 4
+    assert search_space_revisions(s) == {"residue_chemistry": 4}
 
 
 # ── boundaries I3: the refusal names the rule's terminus ───────────────

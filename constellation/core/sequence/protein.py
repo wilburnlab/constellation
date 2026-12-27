@@ -624,12 +624,6 @@ class _Conflict:
     keys: frozenset[str]
     fixed_in: bool
     only: frozenset[str] | None = None
-    #: Whether the count and the walk hold to it (:func:`_guarding`). A
-    #: fixed C-terminal loss that an N-terminal one may displace is applied
-    #: by the build alone, after the displacement; the count and the walk
-    #: hold to its inverse, which says when it stands (the sixth Claude
-    #: review of §2, science F2).
-    counted: bool = True
 
     def takes(self, key: str) -> bool:
         """Whether a modification ``key`` in a guarded slot is refused."""
@@ -672,6 +666,11 @@ class _ModPlan:
     groups: dict[_Slot, list[tuple[int, ...]]]
     conflicts: tuple[_Conflict, ...] = ()
     reached: dict[tuple[_Slot, str], tuple[str, ...]] = field(default_factory=dict)
+    #: Groups of slots of which each form fills at least one with a
+    #: variable candidate: where a fixed residue loss cannot stand (it would
+    #: leave fewer than ``min_remaining`` residues) every form replaces it
+    #: or there is none (the tenth Claude review of §2, boundaries F1).
+    required: tuple[frozenset[_Slot], ...] = ()
 
 
 def _plan_modforms(
@@ -689,13 +688,19 @@ def _plan_modforms(
     limit_groups: Sequence[tuple[str, Sequence[str], int]] | None = None,
     skip_placements: frozenset[tuple[str, str, str]] | None = None,
     min_remaining: int = 1,
-) -> _ModPlan:
+) -> tuple[_ModPlan, ...]:
     """Validate a modification spec against one peptide and lay out its
-    slots. Shared by :func:`enumerate_modforms` and :func:`count_modforms`."""
+    slots: one plan, or two where residue losses at both termini cannot
+    both stand (below). Shared by :func:`enumerate_modforms` and
+    :func:`count_modforms`."""
     if validate_alphabet:
         validate(peptide, AA)
     if max_variable < 0:
         raise ValueError(f"max_variable must be >= 0, got {max_variable}")
+    # an integer, not a bool, a float or NaN, which switched the floor off
+    # (the tenth Claude review of §2, boundaries F7)
+    if isinstance(min_remaining, bool) or not isinstance(min_remaining, (int, np.integer)):
+        raise ValueError(f"min_remaining must be an integer >= 1, got {min_remaining!r}")
     if min_remaining < 1:
         raise ValueError(f"min_remaining must be >= 1, got {min_remaining}")
 
@@ -735,13 +740,16 @@ def _plan_modforms(
                 f"isotopic substitution beside it), got {list(keys)}"
             )
 
-    def licensed(key: str, site: str, pos: int | str) -> bool:
+    def too_short(key: str, pos: int | str) -> bool:
         # A residue loss needs ``min_remaining`` residues to be left: never
         # on a one-residue peptide (the fifth Claude review of
         # ladder-evidence §2, science F3), nor where the molecule left is
         # shorter than a search space's shortest peptide (the sixth,
         # boundaries I2: [UNIMOD:765]-MK at min_length 2 is a lone K).
-        if len(peptide) - 1 < min_remaining and pos in (N_TERM, C_TERM) and key in RESIDUE_LOSSES:
+        return len(peptide) - 1 < min_remaining and pos in (N_TERM, C_TERM) and key in RESIDUE_LOSSES
+
+    def licensed(key: str, site: str, pos: int | str, *, length: bool = True) -> bool:
+        if length and too_short(key, pos):
             return False
         if skip_placements and pos in (N_TERM, C_TERM) and peptide:
             if (key, pos, peptide[0] if pos == N_TERM else peptide[-1]) in skip_placements:
@@ -754,6 +762,12 @@ def _plan_modforms(
     # modifications landing on one slot (N-term and Protein N-term rules at
     # a protein's N-terminus) is a contradiction, not a precedence.
     fixed_slots: dict[_Slot, tuple[str, str]] = {}
+    # A fixed residue loss that would leave too short a molecule: every form
+    # carries it, so a form there is one whose variable modification replaces
+    # it, and with none there is no form; until the tenth Claude review of
+    # §2 (boundaries F1) it was passed over and the molecule built without
+    # it (MK under a fixed Met-loss at min_length 2).
+    required: list[frozenset[_Slot]] = []
     # Every site through which each placement reaches its slot, fixed and
     # variable: provenance names each rule behind it (since 2026-11-11; the
     # first site in the spec's order alone made the provenance depend on the
@@ -762,9 +776,13 @@ def _plan_modforms(
     for site, keys in fixed_spec.items():
         for key in keys:
             for pos in _slots_for_site(site, peptide, context):
-                if not licensed(key, site, pos):
+                if not licensed(key, site, pos, length=False):
                     continue
                 slot = (layer_of(key), pos)
+                if too_short(key, pos):
+                    if frozenset({slot}) not in required:
+                        required.append(frozenset({slot}))
+                    continue
                 have = fixed_slots.get(slot)
                 if have is not None and have[0] != key:
                     raise ValueError(
@@ -803,6 +821,70 @@ def _plan_modforms(
                 sites_here = reached.setdefault((slot, key), [])
                 if site not in sites_here:
                     sites_here.append(site)
+    reached_sorted = {k: tuple(sorted(v)) for k, v in reached.items()}
+    if not peptide:
+        return (_finish_plan(peptide, fixed_slots, candidates, required, max_variable, limit_specs, reached,
+                             reached_sorted),)  # fmt: skip
+    # Losses at both termini that would leave fewer than ``min_remaining``
+    # residues (none, on a dipeptide; the fifth Claude review of
+    # ladder-evidence §2, science F3) cannot both stand: the forms are those
+    # with no loss at the N-terminus, and those with one there, in which the
+    # C-terminus holds no loss. A fixed C-terminal loss is then replaced by a
+    # variable modification there, or the form is not made; on a dipeptide
+    # alone the N-terminal loss displaces it, and the residue keeps what is
+    # on it (decision 93: [UNIMOD:765]-MK[UNIMOD:259] under a fixed
+    # Lys-loss). Until the tenth Claude review of §2 one plan held this by
+    # conflicts, which displaced a fixed C-terminal loss on every span of
+    # ``min_remaining`` + 1 residues (boundaries F1) and lost the forms where
+    # a variable modification stood at the C-terminus ([UNIMOD:765]-MK
+    # [Acetyl][UNIMOD:259] beside a variable Amidated; science (b)).
+    def is_loss(entry: tuple[str, str] | None) -> bool:
+        return entry is not None and entry[0] in RESIDUE_LOSSES
+
+    n_fixed, c_fixed = fixed_slots.get(_N_SLOT), fixed_slots.get(_C_SLOT)
+    n_offered = candidates.get(_N_SLOT, [])
+    c_offered = candidates.get(_C_SLOT, [])
+    n_loss = is_loss(n_fixed) or any(k in RESIDUE_LOSSES for k, _ in n_offered)
+    c_loss = is_loss(c_fixed) or any(k in RESIDUE_LOSSES for k, _ in c_offered)
+    if not (len(peptide) >= 2 and len(peptide) - 2 < min_remaining and n_loss and c_loss):
+        return (_finish_plan(peptide, fixed_slots, candidates, required, max_variable, limit_specs, reached,
+                             reached_sorted),)  # fmt: skip
+    plans = []
+    # No loss at the N-terminus.
+    f0, c0, r0 = dict(fixed_slots), dict(candidates), list(required)
+    c0[_N_SLOT] = [(k, si) for k, si in n_offered if k not in RESIDUE_LOSSES]
+    if is_loss(n_fixed):
+        del f0[_N_SLOT]
+        r0.append(frozenset({_N_SLOT}))
+    plans.append(_finish_plan(peptide, f0, c0, r0, max_variable, limit_specs, reached, reached_sorted))
+    # A loss at the N-terminus, none at the C-terminus.
+    f1, c1, r1 = dict(fixed_slots), dict(candidates), list(required)
+    c1[_N_SLOT] = [(k, si) for k, si in n_offered if k in RESIDUE_LOSSES]
+    if not is_loss(n_fixed):
+        f1.pop(_N_SLOT, None)
+        r1.append(frozenset({_N_SLOT}))
+    c1[_C_SLOT] = [(k, si) for k, si in c_offered if k not in RESIDUE_LOSSES]
+    if is_loss(c_fixed):
+        del f1[_C_SLOT]
+        if len(peptide) > 2:
+            r1.append(frozenset({_C_SLOT}))
+    plans.append(_finish_plan(peptide, f1, c1, r1, max_variable, limit_specs, reached, reached_sorted))
+    return tuple(plans)
+
+
+def _finish_plan(
+    peptide: str,
+    fixed_slots: dict[_Slot, tuple[str, str]],
+    candidates: dict[_Slot, list[tuple[str, str]]],
+    required: Sequence[frozenset[_Slot]],
+    max_variable: int,
+    limit_specs: Sequence[tuple[str, frozenset[str] | None, int]],
+    reached: Mapping[tuple[_Slot, str], Sequence[str]],
+    reached_sorted: dict[tuple[_Slot, str], tuple[str, ...]],
+) -> _ModPlan:
+    """A plan from its fixed slots and candidates: the conflicts its
+    terminal modifications make, its slot order and its limit groups."""
+    candidates = {slot: list(c) for slot, c in candidates.items()}
     # A fixed cyclization takes residue 0's side chain and what was on it,
     # in the forms that keep it, and a fixed residue loss its residue; the
     # residue's fixed modification stays in the plan, so a form whose
@@ -815,54 +897,20 @@ def _plan_modforms(
     conflicts: list[_Conflict] = []
     if peptide:
         last = len(peptide) - 1
-        rules: list[tuple[_Slot, tuple[_Slot, ...], frozenset[str], frozenset[str] | None]] = []
-        # Losses at both termini that would leave fewer than
-        # ``min_remaining`` residues (none, on a dipeptide; the fifth Claude
-        # review of ladder-evidence §2, science F3): the N-terminal one
-        # excludes the C-terminal one. First, so that the build drops a
-        # C-terminal loss the N-terminal one displaces before that loss
-        # takes its residue's modifications (the sixth, science F2:
-        # [UNIMOD:765]-MR without the fixed R[UNIMOD:267]).
-        displaces = len(peptide) - 2 < min_remaining
-        if displaces:
-            rules.append((_N_SLOT, (_C_SLOT,), RESIDUE_LOSSES, RESIDUE_LOSSES))
-        rules += [
+        rules: list[tuple[_Slot, tuple[_Slot, ...], frozenset[str], frozenset[str] | None]] = [
             (_N_SLOT, ((_CHEM, 0),), SIDE_CHAIN_CYCLIZATIONS | RESIDUE_LOSSES, None),
             (_N_SLOT, ((_LABEL, 0),), RESIDUE_LOSSES, None),
             (_C_SLOT, ((_CHEM, last), (_LABEL, last)), RESIDUE_LOSSES, None),
         ]
-        n_fixed = fixed_slots.get(_N_SLOT, ("",))[0]
-        n_offered = [k for k, _ in candidates.get(_N_SLOT, ())]
         for term, guarded, keys, only in rules:
             fixed_in = fixed_slots.get(term, ("",))[0] in keys
             offered = [k for k, _ in candidates.get(term, ())]
             if not (fixed_in or any(k in keys for k in offered)):
                 continue
-            # A fixed C-terminal loss that an N-terminal loss (fixed, or
-            # offered) displaces: the residue it would take is kept in the
-            # forms that lose the N-terminal residue, with what is on it.
-            displaced = (
-                displaces and term == _C_SLOT and fixed_in and only is None
-                and (n_fixed in RESIDUE_LOSSES or any(k in RESIDUE_LOSSES for k in n_offered))
-            )  # fmt: skip
-            if fixed_in and all(k in keys for k in offered) and not displaced:
+            if fixed_in and all(k in keys for k in offered):
                 # Every form keeps such a modification, which takes the slots.
                 for slot in guarded:
-                    if only is None:
-                        candidates.pop(slot, None)
-                    elif slot in candidates:
-                        candidates[slot] = [(k, s) for k, s in candidates[slot] if k not in only]
-            if displaced and all(k in keys for k in offered):
-                # It stands unless the N-terminus holds a loss: the count and
-                # the walk hold to that inverse (its terminus the N-terminus,
-                # its keys what may stand there other than a loss), and the
-                # build to the C-terminal loss itself, after the displacement.
-                conflicts.append(_Conflict(term, guarded, keys, fixed_in, only, counted=False))
-                stays = frozenset(k for k in (n_fixed, *n_offered) if k and k not in RESIDUE_LOSSES)
-                if stays or n_fixed not in RESIDUE_LOSSES:
-                    conflicts.append(_Conflict(_N_SLOT, guarded, stays, n_fixed not in RESIDUE_LOSSES, None,
-                                               counted=True))  # fmt: skip
-                continue
+                    candidates.pop(slot, None)
             conflicts.append(_Conflict(term, guarded, keys, fixed_in, only))
     candidates = {slot: c for slot, c in candidates.items() if c}
     groups = {
@@ -874,14 +922,15 @@ def _plan_modforms(
 
     ordered = sorted(candidates, key=_slot_order)
     return _ModPlan(
-        fixed=fixed_slots,
+        fixed=dict(fixed_slots),
         candidates=candidates,
         ordered=ordered,
         k_max=min(max_variable, len(ordered)),
         limits=tuple(limit for _k, _s, limit in limit_specs),
         groups=groups,
         conflicts=tuple(conflicts),
-        reached={k: tuple(sorted(v)) for k, v in reached.items()},
+        reached=reached_sorted,
+        required=tuple(dict.fromkeys(required)),
     )
 
 
@@ -889,7 +938,7 @@ def _guarding(plan: _ModPlan) -> tuple[list[_Conflict], dict[_Slot, list[int]], 
     """A plan's conflicts that guard a slot it may fill (those whose
     guarded slots are all empty constrain nothing), and per slot the
     indices of those it is the terminus or a guarded slot of."""
-    live = [c for c in plan.conflicts if c.counted and any(g in plan.candidates for g in c.guarded)]
+    live = [c for c in plan.conflicts if any(g in plan.candidates for g in c.guarded)]
     term_of: dict[_Slot, list[int]] = {}
     guard_of: dict[_Slot, list[int]] = {}
     for i, c in enumerate(live):
@@ -899,14 +948,28 @@ def _guarding(plan: _ModPlan) -> tuple[list[_Conflict], dict[_Slot, list[int]], 
     return live, term_of, guard_of
 
 
-def _count_planned(plan: _ModPlan) -> int:
+def _count_plans(plans: Sequence[_ModPlan]) -> int:
+    """How many forms the plans give: each one's assignments, those leaving
+    every slot of a required group empty taken away by inclusion and
+    exclusion over the groups."""
+    total = 0
+    for plan in plans:
+        req = plan.required
+        for r in range(len(req) + 1):
+            for subset in itertools.combinations(req, r):
+                total += (-1) ** r * _count_planned(plan, frozenset().union(*subset))
+    return total
+
+
+def _count_planned(plan: _ModPlan, empty: frozenset[_Slot] = frozenset()) -> int:
     """How many variable assignments a plan has: up to ``k_max`` slots
     occupied, each by one of its candidates, no group of placements over
     its limit, no slot filled that the modification at its terminus takes
     (``plan.conflicts``). A DP over the slots, polynomial in their number:
     states are (occupied, counts of the limited groups, two bits a
     conflict: a guarded slot filled before its terminus, and the terminus
-    holding a modification that takes the slots)."""
+    holding a modification that takes the slots). The slots in ``empty``
+    are left empty in every assignment counted."""
     limits = plan.limits
     live, term_of, guard_of = _guarding(plan)
     states: dict[tuple[int, tuple[int, ...], int], int] = {(0, (0,) * len(limits), 0): 1}
@@ -925,7 +988,7 @@ def _count_planned(plan: _ModPlan) -> int:
                 state = (k, counts, flags)
                 nxt[state] = nxt.get(state, 0) + ways
         for (k, counts, flags), ways in states.items():
-            if k == plan.k_max:
+            if k == plan.k_max or slot in empty:
                 continue
             for (key, _site), in_groups in zip(plan.candidates[slot], plan.groups[slot], strict=True):
                 hit = [c for c in guards if live[c].takes(key)]
@@ -1053,7 +1116,7 @@ def count_modforms(
     arguments, without building them (so a budget can be checked first).
     Polynomial in the number of sites: thirty methionines with oxidation
     variable count to 2**30 at once."""
-    return _count_planned(
+    return _count_plans(
         _plan_modforms(
             peptide,
             fixed=fixed,
@@ -1156,7 +1219,7 @@ def enumerate_modforms(
     rather than silently truncating, since a truncated set reads
     downstream as a complete one.
     """
-    plan = _plan_modforms(
+    plans = _plan_modforms(
         peptide,
         fixed=fixed,
         variable=variable,
@@ -1172,7 +1235,7 @@ def enumerate_modforms(
         min_remaining=min_remaining,
     )
     if max_forms is not None:
-        total = _count_planned(plan)
+        total = _count_plans(plans)
         if total > max_forms:
             raise ValueError(
                 f"{peptide} would yield {total} modforms, exceeding max_forms="
@@ -1180,63 +1243,71 @@ def enumerate_modforms(
             )
 
     length = len(peptide)
-
-    def entry(slot: _Slot, key: str, site: str, origin: ModOrigin) -> tuple:
-        # (position, layer, tag, its PlacedMod, where it is listed, key)
-        layer, pos = slot
-        placed = PlacedMod(pos, key, origin, site, plan.reached.get((slot, key), (site,))) if return_origin else None
-        return (pos, layer, _tagged(key), placed, (_place_order(pos, length), layer), key)
-
-    entries = [[entry(slot, key, site, "variable") for key, site in plan.candidates[slot]] for slot in plan.ordered]
-    fixed_entries = [entry(slot, key, site, "fixed") for slot, (key, site) in plan.fixed.items()]
-    # One modification per position and nothing replaced: the common case,
-    # built without sorting or merging.
-    simple = all(layer == _CHEM for layer, _ in (*plan.fixed, *plan.candidates)) and not plan.conflicts
-    fixed_res = {e[0]: (e[2],) for e in fixed_entries if isinstance(e[0], int)}
-    fixed_n = tuple(e[2] for e in fixed_entries if e[0] == N_TERM)
-    fixed_c = tuple(e[2] for e in fixed_entries if e[0] == C_TERM)
-    by_listing = itemgetter(4)
-    # A variable modification may stand in for a fixed one on its slot.
-    replaces = any(slot in plan.fixed for slot in plan.candidates)
-    fixed_all = fixed_entries
-
     forms: list = []
-    for slot_index, picks in _assignments(plan):
-        chosen = [entries[i][j] for i, j in zip(slot_index, picks, strict=True)]
-        if replaces:
-            taken = {(e[1], e[0]) for e in chosen}
-            fixed_entries = [e for e in fixed_all if (e[1], e[0]) not in taken]
-        if simple:
-            residue_mods = dict(fixed_res)
-            n_term, c_term = fixed_n, fixed_c
-            for pos, _layer, t, _pm, _at, _key in chosen:
-                if pos == N_TERM:
-                    n_term = (t,)
-                elif pos == C_TERM:
-                    c_term = (t,)
-                else:
-                    residue_mods[pos] = (t,)
-            listed = sorted([*fixed_entries, *chosen], key=by_listing) if return_origin else ()
-        else:
-            here = [*fixed_entries, *chosen]
-            for c in plan.conflicts:
-                if any((e[1], e[0]) == c.term and e[5] in c.keys for e in here):
-                    # a cyclization takes residue 0's side chain and what was
-                    # on it; a residue loss its residue and what was on it
-                    here = [e for e in here if (e[1], e[0]) not in c.guarded or not c.takes(e[5])]
-            listed = sorted(here, key=by_listing)
-            at: dict[int | str, tuple[TaggedMod, ...]] = {}
-            for e in listed:
-                at[e[0]] = (*at.get(e[0], ()), e[2])
-            residue_mods = {pos: t for pos, t in at.items() if isinstance(pos, int)}
-            n_term, c_term = at.get(N_TERM, ()), at.get(C_TERM, ())
-        form = Peptidoform(
-            sequence=peptide, residue_mods=residue_mods, n_term_mods=n_term, c_term_mods=c_term
-        )
-        if return_origin:
-            forms.append((form, tuple(e[3] for e in listed)))
-        else:
-            forms.append(form)
+    for plan in plans:
+        index = {slot: i for i, slot in enumerate(plan.ordered)}
+        # each required group as the indices of its slots that may be filled
+        required = [frozenset(index[g] for g in group if g in index) for group in plan.required]
+        if any(not group for group in required):
+            continue
+
+        def entry(slot: _Slot, key: str, site: str, origin: ModOrigin) -> tuple:
+            # (position, layer, tag, its PlacedMod, where it is listed, key)
+            layer, pos = slot
+            placed = PlacedMod(pos, key, origin, site, plan.reached.get((slot, key), (site,))) if return_origin else None
+            return (pos, layer, _tagged(key), placed, (_place_order(pos, length), layer), key)
+
+        entries = [[entry(slot, key, site, "variable") for key, site in plan.candidates[slot]] for slot in plan.ordered]
+        fixed_entries = [entry(slot, key, site, "fixed") for slot, (key, site) in plan.fixed.items()]
+        # One modification per position and nothing replaced: the common case,
+        # built without sorting or merging.
+        simple = all(layer == _CHEM for layer, _ in (*plan.fixed, *plan.candidates)) and not plan.conflicts
+        fixed_res = {e[0]: (e[2],) for e in fixed_entries if isinstance(e[0], int)}
+        fixed_n = tuple(e[2] for e in fixed_entries if e[0] == N_TERM)
+        fixed_c = tuple(e[2] for e in fixed_entries if e[0] == C_TERM)
+        by_listing = itemgetter(4)
+        # A variable modification may stand in for a fixed one on its slot.
+        replaces = any(slot in plan.fixed for slot in plan.candidates)
+        fixed_all = fixed_entries
+
+        for slot_index, picks in _assignments(plan):
+            if required and not all(group & set(slot_index) for group in required):
+                continue
+            chosen = [entries[i][j] for i, j in zip(slot_index, picks, strict=True)]
+            if replaces:
+                taken = {(e[1], e[0]) for e in chosen}
+                fixed_entries = [e for e in fixed_all if (e[1], e[0]) not in taken]
+            if simple:
+                residue_mods = dict(fixed_res)
+                n_term, c_term = fixed_n, fixed_c
+                for pos, _layer, t, _pm, _at, _key in chosen:
+                    if pos == N_TERM:
+                        n_term = (t,)
+                    elif pos == C_TERM:
+                        c_term = (t,)
+                    else:
+                        residue_mods[pos] = (t,)
+                listed = sorted([*fixed_entries, *chosen], key=by_listing) if return_origin else ()
+            else:
+                here = [*fixed_entries, *chosen]
+                for c in plan.conflicts:
+                    if any((e[1], e[0]) == c.term and e[5] in c.keys for e in here):
+                        # a cyclization takes residue 0's side chain and what was
+                        # on it; a residue loss its residue and what was on it
+                        here = [e for e in here if (e[1], e[0]) not in c.guarded or not c.takes(e[5])]
+                listed = sorted(here, key=by_listing)
+                at: dict[int | str, tuple[TaggedMod, ...]] = {}
+                for e in listed:
+                    at[e[0]] = (*at.get(e[0], ()), e[2])
+                residue_mods = {pos: t for pos, t in at.items() if isinstance(pos, int)}
+                n_term, c_term = at.get(N_TERM, ()), at.get(C_TERM, ())
+            form = Peptidoform(
+                sequence=peptide, residue_mods=residue_mods, n_term_mods=n_term, c_term_mods=c_term
+            )
+            if return_origin:
+                forms.append((form, tuple(e[3] for e in listed)))
+            else:
+                forms.append(form)
     return forms
 
 
@@ -1835,7 +1906,7 @@ def taken_atoms(modref: ModRef, vocab: ModVocab = UNIMOD) -> np.ndarray | None:
     out[:n] = np.minimum(counts, 0)
     if not (modref.cv == "INFO" or modref.formula is not None or (modref.accession is None and modref.name is None)):
         mod = vocab.get(_modref_lookup_key(modref))
-        labels = mod.is_isotopic_substitution or any(a.startswith("Label:") for a in mod.aliases)
+        labels = _is_label_mod(mod)
         part = _label_part(mod) if labels and not mod.is_isotopic_substitution else None
         for label, count in mod.heavy_atoms.items():
             e = ELEMENTS.index(parse_isotope_label(label)[1])
@@ -1849,6 +1920,28 @@ def taken_atoms(modref: ModRef, vocab: ModVocab = UNIMOD) -> np.ndarray | None:
                     out[n + e] -= max(0, count - max(int(counts[e]), 0))
             out[2 * n + e] += count
     return out if out.any() else None
+
+
+#: ``Label:`` combinations whose heavy atoms are the chemistry's own, not
+#: the residue's: UNIMOD:923, ``Label:13C(4)15N(2)+GG``, whose label part is
+#: exactly the diglycine's four carbons and two nitrogens (no lysine
+#: isotopologue in use is 13C(4)15N(2)), so heavy ubiquitin's remnant on a
+#: light lysine: chemistry carrying isotopes of its own, as TMT does, and
+#: never a label (:func:`_is_label_mod`). UNIMOD's classification says what
+#: a modification is for, not where its atoms are. Decision 91 (the ninth
+#: Claude review of §2) read it as a label by its classification, which
+#: put its heavy atoms on the lysine and refused PEPK[UNIMOD:259]
+#: [UNIMOD:923]R; the tenth reverted it (science F6): 753.419376 again.
+_HEAVY_CHEMISTRY = frozenset({"UNIMOD:923"})
+
+
+def _is_label_mod(mod) -> bool:
+    """Whether a modification is an isotope label of its residue: an
+    isotopic substitution, or a ``Label:`` combination whose label part is
+    the residue's (not :data:`_HEAVY_CHEMISTRY`)."""
+    return mod.is_isotopic_substitution or (
+        mod.id not in _HEAVY_CHEMISTRY and any(a.startswith("Label:") for a in mod.aliases)
+    )
 
 
 _LABEL_PART = regex.compile(r"(\d+)([A-Z][a-z]?)\((\d+)\)")
@@ -1872,18 +1965,15 @@ def _label_part(mod) -> dict[str, int] | None:
     of ``Label:13C(6)+Acetyl``: SILAC lysine K6, then acetylated): the
     chemistry's atoms are light, or carry isotopes of their own
     (``+Methyl:2H(3)13C(1)``, ``+TMT6plex``). None where it has no such
-    title. UNIMOD:923 (``Label:13C(4)15N(2)+GG``), classified by UNIMOD an
-    isotopic label, is read so too: four carbons and two nitrogens of its
-    lysine made heavy. From the fifth Claude review of §2 to the sixth it
-    was read as heavy diglycine on a light lysine in the masses and ladders
-    while the search space counted it a label, so neither its warnings nor
-    its atoms agreed with its record (boundaries F4; for the PI to
-    confirm).
+    title, or its heavy atoms are the chemistry's (:data:`_HEAVY_CHEMISTRY`;
+    since the tenth Claude review of §2 the search space reads it so too).
     Until the fifth Claude review of §2 the heavy atoms its skeleton did
     not add were taken as the residue's (four carbons for
     ``Label:13C(6)+Acetyl``, whose acetyl adds two), so its two spellings
     (``K[UNIMOD:835]``, ``K[Label:13C(6)][Acetyl]``) differed in mass beside
     a removal, and two of it fitted one lysine (science F2)."""
+    if mod.id in _HEAVY_CHEMISTRY:
+        return None
     for alias in mod.aliases:
         if alias.startswith("Label:") and "+" in alias:
             found = _label_part_of(mod.id, alias)
@@ -2049,9 +2139,7 @@ def _refuse_label_with_heavy_modification(peptidoform: Peptidoform, vocab: ModVo
             mod = vocab.get(_modref_lookup_key(modref))
         except KeyError:
             continue  # the walk refuses an unknown key itself
-        labels = bool(mod.heavy_atoms) and (
-            mod.is_isotopic_substitution or any(a.startswith("Label:") for a in mod.aliases)
-        )
+        labels = bool(mod.heavy_atoms) and _is_label_mod(mod)
         if memo is not None:
             memo[modref] = labels
         if labels:

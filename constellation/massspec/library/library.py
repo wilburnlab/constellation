@@ -182,10 +182,20 @@ class Library:
         if pc.any(orphan).as_py():
             sample = joined.filter(orphan).select(list(SPAN_KEY)).slice(0, 3).to_pylist()
             raise ValueError(f"SPAN_PEPTIDE_EDGE names spans not in PEPTIDE_SPAN_TABLE: {sample}")
-        differ = pc.not_equal(joined.column("sequence"), joined.column("peptide_sequence"))
+        # A span making its peptide through a residue loss (``n_loss`` /
+        # ``c_loss``) is the peptide's sequence with that residue.
+        lossy = pc.or_(pc.is_valid(joined.column("n_loss")), pc.is_valid(joined.column("c_loss")))
+        plain = joined.filter(pc.invert(lossy))
+        differ = pc.not_equal(plain.column("sequence"), plain.column("peptide_sequence"))
         if pc.any(differ).as_py():
-            sample = joined.filter(differ).select(["peptide_id", "sequence", "peptide_sequence"]).slice(0, 3).to_pylist()
+            sample = plain.filter(differ).select(["peptide_id", "sequence", "peptide_sequence"]).slice(0, 3).to_pylist()
             raise ValueError(f"a span's sequence is not its peptide's: {sample}")
+        through = joined.filter(lossy).select(["sequence", "peptide_sequence", "n_loss", "c_loss"])
+        for row in through.group_by(through.column_names).aggregate([]).to_pylist():
+            if _less_losses(row["sequence"], row["n_loss"], row["c_loss"]) != row["peptide_sequence"]:
+                raise ValueError(
+                    f"a span's sequence less its residue loss is not its peptide's: {row}"
+                )
         projected = _sorted_pairs(
             pa.concat_tables([edges.select(["protein_id", "peptide_id"]).cast(_PAIRS), deletion_pairs])
             .group_by(["protein_id", "peptide_id"])
@@ -285,13 +295,16 @@ class Library:
         # deletion's: where that deletion is held, the parent less the run's
         # residue is its sequence exactly, not only a permutation of the
         # decoy's (M10: a decoy of PPTIDEK could name EPTPIDEK less its E).
-        columns = ["parent_sequence", "position", "run_length", "residue", "sequence", "spanned", "source_sequence"]
+        columns = ["parent_sequence", "position", "run_length", "residue", "sequence", "spanned", "source_sequence",
+                   "n_loss", "c_loss"]  # fmt: skip
         edits = joined.select(columns).group_by(columns).aggregate([])
-        for parent, position, run, residue, sequence, has_span, source in zip(
+        for parent, position, run, residue, sequence, has_span, source, n_loss, c_loss in zip(
             *(edits.column(c).to_pylist() for c in columns), strict=True
         ):  # fmt: skip
             end = position + run
             less = parent[:position] + parent[position + 1 :] if 0 <= position < len(parent) else None
+            if less is not None and (n_loss is not None or c_loss is not None):
+                less = _less_losses(less, n_loss, c_loss)
             if not (
                 0 <= position < end <= len(parent)
                 and len(residue) == 1
@@ -726,6 +739,22 @@ _PREDICTION_METADATA_PREFIX = "x.massspec.prediction."
 # ──────────────────────────────────────────────────────────────────────
 # Validation helpers
 # ──────────────────────────────────────────────────────────────────────
+
+
+def _less_losses(sequence: str, n_loss: str | None, c_loss: str | None) -> str | None:
+    """``sequence`` less the terminal residues ``n_loss`` and ``c_loss``
+    remove (each a residue loss of ``RESIDUE_LOSS_RESIDUE``, which must be
+    the residue there); None where one is not a residue loss, is not that
+    residue's, or would leave nothing."""
+    from constellation.core.sequence.protein import RESIDUE_LOSS_RESIDUE
+
+    for loss, at in ((n_loss, 0), (c_loss, -1)):
+        if loss is None:
+            continue
+        if RESIDUE_LOSS_RESIDUE.get(loss) is None or not sequence or sequence[at] != RESIDUE_LOSS_RESIDUE[loss]:
+            return None
+        sequence = sequence[1:] if at == 0 else sequence[:-1]
+    return sequence or None
 
 
 def _refuse_old_deletion_table(table: pa.Table) -> None:

@@ -158,12 +158,28 @@ MAIN_KEYS = {
 }
 
 
+class _WithEdges:
+    """A library read with another SPAN_PEPTIDE_EDGE (a Library would cast
+    it back to its schema)."""
+
+    def __init__(self, library, span_peptide) -> None:
+        self._library, self.span_peptide = library, span_peptide
+
+    def __getattr__(self, name):
+        return getattr(self._library, name)
+
+
 @pytest.mark.parametrize("name", sorted(BASELINE_CONFIGS))
 def test_without_deletions_the_output_is_mains(name: str, tmp_path: Path) -> None:
     fasta = _write_baseline_fasta(tmp_path)
     settings = BASELINE_CONFIGS[name]
     library = build_search_space([fasta], settings)
-    assert library_digest(library) == MAIN_DIGESTS[name]
+    # SPAN_PEPTIDE_EDGE gained n_loss / c_loss in the tenth Claude review of
+    # §2, null on every edge of a space without a residue loss: with them
+    # dropped, main's bytes
+    edges = library.span_peptide
+    assert edges.column("n_loss").null_count == edges.num_rows == edges.column("c_loss").null_count
+    assert library_digest(_WithEdges(library, edges.drop_columns(["n_loss", "c_loss"]))) == MAIN_DIGESTS[name]
     # A reverse-protein space has a revision of its own since Codex's second
     # review of §2 (H4): one main made is rebuilt on --resume, since the
     # first review's H2 changed what such a space holds where a reversed
@@ -174,8 +190,9 @@ def test_without_deletions_the_output_is_mains(name: str, tmp_path: Path) -> Non
     # main's.
     revisions = library.metadata["x.constellation.search_space"].get("revisions")
     # A labelled space has the labels revision (the fifth Claude review of
-    # §2, F5: its metadata says it is experimental).
-    assert revisions == {"reverse_protein": {"reverse_protein": 1}, "labelled_windowed": {"labels": 1}}.get(name)
+    # §2, F5: its metadata says it is experimental), 2 since the tenth (its
+    # experimental record no longer lists a light entry, boundaries F5).
+    assert revisions == {"reverse_protein": {"reverse_protein": 1}, "labelled_windowed": {"labels": 2}}.get(name)
     if name in ("reverse_protein", "labelled_windowed"):
         assert search_space_key([fasta], settings) != MAIN_KEYS[name]
     else:

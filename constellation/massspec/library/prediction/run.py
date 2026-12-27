@@ -141,6 +141,11 @@ class PredictionRefused(ValueError):
         super().__init__("precursors the predictors cannot take:\n  " + "\n  ".join(lines))
 
 
+#: The library metadata key recording the ``PREDICTION_LAYOUT`` its
+#: fragments were predicted at (since the tenth Claude review of §2; absent
+#: on a library predicted before).
+LAYOUT_KEY = "x.massspec.prediction.layout"
+
 def _check_predictors(predictors: Mapping[str, Predictor], collision_energy: CollisionEnergy | None) -> None:
     if not predictors:
         raise ValueError("no predictors given")
@@ -340,6 +345,13 @@ def _metadata(source: Mapping[str, Any], report: PredictionReport, predictors: M
         k: v for k, v in report.to_dict().items() if k not in ("predictors", "examples")
     }
     fragments = predictors.get("fragments")
+    if "fragments" in predictors:
+        # the layout its fragments were made at, which a reader of them
+        # names when they do not fit its ions (the tenth Claude review of
+        # §2, boundaries I2)
+        from constellation.massspec.library.prediction import PREDICTION_LAYOUT
+
+        extras[LAYOUT_KEY] = PREDICTION_LAYOUT
     for prop, key, value in (
         ("fragments", "x.massspec.prediction.collision_energy", report.collision_energy),
         (
