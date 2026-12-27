@@ -1547,6 +1547,275 @@ a guarded slot's candidates not dropped from the plan, the walk not pruning a te
   the residue gone and given the id of the form without it?
 - SILAC needs labelled test data before any of decisions 61–64 is trusted (decision 73).
 
+### §2 after the fifth Claude review (2026-12-26)
+
+Two Claude reviewers (boundaries; science and execution; `/var/tmp/ladder-review/claude/s2e-*.md`)
+reviewed `400f44c`. Most of the round's named fixes held on their inputs and their neighbours. They found:
+- **one regression:** a label and UNIMOD:1419 on one site were priced 0.997 Da light;
+- **one class the round left part-built:** a SILAC label and a `Label:` combination on one residue stopped
+  the build, and `--resume` kept an older space holding them;
+- **two readings that gave one molecule two answers:**
+  - a combination made heavy fewer of its residue's atoms than its title names;
+  - a combined residue loss under a global label was priced on its net composition;
+- **older holes:**
+  - phantom ions beside a removed residue;
+  - forms with no residue left;
+  - a Met-loss form duplicating initiator-Met excision;
+  - a residue loss written as a fixed declaration;
+  - unneeded rebuilds;
+  - ladders that did not warn on label paths.
+
+Each finding is fixed or recorded below, with a test in
+`tests/test_search_space_deletions_eighth_review.py`. Of its 100 tests, 79 fail on `400f44c` (counted by
+machine, on an archive of `400f44c` with the new file). The 21 that pass there are marked `pin`. They hold:
+- the label pairs that share no slot;
+- a declared Met-loss alone;
+- the revision's other direction;
+- the plain residue losses under a label;
+- the reviewer's four survivors (E2, E6, L3, W1), which were right at `400f44c`;
+- the corrected helper;
+- the quiet ladders;
+- the unlabelled metadata;
+- a Met-loss with no excised twin.
+
+Two tests of the seventh review's file change:
+- its `ions()` helper named y ions by bond (`y{p+1}`); it now uses `ion_number` (science F4);
+- `UNIMOD:313@Protein C-term` alone no longer carries a revision (decision 78).
+
+`tests/test_search_space_deletions.py`'s main-digest test leaves out the new experimental record, and expects
+the `labels` revision for the labelled space.
+
+**Checks.**
+- **Mutation.** 19 mutants of these fixes, at least one per fix, are each killed by the new file:
+  - the label-pair refusal;
+  - the fixed declarations;
+  - the narrowed revision, both directions;
+  - the chain's take;
+  - the split of named removals;
+  - the title reading;
+  - the dead bonds;
+  - the dipeptide conflict and its key;
+  - the one-residue licence;
+  - the all-removed refusal;
+  - the ladder warning;
+  - the experimental record;
+  - the labels revision;
+  - the Met-loss twin, for spans and for deletions;
+  - the fixed Met-loss refusal;
+  - the excision clause of the revision.
+
+  The reviewer's survivors E2, E6, L3 and W1, applied to this tree, are killed too.
+- **The reviewer's fuzz against its oracle** (`f1_labelfuzz.py`, seeds 1–3, 2,500 forms each):
+  - **The label + UNIMOD:1419 class is gone.** It had 152, 206 and 189 mass rows at `400f44c`. One row is left
+    in seed 3; its 1.003 Da is an acetyl's carbon that the oracle lets a removal take (its convention).
+  - **The verdicts are unchanged.**
+  - **The other mass rows are the oracle's convention, as the reviewer found.** One to five rows per seed are
+    new. Every new row is `K[UNIMOD:835][Formula:C-1]`, where the oracle keeps the old reading of 835 (four C
+    heavy) and production now takes the title's six (decision 82). The separate spelling, `K[Label:13C(6)][Acetyl][Formula:C-1]`,
+    has production's mass.
+- **Self-consistency** (`f2_consist.py`, seeds 1 and 2): batch equals single for masses and natural counts on
+  every accepted form.
+- **The enumeration against the reviewer's oracle** (`e1_enum.py`, seeds 1 and 2, 400 cases each): no
+  disagreement. Seed 2's one `ValueError` is a generated fixed spec with two fixed modifications on one
+  terminus; `400f44c` raises it too.
+- **Short peptides.** 1,404 rule sets on `M`, `R`, `MR`, `MK` and `MRR` give count = build, no duplicate, no
+  form losing every residue, and a mass for every form. Against `400f44c`, 21,696 rule sets on eight peptides
+  and three contexts differ only on one- and two-residue peptides, and only by:
+  - the forms that lost every residue;
+  - on a one-residue peptide, a fixed loss left unplaced;
+  - on a dipeptide, a variable N-terminal loss taking the place of a fixed C-terminal one.
+- **Bit-identity on the reviewer's chemistry population.** The reviewer's `o3_bitident.py` dumps 26 outputs: masses, the four compositions, the ladders (arrays,
+indices, tables), both channel generators, ids and families. It runs over 20,000 search-space forms and the
+6,000-form chemistry population, which includes Met-loss, Gly-loss+Amide and label rows.
+- **Acceptance:** 5,958 of 6,000 are accepted at both trees, the same forms.
+- **Byte-identical to `400f44c`:** 17 of the 26 outputs, including every output on the search-space
+  population.
+- **What changes, all on the chemistry population:**
+  - **Masses, labelled counts and natural counts** differ on 51 rows. Every one is UNIMOD:822 under a label
+    whose element it re-prices (decision 79):
+    - `<2H>`: −1.006277 on 23 rows;
+    - `<15N>` or `<13C><15N>`: −0.997035 on 28 rows.
+
+    Its 93 other rows have no label or a `<13C>`, `<18O>` or `<34S>` label, and are unchanged.
+  - **The ladders** (arrays, indices, tables) and both channel generators differ only on Met-loss and
+    Gly-loss+Amide rows: the dead bond (decision 83), and the re-priced chain (decision 79).
+- **Cross-version keys** (the boundaries reviewer's `keydiff.py`, extended to 45 rule × label sets, at
+  `9eacac0`, `400f44c` and head):
+  - **The bytes rule holds.** No set keeps its key while any table or the metadata changed, against either
+    tree.
+  - **Unlabelled spaces the fixes did not change keep `9eacac0`'s key.** These are Met-loss with acetyl and
+    excision off, `cam_ox`, `ox` and light 385.
+  - **Every labelled space gets a new key**, from its new experimental record (decision 85).
+  - **Spaces the fixes changed are revised:**
+    - a Met-loss beside excision;
+    - a residue loss beside a rule on its residue;
+    - 1419 under `<15N>`;
+    - 766 / 822 under a label;
+    - R10 with ornithine.
+  - **Rebuilt though their bytes are unchanged:** against `400f44c` only, three unlabelled sets that
+    `400f44c` revised (`metloss_acetyl` and `metloss_ox` with excision off, Lys-loss with acetyl on K).
+    `400f44c` is unmerged, and a rebuild is the safe direction.
+  - **Revised for chemistry though its tables are unchanged:** `15N_822`, whose FASTA has no
+    protein-C-terminal glycine. Its key changes anyway, through its experimental record. The revision is
+    decided from the rules and cannot see the proteins.
+
+**Decisions**
+
+76. **A `Label:` combination holds its residue's one isotope slot** (boundaries F1). A combination is an
+    isotope label, and a residue holds one: a substitution and a combination on one residue are refused
+    with the settings, by `check_rule_combinations`, naming both rules ("rules 'UNIMOD:188@K' and
+    'UNIMOD:835@K' both label K: … are isotope labels, and a residue holds one").
+    - **Refused:** 188 + 835, 259 + 835, 184 + 185 on Y, 267 + 1006, and 481 + 834 (possible by atoms, and
+      built at `400f44c`, but still two labels for one slot).
+    - **Not refused:** two substitutions or two combinations on one residue are alternatives in one slot.
+    - **When:** the refusal comes when the settings are made, so the CLI refuses on `--resume` before it takes a finished space.
+      The test simulates the older build: `400f44c` said "already built" with exit 0.
+    - **What is unchanged:** a hand-written form with two labels on one residue is still judged by atoms
+      (`K[481][834]`, a D8 lysine, is a molecule).
+77. **A residue loss written as a fixed terminal declaration is a remover** (boundaries F2).
+    - `core.sequence.protein.removed_residues(peptidoform)` is the one definition of what a form's residue
+      losses remove. It covers:
+      - losses written at a terminus;
+      - a fixed `N-term` / `C-term` declaration that lands (`fixed_mod_on_terminal`);
+      - a loss written on a residue.
+    - Every check reads it, so `<[UNIMOD:765]@N-term>M[Oxidation]PEPTIDEK` and its two siblings are refused
+      everywhere: masses, `precursor_mz`, the four ladders, the compositions, the envelopes, both channel
+      generators and the families. At `400f44c` the masses accepted the first, 15.995 Da heavy.
+    - `<[UNIMOD:765]@N-term>MPEPTIDEK` is `PEPTIDEK`.
+78. **A revision only where the bytes change** (boundaries F3). `_chemistry_revised` now asks whether the
+    rules can meet on a site and an element.
+    - **What revises a space** (each clause is one change of the fourth or fifth review):
+      - a residue loss beside a rule placed on the residue it removes;
+      - an isotope label's rule beside a rule taking atoms of an element it makes heavy, on a residue both
+        reach. A combination meets a residue rule only from the terminus: on the residue they are
+        alternatives in one slot.
+      - a heavy atom's loss under a whole-protein label of its element;
+      - a combined residue loss under a whole-protein label of an element it adds or keeps;
+      - a residue loss where a peptide (or deletion) of one or two residues can be made;
+      - a Met-loss beside initiator-Met excision.
+    - **The revision number.** `MODE_REVISIONS["residue_chemistry"]` is 2, so a space `400f44c` made that this
+      round changes is stale.
+    - **What keeps its key.** A space none of these reaches keeps `9eacac0`'s key and gets no "older code"
+      warning. Two are tested with their `9eacac0` keys pinned.
+    - **The commonest SILAC set gets a new key anyway.** K8 R10 with deamidation has no chemistry revision now,
+      but it gets a new key from decision 85's `labels` revision, because its metadata now says it is
+      experimental. The PI's bytes rule and the reviewer's "keep its key" conflict here. The bytes rule is
+      followed (for the PI to confirm).
+79. **A combined residue loss under a global label prices the residue heavy and its chemistry light**
+    (boundaries F4).
+    - **The fix.** The chain's take of a residue loss is now its whole residue, less the light atoms its
+      chemistry adds (`_chain_taken`, in the masses and the ladder). Until now it was the net composition.
+    - **UNIMOD:766:**
+      - `<13C>[UNIMOD:766]-MPEPTIDEK` = `<13C>[Acetyl]-PEPTIDEK` = 1009.599685. It was +2.00671.
+      - `<2H>[UNIMOD:766]-MPEPTIDEK` = `<2H>[Acetyl]-PEPTIDEK` = 1034.873480. It was +2.01255.
+      - `<15N>` is unchanged.
+    - **UNIMOD:822:** `<15N>PEPTIDEG-[UNIMOD:822]` = `<15N>PEPTIDE-[Amidated]` = 805.355193. It was +0.99703.
+      `<13C>` and `<2H>` agree too.
+    - **Unchanged:** 765, 313 and 1287 remove exactly their residue.
+    - **Ions:** b + y agree with the mass on every form tried.
+80. **Acetyl under `<2H>` keeps the net convention** (boundaries F4's note). `[Acetyl]` adds 42.01056 under
+    `<2H>` as without it: the H it replaces is counted as a D lost and a light H added, net nothing. The
+    replaced amine H is exchangeable, so in solvent it is H anyway. Deamidation under `<15N>` already prices
+    the lost N heavy (−0.013019 Da against light), which is right. Not changed; for the PI.
+81. **A named heavy removal comes from the label once** (science F1, a regression of decision 62).
+    - **The fix.** `_heavy_excess` splits a site's explicit heavy removals (UNIMOD:1419's 15N) out of its
+      element removals and takes them from the label-made pool for the heavy counts, at no extra mass. The
+      modification's own mass already removes a 15N.
+    - **Masses:**
+      - `K[Label:15N(2)][UNIMOD:1419]GG` and `[UNIMOD:1419]-K[Label:15N(2)]GG` are 244.118941.
+      - `[UNIMOD:1419]-C[Label:15N(1)]GG` is 218.036128, b1 86.989912.
+      - `GGR[Label:13C(6)15N(4)][UNIMOD:1419]K` is 408.234251.
+
+      Each was 0.997035 light at `400f44c`.
+    - **Heavy counts.** `K[Label:15N(1)][UNIMOD:1419]GG` has heavy N 0 and natural N 3. It had 1 and 2 at both
+      trees. Its envelope and isotope channels are those of `K[UNIMOD:385]GG`, the same molecule.
+    - **Search spaces are unaffected:** they cannot build these forms (`check_rule` refuses 1419 on light
+      proteins).
+82. **A combination makes heavy what its title names** (science F2).
+    - **The reading.** A `Label:` combination's residue part is read from its title (`Label:13C(6)` of
+      `Label:13C(6)+Acetyl`). Its chemistry is light or carries isotopes of its own. Until now it was "heavy
+      count less what the skeleton adds".
+    - **Entries it changes:** 835, 836, 799, 864, 853, 834, 986, 987, 1004–1007, 2122 and 2123.
+    - **Two spellings now agree, in mass and in verdict:**
+      - `AK[864][Formula:N-1]GGK` = `AK[259][121][Formula:N-1]GGK` = 566.337549;
+      - `AK[835][Formula:C-1]GGK` = its separate spelling = 494.307871;
+      - `AR[1005][372]GGK` = `AR[267][36][372]GGK` = 480.307026;
+      - `AK[864][864]GGK`, `AK[Label:15N(2)][864]GGK` and `AK[799][799]GGK` are refused, as their separate
+        spellings are.
+    - **UNIMOD:923** (`Label:13C(4)15N(2)+GG`) is kept on the old reading, as its heavy atoms are probably the
+      GG's (`_HEAVY_CHEMISTRY`). For the PI.
+83. **No phantom ions, and no form with no residue left** (science F3).
+    - **The ladders.** The ladders leave out the bond beside a removed residue: bond 0 for an N-terminal loss,
+      bond L−2 for a C-terminal one, NaN there in every ladder. Each form's ions are then its molecule's:
+      `[765]-MPEPTIDEK`'s are `PEPTIDEK`'s, `GGGKR-[1287]`'s are `GGGK`'s, `[766]-MPEPK`'s are
+      `[Acetyl]-PEPK`'s.
+    - **Ion names** still count from the written sequence: the b at bond 1 of `[765]-MPEPTIDEK` is named b2.
+      For the PI; not changed.
+    - **Refusals.** A form whose losses remove every residue (`[765]-M`, `[765]-MK-[313]`) is refused at every
+      entry point ("residue losses remove every residue …, so no peptide is left").
+    - **The enumeration never builds one:**
+      - a residue loss is not placed on a one-residue peptide;
+      - on a dipeptide an N-terminal loss excludes a C-terminal one, and nothing else there. `_Conflict`
+        gains `only`, the keys a guarded slot refuses. The count's DP and the build's walk both read it, so
+        count = build.
+
+      At `400f44c` a min-length-1 space built `[765]-MR-[1287]`, water.
+84. **The surviving mutants have tests** (science F4): E2 (the N-terminus's light H), E6 (the excess on
+    its own residue: b4 of `GGGR[13C6 15N4][372]K` 293.161825), L3 (a fixed 1419 at every site) and W1 (a
+    global label alone warns). The seventh review's `ions()` helper named y ions `y{p+1}` with `p` the
+    bond; it now names them `y{L-1-p}` through `ion_number`.
+85. **Label paths are marked everywhere** (F5 of both reviews).
+    - **Warnings.** `fragment_ladder`, `fragment_ladders_batch`, `fragment_ladder_arrays_batch`,
+      `fragment_ladder_indices_batch` ("fragment ladders") and `fragment_channels` ("fragment channels") warn
+      `ExperimentalWarning` once a process on a global label or a modification making a residue's atoms
+      heavy.
+    - **The record.** A labelled search space records `x.massspec.search_space.experimental`
+      (`EXPERIMENTAL_METADATA_KEY`): `what`, `labels` (whole-protein, `target=isotopes`), `rules` (the label
+      rules) and `reason`. `MODE_REVISIONS["labels"] = 1`, so a labelled space made before has a new key
+      and is rebuilt on `--resume` or warned about when read.
+    - **`core/warnings.py`** is unchanged, and byte-identical to §1.3's.
+86. **Peptide keys carry no charge** (boundaries F6). The finding: `canonical_peptide_key("PEPTIDEK/2")` gives
+    `PEPTIDEK`, and families merge it with `PEPTIDEK`. This is by design and not changed. A peptide is
+    charge-naive, and a charge in a peptide's modified sequence is refused where peptides are made
+    (`assign_ids`, decision 72).
+87. **A Met-loss is not built where initiator-Met excision makes its molecule** (science F7).
+    - **The rule.** With excision on, a protein-N-terminal span whose Met-clipped twin is a span too gets no
+      Met-loss: `skip_placements` takes `(UNIMOD:765, N-term, M)` for its group, which is kept apart. The
+      group key and the count's cache carry the flag, so count = build.
+    - **Deletions.** A deletion keeping the Met gets no Met-loss where its clipped sequence is a deletion of
+      the twin.
+    - **What is kept.** The excised form is kept, as the tables cannot give one peptide row two spellings'
+      provenance. A Met-loss whose clipped span is too short to be made is kept, as its only route.
+    - **Refused.** A fixed Met-loss with excision on is refused with the settings ("turn excision off … or
+      make it variable"): every protein N-terminal span would come twice and none with its Met.
+    - **Not changed:** UNIMOD:766 duplicates `[Acetyl]-PEPTIDEK` the same way where an acetyl rule exists.
+      For the PI.
+
+**Recorded, not changed**
+- Science F6 (cost): the reviewer measured masses +4–8 % against `9eacac0` at steady load, and the ladder
+  within noise. Decision 75's +17 % / +11 % was a direction, not a measurement. The masses' extra time is
+  `refuse_impossible_composition`'s per-row checks (ablation C).
+- Boundaries I1–I4 stand, as recorded:
+  - single-member groups and ranges are not counted;
+  - an interior residue loss is accepted;
+  - a cross-link with different modifications on its ends drops one;
+  - `Formula:` on a cross-link's second end.
+- The revision is decided from the rules, not the proteins, so a FASTA with no site for a rule can be
+  revised though its tables are unchanged (`15N_822`).
+
+**Still for the PI**, added:
+- Decision 78: a labelled space gets a new key because its metadata now says it is experimental, which
+  rebuilds the commonest SILAC space once. Keep the strict bytes rule, or leave the experimental record
+  out of what decides reuse?
+- Decision 80: hydrogen that a modification replaces under `<2H>` (net convention, and the replaced H
+  exchangeable).
+- Decision 82: UNIMOD:923's heavy atoms, the GG's or the lysine's?
+- Decision 83: number ions of a residue-loss form from the written sequence (b2 first) or from the
+  molecule (b1)?
+- Decision 87: UNIMOD:766 beside an acetylated excised twin.
+- Dipeptides: a variable N-terminal loss takes the place of a fixed C-terminal one (as a variable
+  modification at a terminus replaces a fixed one on a residue it guards).
+
 ## 3. The E scorer
 
 A port of the prototype, held to it by parity (§6.1), with departures decided above: eligibility is

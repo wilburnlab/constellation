@@ -54,6 +54,7 @@ from constellation.core.sequence.protein import (
     _CV_ALIASES,
     ImpossibleCompositionError,
     _count_fixed_mod_locations,
+    _chain_taken,
     _heavy_excess,
     _refuse_label_with_heavy_modification,
     _modref_contribution,
@@ -62,6 +63,8 @@ from constellation.core.sequence.protein import (
     taken_atoms,
     fixed_mod_residue_indices,
     refuse_impossible_composition,
+    removed_residues,
+    warn_experimental,
 )
 from constellation.massspec.peptide.mz import PROTON_MASS
 from constellation.massspec.peptide.neutral_losses import LOSS_REGISTRY
@@ -489,6 +492,9 @@ class _LinearInputs:
     n_term_extra: float
     c_term_extra: float
     isotopes: tuple[str, ...]
+    #: Bonds with no fragment: beside a residue a residue loss removes, the
+    #: fragment holding only it and its complement, the whole molecule.
+    dead_bonds: tuple[int, ...] = ()
 
 
 def _validate_linear_peptidoform(peptidoform: Peptidoform) -> None:
@@ -583,7 +589,13 @@ def _modref_extra(
     take = _modref_take(modref, vocab, cache)
     shift = 0.0
     if isotopes:
-        removed = d_comp.counts.clamp(max=0)
+        # the chain's atoms it takes off: a residue loss's whole residue
+        # (core.sequence.protein._chain_taken, as the masses count it; the
+        # fifth Claude review of §2, boundaries F4)
+        counts = d_comp.counts.numpy().astype(np.int64)
+        negative = np.minimum(counts, 0)
+        off = _chain_taken(modref, counts, negative if negative.any() else None, vocab)
+        removed = torch.from_numpy(negative if off is None else off).to(d_comp.counts.dtype)
         if take is not None:
             n = len(take[0]) // 3
             gone = np.minimum(take[0][2 * n :], 0)
@@ -647,7 +659,12 @@ def _modref_take(modref: ModRef, vocab: ModVocab, cache: dict | None) -> tuple[n
 
 
 def _prepare_linear_inputs(
-    peptidoform: Peptidoform, *, vocab: ModVocab, cache: dict | None = None, item: int | None = None
+    peptidoform: Peptidoform,
+    *,
+    vocab: ModVocab,
+    cache: dict | None = None,
+    item: int | None = None,
+    what: str = "fragment ladders",
 ) -> _LinearInputs:
     """Pure-Python prep: compute per-residue mass + mod-id lists + terminal extras.
 
@@ -803,6 +820,21 @@ def _prepare_linear_inputs(
             ).items():
                 pos_mass[site] += delta
 
+    # A label's path (a global label, or a modification making a residue's
+    # light atoms heavy) is experimental: warned, as the masses warn (PI,
+    # 2026-12-26; the fifth Claude review of §2, F5 of both reviews).
+    if isotopes or any((info[0][len(info[0]) // 3 : 2 * len(info[0]) // 3] < 0).any() for info, _c, _s in taking):
+        warn_experimental(what, "a global isotope label or an isotope-label modification")
+
+    # A residue a residue loss removes leaves no fragment of its own: the
+    # bond beside it would give a proton b1 and the whole molecule as its y
+    # (the fifth Claude review of §2, science F3).
+    dead_bonds: tuple[int, ...] = ()
+    if taking:
+        gone = removed_residues(peptidoform, vocab)
+        if gone:
+            dead_bonds = tuple(sorted({0 for i in gone if i == 0} | {L - 2 for i in gone if i == L - 1}))
+
     return _LinearInputs(
         seq=seq,
         pos_mass=pos_mass,
@@ -810,6 +842,7 @@ def _prepare_linear_inputs(
         n_term_extra=n_term_extra,
         c_term_extra=c_term_extra,
         isotopes=isotopes,
+        dead_bonds=dead_bonds,
     )
 
 
@@ -905,6 +938,10 @@ def _run_linear_batch(
         + charges_t[None, None, None, :, None] * PROTON_MASS
     ) / charges_t[None, None, None, :, None]
 
+    nan = torch.tensor(float("nan"), dtype=torch.float64)
+    for b, inp in enumerate(inputs):
+        if inp.dead_bonds:
+            mz_tensor[b, list(inp.dead_bonds)] = nan
     if not loss_rules:
         return mz_tensor
     # Batched biochem mask — (B, n_pos, n_types, n_losses)
@@ -919,7 +956,6 @@ def _run_linear_batch(
         type_is_n=type_is_n,
     )
 
-    nan = torch.tensor(float("nan"), dtype=torch.float64)
     mz_tensor = torch.where(loss_mask[:, :, :, None, :], mz_tensor, nan)
     return mz_tensor
 
@@ -1236,6 +1272,7 @@ def fragment_ladder_arrays_batch(
     neutral_losses: Sequence[str] | None = None,
     loss_rules: bool = True,
     vocab: ModVocab = UNIMOD,
+    _what: str = "fragment ladders",
 ) -> LadderArrays:
     """:func:`fragment_ladder_indices_batch` as flat arrays, for callers
     that hold many peptides' ions at once (a search's query plan). The same
@@ -1269,7 +1306,7 @@ def fragment_ladder_arrays_batch(
                 "fragment_ladder_arrays_batch supports only linear peptidoforms "
                 "(no cross-links / branches)"
             )
-        inp = _prepare_linear_inputs(p, vocab=vocab, cache=mod_cache, item=idx)
+        inp = _prepare_linear_inputs(p, vocab=vocab, cache=mod_cache, item=idx, what=_what)
         groups.setdefault((len(inp.seq), inp.isotopes), []).append((idx, inp))
 
     # Each group's rows come out peptide-major from torch.where; they are

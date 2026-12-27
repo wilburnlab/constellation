@@ -56,11 +56,17 @@ def peptides(*modseqs: str):
 
 
 def ions(modseq: str) -> dict[str, float]:
-    """b and y ions (1+, no loss) by name, 1-based: ``b1``, ``y7``."""
-    table, _ = fragment_ladder(parse_proforma(modseq), ion_types=(IonType.B, IonType.Y), max_fragment_charge=1)
+    """b and y ions (1+, no loss) by name, numbered in their series: ``b1``,
+    ``y7`` (a y ion's number counts from the C-terminus: ``L - 1 - p`` at
+    bond ``p``; until the fifth Claude review of §2 this named it
+    ``p + 1``, science F4)."""
+    from constellation.massspec.peptide.ions import ion_number
+
+    form = parse_proforma(modseq)
+    table, _ = fragment_ladder(form, ion_types=(IonType.B, IonType.Y), max_fragment_charge=1)
     d = table.to_pydict()
     return {
-        f"{'y' if int(t) == IonType.Y else 'b'}{int(p) + 1}": mz
+        f"{'y' if int(t) == IonType.Y else 'b'}{ion_number(IonType(int(t)), int(p), len(form.sequence))}": mz
         for t, p, mz, loss in zip(d["ion_type"], d["position"], d["mz_theoretical"], d["loss_id"], strict=True)
         if not loss
     }
@@ -599,7 +605,11 @@ def test_label_paths_warn_once_as_experimental(tmp_path, monkeypatch):
 @pytest.mark.parametrize(
     ("rules", "labels", "revised"),
     [
-        (("UNIMOD:313@Protein C-term",), (), True),
+        # A residue loss alone changes no byte: revised until the fifth
+        # Claude review of §2 narrowed the revision to rules that meet
+        # (boundaries F3); with a rule on the lysine it removes, it is.
+        (("UNIMOD:313@Protein C-term",), (), False),
+        (("UNIMOD:313@Protein C-term", "UNIMOD:1@K"), (), True),
         (("UNIMOD:765", "UNIMOD:35@M"), (), True),
         (("UNIMOD:1419@N-term",), (("p.fa", ("15N",)),), True),
         (("UNIMOD:267@R", "UNIMOD:372@R"), (), True),

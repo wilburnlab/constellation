@@ -587,6 +587,13 @@ SIDE_CHAIN_CYCLIZATIONS = frozenset({"UNIMOD:26", "UNIMOD:27", "UNIMOD:28"})
 #: boundaries F5).
 RESIDUE_LOSSES = frozenset({"UNIMOD:313", "UNIMOD:765", "UNIMOD:766", "UNIMOD:822", "UNIMOD:1287"})
 
+#: The residue each of :data:`RESIDUE_LOSSES` removes: the chain atoms it
+#: takes off are that residue's, the rest of its composition being
+#: chemistry it adds (766's acetyl, 822's amide), as any modification's is.
+RESIDUE_LOSS_RESIDUE: Mapping[str, str] = {
+    "UNIMOD:313": "K", "UNIMOD:765": "M", "UNIMOD:766": "M", "UNIMOD:822": "G", "UNIMOD:1287": "R",
+}  # fmt: skip
+
 # A slot is (layer, position): position a 0-based residue index or the
 # ``N-term`` / ``C-term`` sentinel; layer 0 the chemical modification there,
 # layer 1 an isotopic substitution of the residue's own atoms (SILAC), which
@@ -606,12 +613,21 @@ class _Conflict:
     N-terminal side-chain cyclization takes residue 0's chemical slot
     (:data:`SIDE_CHAIN_CYCLIZATIONS`); a residue loss takes both of its
     residue's slots (:data:`RESIDUE_LOSSES`). ``fixed_in``: the fixed
-    modification at ``term`` is one of ``keys``."""
+    modification at ``term`` is one of ``keys``. ``only``: when set, the
+    guarded slots refuse only these modifications and keep any other (on a
+    two-residue peptide a residue loss at the N-terminus excludes one at
+    the C-terminus, which would leave no residue, and nothing else there;
+    the fifth Claude review of ladder-evidence §2, science F3)."""
 
     term: _Slot
     guarded: tuple[_Slot, ...]
     keys: frozenset[str]
     fixed_in: bool
+    only: frozenset[str] | None = None
+
+    def takes(self, key: str) -> bool:
+        """Whether a modification ``key`` in a guarded slot is refused."""
+        return self.only is None or key in self.only
 
 
 def _slot_order(slot: _Slot) -> tuple:
@@ -711,6 +727,10 @@ def _plan_modforms(
             )
 
     def licensed(key: str, site: str, pos: int | str) -> bool:
+        # A residue loss needs a residue to be left: never on a one-residue
+        # peptide (the fifth Claude review of ladder-evidence §2, science F3).
+        if len(peptide) == 1 and pos in (N_TERM, C_TERM) and key in RESIDUE_LOSSES:
+            return False
         if skip_placements and pos in (N_TERM, C_TERM) and peptide:
             if (key, pos, peptide[0] if pos == N_TERM else peptide[-1]) in skip_placements:
                 return False
@@ -783,11 +803,17 @@ def _plan_modforms(
     conflicts: list[_Conflict] = []
     if peptide:
         last = len(peptide) - 1
-        for term, guarded, keys in (
-            (_N_SLOT, ((_CHEM, 0),), SIDE_CHAIN_CYCLIZATIONS | RESIDUE_LOSSES),
-            (_N_SLOT, ((_LABEL, 0),), RESIDUE_LOSSES),
-            (_C_SLOT, ((_CHEM, last), (_LABEL, last)), RESIDUE_LOSSES),
-        ):
+        rules: list[tuple[_Slot, tuple[_Slot, ...], frozenset[str], frozenset[str] | None]] = [
+            (_N_SLOT, ((_CHEM, 0),), SIDE_CHAIN_CYCLIZATIONS | RESIDUE_LOSSES, None),
+            (_N_SLOT, ((_LABEL, 0),), RESIDUE_LOSSES, None),
+            (_C_SLOT, ((_CHEM, last), (_LABEL, last)), RESIDUE_LOSSES, None),
+        ]
+        if len(peptide) == 2:
+            # Losses at both termini of a dipeptide would leave no residue
+            # (the fifth Claude review of ladder-evidence §2, science F3):
+            # the N-terminal one excludes the C-terminal one.
+            rules.append((_N_SLOT, (_C_SLOT,), RESIDUE_LOSSES, RESIDUE_LOSSES))
+        for term, guarded, keys, only in rules:
             fixed_in = fixed_slots.get(term, ("",))[0] in keys
             offered = [k for k, _ in candidates.get(term, ())]
             if not (fixed_in or any(k in keys for k in offered)):
@@ -795,8 +821,11 @@ def _plan_modforms(
             if fixed_in and all(k in keys for k in offered):
                 # Every form keeps such a modification, which takes the slots.
                 for slot in guarded:
-                    candidates.pop(slot, None)
-            conflicts.append(_Conflict(term, guarded, keys, fixed_in))
+                    if only is None:
+                        candidates.pop(slot, None)
+                    elif slot in candidates:
+                        candidates[slot] = [(k, s) for k, s in candidates[slot] if k not in only]
+            conflicts.append(_Conflict(term, guarded, keys, fixed_in, only))
     candidates = {slot: c for slot, c in candidates.items() if c}
     groups = {
         slot: [tuple(g for g, (k, sites, _limit) in enumerate(limit_specs)
@@ -860,13 +889,13 @@ def _count_planned(plan: _ModPlan) -> int:
         for (k, counts, flags), ways in states.items():
             if k == plan.k_max:
                 continue
-            if any(flags >> (2 * c + 1) & 1 for c in guards):
-                continue
-            base = flags
-            for c in guards:
-                base |= 1 << (2 * c)
             for (key, _site), in_groups in zip(plan.candidates[slot], plan.groups[slot], strict=True):
-                f = base
+                hit = [c for c in guards if live[c].takes(key)]
+                if any(flags >> (2 * c + 1) & 1 for c in hit):
+                    continue
+                f = flags
+                for c in hit:
+                    f |= 1 << (2 * c)
                 ok = True
                 for c in terms:
                     if key in live[c].keys:
@@ -929,7 +958,7 @@ def _assignments(plan: _ModPlan) -> Iterator[tuple[tuple[int, ...], tuple[int, .
     def walk(start: int) -> None:
         # Leaving the remaining slots empty: a terminus not chosen keeps its
         # fixed modification.
-        if not any(holds(t, c) and any(g in chosen for g in gs) for t, gs, c in spans):
+        if not any(holds(t, c) and any(g in chosen and c.takes(chosen[g]) for g in gs) for t, gs, c in spans):
             out.append((len(slots), tuple(slots), tuple(picks_now)))
         if len(slots) == k_max:
             return
@@ -939,8 +968,8 @@ def _assignments(plan: _ModPlan) -> Iterator[tuple[tuple[int, ...], tuple[int, .
                 # filled slots, or a slot its terminus (chosen, or passed
                 # over and so fixed) takes.
                 if any(
-                    (key in c.keys and any(g in chosen for g in gs)) if i == t
-                    else i in gs and (t in chosen or t < i) and holds(t, c)
+                    (key in c.keys and any(g in chosen and c.takes(chosen[g]) for g in gs)) if i == t
+                    else i in gs and c.takes(key) and (t in chosen or t < i) and holds(t, c)
                     for t, gs, c in spans
                 ):
                     continue
@@ -1149,7 +1178,7 @@ def enumerate_modforms(
                 if any((e[1], e[0]) == c.term and e[5] in c.keys for e in here):
                     # a cyclization takes residue 0's side chain and what was
                     # on it; a residue loss its residue and what was on it
-                    here = [e for e in here if (e[1], e[0]) not in c.guarded]
+                    here = [e for e in here if (e[1], e[0]) not in c.guarded or not c.takes(e[5])]
             listed = sorted(here, key=by_listing)
             at: dict[int | str, tuple[TaggedMod, ...]] = {}
             for e in listed:
@@ -1623,40 +1652,62 @@ def refuse_impossible_composition(
         refuse(verdict(("chain", sequence, tuple(every)), chain, every), "its chain")
 
 
+def _is_residue_loss(m: ModRef, vocab: ModVocab) -> bool:
+    if m.cv == "INFO" or m.formula is not None or (m.accession is None and m.name is None):
+        return False
+    try:
+        return vocab.get(_modref_lookup_key(m)).id in RESIDUE_LOSSES
+    except KeyError:
+        return False
+
+
+def removed_residues(peptidoform: Peptidoform, vocab: ModVocab = UNIMOD) -> dict[int, ModRef]:
+    """The residues a residue loss (:data:`RESIDUE_LOSSES`) removes, each
+    with the loss that removes it: the loss at the residue's terminus
+    (written there, or a fixed declaration that lands there,
+    :func:`fixed_mod_on_terminal`) or written on the residue itself. A
+    group's loss is not counted. Until the fifth Claude review of §2 a
+    fixed declaration was not, and ``<[UNIMOD:765]@N-term>M[Oxidation]…``
+    had a mass 15.995 Da above the molecule with the methionine gone
+    (boundaries F2)."""
+    sequence = peptidoform.sequence
+    last = len(sequence) - 1
+    removed: dict[int, ModRef] = {}
+    for tm in peptidoform.n_term_mods:
+        if tm.mod is not None and tm.group_id is None and _is_residue_loss(tm.mod, vocab):
+            removed.setdefault(0, tm.mod)
+    for tm in peptidoform.c_term_mods:
+        if tm.mod is not None and tm.group_id is None and _is_residue_loss(tm.mod, vocab):
+            removed.setdefault(last, tm.mod)
+    for modref, locations in peptidoform.fixed_mods:
+        if not _is_residue_loss(modref, vocab):
+            continue
+        for loc in locations:
+            if loc in ("N-term", "C-term") and fixed_mod_on_terminal(loc, peptidoform):
+                removed.setdefault(0 if loc == "N-term" else last, modref)
+    for i, tms in peptidoform.residue_mods.items():
+        for tm in tms:
+            if tm.mod is not None and tm.group_id is None and _is_residue_loss(tm.mod, vocab):
+                removed.setdefault(i, tm.mod)
+    return removed
+
+
 def _refuse_on_removed_residue(
     peptidoform: Peptidoform, on_residue: Mapping[int, Sequence[ModRef]], vocab: ModVocab, where: str
 ) -> None:
     """Refuses a form with a modification on a residue a residue loss
-    removes (:data:`RESIDUE_LOSSES`): the loss at the residue's terminus or
-    written on the residue itself; the modifications written there, and a
-    fixed declaration's that lands there (:func:`fixed_mod_residue_indices`).
-    A second loss there is the atom check's (two lysines off one)."""
+    removes (:func:`removed_residues`): the modifications written there,
+    and a fixed declaration's that lands there
+    (:func:`fixed_mod_residue_indices`). A second loss there is the atom
+    check's (two lysines off one). And a form whose every residue is
+    removed: no peptide (``[UNIMOD:765]-M`` is water; the fifth Claude
+    review of §2, science F3 and F7)."""
     sequence = peptidoform.sequence
-    last = len(sequence) - 1
-
-    def loss(m: ModRef) -> bool:
-        if m.cv == "INFO" or m.formula is not None or (m.accession is None and m.name is None):
-            return False
-        try:
-            return vocab.get(_modref_lookup_key(m)).id in RESIDUE_LOSSES
-        except KeyError:
-            return False
-
-    removed: dict[int, ModRef] = {}
-    for tm in peptidoform.n_term_mods:
-        if tm.mod is not None and tm.group_id is None and loss(tm.mod):
-            removed.setdefault(0, tm.mod)
-    for tm in peptidoform.c_term_mods:
-        if tm.mod is not None and tm.group_id is None and loss(tm.mod):
-            removed.setdefault(last, tm.mod)
-    for i, mods in on_residue.items():
-        for m in mods:
-            if loss(m):
-                removed.setdefault(i, m)
+    removed = removed_residues(peptidoform, vocab)
     if not removed:
         return
     for i, by in sorted(removed.items()):
-        others = [m for m in on_residue.get(i, ()) if not loss(m)]
+        others = [m for m in on_residue.get(i, ()) if not _is_residue_loss(m, vocab)]
         for modref, locations in peptidoform.fixed_mods:
             if any(loc not in ("N-term", "C-term") and i in fixed_mod_residue_indices(sequence, loc, peptidoform)
                    for loc in locations):  # fmt: skip
@@ -1669,6 +1720,11 @@ def _refuse_on_removed_residue(
                 f"{_modref_lookup_key(by)} ({vocab.get(_modref_lookup_key(by)).name}) removes: a removed residue "
                 "takes its modifications with it, so write the form without them"
             )
+    if len(removed) >= len(sequence):
+        raise ImpossibleCompositionError(
+            f"{format_proforma(peptidoform)}{where}: residue losses remove every residue "
+            f"({', '.join(sorted({_modref_lookup_key(m) for m in removed.values()}))}), so no peptide is left"
+        )
 
 
 def taken_atoms(modref: ModRef, vocab: ModVocab = UNIMOD) -> np.ndarray | None:
@@ -1688,10 +1744,13 @@ def taken_atoms(modref: ModRef, vocab: ModVocab = UNIMOD) -> np.ndarray | None:
     ``Label:13C(6)+Acetyl``: a ``Label:`` alias over a skeleton that is not
     empty) makes heavy the light atoms its formula takes, those of its heavy
     atoms its skeleton does not add (UNIMOD's light count, where negative):
-    nine light carbons for ``Label:13C(9)+Phospho``, four for
-    ``Label:13C(6)+Acetyl``, whose acetyl adds two. Until the fourth Claude
+    nine light carbons for ``Label:13C(9)+Phospho``. Until the fourth Claude
     review of §2 such a label took none, and nine 13C on a glycine were
-    accepted (science F3)."""
+    accepted (science F3). Since the fifth, the light atoms it makes heavy
+    are its label part's (:func:`_label_part`): six carbons for
+    ``Label:13C(6)+Acetyl``, the lysine's, its acetyl's two being light
+    (science F2); where it has none, those of its heavy atoms its skeleton
+    does not add."""
     d_comp, _ = _modref_contribution(modref, vocab, monoisotopic=True)
     n = len(ELEMENTS)
     counts = d_comp.counts.numpy()
@@ -1700,14 +1759,64 @@ def taken_atoms(modref: ModRef, vocab: ModVocab = UNIMOD) -> np.ndarray | None:
     if not (modref.cv == "INFO" or modref.formula is not None or (modref.accession is None and modref.name is None)):
         mod = vocab.get(_modref_lookup_key(modref))
         labels = mod.is_isotopic_substitution or any(a.startswith("Label:") for a in mod.aliases)
+        part = _label_part(mod) if labels and not mod.is_isotopic_substitution else None
         for label, count in mod.heavy_atoms.items():
             e = ELEMENTS.index(parse_isotope_label(label)[1])
             count = int(count)
             if count > 0 and labels:
-                # light atoms of the residue made heavy: those its skeleton does not add
-                out[n + e] -= max(0, count - max(int(counts[e]), 0))
+                if part is not None:
+                    # the residue's light atoms its label part makes heavy
+                    out[n + e] -= min(part.get(ELEMENTS.symbols[e], 0), count)
+                else:
+                    # light atoms of the residue made heavy: those its skeleton does not add
+                    out[n + e] -= max(0, count - max(int(counts[e]), 0))
             out[2 * n + e] += count
     return out if out.any() else None
+
+
+#: ``Label:`` combinations whose heavy atoms are the chemistry's own, not
+#: the residue's: UNIMOD:923, ``Label:13C(4)15N(2)+GG``, whose label is
+#: exactly the diglycine's four carbons and two nitrogens (no SILAC lysine
+#: is 13C(4)15N(2)), so heavy ubiquitin's remnant on a light lysine. Read as
+#: before, the residue making none heavy (for the PI to confirm; the fifth
+#: Claude review of §2, science F2).
+_HEAVY_CHEMISTRY = frozenset({"UNIMOD:923"})
+
+_LABEL_PART = regex.compile(r"(\d+)([A-Z][a-z]?)\((\d+)\)")
+
+
+@functools.cache
+def _label_part_of(mod_id: str, alias: str) -> tuple[tuple[str, int], ...] | None:
+    head = alias[len("Label:") :].split("+", 1)[0]
+    found = _LABEL_PART.findall(head)
+    if not found or "".join(f"{m}{e}({c})" for m, e, c in found) != head:
+        return None
+    out: dict[str, int] = {}
+    for _mass, symbol, count in found:
+        out[symbol] = out.get(symbol, 0) + int(count)
+    return tuple(sorted(out.items()))
+
+
+def _label_part(mod) -> dict[str, int] | None:
+    """The atoms of its residue a ``Label:`` combination makes heavy, by
+    element symbol, read from the label part of its title (``Label:13C(6)``
+    of ``Label:13C(6)+Acetyl``: SILAC lysine K6, then acetylated): the
+    chemistry's atoms are light, or carry isotopes of their own
+    (``+Methyl:2H(3)13C(1)``, ``+TMT6plex``). None where it has no such
+    title, or its heavy atoms are the chemistry's (:data:`_HEAVY_CHEMISTRY`).
+    Until the fifth Claude review of §2 the heavy atoms its skeleton did
+    not add were taken as the residue's (four carbons for
+    ``Label:13C(6)+Acetyl``, whose acetyl adds two), so its two spellings
+    (``K[UNIMOD:835]``, ``K[Label:13C(6)][Acetyl]``) differed in mass beside
+    a removal, and two of it fitted one lysine (science F2)."""
+    if mod.id in _HEAVY_CHEMISTRY:
+        return None
+    for alias in mod.aliases:
+        if alias.startswith("Label:") and "+" in alias:
+            found = _label_part_of(mod.id, alias)
+            if found is not None:
+                return dict(found)
+    return None
 
 
 def _hold_vector(counts: np.ndarray, labelled: np.ndarray) -> np.ndarray:
@@ -1936,7 +2045,7 @@ def _batched(
     chain = comp.copy() if labelled else None
 
     _Resolved = tuple[np.ndarray, float, np.ndarray | None, bool, np.ndarray | None, bool, bool, bool,
-                      np.ndarray | None]  # fmt: skip
+                      np.ndarray | None, np.ndarray | None]  # fmt: skip
     resolved: dict[ModRef, _Resolved] = {}
     extra = [0.0] * n
     ne = len(ELEMENTS)
@@ -1962,7 +2071,8 @@ def _batched(
             removed = _taken_counts(counts)
             # whether what it takes, alone, fits any site (the fast path)
             fits = removed is None or fits_every_site(removed)
-            hit = resolved[modref] = (counts, d_mass, atoms, own, removed, isotopic, fits, labels, gone)
+            hit = resolved[modref] = (counts, d_mass, atoms, own, removed, isotopic, fits, labels, gone,
+                                      _chain_taken(modref, counts, removed, vocab) if chain is not None else removed)  # fmt: skip
         return hit
 
     found: dict[ModRef, np.ndarray | None] = {}
@@ -1984,6 +2094,7 @@ def _batched(
             continue
         row = comp[i]
         taken = None  # what modifications take off the chain
+        off = None  # of them, the chain's atoms (a residue loss's whole residue)
         taking = 0  # how many modifications take atoms
         fits = True  # whether each of them, alone, fits any site
         isotopic = False  # a modification takes light or heavy atoms of an isotope
@@ -1997,7 +2108,7 @@ def _batched(
                     "mods, but peptide_composition needs a UNIMOD/name/formula "
                     "payload to determine element counts"
                 )
-            d_comp, d_mass, h, own, removed, iso, alone, lab, gone = resolve(modref)
+            d_comp, d_mass, h, own, removed, iso, alone, lab, gone, chain_off = resolve(modref)
             row += d_comp
             acc += d_mass
             isotopic |= iso
@@ -2008,12 +2119,14 @@ def _batched(
                 taken = removed.copy() if taken is None else taken + removed
                 taking += 1
                 fits &= alone
+            if chain_off is not None:
+                off = chain_off.copy() if off is None else off + chain_off
             if h is not None:
                 heavy[i] += h  # type: ignore[index]
                 if own and substituted is not None:
                     substituted[i] += h
         for modref, locations in pf.fixed_mods:
-            d_comp, d_mass, h, own, removed, iso, alone, lab, gone = resolve(modref)
+            d_comp, d_mass, h, own, removed, iso, alone, lab, gone, chain_off = resolve(modref)
             for loc in locations:
                 count = _count_fixed_mod_locations(pf.sequence, loc, pf)
                 if count:
@@ -2027,6 +2140,8 @@ def _batched(
                         taken = removed * count if taken is None else taken + removed * count
                         taking += count
                         fits &= alone
+                    if chain_off is not None:
+                        off = chain_off * count if off is None else off + chain_off * count
                     if h is not None:
                         heavy[i] += h * count
                         if own and substituted is not None:
@@ -2053,12 +2168,37 @@ def _batched(
                         heavy[i] -= excess
                         if substituted is not None:
                             substituted[i] -= excess
-        if chain is not None and taken is not None:
-            chain[i] += taken
+        if chain is not None and off is not None:
+            chain[i] += off
         extra[i] = acc
     if experimental:
         warn_experimental("peptide masses and compositions", "a global isotope label or an isotope-label modification")
     return comp, extra, chain
+
+
+def _chain_taken(modref: ModRef, counts: np.ndarray, removed: np.ndarray | None, vocab: ModVocab) -> np.ndarray | None:
+    """What a modification takes off the chain, (E,) int64 (≤ 0), or None:
+    its negative counts, or for a residue loss (:data:`RESIDUE_LOSS_RESIDUE`)
+    its residue whole and the negative counts of what it adds beside
+    (766's acetyl adds two carbons, which a global label does not cover).
+    Until the fifth Claude review of §2 a loss that adds chemistry took its
+    net counts, so ``<13C>[UNIMOD:766]-MPEPTIDEK`` kept two of the
+    methionine's labelled carbons, 2.007 Da above ``<13C>[Acetyl]-PEPTIDEK``,
+    the same molecule (boundaries F4)."""
+    if removed is None or modref.cv == "INFO" or modref.formula is not None or (
+        modref.accession is None and modref.name is None
+    ):
+        return removed
+    try:
+        residue = RESIDUE_LOSS_RESIDUE.get(vocab.get(_modref_lookup_key(modref)).id)
+    except KeyError:
+        return removed
+    if residue is None:
+        return removed
+    residue_comp, _ = _residue_matrix()
+    whole = residue_comp[_RESIDUE_INDEX[ord(residue)]].astype(np.int64)
+    off = -whole + np.minimum(counts.astype(np.int64) + whole, 0)
+    return off if off.any() else None
 
 
 #: The label paths warned about in this process (:func:`warn_experimental`).
@@ -2089,7 +2229,10 @@ def _heavy_excess(
     light prices: what they remove of an element past the residue's light
     atoms of it, an isotope label of the residue (SILAC's; a ``Label:``
     combination's) having made the rest heavy. Where they remove fewer, the
-    light ones (:func:`taken_atoms`' second part). Only a modification
+    light ones (:func:`taken_atoms`' second part). The heavy atoms a
+    modification names in its removal (UNIMOD:1419's 15N) come off those a
+    label made heavy, at no further mass (their mass prices them): the
+    atoms returned count them, the mass does not. Only a modification
     with a site of its own (written on a residue or a terminus, or a fixed
     declaration's) is counted; a group's, a range's, an unknown position's
     and a labile one's are not."""
@@ -2118,16 +2261,23 @@ def _heavy_excess(
             continue
         total = sum(v for _, v in vecs)
         made = -total[n : 2 * n]
-        removed = -total[:n]
-        if not (made.any() and removed.any()):
+        # A heavy atom a modification names in its removal (UNIMOD:1419's
+        # 15N) is taken from those a label made heavy, and its mass prices
+        # it heavy already: it is no element removal past the light atoms,
+        # which until the fifth Claude review of §2 priced it heavy a second
+        # time, 0.997 Da light (science F1).
+        explicit = sum(-np.minimum(v[2 * n :], 0) for _, v in vecs)
+        removed = -total[:n] - explicit
+        if not (made.any() and (removed.any() or explicit.any())):
             continue
+        named = np.minimum(explicit, made)
         hold = residue_comp[_RESIDUE_INDEX[ord(sequence[i])]].copy()
         if i == 0:
             hold += n_hold
         if i == last:
             hold += c_hold
-        excess = np.clip(removed - np.maximum(hold - made, 0), 0, made)
-        if not excess.any():
+        excess = np.clip(removed - np.maximum(hold - made, 0), 0, made - named)
+        if not (excess.any() or named.any()):
             continue
         isotope: dict[int, str] = {}
         for m, _ in vecs:
@@ -2141,7 +2291,7 @@ def _heavy_excess(
             mass_n, sym = parse_isotope_label(isotope[int(e)])
             elem = ELEMENTS[sym]
             delta -= int(excess[e]) * (elem.isotope_mass(mass_n) - elem.monoisotopic_mass)
-        out[i] = (excess.astype(np.int64), delta)
+        out[i] = ((excess + named).astype(np.int64), delta)
     return out
 
 

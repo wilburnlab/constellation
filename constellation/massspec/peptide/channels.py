@@ -597,6 +597,7 @@ def fragment_channels(
             max_fragment_charge=settings.max_fragment_charge,
             neutral_losses=settings.neutral_losses,
             vocab=vocab,
+            _what="fragment channels",
         )
     except ImpossibleCompositionError as exc:
         # The ladder names its own row, an index into the distinct peptides

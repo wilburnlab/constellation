@@ -95,6 +95,7 @@ from constellation.massspec.library.schemas import LIBRARY_FRAGMENT_TABLE, PEPTI
 __all__ = [
     "DEFAULT_MAX_MZ",
     "DEFAULT_MIN_MZ",
+    "EXPERIMENTAL_METADATA_KEY",
     "Deletions",
     "Digestion",
     "ModRule",
@@ -110,6 +111,7 @@ __all__ = [
     "check_search_space_layout",
     "count_search_space",
     "deletions_of",
+    "experimental_record",
     "normalize_isotopes",
     "parse_label",
     "parse_protein_terminus",
@@ -173,7 +175,32 @@ SEARCH_SPACE_LAYOUT = 2
 #: combination takes light atoms (science F3). Recorded for a space whose
 #: rules hold a residue loss, a heavy atom's loss under a label, or an
 #: isotope label beside a rule that takes atoms (:func:`_chemistry_revised`).
-MODE_REVISIONS: Mapping[str, int] = {"deletions": 1, "reverse_protein": 1, "residue_chemistry": 1}
+#:
+#: ``residue_chemistry`` 2 (2026-12-26, the fifth Claude review of §2): an
+#: isotope label's heavy atoms that a modification removes by name
+#: (UNIMOD:1419's ¹⁵N) are taken from the label, not priced heavy twice
+#: (science F1); a ``Label:`` combination makes heavy what its title names
+#: (science F2); a combined residue loss (UNIMOD:766, 822) under a global
+#: label prices the residue's atoms heavy and the atoms it adds light
+#: (boundaries F4); no form loses every residue (science F3); a Met-loss is
+#: not placed where initiator-Met excision already makes the molecule
+#: (science F7). Recorded only for a space whose rules can meet one of
+#: these, or one of revision 1's, on a site and an element
+#: (:func:`_chemistry_revised`): a space whose bytes are what older code
+#: wrote keeps its key (boundaries F3).
+#:
+#: ``labels`` 1 (2026-12-26, the fifth Claude review of §2, F5): a space
+#: with an isotope label records ``x.massspec.search_space.experimental``
+#: (:data:`EXPERIMENTAL_METADATA_KEY`), so one made before is rebuilt.
+MODE_REVISIONS: Mapping[str, int] = {"deletions": 1, "reverse_protein": 1, "residue_chemistry": 2, "labels": 1}
+
+#: Met-loss (UNIMOD:765): the initiator Met taken off, which
+#: initiator-Met excision also does (the fifth Claude review of §2, science F7).
+_MET_LOSS = "UNIMOD:765"
+
+#: The library metadata key under which a labelled search space says what
+#: of it is experimental (PI, 2026-12-26: no SILAC test data yet).
+EXPERIMENTAL_METADATA_KEY = "x.massspec.search_space.experimental"
 
 
 def search_space_revisions(settings: SearchSpaceSettings | Mapping[str, Any]) -> dict[str, int]:
@@ -189,28 +216,165 @@ def search_space_revisions(settings: SearchSpaceSettings | Mapping[str, Any]) ->
         out["reverse_protein"] = MODE_REVISIONS["reverse_protein"]
     if _chemistry_revised(settings):
         out["residue_chemistry"] = MODE_REVISIONS["residue_chemistry"]
+    if _labelled(settings):
+        out["labels"] = MODE_REVISIONS["labels"]
     return out
+
+
+def _is_label(mod: Modification) -> bool:
+    """An isotope label's rule: a substitution or a ``Label:`` combination
+    (the residue's one isotope slot, PI; the fifth Claude review of §2,
+    boundaries F1)."""
+    return bool(mod.heavy_atoms) and (
+        mod.is_isotopic_substitution or any(a.startswith("Label:") for a in mod.aliases)
+    )
+
+
+def _rule_mods(settings: Mapping[str, Any], vocab: ModVocab) -> list[tuple[Modification, tuple[str, ...], str]]:
+    """Each recorded rule's modification, sites and kind (rules naming no
+    modification of ``vocab`` left out)."""
+    out = []
+    for r in settings.get("rules") or ():
+        key = r.get("modification") if isinstance(r, Mapping) else None
+        if isinstance(key, str) and key in vocab:
+            sites = tuple(x for x in (r.get("sites") or ()) if isinstance(x, str))
+            out.append((vocab[key], sites, str(r.get("kind"))))
+    return out
+
+
+def _labelled(settings: Mapping[str, Any], vocab: ModVocab = UNIMOD) -> bool:
+    """Whether a space made with ``settings`` (as recorded) has an isotope
+    label: a whole-protein label, or a label's rule."""
+    return bool(settings.get("labels")) or any(_is_label(m) for m, _s, _k in _rule_mods(settings, vocab))
+
+
+def experimental_record(settings: SearchSpaceSettings, vocab: ModVocab = UNIMOD) -> dict[str, Any] | None:
+    """What of a space made with ``settings`` is experimental, as its
+    metadata records it under :data:`EXPERIMENTAL_METADATA_KEY`, or None:
+    its isotope labels, whole-protein (``labels``) and by rule (``rules``),
+    since no SILAC or labelled data has tested them (PI, 2026-12-26; the
+    fifth Claude review of §2, F5)."""
+    rules = sorted({r.name or r.modification for r in settings.rules
+                    if r.modification in vocab and _is_label(vocab[r.modification])})  # fmt: skip
+    labels = [f"{target}={','.join(isotopes)}" for target, isotopes in settings.labels]
+    if not (rules or labels):
+        return None
+    return {
+        "what": "isotope labels",
+        "labels": labels,
+        "rules": rules,
+        "reason": "no SILAC or labelled data has tested the masses, heavy-atom counts, envelopes or "
+        "fragments of labelled forms; treat them as experimental",
+    }
+
+
+def _element(isotope: str) -> str:
+    return isotope.lstrip("0123456789")
+
+
+def _label_elements(mod: Modification) -> set[str]:
+    """The elements a label's rule makes heavy, on either reading of a
+    combination (its title's, or its whole formula's)."""
+    from constellation.core.sequence.protein import _label_part
+
+    return {_element(i) for i in mod.heavy_atoms} | set(_label_part(mod) or ())
+
+
+def _taken_elements(mod: Modification) -> set[str]:
+    """The elements a modification removes atoms of: its composition's, and
+    a heavy atom it removes by name (UNIMOD:1419's ¹⁵N)."""
+    out = {e for e, c in mod.delta_composition.atoms.items() if int(c) < 0}
+    return out | {_element(i) for i, c in mod.heavy_atoms.items() if int(c) < 0}
+
+
+def _residues_of(mod: Modification, sites: Sequence[str]) -> set[str]:
+    """The residues a rule's modification sits on or beside: its residue
+    sites, the residue a residue loss removes, and a terminal rule's
+    terminal residues."""
+    from constellation.core.sequence.protein import RESIDUE_LOSS_RESIDUE
+
+    if mod.id in RESIDUE_LOSSES:
+        return {RESIDUE_LOSS_RESIDUE[mod.id]}
+    out = {x for x in sites if x in _CANONICAL}
+    for site in sites:
+        if site in _TERMINAL_SITES:
+            out.update(_terminal_residues(mod, site))
+    return out
+
+
+def _loss_departs(mod: Modification) -> set[str]:
+    """The elements where a combined residue loss's net composition is not
+    its residue's removal (UNIMOD:766 adds an acetyl, 822 an amide): what
+    the fifth Claude review of §2 re-priced under a global label
+    (boundaries F4)."""
+    from constellation.core.sequence.protein import RESIDUE_LOSS_RESIDUE
+
+    assert AA.compositions is not None
+    residue = AA.compositions[RESIDUE_LOSS_RESIDUE[mod.id]].atoms
+    net = mod.delta_composition.atoms
+    return {e for e in set(net) | set(residue) if int(net.get(e, 0)) != -int(residue.get(e, 0))}
 
 
 def _chemistry_revised(settings: Mapping[str, Any], vocab: ModVocab = UNIMOD) -> bool:
     """Whether a space made with ``settings`` (as recorded) is one the
-    fourth Claude review of §2 changed: its rules hold a residue loss, a
-    modification removing a heavy atom under a label, or an isotope label
-    (a substitution, a ``Label:`` combination) beside a rule that takes
-    atoms."""
-    mods = []
-    for r in settings.get("rules") or ():
-        key = r.get("modification") if isinstance(r, Mapping) else None
-        if isinstance(key, str) and key in vocab:
-            mods.append(vocab[key])
-    if any(m.id in RESIDUE_LOSSES for m in mods):
-        return True
-    if settings.get("labels") and any(int(c) < 0 for m in mods for c in m.heavy_atoms.values()):
-        return True
-    labels = any(m.heavy_atoms and (m.is_isotopic_substitution or any(a.startswith("Label:") for a in m.aliases))
-                 for m in mods)  # fmt: skip
-    takes = any(int(c) < 0 for m in mods for c in m.delta_composition.atoms.values())
-    return labels and takes
+    fourth or fifth Claude review of §2 changed the bytes of: rules that can
+    meet on a site and an element (the fifth review's boundaries F3: until
+    then any isotope label beside any rule that takes atoms, and any residue
+    loss, was revised, so the commonest SILAC space, K8 R10 with
+    deamidation, was rebuilt with the same bytes and warned about when
+    read). Each clause is one change:
+
+    - a residue loss beside a rule placed on the residue it removes (the
+      loss takes it; fourth review, boundaries F5);
+    - an isotope label's rule beside a rule taking atoms of an element it
+      makes heavy, on a residue both reach (fourth review, science F2 and
+      F3; fifth review, science F1 and F2);
+    - a heavy atom's loss under a whole-protein label of its element
+      (fourth review, F2);
+    - a combined residue loss under a whole-protein label of an element
+      it adds or keeps (fifth review, boundaries F4);
+    - a residue loss where a peptide of one or two residues, or a
+      deletion of one, can be made (no form loses every residue; fifth
+      review, science F3);
+    - a Met-loss beside initiator-Met excision (fifth review, science F7).
+    """
+    rules = _rule_mods(settings, vocab)
+    labels = [i for entry in settings.get("labels") or () for i in (entry[1] if len(entry) > 1 else ())]
+    label_elements = {_element(i) for i in labels}
+    digestion = settings.get("digestion") if isinstance(settings.get("digestion"), Mapping) else {}
+    deletions = settings.get("deletions") if isinstance(settings.get("deletions"), Mapping) else None
+    for mod, sites, _kind in rules:
+        if mod.id in RESIDUE_LOSSES:
+            removed = _residues_of(mod, sites)
+            if any(other is not mod and removed & {x for x in s if x in _CANONICAL} for other, s, _k in rules):
+                return True
+            if label_elements & _loss_departs(mod):
+                return True
+            if int(digestion.get("min_length", 6)) <= 2 or (
+                deletions is not None and int(deletions.get("min_parent_length", 6)) <= 3
+            ):
+                return True
+            if mod.id == _MET_LOSS and digestion.get("excise_initiator_met", True):
+                return True
+        if label_elements & {_element(i) for i, c in mod.heavy_atoms.items() if int(c) < 0}:
+            return True
+    for label, label_sites, _k in rules:
+        if not _is_label(label):
+            continue
+        made = _label_elements(label)
+        on = _residues_of(label, label_sites)
+        for taker, taker_sites, _k2 in rules:
+            if taker is label or not (made & _taken_elements(taker)):
+                continue
+            # A combination holds its residue's chemical slot, so a rule
+            # taking atoms meets it only from the residue's terminus: on the
+            # residue itself the two are alternatives, never one form.
+            reach = _residues_of(taker, taker_sites)
+            if not label.is_isotopic_substitution and taker.id not in RESIDUE_LOSSES:
+                reach = _residues_of(taker, tuple(x for x in taker_sites if x in _TERMINAL_SITES))
+            if on & reach:
+                return True
+    return False
 
 
 def search_space_key(fasta: Sequence[Path | str], settings: SearchSpaceSettings) -> str:
@@ -656,7 +820,29 @@ def check_rule_combinations(
     molecule's (``core.sequence.protein.refuse_impossible_composition``).
     The build met such a pair part way through and stopped (the third Claude
     review of §2, boundaries F1); now it is refused with the settings,
-    before ``--resume`` or a count. ``states`` as :func:`check_rule`."""
+    before ``--resume`` or a count. ``states`` as :func:`check_rule`.
+
+    A substitution and a ``Label:`` combination on one residue are refused
+    too: a combination is an isotope label and holds the residue's one
+    isotope slot (PI's rule; the fifth Claude review of §2, boundaries F1).
+    Enumerated, a substitution and a combination were placed together
+    (``K[UNIMOD:188][UNIMOD:835]``: twelve ¹³C on a six-carbon lysine), and
+    the build stopped on the first such form. Two substitutions, or two
+    combinations, on one residue are alternatives in one slot and are not
+    refused."""
+    labelled = [(r, vocab[r.modification]) for r in rules if r.modification in vocab and _is_label(vocab[r.modification])]
+    for i, (r1, m1) in enumerate(labelled):
+        for r2, m2 in labelled[i + 1 :]:
+            if m1.id == m2.id or m1.is_isotopic_substitution == m2.is_isotopic_substitution:
+                continue
+            shared = sorted(set(r1.sites) & set(r2.sites) & _CANONICAL)
+            if shared:
+                raise ValueError(
+                    f"rules {r1.name or r1.modification!r} and {r2.name or r2.modification!r} both label "
+                    f"{', '.join(shared)}: {m1.id} ({m1.name}) and {m2.id} ({m2.name}) are isotope labels, and a "
+                    "residue holds one (a Label: combination is a label of its residue, not a chemical "
+                    "modification beside one); give them to separate search spaces, or drop one"
+                )
     ends = ((N_TERM, PROTEIN_N_TERM), (C_TERM, PROTEIN_C_TERM))
     for terminal_sites in ends:
         on_end = [(r, s) for r in rules for s in r.sites if s in terminal_sites]
@@ -934,6 +1120,18 @@ class SearchSpaceSettings:
         _check_fixed_rules(self.rules)
         _check_rule_limits(self.rules)
         check_rule_combinations(self.rules)
+        # Initiator-Met excision already makes every protein-N-terminal
+        # span without its Met, so a fixed Met-loss there would make each of
+        # those molecules again under another spelling and leave no form with
+        # the Met (the fifth Claude review of §2, science F7). A variable one
+        # is kept only where excision does not make its molecule.
+        met_loss = [r for r in self.rules if r.kind == "fixed" and r.modification == _MET_LOSS]
+        if met_loss and self.digestion.excise_initiator_met:
+            raise ValueError(
+                f"rule {met_loss[0].name or met_loss[0].modification!r} is a fixed Met-loss, and initiator-Met "
+                "excision already makes every protein N-terminal span without its Met; turn excision off "
+                "(--no-initiator-met-excision) to keep the Met-loss, or make it variable"
+            )
         # A set is one method's decoys: its index is what an FDR names it by
         # (0 competes with the targets), so two methods under one index
         # would be one population of twice the decoys, and their decoy
@@ -1138,9 +1336,8 @@ def _check_with_proteins(
     # core's one rule reads them (_refuse_label_with_heavy_modification;
     # until the fourth Claude review of §2 a combination was left to the
     # masses, which stopped the build part way; science F7).
-    substitutions = [r.name or r.modification for r in s.rules if r.modification in vocab and vocab[r.modification].heavy_atoms
-                     and (vocab[r.modification].is_isotopic_substitution
-                          or any(a.startswith("Label:") for a in vocab[r.modification].aliases))]  # fmt: skip
+    substitutions = [r.name or r.modification for r in s.rules
+                     if r.modification in vocab and _is_label(vocab[r.modification])]  # fmt: skip
     if substitutions and any(any(state) for p in proteins for state in p.states):
         raise ValueError(
             f"isotopic substitutions ({', '.join(substitutions)}) and whole-protein labels would "
@@ -1224,10 +1421,23 @@ def build_search_space(
 
     # ── groups: one enumeration per (sequence, protein-terminal context, label) ──
     fixed, variable, limits, rules_of = _enumeration_args(s.rules)
-    groups: dict[tuple[str, bool, bool, tuple[str, ...]], list[int]] = {}
+    # A span whose Met-clipped twin is a span too (initiator-Met excision):
+    # its Met-loss form is the twin's molecule, so it is not placed there
+    # (the fifth Claude review of §2, science F7: [UNIMOD:765]-MPEPTIDEK
+    # beside PEPTIDEK, one molecule under two keys). Its group is apart.
+    twin_spans: set[int] = set()
+    if d.excise_initiator_met and any(r.modification == _MET_LOSS for r in s.rules):
+        have = {(pi, sp.start, sp.end) for pi, sp in span_rows}
+        twin_spans = {
+            si for si, (pi, sp) in enumerate(span_rows)
+            if sp.start == 0 and sp.sequence.startswith("M") and (pi, 1, sp.end) in have
+        }  # fmt: skip
+    groups: dict[tuple[str, bool, bool, tuple[str, ...], bool], list[int]] = {}
     for si, (pi, sp) in enumerate(span_rows):
         for state in proteins[pi].states:
-            groups.setdefault((sp.sequence, sp.n_term == "protein", sp.c_term == "protein", state), []).append(si)
+            groups.setdefault(
+                (sp.sequence, sp.n_term == "protein", sp.c_term == "protein", state, si in twin_spans), []
+            ).append(si)
     kw = dict(
         fixed=fixed or None,
         variable=variable or None,
@@ -1237,22 +1447,25 @@ def build_search_space(
         limit_groups=limits or None,
         skip_placements=skipped or None,
     )
+    kw_twin = dict(kw, skip_placements=frozenset(skipped or ()) | {(_MET_LOSS, N_TERM, "M")})
     # One count per (sequence, context): the label does not change the
     # forms. Counted as groups are made, and the budget checked as each is
     # counted, so a space over budget is refused before its deletions are
     # all held (until 2026-12-25 every deletion row, group and count was
     # made first: 3.1 GB before a budget of 1 was refused; Codex's review
     # of §2, M8).
-    counted: dict[tuple[str, bool, bool], int] = {}
+    counted: dict[tuple[str, bool, bool, bool], int] = {}
     planned = 0
     del_rows: list[tuple[int, int, int, str]] = []
-    del_groups: dict[tuple[str, bool, bool, tuple[str, ...]], list[int]] = {}
+    del_groups: dict[tuple[str, bool, bool, tuple[str, ...], bool], list[int]] = {}
 
-    def plan(seq: str, pn: bool, pc_: bool) -> None:
+    def plan(seq: str, pn: bool, pc_: bool, twin: bool) -> None:
         nonlocal planned
-        c = counted.get((seq, pn, pc_))
+        c = counted.get((seq, pn, pc_, twin))
         if c is None:
-            c = counted[(seq, pn, pc_)] = count_modforms(seq, context=SiteContext(pn, pc_), **kw)
+            c = counted[(seq, pn, pc_, twin)] = count_modforms(
+                seq, context=SiteContext(pn, pc_), **(kw_twin if twin else kw)
+            )
         planned += c
         if s.max_peptidoforms is not None and planned > s.max_peptidoforms:
             raise SearchSpaceBudgetError(
@@ -1264,8 +1477,8 @@ def build_search_space(
                 "or raise max_peptidoforms"
             )
 
-    for seq, pn, pc_, _state in groups:
-        plan(seq, pn, pc_)
+    for seq, pn, pc_, _state, twin in groups:
+        plan(seq, pn, pc_, twin)
 
     # ── single-residue deletions (off by default) ─────────────────────
     # (span index, run's first position, run length, deletion sequence). A
@@ -1286,6 +1499,9 @@ def build_search_space(
         # strings were made first (8,000 of 8,000 residues, 64 MB, before a
         # budget of 1 was refused; Codex's second review of §2, M11).
         runs_of: dict[str, list[tuple[int, int, str]]] = {}
+        # The deletions of a twin span's Met-clipped twin: a deletion of the
+        # span that keeps its Met is, Met-lost, one of them (science F7).
+        twin_deletions: dict[str, frozenset[str]] = {}
         too_short = 0
         for si, (pi, sp) in enumerate(span_rows):
             if len(sp.sequence) < s.deletions.min_parent_length:
@@ -1296,6 +1512,11 @@ def build_search_space(
             made: list[tuple[int, int, str]] | None = [] if cached is None else None
             decoy_span = proteins[pi].is_decoy
             pn, pc_ = sp.n_term == "protein", sp.c_term == "protein"
+            clipped: frozenset[str] = frozenset()
+            if si in twin_spans and len(sp.sequence) - 1 >= s.deletions.min_parent_length:
+                clipped = twin_deletions.get(sp.sequence[1:]) or frozenset()
+                if not clipped:
+                    clipped = twin_deletions[sp.sequence[1:]] = frozenset(d for _p, _r, d in _iter_deletions(sp.sequence[1:]))
             for position, run, dseq in runs:
                 if made is not None:
                     made.append((position, run, dseq))
@@ -1303,11 +1524,12 @@ def build_search_space(
                     continue
                 di = len(del_rows)
                 del_rows.append((si, position, run, dseq))
+                twin = dseq.startswith("M") and dseq[1:] in clipped
                 for state in proteins[pi].states:
-                    group = del_groups.get((dseq, pn, pc_, state))
+                    group = del_groups.get((dseq, pn, pc_, state, twin))
                     if group is None:
-                        group = del_groups[(dseq, pn, pc_, state)] = []
-                        plan(dseq, pn, pc_)
+                        group = del_groups[(dseq, pn, pc_, state, twin)] = []
+                        plan(dseq, pn, pc_, twin)
                     group.append(di)
             if made is not None:
                 runs_of[sp.sequence] = made
@@ -1344,15 +1566,15 @@ def build_search_space(
 
     edges: list[tuple[int, int]] = []  # (span index, peptide index)
     del_edges: list[tuple[int, int]] = []  # (deletion row, peptide index)
-    enumerated: dict[tuple[str, bool, bool], list] = {}
-    for is_deletion, ((seq, pn, pc_, state), span_ids) in itertools.chain(
+    enumerated: dict[tuple[str, bool, bool, bool], list] = {}
+    for is_deletion, ((seq, pn, pc_, state, twin), span_ids) in itertools.chain(
         ((False, g) for g in groups.items()),
         ((True, g) for g in del_groups.items()),
     ):
-        base = enumerated.get((seq, pn, pc_))
+        base = enumerated.get((seq, pn, pc_, twin))
         if base is None:
-            base = enumerated[(seq, pn, pc_)] = enumerate_modforms(
-                seq, context=SiteContext(pn, pc_), return_origin=True, **kw
+            base = enumerated[(seq, pn, pc_, twin)] = enumerate_modforms(
+                seq, context=SiteContext(pn, pc_), return_origin=True, **(kw_twin if twin else kw)
             )
         for form, placed in base:
             if state:
@@ -1747,6 +1969,8 @@ def build_search_space(
             "vocab_size": len(vocab),
         },
     }
+    if (experimental := experimental_record(s, vocab)) is not None:
+        metadata[EXPERIMENTAL_METADATA_KEY] = experimental
     return Library(
         proteins=protein_table,
         peptides=peptides,

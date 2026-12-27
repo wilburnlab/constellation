@@ -103,6 +103,9 @@ def library_digest(library) -> dict[str, str]:
     # tells a reverse-protein space made since from one made before; the
     # rest of the record is main's.
     meta.get("x.constellation.search_space", {}).pop("revisions", None)
+    # A labelled space says what of it is experimental since the fifth
+    # Claude review of §2 (F5); the rest of its record is main's.
+    meta.pop("x.massspec.search_space.experimental", None)
     for record in meta.get("x.constellation.search_space", {}).get("inputs", []):
         record["path"] = Path(record["path"]).name
     out["metadata"] = hashlib.sha256(json.dumps(meta, sort_keys=True).encode()).hexdigest()
@@ -170,7 +173,9 @@ def test_without_deletions_the_output_is_mains(name: str, tmp_path: Path) -> Non
     # resumed as a byte-identical file of another name. Every other key is
     # main's.
     revisions = library.metadata["x.constellation.search_space"].get("revisions")
-    assert revisions == ({"reverse_protein": 1} if name == "reverse_protein" else None)
+    # A labelled space has the labels revision (the fifth Claude review of
+    # §2, F5: its metadata says it is experimental).
+    assert revisions == {"reverse_protein": {"reverse_protein": 1}, "labelled_windowed": {"labels": 1}}.get(name)
     if name in ("reverse_protein", "labelled_windowed"):
         assert search_space_key([fasta], settings) != MAIN_KEYS[name]
     else:
