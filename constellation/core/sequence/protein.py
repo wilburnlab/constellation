@@ -45,6 +45,7 @@ from constellation.core.sequence.proforma import (
     MultiPeptidoform,
     Peptidoform,
     TaggedMod,
+    check_global_isotopes,
     parse_isotope_label,
 )
 
@@ -1252,6 +1253,21 @@ def _residue_matrix() -> tuple[np.ndarray, np.ndarray]:
     return _RESIDUE_COMPOSITIONS, _H2O_COUNTS
 
 
+def _int32_counts(counts: np.ndarray, what: str) -> np.ndarray:
+    """``counts`` (int64, summed over a peptidoform's residues and
+    modifications) as the int32 the tensors hold, refused where a sum does
+    not fit: a bound on each modification's count bounds no peptide's sum,
+    and two modifications of 1.2·10⁹ ¹³C each were counted as
+    −1,894,967,296 (the eighth Claude review of ladder-evidence §1.3,
+    G5)."""
+    if counts.size and (int(counts.max()) > _INT32_MAX or int(counts.min()) < -_INT32_MAX - 1):
+        raise ValueError(f"a peptidoform's {what} does not fit an int32 ({int(np.abs(counts).max())} atoms of one element)")
+    return counts.astype(np.int32)
+
+
+_INT32_MAX = 2**31 - 1
+
+
 def _check_peptidoform(peptidoform: Peptidoform, what: str, vocab: ModVocab = UNIMOD) -> None:
     if isinstance(peptidoform, MultiPeptidoform):
         plural = "compositions" if what == "composition" else "masses"
@@ -1260,6 +1276,7 @@ def _check_peptidoform(peptidoform: Peptidoform, what: str, vocab: ModVocab = UN
             f"peptidoform.chains for per-chain {plural}"
         )
     if getattr(peptidoform, "global_isotopes", ()):
+        check_global_isotopes(peptidoform.global_isotopes)
         _refuse_label_with_heavy_modification(peptidoform, vocab)
 
 
@@ -1426,7 +1443,7 @@ def peptide_compositions(
     tensor, row ``i`` being ``peptide_composition(peptidoforms[i]).counts``
     (same rules, same errors)."""
     comp, _, _ = _batched(peptidoforms, vocab, monoisotopic=True, for_mass=False)
-    return torch.from_numpy(comp.astype(np.int32))
+    return torch.from_numpy(_int32_counts(comp, "composition"))
 
 
 @requires_canonical
@@ -1459,7 +1476,7 @@ def labelled_compositions(
             _, sym = parse_isotope_label(label)
             e = ELEMENTS.index(sym)
             out[i, e] = chain[i, e]
-    return torch.from_numpy(out.astype(np.int32))
+    return torch.from_numpy(_int32_counts(out, "atom count"))
 
 
 @requires_canonical
@@ -1484,7 +1501,7 @@ def heavy_atom_compositions(
     11-16 % high on SILAC and TMT peptides (review of 2026-11-10, C8)."""
     out = np.zeros((len(peptidoforms), len(ELEMENTS)), dtype=np.int64)
     _batched(peptidoforms, vocab, monoisotopic=True, for_mass=True, heavy=out)
-    return torch.from_numpy(out.astype(np.int32))
+    return torch.from_numpy(_int32_counts(out, "atom count"))
 
 
 @requires_canonical
@@ -1527,7 +1544,7 @@ def natural_abundance_compositions(
                 # The chain's atoms of e, of which a substitution's are in ``heavy`` already.
                 fixed[i, e] += chain[i, e] - substituted[i, e]
     natural = comp - fixed
-    return torch.from_numpy((np.maximum(natural, 0) if clamp else natural).astype(np.int32))
+    return torch.from_numpy(_int32_counts(np.maximum(natural, 0) if clamp else natural, "atom count"))
 
 
 def _masses(peptidoforms: Sequence[Peptidoform], vocab: ModVocab, monoisotopic: bool) -> np.ndarray:
@@ -1614,7 +1631,7 @@ def peptide_composition(
     The one-item case of :func:`peptide_compositions`.
     """
     comp, _, _ = _batched([peptidoform], vocab, monoisotopic=True, for_mass=False)
-    return Composition(torch.from_numpy(comp[0].astype(np.int32)))
+    return Composition(torch.from_numpy(_int32_counts(comp[0], "composition")))
 
 
 @requires_canonical

@@ -127,7 +127,7 @@ def _checked_heavy_atoms(mod: "Modification") -> dict[str, int]:
     packaged UNIMOD label's is (within 2·10⁻⁶ Da). A ³⁴S label with no mass
     had its peptide at ³²S's m/z while its isotopes were modelled as ³⁴S's
     (the fourth Claude review of §1.3, S-E)."""
-    from constellation.core.chem.elements import ELEMENTS
+    from constellation.core.chem.elements import ELEMENTS, whole_number
 
     if not isinstance(mod.heavy_atoms, Mapping):
         raise ValueError(f"{mod.id}: heavy_atoms maps an isotope ('13C') to a count, not {mod.heavy_atoms!r}")
@@ -147,8 +147,10 @@ def _checked_heavy_atoms(mod: "Modification") -> dict[str, int]:
             # than their monoisotopic ⁸⁰Se and ⁵⁶Fe).
             raise ValueError(f"{mod.id}: heavy_atoms names {label!r}, which is not heavier than {symbol}'s "
                              f"monoisotopic isotope, so not a heavy atom")  # fmt: skip
-        if isinstance(count, bool) or not isinstance(count, int) and not (
-                hasattr(count, "dtype") and getattr(count.dtype, "kind", "") in "iu"):  # fmt: skip
+        if whole_number(count) is None:
+            # ``core.chem.elements.whole_number``: a torch scalar's dtype has
+            # no ``kind``, which took ``torch.tensor(5.9)`` as 5 (the eighth
+            # Claude review of §1.3, G6).
             raise ValueError(f"{mod.id}: heavy_atoms counts {label!r} as {count!r}, not a whole number")
         if int(count) == 0:
             raise ValueError(f"{mod.id}: heavy_atoms counts {label!r} as 0; leave it out")

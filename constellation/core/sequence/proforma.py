@@ -1205,6 +1205,59 @@ def parse_isotope_label(label: str) -> tuple[int, str]:
     return (int(label[:i]), sym)
 
 
+def check_global_isotopes(labels: Sequence[str]) -> None:
+    """Refuse global isotope labels that no label path models, in one place
+    every mass, composition, envelope and ladder reaches (the eighth Claude
+    review of ladder-evidence §1.3, S-1 and S-2 / G4):
+
+    - a label not heavier than its element's monoisotopic isotope
+      (``Element.is_heavy_isotope``, the one definition): a depleted label
+      (``<12C>``, ``<32S>``, ``<14N>``, ``<16O>``, ``<1H>``, ``<80Se>``) or a
+      lighter one (``<74Se>``, ``<54Fe>``, ``<6Li>``). Its unlabelled atoms
+      are heavier than it, and the label path models an impurity only as
+      atoms lacking neutrons: ``<12C>`` was taken as 100 % pure whatever the
+      enrichment (M+1 0.043 where 99 % ¹²C gives 0.278). Interim: refused
+      until the follow-up PR that models a label as reweighted natural
+      abundance (after the ladder-evidence stack), a multinomial per
+      labelled site whose label isotope's weight is boosted to the
+      enrichment and whose remaining 1 − e is shared among the element's
+      other isotopes in proportion to natural abundance, which covers
+      enriched, depleted and multi-isotope (Se, Fe) labels alike;
+    - two labels of one element (``D`` is ²H and ``T`` ³H): each shifted
+      every atom of it once per label (``<13C><13C>PEPTIDEK`` at 504.87, not
+      484.80), and ``<13C><12C>`` contradicts itself and was read as ¹³C.
+
+    Also an isotope that does not exist (``<99C>``) or an unknown element,
+    as a ``ValueError``."""
+    if labels:
+        _check_global_isotopes(tuple(labels))
+
+
+@cache
+def _check_global_isotopes(labels: tuple[str, ...]) -> None:
+    from constellation.core.chem.elements import ELEMENTS
+
+    seen: dict[str, str] = {}
+    parsed = []
+    for label in labels:
+        mass_number, symbol = parse_isotope_label(label)
+        try:
+            element = ELEMENTS[symbol]
+            element.isotope_mass(mass_number)
+        except KeyError:
+            raise ValueError(f"the global isotope label <{label}> names no isotope") from None
+        if symbol in seen:
+            raise ValueError(f"the global isotope labels <{seen[symbol]}> and <{label}> both name {symbol}; "
+                             f"a label makes every atom of its element one isotope, so one label an element")  # fmt: skip
+        seen[symbol] = label
+        parsed.append((label, mass_number, symbol, element))
+    for label, mass_number, symbol, element in parsed:
+        if not element.is_heavy_isotope(mass_number):
+            raise ValueError(f"the global isotope label <{label}> is not heavier than {symbol}'s monoisotopic isotope: "
+                             f"its unlabelled atoms would be heavier than it, which no label path models; refused until the "
+                             f"follow-up PR that models a label as reweighted natural abundance")  # fmt: skip
+
+
 def normalize_isotopes(isotopes: Sequence[str], *, where: str = "") -> tuple[str, ...]:
     """A label state's isotopes as ``<mass number><element>`` (``D`` →
     ``2H``, ``T`` → ``3H``), each once, sorted: one spelling per state, so

@@ -39,7 +39,12 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from constellation.core.io.schemas import cast_to_schema
-from constellation.core.sequence.proforma import Peptidoform, ProFormaError, parse_isotope_label, parse_proforma
+from constellation.core.sequence.proforma import (
+    Peptidoform,
+    ProFormaError,
+    check_global_isotopes,
+    parse_proforma,
+)
 from constellation.core.sequence.protein import peptide_masses
 from constellation.massspec.peptide.channels import (
     FRAGMENTS,
@@ -153,8 +158,9 @@ def _registry_state() -> tuple:
 
 
 _CUSTOM_IDS: tuple | None = None
-#: Per custom entry (by identity, the entry kept so its id is not reused):
-#: its names, as written and folded.
+#: Per custom entry, modification or neutral loss (by identity, the entry
+#: kept so its id is not reused while stamped): a modification's names, as
+#: written and folded, and the fields they were read from.
 _CUSTOM_NAMES: dict[int, tuple] = {}
 
 
@@ -177,13 +183,22 @@ def _custom_ids() -> tuple:
 
 
 def _custom_stamps() -> tuple:
-    """What each custom registration holds now, as stamps: the entry under
-    its id (by identity, so one put in its place is seen), its composition
-    and that composition's counts (by identity and torch's version, which
-    an in-place edit bumps), and what each of its names resolves to (so a
-    name re-pointed is seen, by any route). A few lookups an entry, where
-    serialising it cost 0.35 ms (X-1). Not seen: a frozen entry's field set
-    through ``object.__setattr__``."""
+    """What each custom registration holds now, as stamps of its content:
+    for a modification, its id, name and aliases, its composition's counts
+    as bytes, its ``mass_override``, its heavy atoms and specificities, and
+    what each of its names resolves to (so a name re-pointed is seen, by
+    any route); for a neutral loss, its id, its composition's counts as
+    bytes and its three triggers. Values compared by equality, a few
+    lookups an entry, where serialising it cost 0.35 ms (the seventh Claude
+    review of §1.3, X-1). Content, not identity and torch's version
+    counter (the eighth Claude review of §1.3, G1 / R-1: an edit through
+    ``counts.numpy()`` or ``counts.data`` bumps no version, an entry's
+    fields set again by ``__setstate__`` keep its identity, and a loss
+    replaced at a reused ``id()`` looked like itself: each left a plan
+    verified, written and read back 6 Th off, which 8042aa1's serialisation
+    saw). Each entry is kept alive while stamped, so its ``id()`` is not
+    reused. Not seen: a frozen entry's field set through
+    ``object.__setattr__`` to an object equal to the one it held."""
     from constellation.core.chem import modifications as mods
     from constellation.massspec.peptide import neutral_losses as losses
 
@@ -192,6 +207,8 @@ def _custom_stamps() -> tuple:
         return key
     vocab, registry = mods.UNIMOD, losses.LOSS_REGISTRY
     by_id, by_alias, by_folded = vocab._by_id, vocab._by_alias, vocab._by_folded
+    if len(_CUSTOM_NAMES) > 4096:
+        _CUSTOM_NAMES.clear()
     out = [key]
     for i in mod_ids:
         m = dict.get(by_id, i)
@@ -199,14 +216,13 @@ def _custom_stamps() -> tuple:
             out.append(None)
             continue
         names = _CUSTOM_NAMES.get(id(m))
-        if names is None or names[0] is not m:
-            if len(_CUSTOM_NAMES) > 4096:
-                _CUSTOM_NAMES.clear()
-            names = (m, tuple(k for k in {m.id, m.name, *m.aliases} if k))
-            names = (m, tuple((k, k.casefold()) for k in sorted(names[1])))
+        if names is None or names[0] is not m or names[2] != (m.id, m.name, m.aliases):
+            written = sorted(k for k in {m.id, m.name, *m.aliases} if k)
+            names = (m, tuple((k, k.casefold()) for k in written), (m.id, m.name, m.aliases))
             _CUSTOM_NAMES[id(m)] = names
         comp = m.delta_composition
-        out.append((id(m), id(comp), id(comp.counts), comp.counts._version,
+        out.append((id(m), names[2], comp.counts.numpy().tobytes(), m.mass_override,
+                    tuple(m.heavy_atoms.items()), m.specificities,
                     tuple((dict.get(by_id, k) is not None, dict.get(by_alias, k), dict.get(by_folded, f, ""))
                           for k, f in names[1])))  # fmt: skip
     for i in loss_ids:
@@ -214,8 +230,9 @@ def _custom_stamps() -> tuple:
         if x is None:
             out.append(None)
             continue
-        comp = x.delta_composition
-        out.append((id(x), id(comp), id(comp.counts), comp.counts._version))
+        _CUSTOM_NAMES.setdefault(id(x), (x, (), None))
+        out.append((id(x), x.id, x.delta_composition.counts.numpy().tobytes(), x.triggering_residues,
+                    x.triggering_mods, x.applies_to_ion_types))  # fmt: skip
     return tuple(out)
 
 
@@ -380,7 +397,11 @@ _DATA_DIGEST: str | None = None
 #: since the seventh Claude review of §1.3 (2026-12-27): a global label
 #: lighter than its element's monoisotopic isotope (``<74Se>``) is refused,
 #: as is a terminus of three or more modifications, which the fast parser
-#: had read and the grammar refuses. A plan written under another revision
+#: had read and the grammar refuses. 6 since the eighth Claude review of
+#: §1.3 (2026-12-27): a depleted global label (``<12C>``, interim until the
+#: follow-up PR that models a label as reweighted natural abundance) and two
+#: global labels of one element (``<13C><13C>``, ``<D><2H>``) are refused,
+#: in core. A plan written under another revision
 #: is refused, to be compiled again. One written before revisions
 #: were recorded (1, no marker), or under other chemistry data
 #: (:func:`chemistry_data_digest`), is read only where what it holds is
@@ -393,7 +414,7 @@ _DATA_DIGEST: str | None = None
 #: (``A[Formula:H-2]K``'s M0 conditional share came out 1.00035); until
 #: the Claude review of §1.3 a pattern over formulas judged it, which
 #: missed ``formula:`` in another case and every MS1-only plan.
-CHEMISTRY_REVISION = 5
+CHEMISTRY_REVISION = 6
 
 
 @dataclass(frozen=True)
@@ -806,10 +827,10 @@ class QueryPlan:
             rows = ragged_arange(channels.offsets[queries], channels.counts(queries))
             iso, bottom, top, mz, charge, lowest, highest, m0, ion, ions = self._own_ions(
                 channels, queries, rows, settings)  # fmt: skip
-            # A labelled ion, with lighter forms or without (a depleted
-            # global label, ``<12C>``, whose envelope is still its label's:
-            # the seventh Claude review of §1.3, N-1, where it took the label
-            # path with no warning).
+            # A labelled ion, with lighter forms or without (a global
+            # label's ion warned even where it has none: the seventh Claude
+            # review of §1.3, N-1; a depleted ``<12C>`` is refused since the
+            # eighth, S-1).
             if (ions.forms >= 0).any() or self._global_labelled:
                 self._warn_experimental()
             bits = own_positions(iso, bottom, top, mz, charge, settings, lowest=lowest, highest=highest, m0=m0,
@@ -3019,22 +3040,16 @@ def _peptidoform(modseq: str) -> Peptidoform:
 
 
 def _check_global_labels(modseq: str, labels) -> None:
-    """Refuse a global isotope label lighter than its element's monoisotopic
-    isotope (``<74Se>``, ``<54Fe>``, ``<6Li>``), as a modification's heavy
-    atoms are refused (``Element.is_heavy_isotope``, the one definition): its
-    unlabelled atoms are heavier than it, which the lighter forms (atoms
-    lacking neutrons) cannot model (the seventh Claude review of §1.3, N-1).
-    The monoisotopic isotope itself (``<12C>``, ``<32S>``) is a depleted
-    label, every atom that isotope: taken, and a label path like any other
-    (:attr:`QueryPlan.labelled`, experimental)."""
-    from constellation.core.chem.elements import ELEMENTS
-
-    for label in labels:
-        mass_number, symbol = parse_isotope_label(label)
-        element = ELEMENTS[symbol]
-        if element.isotope_mass(mass_number) < element.monoisotopic_mass - 1e-9:
-            raise ValueError(f"{modseq!r}: the global label <{label}> is lighter than {symbol}'s monoisotopic "
-                             f"isotope, so its unlabelled atoms are heavier than it, which no label path models")  # fmt: skip
+    """Refuse the global isotope labels no label path models, by the core's
+    one rule (``core.sequence.proforma.check_global_isotopes``): a label not
+    heavier than its element's monoisotopic isotope (``<74Se>``, and since
+    the eighth Claude review of §1.3, S-1, a depleted ``<12C>`` too, interim
+    until the per-site multinomial models it) and two labels of one element
+    (S-2 / G4), with the sequence named."""
+    try:
+        check_global_isotopes(labels)
+    except ValueError as e:
+        raise ValueError(f"{modseq!r}: {e}") from None
 
 
 def _rt_bounds(t: pa.Table, rt_window: float | None) -> tuple[np.ndarray, np.ndarray]:

@@ -1393,7 +1393,24 @@ production on 1,360 MS1 and 6,432 MS2 channels, and the vendored oracle had not 
       unpickled modification included; *not seen* are `dict` methods called on a packaged name or
       entry (`dict.__setitem__(UNIMOD._by_alias, …)`), `object.__setattr__` on a frozen field, and
       an in-place tensor edit of a packaged composition. Each of those goes around Python's own
-      guards, and none is how the package is used.
+      guards, and none is how the package is used. **Narrowed again by the eighth review
+      (decisions 80–81; the PI: the guards stop where they are).** *Seen*, by content: a custom
+      modification's composition (through torch, `numpy()`, `.data` or its counts replaced), name,
+      aliases, `mass_override`, heavy atoms and specificities, and a custom loss's composition and
+      triggers, its fields set again by `__setstate__` included; and every registration. *Not
+      guarded* (listed, not chased; each goes around the registry or Python's guards, and none is
+      how the package is used): `dict` methods called on a packaged table, name or entry; a table
+      replaced by assignment (`UNIMOD._by_alias = {...}`, which `ModVocab.__setattr__` wraps and
+      takes: R-2) or refilled by `RegistryTable.__init__` (G2); a packaged composition's counts
+      replaced or edited, or `Composition.__init__` called again on it (G2); `__setstate__` on a
+      live *packaged* modification (G2); `object.__setattr__` on a frozen field; an entry
+      registered under a packaged id after the table was swapped, which counts as packaged and is
+      neither digested nor sent to workers (G3); the sweep's own frozen fragment-abundance
+      description refilled by `__init__` (G7); and, on `write` and a sweep, a custom loss's changed
+      triggers: the plan is marked unverified (decision 80), but both verify it again by its values
+      (`from_tables`), which do not judge whether the triggers license its loss channels, so it is
+      written verified with the channels the old triggers licensed (26 where a fresh compile gives
+      21; `write` did the same at 8042aa1).
   60. **A labile label is a label (M-2).** The prefilter and the candidate scan read braces too:
       `{Label:13C(6)15N(2)}PEPTIDEK`, `{TMT6plex}PEPTIDEK` and `{Dimethyl:2H(4)}PEPTIDEK` took the
       label envelopes at MS1 with no warning and no mark, and now warn once and are marked.
@@ -1519,9 +1536,10 @@ not hold what the round said.
       composition's counts by identity and torch's version (which an in-place edit bumps), and what
       each of its names resolves to; the custom ids are found once per registration count
       (`_custom_ids`), and each entry's document is computed once and kept while its stamp holds
-      (`_CUSTOM_DOCS`). The stamps see everything the serialisation saw: a composition edited in
-      place, a name re-pointed, an entry replaced (also by one sharing its composition object), and
-      a packaged alias re-bound by a registration. Twenty takes of a plan naming five of 50
+      (`_CUSTOM_DOCS`). The stamps were said to see everything the serialisation saw; they did not
+      (the eighth review, G1 / R-1: an edit through `numpy()` or `.data` bumps no torch version,
+      `__setstate__` keeps an entry's identity, and a loss's triggers were not stamped), and since
+      decision 80 they are the entries' content. Twenty takes of a plan naming five of 50
       registrations serialise none of them again. Cost (200,000 MS1 queries, median of 20,
       `/var/tmp/f13-fix7/take_cost.py`), 8042aa1 → this round:
 
@@ -1573,7 +1591,9 @@ not hold what the round said.
       a modification's heavy atoms are refused. The monoisotopic isotope itself (`<12C>`, `<32S>`)
       is a depleted label: taken, and it now warns `ExperimentalWarning` on the label path as any
       label does, where the warning had come only from lighter forms, which a depleted label has
-      none of (`QueryPlan._global_labelled`).
+      none of (`QueryPlan._global_labelled`). **Superseded by decision 82:** a depleted label is
+      refused too, in core, as is a lighter one at every entry point (this refused it in
+      `compile_queries` alone).
   77. **The lighter-form cap is the exact bound (T-1).** Decision 66 called `labelled − 1` one bin
       wider than needed, since the mutant `labelled − 2` survived; no test asked M−1 of an ion
       alone. It is exact: `PEPTIDEK-[UNIMOD:258]` 2+ at isotopes 0..3 asks a single ¹⁸O's M−1 (its
@@ -1614,6 +1634,112 @@ not hold what the round said.
     own guards); a heavier isotope's lighter forms (⁸²Se, ⁵⁷Fe; decision 63); S-1 (decision 68);
     and whether depleted global labels (`<12C>`) should be supported beyond the experimental path
     they take now.
+
+**The eighth Claude review of §1.3 (2026-12-27)** (at 0e93656: the boundaries reviewer's G1–G7,
+the science reviewer's R-1, R-2, S-1, S-2 and T-1–T-3), with the session lead's decisions for the
+PI to confirm. Each fix has a test in `tests/test_massspec_fragment_envelope_claude_review8.py`.
+The PI's direction for this round: fix what ordinary use reaches, and stop chasing deliberate
+bypasses of Python's guards (listed as not guarded in decision 59 instead).
+
+  80. **The stamps are the entries' content (G1 / R-1; a regression of decision 69).** Decision 69
+      stamped each custom entry by identity and its counts by torch's version counter. An edit
+      through `counts.numpy()` or `counts.data` bumps no version, `__setstate__` sets an entry's
+      fields again under its identity, and a loss's triggers were not stamped, so a plan stayed
+      verified and was written and read back 6 Th off (485.74 against a fresh 491.74; a loss read
+      back at 80.05 against 64.05; 26 loss channels against 21), where 8042aa1's serialisation saw
+      each. `_custom_stamps` now holds, for a modification, its id, name and aliases, its counts as
+      bytes, its `mass_override`, heavy atoms and specificities, and what each of its names
+      resolves to; for a loss, its id, its counts as bytes and its three triggers: values compared
+      by equality, so an entry put in place at a reused `id()` is told apart by what it holds.
+      Each stamped entry, loss as modification, is kept alive while stamped
+      (`queries._CUSTOM_NAMES`). Cost (200,000 MS1 queries, median of 20, the science reviewer's
+      `l7_cost.py`, alternated in fresh processes), 0e93656 → this round:
+
+      | custom registrations | `verified` | `take(10)` |
+      |---|---|---|
+      | 0 | 0.00 → 0.00 ms | 2.72 → 3.48 ms |
+      | 1 | 0.00 → 0.01 ms | 2.93 → 3.34 ms |
+      | 50 | 0.08 → 0.19 ms | 3.53 → 3.74 ms |
+      | 200 | 0.37 → 0.81 ms | 5.17 → 5.62 ms |
+
+      (8042aa1: 48.5 ms and 106.9 ms at 200; `take(10)` at 0 and 1 is within the run-to-run noise.)
+  81. **No new guards (R-2, G2, G3, G7; the PI).** `ModVocab.__setattr__`, `RegistryTable.__init__`,
+      `Composition.__init__` and `counts`, `Modification.__setstate__` on a live entry, a packaged
+      id registered after a table swap and the sweep's frozen description are left as they are and
+      listed in decision 59 as not guarded, with a custom loss's triggers judged by value on
+      `write` (pre-existing).
+  82. **A depleted global label is refused, in core (S-1). Interim.** `<12C>`, `<32S>`, `<14N>`,
+      `<16O>`, `<1H>`, `<80Se>`, `<56Fe>`: any label not heavier than its element's monoisotopic
+      isotope (`Element.is_heavy_isotope`, decision 63). A depleted label was modelled as 100 %
+      pure whatever the enrichment (`<12C>PEPTIDEK` M+1 0.043, where 99 % ¹²C gives 0.278 and
+      99.9 % gives 0.077, by an oracle of IUPAC abundances), `label_enrichment` refused ¹²C, and the
+      marker named lighter forms, which it has none of: its impurity is heavier than it, decision
+      76's reason for refusing `<74Se>`. **Refused until the follow-up PR that models a label as
+      reweighted natural abundance (after the ladder-evidence stack)**: the PI's rule, a
+      multinomial per labelled site whose label isotope's weight is boosted to the enrichment and
+      whose remaining 1 − e is shared among the element's other isotopes in proportion to natural
+      abundance. It covers enriched, depleted and multi-isotope (Se, Fe) labels alike, gives the
+      present results for C, N, H and O, and will replace this refusal and decision 63's lighter
+      forms of a heavier isotope. The rule is `core.sequence.proforma.check_global_isotopes`, called
+      wherever a global label is applied: `core.sequence.protein._check_peptidoform` (every mass,
+      composition and envelope; `labelled_compositions`, `natural_abundance_compositions`,
+      `heavy_atom_compositions`, `peptide_mass`, `peptide_envelope`), the fragment ladder's residue
+      masses (`massspec.peptide.ions._residue_masses`) and `compile_queries`
+      (`_check_global_labels`, the sequence named). Decision 76 had refused a lighter label in
+      `compile_queries` alone; the reviewer found `peptide_envelope` took `<74Se>`. A ProForma
+      string with such a label still parses: the grammar is syntax, the refusal is chemistry. An
+      isotope that does not exist (`<99C>`) is a `ValueError` (it was a `KeyError`).
+  83. **One global label an element (S-2 / G4; pre-existing; core).** Each label shifted every atom
+      of its element once more: `<13C><13C>PEPTIDEK` at 504.87 (one label: 484.80), `<D><2H>` at
+      530.14, `<15N><15N>` at 473.71, `<D><T>` at 641.79 (`PEPTIDEMK`); `<13C><12C>` contradicted
+      itself and was read as ¹³C. Two labels naming one element (`D` is ²H and `T` ³H) are refused
+      by the same rule, before a label's isotope is judged, so a contradictory pair is named as
+      one.
+  84. **A peptide's summed heavy-atom count fits its int32 (G5; core).** Decision 74 bounds each
+      modification's count; two modifications of 1.2·10⁹ ¹³C each were counted as −1,894,967,296
+      by `heavy_atom_compositions`. The int64 sums are refused where they do not fit, wherever
+      `core.sequence.protein` casts them to int32 (`_int32_counts`: compositions, labelled, heavy
+      and natural atoms). A compile was not affected (its envelope's natural atoms fit).
+  85. **One test of a whole number (G6; core).** `getattr(dtype, "kind", "") in "iu"` took any
+      object whose dtype has no `kind`: `torch.tensor(5.9)` was counted as 5 and
+      `torch.tensor(True)` as 1; `is_heavy_isotope` raised `OverflowError` for 10**400, `TypeError`
+      for `np.array([13])` and `ValueError` for `torch.tensor([13, 14])`.
+      `core.chem.elements.whole_number` is the one test: a Python, NumPy or 0-d torch integer
+      (never a `bool`), and with `floats=True` a finite whole float; anything else `None`, never
+      raising. A heavy-atom count must be a whole number by it; `is_heavy_isotope` takes a whole
+      mass number by it (13.0 included, as before) and is `False` for anything else.
+  86. **Tests that held less than they said (T-1, T-2, T-3).** T-1: the review-6 low-enrichment
+      test now holds a single-¹⁸O ion (`PEPTIDEK-[Label:18O(1)]` 2+, added to the vendored oracle's
+      table as `{"18O": 1}`), which kills the `labelled − 2` mutant (2 of its 4 cases). T-2: the
+      review-7 F5 test gives a mass the atoms carry, so only the bound refuses it. T-3: a custom
+      loss is tested (numpy, `.data`, torch, triggers set again, one at the same `id()`, kept
+      alive), as are a modification's counts replaced and its fields set again.
+  87. **Revision 6 (versions).** What compiles changed (decisions 82 and 83), so plans written under
+      5 are refused, to be compiled again. Pinned.
+
+  - **Fails-before, by machine** (`git worktree` of 0e93656 with this round's test file overlaid;
+    `/var/tmp/f13-fix8/fb.txt`): of 137 items, 114 fail, each on its defect. The 23 that pass are
+    pins: a modification's counts replaced and edited through torch, and a loss's edited through
+    torch (×3, which identity and version saw); whole-number counts of four kinds (×4); four values
+    `is_heavy_isotope` already called not heavy; whole mass numbers of five kinds (×5); and heavy
+    global labels as they were (×7).
+  - **Mutants** (`/var/tmp/f13-fix8/mut/mutate.py`, 19 on this round's lines, each against the
+    review 6, 7 and 8 files): 17 killed. `mod_no_names_fields` (a modification's id, name and
+    aliases left out of its stamp) first survived; a name set again by `__setstate__` kills it. The
+    two survivors were dead code, now removed: an `OverflowError` caught in `is_heavy_isotope`
+    (`whole_number` gives an `int`, and the isotope lookup compares integers) and the count
+    replaced by its whole value in `_checked_heavy_atoms` (every later use takes `int()` of it,
+    the same value).
+  - **E-1 bit identity:** the reviewer's random corpus (2,560 arrays, 221,376 channels) at this
+    round against 0e93656: none differ.
+  - **Versions:** `CHEMISTRY_REVISION` 5 → 6. `SWEEP_SCHEMA_VERSION` unchanged.
+  - **Core files this round touches:** `core/chem/elements.py` (`whole_number`,
+    `is_heavy_isotope`), `core/chem/modifications.py` (the count test),
+    `core/sequence/proforma.py` (`check_global_isotopes`) and `core/sequence/protein.py` (the
+    call, `_int32_counts`); and `massspec/peptide/ions.py`. `core/warnings.py` is unchanged.
+  - **Outside this round, for the PI:** the not-guarded routes of decision 59; the follow-up PR
+    that models a label as reweighted natural abundance (decision 82), which also answers decision
+    63's lighter forms of a heavier isotope; S-1 of the fifth review (decision 68).
 
 
 ### 1.4 Point features

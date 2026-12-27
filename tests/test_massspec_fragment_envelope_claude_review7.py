@@ -341,10 +341,14 @@ def test_f5_a_count_beyond_int32_is_refused(count):
     −2³¹; 2⁶³ raised ``OverflowError``. Refused by the constructor, so by
     ``register_custom`` and a vocabulary file alike."""
     comp = Composition.from_formula("H2")
+    # A mass the atoms carry, so that only the bound refuses it (the eighth
+    # Claude review of §1.3, T-2: a mass of 1.0 was refused by the mass
+    # check before any bound, at 8042aa1 too).
+    mass = comp.mass + count * (ELEMENTS["C"].isotope_mass(13) - ELEMENTS["C"].monoisotopic_mass)
     with pytest.raises(ValueError, match="more than"):
         Modification(id="CUSTOM:R7_BIG", name="Big", delta_composition=comp, heavy_atoms={"13C": count},
-                     mass_override=1.0)  # fmt: skip
-    doc = {"modifications": [{"id": "CUSTOM:R7_BIG", "delta_composition": {"H": 2}, "mass_override": 1.0,
+                     mass_override=mass)  # fmt: skip
+    doc = {"modifications": [{"id": "CUSTOM:R7_BIG", "delta_composition": {"H": 2}, "mass_override": mass,
                               "heavy_atoms": {"13C": count}}]}  # fmt: skip
     with pytest.raises(ValueError, match="more than"):
         ModVocab._from_doc(doc)
@@ -377,19 +381,18 @@ def test_n1_a_global_label_lighter_than_monoisotopic_is_refused(seq):
     """N-1: a global label was not held to ``Element.is_heavy_isotope``:
     ``<74Se>`` was taken, its unlabelled atoms heavier than it, which no
     lighter form models. Refused, as a modification of it is."""
-    with pytest.raises(ValueError, match="lighter than"):
+    with pytest.raises(ValueError, match="not heavier than"):
         compile_queries(_targets([(seq, 2)]), levels=[1])
 
 
-def test_n1_a_depleted_global_label_warns_as_labelled():
-    """N-1: ``<12C>PEPTIDEK`` is labelled (its envelope a single carbon
-    isotope's) and took the label path with no warning, which came only
-    from lighter forms, and a depleted label has none."""
-    plan = compile_queries(_targets([("<12C>PEPTIDEK", 2)]), levels=[1],
-                           channels=ChannelSettings(isotope_offsets=(0, 1, 2)))  # fmt: skip
-    assert plan.labelled
-    with pytest.warns(ExperimentalWarning):
-        plan.own_positions_at(1, np.arange(plan.isotopes.n), ShadowSettings())
+def test_n1_a_depleted_global_label_is_refused():
+    """N-1: ``<12C>PEPTIDEK`` took the label path with no warning; since
+    the eighth Claude review of §1.3 (S-1) a depleted label is refused, in
+    core, until the follow-up PR that models a label as reweighted natural
+    abundance: it was modelled as 100 % pure whatever the enrichment."""
+    with pytest.raises(ValueError, match="not heavier than"):
+        compile_queries(_targets([("<12C>PEPTIDEK", 2)]), levels=[1],
+                        channels=ChannelSettings(isotope_offsets=(0, 1, 2)))  # fmt: skip
 
 
 def test_n1_heavy_and_unlabelled_plans_are_as_they_were():
@@ -457,7 +460,7 @@ def test_t2_the_chemistry_revision_is_5():
     than its element's monoisotopic isotope and a terminus of three
     modifications are refused (this review); 4: a group label on any entry
     of a bracket (the sixth)."""
-    assert Q.CHEMISTRY_REVISION == 5
+    assert Q.CHEMISTRY_REVISION >= 5  # 6 since the eighth Claude review (review 8 pins it)
 
 
 @pytest.mark.parametrize("revision", [3, 4])

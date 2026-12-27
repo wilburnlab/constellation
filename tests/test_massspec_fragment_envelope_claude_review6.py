@@ -314,7 +314,11 @@ def test_e1_the_lighter_forms_natural_tables_stop_at_the_label(seq, z, most):
 
 
 _LOW = [(K8, 2), ("LVNELTEFAR[Label:13C(6)15N(4)]", 2), ("PEPTIDEK-[Label:18O(2)]", 1),
-        ("[Dimethyl:2H(4)]-PEPTIDEK[Dimethyl:2H(4)]", 2), ("PEPTIDEM[Delta:S(-1)Se(1)]K[Label:13C(6)15N(2)]", 2)]  # fmt: skip
+        ("[Dimethyl:2H(4)]-PEPTIDEK[Dimethyl:2H(4)]", 2), ("PEPTIDEM[Delta:S(-1)Se(1)]K[Label:13C(6)15N(2)]", 2),
+        # One ¹⁸O, alone: its (way −1, all labelled neutrons lacking)
+        # component is what ``labelled − 2`` drops (the eighth Claude review
+        # of §1.3, T-1: the edit to M+3 alone never killed that mutant).
+        ("PEPTIDEK-[Label:18O(1)]", 2)]  # fmt: skip
 
 
 @pytest.mark.parametrize("enrichment", [0.5, 0.02])
