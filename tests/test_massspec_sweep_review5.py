@@ -126,7 +126,7 @@ def test_e1_a_precursor_major_sweep_checks_the_files_it_read(tmp_path, joins):
 
 
 def test_e3_files_that_change_while_their_digests_are_taken_are_refused(tmp_path, monkeypatch):
-    """``file_digests`` takes every file's stat before and after it reads
+    """``read_bundle`` takes every file's stat before and after it reads
     them all and refuses a change between: no test held it (a mutation
     that removed it passed every test). Pins a fix already on 06326b7."""
     b = _run(tmp_path)
@@ -142,7 +142,7 @@ def test_e3_files_that_change_while_their_digests_are_taken_are_refused(tmp_path
 
     monkeypatch.setattr(pm, "_content_digest", racing)
     with pytest.raises(ValueError, match="changed while they were read"):
-        pm.file_digests(b)
+        pm.read_bundle(b)
 
 
 def test_l1_totals_kept_by_the_previous_version_are_not_reused(tmp_path, monkeypatch):
@@ -195,11 +195,13 @@ def test_l3_digests_of_another_bundle_are_refused(tmp_path):
         shutil.copyfile(y, x)  # A's layout is now stale
     assert pm.find_precursor_major(a) is None
     with pytest.raises(ValueError, match="not of its own"):
-        pm.find_precursor_major(a, digests=pm.file_digests(copy))
+        pm.find_precursor_major(a, read=pm.read_bundle(copy))
     with pytest.raises(ValueError, match="not of its own"):
-        pm.layout_key(a, digests=pm.file_digests(copy))
-    with pytest.raises(ValueError, match="not of its own"):
-        pm.layout_key(a, digests=pm.file_digests(a)[1:])
+        pm.layout_key(a, read=pm.read_bundle(copy))
+    # A list cut short can no longer be given: a read is read_bundle's, whole.
+    own = pm.read_bundle(a)
+    with pytest.raises(ValueError, match="put together"):
+        pm.layout_key(a, read=replace(own, digests=own.digests[1:]))
 
 
 class _Dense:

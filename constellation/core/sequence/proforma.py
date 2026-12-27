@@ -730,18 +730,37 @@ class _SeqData:
 class _ModInternal:
     """Result of parsing one bracket payload — possibly multi-CV via `|`.
 
-    The first entry's ModRef is the canonical one for downstream code that
-    only cares about identity. Other entries are alternative CV references
+    The first entry's ModRef that is not an INFO tag is the canonical one
+    for downstream code that only cares about identity. Other entries are alternative CV references
     to the same chemical entity (spec §4.2.10) — kept here for round-trip
     fidelity but rarely consumed beyond that.
     """
     entries: list[tuple[ModRef, "_Label | None"]]
 
+    def _primary(self) -> tuple[ModRef, "_Label | None"]:
+        # The first entry that names the chemistry: an INFO tag is a comment
+        # on it, not another reference to it, so `[INFO:x|Oxidation]` is
+        # Oxidation (it was the INFO tag alone, the oxidation dropped; the
+        # fifth Claude review of §1.3, M-2's aside). All INFO: the first.
+        for entry in self.entries:
+            if entry[0].cv != "INFO":
+                return entry
+        return self.entries[0]
+
     def first_modref(self) -> ModRef:
-        return self.entries[0][0]
+        return self._primary()[0]
 
     def first_label(self) -> "_Label | None":
-        return self.entries[0][1]
+        # The primary entry's label, else the first any entry carries: a
+        # group label on an INFO tag still says the modification is one of
+        # a group (the sixth Claude review of §1.3, L-5:
+        # ``PEPTIDES[INFO:x#g1|Phospho]K[#g1]`` became a definite phospho
+        # on S once the INFO tag stopped being the primary entry, its
+        # ``#g1`` dropped and ``K[#g1]`` left dangling).
+        label = self._primary()[1]
+        if label is not None:
+            return label
+        return next((entry[1] for entry in self.entries if entry[1] is not None), None)
 
 
 @dataclass
@@ -810,18 +829,33 @@ def _to_tagged(item) -> TaggedMod:
 
 
 # The simple form, read without the grammar. A mod here is a UNIMOD
-# accession, a signed mass or a plain name (letters, digits, '_' and '-');
-# anything else in brackets, lowercase residues (which the grammar reads
-# as upper case), labels, ranges, CV-tagged names and signed charges fall
-# through to the grammar.
-_SIMPLE_MOD = r"\[(?:UNIMOD:\d+|[+-]\d+(?:\.\d+)?|[A-Za-z][A-Za-z0-9_-]*)\]"
+# accession, a signed mass, a plain name (letters, digits, '_' and '-'), or
+# such a name followed by ':' and element counts (``Label:13C(6)15N(2)``,
+# ``Dimethyl:2H(4)``, ``Delta:S(-1)Se(1)``), which the grammar reads as one
+# name, as written; anything else in brackets, lowercase residues (which
+# the grammar reads as upper case), labels, ranges, CV-tagged names (a
+# prefix ProForma reserves, :data:`_SIMPLE_RESERVED`) and signed charges
+# fall through to the grammar. Until the sixth Claude review of §1.3 (E-2)
+# a name with counts went to the grammar too, at about 10 ms a sequence
+# (100,000 SILAC targets spelled ``Label:`` compiled in some 17 minutes).
+_SIMPLE_MOD = (r"\[(?:UNIMOD:\d+|[+-]\d+(?:\.\d+)?|[A-Za-z][A-Za-z0-9_-]*"
+               r"(?::(?:\d*[A-Z][a-z]?\(-?\d+\))+)?)\]")  # fmt: skip
+#: The prefixes before ':' that ProForma's grammar reads as a CV, a formula,
+#: a glycan, an INFO tag or an observed mass (``proforma.lark``), case
+#: ignored: a name so prefixed is the grammar's to read.
+_SIMPLE_RESERVED = frozenset({"u", "m", "r", "x", "g", "obs", "unimod", "mod", "resid", "xlmod", "gno", "formula",
+                              "glycan", "info"})  # fmt: skip
+#: At most two modifications on a terminus, as the grammar's ``nterm`` and
+#: ``cterm`` take (the seventh Claude review of §1.3, F4: three or more
+#: were read here and refused by the grammar).
 _SIMPLE = re.compile(
-    rf"((?:<(?:\d+[CNOHS]|[DT])>)*)((?:{_SIMPLE_MOD})+-)?((?:[A-Z](?:{_SIMPLE_MOD})*)+)"
-    rf"(-(?:{_SIMPLE_MOD})+)?(?:/([1-9]\d*))?"
+    rf"((?:<(?:\d+[CNOHS]|[DT])>)*)((?:{_SIMPLE_MOD}){{1,2}}-)?((?:[A-Z](?:{_SIMPLE_MOD})*)+)"
+    rf"(-(?:{_SIMPLE_MOD}){{1,2}})?(?:/([1-9]\d*))?"
 )
 _SIMPLE_RESIDUE = re.compile(rf"([A-Z])((?:{_SIMPLE_MOD})*)")
 _SIMPLE_INNER = re.compile(r"\[([^\]]+)\]")
 _SIMPLE_LABEL = re.compile(r"<([^>]+)>")
+_SIMPLE_PREFIX = re.compile(r"\[([A-Za-z][A-Za-z0-9_-]*):(?!\d+\])")  # a name with counts, not an accession
 
 
 def _simple_modref(text: str) -> ModRef:
@@ -840,6 +874,8 @@ def _parse_simple(s: str) -> Peptidoform | None:
     """The simple form as the grammar would give it; None for anything else."""
     m = _SIMPLE.fullmatch(s)
     if m is None:
+        return None
+    if ":" in s and any(prefix.casefold() in _SIMPLE_RESERVED for prefix in _SIMPLE_PREFIX.findall(s)):
         return None
     isotopes, nterm, body, cterm, charge = m.groups()
     sequence, residue_mods = [], {}
@@ -1167,6 +1203,59 @@ def parse_isotope_label(label: str) -> tuple[int, str]:
     if i == 0 or not sym or not sym.isalpha():
         raise ValueError(f"unrecognized isotope label: {label!r}")
     return (int(label[:i]), sym)
+
+
+def check_global_isotopes(labels: Sequence[str]) -> None:
+    """Refuse global isotope labels that no label path models, in one place
+    every mass, composition, envelope and ladder reaches (the eighth Claude
+    review of ladder-evidence §1.3, S-1 and S-2 / G4):
+
+    - a label not heavier than its element's monoisotopic isotope
+      (``Element.is_heavy_isotope``, the one definition): a depleted label
+      (``<12C>``, ``<32S>``, ``<14N>``, ``<16O>``, ``<1H>``, ``<80Se>``) or a
+      lighter one (``<74Se>``, ``<54Fe>``, ``<6Li>``). Its unlabelled atoms
+      are heavier than it, and the label path models an impurity only as
+      atoms lacking neutrons: ``<12C>`` was taken as 100 % pure whatever the
+      enrichment (M+1 0.043 where 99 % ¹²C gives 0.278). Interim: refused
+      until the follow-up PR that models a label as reweighted natural
+      abundance (after the ladder-evidence stack), a multinomial per
+      labelled site whose label isotope's weight is boosted to the
+      enrichment and whose remaining 1 − e is shared among the element's
+      other isotopes in proportion to natural abundance, which covers
+      enriched, depleted and multi-isotope (Se, Fe) labels alike;
+    - two labels of one element (``D`` is ²H and ``T`` ³H): each shifted
+      every atom of it once per label (``<13C><13C>PEPTIDEK`` at 504.87, not
+      484.80), and ``<13C><12C>`` contradicts itself and was read as ¹³C.
+
+    Also an isotope that does not exist (``<99C>``) or an unknown element,
+    as a ``ValueError``."""
+    if labels:
+        _check_global_isotopes(tuple(labels))
+
+
+@cache
+def _check_global_isotopes(labels: tuple[str, ...]) -> None:
+    from constellation.core.chem.elements import ELEMENTS
+
+    seen: dict[str, str] = {}
+    parsed = []
+    for label in labels:
+        mass_number, symbol = parse_isotope_label(label)
+        try:
+            element = ELEMENTS[symbol]
+            element.isotope_mass(mass_number)
+        except KeyError:
+            raise ValueError(f"the global isotope label <{label}> names no isotope") from None
+        if symbol in seen:
+            raise ValueError(f"the global isotope labels <{seen[symbol]}> and <{label}> both name {symbol}; "
+                             f"a label makes every atom of its element one isotope, so one label an element")  # fmt: skip
+        seen[symbol] = label
+        parsed.append((label, mass_number, symbol, element))
+    for label, mass_number, symbol, element in parsed:
+        if not element.is_heavy_isotope(mass_number):
+            raise ValueError(f"the global isotope label <{label}> is not heavier than {symbol}'s monoisotopic isotope: "
+                             f"its unlabelled atoms would be heavier than it, which no label path models; refused until the "
+                             f"follow-up PR that models a label as reweighted natural abundance")  # fmt: skip
 
 
 def normalize_isotopes(isotopes: Sequence[str], *, where: str = "") -> tuple[str, ...]:

@@ -251,7 +251,7 @@ def test_scores_of_two_regimes_are_never_under_one_engine(two_folds):
     key = held.column("parameters")[0].as_py()
     from constellation.massspec.search.ladder import ladder_engine
 
-    assert a == {ladder_engine(key, 0, 3)} and b == {ladder_engine(key, ALL_FOLDS, 3)}
+    assert a == {ladder_engine(key, 0, 5)} and b == {ladder_engine(key, ALL_FOLDS, 5)}
     assert "held-out" in next(iter(a)) and "pooled" in next(iter(b))
 
 

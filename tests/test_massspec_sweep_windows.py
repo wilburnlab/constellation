@@ -664,7 +664,9 @@ def test_the_brackets_used_are_those_of_positive_weight(tmp_path):
     tied[-1].update(mz=np.array([x + 5]), intensity=np.array([999.0]), scan_window_lower=x + 0.1)
     tied[1]["rt"] = 10.0
     r = at("tied", tied)
-    assert r["weight_next"] == 1.0 and r["purity"] is None and r["status"] is None and r["complete"] is False
+    # Unknown, and since the third Claude review of §1.5 it says why.
+    assert r["weight_next"] == 1.0 and r["purity"] is None and r["status"] == "isotope_not_acquired"
+    assert r["complete"] is False
     flank = _two_brackets(plan, [x, x + 5], [25.0, 75.0])
     flank[-1].update(mz=np.array([x + 5]), intensity=np.array([1000.0]), scan_window_lower=x + 0.2)
     r = at("flank", flank)

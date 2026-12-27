@@ -14,7 +14,11 @@ Submodules:
                       `neutral_envelopes` (many at once, the same masses)
     channels          the m/z a query expects signal at, at every MS level:
                       `ChannelSettings`, `Channels`, `isotope_channels`,
-                      `fragment_channels`, fragment abundance sources
+                      `fragment_channels`, fragment abundance sources,
+                      fragment isotope channels (`fragment_isotopes`)
+    fragment_envelope the fragment isotope envelope given what was
+                      isolated: fragment / complement compositions,
+                      their envelopes, the joint shares J
     neutral_losses    `NeutralLoss`, `LOSS_REGISTRY`, `loss_applies`
 """
 

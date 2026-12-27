@@ -320,7 +320,7 @@ def test_m24_a_precursor_major_sweep_reads_its_files_for_both_keys_at_once(tmp_p
             patch.object(pm, "layout_key", wraps=pm.layout_key) as key:  # fmt: skip
         sweep(b, plan, SweepSettings(w._TOL), reducers=[w._Purity(totals)], layout="precursor_major")
     assert key.call_count >= 1
-    assert all(call.kwargs.get("digests") is not None for call in key.call_args_list)
+    assert all(call.kwargs.get("read") is not None for call in key.call_args_list)
     assert read.call_count == files
 
 

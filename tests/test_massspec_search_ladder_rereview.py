@@ -25,6 +25,7 @@ from constellation.massspec.search.ladder import (
     ladder_sweep_settings,
     score_ladder,
 )
+from _ladder_own import own_shifts
 from test_massspec_search_ladder import (
     MODE,
     PEPTIDE,
@@ -157,15 +158,17 @@ def test_a_held_out_fold_never_takes_parameters_fitted_on_it(run):
 # ── #4, #5: the chance rate's denominator, and measured points ─────────
 
 
-def _edge_scan(tmp_path, name, *, lo, extra=()):
-    """One scan holding an ion's point and all 20 of its positive shadow
-    positions; ``lo`` the scan's lower bound; ``extra`` intensities put at
-    the first negative positions (empty otherwise)."""
+def _edge_scan(tmp_path, name, *, lo=100.0, hi=1500.0, extra=()):
+    """One scan holding an ion's point and all 20 of its negative shadow
+    positions; ``lo`` and ``hi`` the scan's bounds; ``extra`` intensities
+    put at the first positive positions (empty otherwise). The negative
+    ones since §1.3: a positive position on the ion's own isotope is neither
+    a hit nor exposed, and an unlabelled ion has no own isotope below it."""
     a = _ladder(PEPTIDE)[-1][6]
     pmz = _pmz(PEPTIDE, 2)
-    mz = [a] + [a + i * 1.000495 for i in range(4, 24)] + [a - i * 1.000495 for i in range(4, 4 + len(extra))]
+    mz = [a] + [a - i * 1.000495 for i in range(4, 24)] + [a + i * 1.000495 for i in range(4, 4 + len(extra))]
     inten = [1e5] + [1e4] * 20 + list(extra)
-    s = _ms2(2, 600.0, np.asarray(mz), np.asarray(inten, np.float64), pmz, lo=lo)
+    s = _ms2(2, 600.0, np.asarray(mz), np.asarray(inten, np.float64), pmz, lo=lo, hi=hi)
     s["tic"] = 1e6
     return _bundle(tmp_path, [s], name), a, pmz
 
@@ -185,16 +188,23 @@ def test_production_puts_the_hits_over_the_positions_acquired(tmp_path):
 
     rng = np.random.default_rng(204)
     p = _flat(rng)
-    full, a, pmz = _edge_scan(tmp_path, "full", lo=100.0)
-    half, _, _ = _edge_scan(tmp_path, "half", lo=_ladder(PEPTIDE)[-1][6])
+    full, a, pmz = _edge_scan(tmp_path, "full")
+    half, _, _ = _edge_scan(tmp_path, "half", hi=_ladder(PEPTIDE)[-1][6])
     t = _target(PEPTIDE, precursor_mz=pmz)
     r_full, r_half = _ion(_sc(full, t, _ps(p), mu_run=0.0), a), _ion(_sc(half, t, _ps(p), mu_run=0.0), a)
-    assert (r_full["chance_count"], r_full["shadow_exposed"], r_full["shadow_exposed_hits"]) == (20, 40, 20)
+    # Since §1.3 the ion's own positive positions are not exposed (the
+    # independent oracle's count of them).
+    it, _, num, fz, theo = _ladder(PEPTIDE)
+    n_own = len(own_shifts(PEPTIDE, int(it[6]), int(num[6]), int(fz[6]), float(theo[6])))
+    assert 0 < n_own < 20 and all(k > 0 for k in own_shifts(PEPTIDE, int(it[6]), int(num[6]), int(fz[6]),
+                                                            float(theo[6])))  # fmt: skip
+    assert (r_full["chance_count"], r_full["shadow_exposed"], r_full["shadow_exposed_hits"]) == (20, 40 - n_own, 20)
     assert (r_half["chance_count"], r_half["shadow_exposed"], r_half["shadow_exposed_hits"]) == (20, 20, 20)
-    # 20.5 / 41 against 20.5 / 21: every acquired position held a point in
-    # the second, half of them in the first; their LLRs were equal.
-    assert r_half["llr"] < r_full["llr"] - 0.3
-    for r, n in ((r_full, 40), (r_half, 20)):
+    # 20.5 / (41 − own) against 20.5 / 21: every acquired position held a
+    # point in the second, about half of them in the first; their LLRs were
+    # equal.
+    assert r_half["llr"] < r_full["llr"] - 0.2
+    for r, n in ((r_full, 40 - n_own), (r_half, 20)):
         q = float(q_prob(chance_rate(np.array([20]), 20.0, np.array([n])), np.array([1.0]))[0])
         assert np.isclose(np.exp(r["llr"]), (0.5 * np.exp(-0.5 * (r["error"] / 2.0) ** 2) / (np.sqrt(2 * np.pi) * 2.0)
                                              / 1.0 + 0.5 * q / 40) / (q / 40), rtol=1e-9)  # fmt: skip
@@ -210,8 +220,8 @@ def test_production_puts_the_hits_over_the_positions_acquired(tmp_path):
 def test_a_point_of_no_measured_intensity_is_no_shadow_hit(tmp_path, filler):
     rng = np.random.default_rng(205)
     p = _flat(rng)
-    plain, a, pmz = _edge_scan(tmp_path, "plain", lo=100.0)
-    filled, _, _ = _edge_scan(tmp_path, "filled", lo=100.0, extra=[filler] * 20)
+    plain, a, pmz = _edge_scan(tmp_path, "plain")
+    filled, _, _ = _edge_scan(tmp_path, "filled", extra=[filler] * 20)
     t = _target(PEPTIDE, precursor_mz=pmz)
     r0, r1 = _ion(_sc(plain, t, _ps(p), mu_run=0.0), a), _ion(_sc(filled, t, _ps(p), mu_run=0.0), a)
     assert r1["chance_count"] == r0["chance_count"] == 20  # was 40: the empty positions' unmeasured points
@@ -233,12 +243,13 @@ def test_the_ladders_shadows_count_measured_points_only(run):
             np.random.default_rng(206)))))])  # fmt: skip
 
 
-def test_the_feature_set_is_version_3():
+def test_the_feature_set_is_version_4():
     """Version 2 here; version 3 since the merged §1.5 bracket rule changed
-    a purity g, and E marked uncalibrated (plan §3.7, D46)."""
+    a purity g, and E marked uncalibrated (plan §3.7, D46); 4 since §1.3's
+    own isotopes left the shadows (D48)."""
     from constellation.massspec.search.ladder import FEATURE_SET
 
-    assert FEATURE_SET == {"name": "ladder-evidence", "version": 3, "calibrated": False}
+    assert FEATURE_SET == {"name": "ladder-evidence", "version": 5, "calibrated": False}
 
 
 # ── #6: parameters cannot change under their key ───────────────────────

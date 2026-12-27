@@ -16,6 +16,7 @@ import pyarrow as pa
 import pyarrow.parquet  # noqa: F401
 import pytest
 
+from _ladder_own import own_shifts
 from _massspec_fixtures import with_scan_stats, write_bundle, write_bundle_manifest
 from constellation.massspec.quant.schemas import XIC_TARGET_TABLE
 from constellation.massspec.search.ladder import (
@@ -399,6 +400,14 @@ def _expected_e(scan: dict, seq: str, z: int, params: LadderParameters, mu_run: 
         hit = np.array([bool(np.any((mz[measured] >= s - 20.0 * s * 1e-6) & (mz[measured] <= s + 20.0 * s * 1e-6)))
                         for s in sh])  # fmt: skip
         inside = (sh >= lo) & (sh <= hi)
+        # A position on the ion's own isotopes is neither a hit nor exposed
+        # (§1.3), from the independent oracle; the pilot's parity count keeps
+        # every position, own isotopes among them (the parity sweep's
+        # ``exclude_own=False``, D50).
+        if production:
+            mine = own_shifts(seq, int(it[k]), int(num[k]), int(fz[k]), float(theo[k]))
+            other = ~np.isin(SHIFTS, sorted(mine))
+            hit, inside = hit & other, inside & other
         hits = int((hit & inside).sum()) if production else int(hit.sum())
         total += float(_proto_llr(np.array([inten[j]]), np.array([pct[j]]), np.array([hits]), np.array([e]),
                                   cls, np.array([g_bin]), W, {**_proto_params(params), "mu": 0.0},
@@ -692,7 +701,7 @@ def test_precursor_scores_take_each_querys_best_scan(planted):
         best[r["precursor_id"]] = max(best.get(r["precursor_id"], -np.inf), r["evidence"])
     for r in out.to_pylist():
         assert r["score"] == best[r["precursor_id"]]
-        assert r["engine"].startswith("ladder-evidence/v3/pooled:")
+        assert r["engine"].startswith("ladder-evidence/v5/pooled:")
         assert r["qvalue"] is None and r["pep"] is None
     assert {r["precursor_id"]: r["is_decoy"] for r in out.to_pylist()} == {11: False, 12: True}
 

@@ -27,6 +27,7 @@ Sources (declared in elements.json `source` block):
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import dataclass
 from importlib import resources
 from typing import Iterator
@@ -105,6 +106,71 @@ class Element:
         raise KeyError(
             f"element {self.symbol!r} has no isotope with mass number {mass_number}"
         )
+
+    def is_heavy_isotope(self, mass_number: int) -> bool:
+        """Whether the isotope of ``mass_number`` is a heavy atom of the
+        element: one it has, heavier than its monoisotopic (most abundant)
+        isotope, so a label of it carries a positive mass excess over its
+        element's monoisotopic mass. The one definition a modification's
+        ``heavy_atoms`` and a label's enrichment are held to (the sixth
+        Claude review of ladder-evidence §1.3, L-3: ``Modification`` refused
+        only the monoisotopic isotope and ``ShadowSettings.label_enrichment``
+        only the lightest, so ⁸⁰Se and ⁵⁶Fe enrichments were taken that no
+        label could carry, and ⁷⁴Se and ⁵⁴Fe labels whose enrichment could
+        not be set). ¹³C, ¹⁵N, ²H, ¹⁸O, ³⁴S and ⁸²Se are; ⁷⁶Se, ⁵⁴Fe, ⁸⁰Se
+        and ¹²C are not. A mass number is a whole number: one that is not
+        (13.9, NaN, ``"13"``, ``True``) names no isotope, so is not heavy,
+        as ``isotope_mass`` has no isotope of it (the seventh Claude review
+        of §1.3, F6: ``int()`` made 13.9 and ``"13"`` heavy ¹³C and NaN
+        raised)."""
+        value = whole_number(mass_number, floats=True)
+        if value is None:
+            return False
+        try:
+            return self.isotope_mass(value) > self.monoisotopic_mass + 1e-9
+        except KeyError:
+            return False
+
+
+def whole_number(value, *, floats: bool = False) -> int | None:
+    """``value`` as an ``int`` when it is one whole number, else ``None``,
+    never raising: a Python ``int``, a NumPy integer scalar or 0-d integer
+    array, or a 0-d integer torch tensor; with ``floats``, also a finite
+    float of a whole value (13.0). ``bool`` (Python, NumPy or torch) is not
+    a number here, nor a string, an array of more than one value, a NaN or
+    a non-whole float. The one test of a count or a mass number in
+    ``core.chem`` (the eighth Claude review of ladder-evidence §1.3, G6:
+    ``getattr(dtype, "kind", "") in "iu"`` took a torch scalar, whose dtype
+    has no ``kind``, so ``torch.tensor(5.9)`` was counted as 5 and
+    ``torch.tensor(True)`` as 1, and ``is_heavy_isotope`` raised
+    ``OverflowError`` for 10**400 and ``TypeError`` for an array)."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, torch.Tensor):
+        if value.ndim != 0 or value.dtype == torch.bool or value.is_complex():
+            return None
+        if value.is_floating_point():
+            if not floats:
+                return None
+            value = float(value.item())
+        else:
+            return int(value.item())
+    elif hasattr(value, "dtype") and hasattr(value, "shape"):
+        kind = getattr(value.dtype, "kind", None)
+        if getattr(value, "shape", None) != () or kind not in ("i", "u", "f"):
+            return None
+        if kind in ("i", "u"):
+            return int(value)
+        if not floats:
+            return None
+        value = float(value)
+    elif not (floats and isinstance(value, float)):
+        return None
+    if not math.isfinite(value) or value != int(value):
+        return None
+    return int(value)
 
 
 # ──────────────────────────────────────────────────────────────────────

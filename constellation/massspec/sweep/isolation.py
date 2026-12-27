@@ -32,6 +32,7 @@ from typing import Any, ClassVar, Protocol, runtime_checkable
 import numpy as np
 import pyarrow as pa
 
+from constellation.massspec.peptide.channels import UNBOUND_SOURCE, check_source
 from constellation.massspec.sweep.schedule import ragged_arange
 
 __all__ = [
@@ -187,26 +188,40 @@ class IsolationEnvelope:
     share: np.ndarray  # float64
     truncated: np.ndarray  # float64, (n,)
     modelled: np.ndarray  # bool, (n,)
+    #: Per query, a digest of what its envelope was computed from, set by
+    #: the first query plan it is part of (``Channels.source``'s rule:
+    #: ``UNBOUND_SOURCE`` until then, never None).
+    source: Any = field(default=UNBOUND_SOURCE, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        check_source(self.source)
 
     @property
     def n_queries(self) -> int:
         return int(self.truncated.size)
 
-    def counts(self) -> np.ndarray:
-        return np.diff(self.offsets)
+    def counts(self, queries: np.ndarray | None = None) -> np.ndarray:
+        """Each query's count, or that of ``queries`` alone (their offsets
+        subtracted, not the whole plan's diffed and indexed: Codex's
+        re-review of §1.3 found that done for every window group)."""
+        if queries is None:
+            return np.diff(self.offsets)
+        queries = _query_numbers(queries, self.n_queries)
+        return self.offsets[queries + 1] - self.offsets[queries]
 
     def query_of(self) -> np.ndarray:
         """Each isotope's query."""
         return np.repeat(np.arange(self.n_queries, dtype=np.int64), self.counts())
 
     def take(self, queries: np.ndarray) -> IsolationEnvelope:
-        queries = np.asarray(queries, np.int64)
-        n = self.offsets[queries + 1] - self.offsets[queries]  # the taken queries' only
+        queries = _query_numbers(queries, self.n_queries)
+        n = self.counts(queries)
         at = ragged_arange(self.offsets[queries], n)
         offsets = np.zeros(queries.size + 1, np.int64)
         np.cumsum(n, out=offsets[1:])
         return IsolationEnvelope(offsets, self.mz[at], self.share[at], self.truncated[queries],
-                                 self.modelled[queries])  # fmt: skip
+                                 self.modelled[queries],
+                                 self.source if self.source is UNBOUND_SOURCE else self.source[queries])  # fmt: skip
 
     @staticmethod
     def concat(parts: Sequence[IsolationEnvelope]) -> IsolationEnvelope:
@@ -219,6 +234,7 @@ class IsolationEnvelope:
             np.concatenate([p.share for p in parts]) if parts else np.empty(0),
             np.concatenate([p.truncated for p in parts]) if parts else np.empty(0),
             np.concatenate([p.modelled for p in parts]) if parts else np.empty(0, bool),
+            _joined_sources([p.source for p in parts]),
         )
 
     def table(self) -> pa.Table:
@@ -279,7 +295,12 @@ class IsolationEnvelope:
         their own isotopes: the same arrays, in the same order (by m/z,
         then query, then isotope), at the cost of ``queries``, not the
         plan."""
-        queries = np.asarray(queries, np.int64)
+        # Query numbers, ascending, as :meth:`counts` and :meth:`take` hold
+        # theirs (the second Claude review of §1.3, L-7: ``[-1]`` died on a
+        # negative size, and descending, float and bool numbers were read).
+        queries = _query_numbers(queries, self.n_queries)
+        if queries.size and (np.diff(queries) < 0).any():
+            raise ValueError("points_of takes query numbers in ascending order")
         n = self.offsets[queries + 1] - self.offsets[queries]
         at = ragged_arange(self.offsets[queries], n)
         q = np.repeat(queries, n)
@@ -287,6 +308,24 @@ class IsolationEnvelope:
         q, mz = q[keep], self.mz[at][keep]
         by = np.argsort(mz, kind="stable")
         return q[by], mz[by], queries[n == 0]
+
+
+def _joined_sources(sources: list) -> Any:
+    """Parts' sources joined: every one stamped, or none (mixed is refused,
+    as ``concat_channels`` refuses it)."""
+    bound = [x is not UNBOUND_SOURCE for x in sources]
+    if not sources or not any(bound):
+        return UNBOUND_SOURCE
+    if not all(bound):
+        raise ValueError("envelopes stamped by a query plan joined with envelopes not yet stamped: compile them "
+                         "together")  # fmt: skip
+    return np.concatenate(sources)
+
+
+def _query_numbers(queries, n: int) -> np.ndarray:
+    from constellation.massspec.peptide.channels import _query_numbers as check
+
+    return check(queries, n)
 
 
 class _Points(tuple):
@@ -317,8 +356,10 @@ def isolation_envelopes(
     its binned envelope (``peptide.envelope.neutral_envelopes``, each
     isotope's share of the whole) placed at ``precursor_mz + (M_k - M_0) /
     z``, the plan's precursor m/z as M0 whatever gave it; M0 alone (share
-    1, not modelled) for one with a precursor m/z but no peptide or charge;
-    nothing for one without a precursor m/z. With ``isolation.envelope ==
+    1, not modelled) for one with a precursor m/z but no peptide or charge,
+    or whose binned envelope is not known (``neutral_envelopes``' NaN rows:
+    an element such as selenium whose lightest isotope is not its
+    monoisotopic one); nothing for one without a precursor m/z. With ``isolation.envelope ==
     "monoisotopic"``, M0 alone for every query with a precursor m/z."""
     from constellation.massspec.peptide.envelope import neutral_envelopes
 
@@ -336,12 +377,29 @@ def isolation_envelopes(
     keep = np.zeros(used.size, np.int64)
     if used.size:
         masses, shares = neutral_envelopes([peptidoforms[p] for p in used.tolist()], n_peaks=ENVELOPE_WIDTH)
+        # A peptide whose binned envelope is not known (``neutral_envelopes``'
+        # NaN: selenium, iron, an impossible substitution) has M0 alone, not
+        # modelled, as a bare m/z has.
+        known = ~np.isnan(shares).any(axis=1)
+        if not known.all():
+            modelled &= np.isin(peptide, used[known])
+            shares = np.where(known[:, None], shares, 0.0)
+            shares[~known, 0] = 1.0
         width = ENVELOPE_WIDTH
+        # A row that holds no share, or NaN, never reaches the tail, and the
+        # widening below would double without end (the Claude review of §1.3:
+        # with the line above removed, a selenium plan exhausted memory rather
+        # than failing); so would a fault elsewhere, which the cap stops.
+        if np.isnan(shares).any() or (shares.sum(axis=1) <= 0).any():
+            raise RuntimeError("an envelope with no share, or a NaN one, after the unknown envelopes were set aside: "
+                               "a fault")  # fmt: skip
         while True:
             reached = np.cumsum(shares, axis=1) >= 1.0 - isolation.tail
             short = ~reached.any(axis=1)
             if not short.any():
                 break
+            if width >= _ENVELOPE_WIDTH_CAP:
+                raise RuntimeError(f"an envelope does not reach 1 − tail within {_ENVELOPE_WIDTH_CAP} isotopes: a fault")
             width *= 2
             wide_m, wide_s = neutral_envelopes([peptidoforms[p] for p in used[short].tolist()], n_peaks=width)
             masses = np.pad(masses, ((0, 0), (0, width - masses.shape[1])))
@@ -374,6 +432,11 @@ def isolation_envelopes(
         np.add.at(sums, np.repeat(qs, k), share[at])
         truncated[qs] = np.maximum(0.0, 1.0 - sums[qs])
     return IsolationEnvelope(offsets, mz, share, truncated, modelled)
+
+
+#: The widest envelope :func:`isolation_envelopes` widens to: far wider than
+#: a peptide's needs, a bound on a fault rather than a model.
+_ENVELOPE_WIDTH_CAP = 1 << 14
 
 
 def _restrict(points, queries: np.ndarray):
