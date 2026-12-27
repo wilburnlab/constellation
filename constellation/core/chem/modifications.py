@@ -20,10 +20,12 @@ need, design a structured JSON/YAML schema then.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import math
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
+from types import MappingProxyType
 from importlib import resources
 from pathlib import Path
 
@@ -107,6 +109,11 @@ def _isotope_label(label: str) -> tuple[int, str]:
     return int(label[:digits]), symbol
 
 
+#: The most atoms of one heavy isotope a modification may name, either way:
+#: what a count is stored in (int32).
+MAX_HEAVY_ATOM_COUNT = 2**31 - 1
+
+
 def _checked_heavy_atoms(mod: "Modification") -> dict[str, int]:
     """``mod.heavy_atoms`` as ``{"13C": 6, ...}``, or refused: each key a
     heavy isotope that exists (another than its element's monoisotopic one,
@@ -145,6 +152,12 @@ def _checked_heavy_atoms(mod: "Modification") -> dict[str, int]:
             raise ValueError(f"{mod.id}: heavy_atoms counts {label!r} as {count!r}, not a whole number")
         if int(count) == 0:
             raise ValueError(f"{mod.id}: heavy_atoms counts {label!r} as 0; leave it out")
+        if abs(int(count)) > MAX_HEAVY_ATOM_COUNT:
+            # Stored as int32 (``core.sequence.protein.heavy_atom_compositions``),
+            # where 2³² + 6 ¹³C was counted as 6 and 2³¹ as −2³¹ (the seventh
+            # Claude review of §1.3, F5).
+            raise ValueError(f"{mod.id}: heavy_atoms counts {label!r} as {int(count)}, more than "
+                             f"{MAX_HEAVY_ATOM_COUNT} atoms")  # fmt: skip
         if int(count) < 0 and mod.delta_composition.atoms.get(symbol, 0) > int(count):
             # A heavy atom is removed only with an atom of its element: the
             # composition must lose at least as many (the fifth Claude
@@ -168,20 +181,50 @@ def _checked_heavy_atoms(mod: "Modification") -> dict[str, int]:
     return out
 
 
-class HeavyAtoms(dict):
+class HeavyAtoms(Mapping):
     """A modification's heavy atoms (:attr:`Modification.heavy_atoms`):
     a mapping of isotope to count that cannot be changed in place; make
-    another ``Modification`` instead. Pickled and copied as itself."""
+    another ``Modification`` instead. Pickled and copied as itself.
 
-    __slots__ = ()
+    Not a ``dict``: a dict subclass is still written by ``dict.__init__``,
+    ``dict.__setitem__`` and the like, which no override reaches (the
+    seventh Claude review of §1.3, F2 / N-2: ``k8.heavy_atoms.__init__(
+    {"13C": 2, "15N": 2})`` changed the packaged SILAC lysine, its plans
+    still verified). Its items are a read-only view, set once."""
+
+    __slots__ = ("_items", "_sealed")
+
+    def __new__(cls, items=()):
+        self = object.__new__(cls)
+        object.__setattr__(self, "_items", MappingProxyType(dict(items)))
+        object.__setattr__(self, "_sealed", False)
+        return self
+
+    def __init__(self, items=()):
+        if self._sealed:
+            raise TypeError("a modification's heavy_atoms are read-only: make another Modification")
+        object.__setattr__(self, "_sealed", True)
+
+    def __getitem__(self, key):
+        return self._items[key]
+
+    def __iter__(self):
+        return iter(self._items)
+
+    def __len__(self) -> int:
+        return len(self._items)
+
+    def __repr__(self) -> str:
+        return repr(dict(self._items))
 
     def _read_only(self, *args, **kwargs):
         raise TypeError("a modification's heavy_atoms are read-only: make another Modification")
 
     __setitem__ = __delitem__ = __ior__ = clear = pop = popitem = setdefault = update = _read_only
+    __setattr__ = __delattr__ = _read_only
 
     def __reduce__(self):
-        return (HeavyAtoms, (dict(self),))
+        return (HeavyAtoms, (dict(self._items),))
 
     def __copy__(self):
         return self
@@ -250,6 +293,15 @@ class Modification:
         # verified under, and past the mass check above).
         object.__setattr__(self, "heavy_atoms",
                            HeavyAtoms(_checked_heavy_atoms(self) if self.heavy_atoms else ()))  # fmt: skip
+
+    def __setstate__(self, state) -> None:
+        # Unpickled through the checks the constructor makes, not around
+        # them (the seventh Claude review of §1.3, F3: the dataclass's own
+        # ``__setstate__`` set the fields alone, so a pickle holding a plain
+        # dict came back mutable and unchecked).
+        for f, value in zip(dataclasses.fields(self), state):
+            object.__setattr__(self, f.name, value)
+        self.__post_init__()
 
     @property
     def all_specificities(self) -> tuple[Specificity, ...]:
@@ -394,6 +446,27 @@ class Modification:
 HEAVY_ATOM_MASS_TOLERANCE = 5e-4
 
 
+class RegistryTable(dict):
+    """A registry's table (``ModVocab``'s names and entries,
+    ``LossRegistry``'s entries): read like a dict and written only by its
+    registry's ``add``, so a name a plan resolves cannot be re-pointed nor
+    an entry replaced behind the registry's back, unseen by the chemistry a
+    plan was verified under (the seventh Claude review of §1.3, F1:
+    ``UNIMOD._by_alias["Oxidation"] = "UNIMOD:21"`` left a plan verified,
+    written and read back 32 Th off). ``dict``'s own methods called on it
+    still write it; that is going around the registry, not using it."""
+
+    __slots__ = ()
+
+    def _read_only(self, *args, **kwargs):
+        raise TypeError("a registry's tables are written by its add / register_custom alone")
+
+    __setitem__ = __delitem__ = __ior__ = clear = pop = popitem = setdefault = update = _read_only
+
+    def __reduce__(self):
+        return (RegistryTable, (dict(self),))
+
+
 @dataclass(slots=True)
 class ModVocab:
     """Registry of `Modification` objects, indexable by id or alias.
@@ -415,22 +488,29 @@ class ModVocab:
     # casefolded id or alias → id, or None where two modifications share it
     _by_folded: dict[str, str | None] = field(default_factory=dict)
 
+    def __setattr__(self, name: str, value) -> None:
+        # Every table is a ``RegistryTable``, however it is set (the
+        # constructor, a test's ``monkeypatch.setattr`` of a copy).
+        if name in ("_by_id", "_by_alias", "_by_folded") and not isinstance(value, RegistryTable):
+            value = RegistryTable(value)
+        object.__setattr__(self, name, value)
+
     # ── core registry ────────────────────────────────────────────
     def add(self, mod: Modification) -> None:
         global REGISTRATIONS
         if mod.id in self._by_id:
             raise KeyError(f"modification id already registered: {mod.id}")
         REGISTRATIONS += 1
-        self._by_id[mod.id] = mod
+        dict.__setitem__(self._by_id, mod.id, mod)
         for a in mod.aliases:
             # Aliases may collide across mods (e.g. multiple TMT plexes
             # share a short label). Last-write-wins is the simplest
             # contract; tools that care should disambiguate by id.
-            self._by_alias[a] = mod.id
+            dict.__setitem__(self._by_alias, a, mod.id)
         for key in (mod.id, *mod.aliases):
             folded = key.casefold()
-            if self._by_folded.setdefault(folded, mod.id) != mod.id:
-                self._by_folded[folded] = None
+            if dict.setdefault(self._by_folded, folded, mod.id) != mod.id:
+                dict.__setitem__(self._by_folded, folded, None)
 
     def _resolve(self, key: str) -> str | None:
         if key in self._by_id:
@@ -653,4 +733,4 @@ def _load_unimod() -> ModVocab:
 UNIMOD: ModVocab = _load_unimod()
 
 
-__all__ = ["TERMINI", "Modification", "ModVocab", "NeutralLoss", "Specificity", "UNIMOD"]
+__all__ = ["TERMINI", "HeavyAtoms", "Modification", "ModVocab", "NeutralLoss", "RegistryTable", "Specificity", "UNIMOD"]

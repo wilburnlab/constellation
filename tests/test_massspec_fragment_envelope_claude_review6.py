@@ -112,15 +112,18 @@ def test_m1_a_registration_changed_in_place_is_not_the_verified_chemistry(monkey
     plan verified, and it was written and read back verified 6 Th off
     (485.74 against 491.74). Not verified now, and refused by ``write``."""
     vocab, mod, plan = _foo_plan(monkeypatch)
+    # The tables refuse a write since the seventh Claude review of §1.3
+    # (F1, ``RegistryTable``); going around them with ``dict``'s own method
+    # is still seen.
     if change == "composition":
         mod.delta_composition.counts[ELEMENTS.index("C")] += 1
     elif change == "alias":
         vocab.register_custom("CUSTOM:F13G_BAR", "Bar", Composition.from_formula("C5"))
         assert plan.verified  # re-keyed under the new registration, still this plan's chemistry
-        vocab._by_alias["FooAlias"] = "CUSTOM:F13G_BAR"
+        dict.__setitem__(vocab._by_alias, "FooAlias", "CUSTOM:F13G_BAR")
     else:
-        vocab._by_id[mod.id] = Modification(id=mod.id, name="Foo", delta_composition=Composition.from_formula("C3H4O"),
-                                            aliases=("FooAlias",))  # fmt: skip
+        dict.__setitem__(vocab._by_id, mod.id, Modification(id=mod.id, name="Foo", aliases=("FooAlias",),
+                                                            delta_composition=Composition.from_formula("C3H4O")))  # fmt: skip
     assert not plan.verified
     with pytest.raises(ValueError, match="not what its queries give"):
         plan.write(tmp_path / "plan")
@@ -325,7 +328,9 @@ def test_e1_low_enrichments_are_the_oracle_s(enrichment, floor):
     the same bits)."""
     import _own_isotope_oracle_f13e as F
 
-    offsets = (-6, -5, -4, -3, -2, -1, 0, 1, 2)
+    # To M+3, so a shift of −4 asks M−1, where the component the cap keeps
+    # lies (the seventh Claude review of §1.3, T-1: to M+2 it was never asked).
+    offsets = (-6, -5, -4, -3, -2, -1, 0, 1, 2, 3)
     bad = []
     for seq, z in _LOW:
         plan = compile_queries(_targets([(seq, z)]), levels=[1], channels=ChannelSettings(isotope_offsets=offsets))

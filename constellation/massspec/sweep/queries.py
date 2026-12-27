@@ -39,7 +39,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from constellation.core.io.schemas import cast_to_schema
-from constellation.core.sequence.proforma import Peptidoform, ProFormaError, parse_proforma
+from constellation.core.sequence.proforma import Peptidoform, ProFormaError, parse_isotope_label, parse_proforma
 from constellation.core.sequence.protein import peptide_masses
 from constellation.massspec.peptide.channels import (
     FRAGMENTS,
@@ -137,22 +137,86 @@ def _registry_state() -> tuple:
     which registries are in use and what has been registered in them (each
     registration counts, so an alias re-bound by a later one is seen; the
     registries' tables by identity and size, so a table swapped for another
-    is too)."""
+    is too), and what each custom registration holds now
+    (:func:`_custom_stamps`). The tables themselves are written by their
+    registries' ``add`` alone (``RegistryTable``), so a packaged name or
+    entry changes only through a registration."""
+    from constellation.core.chem import modifications as mods
+
+    vocab = mods.UNIMOD
+    # Stamps, not what the registrations hold (the seventh Claude review of
+    # §1.3, X-1: every ``verified`` and ``take`` serialised every custom
+    # registration, 0.35 ms each: 9.2 s of a 27.7 s precursor-major sweep
+    # with 50 registered, 78.8 ms a ``verified`` with 200).
+    return (CHEMISTRY_REVISION, _chemistry_data_digest(), id(vocab._by_alias), len(vocab._by_alias),
+            id(vocab._by_folded), len(vocab._by_folded), _custom_stamps())  # fmt: skip
+
+
+_CUSTOM_IDS: tuple | None = None
+#: Per custom entry (by identity, the entry kept so its id is not reused):
+#: its names, as written and folded.
+_CUSTOM_NAMES: dict[int, tuple] = {}
+
+
+def _custom_ids() -> tuple:
+    """The registries' identity and registration counts, and the ids of
+    their custom entries in the order registered: walked again only when a
+    registration or a table's size or identity changes."""
+    global _CUSTOM_IDS
     from constellation.core.chem import modifications as mods
     from constellation.massspec.peptide import neutral_losses as losses
 
     vocab, registry = mods.UNIMOD, losses.LOSS_REGISTRY
-    # And what the registrations hold, with what each of their names
-    # resolves to (:func:`_custom_chemistry` of every one, a few entries):
-    # an entry changed in place, or a name re-pointed in a table, changes
-    # what a plan's digest is (the sixth Claude review of §1.3, M-1: a
-    # composition edited from C2H2O to C3H2O, or an alias written into
-    # ``_by_alias``, kept the key, and a plan 6 Th off was written and read
-    # back verified).
-    return (CHEMISTRY_REVISION, _chemistry_data_digest(), mods.REGISTRATIONS, losses.REGISTRATIONS, id(vocab),
-            id(vocab._by_id), len(vocab._by_id), id(vocab._by_alias), len(vocab._by_alias), id(vocab._by_folded),
-            len(vocab._by_folded), id(registry), id(registry._by_id), len(registry._by_id),
-            _custom_chemistry())  # fmt: skip
+    key = (mods.REGISTRATIONS, losses.REGISTRATIONS, id(vocab), id(vocab._by_id), len(vocab._by_id), id(registry),
+           id(registry._by_id), len(registry._by_id))  # fmt: skip
+    if _CUSTOM_IDS is None or _CUSTOM_IDS[0] != key:
+        packaged_mods, packaged_losses = _packaged_ids()
+        _CUSTOM_IDS = (key, tuple(m.id for m in vocab if m.id not in packaged_mods),
+                       tuple(x.id for x in registry if x.id not in packaged_losses))  # fmt: skip
+    return _CUSTOM_IDS
+
+
+def _custom_stamps() -> tuple:
+    """What each custom registration holds now, as stamps: the entry under
+    its id (by identity, so one put in its place is seen), its composition
+    and that composition's counts (by identity and torch's version, which
+    an in-place edit bumps), and what each of its names resolves to (so a
+    name re-pointed is seen, by any route). A few lookups an entry, where
+    serialising it cost 0.35 ms (X-1). Not seen: a frozen entry's field set
+    through ``object.__setattr__``."""
+    from constellation.core.chem import modifications as mods
+    from constellation.massspec.peptide import neutral_losses as losses
+
+    key, mod_ids, loss_ids = _custom_ids()
+    if not mod_ids and not loss_ids:
+        return key
+    vocab, registry = mods.UNIMOD, losses.LOSS_REGISTRY
+    by_id, by_alias, by_folded = vocab._by_id, vocab._by_alias, vocab._by_folded
+    out = [key]
+    for i in mod_ids:
+        m = dict.get(by_id, i)
+        if m is None:
+            out.append(None)
+            continue
+        names = _CUSTOM_NAMES.get(id(m))
+        if names is None or names[0] is not m:
+            if len(_CUSTOM_NAMES) > 4096:
+                _CUSTOM_NAMES.clear()
+            names = (m, tuple(k for k in {m.id, m.name, *m.aliases} if k))
+            names = (m, tuple((k, k.casefold()) for k in sorted(names[1])))
+            _CUSTOM_NAMES[id(m)] = names
+        comp = m.delta_composition
+        out.append((id(m), id(comp), id(comp.counts), comp.counts._version,
+                    tuple((dict.get(by_id, k) is not None, dict.get(by_alias, k), dict.get(by_folded, f, ""))
+                          for k, f in names[1])))  # fmt: skip
+    for i in loss_ids:
+        x = dict.get(registry._by_id, i)
+        if x is None:
+            out.append(None)
+            continue
+        comp = x.delta_composition
+        out.append((id(x), id(comp), id(comp.counts), comp.counts._version))
+    return tuple(out)
 
 
 def _custom_entries() -> tuple[list, list]:
@@ -162,8 +226,9 @@ def _custom_entries() -> tuple[list, list]:
     from constellation.core.chem.modifications import UNIMOD
     from constellation.massspec.peptide.neutral_losses import LOSS_REGISTRY
 
-    mods, losses = _packaged_ids()
-    return ([m for m in UNIMOD if m.id not in mods], [x for x in LOSS_REGISTRY if x.id not in losses])
+    _, mod_ids, loss_ids = _custom_ids()
+    mods = [m for m in (dict.get(UNIMOD._by_id, i) for i in mod_ids) if m is not None]
+    return (mods, [x for x in (dict.get(LOSS_REGISTRY._by_id, i) for i in loss_ids) if x is not None])
 
 
 def custom_registrations() -> tuple[list, list]:
@@ -226,15 +291,35 @@ def _custom_chemistry(modified_sequences=None, loss_ids=None) -> bytes:
         # As written, and with case ignored (``ModVocab._resolve``).
         return [UNIMOD._resolve(key), UNIMOD._by_folded.get(key.casefold(), "")]
 
-    doc = {
-        "modifications": [[m.id, m.name, m.delta_composition.formula, list(m.aliases), m.mass_override,
-                           sorted(dict(m.heavy_atoms).items()), repr(m.specificities),
-                           {key: resolved(key) for key in sorted({m.id, m.name, *m.aliases}) if key}]
-                          for m in extra_mods],
-        "losses": [[x.id, x.delta_composition.formula, sorted(x.triggering_residues), sorted(x.triggering_mods),
-                    sorted(x.applies_to_ion_types)] for x in extra_losses],
-    }  # fmt: skip
+    def mod_doc(m) -> list:
+        return [m.id, m.name, m.delta_composition.formula, list(m.aliases), m.mass_override,
+                sorted(dict(m.heavy_atoms).items()), repr(m.specificities),
+                {key: resolved(key) for key in sorted({m.id, m.name, *m.aliases}) if key}]  # fmt: skip
+
+    def loss_doc(x) -> list:
+        return [x.id, x.delta_composition.formula, sorted(x.triggering_residues), sorted(x.triggering_mods),
+                sorted(x.applies_to_ion_types)]  # fmt: skip
+
+    # Each entry serialised once per state of the registrations
+    # (:func:`_custom_stamps`), not once a plan (the seventh Claude review of
+    # §1.3, X-1: a precursor-major sweep takes a plan per unit and batch).
+    global _CUSTOM_DOCS
+    stamps = _custom_stamps()
+    if _CUSTOM_DOCS is None or _CUSTOM_DOCS[0] != stamps:
+        _CUSTOM_DOCS = (stamps, {})
+    docs = _CUSTOM_DOCS[1]
+    for kind, entries, make in (("m", extra_mods, mod_doc), ("l", extra_losses, loss_doc)):
+        for e in entries:
+            if (kind, e.id) not in docs:
+                docs[(kind, e.id)] = make(e)
+    doc = {"modifications": [docs[("m", m.id)] for m in extra_mods],
+           "losses": [docs[("l", x.id)] for x in extra_losses]}  # fmt: skip
     return json.dumps(doc, sort_keys=True, default=str).encode()
+
+
+#: The custom registrations' serialised entries, under the stamps they were
+#: made under (:func:`_custom_chemistry`).
+_CUSTOM_DOCS: tuple | None = None
 
 
 def _meta_loss_ids(meta: dict) -> tuple[str, ...]:
@@ -291,9 +376,12 @@ _DATA_DIGEST: str | None = None
 #: a group label on any entry of a bracket is the modification's
 #: (``[INFO:x#g1|Phospho]`` had become a definite phospho, its ``#g1``
 #: dropped), so such a sequence places its ions otherwise, and a label of an
-#: isotope no heavier than its element's monoisotopic one is refused. A
-#: plan written under another revision is refused, to be
-#: compiled again. One written before revisions
+#: isotope no heavier than its element's monoisotopic one is refused. 5
+#: since the seventh Claude review of §1.3 (2026-12-27): a global label
+#: lighter than its element's monoisotopic isotope (``<74Se>``) is refused,
+#: as is a terminus of three or more modifications, which the fast parser
+#: had read and the grammar refuses. A plan written under another revision
+#: is refused, to be compiled again. One written before revisions
 #: were recorded (1, no marker), or under other chemistry data
 #: (:func:`chemistry_data_digest`), is read only where what it holds is
 #: what its queries give now (:func:`_verify_chemistry`: its derived
@@ -305,7 +393,7 @@ _DATA_DIGEST: str | None = None
 #: (``A[Formula:H-2]K``'s M0 conditional share came out 1.00035); until
 #: the Claude review of §1.3 a pattern over formulas judged it, which
 #: missed ``formula:`` in another case and every MS1-only plan.
-CHEMISTRY_REVISION = 4
+CHEMISTRY_REVISION = 5
 
 
 @dataclass(frozen=True)
@@ -718,7 +806,11 @@ class QueryPlan:
             rows = ragged_arange(channels.offsets[queries], channels.counts(queries))
             iso, bottom, top, mz, charge, lowest, highest, m0, ion, ions = self._own_ions(
                 channels, queries, rows, settings)  # fmt: skip
-            if (ions.forms >= 0).any():
+            # A labelled ion, with lighter forms or without (a depleted
+            # global label, ``<12C>``, whose envelope is still its label's:
+            # the seventh Claude review of §1.3, N-1, where it took the label
+            # path with no warning).
+            if (ions.forms >= 0).any() or self._global_labelled:
                 self._warn_experimental()
             bits = own_positions(iso, bottom, top, mz, charge, settings, lowest=lowest, highest=highest, m0=m0,
                                  ion=ion, ions=ions)  # fmt: skip
@@ -934,6 +1026,13 @@ class QueryPlan:
         took the label paths, its name unmatched, with no warning and no
         mark)."""
         return _resolves_labels(self.targets.column("modified_sequence"))
+
+    @cached_property
+    def _global_labelled(self) -> bool:
+        """Whether a global isotope label makes the plan labelled (a
+        sequence starting ``<``, then :attr:`labelled`)."""
+        seqs = pc.fill_null(self.targets.column("modified_sequence"), "")
+        return bool(pc.any(pc.starts_with(seqs, "<")).as_py()) and self.labelled
 
     def experimental_paths(self, levels=None, shadows: bool = False) -> list[str]:
         """The experimental paths a sweep of the plan takes (at ``levels``,
@@ -2002,8 +2101,7 @@ def _label_candidates(seqs: list[str]) -> list[str]:
     names nothing the vocabulary knows (resolved to say). Not a candidate
     for what cannot name heavy atoms however it resolves: a known light
     modification, an INFO tag, a mass, a glycan, a formula without an
-    isotope (one with one, ``Formula:[13C2]H4``, holds an inner bracket the
-    vocabulary does not know, so is a candidate), an accession the
+    isotope (one with an isotope stays a candidate), an accession the
     vocabulary does not hold (``MOD:00719``: the compile resolves
     accessions through it alone), and a name after a CV name prefix
     (``U:``, ``M:``, ...) as the name itself, as the compile looks it up.
@@ -2915,7 +3013,28 @@ def _peptidoform(modseq: str) -> Peptidoform:
             f"XIC extraction supports linear peptidoforms; {modseq!r} parsed to "
             f"{type(p).__name__}"
         )
+    if p.global_isotopes:
+        _check_global_labels(modseq, p.global_isotopes)
     return p
+
+
+def _check_global_labels(modseq: str, labels) -> None:
+    """Refuse a global isotope label lighter than its element's monoisotopic
+    isotope (``<74Se>``, ``<54Fe>``, ``<6Li>``), as a modification's heavy
+    atoms are refused (``Element.is_heavy_isotope``, the one definition): its
+    unlabelled atoms are heavier than it, which the lighter forms (atoms
+    lacking neutrons) cannot model (the seventh Claude review of §1.3, N-1).
+    The monoisotopic isotope itself (``<12C>``, ``<32S>``) is a depleted
+    label, every atom that isotope: taken, and a label path like any other
+    (:attr:`QueryPlan.labelled`, experimental)."""
+    from constellation.core.chem.elements import ELEMENTS
+
+    for label in labels:
+        mass_number, symbol = parse_isotope_label(label)
+        element = ELEMENTS[symbol]
+        if element.isotope_mass(mass_number) < element.monoisotopic_mass - 1e-9:
+            raise ValueError(f"{modseq!r}: the global label <{label}> is lighter than {symbol}'s monoisotopic "
+                             f"isotope, so its unlabelled atoms are heavier than it, which no label path models")  # fmt: skip
 
 
 def _rt_bounds(t: pa.Table, rt_window: float | None) -> tuple[np.ndarray, np.ndarray]:

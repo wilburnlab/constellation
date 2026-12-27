@@ -1385,15 +1385,23 @@ production on 1,360 MS1 and 6,432 MS2 channels, and the vendored oracle had not 
       custom modification registered, and `take(10)` 4.0 ms (0.00 and 2.9 ms at a1cb7b0; 90 ms
       before decision 56): the state now walks the vocabulary for its custom entries. An in-place
       edit of a *packaged* entry's composition is still unseen, by the uncached digest as by the
-      key (it digests the package's files): the same reach as before.
+      key (it digests the package's files): the same reach as before. **Narrowed by the seventh
+      review (decisions 69–72), to what is guaranteed:** *seen* are a custom registration's
+      chemistry however it was changed (its composition in place, its names re-pointed or its
+      entry replaced, by any route) and every registration; *refused* are writes through a
+      vocabulary's or loss registry's tables (`RegistryTable`) and through `heavy_atoms`, an
+      unpickled modification included; *not seen* are `dict` methods called on a packaged name or
+      entry (`dict.__setitem__(UNIMOD._by_alias, …)`), `object.__setattr__` on a frozen field, and
+      an in-place tensor edit of a packaged composition. Each of those goes around Python's own
+      guards, and none is how the package is used.
   60. **A labile label is a label (M-2).** The prefilter and the candidate scan read braces too:
       `{Label:13C(6)15N(2)}PEPTIDEK`, `{TMT6plex}PEPTIDEK` and `{Dimethyl:2H(4)}PEPTIDEK` took the
       label envelopes at MS1 with no warning and no mark, and now warn once and are marked.
   61. **What cannot name heavy atoms is not a candidate (L-1, E-3).** A part of a bracket or braces
       is not a candidate when it is a known light modification, an INFO tag, a mass (CV-tagged
-      too: `U:+15.995`), a glycan, a formula with no isotope (one with an isotope,
-      `Formula:[13C2]H4`, holds an inner bracket the vocabulary does not know, so its sequence
-      stays a candidate), or an accession the vocabulary does not hold (`MOD:00719`, `RESID:…`:
+      too: `U:+15.995`), a glycan, a formula with no isotope (one with an isotope stays a
+      candidate; the example given here before, `Formula:[13C2]H4`, is refused by the grammar,
+      decision 79), or an accession the vocabulary does not hold (`MOD:00719`, `RESID:…`:
       the compile resolves accessions through it alone, so such a sequence cannot be labelled
       here). A name after a CV name prefix (`U:`, `M:`, `R:`, `X:`, `G:`, any case) is looked up as
       the name itself, as the compile does (`_modref_lookup_key`), and a group label and its score
@@ -1428,7 +1436,9 @@ production on 1,360 MS1 and 6,432 MS2 channels, and the vendored oracle had not 
       `[Phospho|INFO:x#g1]` lost `#g1` at every revision. Ids do not move
       (`canonical_peptide_key` refuses group labels); a fragment's placement can, so
       `CHEMISTRY_REVISION` is 4 (with decision 63's refusals) and a plan written under 3 is
-      refused, to be compiled again.
+      refused, to be compiled again. At MS2 `PEPTIDES[INFO:x#g1|Phospho]K` is now refused as an
+      ambiguity group, where under revision 3 it compiled with a definite phospho (tested in the
+      seventh review, decision 78).
   66. **A lighter form's natural tables stop at its label (E-1).** A way lacks at most the ion's
       `labelled` neutrons, so a component below M0 comes from natural bin t ≤ `labelled` − 1; the
       tables were computed to the ion's whole natural reach past the deepest shift (`deepest − 1`,
@@ -1441,7 +1451,12 @@ production on 1,360 MS1 and 6,432 MS2 channels, and the vendored oracle had not 
       derivation's, not a measured one: one bin fewer (`labelled` − 2) gave the same bits on 76
       arrays (63,432 channels, enrichments down to 0.01 and floors to 10⁻³⁰), since the one
       component it drops (every labelled neutron lacking, at natural bin `labelled` − 1) lies at
-      M−1 beside larger ones.
+      M−1 beside larger ones. **Corrected by the seventh review (decision 77):** the cap is the
+      exact bound, not one bin wide. `labelled` − 2 changes bits: a single ¹⁸O's M−1 is its own
+      only through that component, and a fragment of `W[UNIMOD:995]CFCTSR` lost an own bit alone
+      (111 → 110) yet kept it beside a K8, whose row widened the tables for both (in 11 of the
+      reviewer's 150 cases an ion's bits depended on what else its plan held). Neither had been
+      asked here.
   67. **ProForma reads a name with element counts without the grammar (E-2; core).** The simple
       form takes `Name:` followed by element counts (`Label:13C(6)15N(2)`, `Dimethyl:2H(4)`,
       `Delta:S(-1)Se(1)`), which the grammar reads as one name, as written; a prefix the grammar
@@ -1489,6 +1504,116 @@ production on 1,360 MS1 and 6,432 MS2 channels, and the vendored oracle had not 
     round touches:** `core/chem/elements.py` (`Element.is_heavy_isotope`),
     `core/chem/modifications.py` (`HeavyAtoms`, the predicate, `_from_doc`) and
     `core/sequence/proforma.py` (the fast path, `first_label`). `core/warnings.py` is unchanged.
+
+**The seventh Claude review of §1.3 (2026-12-27)** (at 8042aa1: the boundaries reviewer's X-1,
+F1–F6 and N-1, N-2; the science reviewer's T-1 and T-2), with the session lead's decisions for the
+PI to confirm. Each fix has a test in `tests/test_massspec_fragment_envelope_claude_review7.py`.
+The science reviewer found the science of the sixth round right; its findings were tests that did
+not hold what the round said.
+
+  69. **The chemistry check costs a few lookups a registration (X-1).** Decision 59's state
+      serialised every custom registration (its formula from its counts, its placements and names,
+      as JSON) on every `verified` and every `take`: 0.35 ms a registration, 9.2 s of a 27.7 s
+      precursor-major sweep with 50 registered. The state now holds stamps
+      (`queries._custom_stamps`): each custom entry by identity, its composition and that
+      composition's counts by identity and torch's version (which an in-place edit bumps), and what
+      each of its names resolves to; the custom ids are found once per registration count
+      (`_custom_ids`), and each entry's document is computed once and kept while its stamp holds
+      (`_CUSTOM_DOCS`). The stamps see everything the serialisation saw: a composition edited in
+      place, a name re-pointed, an entry replaced (also by one sharing its composition object), and
+      a packaged alias re-bound by a registration. Twenty takes of a plan naming five of 50
+      registrations serialise none of them again. Cost (200,000 MS1 queries, median of 20,
+      `/var/tmp/f13-fix7/take_cost.py`), 8042aa1 → this round:
+
+      | custom registrations | `verified` | `take(10)` |
+      |---|---|---|
+      | 0 | 0.08 → 0.00 ms | 4.65 → 3.26 ms |
+      | 1 | 0.47 → 0.00 ms | 5.04 → 3.25 ms |
+      | 50 | 12.57 → 0.20 ms | 30.14 → 3.52 ms |
+      | 200 | 48.48 → 0.39 ms | 106.88 → 5.77 ms |
+
+      **A departure from the brief:** a taken unit computes its own key rather than receiving its
+      parent's. The key digests only the custom registrations a plan's sequences name
+      (`chemistry_data_digest`), so a child's can differ from its parent's, and a unit pickled to a
+      worker would then read as unverified. With the stamps its own key costs the lookups above.
+  70. **A registry's tables are written by its `add` alone (F1).** The key digests custom
+      registrations only, so `UNIMOD._by_alias["Oxidation"] = "UNIMOD:21"` (or a packaged entry
+      replaced in `_by_id`) left a plan of `PEPTIDEM[Oxidation]K` verified, written and read back
+      32 Th off. A vocabulary's `_by_id`, `_by_alias` and `_by_folded` and the loss registry's
+      `_by_id` are `RegistryTable`s (`core.chem.modifications`), a `dict` whose eight write methods
+      refuse; `add` writes through `dict`'s own, and a table assigned to the attribute is wrapped.
+      A vocabulary and its tables pickle as themselves.
+  71. **`heavy_atoms` is a read-only mapping, not a `dict` (F2, N-2).** `HeavyAtoms` subclassed
+      `dict`, so `__init__` and `dict`'s own methods still wrote it:
+      `k8.heavy_atoms.__init__({"13C": 2, "15N": 2})` changed the packaged SILAC lysine (M0 0.6183
+      against the plan's 0.6455) and the plan still verified. It is now a `Mapping` over a
+      `MappingProxyType`, sealed after construction, with every write route (eleven tested)
+      refused; it equals a `dict` of the same items, and copies and pickles as itself.
+  72. **An unpickled modification is checked (F3).** The dataclass's `__setstate__` set its fields
+      without `__post_init__`, so a pickle holding a plain `dict` (from before `HeavyAtoms`, or made
+      by hand) came back mutable and unchecked. `Modification.__setstate__` sets the fields and runs
+      `__post_init__`: the mass check, and `heavy_atoms` made read-only.
+  73. **The fast path reads at most two modifications on a terminus (F4; core).** The grammar takes
+      at most two (`nterm: mod_or_label mod_or_label? "-"`, `cterm` alike); the fast path took any
+      number, and 42 of 236 fast reads on the boundaries review's corpus were strings the grammar
+      refuses (three `[Label:13C(6)]`, which decision 67 began to read). `_SIMPLE` reads `{1,2}`;
+      a third defers to the grammar, which refuses it. Every string of the corpus (and 48 terminal
+      shapes besides) is read as the grammar reads it.
+  74. **A heavy-atom count fits an int32 (F5; core).** A ¹³C count of 2³² + 6 was taken (its
+      precursor at m/z 2.15·10⁹) and counted as 6 in `heavy_atom_compositions`' int32; 2³¹ became
+      −2³¹, and 2⁶³ raised `OverflowError`. `Modification` refuses a count beyond 2³¹ − 1
+      (`MAX_HEAVY_ATOM_COUNT`) either way, so `register_custom` and a vocabulary file do too.
+  75. **A mass number is a whole number (F6; core).** `Element.is_heavy_isotope` took `int()` of
+      what it was given, so 13.9 and `"13"` were a heavy ¹³C, `True` mass number 1, and NaN raised.
+      It now judges a whole number of any numeric type (13, 13.0, `numpy.int64(13)`) and calls
+      anything else not heavy.
+  76. **A global label is held to decision 63's definition (N-1).** `<74Se>`, `<54Fe>` and `<6Li>`
+      were taken, their unlabelled atoms heavier than the label, which no lighter form models.
+      `compile_queries` refuses a global label lighter than its element's monoisotopic isotope, as
+      a modification's heavy atoms are refused. The monoisotopic isotope itself (`<12C>`, `<32S>`)
+      is a depleted label: taken, and it now warns `ExperimentalWarning` on the label path as any
+      label does, where the warning had come only from lighter forms, which a depleted label has
+      none of (`QueryPlan._global_labelled`).
+  77. **The lighter-form cap is the exact bound (T-1).** Decision 66 called `labelled − 1` one bin
+      wider than needed, since the mutant `labelled − 2` survived; no test asked M−1 of an ion
+      alone. It is exact: `PEPTIDEK-[UNIMOD:258]` 2+ at isotopes 0..3 asks a single ¹⁸O's M−1 (its
+      one component at natural bin 1), and a fragment of `W[UNIMOD:995]CFCTSR` keeps 111 own bits
+      alone as beside a K8. Both are now tested, the first against the oracle; decision 66 is
+      corrected in place. No production line changes.
+  78. **Revision 5, and the revision tested (T-2; versions).** Reverting `CHEMISTRY_REVISION` left
+      every test passing. It is 5 (decisions 73 and 76 refuse what revision 4 compiled), it is
+      pinned, and a plan stamped 3 or 4 is refused, to be compiled again. Decision 65's MS2 case is
+      tested: `PEPTIDES[INFO:x#g1|Phospho]K` is refused at MS2 as an ambiguity group.
+  79. **Decision 61's formula example is dropped.** `Formula:[13C2]H4` is refused by the grammar
+      (`ProFormaSyntaxError`), so it illustrated nothing; decision 61 and `_label_candidates` say
+      only that a formula with an isotope stays a candidate.
+
+  - **Decision 59, narrowed** (amended in place): seen are custom registrations, changed by any
+    route; refused are writes through the tables and through `heavy_atoms`; not seen are `dict`
+    methods called on a packaged name or entry, `object.__setattr__` on a frozen field, and an
+    in-place tensor edit of a packaged composition.
+  - **Fails-before, by machine** (`git archive 8042aa1` with this round's test file overlaid;
+    `core/warnings.py` unchanged; junit `/var/tmp/f13-fix7/fb.xml`): of 127 items, 101 fail, each
+    on its defect. The 26 that pass are pins: the X-1 stamps (×5, which the serialisation also
+    caught), the six `heavy_atoms` write routes a `dict` subclass already refused and the mapping
+    pin, two terminal modifications read fast (×3), `True` and the whole-number pins (×6), the
+    heavy and unlabelled plans of N-1, T-1 (×2), the revision-3 plan and the MS2 group (T-2).
+  - **Mutants** (`/var/tmp/f13-fix7/mut/mutate.py`, 21 on this round's lines, each against the
+    review 6 and 7 files): 20 killed. `stamps_no_entry_id` first survived (an entry replaced also
+    brought a new composition); the case of one sharing its composition kills it. The survivor,
+    `heavy_no_bool_check`, is equivalent: `True` is mass number 1, never heavier than an element's
+    monoisotopic isotope.
+  - **E-1 bit identity:** the reviewer's random corpus recomputed at this round against 8042aa1:
+    2,560 arrays, 221,376 channels, none differ.
+  - **Versions:** `CHEMISTRY_REVISION` 4 → 5. `SWEEP_SCHEMA_VERSION` unchanged.
+  - **Core files this round touches:** `core/chem/modifications.py` (`HeavyAtoms` as a mapping,
+    `RegistryTable`, `MAX_HEAVY_ATOM_COUNT`, `Modification.__setstate__`), `core/chem/elements.py`
+    (`is_heavy_isotope`) and `core/sequence/proforma.py` (`_SIMPLE`); and
+    `massspec/peptide/neutral_losses.py` (its table). `core/warnings.py` is unchanged.
+  - **Outside this round, for the PI:** the unseen routes of decision 59 (each goes around Python's
+    own guards); a heavier isotope's lighter forms (⁸²Se, ⁵⁷Fe; decision 63); S-1 (decision 68);
+    and whether depleted global labels (`<12C>`) should be supported beyond the experimental path
+    they take now.
 
 
 ### 1.4 Point features

@@ -27,6 +27,7 @@ Sources (declared in elements.json `source` block):
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import dataclass
 from importlib import resources
 from typing import Iterator
@@ -117,9 +118,19 @@ class Element:
         only the lightest, so ⁸⁰Se and ⁵⁶Fe enrichments were taken that no
         label could carry, and ⁷⁴Se and ⁵⁴Fe labels whose enrichment could
         not be set). ¹³C, ¹⁵N, ²H, ¹⁸O, ³⁴S and ⁸²Se are; ⁷⁶Se, ⁵⁴Fe, ⁸⁰Se
-        and ¹²C are not."""
+        and ¹²C are not. A mass number is a whole number: one that is not
+        (13.9, NaN, ``"13"``, ``True``) names no isotope, so is not heavy,
+        as ``isotope_mass`` has no isotope of it (the seventh Claude review
+        of §1.3, F6: ``int()`` made 13.9 and ``"13"`` heavy ¹³C and NaN
+        raised)."""
+        if isinstance(mass_number, bool) or not isinstance(mass_number, (int, float)) and not (
+                hasattr(mass_number, "dtype") and getattr(mass_number.dtype, "kind", "") in "iuf"):  # fmt: skip
+            return False
+        value = float(mass_number)
+        if not math.isfinite(value) or value != int(value):
+            return False
         try:
-            return self.isotope_mass(int(mass_number)) > self.monoisotopic_mass + 1e-9
+            return self.isotope_mass(int(value)) > self.monoisotopic_mass + 1e-9
         except KeyError:
             return False
 

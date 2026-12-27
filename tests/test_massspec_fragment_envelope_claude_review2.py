@@ -341,8 +341,9 @@ def test_l1_a_runtime_modification_enters_the_plan_s_chemistry(tmp_path, monkeyp
     UNIMOD.register_custom("CUSTOM:1", "Mine", Composition.from_formula("C2H2O"))
     assert chemistry_data_digest() != before
     compile_queries(t, levels=[1, 2]).write(tmp_path / "p")
-    UNIMOD._by_id.pop("CUSTOM:1")
-    UNIMOD._by_folded.pop("custom:1")
+    # Another process's registration, by going around the guarded tables.
+    dict.pop(UNIMOD._by_id, "CUSTOM:1")
+    dict.pop(UNIMOD._by_folded, "custom:1")
     UNIMOD.register_custom("CUSTOM:1", "Mine", Composition.from_formula("C3H4O"))
     with pytest.raises(ValueError, match="chemistry"):
         QueryPlan.read(tmp_path / "p")

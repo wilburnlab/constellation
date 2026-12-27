@@ -845,9 +845,12 @@ _SIMPLE_MOD = (r"\[(?:UNIMOD:\d+|[+-]\d+(?:\.\d+)?|[A-Za-z][A-Za-z0-9_-]*"
 #: ignored: a name so prefixed is the grammar's to read.
 _SIMPLE_RESERVED = frozenset({"u", "m", "r", "x", "g", "obs", "unimod", "mod", "resid", "xlmod", "gno", "formula",
                               "glycan", "info"})  # fmt: skip
+#: At most two modifications on a terminus, as the grammar's ``nterm`` and
+#: ``cterm`` take (the seventh Claude review of §1.3, F4: three or more
+#: were read here and refused by the grammar).
 _SIMPLE = re.compile(
-    rf"((?:<(?:\d+[CNOHS]|[DT])>)*)((?:{_SIMPLE_MOD})+-)?((?:[A-Z](?:{_SIMPLE_MOD})*)+)"
-    rf"(-(?:{_SIMPLE_MOD})+)?(?:/([1-9]\d*))?"
+    rf"((?:<(?:\d+[CNOHS]|[DT])>)*)((?:{_SIMPLE_MOD}){{1,2}}-)?((?:[A-Z](?:{_SIMPLE_MOD})*)+)"
+    rf"(-(?:{_SIMPLE_MOD}){{1,2}})?(?:/([1-9]\d*))?"
 )
 _SIMPLE_RESIDUE = re.compile(rf"([A-Z])((?:{_SIMPLE_MOD})*)")
 _SIMPLE_INNER = re.compile(r"\[([^\]]+)\]")
