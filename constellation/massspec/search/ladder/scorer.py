@@ -76,9 +76,14 @@ __all__ = [
 #: scan acquired, and only a point of measured intensity is a shadow hit. v3
 #: (plan §3.7, D46): an MS2 scan with one MS1 bracket takes its MS1 there
 #: (``sweep.windows.with_ms1_brackets``, §1.5's fourth review), which
-#: changes a purity g. ``calibrated`` False: E ranks, it is not evidence
-#: (D39, D45).
-FEATURE_SET = {"name": "ladder-evidence", "version": 3, "calibrated": False}
+#: changes a purity g. v4 (§1.3, the fragment envelope, merged under PR A):
+#: a shadow position on the ion's own isotopes is neither a hit nor exposed
+#: (M7), its own positions those whose summed share passes
+#: ``ShadowSettings.own_floor`` (10⁻⁶), a label's at its enrichment (99 %
+#: by default) and every form to ``FORM_TAIL``; an unlabelled ion's upper
+#: shifts (k ≥ 4) can be its own, so its chance count and exposure, and E,
+#: change. ``calibrated`` False: E ranks, it is not evidence (D39, D45).
+FEATURE_SET = {"name": "ladder-evidence", "version": 4, "calibrated": False}
 #: The sweep's raw MS2 tolerance by default (ppm): the prototype's nearest
 #: window, wider than any scoring window so an offset can be applied after.
 DEFAULT_RAW_PPM = 30.0
@@ -757,6 +762,12 @@ def score_ladder(
         "outputs": {name: schema.metadata[b"schema_version"].decode() for name, schema in scorer.outputs.items()},
         "pass": scorer.pass_,
         "role": scorer.role,
+        # The chemistry its masses, channels, envelopes and own isotopes were
+        # computed under (the plan's own key: the code's revision and the
+        # data its sequences and losses name), as ``search.score`` records
+        # it (the Claude review of §1.3, L1): a revision of it changes the
+        # shadows' own positions.
+        "chemistry": dict(zip(("revision", "data"), plan._chemistry_key(), strict=True)),
     }
     stamp = {
         b"x.massspec.feature_set": json.dumps(FEATURE_SET).encode(),
@@ -903,7 +914,12 @@ def ladder_precursor_scores(evidence, *, engine: str | None = None, max_rows: in
     batch and file (Codex's second re-review of PR A, A, and D42: a target
     held out of fold 0 and its decoy scored pooled were ranked against each
     other). Different acquisitions may be of different folds. Every field
-    the destination requires is checked before any row is sorted (F)."""
+    the destination requires is checked before any row is sorted (F).
+
+    Rows of a sweep that took an experimental path (a labelled plan, §1.3)
+    keep its mark: the output's metadata names every path any input
+    table's, dataset's or file's metadata names
+    (``sweep.queries.EXPERIMENTAL_KEY``; :func:`_experimental_paths`)."""
     import pyarrow.dataset as ds
 
     from constellation.massspec.search.schemas import PRECURSOR_SCORE_TABLE
@@ -968,8 +984,9 @@ def ladder_precursor_scores(evidence, *, engine: str | None = None, max_rows: in
         if n_held > max(max_rows, 2 * reduced):
             held = [reduce_held()]
             n_held = reduced = held[0].num_rows
+    marked = _experimental_metadata(evidence)
     if not held:
-        return PRECURSOR_SCORE_TABLE.empty_table()
+        return _with_metadata(PRECURSOR_SCORE_TABLE.empty_table(), marked)
     per_precursor = reduce_held()
     best = _best_per_key(per_precursor, keys)
     if best.num_rows != per_precursor.num_rows:
@@ -999,4 +1016,38 @@ def ladder_precursor_scores(evidence, *, engine: str | None = None, max_rows: in
     sort = [("acquisition_id", "ascending"), ("pass", "ascending"), ("role", "ascending"),
             ("modified_sequence", "ascending"), ("charge", "ascending"), ("is_decoy", "ascending"),
             ("decoy_set", "ascending"), ("engine", "ascending")]  # fmt: skip
-    return out.sort_by(sort)
+    return _with_metadata(out.sort_by(sort), marked)
+
+
+def _experimental_paths(evidence) -> list[str]:
+    """The experimental paths the sweeps of ``evidence`` took (a table's
+    schema, or each file of a dataset, whose schema is its first file's
+    alone), in the order first named; none for unlabelled rows."""
+    import pyarrow.dataset as ds
+
+    from constellation.massspec.sweep.queries import EXPERIMENTAL_KEY
+
+    if isinstance(evidence, ds.FileSystemDataset):
+        metas = [f.physical_schema.metadata for f in evidence.get_fragments()]
+    else:
+        metas = [evidence.schema.metadata]
+    paths: list[str] = []
+    for meta in metas:
+        raw = (meta or {}).get(EXPERIMENTAL_KEY)
+        for path in [] if raw is None else json.loads(raw):
+            if path not in paths:
+                paths.append(path)
+    return paths
+
+
+def _experimental_metadata(evidence) -> dict[bytes, bytes]:
+    from constellation.massspec.sweep.queries import EXPERIMENTAL_KEY
+
+    paths = _experimental_paths(evidence)
+    return {EXPERIMENTAL_KEY: json.dumps(paths).encode()} if paths else {}
+
+
+def _with_metadata(table: pa.Table, extra: dict[bytes, bytes]) -> pa.Table:
+    if not extra:
+        return table
+    return table.replace_schema_metadata({**(table.schema.metadata or {}), **extra})

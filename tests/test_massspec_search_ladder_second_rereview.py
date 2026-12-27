@@ -116,7 +116,7 @@ def test_evidence_rows_carry_the_feature_version():
     assert LADDER_EVIDENCE_TABLE.field("feature_version").type == pa.int16()
     for name in ("modified_sequence", "precursor_charge", "is_decoy", "fold", "feature_version"):
         assert not LADDER_EVIDENCE_TABLE.field(name).nullable, name
-    assert FEATURE_SET["version"] == 3  # 2 at this review; 3 since D46
+    assert FEATURE_SET["version"] == 4  # 2 at this review; 3 since D46; 4 since D48
 
 
 # ── B: the scorer's parameters cannot change under its key ─────────────
@@ -343,13 +343,15 @@ def test_production_counts_the_hits_at_acquired_positions_only(tmp_path, case):
     a = float(_ladder(PEPTIDE)[-1][6])
     sp = 1.000495
     pmz = _pmz(PEPTIDE, 2)
+    # Below the ion (since §1.3 a position on its own isotope, above it, is
+    # neither a hit nor exposed; an unlabelled ion has none below).
     if case == "outside":
-        s4 = a + 4 * sp
-        lo, hi, mz, want = a - 1.0, s4 - 0.001, [a, s4 - 0.002], (1, 0, 0)
+        s4 = a - 4 * sp
+        lo, hi, mz, want = s4 + 0.001, a + 1.0, [s4 + 0.002, a], (1, 0, 0)
     else:
-        s4, s5 = a + 4 * sp, a + 5 * sp
-        lo, hi, mz, want = a - 1.0, s5 - 0.001, [a, s4, s5 - 0.002], (2, 1, 1)
-    s = _ms2(2, 600.0, np.asarray(mz), np.asarray([1e5] + [1e4] * (len(mz) - 1)), pmz, lo=lo, hi=hi)
+        s4, s5 = a - 4 * sp, a - 5 * sp
+        lo, hi, mz, want = s5 + 0.001, a + 1.0, [s5 + 0.002, s4, a], (2, 1, 1)
+    s = _ms2(2, 600.0, np.asarray(mz), np.asarray([1e4] * (len(mz) - 1) + [1e5]), pmz, lo=lo, hi=hi)
     s["tic"] = 1e6
     bundle = _bundle(tmp_path, [s], case)
     t = _target(PEPTIDE, precursor_mz=pmz)
@@ -432,13 +434,13 @@ def test_a_shadow_hit_is_within_the_sweeps_mz_interval(tmp_path):
     One point at S + h is a hit; one past it by 1e-6 Th is not."""
     rng = np.random.default_rng(313)
     a = float(_ladder(PEPTIDE)[-1][6])
-    s4 = a + 4 * 1.000495
-    edge = s4 + 20.0 * s4 * 1e-6
+    s4 = a - 4 * 1.000495  # below the ion: no own isotope there (§1.3)
+    edge = s4 - 20.0 * s4 * 1e-6
     pmz = _pmz(PEPTIDE, 2)
     t = _target(PEPTIDE, precursor_mz=pmz)
     got = []
-    for name, x in (("on", edge), ("past", edge + 1e-6)):
-        s = _ms2(2, 600.0, np.asarray([a, x]), np.asarray([1e5, 1e4]), pmz, lo=100.0, hi=1500.0)
+    for name, x in (("on", edge), ("past", edge - 1e-6)):
+        s = _ms2(2, 600.0, np.asarray([x, a]), np.asarray([1e4, 1e5]), pmz, lo=100.0, hi=1500.0)
         s["tic"] = 1e6
         r = next(r for r in _sc(_bundle(tmp_path, [s], name), t, _ps(_flat(rng)), mu_run=0.0).table(I).to_pylist()
                  if abs(r["mz_theoretical"] - a) < 1e-9)  # fmt: skip

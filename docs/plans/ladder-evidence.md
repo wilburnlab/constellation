@@ -2803,6 +2803,35 @@ otherwise.
   states which of its tests pass before (execution L4). The D40 test runs over both reducers (execution
   L2). The roll-up's refusals of an empty role and feature version 0 have tests (execution L3). The
   bundle hashing cost (execution L5) belongs to §1.5 and arrives with its merge.
+- **D48. PR A on §1.3's fragment envelope (2026-12-27; merge 0aed855, then the adaptation commit).**
+  - **What changed under E.** Since §1.3 (M7, decisions 26, 32 and 35), a shadow position on the ion's
+    own isotopes is neither a hit nor exposed. The own positions are those whose summed share passes
+    `ShadowSettings.own_floor` (10⁻⁶). A label counts at its enrichment (99 % by default), and every
+    form is followed to `FORM_TAIL`.
+  - **Unlabelled ions change too.** Upper shifts (k ≥ 4) of a large enough ion are its own. Lower
+    shifts never are. On PR A's fixtures, 13 of 64 ions lose 1 to 5 exposed positions, which changes
+    the E of 2 of 4 rows (for example 19.577 → 19.662).
+  - **Nothing else changed E.** With own positions turned off (own_floor just below 1), the merge's
+    rows equal 7955ae2's byte for byte, apart from `feature_version` (three seeds of PR A's run
+    fixture, evidence and per-ion rows; a probe outside the repository).
+  - **Feature version 4**, so v3 and v4 evidence are never reduced together. Neither version was
+    released.
+  - **The ladder's key** now records the plan's chemistry: `CHEMISTRY_REVISION` and the data its
+    sequences and losses name, as `search.score` records it. The shadows' `own_floor`, `enrichment`
+    and `label_enrichment` already entered the key through the sweep's settings.
+  - **The test oracles** exclude own shifts. They take them from the independent oracle
+    (`tests/_ladder_own.py` over `_own_isotope_oracle_f13e`), not from the code under test. The
+    shadow-geometry tests moved their probe points to lower shifts, which are never own.
+  - **Labelled plans are experimental.** `score_ladder` inherits §1.3's refusals: depleted global
+    labels, two global labels of one element, and loss channels re-verified against their triggers. A
+    labelled plan warns once, through `sweep`'s `begin_experimental`. Every ladder output carries
+    `x.massspec.sweep.experimental`, and the mark also enters the ladder's key.
+  - **`ladder_precursor_scores` keeps the mark.** It used to drop it. It now reads every input file's
+    metadata, because a dataset's schema is its first file's.
+  - **Not changed.** E's purity g for a labelled precursor uses the sweep's co-isolation share, which
+    models the isolation envelope from M0 up. A labelled precursor's lighter forms are not in it. That
+    is §1.3's isolation model, and it is experimental like every label path.
+  - Tests: `tests/test_massspec_search_ladder_merge_f13.py`.
 
 ## 4. The Counter's joint MS1+MS2 fit
 
