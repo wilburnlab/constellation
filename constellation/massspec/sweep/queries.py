@@ -142,9 +142,17 @@ def _registry_state() -> tuple:
     from constellation.massspec.peptide import neutral_losses as losses
 
     vocab, registry = mods.UNIMOD, losses.LOSS_REGISTRY
+    # And what the registrations hold, with what each of their names
+    # resolves to (:func:`_custom_chemistry` of every one, a few entries):
+    # an entry changed in place, or a name re-pointed in a table, changes
+    # what a plan's digest is (the sixth Claude review of §1.3, M-1: a
+    # composition edited from C2H2O to C3H2O, or an alias written into
+    # ``_by_alias``, kept the key, and a plan 6 Th off was written and read
+    # back verified).
     return (CHEMISTRY_REVISION, _chemistry_data_digest(), mods.REGISTRATIONS, losses.REGISTRATIONS, id(vocab),
             id(vocab._by_id), len(vocab._by_id), id(vocab._by_alias), len(vocab._by_alias), id(vocab._by_folded),
-            len(vocab._by_folded), id(registry), id(registry._by_id), len(registry._by_id))  # fmt: skip
+            len(vocab._by_folded), id(registry), id(registry._by_id), len(registry._by_id),
+            _custom_chemistry())  # fmt: skip
 
 
 def _custom_entries() -> tuple[list, list]:
@@ -279,7 +287,12 @@ _DATA_DIGEST: str | None = None
 #: judged residue by residue in the chain. 3 since the fifth Claude review
 #: of §1.3 (2026-12-26): ``[INFO:x|Oxidation]`` is Oxidation (it was the
 #: INFO tag alone, at the unmodified m/z), so a sequence spelled so names
-#: other chemistry. A plan written under another revision is refused, to be
+#: other chemistry. 4 since the sixth Claude review of §1.3 (2026-12-27):
+#: a group label on any entry of a bracket is the modification's
+#: (``[INFO:x#g1|Phospho]`` had become a definite phospho, its ``#g1``
+#: dropped), so such a sequence places its ions otherwise, and a label of an
+#: isotope no heavier than its element's monoisotopic one is refused. A
+#: plan written under another revision is refused, to be
 #: compiled again. One written before revisions
 #: were recorded (1, no marker), or under other chemistry data
 #: (:func:`chemistry_data_digest`), is read only where what it holds is
@@ -292,7 +305,7 @@ _DATA_DIGEST: str | None = None
 #: (``A[Formula:H-2]K``'s M0 conditional share came out 1.00035); until
 #: the Claude review of §1.3 a pattern over formulas judged it, which
 #: missed ``formula:`` in another case and every MS1-only plan.
-CHEMISTRY_REVISION = 3
+CHEMISTRY_REVISION = 4
 
 
 @dataclass(frozen=True)
@@ -1024,11 +1037,17 @@ class QueryPlan:
         # Only a verified plan is stamped with its digest: one made or edited
         # otherwise is verified first, or refused (M-1).
         self._verify()
+        revision, data = self.__dict__["_verified_key"]
         d = Path(directory)
         d.mkdir(parents=True, exist_ok=True)
         queries, channels = self.to_tables()
         stored = self.envelope is not None
         meta = dict(channels.schema.metadata)
+        # The chemistry it was verified under, not one computed again (the
+        # sixth Claude review of §1.3, M-1: ``write`` judged by the key and
+        # stamped a digest of its own, one quantity computed two ways).
+        meta[_CHEMISTRY_KEY] = str(revision).encode()
+        meta[_CHEMISTRY_DATA_KEY] = data.encode()
         meta[_ENVELOPE_KEY] = b"stored" if stored else b"absent"
         envelope = self.envelope.table() if stored else None
         if stored:
@@ -1459,7 +1478,9 @@ def _own_tables(columns: np.ndarray, natural: np.ndarray, complement: np.ndarray
         # Claude review of §1.3, F-2). Cut only once a way is whole: a
         # later atom's factor C(n, m)·((1 − p)/p)^m can exceed 1, so a
         # partial way below the cut could end above it.
-        least = log(floor * FORM_TAIL) if floor > 0 else -np.inf
+        # The logs summed, not the product logged: below about 5·10⁻³¹⁵ a
+        # floor times FORM_TAIL is 0 (the sixth Claude review of §1.3, L-2).
+        least = log(floor) + log(FORM_TAIL) if floor > 0 else -np.inf
         kinds, kind_of = _distinct_rows(held[with_forms])
         forms[rows[with_forms]] = kind_of
         keys, lacks, shares_of = [], [], []
@@ -1490,10 +1511,15 @@ def _own_tables(columns: np.ndarray, natural: np.ndarray, complement: np.ndarray
         order = np.argsort(steps, kind="stable")
         steps, masses, ratios = steps[order], masses[order], ratios[order]
         # The natural bins a form is convolved with: from the lightest, up to
-        # those a component below M0 can come from (t = j + s ≤ s − 1).
+        # those a component below M0 can come from (t = j + s ≤ s − 1), and
+        # a way lacks at most the ion's own ``labelled`` neutrons, so no more
+        # than ``labelled − 1`` bins up. Until the sixth Claude review of §1.3
+        # (E-1) the bound was ``deepest − 1``, the ion's whole natural reach
+        # past the deepest shift (some 464 bins a tryptic ion, at a cost
+        # quadratic in it): the same bits, 78 % of a labelled ask's time.
         if steps.size:
             rw = ref[with_forms]
-            room = np.minimum(np.maximum(reach[with_forms], 0), max(deepest - 1, 0))
+            room = np.minimum(np.maximum(reach[with_forms], 0), np.maximum(labelled[with_forms] - 1, 0))
             v = int((rw + room + 1).max())
             nat_offset = np.full((n, v), np.nan)
             got = _natural_offsets(columns, nat[with_forms], v)
@@ -1931,7 +1957,10 @@ def _resolves_labels(modified_sequences) -> bool:
     if len(seqs) == 0:
         return False
     seqs = pc.unique(pc.fill_null(seqs, ""))
-    seqs = _label_candidates(seqs.filter(pc.match_substring_regex(seqs, r"[\[<]")).to_pylist())
+    # A bracket, a label or a labile modification's braces (the sixth Claude
+    # review of §1.3, M-2: ``{Label:13C(6)15N(2)}PEPTIDEK`` took the label
+    # path with no warning and no mark).
+    seqs = _label_candidates(seqs.filter(pc.match_substring_regex(seqs, r"[\[<{]")).to_pylist())
     # Resolved a few first, then more: a labelled plan is found in its first
     # few (the grammar parses a label's name at about 25 ms a sequence; all
     # 100,000 of a SILAC plan took 116 s), and an unlabelled one has none.
@@ -1953,41 +1982,70 @@ def _resolves_labels(modified_sequences) -> bool:
     return False
 
 
-#: A bracket's contents (innermost), and a part of it that is a mass alone.
-_BRACKET = re.compile(r"\[([^\[\]]*)\]")
-_MASS_PART = re.compile(r"(?i)^(obs:)?[+-]?\d+(\.\d*)?$")
+#: A bracket's or a labile modification's braces' contents (innermost), a
+#: part of one that is a mass alone (CV-tagged or not), ProForma's CV name
+#: prefixes (a name after one is looked up as itself,
+#: ``core.sequence.protein._modref_lookup_key``), its accession CVs, and a
+#: group label with its score.
+_BRACKET = re.compile(r"\[([^\[\]]*)\]|\{([^{}]*)\}")
+_MASS_PART = re.compile(r"(?i)^((obs|u|m|r|x|g):)?\s*[+-]?\d+(\.\d*)?$")
+_CV_NAME_PART = re.compile(r"(?i)^(u|m|r|x|g):(.*)$")
+_CV_ACCESSION_PART = re.compile(r"(?i)^(unimod|mod|resid|xlmod|gno):[A-Za-z0-9]+$")
+_GROUP_PART = re.compile(r"#[^#]*$")
 
 
 def _label_candidates(seqs: list[str]) -> list[str]:
     """The sequences that can hold fixed heavy atoms, each a candidate the
     resolution then decides: one with a global label or fixed-modification
-    rule (``<``), or a bracket any ``|``-separated part of which names a
-    modification with heavy atoms or names nothing the vocabulary knows (a
-    formula, a CV this module cannot read: resolved to say). A bracket of
-    known light modifications, INFO tags and masses alone holds none, so
-    an unlabelled plan resolves nothing."""
+    rule (``<``), or a bracket or labile modification's braces any
+    ``|``-separated part of which names a modification with heavy atoms or
+    names nothing the vocabulary knows (resolved to say). Not a candidate
+    for what cannot name heavy atoms however it resolves: a known light
+    modification, an INFO tag, a mass, a glycan, a formula without an
+    isotope (one with one, ``Formula:[13C2]H4``, holds an inner bracket the
+    vocabulary does not know, so is a candidate), an accession the
+    vocabulary does not hold (``MOD:00719``: the compile resolves
+    accessions through it alone), and a name after a CV name prefix
+    (``U:``, ``M:``, ...) as the name itself, as the compile looks it up.
+    Until the sixth Claude review of §1.3 a formula, a glycan and every
+    CV-prefixed spelling were candidates, parsed by the grammar at 8–9 ms a
+    sequence (L-1, E-3: some 15 minutes for 100,000 unlabelled sequences
+    spelled ``[Formula:HPO3]`` or ``[U:Oxidation]``, on every sweep of a
+    plan read from disk), and braces were not looked in (M-2)."""
     from constellation.core.chem.modifications import UNIMOD
 
     verdict: dict[str, bool] = {}
 
+    def heavy(key: str) -> bool | None:
+        # Whether ``key`` names a modification with heavy atoms; None where
+        # the vocabulary knows no such name.
+        try:
+            return any(int(c) > 0 for c in UNIMOD.get(key).heavy_atoms.values())
+        except (KeyError, LookupError, ValueError):
+            return None
+
+    def part_can_be_heavy(part: str) -> bool:
+        part = _GROUP_PART.sub("", part).strip()
+        folded = part[:8].casefold()
+        if not part or folded.startswith(("info:", "glycan:")) or _MASS_PART.match(part):
+            return False
+        if folded.startswith("formula:"):
+            return False  # an isotope in it is an inner bracket, judged on its own
+        if _CV_ACCESSION_PART.match(part):
+            return bool(heavy(part))
+        named = _CV_NAME_PART.match(part)
+        if named:
+            part = named.group(2).strip()
+        found = heavy(part)
+        return True if found is None else found
+
     def heavy_or_unknown(token: str) -> bool:
         if token not in verdict:
-            out = False
-            for part in token.split("|"):
-                part = part.strip()
-                if not part or part[:5].casefold() == "info:" or _MASS_PART.match(part):
-                    continue
-                try:
-                    if any(int(c) > 0 for c in UNIMOD.get(part).heavy_atoms.values()):
-                        out = True
-                except (KeyError, LookupError, ValueError):
-                    out = True
-                if out:
-                    break
-            verdict[token] = out
+            verdict[token] = any(part_can_be_heavy(part) for part in token.split("|"))
         return verdict[token]
 
-    return [m for m in seqs if "<" in m or any(heavy_or_unknown(t) for t in _BRACKET.findall(m))]
+    return [m for m in seqs
+            if "<" in m or any(heavy_or_unknown(a or b) for a, b in _BRACKET.findall(m))]  # fmt: skip
 
 
 def _names_heavy_atoms(peptidoform) -> bool:

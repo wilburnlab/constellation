@@ -1045,7 +1045,8 @@ and TMT6plex / TMTpro.
       **Since the fifth Claude review of §1.3 (decision 49) the floor is on the sum** of an
       isotope's components (and any natural bin there), near on those within the position's
       tolerance and placed on all of them, as a natural isotope is floored on its bin; at 93a741d
-      it was on each way. Exposure (default settings; MS1 M0 channel: own positions below M0 of
+      it was on each way. Above M0 only the natural bin is judged (decision 49's restriction, S-1
+      of the sixth review: for the PI). Exposure (default settings; MS1 M0 channel: own positions below M0 of
       20, exposed of 40; fragment M0 channels: own positions below M0, mean and most;
       `probes/exposure.py`, rerun for the fifth review as `/var/tmp/f13-fix5/probes/exposure.py`):
 
@@ -1235,6 +1236,15 @@ and 0); `tests/_own_isotope_oracle.py` takes the summed rule too.
       once a way is whole (a later atom's factor C(n, m)·((1 − p)/p)^m can exceed 1, the review's
       note on pruning partial ways), so a way below the floor still counts in its isotope's sum.
       At floor 0 nothing changes. Exposure moves for R10 2+ (decision 35's table).
+      **Restriction (S-1 of the sixth Claude review; for the PI, decision 68):** only isotopes
+      below M0 sum their lighter forms' components. At j ≥ 0 only the natural bin counts, so a
+      lighter form's component there (the ion's own isotopologue: the form lacking s neutrons at
+      its own M+(j+s)) is never judged, and where it alone lies within a position's tolerance
+      above the floor that position is called chance. It binds only for channels at isotope −3
+      or below: 11 of 144 MS1 channels at offsets −6..2 (6 of 80 at −4..0) at floor 10⁻⁶, 3 of 144
+      at 10⁻⁴; K8 2+ (channel −3, shift +8, j = +5) 5.0·10⁻⁶ of the apex, R10 2+ (−4, +10, j = +6)
+      2.1·10⁻⁶, Dimethyl-d4 ×2 2+ (−4, +8, j = +4) 1.0·10⁻⁴. Not new (93a741d's per-way rule did
+      the same) and left as it is.
   50. **Labelled is the resolved chemistry (M-2; the session lead's decision).**
       `QueryPlan.labelled` is true where a sequence's precursor holds fixed heavy atoms once
       `precursor_compositions` resolves it (each distinct bracketed sequence once, 4,096 at a
@@ -1326,10 +1336,14 @@ and 0); `tests/_own_isotope_oracle.py` takes the summed rule too.
     0.87 s at 93a741d (+50 / +49 MiB), 20,000 8.56 s against 8.13 s (+110 / +111 MiB). The same
     peptides with K8 / R10 labels: 2,000 asked 83.7 s against 86.7 s (+273 / +247 MiB), 20,000
     849 s against 836 s (+327 / +276 MiB). **Outside this round, for the PI:** a labelled ask costs
-    about 42 ms a query at both revisions, almost all of it ProForma's grammar parsing
-    `Label:13C(6)15N(2)` (about 25 ms a sequence; the regular-expression fast path does not take
-    it), and the compile of that plan took about 15 minutes; a per-plan cache of the parsed
-    peptidoforms, or the fast path reading `Label:` names, would remove it. Before the candidate
+    about 42 ms a query at both revisions, and the compile of that plan took about 15 minutes.
+    **Corrected by the sixth Claude review (E-1, E-2; decisions 66, 67):** this said the ask's
+    cost was almost all ProForma's grammar. It was not: 78 % of a 2,000-query ask (78.7 of
+    101.6 s) was the lighter forms' natural tables, computed to the ion's whole natural reach
+    (some 464 bins, at a cost quadratic in it), and 19.1 s the grammar; on a SILAC search space,
+    spelled `[UNIMOD:259]` and never parsed by the grammar, the ask was 76.9 ms a query all the
+    same. The grammar is the compile's cost (96 %, about 10 ms a target). A per-plan cache would
+    gain nothing in the compile, which parses each distinct sequence once. Before the candidate
     filter of decision 50 the label test alone added 38 s to a labelled plan's first ask.
 
   - **Parity:** the MS2 shadows of K8, R10, TMT6plex ×2 and Se + K8 (four fragment isotopes) are
@@ -1349,6 +1363,132 @@ and 0); `tests/_own_isotope_oracle.py` takes the summed rule too.
     (`_checked_heavy_atoms` in `Modification.__post_init__`, `REGISTRATIONS`),
     `core/sequence/proforma.py` (the primary entry), and `massspec/peptide/neutral_losses.py`
     (`REGISTRATIONS`). `core/warnings.py` is unchanged and byte-identical to the §2 branch's.
+
+**The sixth Claude review of §1.3 (2026-12-27)** (`f13f-boundaries.md`: M-1, M-2, L-1 … L-5;
+`f13f-science-exec.md`: E-1, E-2, E-3, S-1, T-1), with the session lead's decisions for the PI to
+confirm. Each fix has a test in `tests/test_massspec_fragment_envelope_claude_review6.py`. The
+science reviewer found the fifth round's science right: its independent summed rule agreed with
+production on 1,360 MS1 and 6,432 MS2 channels, and the vendored oracle had not drifted.
+
+  59. **A registered modification cannot change unseen (M-1).** `Modification.heavy_atoms` is a
+      read-only mapping (`modifications.HeavyAtoms`, a `dict` that refuses every write, pickled
+      and copied as itself; with none as with some), so `mod.heavy_atoms["13C"] = 2` is refused,
+      where it changed a registered label in place past decision 55's mass check. A composition's
+      counts are a torch tensor, which cannot be frozen, so the chemistry key's cheap state
+      (`_registry_state`) now also holds what every registration beyond the packaged data is, with
+      what each of its names resolves to (`_custom_chemistry()` of them all: the custom entries'
+      formulas, masses, heavy atoms, aliases and their resolution). A composition edited in place
+      (C2H2O to C3H2O), an alias written into `_by_alias` or an entry replaced in `_by_id` no
+      longer leaves a plan verified: one was written and read back verified 6 Th off (485.74
+      against 491.74). `write` stamps the key it verified under (revision and data digest), not a
+      digest computed again. Cost: `verified` 0.33 ms a call at 200,000 MS1 queries with one
+      custom modification registered, and `take(10)` 4.0 ms (0.00 and 2.9 ms at a1cb7b0; 90 ms
+      before decision 56): the state now walks the vocabulary for its custom entries. An in-place
+      edit of a *packaged* entry's composition is still unseen, by the uncached digest as by the
+      key (it digests the package's files): the same reach as before.
+  60. **A labile label is a label (M-2).** The prefilter and the candidate scan read braces too:
+      `{Label:13C(6)15N(2)}PEPTIDEK`, `{TMT6plex}PEPTIDEK` and `{Dimethyl:2H(4)}PEPTIDEK` took the
+      label envelopes at MS1 with no warning and no mark, and now warn once and are marked.
+  61. **What cannot name heavy atoms is not a candidate (L-1, E-3).** A part of a bracket or braces
+      is not a candidate when it is a known light modification, an INFO tag, a mass (CV-tagged
+      too: `U:+15.995`), a glycan, a formula with no isotope (one with an isotope,
+      `Formula:[13C2]H4`, holds an inner bracket the vocabulary does not know, so its sequence
+      stays a candidate), or an accession the vocabulary does not hold (`MOD:00719`, `RESID:…`:
+      the compile resolves accessions through it alone, so such a sequence cannot be labelled
+      here). A name after a CV name prefix (`U:`, `M:`, `R:`, `X:`, `G:`, any case) is looked up as
+      the name itself, as the compile does (`_modref_lookup_key`), and a group label and its score
+      (`#g1`) are set aside. An unknown name stays a candidate, for the resolution to decide.
+      `labelled` on 100,000 unlabelled sequences now takes 0.15–0.17 s in every spelling (plain,
+      `[U:Oxidation]`, `[M:Oxidation]`, `[MOD:00719]`, `[Formula:HPO3]`, `[Glycan:Hex]`), against
+      15.9 s for 2,000 `[U:…]` or `[M:…]` at a1cb7b0 (8 ms a sequence through the grammar), 17 s
+      for 2,000 formulas, and a raised error for a glycan or a PSI-MOD accession
+      (`NotImplementedError`, `KeyError` from `precursor_compositions`). Decision 50's "0.03 s for
+      100,000 unlabelled" measured fewer distinct sequences; with 100,000 distinct ones plain
+      spelling takes 0.15 s at both revisions.
+  62. **A tiny floor (L-2).** The tail is `log(floor) + log(FORM_TAIL)`, not
+      `log(floor · FORM_TAIL)`, which raised "math domain error" for a floor below about
+      4.9·10⁻³¹⁵.
+  63. **One definition of a heavy isotope (L-3; the session lead's decision).**
+      `Element.is_heavy_isotope`: an isotope the element has, heavier than its monoisotopic (most
+      abundant) one, so a label of it carries a positive excess over the element's monoisotopic
+      mass. `Modification` and `ShadowSettings.label_enrichment` both hold to it: the former
+      refused only the monoisotopic isotope (⁷⁴Se, ⁷⁶Se and ⁵⁴Fe labels were taken, with negative
+      excess), the latter only the lightest (⁸⁰Se and ⁵⁶Fe enrichments were taken that no label
+      can carry). For H, C, N, O and S the lightest isotope is the monoisotopic one, so no real
+      label moves; all 132 packaged labels pass. **For the PI:** a label of a heavier isotope of
+      such an element (⁸²Se, ⁵⁷Fe) has lighter forms modelled as the element's lightest isotope
+      (`lighter_steps`), not its natural mixture: exotic, and outside this round.
+  64. **A vocabulary's counts are judged as given (L-4).** `ModVocab._from_doc` passes heavy-atom
+      counts through, so `Modification` refuses 6.7, "6", 6.0 and `true`, where `int()` had made
+      each 6.
+  65. **A group label on any entry of a bracket (L-5; core).** `_ModInternal.first_label` is the
+      primary entry's label, else the first label any entry carries:
+      `PEPTIDES[INFO:x#g1|Phospho]K[#g1]` had become a definite phospho on S (its `#g1` dropped,
+      `K[#g1]` dangling) once decision 50 made the INFO tag not primary, and
+      `[Phospho|INFO:x#g1]` lost `#g1` at every revision. Ids do not move
+      (`canonical_peptide_key` refuses group labels); a fragment's placement can, so
+      `CHEMISTRY_REVISION` is 4 (with decision 63's refusals) and a plan written under 3 is
+      refused, to be compiled again.
+  66. **A lighter form's natural tables stop at its label (E-1).** A way lacks at most the ion's
+      `labelled` neutrons, so a component below M0 comes from natural bin t ≤ `labelled` − 1; the
+      tables were computed to the ion's whole natural reach past the deepest shift (`deepest − 1`,
+      some 464 bins a tryptic ion, at a cost quadratic in it). Bit-identical: own positions of 12
+      labelled and selenium ions (K8, R10, TMT6plex, TMTpro ×3 on a 41-mer, ¹⁸O(2), dimethyl-d4,
+      SeMet + K8, `<13C>`, `<15N>`), MS1 at offsets −6..2 and −1..2, floors 10⁻⁶, 0, 10⁻⁴ and
+      10⁻¹², enrichment 0.99, 0.9, 0.5 and 0.02, and MS2 at four and eight fragment isotopes,
+      both isolations, floors 10⁻⁶ and 0, with and without ¹³C 99.9 % / ¹⁵N 2 %: 48 arrays,
+      61,248 channels, against a1cb7b0 (`/var/tmp/f13-fix6/vcap_cmp6.py`). The bound is the
+      derivation's, not a measured one: one bin fewer (`labelled` − 2) gave the same bits on 76
+      arrays (63,432 channels, enrichments down to 0.01 and floors to 10⁻³⁰), since the one
+      component it drops (every labelled neutron lacking, at natural bin `labelled` − 1) lies at
+      M−1 beside larger ones.
+  67. **ProForma reads a name with element counts without the grammar (E-2; core).** The simple
+      form takes `Name:` followed by element counts (`Label:13C(6)15N(2)`, `Dimethyl:2H(4)`,
+      `Delta:S(-1)Se(1)`), which the grammar reads as one name, as written; a prefix the grammar
+      reserves (`U`, `M`, `R`, `X`, `G`, `Obs`, `UNIMOD`, `MOD`, `RESID`, `XLMOD`, `GNO`,
+      `Formula`, `Glycan`, `INFO`, any case) goes to the grammar as before. The fast path gives
+      exactly the grammar's result or defers to it on 430 strings (the review's 404 plus braces,
+      group labels, INFO tags, each reserved prefix, signed and zero-padded counts, lower-case
+      residues, charges and stacked modifications). Compiling 3,000 SILAC targets spelled
+      `Label:` takes 0.9 s, against 24.5 s at a1cb7b0 (0.7 s plain at both).
+  68. **S-1 is left as it is (for the PI).** Lighter-form components above M0 are not judged; the
+      restriction and its sizes are recorded under decision 49.
+
+  - **Fails-before, by machine** (`git archive a1cb7b0` with this round's test file overlaid;
+    `core/warnings.py` unchanged; junit `/var/tmp/f13-fix6/fb_base.xml`): of 53 items, 30 fail,
+    one of them only on the name the round adds (`Element.is_heavy_isotope`). The 23 that pass are
+    the other sides and the pins: light labile modifications not labelled (×3), what can name heavy atoms staying a
+    candidate (×6) and CV-prefixed labels labelled (×2), ¹²C and ³²S enrichments refused (both
+    before), the primary entry's label first, the four low-enrichment oracle cases (decision 66's
+    bound holds at a1cb7b0 too, uncapped), and the T-1 pins below.
+  - **T-1 pins:** `FORM_TAIL` is 10⁻⁹ and a K8 way at 6.3·10⁻¹⁰ of the labelled form (below 10⁻³ of
+    a 10⁻⁶ floor) is kept; a way is cut only once whole (K8 at ¹³C 99.9 % and ¹⁵N 2 %: all six ¹³C
+    lacking is 10⁻¹⁸, both ¹⁵N then raise it to 2.4·10⁻¹⁵, above the 10⁻¹⁵ tail, and it is kept);
+    a migrated six-field `OwnIons` holds its form at its whole share under a floor of 0.6; and the
+    MS2 shadow parity runs fanned out (small shards, units, batches and blocks: several parts on
+    every route with two workers), identical scan-major and precursor-major with 1 and 2 workers
+    under both isolations. The review's three survivors (`FORM_TAIL` at 10⁻³, partial pruning, the
+    L-8 share at 0.5) are killed by these.
+  - **Mutants** (`/var/tmp/f13-fix6/mut/mutate.py`, 28 on this round's lines, each against the
+    review 6 file, the E-1 ones against review 5 too): 27 killed. The survivor is decision 66's
+    `labelled` − 2, equivalent on everything run (above).
+  - **Cost** (fresh processes, back to back; `/var/tmp/f13-fix6/timing/`): the 3,000-target SILAC
+    compile 24.5 → 0.9 s; an MS2 own-positions ask of 2,000 of those queries read from disk 78.8 →
+    2.4 s (39.4 → 1.2 ms a query; unlabelled 0.9 and 1.1 s); the science reviewer's SILAC search
+    space (300 proteins, 116,838 queries, ask of 500) 34.9 → 0.7 s (69.8 → 1.4 ms a query).
+  - **Outside this round, for the PI:** a SILAC search-space build is 12× slower than a plain one
+    (33 s against 2.8 s for 300 proteins; by extrapolation about 25 minutes for 20,000 proteins):
+    `Composition.atoms` (a Python loop over a tensor, 86,550 calls) reached through
+    `Modification.is_isotopic_substitution` in `_plan_modforms.layer_of`, whose `layer_cache`
+    lives for one call. On main, unrelated to this branch; caching `is_isotopic_substitution` per
+    modification would remove it. And `_resolves_labels` raises where one candidate's composition
+    cannot be resolved (`precursor_compositions` takes a batch); no compiled plan holds one.
+  - **Versions:** `CHEMISTRY_REVISION` 3 → 4 (decision 65). `SWEEP_SCHEMA_VERSION` unchanged.
+  - **What PR A needs on merge-up (in addition to the above):** nothing new in its interfaces;
+    its plans compiled under revision 3 are refused, to be compiled again. **Core files this
+    round touches:** `core/chem/elements.py` (`Element.is_heavy_isotope`),
+    `core/chem/modifications.py` (`HeavyAtoms`, the predicate, `_from_doc`) and
+    `core/sequence/proforma.py` (the fast path, `first_label`). `core/warnings.py` is unchanged.
 
 
 ### 1.4 Point features

@@ -751,7 +751,16 @@ class _ModInternal:
         return self._primary()[0]
 
     def first_label(self) -> "_Label | None":
-        return self._primary()[1]
+        # The primary entry's label, else the first any entry carries: a
+        # group label on an INFO tag still says the modification is one of
+        # a group (the sixth Claude review of §1.3, L-5:
+        # ``PEPTIDES[INFO:x#g1|Phospho]K[#g1]`` became a definite phospho
+        # on S once the INFO tag stopped being the primary entry, its
+        # ``#g1`` dropped and ``K[#g1]`` left dangling).
+        label = self._primary()[1]
+        if label is not None:
+            return label
+        return next((entry[1] for entry in self.entries if entry[1] is not None), None)
 
 
 @dataclass
@@ -820,11 +829,22 @@ def _to_tagged(item) -> TaggedMod:
 
 
 # The simple form, read without the grammar. A mod here is a UNIMOD
-# accession, a signed mass or a plain name (letters, digits, '_' and '-');
-# anything else in brackets, lowercase residues (which the grammar reads
-# as upper case), labels, ranges, CV-tagged names and signed charges fall
-# through to the grammar.
-_SIMPLE_MOD = r"\[(?:UNIMOD:\d+|[+-]\d+(?:\.\d+)?|[A-Za-z][A-Za-z0-9_-]*)\]"
+# accession, a signed mass, a plain name (letters, digits, '_' and '-'), or
+# such a name followed by ':' and element counts (``Label:13C(6)15N(2)``,
+# ``Dimethyl:2H(4)``, ``Delta:S(-1)Se(1)``), which the grammar reads as one
+# name, as written; anything else in brackets, lowercase residues (which
+# the grammar reads as upper case), labels, ranges, CV-tagged names (a
+# prefix ProForma reserves, :data:`_SIMPLE_RESERVED`) and signed charges
+# fall through to the grammar. Until the sixth Claude review of §1.3 (E-2)
+# a name with counts went to the grammar too, at about 10 ms a sequence
+# (100,000 SILAC targets spelled ``Label:`` compiled in some 17 minutes).
+_SIMPLE_MOD = (r"\[(?:UNIMOD:\d+|[+-]\d+(?:\.\d+)?|[A-Za-z][A-Za-z0-9_-]*"
+               r"(?::(?:\d*[A-Z][a-z]?\(-?\d+\))+)?)\]")  # fmt: skip
+#: The prefixes before ':' that ProForma's grammar reads as a CV, a formula,
+#: a glycan, an INFO tag or an observed mass (``proforma.lark``), case
+#: ignored: a name so prefixed is the grammar's to read.
+_SIMPLE_RESERVED = frozenset({"u", "m", "r", "x", "g", "obs", "unimod", "mod", "resid", "xlmod", "gno", "formula",
+                              "glycan", "info"})  # fmt: skip
 _SIMPLE = re.compile(
     rf"((?:<(?:\d+[CNOHS]|[DT])>)*)((?:{_SIMPLE_MOD})+-)?((?:[A-Z](?:{_SIMPLE_MOD})*)+)"
     rf"(-(?:{_SIMPLE_MOD})+)?(?:/([1-9]\d*))?"
@@ -832,6 +852,7 @@ _SIMPLE = re.compile(
 _SIMPLE_RESIDUE = re.compile(rf"([A-Z])((?:{_SIMPLE_MOD})*)")
 _SIMPLE_INNER = re.compile(r"\[([^\]]+)\]")
 _SIMPLE_LABEL = re.compile(r"<([^>]+)>")
+_SIMPLE_PREFIX = re.compile(r"\[([A-Za-z][A-Za-z0-9_-]*):(?!\d+\])")  # a name with counts, not an accession
 
 
 def _simple_modref(text: str) -> ModRef:
@@ -850,6 +871,8 @@ def _parse_simple(s: str) -> Peptidoform | None:
     """The simple form as the grammar would give it; None for anything else."""
     m = _SIMPLE.fullmatch(s)
     if m is None:
+        return None
+    if ":" in s and any(prefix.casefold() in _SIMPLE_RESERVED for prefix in _SIMPLE_PREFIX.findall(s)):
         return None
     isotopes, nterm, body, cterm, charge = m.groups()
     sequence, residue_mods = [], {}

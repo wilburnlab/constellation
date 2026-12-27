@@ -106,6 +106,23 @@ class Element:
             f"element {self.symbol!r} has no isotope with mass number {mass_number}"
         )
 
+    def is_heavy_isotope(self, mass_number: int) -> bool:
+        """Whether the isotope of ``mass_number`` is a heavy atom of the
+        element: one it has, heavier than its monoisotopic (most abundant)
+        isotope, so a label of it carries a positive mass excess over its
+        element's monoisotopic mass. The one definition a modification's
+        ``heavy_atoms`` and a label's enrichment are held to (the sixth
+        Claude review of ladder-evidence §1.3, L-3: ``Modification`` refused
+        only the monoisotopic isotope and ``ShadowSettings.label_enrichment``
+        only the lightest, so ⁸⁰Se and ⁵⁶Fe enrichments were taken that no
+        label could carry, and ⁷⁴Se and ⁵⁴Fe labels whose enrichment could
+        not be set). ¹³C, ¹⁵N, ²H, ¹⁸O, ³⁴S and ⁸²Se are; ⁷⁶Se, ⁵⁴Fe, ⁸⁰Se
+        and ¹²C are not."""
+        try:
+            return self.isotope_mass(int(mass_number)) > self.monoisotopic_mass + 1e-9
+        except KeyError:
+            return False
+
 
 # ──────────────────────────────────────────────────────────────────────
 # Feature tensor column layout

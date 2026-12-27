@@ -133,9 +133,13 @@ def _checked_heavy_atoms(mod: "Modification") -> dict[str, int]:
             isotope_mass = element.isotope_mass(mass_number)
         except (ValueError, KeyError):
             raise ValueError(f"{mod.id}: heavy_atoms names {label!r}, which is not an isotope") from None
-        if abs(isotope_mass - element.monoisotopic_mass) < 1e-9:
-            raise ValueError(f"{mod.id}: heavy_atoms names {label!r}, {symbol}'s monoisotopic isotope, which is not "
-                             f"a heavy atom")  # fmt: skip
+        if not element.is_heavy_isotope(mass_number):
+            # Heavier than its element's monoisotopic isotope
+            # (``Element.is_heavy_isotope``, the one definition; the sixth
+            # Claude review of §1.3, L-3: ⁷⁴Se and ⁵⁴Fe were taken, lighter
+            # than their monoisotopic ⁸⁰Se and ⁵⁶Fe).
+            raise ValueError(f"{mod.id}: heavy_atoms names {label!r}, which is not heavier than {symbol}'s "
+                             f"monoisotopic isotope, so not a heavy atom")  # fmt: skip
         if isinstance(count, bool) or not isinstance(count, int) and not (
                 hasattr(count, "dtype") and getattr(count.dtype, "kind", "") in "iu"):  # fmt: skip
             raise ValueError(f"{mod.id}: heavy_atoms counts {label!r} as {count!r}, not a whole number")
@@ -162,6 +166,28 @@ def _checked_heavy_atoms(mod: "Modification") -> dict[str, int]:
             f"give mass_override={implied:.6f}, or heavy atoms its mass carries"
         )
     return out
+
+
+class HeavyAtoms(dict):
+    """A modification's heavy atoms (:attr:`Modification.heavy_atoms`):
+    a mapping of isotope to count that cannot be changed in place; make
+    another ``Modification`` instead. Pickled and copied as itself."""
+
+    __slots__ = ()
+
+    def _read_only(self, *args, **kwargs):
+        raise TypeError("a modification's heavy_atoms are read-only: make another Modification")
+
+    __setitem__ = __delitem__ = __ior__ = clear = pop = popitem = setdefault = update = _read_only
+
+    def __reduce__(self):
+        return (HeavyAtoms, (dict(self),))
+
+    def __copy__(self):
+        return self
+
+    def __deepcopy__(self, memo):
+        return self
 
 
 #: How many modifications this process has registered, in any vocabulary:
@@ -218,8 +244,12 @@ class Modification:
         if self.mass_override is not None:
             if isinstance(self.mass_override, bool) or not math.isfinite(float(self.mass_override)):
                 raise ValueError(f"{self.id}: its mass_override is a finite mass in Da, not {self.mass_override!r}")
-        if self.heavy_atoms:
-            object.__setattr__(self, "heavy_atoms", _checked_heavy_atoms(self))
+        # Read-only, as the rest of the modification is (the sixth Claude
+        # review of §1.3, M-1: ``mod.heavy_atoms["13C"] = 2`` changed a
+        # registered label in place, unseen by the chemistry a plan was
+        # verified under, and past the mass check above).
+        object.__setattr__(self, "heavy_atoms",
+                           HeavyAtoms(_checked_heavy_atoms(self) if self.heavy_atoms else ()))  # fmt: skip
 
     @property
     def all_specificities(self) -> tuple[Specificity, ...]:
@@ -539,7 +569,10 @@ class ModVocab:
                 description=rec.get("description", ""),
                 hidden_specificities=tuple(s for s in specs if s.hidden),
                 # Absent before schema 3 (2026-11-11).
-                heavy_atoms={str(k): int(v) for k, v in (rec.get("heavy_atoms") or {}).items()},
+                # As written: ``Modification`` judges the counts (the sixth
+                # Claude review of §1.3, L-4: ``int`` made 6.7 and "6" into 6,
+                # which the constructor refuses).
+                heavy_atoms={str(k): v for k, v in (rec.get("heavy_atoms") or {}).items()},
             )
             out.add(mod)
         return out

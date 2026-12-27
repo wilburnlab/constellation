@@ -176,10 +176,14 @@ class ShadowSettings:
             except (ValueError, KeyError):
                 raise ValueError(f"label_enrichment names a heavy isotope as '13C', '15N', '2H' or 'D', not "
                                  f"{label!r}") from None  # fmt: skip
-            numbers = [int(i.mass_number) for i in element.isotopes]
-            if int(mass_number) not in numbers or int(mass_number) == min(numbers):
-                raise ValueError(f"label_enrichment's {label!r} is not a heavy isotope of {symbol} (its isotopes "
-                                 f"are {numbers}, the lightest {min(numbers)})")  # fmt: skip
+            # Heavier than its element's monoisotopic isotope, the one
+            # definition a modification's heavy atoms are held to
+            # (``Element.is_heavy_isotope``; the sixth Claude review of §1.3,
+            # L-3: this refused only the lightest, so ⁸⁰Se was taken).
+            if not element.is_heavy_isotope(mass_number):
+                numbers = [int(i.mass_number) for i in element.isotopes]
+                raise ValueError(f"label_enrichment's {label!r} is not a heavy isotope of {symbol}: one heavier "
+                                 f"than its monoisotopic isotope (its isotopes are {numbers})")  # fmt: skip
             key = f"{int(mass_number)}{symbol}"
             if key in named:
                 raise ValueError(f"label_enrichment names {key} twice ({label!r} is another spelling of it)")
