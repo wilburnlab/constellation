@@ -61,8 +61,12 @@ class Ladders:
         self._peptides = list(peptides)
         parsed = [self._parsed(i) for i in range(len(self._peptides))]
         self.lengths = np.fromiter((len(p.sequence) for p in parsed), np.int64, len(parsed))
+        # Every bond's row, NaN where a residue loss leaves no fragment, so
+        # ions are looked up by index on any peptide (until the sixth Claude
+        # review of §2 a residue-loss peptide raised here and stopped the
+        # whole prediction; boundaries F1).
         self.arrays: LadderArrays = fragment_ladder_arrays_batch(
-            parsed, ion_types=self.ion_types, max_fragment_charge=self.max_fragment_charge
+            parsed, ion_types=self.ion_types, max_fragment_charge=self.max_fragment_charge, dense=True
         )
         per_bond = len(self.ion_types) * self.max_fragment_charge
         expected = np.maximum(self.lengths - 1, 0) * per_bond
@@ -86,7 +90,9 @@ class Ladders:
         loss_ids: Sequence[str] = (),
     ) -> np.ndarray:
         """m/z of ions of ``peptide`` (indices into the peptides given);
-        ``loss`` is 0 for an intact ion and ``k`` for ``loss_ids[k - 1]``."""
+        ``loss`` is 0 for an intact ion and ``k`` for ``loss_ids[k - 1]``.
+        NaN for an ion on a bond with no fragment (a residue loss's,
+        :func:`~constellation.core.sequence.protein.dead_bonds`)."""
         peptide = np.asarray(peptide, dtype=np.int64)
         position = np.asarray(position, dtype=np.int64)
         charge = np.asarray(charge, dtype=np.int64)
@@ -126,6 +132,7 @@ class Ladders:
             max_fragment_charge=self.max_fragment_charge,
             neutral_losses=loss_ids,
             loss_rules=False,
+            dense=True,
         )
         slots = len(loss_ids) + 1
         per_bond = len(self.ion_types) * self.max_fragment_charge * slots
@@ -152,6 +159,7 @@ def fragment_table(
     source_precursor_id: np.ndarray,
     source_peptide: np.ndarray,
     ladders: Ladders,
+    dropped: dict[str, int] | None = None,
 ) -> pa.Table:
     """Rows of ``LIBRARY_FRAGMENT_TABLE`` for source precursors.
 
@@ -160,6 +168,11 @@ def fragment_table(
     ``source_precursor_id[i]`` and its peptide is ``ladders``' peptide
     ``source_peptide[i]``. Rows come out by source precursor, then ion
     type, bond position, fragment charge and loss (intact first).
+
+    A predicted fragment on a bond with no fragment (beside or at a residue
+    a residue loss removes) is no ion of the molecule: it is left out and
+    counted in ``dropped["fragments_on_dead_bonds"]`` (the sixth Claude
+    review of §2, boundaries F1).
     """
     m = int(source_request.max()) + 1 if len(source_request) else 0
     order = np.argsort(fragments.request, kind="stable")
@@ -183,9 +196,17 @@ def fragment_table(
     length = ladders.lengths[peptide]
     position = np.asarray(bond_position(ion_type, number, length), dtype=np.int32) if total else np.zeros(0, np.int32)
     mz = ladders.mz(peptide, ion_type, position, charge, loss, fragments.loss_ids) if total else np.zeros(0)
+    dead = np.isnan(mz)
+    if dead.any():
+        keep = ~dead
+        owner, src, ion_type, charge, loss, position, mz = (
+            x[keep] for x in (owner, src, ion_type, charge, loss, position, mz)
+        )
+    if dropped is not None:
+        dropped["fragments_on_dead_bonds"] = dropped.get("fragments_on_dead_bonds", 0) + int(dead.sum())
 
     sort = np.lexsort((loss, charge, position, ion_type, owner))
-    n = total
+    n = len(owner)
     names = np.array([None, *fragments.loss_ids], dtype=object)
     table = pa.table(
         {
@@ -216,7 +237,10 @@ def reported_mz_error_ppm(fragments: FragmentArrays, requests: Requests, ion_typ
     length = ladders.lengths[local]
     position = np.asarray(bond_position(fragments.ion_type, fragments.ion_number.astype(np.int64), length))
     ours = ladders.mz(local, fragments.ion_type, position, fragments.fragment_charge, fragments.loss, fragments.loss_ids)
-    return float(np.max(np.abs(fragments.mz_reported - ours) / ours) * 1e6)
+    on = ~np.isnan(ours)  # an ion on a bond with no fragment is dropped, not compared
+    if not on.any():
+        return 0.0
+    return float(np.max(np.abs(fragments.mz_reported[on] - ours[on]) / ours[on]) * 1e6)
 
 
 class SortedFragmentWriter:

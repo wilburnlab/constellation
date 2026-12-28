@@ -133,10 +133,12 @@ occurrence_spec: "^" INT
 // '{Glycan:Hex}' and '{Formula:HPO3}' could only be read as names, kept in
 // the case they were written ('{glycan:Hex}' a different key from
 // '{Glycan:Hex}', where '[glycan:Hex]' is '[Glycan:Hex]'; review of
-// 2026-11-10, B14).
+// 2026-11-10, B14). Nor at '#', which starts a group label: until the third
+// Claude review of ladder-evidence §2 '[Formula:H-2#g1]' was read as a name,
+// 'Formula:H-2', and every mass raised a KeyError (science F7).
 MOD_INNER_TEXT: /[^\]\|#@\[\{\}\<\>][^\]\|#@\[\{\}\<\>]*/
-FORMULA_TEXT:   /[^\]\|\}][^\]\|\}]*/
-GLYCAN_TEXT:    /[^\]\|\}][^\]\|\}]*/
+FORMULA_TEXT:   /[^\]\|\}#][^\]\|\}#]*/
+GLYCAN_TEXT:    /[^\]\|\}#][^\]\|\}#]*/
 CHARGE_SUFFIX:  /:z[+-]?[0-9]+/i
 NAMETEXT:       /[^\)]+/
 

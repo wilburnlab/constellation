@@ -87,6 +87,17 @@ class NeutralLoss:
 
 _N_TERM_POSITIONS = frozenset({"Any N-term", "Protein N-term"})
 _C_TERM_POSITIONS = frozenset({"Any C-term", "Protein C-term"})
+
+
+def _is_n_term(spec: Specificity) -> bool:
+    """An N-terminal placement: at an N-terminal position, or the N-terminus
+    as its site at "Anywhere" (as :meth:`Modification.licenses` reads it)."""
+    return spec.position in _N_TERM_POSITIONS or (spec.position == "Anywhere" and spec.site == "N-term")
+
+
+def _is_c_term(spec: Specificity) -> bool:
+    """A C-terminal placement (see :func:`_is_n_term`)."""
+    return spec.position in _C_TERM_POSITIONS or (spec.position == "Anywhere" and spec.site == "C-term")
 _PROTEIN_TERM_POSITIONS = frozenset({"Protein N-term", "Protein C-term"})
 
 #: The site sentinels a placement can name besides a residue letter.
@@ -162,7 +173,11 @@ class Modification:
         if site in TERMINI:
             positions = _N_TERM_POSITIONS if site == "N-term" else _C_TERM_POSITIONS
             for spec in specs:
-                if spec.position not in positions:
+                # A terminus UNIMOD writes as its site at "Anywhere" (five
+                # entries: UNIMOD:298, 811, 1251, 1252, 2140) is any such
+                # terminus: until the third Claude review of
+                # ladder-evidence §2 it licensed nothing (boundaries F2).
+                if spec.position not in positions and not (spec.position == "Anywhere" and spec.site == site):
                     continue
                 if spec.is_protein_terminal and not protein_terminus:
                     continue
@@ -205,13 +220,17 @@ class Modification:
     @property
     def has_n_term_specificity(self) -> bool:
         """True iff this mod has at least one N-terminal specificity
-        (Any N-term or Protein N-term)."""
-        return any(s.position in _N_TERM_POSITIONS for s in self.specificities)
+        (Any N-term or Protein N-term, or the N-terminus as its site at
+        "Anywhere", as :meth:`licenses` reads it: UNIMOD:1251, 1252, 2140;
+        until the fourth Claude review of ladder-evidence §2 those were not
+        terminal here, science F10)."""
+        return any(_is_n_term(s) for s in self.specificities)
 
     @property
     def has_c_term_specificity(self) -> bool:
-        """True iff this mod has at least one C-terminal specificity."""
-        return any(s.position in _C_TERM_POSITIONS for s in self.specificities)
+        """True iff this mod has at least one C-terminal specificity (the
+        C-terminus at "Anywhere" too: UNIMOD:298, 811)."""
+        return any(_is_c_term(s) for s in self.specificities)
 
     @property
     def has_only_terminal_specificity(self) -> bool:
@@ -220,10 +239,7 @@ class Modification:
         Returns False when `specificities` is empty (no claim either way)."""
         if not self.specificities:
             return False
-        return all(
-            s.position in _N_TERM_POSITIONS or s.position in _C_TERM_POSITIONS
-            for s in self.specificities
-        )
+        return all(_is_n_term(s) or _is_c_term(s) for s in self.specificities)
 
     def has_residue_specificity(self, residue: str) -> bool:
         """True iff this mod can attach to side-chain `residue` ("Anywhere"

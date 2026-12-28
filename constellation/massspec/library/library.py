@@ -56,6 +56,7 @@ import pyarrow.compute as pc
 from constellation.core.graph.network import Network
 from constellation.core.io.schemas import cast_to_schema
 from constellation.core.sequence.proforma import (
+    MultiPeptidoform,
     ProFormaSyntaxError,
     parse_proforma,
 )
@@ -181,10 +182,20 @@ class Library:
         if pc.any(orphan).as_py():
             sample = joined.filter(orphan).select(list(SPAN_KEY)).slice(0, 3).to_pylist()
             raise ValueError(f"SPAN_PEPTIDE_EDGE names spans not in PEPTIDE_SPAN_TABLE: {sample}")
-        differ = pc.not_equal(joined.column("sequence"), joined.column("peptide_sequence"))
+        # A span making its peptide through a residue loss (``n_loss`` /
+        # ``c_loss``) is the peptide's sequence with that residue.
+        lossy = pc.or_(pc.is_valid(joined.column("n_loss")), pc.is_valid(joined.column("c_loss")))
+        plain = joined.filter(pc.invert(lossy))
+        differ = pc.not_equal(plain.column("sequence"), plain.column("peptide_sequence"))
         if pc.any(differ).as_py():
-            sample = joined.filter(differ).select(["peptide_id", "sequence", "peptide_sequence"]).slice(0, 3).to_pylist()
+            sample = plain.filter(differ).select(["peptide_id", "sequence", "peptide_sequence"]).slice(0, 3).to_pylist()
             raise ValueError(f"a span's sequence is not its peptide's: {sample}")
+        through = joined.filter(lossy).select(["sequence", "peptide_sequence", "n_loss", "c_loss"])
+        for row in through.group_by(through.column_names).aggregate([]).to_pylist():
+            if _less_losses(row["sequence"], row["n_loss"], row["c_loss"]) != row["peptide_sequence"]:
+                raise ValueError(
+                    f"a span's sequence less its residue loss is not its peptide's: {row}"
+                )
         projected = _sorted_pairs(
             pa.concat_tables([edges.select(["protein_id", "peptide_id"]).cast(_PAIRS), deletion_pairs])
             .group_by(["protein_id", "peptide_id"])
@@ -284,13 +295,16 @@ class Library:
         # deletion's: where that deletion is held, the parent less the run's
         # residue is its sequence exactly, not only a permutation of the
         # decoy's (M10: a decoy of PPTIDEK could name EPTPIDEK less its E).
-        columns = ["parent_sequence", "position", "run_length", "residue", "sequence", "spanned", "source_sequence"]
+        columns = ["parent_sequence", "position", "run_length", "residue", "sequence", "spanned", "source_sequence",
+                   "n_loss", "c_loss"]  # fmt: skip
         edits = joined.select(columns).group_by(columns).aggregate([])
-        for parent, position, run, residue, sequence, has_span, source in zip(
+        for parent, position, run, residue, sequence, has_span, source, n_loss, c_loss in zip(
             *(edits.column(c).to_pylist() for c in columns), strict=True
         ):  # fmt: skip
             end = position + run
             less = parent[:position] + parent[position + 1 :] if 0 <= position < len(parent) else None
+            if less is not None and (n_loss is not None or c_loss is not None):
+                less = _less_losses(less, n_loss, c_loss)
             if not (
                 0 <= position < end <= len(parent)
                 and len(residue) == 1
@@ -350,9 +364,13 @@ class Library:
         cols = ["accession", "decoy_set", "decoy_of", "parent_sequence", "position", "run_length", "residue"]
         distinct = rows.select(cols).group_by(cols).aggregate([])
         targets = self.proteins.filter(pc.invert(pc.fill_null(self.proteins.column("is_decoy"), False)))
-        targets = targets.select(["accession", "protein_id", "sequence"]).rename_columns(
-            ["source_accession", "source_protein", "source_sequence"]
-        )
+        # Sequences stay with the target proteins, looked up once per
+        # distinct (accession, parent) pair: joined onto every decoy row,
+        # one protein sequence a row, they raised a load's peak memory by
+        # 21-35 % at 300-900 proteins (the second Claude review of §2's
+        # fourth round, boundaries F2, science F1).
+        sequences = targets.select(["accession", "sequence"])
+        targets = targets.select(["accession", "protein_id"]).rename_columns(["source_accession", "source_protein"])
         key = ["decoy_of", "source_protein", "parent_sequence", "position", "run_length", "residue"]
         held = self.peptide_deletions.filter(pc.is_valid(self.peptide_deletions.column("start")))
         held = held.select(["peptide_id", "protein_id", "parent_sequence", "position", "run_length", "residue"])
@@ -380,7 +398,7 @@ class Library:
             # held) skipped the comparison below, and a decoy's rows moved to
             # another protein's decoy then passed (the Claude review of §2's
             # third fix round, boundaries F3).
-            self._check_parents_on_sources(sourced)
+            self._check_parents_on_sources(sourced, sequences)
             # Where the source protein and the deletion are held, the row is one of the deletion's.
             compared = sourced.filter(pc.is_in(pc.field("decoy_of"), value_set=held_peptides))
             if not compared.num_rows:
@@ -393,21 +411,33 @@ class Library:
                 )
 
     @staticmethod
-    def _check_parents_on_sources(sourced: pa.Table) -> None:
+    def _check_parents_on_sources(sourced: pa.Table, sequences: pa.Table) -> None:
         """Refuses a decoy's deletion row whose parent is not in the
         sequence of the target protein its decoy protein names (where that
-        protein's sequence is held)."""
-        pairs = sourced.select(["source_accession", "source_sequence", "parent_sequence"])
-        pairs = pairs.filter(pc.is_valid(pairs.column("source_sequence"))).group_by(
-            ["source_accession", "source_sequence", "parent_sequence"]
+        protein's sequence is held). ``sequences`` is the target proteins'
+        (accession, sequence); each is read once, for the distinct
+        (accession, parent) pairs of ``sourced``, never joined onto its rows."""
+        pairs = sourced.select(["source_accession", "parent_sequence"]).group_by(
+            ["source_accession", "parent_sequence"]
         ).aggregate([])
+        if not pairs.num_rows:
+            return
+        accessions = pairs.column("source_accession").unique()
+        held = sequences.filter(
+            pc.and_(pc.is_in(sequences.column("accession"), value_set=accessions), pc.is_valid(sequences.column("sequence")))
+        )
+        sequences_of: dict[str, list[str]] = {}
+        for accession, sequence in zip(held.column("accession").to_pylist(), held.column("sequence").to_pylist(), strict=True):
+            sequences_of.setdefault(accession, []).append(sequence)
         bad = [
             (accession, parent)
-            for accession, sequence, parent in zip(
-                *(pairs.column(c).to_pylist() for c in ("source_accession", "source_sequence", "parent_sequence")),
-                strict=True,
+            for accession, parent in zip(
+                pairs.column("source_accession").to_pylist(), pairs.column("parent_sequence").to_pylist(), strict=True
             )
-            if parent not in sequence
+            # Every sequence held under the accession holds the parent (a
+            # library may hold an accession twice; each is compared, as
+            # before); an accession with no sequence held is not compared.
+            if any(parent not in sequence for sequence in sequences_of.get(accession, ()))
         ]
         if bad:
             raise ValueError(
@@ -618,6 +648,14 @@ class Library:
 _PREDICTED_PRECURSOR_VALUES = ("rt_predicted", "ccs_predicted", "charge_probability")
 
 
+#: Bracketed text of a modified sequence (a modification's payload, which
+#: may hold '+' and '/').
+_BRACKETED_TEXT = re.compile(r"\[[^\]]*\]|\{[^}]*\}|<[^>]*>")
+#: What, outside brackets, makes a modified sequence several chains ('//')
+#: or several peptides ('+').
+_SEVERAL = re.compile(r"/|\+")
+
+
 def attach_predictions(source: Library, predicted: Library) -> tuple[Library, dict[str, int]]:
     """``source`` with ``predicted``'s fragments, retention times, CCS and
     charge probabilities.
@@ -701,6 +739,22 @@ _PREDICTION_METADATA_PREFIX = "x.massspec.prediction."
 # ──────────────────────────────────────────────────────────────────────
 # Validation helpers
 # ──────────────────────────────────────────────────────────────────────
+
+
+def _less_losses(sequence: str, n_loss: str | None, c_loss: str | None) -> str | None:
+    """``sequence`` less the terminal residues ``n_loss`` and ``c_loss``
+    remove (each a residue loss of ``RESIDUE_LOSS_RESIDUE``, which must be
+    the residue there); None where one is not a residue loss, is not that
+    residue's, or would leave nothing."""
+    from constellation.core.sequence.protein import RESIDUE_LOSS_RESIDUE
+
+    for loss, at in ((n_loss, 0), (c_loss, -1)):
+        if loss is None:
+            continue
+        if RESIDUE_LOSS_RESIDUE.get(loss) is None or not sequence or sequence[at] != RESIDUE_LOSS_RESIDUE[loss]:
+            return None
+        sequence = sequence[1:] if at == 0 else sequence[:-1]
+    return sequence or None
 
 
 def _refuse_old_deletion_table(table: pa.Table) -> None:
@@ -907,13 +961,40 @@ def assign_ids(
     for i, k in enumerate(peptides):
         modseq = k["modified_sequence"]
         seq = k.get("sequence")
+        # A supplied sequence is taken as it is, but a modified sequence of
+        # several chains ('//') or several peptides ('+') is parsed and
+        # refused whatever was supplied: until the third Claude review of
+        # §2 only a derived sequence was, so PEPKTIDE//KR and PEPTIDE+ACDEK
+        # with sequence= made a library (boundaries F6).
+        supplied = seq
+        if seq is not None and _SEVERAL.search(_BRACKETED_TEXT.sub("", modseq)):
+            seq = None
         if seq is None:
             try:
-                seq = parse_proforma(modseq).sequence
+                parsed = parse_proforma(modseq)
             except ProFormaSyntaxError as exc:
                 raise ValueError(
                     f"modified_sequence {modseq!r} is not valid ProForma 2.0: {exc}"
                 ) from exc
+            if isinstance(parsed, MultiPeptidoform):
+                # ``A//B``: several chains, which a library peptide is not
+                # (an AttributeError before; the second Claude review of
+                # §2's fourth round, science F6).
+                raise ValueError(
+                    f"modified_sequence {modseq!r} holds several chains ('//'); a library peptide is one chain"
+                )
+            if parsed.charge is not None or parsed.adducts:
+                # ``PEPTIDEK/2``: a precursor's charge, not a peptide's (it
+                # was kept, and families merged it with ``PEPTIDEK`` while
+                # content ids refused the pair; the fourth Claude review of
+                # §2, boundaries I2).
+                raise ValueError(
+                    f"modified_sequence {modseq!r} holds a charge ('/'); a library peptide has none, its "
+                    "precursors their charge"
+                )
+            seq = parsed.sequence
+            if supplied is not None and supplied != seq:
+                raise ValueError(f"sequence {supplied!r} is not that of modified_sequence {modseq!r} ({seq!r})")
         peptides_rows.append(
             {"peptide_id": i, "sequence": seq, "modified_sequence": modseq}
         )

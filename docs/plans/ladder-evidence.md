@@ -977,9 +977,11 @@ Three Claude reviewers (boundaries, science, execution; `scratchpad/review/claud
 `e92ed30`: no High in the fix diff; one regression all three found (the fragment ladder, below), two
 Medium neighbours of the fixes and a High in core that predates the branch. Each finding is fixed with a
 test in `tests/test_search_space_deletions_fourth_review.py`, which fail on `e92ed30` except the nine
-marked pins. Overlaid on `e92ed30` (`git archive`), 35 of 44 fail, every one on behaviour: an assertion
-or a refusal not raised, or a crash of the old code (a dataset read as a schema, twice; a population of
-5; `expected=` a population); none on a missing symbol. The nine pins pass there.
+marked pins. Overlaid on `e92ed30` (`git archive`), 35 of 44 fail, 34 on behaviour: an assertion or a
+refusal not raised, or a crash of the old code (a dataset read as a schema, twice; a population of 5;
+`expected=` a population); none on a missing symbol. One, `test_a_column_the_stamp_was_made_without_is_refused`,
+fails there only on its message: `e92ed30` refused the table already, by another rule (corrected after
+the second Claude review, science F5). The nine pins pass there.
 
 **Decisions**
 
@@ -1079,6 +1081,1136 @@ judge whether a search can tell). Nothing changed here.
 **Not done** (noted by the reviewers, outside this round): the charge set's order and repeats change the
 stage key without changing the output (a rebuild only); a long parent without a budget costs quadratic
 time and memory (budgets count peptidoforms, not residues).
+
+### §2 after the second Claude review of the fourth fix round (2026-12-26)
+
+Two Claude reviewers (boundaries; science and execution; `/var/tmp/ladder-review/claude/s2b-*.md`)
+reviewed `5976ab1`. The chemistry fixes held: an independent oracle agreed on 4,605 cases, 6,800 ordinary
+peptidoforms were bit-identical to `e92ed30` in 19 outputs, and the family fingerprint held under every
+storage form tried. They found two Medium defects the fourth round made (a rule-site regression and a
+sequence joined per row), the ladder and per-site gaps in decision 32, three Low holes, and 15 untested
+behaviours. Each is fixed or recorded below, with a test in
+`tests/test_search_space_deletions_fifth_review.py`. Overlaid on `5976ab1` (`git archive`), 50 of its 68
+cases fail: 48 on behaviour (35 of them one test of 7 forms × 5 ladder entry points; 14 tests in all) and
+two on their message only, both marked pins (`5976ab1` refused `@U` as an unknown site, and refused
+`AA[UNIMOD:368]DEK` by its whole-chain check); none on a missing symbol. The 18 other marked pins pass
+there; they hold the science reviewer's surviving mutants and neighbours of this round's fixes. A mutation
+check (`/var/tmp/s2-fix3/probes/mutate.py`, 16 test files) removed each fix and each pinned behaviour in
+turn: 36 of 37 mutants are killed, and the one survivor is equivalent (decision 47).
+
+**Decisions**
+
+39. **A rule's sites are one set, and `U` is dropped from UNIMOD's** (boundaries F1, a regression of
+    decision 37). Decision 37's check admitted the 20 canonical residues and the terminal sentinels, while
+    `_sites_of` gave UNIMOD's sites, which include `U` (selenocysteine) for 8 modifications: 16 parses
+    that worked at `e92ed30` were refused, among them `--variable Oxidation@*`, `Carbamidomethyl@*` and
+    `Label:2H(4)` (the CLI exited 2). One set (`_RULE_SITES`) is now used by `_site`, `_sites_of` and
+    `ModRule`. `U` is **dropped**, not admitted: a span holding any letter outside the 20 is skipped
+    (`spans_noncanonical_skipped`), so a `U` site is never placed on, and admitted it would have made
+    spurious conflicts between two fixed rules (or two limits) "on residue U". A rule naming `U` is
+    refused with that reason. Every UNIMOD entry, in both forms and as either kind, parses to the sites
+    UNIMOD lists less `U`; none lists `U` alone. (As built here this was not so: the filter also dropped
+    the terminal sites five entries write at position "Anywhere", and the test that "computed them
+    independently" used the same filter; both are corrected by decision 53. Since then the one entry a
+    rule refuses is UNIMOD:1971, whose listed placement on D takes more hydrogens than D holds, decision
+    52.) The
+    settings of a space made with `@*` or with a rule from UNIMOD's `U` list no longer hold `U`, so its key
+    differs from `e92ed30`'s and `--resume` rebuilds it once (the same peptidoforms).
+40. **A rule however made is checked against the vocabulary** (boundaries F4). `check_rule(rule, vocab)`
+    (the modification is held, every site is one it lists, shown or hidden, and it links no two residues)
+    is called by `ModRule.parse` and by `build_search_space` / `count_search_space` for every rule. A
+    directly built rule at a site UNIMOD never lists (Phospho on L) placed nothing without a word.
+    (The review's example, Oxidation on K, is listed, hidden, and parses.) `max_per_peptide` is at least 1:
+    0 placed nothing without a word, as an empty site list did.
+41. **Decision 35 compares distinct pairs, not rows** (boundaries F2, science F1). The check joined each
+    target protein's whole sequence onto every decoy deletion row. Load peak memory rose 21–35 % at 300–900
+    proteins, linearly in rows × protein length. Now the distinct (accession, parent) pairs are taken
+    first, and each accession's sequence is read once. Measured with the reviewer's `scale_load.py` on its
+    libraries (one process each, peak RSS of `load_library`): 300 proteins 1,399 MB against 1,375 at
+    `e92ed30` and 1,673 at `5976ab1`; 900 proteins 2,655 against 2,593 and 3,445; the check's time
+    1.55 s against 1.53 and 2.85. A test holds Arrow's peak allocation of loading one 8,000-residue
+    protein's space (9,522 deletion rows; a fresh process, so the peak is the load's, which validates)
+    under half of rows × length: 17 MB, against 127 MB at `5976ab1` and 16 MB at `e92ed30`.
+42. **Impossible chemistry is one check, per site, and the ladders call it** (boundaries F3, science F2;
+    decision 32 extended). `core.sequence.protein.refuse_impossible_composition` compares the atoms
+    modifications take off (their negative counts) with what holds them:
+    - each residue, against the modifications written on it and the fixed ones landing there:
+      `ACC[UNIMOD:368][UNIMOD:368]DEK` (two Cys->Dha on one cysteine) was accepted, its y5 with −1 S;
+    - each terminus (its `H` or `OH`) with its terminal residue, against both their modifications (a
+      cyclization takes its atoms from the residue): `[Formula:S-1]-ACDEK` takes a sulfur off an alanine;
+    - the whole chain, where a modification that takes atoms has no site (an ambiguity group's, an
+      unknown position's, a range's or a labile one): `[UNIMOD:368]^2?ACDEK`, `(AC)[Formula:S-2]DEK`.
+      Where every such modification has a site, the checks above imply it (the N-terminal group, the
+      C-terminal group and the residues between are disjoint and make up the chain).
+    `_batched` calls it wherever a modification takes atoms off, and so does the fragment ladder
+    (`_prepare_linear_inputs`, under all four ladder functions and `fragment_channels`), which gave ions
+    of molecules whose mass was refused. Each site's verdict (its residue and the modifications on it) is
+    kept for the batch. Cost, process time per 13-residue row on a loaded machine (`/var/tmp/s2-fix3/probes/`):
+    masses as at `5976ab1` within noise (33 against 36 µs with a deamidation, 26 against 33 with an
+    oxidation); the ladder's input preparation 2.4 against 2.7 µs unmodified, 8.7 against 7.8 with an
+    oxidation, and 18.9 against 6.2 with a deamidation (about +30 % of such a row's whole ladder). A first
+    version, which compared the whole chain on every row, tripled the mass of such rows (85 against
+    24 µs). A batch still aborts on its first impossible row: the package has no convention for refusing
+    one row of a mass batch (an imported library holding one is refused whole, as one with an unknown
+    residue is), and the error now names the row (`(item i)`) and the ProForma. (Corrected by the third
+    Claude review: the search space *did* make such forms, from rules UNIMOD lists, UNIMOD:1971@D among
+    them, and stopped part way; such a rule is now refused before the build, decision 52. The cost figures
+    above were not reproduced, and decision 60 replaces them. The per-site model judged a terminal
+    residue's own modifications without its terminus, decision 49, and groups and ranges against the chain,
+    decision 50.)
+43. **`check_family_population(library=)` checks the rows are the library's** (boundaries F5). A subset's
+    families stamped with the library's population passed; the table's peptide ids must now equal the
+    library's.
+44. **Integer text in a family table is its value** (boundaries F6). A hive partition by
+    `identity_family` reads back as text (63-bit ids do not fit pyarrow's inferred int32) and was refused.
+    Text that casts to int64 is read; any other text, and floats, are refused.
+45. **A library peptide is one chain** (science F6, older). `assign_ids` raised `AttributeError` on
+    `PEPKTIDE//KR`; it now refuses several chains with a `ValueError`.
+46. **A bare group label holds no site** (boundaries, pre-existing). `<[Carbamidomethyl]@C>EMEVTC[Oxidation#g1]SC[#g1]PEK`
+    carried no carbamidomethyl at all (a mass no placement gives, 57.02 Da light), because the bare label
+    `C[#g1]` occupied its cysteine. A bare label names another place the group's one modification may be
+    and holds none; the modification is counted where it is written, so the composition is that of the
+    written placement. Where a group's members are different residues and only some take the fixed
+    modification, the mass depends on which member holds the group's modification; the written one is
+    taken (for the PI, below). Masses and families of grouped forms with a fixed rule on a member change;
+    the ladders refuse groups.
+47. **Tests for the last round's untested behaviour** (science F4). Of the 15 surviving mutants the
+    reviewer judged real, 11 now have a test (the pins above) and are killed. Four are equivalent, and
+    still survive with every test in place: `population_fingerprint`'s int64 cast and dictionary decode
+    cannot be reached through a `Library`, which casts its tables to its schema; the families' batch-level
+    `except ImpossibleCompositionError: raise` is followed by a row-by-row pass that raises it again; and
+    the families' case-insensitive `#XL` / `#BRANCH` test sees labels the ProForma parser has already
+    upper-cased (`#xl1` is read as `XL1`), so a lower-case cross-link is refused either way (a test pins
+    that).
+48. **Documentation.** The fourth round's fails-before count is 34 on behaviour, not 35 (science F5).
+
+**Recorded, not changed**
+- Boundaries F7 (hostile edit only): where two proteins share a parent, removing a decoy's `DECOY_A` row and
+  pointing `decoy_of` at a missing id is accepted, and `subset_proteins([A])` then keeps the target deletion
+  but loses its decoy. It cannot be detected without regenerating the decoys.
+- Pre-existing: the ProForma grammar refuses isotope formulas (`[Formula:[13C2][12C-2]H2N]`), which the
+  spec allows (§4.2.6). A library saved before decision 31 with a negative-count `Formula:` keeps its
+  stored `precursor_mz` while recomputed masses differ, and nothing marks it; no producer of one was
+  found (search spaces use UNIMOD only).
+
+**Still for the PI**, added:
+- pyro-Glu written on the terminus or on its residue (`[UNIMOD:28]-QPEP…` and `Q[UNIMOD:28]PEP…`; the
+  same for `UNIMOD:27` on E) is one molecule, sharing an identity family but with two localization
+  families, so a localization competition would treat two spellings of one molecule as positional
+  isomers (science F3). One fix is to normalise an N-terminal cyclization onto its residue (or the
+  reverse) in the molecule key.
+- Decision 46's convention for a group whose members differ in whether a fixed rule applies to them.
+
+### §2 after the third Claude review of the fifth fix round (2026-12-26)
+
+Two Claude reviewers (boundaries; science and execution; `/var/tmp/ladder-review/claude/s2c-*.md`)
+reviewed `8fce7ad`. Decision 46 and the ladder's refusals held on the inputs they named; around them they
+found a regression (a terminal residue's own modification judged without its terminus), a rule UNIMOD
+lists that the build accepted and then stopped on, group and range sites not used, isotopes folded into
+their elements, a cost claim the reviewer could not reproduce, 13 untested behaviours and six Low holes.
+Each is fixed or recorded below, with a test in `tests/test_search_space_deletions_sixth_review.py`.
+Overlaid on `8fce7ad` (`git archive`), 53 of its 76 cases fail: 51 on behaviour and 2 on their message only
+(a group and a fixed terminal modification `8fce7ad` refused by the chain or the terminus alone; both marked
+pins); none on a missing symbol. The 23 that pass there are marked pins: the reviewer's surviving mutants,
+and neighbours of this round's fixes. Two older tests changed
+their messages (decision 49) and three their fingerprint version (decision 58); the fifth review's UNIMOD
+rule test now maps terminal "Anywhere" sites by hand and expects UNIMOD:1971's refusal (decision 53).
+A mutation check (`/var/tmp/s2-fix4/mutate.py`, 24 test files) removed or bent each new rule in turn:
+71 of 72 mutants are killed; the survivor (the fast path never taken, decision 60) changes only time.
+The reviewer's own `mutate.py`, re-run on this code: 23 of its 47 patterns no longer exist (the code they
+mutated was replaced; each has an analogue in the check above), 19 of the rest are killed, and 5 survive,
+all equivalent: the four the reviewer judged so (the alphabet early return, the ladder's memo, the parent
+check's early return, library rows as sets), and the build's first `check_rule` pass, which the pass under
+the proteins' label states (decision 52) repeats. The reviewer's bit-identity probe (`o3_bitident.py`):
+of its 6,000 random forms that take atoms, this tree accepts exactly the 5,978 `8fce7ad` accepts, and its
+26 outputs (masses, compositions, ladders, channels, ids, family strings and tables) over them and 20,000
+search-space forms are byte-identical to `8fce7ad`'s.
+
+**Decisions**
+
+49. **A terminal residue is judged with its terminal group** (science F1, a regression of decision 42).
+    `PEPTIDEGG[UNIMOD:822]` (Gly-loss+Amide, C2H2O2 off a C-terminal glycine and its OH),
+    `PEPTIDEG[Formula:O-2]` and `G[Formula:H-4]PEPTIDEK` were refused, while their terminal spellings, the
+    same molecules, were not. A modification on the first or last residue is now compared with the
+    residue and its terminus (`H` / `OH`) together, with the terminus's own modifications, wherever each
+    is written; a one-residue chain is one site with both. The masses are the oracle's (855.397412,
+    824.391599, 980.445091) for both spellings, and so are the ladders.
+50. **A group or a range is held by its own sites** (boundaries F3, science F6). `(AA)[Formula:S-1]CK`,
+    `AA[UNIMOD:368#g1]A[#g1]CK` and `T[UNIMOD:368#g1]K[#g1]MDEK` were accepted because the chain held a
+    sulfur no candidate site holds. An ambiguity group's modification is refused only where no member's
+    site (with what is placed there) can hold it; a cross-link's or branch's against its members' sites
+    pooled; a range's against its residues pooled. The whole chain is still compared whenever any of
+    these, an unknown position or a labile modification takes atoms (two groups may each fit on one
+    member, `AC[UNIMOD:368#g1][UNIMOD:368#g2]A[#g1][#g2]DEK`). Not checked: an assignment of several
+    groups to distinct members (a matching), where each fits alone and the chain holds enough elsewhere.
+    The public function refuses several chains and glycans (`NotImplementedError`) and an index out of
+    range (`IndexError`, with the masses' message), as the masses do; it raised `AttributeError` and a
+    bare `IndexError` (boundaries Info I2).
+51. **Heavy atoms are counted apart from light ones** (science F5, older than the branch). A
+    modification's composition counts its heavy atoms under their element (`Label:13C(6)` is C−6 13C6,
+    which takes nothing), so six 13C on a glycine, two 13C6 on one lysine and four 18O on a carboxyl were
+    accepted. `taken_atoms` is now one vector of three parts: what the composition removes (any isotope),
+    the light atoms an isotopic substitution makes heavy, and the heavy atoms a modification adds or
+    removes; a site holds its atoms, its light atoms and its heavy ones (those of elements a global label
+    makes heavy). UNIMOD:1419 (Loss of ammonia (15N), H−3 15N−1) is not a bad entry: its composition is the
+    light skeleton by the vocabulary's convention, and it loses a 15N, which an unlabelled chain does not
+    have (its mass was 0.997 Da off the composition the package reports). It is refused on an unlabelled
+    chain and kept under `<15N>`.
+52. **A rule placing what its site cannot hold is refused before the build** (boundaries F1, science F9).
+    `check_rule` now places each of a rule's sites on its least molecule (the residue in `G·G`, or the
+    terminus beside each residue UNIMOD lists it with) and refuses the rule where that is no molecule,
+    with the reason. Alone (`ModRule.parse`, `check_rule(rule)`) a placement passes if it is a molecule
+    unlabelled or with every element labelled; `build_search_space` and `count_search_space` check again
+    under each label state its proteins have, after the refusals that say more (labels beside isotopic
+    substitutions), so `--variable UNIMOD:1419` is refused on a light proteome and built under `<15N>`.
+    `SearchSpaceSettings` refuses a terminal rule and a residue rule that together leave no molecule on
+    their shared terminal residue (`check_rule_combinations`: Met-loss and Dethiomethyl on the initiator
+    methionine). Of UNIMOD's 1,560 entries only UNIMOD:1971 (Unknown:177, Fe3 H−7 O, on D, whose 5 H it
+    exceeds) is refused, as `@D`, `@*` and bare; `@E` is kept. 8fce7ad parsed and counted it, and the build
+    stopped on its first such peptide. The reviewer's 10,285 terminal pairs (`term_pairs.py`): the 500
+    that `8fce7ad` newly refused stay refused (422 are UNIMOD:1971; 63 put a modification on a residue
+    Lys-, Arg- or Met-loss removes; 13 are UNIMOD:1355's heterocycle, which takes atoms from the preceding
+    residue's backbone, with an ammonia loss, iron or ISD ion; 2 are a C-terminal a-ion beside proline
+    oxidations), and 81 more are refused, all UNIMOD:1419 on an unlabelled chain (decision 51); none is
+    accepted that `5976ab1` or `8fce7ad` refused. A space an older code built with such a rule is never
+    resumed: the rule is refused at parse, before the key is read (`--resume` said "already built" and
+    the masses then raised). No key changed for it. *Corrected after the fourth Claude review
+    (decisions 65–68): the resume claim held for UNIMOD:1971 only (the proteins are now checked before
+    `--resume`); UNIMOD:313 is refused at parse too; the 63 residue-loss pairs are rule sets, the loss
+    taking the residue's modifications; and UNIMOD:1971's terminal rules are kept beside the residues that
+    hold them.*
+53. **UNIMOD's terminal sites written at "Anywhere" are placed** (boundaries F2; decision 39's text
+    corrected). Five entries write site `N-term` or `C-term` at position "Anywhere" (298, 811, 1251, 1252,
+    2140). Decision 39 dropped them: 298 and 2140 lost a site without a word, 811, 1251 and 1252 were
+    refused, and no commit had ever placed them. They now mean that terminus of any peptide, in
+    `_sites_of`, `_listed_anywhere` and `Modification.licenses`, and a build places them
+    (`…K-[UNIMOD:298]`). The settings of a space made with one change, so `--resume` rebuilds it once.
+54. **A rule names its modification by its id** (boundaries F8). `ModRule("Oxidation", ("M",))` passed
+    `check_rule` and the build then raised a raw `KeyError`; the limit and fixed-rule checks compare ids,
+    so a name was another modification to them. `check_rule` refuses it, naming the id; `ModRule.parse`
+    takes names and gives ids.
+55. **One ambiguity, one localization family** (boundaries F4, science F2). Decision 46 placed a fixed
+    modification on the members a group's modification is not written on, so
+    `<[Carbamidomethyl]@C>EMEVTC[Oxidation#g1]SC[#g1]PEK` and `…C[#g1]SC[Oxidation#g1]PEK`, one statement,
+    had two localization families. Where every member of a group is a residue of one letter and none
+    holds another modification, the families write the group's modification on its first member before
+    the fixed rules are expanded; the two writings now have one identity and one localization family.
+    Members of different residues, or one holding another modification, change mass with the written
+    member and are left as they are (decision 46's question for the PI stands for them). Masses were
+    already equal; only the family keys change.
+56. **The families refuse what the masses refuse** (boundaries F5, older). They refused impossible
+    chemistry only on labelled peptides, through the labels' compositions; unlabelled
+    `AC[UNIMOD:368][UNIMOD:368]DEK` and `[Formula:S-1]-ACDEK` got families. `peptide_families` now calls
+    the one check on every form whose modifications could fail it (one memo per call; a form whose
+    modifications together fit a glycine is skipped by its tokens, unparsed), naming the peptide id. A
+    modification unknown to the vocabulary is left to the families' own handling, as before.
+57. **A library peptide is one chain, its sequence supplied or not** (boundaries F6). With `sequence=`,
+    `assign_ids` took `PEPKTIDE//KR`, `PEPTIDE+ACDEK` and `PEPTIDE//`. A modified sequence with `/` or
+    `+` outside brackets is now parsed even when a sequence is supplied, and refused as several chains or
+    as invalid; the supplied sequence must then equal the parsed one. Other rows are not parsed (an
+    unparsed comparison of every supplied sequence is left out: readers supply sequences for
+    modifications written in their own notations).
+58. **A population's fingerprint names its peptides** (boundaries F7; family fingerprint v4). A subset's
+    families restamped with `population_fingerprint(L)` passed `check_family_population(expected=…)`
+    (only `library=` compared ids). The population part is now `<digest>-<ids digest>` (xxh3-128 of the
+    sorted canonical peptide ids), and every route checks a table stamped with one holds exactly those
+    peptides; a hand-made population's name is held to its own rows only. Integer text is decimal only:
+    `"0x10"` was read as 16 (boundaries Info I1). Tables stamped v3 are refused as another version, and
+    recomputed.
+59. **Smaller fixes.** `[Formula:H-2#g1]` parses as a formula with a group, not a name `Formula:H-2`
+    (science F7: the grammar's formula and glycan text now stop at `#`). The ladder functions name the row
+    they refuse (`(item i)`), and `fragment_channels` the caller's (`(peptidoforms[i])`), not its
+    distinct peptides' (science F8).
+60. **Cost** (science F3; decision 42's figures replaced). The check runs on a row only where it could
+    fail: where a modification takes an isotope's atoms, or where what all of a row's modifications take
+    does not fit a glycine (`fits_every_site`; every site holds a glycine's atoms or more, so one
+    deamidation, pyro-Glu or oxidation never runs it). The ladder, whose peptidoforms have no groups,
+    ranges or unknown positions, judges each site's own sum instead (a terminus counts with its terminal
+    residue), gathered in the loops that already read each modification, with what a modification takes
+    and whether it fits alone kept in the same cache entry as its mass. Process time per row (the
+    reviewer's `x4_micro.py`: rows of its 207,501-form population with one variable modification, the
+    minimum of 7 repetitions):
+
+    | Rows (one variable modification) | masses, µs | ladder (`fragment_ladder_arrays_batch`), µs |
+    |---|---|---|
+    | CAM only | 3.66 against 5.05 (−28 %) | 27.9 against 27.5 (+2 %) |
+    | one oxidation | 6.04 against 13.12 (−54 %) | 28.2 against 26.2 (+8 %) |
+    | one deamidation | 7.09 against 14.12 (−50 %) | 35.3 against 31.5 (+12 %) |
+    | one pyro-Glu | 6.78 against 12.58 (−46 %) | 18.8 against 17.9 (+5 %) |
+    | one phospho | 6.74 against 14.06 (−52 %) | 32.9 against 33.2 (−1 %) |
+
+    Minimum of 5 alternating rounds on one pinned core, this tree against `5976ab1`. The machine was
+    shared, and the ladder's figures moved by up to ±8 % between two such runs (the previous run gave
+    +7, +2, +9, +3 and +3 %; medians +3, +2, +3, 0 and +5 %); the masses' gain is far outside that. The
+    masses are faster because a row no longer builds an atoms-taken vector unless two modifications take
+    atoms, and a single one is judged by a flag computed once per modification. Over the whole
+    population (the reviewer's `x1_time.py`, three rounds, too noisy for more than a direction: rounds
+    of one tree differed by up to 2×), the minimum per row was 13.1 against 20.7 µs of masses and 29.6
+    against 30.3 µs of ladder. 8fce7ad ran the whole check on every row with two atom-taking
+    modifications (15 % of deamidated rows, 25 % of pyro-Glu rows); the ladder now runs it on none of
+    the population's rows, because it judges each site's own sum against a glycine, and the masses on
+    the same 15 and 25 %. Decision 42's figures (33 against 36 µs with a deamidation, an oxidation's
+    ladder input 8.7 against 7.8) were not reproduced by the reviewer (+40–52 % on deamidated masses and
+    ladders) and are replaced by these.
+
+**Recorded, not changed**
+- The terminal combinations above are refused as configurations: a space wanting Met-loss and
+  Dethiomethyl@M has to be two spaces. Skipping the impossible pairs during enumeration instead is the
+  PI's call (below). *Since decisions 65 and 67 a residue loss's pairs are built (the loss takes the
+  residue's modifications) and a terminal rule's impossible placements are skipped; a pair impossible
+  for another reason is still refused as a configuration.*
+- A mixed proteome (labelled and light proteins) with a rule possible under one state only is refused
+  whole (decision 52), not placed on the proteins whose state allows it.
+- Several ambiguity groups competing for one member are compared with the chain, not matched
+  (decision 50).
+
+**Still for the PI**, added:
+- UNIMOD:1355 (a five-membered heterocycle formed with the preceding residue's backbone) and similar
+  modifications take atoms beside their site; at a peptide's N-terminus there is no preceding residue in
+  the peptide, and 13 of its terminal pairs are refused (decision 52). Keep the per-site model for them,
+  or let such modifications take from a neighbour?
+- Refuse impossible terminal combinations as configurations (now) or skip those pairs in enumeration?
+  *Answered for residue losses by the PI's decision (a) of 2026-12-26 (decision 65).*
+
+### §2 after the fourth Claude review (2026-12-26)
+
+Two Claude reviewers (boundaries; science and execution; `/var/tmp/ladder-review/claude/s2d-*.md`)
+reviewed `9eacac0`. The round's named fixes held, and an independent oracle agreed with the per-site
+model on 10,000 random forms, apart from the classes below. They found two regressions (a cross-link's
+modification written on both ends, and families aborting on a glycan or a charged formula), a
+`--resume` claim of decision 52 that was false for UNIMOD:1419, two mass errors in configurations the
+round had blessed (UNIMOD:1419 under `<15N>`, and a modification on a residue a residue loss removes),
+older label errors, and smaller holes. The PI decided two things the same day:
+- **(a)** A residue that a residue loss removes takes its modifications with it: SILAC K8 with Lys-loss,
+  R10 with Arg-loss and Met-loss with Oxidation@M get the molecule's mass, and with Oxidation@M fixed
+  the Met-loss product itself is built. A modification on a removed residue is never written into a
+  form.
+- **(b)** SILAC and label-specific behaviour is **experimental; needs SILAC test data**. Where the search
+  space or the masses take a label's path, they warn once a run
+  (`constellation.core.warnings.ExperimentalWarning`, the category §1.3 adds too, in an identical
+  file).
+
+Each finding is fixed or recorded below, with a test in
+`tests/test_search_space_deletions_seventh_review.py`. Of its 81 tests, 68 fail on `9eacac0` (counted by machine; one, the warning's,
+on the module it adds). The 13 that pass there pin what the fixes keep: the labelled count, two combined labels
+kept, the group spelling's refusal, an unknown position kept, the built forms' masses, Lys-loss at its terminus,
+the S7–S9 tests, the second spelling of the 1419 molecule, and two spaces without a revision.
+
+**Checks.** The reviewer's oracle (`oracle3.py`, no production import), on 10,000 random forms (seeds 11–14):
+every form it calls possible under combined labels is accepted, apart from 44 that put something on a residue a
+residue loss removes (decision 65); every refusal it makes is made; the label-combination class (315 rows in
+seed 11 at `9eacac0`) is gone, as are the negative-heavy-count, combined-label and no-placement classes. The
+masses still differ from it on 29 rows, all a removal from a labelled residue that it prices light and
+decision 62 prices heavy. On the reviewer's 6,000-form chemistry population, 5,958 are accepted against 5,978
+(the 20 are `[UNIMOD:765]-M[Oxidation]…`); on the 5,958 every one of 26 outputs (masses, compositions,
+ladders, channels, ids, families) is byte-identical to `9eacac0`. On the reviewer's 2,432 fuzz-accepted
+forms, 2,319 are accepted (the 113 refused are decisions 63 and 65); 21 of 26 outputs are byte-identical, and
+the masses differ on 77 rows, every one UNIMOD:1419 under `<15N>` (decision 61) or a removal from a labelled
+residue (decision 62). A mutation check of 43 mutants of these fixes kills 40 with the tests; three
+survivors, M2 (a residue loss keeping the N-terminal label), M22 (a C-terminal site without its terminus)
+and S5 (a pair judged beside a residue never placed), got tests that kill them. Three more are equivalent:
+a guarded slot's candidates not dropped from the plan, the walk not pruning a terminus over filled slots
+(both are pruning; the forms are filtered on output), and the excess not capped at what a label made heavy
+(the per-site check refuses first).
+
+**Decisions**
+
+61. **A heavy atom a modification removes is priced once under a global label** (boundaries F2, science
+    F1). UNIMOD:1419 removes a 15N. Under `<15N>` its removal came off the label's count and was priced
+    heavy again by the modification's mass, so `<15N>[UNIMOD:1419]-GG` was 0.997035 Da light, its b ions
+    too, and a `<15N>` space put its precursor 0.4985 Th low at 2+. The masses now count such atoms back
+    into the label's shift (`_batched(lost=…)`), and the ladder leaves them out of a modification's label
+    shift. `<15N>[UNIMOD:1419]-GG` is 116.023979; `<15N>[UNIMOD:1419]-CAPTSGGK` 710.276955 with b1 / b2 /
+    b7 86.989912 / 159.024061 / 563.184634 (y unchanged); its built precursor 356.145754 at 2+; and
+    `<15N>[UNIMOD:1419]-CAGELLSEAFR` and `<15N>[UNIMOD:385]-CAGELLSEAFR`, one molecule, have one mass
+    (1190.505213). The labelled counts were right and are unchanged.
+62. **A removal from a residue an isotope label made heavy takes heavy atoms** (science F2, older). Where
+    a site's modifications remove more atoms of an element than the site holds light, the excess is
+    removed heavy, at the label's isotope (`_heavy_excess`, used by the masses, the compositions'
+    heavy-atom counts and the ladder): ornithine from heavy arginine,
+    `GGGR[Label:13C(6)15N(4)][UNIMOD:372]K`, is 438.260076 (it was 441.257501), and keeps 13C5 15N2.
+    Only modifications with a site of their own are counted (written on a residue or a terminus, or a
+    fixed declaration's); a group's, a range's, an unknown position's or a labile one's are not. The
+    reviewer's two other cases are labels on a residue a loss removes, which decision 65 refuses; the
+    forms the search space builds instead have the masses of the residue gone (`GGGRK-[UNIMOD:313]`
+    345.176067, `GGGKR-[UNIMOD:1287]` 317.169919).
+63. **A label combined with chemistry takes light atoms** (science F3). A modification with a `Label:`
+    alias over a skeleton that is not empty makes heavy the light atoms its formula takes: per element,
+    its heavy count less what its skeleton adds (UNIMOD's light count where negative). Nine for
+    `Label:13C(9)+Phospho`, four for `Label:13C(6)+Acetyl`. `AG[UNIMOD:185]K`, `Y[185][185]GK`,
+    `K[Label:13C(6)][UNIMOD:835]GGK`, `AM[1267][1267]K`, `AG[1267]K` and `AR[1006][1006]K` are refused;
+    `Y[UNIMOD:185]GK` and `K[UNIMOD:835]GGK` are kept. The rule reaches 17 entries, not the reviewer's 13:
+    834 (`Label:2H(4)+Acetyl`), 1370 (`Label:2H(3)+Oxidation`), 2122 and 2123 (`Label:…+TMT6plex` /
+    `+TMTpro`, one 15N each) take light atoms by the same reading. Each site holds far more H than they
+    take, and the four are refused beside a global label anyway (decision 64), so nothing that was
+    possible is refused by them.
+64. **One rule for a global label beside an isotope label** (science F7, boundaries F7, older). The
+    masses refused `<15N>PEPTIDEK[UNIMOD:188]`, `<15N>L[Label:13C(6)]QNH` and `<18O>K[UNIMOD:835]`; the
+    four ladders, `fragment_channels` and the families gave ions and families. All of them now call
+    `_refuse_label_with_heavy_modification` (the ladder with a per-batch memo), and the search space
+    refuses a `Label:` combination rule beside whole-protein labels with the settings, as it refused an
+    isotopic substitution (it stopped part way through the masses before). The families judge a fixed
+    declaration as written: the key drops one that lands nowhere, so `<15N><[Label:13C(6)]@K>Y`, which the
+    masses refuse, had a family (91 rows of the oracle fuzz's seeds 11 and 12).
+65. **A removed residue takes its modifications with it** (the PI's decision (a); boundaries F5).
+    `core.sequence.protein.RESIDUE_LOSSES` holds UNIMOD's five residue losses (313 Lys-loss, 765
+    Met-loss, 766 Met-loss+Acetyl, 822 Gly-loss+Amide, 1287 Arg-loss: every `<Xxx>-loss` alias of a
+    residue). `enumerate_modforms` treats one at a terminus as it treated an N-terminal cyclization, now
+    generalised to both ends and both layers (`_Conflict`): a form with the loss carries nothing on the
+    residue it removes, a fixed modification there dropped and a variable one never chosen with it, and
+    `count_modforms` counts exactly what is built (a DP with two bits a conflict). Random spaces without a
+    loss (3,800 cases, three seeds, limits, cyclizations, labels, fixed rules) give byte-identical forms
+    to `9eacac0`. `check_rule_combinations` no longer refuses a rule on the residue a loss removes (the 63
+    pairs decision 52 refused are rule sets now: Met-loss with Dethiomethyl@M gives `[UNIMOD:765]-MPEP…`
+    and `MPEP…` with or without it). A hand-written form that writes a modification on a removed residue,
+    or whose fixed declaration lands there, is refused (`ImpossibleCompositionError`, "… which UNIMOD:765
+    … removes: a removed residue takes its modifications with it") by the one check, so by the masses,
+    the ladders and the families alike: `[UNIMOD:765]-M[UNIMOD:35]PEPTIDEK`,
+    `GGGRK[Label:13C(6)15N(2)][UNIMOD:313]`, `GGGKR[Label:13C(6)15N(4)]-[UNIMOD:1287]`,
+    `<[UNIMOD:35]@M>[UNIMOD:765]-MPEPTIDEK`. The decision says the form never holds them; refusing a
+    form that does is the reading taken here, rather than computing it as though they were absent (the
+    reviewer's masses for the two labelled forms are those of the forms the search space builds,
+    decision 62). Content ids do not judge chemistry, as for any impossible form (below).
+66. **Lys-loss on a residue is refused with the rule to name** (boundaries F6). UNIMOD lists 313 on K
+    "Anywhere" and at "Protein C-term", so bare `UNIMOD:313` and `@*` placed it on the lysine and on its
+    terminus, which was refused as "rules 'UNIMOD:313' and 'UNIMOD:313' together place …; give them to
+    separate search spaces". A residue loss on a residue site is now refused by `check_rule`: "places
+    UNIMOD:313 (Loss of Lysine), which removes its residue, on a terminal residue and on its terminus at
+    once; name 'UNIMOD:313@Protein C-term'" (`@K`: "on residue K, removing it from a peptide's
+    interior"). Decision 52's tally is corrected: of UNIMOD's 1,560 entries, UNIMOD:1971 (`@D`, `@*`,
+    bare) and UNIMOD:313 (`@K`, `@*`, bare) are refused at parse.
+67. **A terminal rule is refused only where no residue can hold it** (science F8). `UNIMOD:1971@C-term`
+    and `@N-term` were refused for aspartate, though possible beside 15 residues. What is refused now: a
+    rule on a residue whose least molecule (`G·G`) is impossible; a terminal rule impossible beside every
+    residue UNIMOD lists it with. A terminal rule possible beside some is kept, and the build leaves out
+    the placements beside the others (`_skipped_placements` → `enumerate_modforms(skip_placements=…)`,
+    shared by the count, so count = build: no `…D-[UNIMOD:1971]`). Under several label states a placement
+    is left out where it is impossible under any of them (the enumeration is shared by the states).
+    `check_rule_combinations` skips the residues a terminal rule is never placed beside.
+68. **`--resume` is checked against the proteins first** (boundaries F1). Decision 52's "a space an older
+    code built with such a rule is never resumed: the rule is refused at parse" held for UNIMOD:1971 only;
+    UNIMOD:1419 is refused only under the proteins' label states, and a light space with it, made by
+    older code, was "already built" and its masses then raised. The checks that need the proteins
+    (labels, the states' rule checks, the combinations) are now `check_search_space(fastas, settings)`,
+    which the build calls and the CLI calls before it takes a finished space.
+69. **A cross-link's modification written on both ends counts once** (boundaries F3, a regression of
+    decision 50). `AC[UNIMOD:368#XL1]A[UNIMOD:368#XL1]K` was refused; it is one modification, as in the
+    masses (`_walk_modrefs`), and has the one-sided spelling's mass (357.20122).
+70. **The families: glycans, charged formulas and labile modifications alone** (boundaries F4, science F5
+    and F6). A glycan or a charged formula raised out of `peptide_families` (a regression of decision 56)
+    and stopped a library's families; they are of no composition the families judge, as before.
+    A key whose only modifications are labile (`{Formula:S-1}AAAK`, `{UNIMOD:368}{UNIMOD:368}ACK`,
+    `{UNIMOD:1419}V`) was skipped; it is judged now, as the masses judge it.
+71. **An unknown position or a labile modification is judged by every site** (science F4). They were
+    compared with the chain only, so `[Formula:O-4]?GGGGK` (no site holds four oxygens; the chain holds
+    six) was accepted while its group spelling, `G[Formula:O-4#g1]G[#g1]G[#g1]G[#g1]K[#g1]`, was refused.
+    Each is now a group over every site of the chain, refused where none holds it; the chain is still
+    compared for the joint case.
+72. **Smaller fixes.**
+    - `fragment_channels` takes the row from the exception (`exc.item`) and renames only the name after
+      the form; it rewrote the first `(item i)` of the message, an INFO note's among them (boundaries F8).
+    - The terminal predicates (`has_n_term_specificity`, `has_c_term_specificity`,
+      `has_only_terminal_specificity`) read an "Anywhere" placement at `N-term` / `C-term` as terminal,
+      as `licenses` does (science F10). They read shown placements, and UNIMOD shows none of the five
+      entries' (298, 811, 1251, 1252, 2140): their answers for UNIMOD are unchanged (below).
+    - `assign_ids` refuses a charge in a peptide's modified sequence (`PEPTIDEK/2`, boundaries I2).
+    - The science reviewer's surviving mutants have tests: a C-terminal pair is judged (S7), a glycan's
+      text stops at its group label (S8), a supplied sequence is compared (S9).
+73. **Label paths warn as experimental** (the PI's decision (b)). `peptide_masses` and the compositions,
+    on a batch with a global label or an isotope-label modification, and the search space, with labels
+    or an isotope-label rule, warn once a process each (`warn_experimental`): "EXPERIMENTAL; needs SILAC
+    test data: …".
+74. **A revision for the spaces these change.** `MODE_REVISIONS["residue_chemistry"] = 1`, recorded in
+    the key and the metadata of a space whose rules hold a residue loss, a heavy atom's loss under a
+    label, or an isotope label beside a rule that takes atoms; such a space made before is rebuilt on
+    `--resume` and warned about when read. Every other space keeps its key and its bytes.
+75. **Cost** (science F12). Decision 60's table is of one-modification rows; on a realistic population
+    the ladder of multi-modification rows costs more. The reviewer's measurement at `9eacac0`, the human
+    population (600 SwissProt proteins, 215,513 forms: CAM fixed, Ox M, protein N-term acetyl, pyro-Glu,
+    deamidated N), process time per row against `5976ab1`:
+
+    | Rows | masses, µs | ladder arrays, µs |
+    |---|---|---|
+    | human, deamidated (87,802; often with oxidation, acetyl or pyro-Glu) | 18.07 against 16.27 (+11 %) | 27.30 against 22.70 (+20 %) |
+
+    The ladder runs the whole check on none of these rows; the cost is the per-row fast path on a summed
+    vector. This round's fixes against `9eacac0`, on the same population
+    (`x1_time.py`, three alternating rounds on one pinned core of a shared machine at load 4–6, the minimum per
+    row): masses 12.7 against 10.9 µs over all rows (+17 %) and 22.6 against 19.8 µs on the deamidated (+14 %);
+    ladder arrays 28.0 against 25.3 µs over all (+11 %) and 30.8 against 29.1 µs on the deamidated (+6 %).
+    Rounds of one tree differed by up to 30 %, so these give a direction only; not yet profiled.
+
+**Recorded, not changed**
+- Content ids judge no chemistry: a hand-written form with a modification on a removed residue, like any
+  impossible form, gets an id from its spelling, and is refused where its mass, ladder or family is asked
+  for. The search space never writes one.
+- The terminal predicates read shown placements only. Reading hidden ones too (as `licenses` does, and
+  as `ModRule.parse` does for an entry that shows none) would make UNIMOD's five "Anywhere" termini
+  terminal there, and change the answer for 231 entries, which the EncyclopeDIA reader's N-terminal
+  disambiguation uses; left as it is.
+- Boundaries I1 (a hand-made population named like `<32 hex>-<32 hex>` is held to an ids digest), I3
+  (`{Glycan:Hex#g1}` drops its group label; `[Formula:#g1]` parses as the name `Formula:`), I4 (a
+  vocabulary id without a CV prefix raises `KeyError: 'MyTag:'` at parse, as `register_custom` warns)
+  and I5 (several groups competing for one member, decision 50) stand.
+- `_heavy_excess` counts only modifications with a site of their own (decision 62).
+
+**Still for the PI**, added (UNIMOD:1355 stays, with the reviewer's examples):
+- UNIMOD:1355: `GGGKC[UNIMOD:1355]-[UNIMOD:140]` (a C-terminal azole a-ion) is refused, though taking
+  the ring's O from the preceding lysine's carbonyl, as the chemistry does, it is possible;
+  `C[UNIMOD:1355]GGGK` and `S[UNIMOD:1355]GGGK` are accepted, though an N-terminal azole has no
+  preceding carbonyl in the peptide. Keep the per-site model, or let such modifications take from a
+  neighbour?
+- A hand-written form with a modification on a removed residue: refused (decision 65), or computed as
+  the residue gone and given the id of the form without it?
+- SILAC needs labelled test data before any of decisions 61–64 is trusted (decision 73).
+
+### §2 after the fifth Claude review (2026-12-26)
+
+Two Claude reviewers (boundaries; science and execution; `/var/tmp/ladder-review/claude/s2e-*.md`)
+reviewed `400f44c`. Most of the round's named fixes held on their inputs and their neighbours. They found:
+- **one regression:** a label and UNIMOD:1419 on one site were priced 0.997 Da light;
+- **one class the round left part-built:** a SILAC label and a `Label:` combination on one residue stopped
+  the build, and `--resume` kept an older space holding them;
+- **two readings that gave one molecule two answers:**
+  - a combination made heavy fewer of its residue's atoms than its title names;
+  - a combined residue loss under a global label was priced on its net composition;
+- **older holes:**
+  - phantom ions beside a removed residue;
+  - forms with no residue left;
+  - a Met-loss form duplicating initiator-Met excision;
+  - a residue loss written as a fixed declaration;
+  - unneeded rebuilds;
+  - ladders that did not warn on label paths.
+
+Each finding is fixed or recorded below, with a test in
+`tests/test_search_space_deletions_eighth_review.py`. Of its 100 tests, 79 fail on `400f44c` (counted by
+machine, on an archive of `400f44c` with the new file). The 21 that pass there are marked `pin`. They hold:
+- the label pairs that share no slot;
+- a declared Met-loss alone;
+- the revision's other direction;
+- the plain residue losses under a label;
+- the reviewer's four survivors (E2, E6, L3, W1), which were right at `400f44c`;
+- the corrected helper;
+- the quiet ladders;
+- the unlabelled metadata;
+- a Met-loss with no excised twin.
+
+Two tests of the seventh review's file change:
+- its `ions()` helper named y ions by bond (`y{p+1}`); it now uses `ion_number` (science F4);
+- `UNIMOD:313@Protein C-term` alone no longer carries a revision (decision 78).
+
+`tests/test_search_space_deletions.py`'s main-digest test leaves out the new experimental record, and expects
+the `labels` revision for the labelled space.
+
+**Checks.**
+- **Mutation.** 19 mutants of these fixes, at least one per fix, are each killed by the new file:
+  - the label-pair refusal;
+  - the fixed declarations;
+  - the narrowed revision, both directions;
+  - the chain's take;
+  - the split of named removals;
+  - the title reading;
+  - the dead bonds;
+  - the dipeptide conflict and its key;
+  - the one-residue licence;
+  - the all-removed refusal;
+  - the ladder warning;
+  - the experimental record;
+  - the labels revision;
+  - the Met-loss twin, for spans and for deletions;
+  - the fixed Met-loss refusal;
+  - the excision clause of the revision.
+
+  The reviewer's survivors E2, E6, L3 and W1, applied to this tree, are killed too.
+- **The reviewer's fuzz against its oracle** (`f1_labelfuzz.py`, seeds 1–3, 2,500 forms each):
+  - **The label + UNIMOD:1419 class is gone.** It had 152, 206 and 189 mass rows at `400f44c`. One row is left
+    in seed 3; its 1.003 Da is an acetyl's carbon that the oracle lets a removal take (its convention).
+  - **The verdicts are unchanged.**
+  - **The other mass rows are the oracle's convention, as the reviewer found.** One to five rows per seed are
+    new. Every new row is `K[UNIMOD:835][Formula:C-1]`, where the oracle keeps the old reading of 835 (four C
+    heavy) and production now takes the title's six (decision 82). The separate spelling, `K[Label:13C(6)][Acetyl][Formula:C-1]`,
+    has production's mass.
+- **Self-consistency** (`f2_consist.py`, seeds 1 and 2): batch equals single for masses and natural counts on
+  every accepted form.
+- **The enumeration against the reviewer's oracle** (`e1_enum.py`, seeds 1 and 2, 400 cases each): no
+  disagreement. Seed 2's one `ValueError` is a generated fixed spec with two fixed modifications on one
+  terminus; `400f44c` raises it too.
+- **Short peptides.** 1,404 rule sets on `M`, `R`, `MR`, `MK` and `MRR` give count = build, no duplicate, no
+  form losing every residue, and a mass for every form. Against `400f44c`, 21,696 rule sets on eight peptides
+  and three contexts differ only on one- and two-residue peptides, and only by:
+  - the forms that lost every residue;
+  - on a one-residue peptide, a fixed loss left unplaced;
+  - on a dipeptide, a variable N-terminal loss taking the place of a fixed C-terminal one.
+- **Bit-identity on the reviewer's chemistry population.** The reviewer's `o3_bitident.py` dumps 26 outputs: masses, the four compositions, the ladders (arrays,
+indices, tables), both channel generators, ids and families. It runs over 20,000 search-space forms and the
+6,000-form chemistry population, which includes Met-loss, Gly-loss+Amide and label rows.
+- **Acceptance:** 5,958 of 6,000 are accepted at both trees, the same forms.
+- **Byte-identical to `400f44c`:** 17 of the 26 outputs, including every output on the search-space
+  population.
+- **What changes, all on the chemistry population:**
+  - **Masses, labelled counts and natural counts** differ on 51 rows. Every one is UNIMOD:822 under a label
+    whose element it re-prices (decision 79):
+    - `<2H>`: −1.006277 on 23 rows;
+    - `<15N>` or `<13C><15N>`: −0.997035 on 28 rows.
+
+    Its 93 other rows have no label or a `<13C>`, `<18O>` or `<34S>` label, and are unchanged.
+  - **The ladders** (arrays, indices, tables) and both channel generators differ only on Met-loss and
+    Gly-loss+Amide rows: the dead bond (decision 83), and the re-priced chain (decision 79).
+- **Cross-version keys** (the boundaries reviewer's `keydiff.py`, extended to 45 rule × label sets, at
+  `9eacac0`, `400f44c` and head):
+  - **The bytes rule holds.** No set keeps its key while any table or the metadata changed, against either
+    tree.
+  - **Unlabelled spaces the fixes did not change keep `9eacac0`'s key.** These are Met-loss with acetyl and
+    excision off, `cam_ox`, `ox` and light 385.
+  - **Every labelled space gets a new key**, from its new experimental record (decision 85).
+  - **Spaces the fixes changed are revised:**
+    - a Met-loss beside excision;
+    - a residue loss beside a rule on its residue;
+    - 1419 under `<15N>`;
+    - 766 / 822 under a label;
+    - R10 with ornithine.
+  - **Rebuilt though their bytes are unchanged:** against `400f44c` only, three unlabelled sets that
+    `400f44c` revised (`metloss_acetyl` and `metloss_ox` with excision off, Lys-loss with acetyl on K).
+    `400f44c` is unmerged, and a rebuild is the safe direction.
+  - **Revised for chemistry though its tables are unchanged:** `15N_822`, whose FASTA has no
+    protein-C-terminal glycine. Its key changes anyway, through its experimental record. The revision is
+    decided from the rules and cannot see the proteins.
+
+**Decisions**
+
+76. **A `Label:` combination holds its residue's one isotope slot** (boundaries F1). A combination is an
+    isotope label, and a residue holds one: a substitution and a combination on one residue are refused
+    with the settings, by `check_rule_combinations`, naming both rules ("rules 'UNIMOD:188@K' and
+    'UNIMOD:835@K' both label K: … are isotope labels, and a residue holds one").
+    - **Refused:** 188 + 835, 259 + 835, 184 + 185 on Y, 267 + 1006, and 481 + 834 (possible by atoms, and
+      built at `400f44c`, but still two labels for one slot).
+    - **Not refused:** two substitutions or two combinations on one residue are alternatives in one slot.
+    - **When:** the refusal comes when the settings are made, so the CLI refuses on `--resume` before it takes a finished space.
+      The test simulates the older build: `400f44c` said "already built" with exit 0.
+    - **What is unchanged:** a hand-written form with two labels on one residue is still judged by atoms
+      (`K[481][834]`, a D8 lysine, is a molecule).
+77. **A residue loss written as a fixed terminal declaration is a remover** (boundaries F2).
+    - `core.sequence.protein.removed_residues(peptidoform)` is the one definition of what a form's residue
+      losses remove. It covers:
+      - losses written at a terminus;
+      - a fixed `N-term` / `C-term` declaration that lands (`fixed_mod_on_terminal`);
+      - a loss written on a residue.
+    - Every check reads it, so `<[UNIMOD:765]@N-term>M[Oxidation]PEPTIDEK` and its two siblings are refused
+      everywhere: masses, `precursor_mz`, the four ladders, the compositions, the envelopes, both channel
+      generators and the families. At `400f44c` the masses accepted the first, 15.995 Da heavy.
+    - `<[UNIMOD:765]@N-term>MPEPTIDEK` is `PEPTIDEK`.
+78. **A revision only where the bytes change** (boundaries F3). `_chemistry_revised` now asks whether the
+    rules can meet on a site and an element.
+    - **What revises a space** (each clause is one change of the fourth or fifth review):
+      - a residue loss beside a rule placed on the residue it removes;
+      - an isotope label's rule beside a rule taking atoms of an element it makes heavy, on a residue both
+        reach. A combination meets a residue rule only from the terminus: on the residue they are
+        alternatives in one slot.
+      - a heavy atom's loss under a whole-protein label of its element;
+      - a combined residue loss under a whole-protein label of an element it adds or keeps;
+      - a residue loss where a peptide (or deletion) of one or two residues can be made;
+      - a Met-loss beside initiator-Met excision.
+    - **The revision number.** `MODE_REVISIONS["residue_chemistry"]` is 2, so a space `400f44c` made that this
+      round changes is stale.
+    - **What keeps its key.** A space none of these reaches keeps `9eacac0`'s key and gets no "older code"
+      warning. Two are tested with their `9eacac0` keys pinned.
+    - **The commonest SILAC set gets a new key anyway.** K8 R10 with deamidation has no chemistry revision now,
+      but it gets a new key from decision 85's `labels` revision, because its metadata now says it is
+      experimental. The PI's bytes rule and the reviewer's "keep its key" conflict here. The bytes rule is
+      followed (for the PI to confirm).
+79. **A combined residue loss under a global label prices the residue heavy and its chemistry light**
+    (boundaries F4).
+    - **The fix.** The chain's take of a residue loss is now its whole residue, less the light atoms its
+      chemistry adds (`_chain_taken`, in the masses and the ladder). Until now it was the net composition.
+    - **UNIMOD:766:**
+      - `<13C>[UNIMOD:766]-MPEPTIDEK` = `<13C>[Acetyl]-PEPTIDEK` = 1009.599685. It was +2.00671.
+      - `<2H>[UNIMOD:766]-MPEPTIDEK` = `<2H>[Acetyl]-PEPTIDEK` = 1034.873480. It was +2.01255.
+      - `<15N>` is unchanged.
+    - **UNIMOD:822:** `<15N>PEPTIDEG-[UNIMOD:822]` = `<15N>PEPTIDE-[Amidated]` = 805.355193. It was +0.99703.
+      `<13C>` and `<2H>` agree too.
+    - **Unchanged:** 765, 313 and 1287 remove exactly their residue.
+    - **Ions:** b + y agree with the mass on every form tried.
+80. **Acetyl under `<2H>` keeps the net convention** (boundaries F4's note). `[Acetyl]` adds 42.01056 under
+    `<2H>` as without it: the H it replaces is counted as a D lost and a light H added, net nothing. The
+    replaced amine H is exchangeable, so in solvent it is H anyway. Deamidation under `<15N>` already prices
+    the lost N heavy (−0.013019 Da against light), which is right. Not changed; for the PI.
+81. **A named heavy removal comes from the label once** (science F1, a regression of decision 62).
+    - **The fix.** `_heavy_excess` splits a site's explicit heavy removals (UNIMOD:1419's 15N) out of its
+      element removals and takes them from the label-made pool for the heavy counts, at no extra mass. The
+      modification's own mass already removes a 15N.
+    - **Masses:**
+      - `K[Label:15N(2)][UNIMOD:1419]GG` and `[UNIMOD:1419]-K[Label:15N(2)]GG` are 244.118941.
+      - `[UNIMOD:1419]-C[Label:15N(1)]GG` is 218.036128, b1 86.989912.
+      - `GGR[Label:13C(6)15N(4)][UNIMOD:1419]K` is 408.234251.
+
+      Each was 0.997035 light at `400f44c`.
+    - **Heavy counts.** `K[Label:15N(1)][UNIMOD:1419]GG` has heavy N 0 and natural N 3. It had 1 and 2 at both
+      trees. Its envelope and isotope channels are those of `K[UNIMOD:385]GG`, the same molecule.
+    - **Search spaces are unaffected:** they cannot build these forms (`check_rule` refuses 1419 on light
+      proteins).
+82. **A combination makes heavy what its title names** (science F2).
+    - **The reading.** A `Label:` combination's residue part is read from its title (`Label:13C(6)` of
+      `Label:13C(6)+Acetyl`). Its chemistry is light or carries isotopes of its own. Until now it was "heavy
+      count less what the skeleton adds".
+    - **Entries it changes:** 835, 836, 799, 864, 853, 834, 986, 987, 1004–1007, 2122 and 2123.
+    - **Two spellings now agree, in mass and in verdict:**
+      - `AK[864][Formula:N-1]GGK` = `AK[259][121][Formula:N-1]GGK` = 566.337549;
+      - `AK[835][Formula:C-1]GGK` = its separate spelling = 494.307871;
+      - `AR[1005][372]GGK` = `AR[267][36][372]GGK` = 480.307026;
+      - `AK[864][864]GGK`, `AK[Label:15N(2)][864]GGK` and `AK[799][799]GGK` are refused, as their separate
+        spellings are.
+    - **UNIMOD:923** (`Label:13C(4)15N(2)+GG`) is kept on the old reading, as its heavy atoms are probably the
+      GG's (`_HEAVY_CHEMISTRY`). For the PI.
+83. **No phantom ions, and no form with no residue left** (science F3).
+    - **The ladders.** The ladders leave out the bond beside a removed residue: bond 0 for an N-terminal loss,
+      bond L−2 for a C-terminal one, NaN there in every ladder. Each form's ions are then its molecule's:
+      `[765]-MPEPTIDEK`'s are `PEPTIDEK`'s, `GGGKR-[1287]`'s are `GGGK`'s, `[766]-MPEPK`'s are
+      `[Acetyl]-PEPK`'s.
+    - **Ion names** still count from the written sequence: the b at bond 1 of `[765]-MPEPTIDEK` is named b2.
+      For the PI; not changed.
+    - **Refusals.** A form whose losses remove every residue (`[765]-M`, `[765]-MK-[313]`) is refused at every
+      entry point ("residue losses remove every residue …, so no peptide is left").
+    - **The enumeration never builds one:**
+      - a residue loss is not placed on a one-residue peptide;
+      - on a dipeptide an N-terminal loss excludes a C-terminal one, and nothing else there. `_Conflict`
+        gains `only`, the keys a guarded slot refuses. The count's DP and the build's walk both read it, so
+        count = build.
+
+      At `400f44c` a min-length-1 space built `[765]-MR-[1287]`, water.
+84. **The surviving mutants have tests** (science F4): E2 (the N-terminus's light H), E6 (the excess on
+    its own residue: b4 of `GGGR[13C6 15N4][372]K` 293.161825), L3 (a fixed 1419 at every site) and W1 (a
+    global label alone warns). The seventh review's `ions()` helper named y ions `y{p+1}` with `p` the
+    bond; it now names them `y{L-1-p}` through `ion_number`.
+85. **Label paths are marked everywhere** (F5 of both reviews).
+    - **Warnings.** `fragment_ladder`, `fragment_ladders_batch`, `fragment_ladder_arrays_batch`,
+      `fragment_ladder_indices_batch` ("fragment ladders") and `fragment_channels` ("fragment channels") warn
+      `ExperimentalWarning` once a process on a global label or a modification making a residue's atoms
+      heavy.
+    - **The record.** A labelled search space records `x.massspec.search_space.experimental`
+      (`EXPERIMENTAL_METADATA_KEY`): `what`, `labels` (whole-protein, `target=isotopes`), `rules` (the label
+      rules) and `reason`. `MODE_REVISIONS["labels"] = 1`, so a labelled space made before has a new key
+      and is rebuilt on `--resume` or warned about when read.
+    - **`core/warnings.py`** is unchanged, and byte-identical to §1.3's.
+86. **Peptide keys carry no charge** (boundaries F6). The finding: `canonical_peptide_key("PEPTIDEK/2")` gives
+    `PEPTIDEK`, and families merge it with `PEPTIDEK`. This is by design and not changed. A peptide is
+    charge-naive, and a charge in a peptide's modified sequence is refused where peptides are made
+    (`assign_ids`, decision 72).
+87. **A Met-loss is not built where initiator-Met excision makes its molecule** (science F7).
+    - **The rule.** With excision on, a protein-N-terminal span whose Met-clipped twin is a span too gets no
+      Met-loss: `skip_placements` takes `(UNIMOD:765, N-term, M)` for its group, which is kept apart. The
+      group key and the count's cache carry the flag, so count = build.
+    - **Deletions.** A deletion keeping the Met gets no Met-loss where its clipped sequence is a deletion of
+      the twin.
+    - **What is kept.** The excised form is kept, as the tables cannot give one peptide row two spellings'
+      provenance. A Met-loss whose clipped span is too short to be made is kept, as its only route.
+    - **Refused.** A fixed Met-loss with excision on is refused with the settings ("turn excision off … or
+      make it variable"): every protein N-terminal span would come twice and none with its Met.
+    - **Not changed:** UNIMOD:766 duplicates `[Acetyl]-PEPTIDEK` the same way where an acetyl rule exists.
+      For the PI.
+
+**Recorded, not changed**
+- Science F6 (cost): the reviewer measured masses +4–8 % against `9eacac0` at steady load, and the ladder
+  within noise. Decision 75's +17 % / +11 % was a direction, not a measurement. The masses' extra time is
+  `refuse_impossible_composition`'s per-row checks (ablation C).
+- Boundaries I1–I4 stand, as recorded:
+  - single-member groups and ranges are not counted;
+  - an interior residue loss is accepted;
+  - a cross-link with different modifications on its ends drops one;
+  - `Formula:` on a cross-link's second end.
+- The revision is decided from the rules, not the proteins, so a FASTA with no site for a rule can be
+  revised though its tables are unchanged (`15N_822`).
+
+**Still for the PI**, added:
+- Decision 78: a labelled space gets a new key because its metadata now says it is experimental, which
+  rebuilds the commonest SILAC space once. Keep the strict bytes rule, or leave the experimental record
+  out of what decides reuse?
+- Decision 80: hydrogen that a modification replaces under `<2H>` (net convention, and the replaced H
+  exchangeable).
+- Decision 82: UNIMOD:923's heavy atoms, the GG's or the lysine's?
+- Decision 83: number ions of a residue-loss form from the written sequence (b2 first) or from the
+  molecule (b1)?
+- Decision 87: UNIMOD:766 beside an acetylated excised twin.
+- Dipeptides: a variable N-terminal loss takes the place of a fixed C-terminal one (as a variable
+  modification at a terminus replaces a fixed one on a residue it guards).
+
+### §2 after the sixth Claude review (2026-12-26)
+
+Two Claude reviewers (boundaries; science and execution; `/var/tmp/ladder-review/claude/s2f-*.md`)
+reviewed `2c9e0df`. They found:
+- **two regressions:**
+  - decision 83's dead bonds made `predict_onto` raise for a whole library on any residue-loss form, and the
+    Koina assembler kept phantom rows;
+  - decision 79 priced UNIMOD:822's amide nitrogen light under ¹⁵N, but that nitrogen is the glycine's;
+- **neighbours of fixes:**
+  - a residue loss declared fixed on a residue (`<[UNIMOD:765]@M>`) removed nothing;
+  - a loss written on an interior residue left duplicate ions;
+  - a Met-loss form duplicated the deletion of its Met;
+  - decision 87 dropped a Met-loss where a fixed N-terminal modification makes another molecule;
+  - on a dipeptide, a variable N-terminal loss displacing a fixed C-terminal one built the kept residue
+    without its modifications;
+- **two readings of a label:** a light-only `--label` revised and marked a space, and UNIMOD:923 was a label
+  to the search space but chemistry to the masses;
+- **info:** forms whose molecule is shorter than `min_length`, a refusal naming the wrong terminus, six
+  surviving mutants, and the cost.
+
+The session lead decided each fix (decisions 88–99, for the PI to confirm). Each has a test in
+`tests/test_search_space_deletions_ninth_review.py`. Of its 64 tests, 50 fail on `2c9e0df` (counted by
+machine, on an archive of `2c9e0df` with the new file and an oracle copy of `dead_bonds`, which `2c9e0df`
+lacks). The 14 that pass there are marked `pin`:
+- the seven `dead_bonds` table rows (a new function, checked against its oracle);
+- D2's channel count (right at `2c9e0df`, wrong under the mutant);
+- an explicit modification overriding a fixed loss;
+- a target Met-loss not yielding to a decoy's route;
+- one seed of the random builds;
+- 822 under ²H, ¹³C and ¹⁸O (the ¹⁸O row kills C1).
+
+Earlier files that pinned what this round changes:
+- `tests/test_search_space_deletions_eighth_review.py`:
+  - its key test for residue-loss spaces now expects revision 3 and a new key; a space with no residue
+    loss keeps its key (`UNCHANGED_NO_LOSS`);
+  - `MODE_REVISIONS["residue_chemistry"]` is 3, and `313` under ¹³C is revised;
+  - the 822 rows: ¹⁵N leaves the equality with `[Amidated]` and is 806.352228;
+  - the Met-loss without a twin: `[765]-MPEPTK` is absent at `min_length` 6 (its molecule, PEPTK, is too
+    short; decision 96) and present at 5.
+- `tests/test_search_space_deletions_seventh_review.py`: `UNIMOD:313@Protein C-term` alone is revised again
+  (decision 99).
+
+**Checks.**
+- **Mutation.** 34 mutants, at least one per fix, among them the reviewer's C1, D2, T2, S8 and S10. 33 are
+  killed by the new file. S12 (a heavy atom removed by name ignored in the revision) is equivalent on
+  UNIMOD: the only modification removing a heavy atom by name is UNIMOD:1419, whose composition already
+  removes an N. Four mutants first survived and got tests: the displaced conflict's inverse (it made
+  `MK-[313]` twice), the reported-m/z NaN (the run's `max` hid it), deletions' `min_length`, and a decoy's
+  route taking a target's Met-loss.
+- **Fails-before**, above.
+- **Bit identity** against `2c9e0df` and **cost** against `400f44c`: below.
+
+**Decisions**
+
+88. **Prediction looks ions up by bond, NaN at dead bonds** (boundaries F1, science F6).
+    - **The fix.** `Ladders` and `_loss_mz` read a dense ladder (`fragment_ladder_arrays_batch(dense=True)`,
+      every grid row, NaN where there is no ion), so a residue-loss form no longer raises "a ladder is
+      missing intact ions". `fragment_table` drops a predicted row on a dead bond and counts it
+      (`PredictionReport.fragments_on_dead_bonds`). `reported_mz_error_ppm` compares only live ions.
+    - **Koina.** `assemble_library` drops such a row too, and counts it (`AssemblyStats.n_dead_bond_fragments`),
+      rather than keeping it as a partial-ID row.
+    - **Nothing aborts.** A residue-loss precursor never stops `predict_onto` or the `.dlib` export. Tested
+      through `predict_onto` with a predictor of every b and y, and through the `.dlib` writer and reader.
+    - **`PREDICTION_LAYOUT` is 3**, so a prediction made before is not reused.
+89. **A fixed residue loss on a residue removes it** (boundaries F2).
+    - `removed_residues` counts a fixed declaration at a residue location (`<[UNIMOD:765]@M>`,
+      `<[UNIMOD:313]@K>`) on every residue it lands on, as one written there.
+    - **So it is priced or refused as the per-site form is**, at every entry point, families included:
+      `<[765]@M>MM`, `<[765]@M><[35]@M>MPEPTIDEK` and `<[313]@K><[1]@K>PEPTIDEK` are refused. Its ladder
+      has no phantom ions and equals the written form's.
+    - **An explicit modification there overrides the fixed one**, as on any residue (pin).
+90. **One molecule, built once, by its physical identity** (boundaries F3; science F3 and F6). This revises
+    decision 87.
+    - **The rule.** A Met-loss form (`[UNIMOD:765]-M…`) is the molecule its sequence less the methionine is.
+      Where other routes of the build make every one of a group's Met-loss molecules (spans, excision's
+      included, and deletions: of the Met itself, or of anything), with the same label state, the
+      Met-loss spelling is not placed. This holds in the count and the build alike, and the plain spelling
+      stands.
+    - **Compared exactly.** Routes are compared by the canonical keys of the molecules they make, not by
+      their contexts. So under a fixed Acetyl@Protein N-term or TMT@N-term, `[765]-MPEPTIDEK` is another
+      molecule than `[Acetyl]-PEPTIDEK` and is built (science F3). A C-terminal context that differs is
+      handled the same way.
+    - **A target yields only to a target's route**, so no Met-loss becomes a decoy's alone.
+    - **Fixed Met-loss with deletions.** A fixed Met-loss is never skipped. Its deletions are compared with
+      the targets as the molecules they are, so the deletion `PEPTIDEK` beside `[765]-MPEPTIDEK` is counted
+      among `deletions_equal_to_target`.
+    - **Tests.** Count = build, and random builds hold no molecule twice: three seeds × four builds of
+      residue-loss, acetyl, TMT and deletion rules.
+    - **Left.**
+      - **A fixed Met-loss target beside a target span of its rest** (`[765]-MR` and `R` at `min_length` 1)
+        is one molecule built twice: a fixed rule's forms are never skipped.
+      - **One compound dipeptide case under-generates.** With a fixed C-terminal loss, a variable non-loss
+        C-terminal modification, a variable modification on the C residue and a variable N-terminal loss,
+        `[765]-MK[Acetyl][259]` is not built; its amidated form is. Count = build.
+
+      Both are recorded, not fixed.
+91. **Labels** (boundaries F4).
+    - **A light-only `--label`** (`X=light`, no isotope) labels nothing. It no longer gets the `labels`
+      revision or an experimental record.
+    - **UNIMOD:923** (`Label:13C(4)15N(2)+GG`) has one reading everywhere, decided by its UNIMOD
+      classification, "Isotopic label". So it is a label: four carbons and two nitrogens of its lysine are
+      heavy. `_HEAVY_CHEMISTRY` is gone.
+      - Masses, ladders and channels warn on it.
+      - `K[188][923]` is refused, as two labels on one lysine.
+      - `AK[923][Formula:C-3]GGK` is 542.327594; it was 543.330949.
+    - **For the PI.** Read by classification, 853, 885, 2122 and 2123 would move the other way, to
+      chemistry. They are left as they are.
+92. **UNIMOD:822 keeps its glycine's nitrogen** (science F1, a regression of decision 79).
+    - `_chain_taken` takes the glycine less the atoms the loss leaves on the chain (`_LOSS_KEEPS`: 822
+      keeps its N, as `-NH-CH2-CO-OH` becomes `-NH2`).
+    - **Masses:**
+      - `<15N>PEPTIDEG-[822]` is 806.352228; it was 805.355193.
+      - `<13C><15N>` is 840.466292.
+      - `<2H>` (851.708616), `<13C>` (832.490013) and `<18O>` (826.435378) are unchanged.
+    - **Ions.** Its y ions carry the heavy nitrogen.
+93. **A displaced fixed C-terminal loss leaves its residue's modifications** (science F2).
+    - **The case.** On a dipeptide, a variable N-terminal loss displaces a fixed C-terminal one. The kept
+      residue keeps its fixed modification and its variable candidates.
+    - **How.** The N→C loss rule is planned first. The C-terminal conflict is not counted, and its inverse
+      (the C loss stands unless the N-terminus holds a loss) is.
+    - **Masses:**
+      - `[765]-MR[267]` is 184.119945 under a fixed `1287@C-term` and `R[267]`;
+      - `[765]-MK[259]` is 154.119727;
+      - `[765]-MK[Acetyl][259]` is 196.130291.
+
+      At `2c9e0df` these were built light, and the acetyl form not at all. Every form appears once.
+94. **The surviving mutants have tests** (science F4).
+    - C1: `<18O>PEPTIDEG-[822]`.
+    - D2: no loss channel at a dead bond; `fragment_channels` gives 28 for `[765]-MPEPTIDEK`, as for its
+      twin.
+    - T2: the 923 mass.
+    - S8 and S10: the revision of 765 with excision, and of `1287@C-term` at `min_length` 2.
+    - S12: equivalent (above).
+95. **Dead bonds cover every removed residue** (science F5).
+    - **The rule.** `dead_bonds(length, removed)`: bond j gives a fragment only if residue j remains and a
+      residue after it does.
+    - **Interior losses are covered**, so `PEPM[765]TIDEK` no longer gives b3 and b4 at one m/z. No ladder
+      has a duplicate ion.
+    - **Loss channels too.** A neutral loss is not placed at a dead bond.
+96. **A built molecule meets `min_length`** (boundaries I2).
+    - **The rule.** A residue loss is placed only where at least `min_remaining` residues are left
+      (`enumerate_modforms` / `count_modforms(min_remaining=)`).
+    - **Settings.** The search space passes `min_length` for spans. For deletions it passes
+      `min(min_length, min_parent_length − 1)`, a deletion's own floor.
+    - **Examples.** `[765]-MAK-[313]` (A) and `[765]-MK` (K) are not built at `min_length` 2. Count = build.
+    - **For the PI:** `min_length` now bounds the molecule, not the written span.
+97. **Cost.** `_modref_take` caches each modref's take with whether it makes atoms heavy and whether it is a
+    residue loss, so the per-row label test and the dead-bond test read the cache. Measured against
+    `400f44c` below.
+98. **The fixed Met-loss refusal names its rule's sites** (boundaries I3): "is a fixed Met-loss on N-term,
+    which UNIMOD places only at a protein's N-terminal methionine; …".
+99. **Every residue-loss space is revised** (`MODE_REVISIONS["residue_chemistry"] = 3`).
+    - **Why every one.** Decisions 90, 92, 93 and 96 change which residue-loss forms are built or what they
+      weigh, and which spaces they touch depends on the proteins.
+    - **What it covers.** The revision is decided from the rules, so any residue-loss rule takes it. This
+      covers every earlier residue-loss clause.
+    - **The cost.** Some spaces get a new key with the same tables, the safe direction of boundaries I1.
+      A space with no residue loss keeps its key.
+
+**Bit identity against `2c9e0df`.** The reviewers' oracles, run at both trees:
+- **`o3_bitident.py`.** It covers masses, the four compositions, envelopes, the three ladders, both channel
+  kinds, keys, ids and families.
+  - **The search-space population** (20,000 forms of the human space): identical in every output.
+  - **The chemical population** (5,958 accepted forms at both trees, the same set): keys, ids, families,
+    compositions and heavy counts are identical.
+  - **What changes:** the masses of 28 forms, all UNIMOD:822 under ¹⁵N, each +0.997035 (decision 92). Their
+    labelled and natural compositions, ladders (27 forms carry a changed ion), envelopes and channels follow.
+- **`p6_named.py`:** only `<15N>` and `<13C><15N>PEPTIDEG-[822]` change, to 806.352228 and 840.466292.
+- **`e2_enum.py`** (seeds 1–3, 3,000 cases each): count = build and the oracle's sets agree in every case.
+  The 24 refusals are two fixed N-terminal modifications, refused at both trees.
+- **`t1_twin.py`** (seeds 1–3, 40 cases each): count = build everywhere. The builds hold no molecule twice;
+  `2c9e0df` held 3, 3 and 5.
+- **What else changes by design:**
+  - residue-loss spaces: decisions 90, 93 and 96, and the new key of decision 99;
+  - the keys of light-only-label spaces;
+  - UNIMOD:923's atoms and warnings;
+  - prediction layout 3.
+
+**Cost against `400f44c`** (decision 97; the reviewer's `x4_time.py`; 215,513 human forms for masses,
+30,000 for ladders; one pinned core; best of 5, or 3 for the slow pair; seven alternating rounds, on a
+machine other sessions were loading, so single rounds are noisy):
+
+| µs per row | head, median | `400f44c`, median | ratio per round: median (range) |
+|---|---|---|---|
+| masses | 13.02 | 12.60 | 1.07 (0.93–1.16) |
+| natural-abundance compositions | 13.40 | 14.00 | 1.05 (0.87–1.20) |
+| ladder, b/y 1+ | 26.14 | 27.21 | 0.98 (0.83–1.14) |
+| ladder, 3+ with H2O and NH3 | 94.97 | 95.72 | 0.95 (0.89–1.24) |
+
+The ladders are back within noise of `400f44c`; the reviewer measured +9–21 % (intact) at `2c9e0df`. The
+masses are +3 % by the medians and +7 % by the median round's ratio, inside the rounds' spread (−7 to
++16 %). The reviewer found them flat. A difference this small is not resolved on this machine.
+
+**Still for the PI**, added:
+- Decision 90: a fixed Met-loss target beside a target span of its rest is built twice. One compound
+  dipeptide case under-generates.
+- Decision 91: UNIMOD:923 read as a label by its classification. Move 853, 885, 2122 and 2123 to chemistry
+  by the same rule?
+- Decision 96: `min_length` bounds the molecule, not the written span.
+
+### §2 after the tenth Claude review (2026-12-27)
+
+Two Claude reviewers (boundaries; science and execution; `/var/tmp/ladder-review/claude/s2g-*.md`)
+reviewed the ninth fix round at `924c1db`. They found:
+- **decision 90's skip was too narrow and too coarse.** It joined only UNIMOD:765 to the molecule it makes, so
+  `[766]-M…` stood beside `[Acetyl]-…` (32,829 human protein-N-terminal spans), and 1287, 313 and 822 forms
+  beside the shorter span, the deletion of their residue, or `[Amidated]`. Skipping a whole Met-loss group
+  also lost the protein that made it (8 molecules of 3,000 human proteins), kept duplicates where only part
+  of a group was made elsewhere, and turned a target Met-loss into a deletion with no span. Its fixed form
+  stood beside another protein's span of its rest (232 human forms);
+- **a fixed residue loss that `min_length` forbids left the residue on** (`MK`, `MSK`, `GGK`, `MAGK`), and
+  `[765]-MK[Acetyl][259]` was not built beside a variable Amidated;
+- **the deletion floor** let a Met-loss deletion molecule fall below a deletion's own floor;
+- **neutral losses** were licensed by a residue a residue loss had removed (`PEPTIDEK-[313]`: 58 ions with
+  NH3 and H2O against PEPTIDE's 46);
+- **decoys** whose molecule was a target's (15 human pairs, excision off);
+- **smaller:** Koina's assembly statistics reported no dead-bond fragments, a light entry beside a label kept
+  an old key, `min_remaining` took NaN, and an old prediction's refusal did not name its layout;
+- **for the PI:** UNIMOD:923 read as a label (decision 91) refused `PEPK[259][923]R`.
+
+The PI made this the last fix round of §2: what a default or common build can produce is fixed; what is
+left under the experimental label warning is listed below. The session lead decided each fix (decisions
+100–112, for the PI to confirm). Each has a test in `tests/test_search_space_deletions_tenth_review.py`.
+
+**How `min_length` bounds a space** (stated once; decisions 96, 103 and 106): every molecule the space
+holds, written without its residue losses, has at least `min_length` residues, or, for a deletion, at
+least `max(min_length, min_parent_length) − 1`. A fixed residue loss that would leave fewer makes no form
+of that span or deletion; a variable modification offered at its slot may stand in for it.
+
+**Decisions**
+
+100. **One molecule, one peptide row, with every route's edges** (science F1–F3 and (a), boundaries F2 and
+     F6). This replaces decision 90's skip.
+     - **The rule.** Every form is filed under the canonical key of the molecule it is: a residue loss is
+       written as its residue's absence and what it leaves (765: nothing; 766: an N-terminal Acetyl; 313 and
+       1287: nothing; 822: a C-terminal Amidated, but see decision 104). Spans, excised spans and deletions,
+       of targets and decoys, all file there, in the count's groups and the build alike.
+     - **One row.** A molecule has one peptidoform row. Its spelling is its best route's: a target span's,
+       then a target deletion's, then a decoy span's, then a decoy deletion's; then the fewest residues
+       removed; then the canonical key. Only the spelling's modification rows are kept.
+     - **Every route's edge.** Every span and deletion that makes the molecule keeps its edge, so no protein
+       loses a peptide another route spells first (decision 101 records how).
+     - **Deletions and decoys** are compared with the targets as molecules: a deletion that is a target's
+       molecule is dropped and counted (`deletions_equal_to_target`); I/L twins are judged on the molecules'
+       sequences; a peptide-level decoy whose molecule is a target's, or one another set made, is not made.
+     - **Measured.** The reviewers' probes find no molecule twice (`t3_dupe.py`: 0 of 150 cases, 65 at
+       `924c1db`; `molfuzz`-style random builds in the new test, which held them at `924c1db`), no decoy
+       equal to a target on the whole human proteome (`humdec.py`, excision off: none; 16 decoy/target
+       pairs at `2c9e0df`), and every protein's claim kept (`g7_attrib.py` on 3,000 human proteins: the 8
+       molecules `924c1db` gave one protein have both again; nothing else changes).
+101. **An edge says which residue loss leaves its span's peptide** (with decision 100).
+     `SPAN_PEPTIDE_EDGE` and `PEPTIDE_DELETION_TABLE` gain nullable `n_loss` / `c_loss`: the span (or the
+     parent less the run), less the residue each removes, is the peptide (`[UNIMOD:765]` on `MPEPTIDEK` →
+     `PEPTIDEK`). `Library` checks it, as it checks a plain edge's sequence. Null on every edge of a space
+     with no residue loss; with them dropped, main's tables are byte-identical. A route spelled through a
+     loss the row's spelling cannot express (`[765]-MX` beside `XK-[313]`) is not recorded and is counted
+     (`routes_unrecorded`); none occurs on 3,000 human proteins under 765 + 313, or under 765, 766,
+     Protein-N-term Acetyl, 1287, 822 and Amidated, with or without excision.
+102. **The planned count is an upper bound.** `count_search_space` and the budget count forms as written;
+     merging can only reduce them. The build's exact count is `peptidoforms_enumerated`. An exact count
+     needs every form's molecule key, which is the build. Tested: planned equals the build's planned and
+     is at least its enumerated count, in random builds of every loss.
+103. **A fixed residue loss that `min_length` forbids makes no form** (boundaries F1; science (b)).
+     - **How.** Its slot is *required*: each form fills it with a variable modification offered there, or
+       the span has none. The count is an inclusion–exclusion over the required groups.
+     - **Both termini.** Where a loss at each end would leave too little, the plan splits in two: no
+       N-terminal loss; or an N-terminal loss and no C-terminal one, a fixed C-terminal loss becoming
+       required where the span has more than two residues (on a dipeptide it is displaced, decision 93).
+       This replaces rule A, "N excludes C" and the displacement's counting (`_Conflict.counted` is gone).
+     - **Examples.** Fixed 765: no `MK` at `min_length` 2, no `MSK` at 3. Fixed 313: no `GGK` at 3; `MAGK`
+       gives only `MAGK-[313]` at 3 and nothing at 4. `[765]-MK[Acetyl][259]` is built beside a variable
+       Amidated (196.130291).
+104. **UNIMOD:822 and Amidated are one molecule where they weigh the same** (with decisions 92 and 100). Its
+     amide keeps the glycine's nitrogen and hydrogen; whether a label makes them heavy is measured for each
+     label set (`_amide_differs`): under ¹⁵N they differ by 0.997035 and both are built; under ¹³C, ²H or
+     ¹⁸O they are one row. 766 equals its Acetyl spelling under every label set.
+105. **UNIMOD:923 is chemistry again** (science F6, for the PI; this reverses decision 91). It adds heavy
+     GlyGly to a lysine as it is, its classification notwithstanding, so it changes no atom of the chain:
+     `PEPK[259][923]R` = 753.419376, `PEPK[188][923]R` = 751.425306, `PEPK[923]R` = 745.405177, with no
+     experimental warning and no experimental record. 853, 885, 2122 and 2123 stay labels.
+106. **The deletion floor is `max(min_length, min_parent_length) − 1`** (boundaries F3): a deletion's
+     residue loss leaves at least that. At (7, 6) the shortest deletion molecule is 6 residues, a Met-loss
+     on a 7-residue deletion is built, and none is 5.
+107. **Neutral losses see the molecule's residues** (science F4). A residue a residue loss removes licenses
+     no loss: its residue and modification triggers are cleared (`_LinearInputs.removed`). `d2_losses.py`:
+     0 of 214 forms differ from their molecule written plainly (124 with losses at `924c1db`).
+108. **Koina's statistics count dead-bond fragments** (boundaries F4): `AssemblyStats.n_dead_bond_fragments`
+     is the report's `fragments_on_dead_bonds`.
+109. **Revisions.** `MODE_REVISIONS["residue_chemistry"]` is 4 (decisions 100, 103, 104 and 106 change which
+     forms are built); `["labels"]` is 2 (boundaries F5: a light entry beside a label left the experimental
+     record, so such a space is rebuilt; and decision 105).
+110. **`min_remaining` is an integer ≥ 1** (boundaries F7): a bool, a float (NaN included) or a string is
+     refused; NumPy integers are accepted.
+111. **A prediction records its layout** (boundaries I2): `x.massspec.prediction.layout`. A library whose
+     fragments describe other molecules than the query, predicted at another layout or with none recorded,
+     says so and asks for a new prediction.
+112. **A regression the fixer's own adversarial pass found.** `g7_attrib.py` on 3,000 human proteins built
+     a library that refused itself: an edge's loss was looked up by its row's index after rows out of m/z
+     range were dropped, so `MARGKAK`'s edge to `ARGKAK` said no loss. The loss is now looked up by the
+     form; tested with and without dropped rows.
+
+**Tests.** `tests/test_search_space_deletions_tenth_review.py` holds 47 tests; 37 fail on
+`924c1db` (counted by machine on an archive of it with the new file). The 10 that pass there are marked
+`pin`: a decoy Met-loss not a target's molecule, a fixed Met-loss target beside its Met's deletion, 822
+beside Amidated under ¹⁵N (two tests), two seeds of the random builds, a modification on the Met-loss rest
+(mutant V4), a neutral loss an R licenses, and two TMT ladders (mutant W1). The two of decision 112 fail on
+`924c1db` only because its tables lack the columns, so 35 fail there for the defect they test. Earlier files that pinned what this round changes:
+- `tests/test_search_space_deletions_ninth_review.py`: its random molecule-twice test now normalises every
+  residue loss (it fails on `924c1db`, seed 0); the Met-loss beside its Met's deletion, the deletion's
+  minimum, and the target not yielding to a decoy now expect one row per molecule; UNIMOD:923 is chemistry
+  (`AK[923][Formula:C-3]GGK` 543.330949) and the revision is 4.
+- `tests/test_search_space_deletions_eighth_review.py`: revision 4 and labels 2; enumerated may be fewer
+  than planned.
+- `tests/test_search_space_deletions.py`: the new edge columns are null without deletions and main's
+  digests hold with them dropped; a labelled space has labels revision 2.
+
+**Checks.**
+- **Mutation.** 21 mutants of the new lines, all killed: one or more per decision
+  (the molecule's 766 and 822 leaves and its index shift, the route ranking, the deletion floor (and the
+  reviewer's L3), the decoy's molecule check, I/L collisions by molecule, required slots, the
+  inclusion–exclusion's sign, the split's required C slot and its threshold, 923, `min_remaining`'s bool
+  check, both neutral-loss trigger masks, Koina's count, the layout record, the labels revision, the edge
+  validator's residue check), with the reviewer's V4, L3 and W1 (applied as they wrote W1). V2's mechanism,
+  the all-or-nothing skip, is gone; the form it dropped is asserted present. Decision 112's pre-fix code
+  fails its test.
+- **The reviewers' probes, rerun at this head.** None shows a defect of the kinds reported.
+  - Boundaries: `fixedshort.py` and `displace.py` (no form a fixed loss forbids), `metdel.py` (the target
+    Met-loss is a target with a span edge, variable and fixed), `ilgone.py` (`[765]-MSEPTLDEK` built for
+    A), `delmin.py` (floors as decision 106), `koinalib.py` (`n_dead_bond_fragments` 2 = the report),
+    `minrem.py`, `lightkey.py` (labels 2), `humdec.py` on the whole human proteome without excision (no
+    molecule twice among 2,525,549 peptides; 191 s, 7.8 GB).
+  - Science: `t3_dupe.py` (0 of 150), `t4_testpool.py` (none), `t1_twin.py` (no molecule twice; "count !=
+    build" in 23 of 34 cases is decision 102), `d2_losses.py` (0 of 214), `g1_822.py`, `g3_923.py`,
+    `g4_compound.py`, `g2_spell.py` (one row per molecule for 765 + Amidated and 766 + Acetyl), `g5_edges.py`
+    and `g7_attrib.py` (decision 100's claims; `g7` found decision 112). `e3_enum.py` (3 × 3,000 cases)
+    differs from its oracle in 2 cases, both a lone `R` under a fixed 1287: the oracle expects `R`, and
+    decision 103 builds nothing, as boundaries F1 asked.
+- **Bit identity against `924c1db`** (`o3_bitident.py`, `p9_rowdiff.py`). On the 20,000-form search-space sample and the 5,958-form chemistry
+  sample, every output (masses, the four compositions, heavy counts, the three ladders with H2O, NH3 and
+  H3PO4, both channel kinds, keys, ids and families, and per form) is byte-identical; the accepted
+  chemistry set is the same. Neither sample holds a form whose removed residue licensed a neutral loss or a
+  923 beside a SILAC lysine. What changes by design: every search space's `span_peptide` gains two
+  columns (null without a residue loss), `peptide_deletions` likewise, residue-loss spaces' rows
+  (decisions 100, 103, 104, 106), the ladders of forms like `PEPTIDEK-[313]` with losses, 923 beside a
+  label modification, and the keys of decision 109.
+- **Cost against `924c1db`** (the reviewer's `x6_build.py`: variable 765, 766, Protein-N-term Acetyl and
+  Oxidation; four pinned cores; alternating rounds on a machine other sessions were loading):
+
+  | build | head (s) | `924c1db` (s) | ratio per round | peak RSS |
+  |---|---|---|---|---|
+  | 3,000 human proteins, 3 rounds | 112.7, 100.7, 93.8 | 103.5, 83.2, 92.7 | 1.09, 1.21, 1.01 | 3.54 against 3.70 GB |
+  | 300 proteins with deletions, 2 rounds | 145.8, 141.4 | 149.0, 140.6 | 0.98, 1.01 | 5.76 against 5.86–5.93 GB |
+
+  The 3,000-protein build is about 9 % slower by the median round, inside the rounds' spread; a profile
+  puts the new work in every form's molecule key (made once per decoy since this round's own check: it
+  had been made three times, 21 s of 174 under the profiler). It holds 487,538 target peptidoforms
+  against 493,458, the 766 forms that are their Acetyl spelling now one row each. The deletion build is
+  unchanged.
+
+#### Known limits under the experimental warning (§2)
+
+Under labels, nothing a test could show wrong is left: 766, 313, 1287 and 765 weigh as their plain
+spellings under ¹³C, ¹⁵N, ²H, ¹⁸O and their combinations, and 822 beside Amidated is decided by mass for
+each label set (decision 104). What is left is outside the labels:
+- **A route through another loss than its row's spelling is not recorded** (decision 101). Example:
+  `[UNIMOD:765]-MX…` from one protein's N-terminus and `X…K-[UNIMOD:313]` from another's C-terminus are
+  the one molecule `X…`; the row is spelled through one loss, and the other route's edge cannot say which
+  residue leaves which, so that protein's claim is dropped and counted in `routes_unrecorded`. Reach:
+  none on 3,000 human proteins under 765 + 313, or 765, 766, Acetyl, 1287, 822 and Amidated, with and
+  without excision.
+- **The planned count is an upper bound** (decision 102). Example: 765 + 313 on 3,000 human proteins with
+  excision plans 344,642 forms and builds 339,761. A budget refuses at the planned count, so a space just
+  over its budget by forms that would merge is refused.
+
+**Still for the PI**, added:
+- Decision 102: the planned count, and the budget, are an upper bound; the build's count is exact.
+- Decision 105: UNIMOD:923 is chemistry again (decision 91 reversed).
+- Decision 104: 822 beside Amidated is one row or two by mass, per label set.
 
 ## 3. The E scorer
 
