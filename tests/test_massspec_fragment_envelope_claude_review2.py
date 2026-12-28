@@ -604,9 +604,10 @@ def test_f5_the_reach_cache_holds_the_queries_asked():
     p.fragment_reach_at(at)
     store = p.__dict__["_per_query_caches"]["reach"]
     # One value an ion's block of isotopes since the third Claude review of
-    # §1.3 (E2): the asked channels' ions.
-    assert store.used * 3 == at.size and store.values.nbytes <= 1024 * 2 * 2
-    assert store.values.nbytes < p.fragments.n * 2 * 2
+    # §1.3 (E2): the asked channels' ions. Three int16 columns an ion since
+    # Codex's review of §1.3 (M3: the reaches and whether either has a hole).
+    assert store.used * 3 == at.size and store.values.nbytes <= 1024 * 3 * 2
+    assert store.values.nbytes < p.fragments.n * 3 * 2
 
 
 # ── PI, 2026-12-26: and by an abundance floor ───────────────────────────
