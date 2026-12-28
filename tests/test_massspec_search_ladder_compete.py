@@ -15,7 +15,7 @@ from constellation.core.chem.elements import PROTON_MASS
 from constellation.massspec.search.ladder import compete as C
 from constellation.massspec.library.families import family_population, stamp_families
 from constellation.massspec.search.ladder.parameters import ParameterSet
-from constellation.massspec.search.ladder.schemas import LADDER_CANDIDATE_TABLE, LADDER_PARTIAL_TABLE
+from constellation.massspec.search.ladder.schemas import LADDER_CANDIDATE_TABLE, LADDER_ION_TABLE, LADDER_PARTIAL_TABLE
 
 # Hand-built family tables are stamped with a made-up population, as
 # ``peptide_families`` stamps what it makes (§2, H6 and H8): an edited, sliced
@@ -1086,7 +1086,14 @@ def test_pass_role_acquisition_and_feature_set_are_checked_as_the_scorer_checks_
         C.LadderCompetitor(context=ctx, families=families)
     old = dataclasses.replace(ps, meta={**thaw_json(ps.meta), "fit": "production",
                                         "feature_set": {**FEATURE_SET, "version": FEATURE_SET["version"] - 1}})  # fmt: skip
-    ctx = LadderContext(parameters=old, configuration=old.objective, mu_run=0.0)
+    # Since the merge of PR B, the context itself refuses them (evidence.py,
+    # ``LadderContext.__post_init__``), before either reducer is made; the
+    # reducers' own check (``_check_reducer``) is the backstop for a context
+    # whose parameters were swapped after it was made.
+    with pytest.raises(ValueError, match="older version"):
+        LadderContext(parameters=old, configuration=old.objective, mu_run=0.0)
+    ctx = LadderContext(parameters=ps, configuration=ps.objective, mu_run=0.0)
+    object.__setattr__(ctx, "parameters", old)
     with pytest.raises(ValueError, match="older version"):
         C.LadderCompetitor(context=ctx, families=index)
     with pytest.raises(ValueError, match="older version"):
@@ -1118,7 +1125,8 @@ def test_competition_keys_cover_the_outputs_versions_and_ignore_chunking(run):
     assert _key(a.candidates) == _key(b.candidates) and _first_key(a) == _first_key(b)
     assert _first_key(a) == _first_key(c) and _key(a.candidates) != _key(c.candidates)
     rec = json.loads(a.candidates.schema.metadata[b"x.massspec.ladder.competition"])
-    assert rec["competition"]["outputs"] == {"candidates": "4", "leader_ions": "4"}
+    assert rec["competition"]["outputs"] == {"candidates": LADDER_CANDIDATE_TABLE.metadata[b"schema_version"].decode(),
+                                             "leader_ions": LADDER_ION_TABLE.metadata[b"schema_version"].decode()}
     assert "max_queries" not in rec["competition"]
 
 

@@ -251,7 +251,7 @@ def test_scores_of_two_regimes_are_never_under_one_engine(two_folds):
     key = held.column("parameters")[0].as_py()
     from constellation.massspec.search.ladder import ladder_engine
 
-    assert a == {ladder_engine(key, 0, 3)} and b == {ladder_engine(key, ALL_FOLDS, 3)}
+    assert a == {ladder_engine(key, 0, 5)} and b == {ladder_engine(key, ALL_FOLDS, 5)}
     assert "held-out" in next(iter(a)) and "pooled" in next(iter(b))
 
 
@@ -290,7 +290,7 @@ def test_ion_rows_carry_their_regime(run):
     from constellation.massspec.sweep.engine import sweep
 
     bundle, _, pmz = run
-    assert LADDER_ION_TABLE.metadata[b"schema_version"] == b"4"
+    assert LADDER_ION_TABLE.metadata[b"schema_version"] == b"5"
     assert not LADDER_ION_TABLE.field("fold").nullable and not LADDER_ION_TABLE.field("feature_version").nullable
     ps = _ps(_random_params(np.random.default_rng(414)))
     res = score_ladder(bundle, _targets(pmz), ps, layout="scan_major", mu_run=0.0, per_ion=True)

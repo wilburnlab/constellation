@@ -101,12 +101,19 @@ LADDER_EVIDENCE_TABLE: pa.Schema = pa.schema(
         # second re-review of PR A, A: rows of feature sets 1 and 2 under one
         # parameters key were reduced as one).
         pa.field("feature_version", pa.int16(), nullable=False),
+        # The experimental paths the row's sweep took (a labelled plan, §1.3;
+        # ``sweep.queries.EXPERIMENTAL_KEY``), as their JSON list; null where
+        # it took none. Row by row, so the mark survives what schema metadata
+        # does not: ``pa.concat_tables`` and an in-memory dataset keep only
+        # their first table's (the Claude review of PR A after the §1.3
+        # merge, F3, D51).
+        pa.field("experimental", pa.string(), nullable=True),
     ],
     # v2 (Codex's review of PR A): ``purity_complete``, ``parameters``, and
     # ``mu_run`` the offset applied (0, not null, under "none"). v3 (its
     # second re-review, A and F): ``feature_version``; the sequence, charge,
-    # population and fold never null.
-    metadata={b"schema_name": b"LadderEvidenceTable", b"schema_version": b"3"},
+    # population and fold never null. v4 (D51): ``experimental``.
+    metadata={b"schema_name": b"LadderEvidenceTable", b"schema_version": b"4"},
 )
 
 #: One row per (query, MS2 scan, ion) with a cell; for the ion-row reducer,
@@ -153,14 +160,27 @@ LADDER_ION_TABLE: pa.Schema = pa.schema(
         # Whether another ion of the pair selected the same point (each still
         # counted; the flag is of the selection, matched or not).
         pa.field("shared", pa.bool_(), nullable=False),
-        # The cell's chance count h (the pilot's, out of its 40 positions);
-        # null where the sweep gave the cell none (an empty cell under
-        # matched shadows: not a count of 0). Then how many of those
-        # positions its scan acquired and how many of those held a point:
-        # production's chance rate is exposed_hits over exposed (D26).
+        # The cell's chance count h: how many of its 40 shadow positions
+        # held a measured point, less those on the ion's own isotopes where
+        # the sweep excluded them (production; under parity none is
+        # excluded, so h is the pilot's, out of all 40: D50); null where the
+        # sweep gave the cell none (an empty cell under matched shadows: not
+        # a count of 0). Then how many positions its scan acquired, own
+        # isotopes never among them where excluded, and how many of those
+        # held a point (``shadow_exposed_hits``, which is h where the scan
+        # acquired every position): production's chance rate is
+        # (h + ½)/(exposed + 1), parity's (h + ½)/41 (D26, the Claude review
+        # of PR A after the §1.3 merge, science F5).
         pa.field("chance_count", pa.int16(), nullable=True),
         pa.field("shadow_exposed", pa.int16(), nullable=True),
         pa.field("shadow_exposed_hits", pa.int16(), nullable=True),
+        # The most positions the cell could expose, every position acquired:
+        # the 40 less those on its ion's own isotopes where the sweep excludes
+        # them (all 40 under parity); null where ``shadow_exposed`` is. What a
+        # fit judges low exposure against: under production most cells
+        # expose fewer than 40 with every position acquired (the Claude
+        # review of PR B after the PR A merge, F6 and science F3, D61).
+        pa.field("shadow_exposable", pa.int16(), nullable=True),
         # The pair's covariates: its supply bin and what g was made from, the
         # fold it was scored in (never null from v4), and the offset applied
         # (ppm).
@@ -180,8 +200,9 @@ LADDER_ION_TABLE: pa.Schema = pa.schema(
     # v2: ``mode`` (the fit is keyed by it), the pair's identity and
     # covariates (Codex's review of PR A, M5). v3: the sequence and charge,
     # and the shadows' exposure (its re-review, #1 and #4). v4 (D42):
-    # ``parameters`` and ``feature_version``; ``fold`` never null.
-    metadata={b"schema_name": b"LadderIonTable", b"schema_version": b"4"},
+    # ``parameters`` and ``feature_version``; ``fold`` never null. v5 (D61):
+    # ``shadow_exposable``.
+    metadata={b"schema_name": b"LadderIonTable", b"schema_version": b"5"},
 )
 
 #: Long form: one row per (mode, fold, parameter, index). Metadata holds the
@@ -200,7 +221,10 @@ LADDER_PARAMETER_TABLE: pa.Schema = pa.schema(
         pa.field("index", pa.int32(), nullable=False),
         pa.field("value", pa.float64(), nullable=False),
     ],
-    metadata={b"schema_name": b"LadderParameterTable", b"schema_version": b"3"},
+    # v4 (the Claude review of PR B after the PR A merge, F1, D55): a
+    # production fit's table is of a fit recording its rows' feature version;
+    # a v3 table is read only when it is not a production fit's.
+    metadata={b"schema_name": b"LadderParameterTable", b"schema_version": b"4"},
 )
 
 #: Competition (§3.5, §3.10): what each partition keeps of a spectrum's

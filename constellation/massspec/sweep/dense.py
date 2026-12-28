@@ -338,6 +338,12 @@ def dense_view(batch: QueryBatch, level: int, *, queries: np.ndarray | None = No
             f"the dense view holds one value per cell, and MS{level}'s 'all' rule gives a cell every point "
             "within tolerance: use the cell view (QueryBatch.cells), or match the level with 'nearest' or 'sum'"
         )
+    if queries is not None:
+        # Until the second Claude review of §1.3 (L-7) [1.0, 2.0] was cast to
+        # query numbers here, where the batch's own subsets refuse it.
+        given = np.asarray(queries)
+        if given.ndim != 1 or (given.size and not np.issubdtype(given.dtype, np.integer)):
+            raise ValueError("dense(queries=...) takes a one-dimensional array of the batch's query numbers")
     qs = np.asarray(batch.queries if queries is None else queries, dtype=np.int64)
     if queries is not None and qs.size:
         # Unsorted queries raised an obscure error and a repeated one came
@@ -355,7 +361,7 @@ def dense_view(batch: QueryBatch, level: int, *, queries: np.ndarray | None = No
     n_s = int(per_query.max()) if n_q and per_query.size else 0
     slot = ragged_arange(np.zeros(n_q, np.int64), per_query)
     # The channel axis.
-    counts = channels.counts()[qs] if n_q else np.zeros(0, np.int64)
+    counts = channels.counts(qs) if n_q else np.zeros(0, np.int64)
     n_c = int(counts.max()) if n_q else 0
     first = channels.offsets[qs] if n_q else np.zeros(0, np.int64)
     c_idx = first[:, None] + np.arange(n_c)[None, :]
@@ -455,7 +461,7 @@ def dense_view(batch: QueryBatch, level: int, *, queries: np.ndarray | None = No
     # shadows are judged (a match outside is kept, and acquired below).
     measured = acquired.copy() if batch.settings.shadows_for(level) is not None else None
     acquired |= matched
-    shadows = _shadows(batch, level, qs, qpos, pr, slot, n_s, n_c, matched, measured, values, row, mz,
+    shadows = _shadows(batch, level, qs, qpos, pr, slot, n_s, n_c, matched, measured, values, row, mz, c_at,
                        per_channel)  # fmt: skip
 
     def t(a: np.ndarray, dtype_: torch.dtype | None = None) -> torch.Tensor:
@@ -498,7 +504,7 @@ def dense_view(batch: QueryBatch, level: int, *, queries: np.ndarray | None = No
     )
 
 
-def _shadows(batch, level, qs, qpos, pr, slot, n_s, n_c, matched, measured, values, row, mz,
+def _shadows(batch, level, qs, qpos, pr, slot, n_s, n_c, matched, measured, values, row, mz, c_at,
              per_channel) -> dict[str, np.ndarray]:  # fmt: skip
     """``Dense.shadow_count``, ``shadow_intensity``, ``shadow_exposed`` and
     ``shadow_exposed_hits`` (none at a level without shadows): on every cell given shadows (one
@@ -521,7 +527,8 @@ def _shadows(batch, level, qs, qpos, pr, slot, n_s, n_c, matched, measured, valu
     if gq.size:
         channels = batch.plan.channels_for_level(level)
         charge = per_channel(channels.fragment_charge if level > 1 else channels.precursor_charge, 0, np.int64)
-        exposed[gq, gs, gc] = exposure(batch.scans, row[gq, gs], mz[gq, gc], charge[gq, gc], shadowed)
+        own = batch.plan.own_positions_at(level, c_at[gq, gc], shadowed)
+        exposed[gq, gs, gc] = exposure(batch.scans, row[gq, gs], mz[gq, gc], charge[gq, gc], shadowed, own=own)
     sh = batch.shadows_of(level, qs)
     if sh.n:
         order = batch.scan_order
@@ -549,7 +556,7 @@ def _transmission(plan, scans, qs: np.ndarray, row: np.ndarray, valid: np.ndarra
 
     env = plan.isolation_envelope
     n_q, n_s = row.shape
-    k = env.counts()[qs] if n_q else np.zeros(0, np.int64)
+    k = env.counts(qs) if n_q else np.zeros(0, np.int64)
     n_k = int(k.max()) if k.size else 0
     k_valid = np.arange(n_k)[None, :] < k[:, None]
     at = np.where(k_valid, env.offsets[qs][:, None] + np.arange(n_k)[None, :], 0)
@@ -600,7 +607,7 @@ def dense_chunks(batch: QueryBatch, max_cells: int, levels: Sequence[int] | None
     if qs.size == 0:
         return
     scans_at = [batch.eligible_counts(lv) for lv in levels] if levels else []
-    chans_at = [plan.channels_for_level(lv).counts()[qs] for lv in levels]
+    chans_at = [plan.channels_for_level(lv).counts(qs) for lv in levels]
     start = 0
     widest = [(0, 0)] * len(levels)
     for i in range(qs.size):

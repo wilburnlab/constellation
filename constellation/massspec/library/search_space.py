@@ -225,7 +225,13 @@ SEARCH_SPACE_LAYOUT = 2
 #: beside a label is not in the experimental record (since the ninth; until
 #: now such a space kept the key of one that recorded it, boundaries F5),
 #: and UNIMOD:923 is chemistry, not a label (science F6).
-MODE_REVISIONS: Mapping[str, int] = {"deletions": 1, "reverse_protein": 1, "residue_chemistry": 4, "labels": 2}
+#:
+#: ``labels`` 3 (2026-12-27, the merge of §2 with PR B): core refuses a
+#: depleted global label (``<12C>``) and two global labels of one element
+#: (``<13C><13C>``, ``<D><2H>``; §1.3's eighth Claude review, interim until
+#: the reweighting follow-up), so a labelled space made before is rebuilt,
+#: and refused if it was labelled so.
+MODE_REVISIONS: Mapping[str, int] = {"deletions": 1, "reverse_protein": 1, "residue_chemistry": 4, "labels": 3}
 
 #: Met-loss (UNIMOD:765): the initiator Met taken off, which
 #: initiator-Met excision also does (the fifth Claude review of §2, science F7).

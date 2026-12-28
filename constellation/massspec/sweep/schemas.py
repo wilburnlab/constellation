@@ -51,7 +51,22 @@ from constellation.core.io.schemas import register_schema
 #: hit (``exposed_hits``, never more than ``exposed``); the scan ledger's
 #: acquired ranges are on the m/z axis the sweep corrected by (its digest
 #: in the table's metadata), and nested ranges are merged.
-SWEEP_SCHEMA_VERSION: int = 12
+#: 13 (2026-12-25, the Claude review of §1.3): a shadow position on the
+#: cell's ion's own isotopes, placed by its plan (M7, and below an MS1
+#: plan's 0 where it places negative isotopes, M2) or physical within the
+#: position's tolerance (S2), is neither a hit nor exposed: ``count``,
+#: ``hits``, ``exposed`` and ``exposed_hits`` change for a lone ion's cells
+#: above about 600 Th at 1+ (and lower at higher charges); no column
+#: changed. A ladder ``feature_version`` that counts shadows moves with it.
+#: 14 (2026-12-26, the second Claude review of §1.3): an ion's own isotopes
+#: are judged at their exact positions (their mass defects, not the cluster
+#: spacing: S-rich M+4 and above, F2), below its monoisotope only as far as
+#: its labels reach (0 unlabelled, minus its heavy atoms' excess labelled,
+#: whatever offsets the plan places: F1 / L-8), and above it only as far as
+#: its atoms reach, and none below 10⁻⁶ of its apex (PI: ``OWN_ISOTOPE_FLOOR``,
+#: recorded with the shadow settings); ``count``, ``hits``, ``exposed`` and ``exposed_hits``
+#: change for those cells, no column changed.
+SWEEP_SCHEMA_VERSION: int = 14
 
 
 def _meta(name: str) -> dict[bytes, bytes]:
@@ -105,6 +120,9 @@ SWEEP_CHANNEL_TABLE: pa.Schema = pa.schema(
         pa.field("channel", pa.int32(), nullable=False),
         pa.field("mz_theoretical", pa.float64(), nullable=False),
         pa.field("precursor_charge", pa.int8(), nullable=False),
+        # The precursor's isotope; a fragment's where the plan makes fragment
+        # isotope channels (``ChannelSettings.fragment_isotopes`` above 1;
+        # ladder-evidence §1.3), null otherwise. Likewise in every table here.
         pa.field("isotope", pa.int8(), nullable=True),
         pa.field("ion_type", pa.int8(), nullable=True),
         pa.field("position", pa.int32(), nullable=True),

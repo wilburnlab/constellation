@@ -30,6 +30,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
+from collections.abc import Sequence
 from typing import Any, ClassVar
 
 import numpy as np
@@ -46,8 +47,9 @@ from constellation.massspec.search.ladder.evidence import (
     check_population,
     check_sweep,
     ladder_cells,
+    ladder_shadows,
 )
-from constellation.massspec.search.ladder.model import SHADOW_PPM, SHADOW_SHIFTS, SHADOW_SPACING, thaw_json
+from constellation.massspec.search.ladder.model import thaw_json
 from constellation.massspec.search.ladder.parameters import (
     ALL_FOLDS,
     DEFAULT_MS1_TOLERANCE,
@@ -67,6 +69,7 @@ __all__ = [
     "ladder_cells",
     "ladder_engine",
     "ladder_plan",
+    "ladder_shadows",
     "ladder_sweep_settings",
     "score_ladder",
     "ladder_precursor_scores",
@@ -77,9 +80,18 @@ __all__ = [
 #: scan acquired, and only a point of measured intensity is a shadow hit. v3
 #: (plan §3.7, D46): an MS2 scan with one MS1 bracket takes its MS1 there
 #: (``sweep.windows.with_ms1_brackets``, §1.5's fourth review), which
-#: changes a purity g. ``calibrated`` False: E ranks, it is not evidence
-#: (D39, D45).
-FEATURE_SET = {"name": "ladder-evidence", "version": 3, "calibrated": False}
+#: changes a purity g. v4 (§1.3, the fragment envelope, merged under PR A):
+#: a shadow position on the ion's own isotopes is neither a hit nor exposed
+#: (M7), its own positions those whose summed share passes
+#: ``ShadowSettings.own_floor`` (10⁻⁶), a label's at its enrichment (99 %
+#: by default) and every form to ``FORM_TAIL``; an unlabelled ion's upper
+#: shifts (k ≥ 4) can be its own, so its chance count and exposure, and E,
+#: change. v5 (the Claude review of PR A after the §1.3 merge, science F2,
+#: D50): under parity the own isotopes are counted again, every one of the
+#: 40 positions as the pilot counted it, so parity's h and E change (v4
+#: under parity had excluded them from h while its rate stayed over 40).
+#: ``calibrated`` False: E ranks, it is not evidence (D39, D45).
+FEATURE_SET = {"name": "ladder-evidence", "version": 5, "calibrated": False}
 #: The sweep's raw MS2 tolerance by default (ppm): the prototype's nearest
 #: window, wider than any scoring window so an offset can be applied after.
 DEFAULT_RAW_PPM = 30.0
@@ -153,7 +165,7 @@ def _opt(values: np.ndarray, typ: pa.DataType | None = None) -> pa.Array:
 
 
 def _evidence_rows(batch, lc: LadderCells, ctx: LadderContext, acquisition_id: int, pass_: int, role: str,
-                   parameters: str) -> pa.Table:  # fmt: skip
+                   parameters: str, experimental: str | None = None) -> pa.Table:  # fmt: skip
     scans = batch.scans
     n = lc.query.size
     hdr = np.asarray(lc.header_match)
@@ -185,6 +197,7 @@ def _evidence_rows(batch, lc: LadderCells, ctx: LadderContext, acquisition_id: i
         "mu_source": pa.array([lc.mu_source] * n, pa.string()),
         "parameters": pa.array([parameters] * n, pa.string()),
         "feature_version": pa.array(np.full(n, FEATURE_SET["version"], np.int16)),
+        "experimental": pa.array([experimental] * n, pa.string()),
     }  # fmt: skip
     return pa.table({f.name: col[f.name] for f in LADDER_EVIDENCE_TABLE}, schema=LADDER_EVIDENCE_TABLE)
 
@@ -230,6 +243,7 @@ def _ion_rows(batch, lc: LadderCells, ctx: LadderContext, acquisition_id: int, p
     chance = np.asarray(lc.cell_chance_count)[cell]
     exposed = np.asarray(lc.cell_exposed)[cell]
     exposed_hits = np.asarray(lc.cell_exposed_hits)[cell]
+    exposable = np.asarray(lc.cell_exposable)[cell]
     ident = _identity(plan, q, acquisition_id, pass_, role)
     col = {
         **ident,
@@ -254,6 +268,7 @@ def _ion_rows(batch, lc: LadderCells, ctx: LadderContext, acquisition_id: int, p
         "shadow_exposed": pa.array(np.where(exposed < 0, 0, exposed).astype(np.int16), mask=exposed < 0),
         "shadow_exposed_hits": pa.array(np.where(exposed_hits < 0, 0, exposed_hits).astype(np.int16),
                                         mask=exposed_hits < 0),  # fmt: skip
+        "shadow_exposable": pa.array(np.where(exposable < 0, 0, exposable).astype(np.int16), mask=exposable < 0),
         "g_bin": pa.array(lc.g_bin[pair].astype(np.int8)),
         "g_source": pa.array(lc.g_source[pair].tolist(), pa.string()),
         "fold": pa.array(np.full(cell.size, lc.fold, np.int8)),
@@ -349,7 +364,7 @@ def _check_unchanged(parameters: ParameterSet | None, key: str) -> None:
                          "key that is not its parameters'; make a new reducer")  # fmt: skip
 
 
-def check_feature_set(parameters: ParameterSet) -> None:
+def check_feature_set(parameters: ParameterSet, *, scoring: bool = True) -> None:
     """Refuse production parameters fitted to another feature set's rows
     (the Claude review of PR B, M3): a fit models the features of one
     version (``meta["feature_set"]``, what ``fit_ladder`` records), and its
@@ -365,6 +380,29 @@ def check_feature_set(parameters: ParameterSet) -> None:
         raise ValueError(f"these parameters were fitted to the features of {have or 'an unrecorded feature set'}, "
                          f"not this code's {FEATURE_SET}: they are of an older version; fit them again on ion rows "
                          "of this version")  # fmt: skip
+    # A production set records the feature version of the rows it was
+    # fitted on (D53, D54): one that records none was fitted on rows that
+    # recorded none (D59), whose version is not known, and does not score
+    # (``scoring``; offsets can still be fitted for it).
+    fv = getattr(parameters, "feature_version", None)
+    if fv is None and scoring:
+        raise ValueError("these production parameters record no feature version: they were fitted on ion rows "
+                         "that record none (unverified rows without the feature_version column), whose features "
+                         f"may not be version {FEATURE_SET['version']}'s; fit them again on rows that record it")  # fmt: skip
+    if fv is not None and fv != FEATURE_SET["version"]:
+        raise ValueError(f"these parameters were fitted on ladder features of version {fv}; this code's are "
+                         f"version {FEATURE_SET['version']}: fit them again on its rows")  # fmt: skip
+
+
+def parameter_experimental(parameters: ParameterSet | None) -> list[str]:
+    """The experimental paths a set's fit took (``meta["experimental"]``,
+    D54): scores made with it took them too (the Claude review of PR B
+    after the PR A merge, science F2, D60)."""
+    if parameters is None:
+        return []
+    from constellation.massspec.sweep.queries import experimental_paths_of
+
+    return experimental_paths_of(thaw_json(parameters.meta.get("experimental")), "the parameters")
 
 
 def _co_isolation(sub, totals):
@@ -375,12 +413,81 @@ def _co_isolation(sub, totals):
     return co_isolation(sub, totals)
 
 
+def _check_experimental(value) -> tuple[str, ...] | None:
+    """A reducer's ``experimental``: None (each batch's plan says), or the
+    paths the sweep's whole plan takes (``QueryPlan.experimental_paths``),
+    distinct strings, in order."""
+    if value is None:
+        return None
+    if isinstance(value, str) or not all(isinstance(x, str) and x for x in value):
+        raise ValueError("experimental names the experimental paths a sweep takes, a sequence of strings, or None")
+    out = tuple(value)
+    if len(set(out)) != len(out):
+        raise ValueError("experimental names a path twice")
+    return out
+
+
+def _batch_experimental(batch, given: tuple[str, ...] | None, fitted: Sequence[str] = ()) -> tuple[str, ...]:
+    """The experimental paths of the sweep a batch is of: ``given`` (the
+    whole plan's, from :func:`score_ladder`), else the batch's own plan's at
+    its levels, with the MS2 shadows' own isotopes where they are excluded
+    (``sweep.queries.begin_experimental``'s rule); then those the
+    parameters' fit took (``fitted``, D60) not among them."""
+    if given is not None:
+        paths = list(given)
+    else:
+        plan = batch.plan
+        sh = batch.settings.shadows_for(2)
+        paths = plan.experimental_paths(levels=plan.levels, shadows=sh is not None and sh.exclude_own)
+    return tuple(paths + [p for p in fitted if p not in paths])
+
+
+def _output_experimental(given: tuple[str, ...] | None, fitted: Sequence[str]) -> tuple[str, ...] | None:
+    """What a reducer's output schemas name: ``given`` and the paths its
+    parameters' fit took (D60); with ``given`` None (each batch's plan's)
+    the latter alone, which every batch's rows name."""
+    if given is None:
+        return tuple(fitted) or None
+    return tuple(list(given) + [p for p in fitted if p not in given])
+
+
+def _warn_fitted(parameters) -> None:
+    """The experimental warning for parameters whose fit took an
+    experimental path (D60): their scores are experimental whatever the
+    plan they score."""
+    paths = parameter_experimental(parameters)
+    if paths:
+        import warnings
+
+        from constellation.core.warnings import ExperimentalWarning
+
+        warnings.warn(f"EXPERIMENTAL; needs SILAC test data: these parameters were fitted on labelled rows, which "
+                      f"took {'; '.join(paths)}; every score made with them is marked so",
+                      ExperimentalWarning, stacklevel=4)  # fmt: skip
+
+
+def _stamped(schema: pa.Schema, experimental: tuple[str, ...] | None) -> pa.Schema:
+    """``schema`` with the feature set and, when known and not empty, the
+    experimental mark in its metadata: what a sweep's part files of the
+    output carry (``sweep.engine.outputs_of``; the Claude review of PR A
+    after the §1.3 merge, F4, D52)."""
+    from constellation.massspec.sweep.queries import EXPERIMENTAL_KEY
+
+    extra = {b"x.massspec.feature_set": json.dumps(FEATURE_SET).encode()}
+    if experimental:
+        extra[EXPERIMENTAL_KEY] = json.dumps(list(experimental)).encode()
+    return schema.with_metadata({**(schema.metadata or {}), **extra})
+
+
 @dataclass(frozen=True)
 class LadderScorer:
     """E per eligible (query, MS2 scan) as a sweep reducer (module
     docstring). ``totals`` (``sweep.windows.WindowTotals`` of the run) is
     needed for a purity g; ``per_ion`` adds the ion rows; ``max_queries``
-    bounds the queries scored at once."""
+    bounds the queries scored at once. ``experimental`` is the paths the
+    sweep's whole plan takes (``QueryPlan.experimental_paths``, which
+    :func:`score_ladder` gives): every evidence row and the outputs' schemas
+    name them; None takes each batch's plan's (D51, D52)."""
 
     context: LadderContext
     totals: Any = None
@@ -389,6 +496,7 @@ class LadderScorer:
     role: str = "search"
     per_ion: bool = False
     max_queries: int = 2048
+    experimental: tuple[str, ...] | None = None
     name: ClassVar[str] = "ladder_scorer"
     schema: ClassVar[pa.Schema] = LADDER_EVIDENCE_TABLE
     gated: ClassVar[bool] = False
@@ -409,10 +517,12 @@ class LadderScorer:
         if self.context.parameters is None:
             raise ValueError("the ladder scorer scores with parameters; LadderIonReducer writes rows for a fit")
         check_feature_set(self.context.parameters)
+        _warn_fitted(self.context.parameters)
         if self.context.g == "purity" and self.totals is None:
             raise ValueError("these parameters' g is the purity's: give the run's window totals (totals=...)")
         object.__setattr__(self, "max_queries", _check_max_queries(self.max_queries))
         object.__setattr__(self, "acquisition_id", _check_acquisition(self.acquisition_id))
+        object.__setattr__(self, "experimental", _check_experimental(self.experimental))
         pass_, role = _check_role(self.pass_, self.role)
         object.__setattr__(self, "pass_", pass_)
         object.__setattr__(self, "role", role)
@@ -426,20 +536,23 @@ class LadderScorer:
 
     @property
     def outputs(self) -> dict[str, pa.Schema]:
-        out = {"ladder_evidence": LADDER_EVIDENCE_TABLE}
+        named = _output_experimental(self.experimental, parameter_experimental(self.context.parameters))
+        out = {"ladder_evidence": _stamped(LADDER_EVIDENCE_TABLE, named)}
         if self.per_ion:
-            out["ladder_ions"] = LADDER_ION_TABLE
+            out["ladder_ions"] = _stamped(LADDER_ION_TABLE, named)
         return out
 
     def reduce(self, batch) -> dict[str, pa.Table]:
         _check_unchanged(self.context.parameters, self._key)
         check_sweep(batch, self.context)
         acq = _acquisition(batch, self.acquisition_id)
+        paths = _batch_experimental(batch, self.experimental, parameter_experimental(self.context.parameters))
+        mark = json.dumps(list(paths)) if paths else None
         evidence, ions = [], []
         for sub in _chunks(batch, self.max_queries):
             check_population(sub.plan, sub.queries)
             lc = _ladder_cells(sub, self.context, co_isolation=_co_isolation(sub, self.totals))
-            evidence.append(_evidence_rows(sub, lc, self.context, acq, self.pass_, self.role, self._key))
+            evidence.append(_evidence_rows(sub, lc, self.context, acq, self.pass_, self.role, self._key, mark))
             if self.per_ion:
                 ions.append(_ion_rows(sub, lc, self.context, acq, self.pass_, self.role, candidates=False,
                                       parameters=self._key))  # fmt: skip
@@ -462,6 +575,8 @@ class LadderIonReducer:
     max_queries: int = 2048
     pass_: int = 1
     role: str = "search"
+    #: As :class:`LadderScorer`'s: the paths the outputs' schemas name.
+    experimental: tuple[str, ...] | None = None
     name: ClassVar[str] = "ladder_ions"
     schema: ClassVar[pa.Schema] = LADDER_ION_TABLE
     gated: ClassVar[bool] = False
@@ -481,6 +596,7 @@ class LadderIonReducer:
 
         object.__setattr__(self, "max_queries", _check_max_queries(self.max_queries))
         object.__setattr__(self, "acquisition_id", _check_acquisition(self.acquisition_id))
+        object.__setattr__(self, "experimental", _check_experimental(self.experimental))
         pass_, role = _check_role(self.pass_, self.role)
         object.__setattr__(self, "pass_", pass_)
         object.__setattr__(self, "role", role)
@@ -488,9 +604,15 @@ class LadderIonReducer:
             raise ValueError("a purity g needs the run's window totals (totals=...)")
         if self.context.parameters is not None:
             check_feature_set(self.context.parameters)
+            _warn_fitted(self.context.parameters)
             snapshot = self.context.parameters.snapshot()
             object.__setattr__(self, "context", _replace(self.context, parameters=snapshot))
             object.__setattr__(self, "_key", snapshot.key())
+
+    @property
+    def outputs(self) -> dict[str, pa.Schema]:
+        return {self.name: _stamped(LADDER_ION_TABLE, _output_experimental(
+            self.experimental, parameter_experimental(self.context.parameters)))}  # fmt: skip
 
     def reduce(self, batch) -> pa.Table:
         _check_unchanged(self.context.parameters, self._key)
@@ -521,14 +643,16 @@ def ladder_sweep_settings(
     purity: bool = False,
     ms1_tolerance: tuple[float, str] = DEFAULT_MS1_TOLERANCE,
     shadow_cells: str = "matched",
+    configuration: str = "production",
     **extra,
 ):
     """The ``SweepSettings`` a ladder scorer reads (module docstring): its
-    shadows count only points of measured intensity (``measured``, D27).
+    shadows count only points of measured intensity (``measured``, D27), and
+    under the ``"parity"`` configuration count the ion's own isotopes as the
+    pilot did (``evidence.ladder_shadows``; D50).
     For a purity g, MS1 at ``ms1_tolerance``, which must be the parameters'
     (``ParameterSet.ms1_tolerance``; D44)."""
     from constellation.massspec.sweep.engine import SweepSettings
-    from constellation.massspec.sweep.shadows import ShadowSettings
 
     acquisition_id = _check_acquisition(acquisition_id, required=True)
     tolerances = {2: (_finite_positive("raw_ppm", raw_ppm), "ppm")}
@@ -536,8 +660,7 @@ def ladder_sweep_settings(
     if purity:
         tolerances[1] = _check_ms1_tolerance(ms1_tolerance)
         rules[1] = "nearest"
-    shadows = ShadowSettings(cells=shadow_cells, shifts=SHADOW_SHIFTS, spacing=SHADOW_SPACING,
-                             tolerance_ppm=SHADOW_PPM, measured=True)  # fmt: skip
+    shadows = ladder_shadows(configuration, cells=shadow_cells)
     return SweepSettings(tolerances=tolerances, rules=rules, point_features={2: ("percentile",)},
                          shadows={2: shadows}, acquisition_id=acquisition_id, **extra)  # fmt: skip
 
@@ -731,7 +854,7 @@ def score_ladder(
                           raw_ppm=raw_ppm, channels=channels, rt_window=rt_window, isolation=isolation, mu_run=mu_run,
                           mu_source=mu_source, parity_offset=parity_offset, fold=fold, ms1_tolerance=ms1_tolerance)  # fmt: skip
     scorer = LadderScorer(context=setup.context, totals=setup.totals, acquisition_id=setup.acquisition_id,
-                          pass_=pass_, role=role, per_ion=per_ion)  # fmt: skip
+                          pass_=pass_, role=role, per_ion=per_ion, experimental=setup.experimental)  # fmt: skip
     return _ladder_run(bundle, setup, scorer, layout=layout, workers=workers, work_dir=work_dir, spill_dir=spill_dir,
                        extra={"pass": scorer.pass_, "role": scorer.role})  # fmt: skip
 
@@ -744,6 +867,8 @@ class _Setup:
     settings: Any
     acquisition_id: int
     record: dict
+    #: The plan's experimental paths (D51), which every ladder reducer names.
+    experimental: tuple[str, ...] = ()
 
 
 def _ladder_setup(bundle, targets, parameters, *, configuration, acquisition_id, raw_ppm, channels, rt_window,
@@ -771,7 +896,12 @@ def _ladder_setup(bundle, targets, parameters, *, configuration, acquisition_id,
     lp = ladder_plan(bundle, targets, supply=ctx.g, channels=channels, rt_window=rt_window, isolation=isolation)
     plan, channels, totals = lp.plan, lp.channels, lp.totals
     settings = ladder_sweep_settings(raw_ppm=raw_ppm, acquisition_id=acquisition_id, purity=purity,
-                                     ms1_tolerance=ms1_tolerance)  # fmt: skip
+                                     ms1_tolerance=ms1_tolerance, configuration=ctx.configuration)  # fmt: skip
+    # The paths the sweep's whole plan takes, as the sweep finds them
+    # (``sweep.queries.begin_experimental``; the plan's labels are resolved
+    # once, here and in the sweep), named by every row and part file (D51,
+    # D52), whichever ladder reducer the sweep runs.
+    experimental = tuple(plan.experimental_paths(levels=plan.levels, shadows=settings.shadows_for(2).exclude_own))
     record = {
         "feature_set": FEATURE_SET,
         "acquisition_id": int(acquisition_id),
@@ -783,8 +913,14 @@ def _ladder_setup(bundle, targets, parameters, *, configuration, acquisition_id,
         "window_totals": None if totals is None else totals.key,
         "isolation": plan.isolation.describe(),
         "rt_window": None if rt_window is None else float(rt_window),
+        # The chemistry its masses, channels, envelopes and own isotopes were
+        # computed under (the plan's own key: the code's revision and the
+        # data its sequences and losses name), as ``search.score`` records
+        # it (the Claude review of §1.3, L1): a revision of it changes the
+        # shadows' own positions.
+        "chemistry": dict(zip(("revision", "data"), plan._chemistry_key(), strict=True)),
     }
-    return _Setup(ctx, plan, totals, settings, acquisition_id, record)
+    return _Setup(ctx, plan, totals, settings, acquisition_id, record, experimental)
 
 
 def _ladder_run(bundle, setup: _Setup, reducer, *, layout, workers, work_dir, spill_dir, extra: dict):
@@ -838,6 +974,13 @@ def _ladder_run(bundle, setup: _Setup, reducer, *, layout, workers, work_dir, sp
         b"x.massspec.ladder": json.dumps(record, default=str).encode(),
         b"x.massspec.ladder.key": stage_key(**json.loads(json.dumps(record, default=str))).encode(),
     }
+    # The outputs' mark names the parameters' fit's paths too, after the
+    # sweep's own (D60): the sweep stamps only its plan's.
+    named = _output_experimental(setup.experimental, parameter_experimental(parameters))
+    if named:
+        from constellation.massspec.sweep.queries import EXPERIMENTAL_KEY
+
+        stamp[EXPERIMENTAL_KEY] = json.dumps(list(named)).encode()
     for name in names:
         result.metadata[name] = {**result.metadata.get(name, {}), **stamp}
     return result
@@ -980,17 +1123,30 @@ def _engines(t: pa.Table) -> pa.Array:
                                        t.column("parameters"), "")  # fmt: skip
 
 
-def _batches(evidence, columns: list[str], max_rows: int):
-    """Record batches of ``evidence``: a table, a dataset, or a path to a
-    Parquet file or directory, read column-projected (M10), none longer than
-    ``max_rows`` (Codex's re-review of PR A, #11: a table went through
-    whole)."""
+def _sources(evidence) -> list:
+    """``evidence`` as a list of tables and datasets: a table, a dataset, a
+    path to a Parquet file or directory, or a list or tuple of them (read
+    one after another, each with its own metadata: D51)."""
     import pyarrow.dataset as ds
 
-    if isinstance(evidence, (str, Path)):
-        evidence = ds.dataset(evidence, format="parquet")
-    if not isinstance(evidence, (pa.Table, ds.Dataset)):
-        raise TypeError(f"precursor scores read a table, a dataset or a path, not {type(evidence).__name__}")
+    items = list(evidence) if isinstance(evidence, (list, tuple)) else [evidence]
+    if not items:
+        raise ValueError("precursor scores read at least one table, dataset or path; got an empty list")
+    out = []
+    for item in items:
+        if isinstance(item, (str, Path)):
+            item = ds.dataset(item, format="parquet")
+        if not isinstance(item, (pa.Table, ds.Dataset)):
+            raise TypeError(f"precursor scores read a table, a dataset, a path or a list of them, not "
+                            f"{type(item).__name__}")  # fmt: skip
+        out.append(item)
+    return out
+
+
+def _batches(evidence, columns: list[str], max_rows: int):
+    """Record batches of ``evidence`` (one of :func:`_sources`), read
+    column-projected (M10), none longer than ``max_rows`` (Codex's re-review
+    of PR A, #11: a table went through whole)."""
     absent = [c for c in columns if c not in evidence.schema.names]
     if absent == ["parameters"]:
         raise ValueError("the evidence rows name no parameters (no 'parameters' column): give engine=")
@@ -1093,8 +1249,15 @@ def ladder_precursor_scores(evidence, *, engine: str | None = None, max_rows: in
     batch and file (Codex's second re-review of PR A, A, and D42: a target
     held out of fold 0 and its decoy scored pooled were ranked against each
     other). Different acquisitions may be of different folds. Every field
-    the destination requires is checked before any row is sorted (F)."""
-    import pyarrow.dataset as ds
+    the destination requires is checked before any row is sorted (F).
+
+    Rows of a sweep that took an experimental path (a labelled plan, §1.3)
+    keep its mark: the output's metadata names every path any row names
+    (``experimental``, evidence v4) and any input table's, dataset's,
+    child's or file's metadata names (``sweep.queries.EXPERIMENTAL_KEY``;
+    :func:`_experimental_paths`), the empty result's too (D51). ``evidence``
+    may be a list of tables, datasets and paths, each read with its own
+    metadata."""
 
     from constellation.massspec.search.schemas import PRECURSOR_SCORE_TABLE
     from constellation.massspec.search.search import PRECURSOR_SCORE_KEY
@@ -1107,10 +1270,8 @@ def ladder_precursor_scores(evidence, *, engine: str | None = None, max_rows: in
     keys = ["modified_sequence", "precursor_charge", "acquisition_id", "engine", "is_decoy", "decoy_set", "pass",
             "role"]  # fmt: skip
     assert len(keys) == len(PRECURSOR_SCORE_KEY)
-    if isinstance(evidence, (str, Path)):
-        evidence = ds.dataset(evidence, format="parquet")
-    names = evidence.schema.names if isinstance(evidence, (pa.Table, ds.Dataset)) else []
-    has_parameters = "parameters" in names
+    sources = _sources(evidence)
+    has_parameters = all("parameters" in src.schema.names for src in sources)
     columns = list(_SCORE_COLUMNS) + (["parameters"] if engine is None or has_parameters else [])
     held: list[pa.Table] = []
     n_held = 0
@@ -1122,10 +1283,20 @@ def ladder_precursor_scores(evidence, *, engine: str | None = None, max_rows: in
     def reduce_held() -> pa.Table:
         return _best_per_key(pa.concat_tables(held), per)
 
-    for b in _batches(evidence, columns, max_rows):
+    marks: list[str] = []
+    seen_marks: set[str] = set()
+    for b in (b for src in sources for b in _batches(src, columns + (["experimental"] if "experimental" in
+                                                                     src.schema.names else []), max_rows)):  # fmt: skip
         t = pa.Table.from_batches([b])
         if t.num_rows == 0:
             continue
+        if "experimental" in t.column_names:
+            # The rows' own mark (D51), whatever metadata the input kept.
+            for raw in pc.unique(t.column("experimental").drop_null()).to_pylist():
+                if raw not in seen_marks:
+                    seen_marks.add(raw)
+                    marks.append(raw)
+            t = t.drop_columns(["experimental"])
         _check_score_rows(t)
         if "parameters" in t.column_names:
             params = t.column("parameters")
@@ -1158,8 +1329,9 @@ def ladder_precursor_scores(evidence, *, engine: str | None = None, max_rows: in
         if n_held > max(max_rows, 2 * reduced):
             held = [reduce_held()]
             n_held = reduced = held[0].num_rows
+    marked = _experimental_metadata(sources, marks)
     if not held:
-        return PRECURSOR_SCORE_TABLE.empty_table()
+        return _with_metadata(PRECURSOR_SCORE_TABLE.empty_table(), marked)
     per_precursor = reduce_held()
     best = _best_per_key(per_precursor, keys)
     if best.num_rows != per_precursor.num_rows:
@@ -1189,4 +1361,55 @@ def ladder_precursor_scores(evidence, *, engine: str | None = None, max_rows: in
     sort = [("acquisition_id", "ascending"), ("pass", "ascending"), ("role", "ascending"),
             ("modified_sequence", "ascending"), ("charge", "ascending"), ("is_decoy", "ascending"),
             ("decoy_set", "ascending"), ("engine", "ascending")]  # fmt: skip
-    return out.sort_by(sort)
+    return _with_metadata(out.sort_by(sort), marked)
+
+
+def _metadata_of(src) -> list:
+    """The schema metadata of every part of ``src``: a table's; a
+    dataset's own and each of its files' or children's, recursively (D51:
+    a union dataset's children and an in-memory dataset were read by their
+    first table's alone). An in-memory dataset's fragments hold its first
+    table's metadata whatever the others' (Arrow's), so its tables' marks
+    are read from the rows (``experimental``)."""
+    import pyarrow.dataset as ds
+
+    if isinstance(src, pa.Table):
+        return [src.schema.metadata]
+    out = [src.schema.metadata]
+    if isinstance(src, ds.UnionDataset):
+        for child in src.children:
+            out += _metadata_of(child)
+    elif isinstance(src, ds.FileSystemDataset):
+        out += [f.physical_schema.metadata for f in src.get_fragments()]
+    return out
+
+
+def _experimental_paths(sources, marks: list[str] = ()) -> list[str]:
+    """The experimental paths the sweeps of ``sources`` took: those the rows
+    name (``experimental``, D51), and those any table's, dataset's, child's
+    or file's metadata names (:func:`_metadata_of`; an empty marked file has
+    no rows to name them); each mark checked (D57), the union sorted (D56);
+    none for unlabelled rows."""
+    from constellation.massspec.sweep.queries import (
+        EXPERIMENTAL_KEY,
+        canonical_experimental,
+        experimental_paths_of,
+    )
+
+    raws = [("a row's experimental column", m) for m in marks]
+    raws += [("an input's metadata", m.get(EXPERIMENTAL_KEY)) for src in _sources(sources)
+             for m in _metadata_of(src) if m]  # fmt: skip
+    return canonical_experimental(*(experimental_paths_of(raw, where) for where, raw in raws))
+
+
+def _experimental_metadata(sources, marks: list[str] = ()) -> dict[bytes, bytes]:
+    from constellation.massspec.sweep.queries import EXPERIMENTAL_KEY
+
+    paths = _experimental_paths(sources, marks)
+    return {EXPERIMENTAL_KEY: json.dumps(paths).encode()} if paths else {}
+
+
+def _with_metadata(table: pa.Table, extra: dict[bytes, bytes]) -> pa.Table:
+    if not extra:
+        return table
+    return table.replace_schema_metadata({**(table.schema.metadata or {}), **extra})
