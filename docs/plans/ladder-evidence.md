@@ -2195,6 +2195,74 @@ each label set (decision 104). What is left is outside the labels:
 - Decision 105: UNIMOD:923 is chemistry again (decision 91 reversed).
 - Decision 104: 822 beside Amidated is one row or two by mass, per label set.
 
+#### The PI's decisions of 2026-12-28 (§2): molecular identity, every route, no cap
+
+The PI, reviewing decisions 102 and the deletion competitor (PR C's science F4): the search space is the
+mass spectrometrist's prior over the molecules that may be in a sample, so there should be no caps, the
+degeneracies should be known (one reference spelling per molecule from its assumed primary route), and
+degeneracy is judged on molecular identity, never on composition or mass: I/L twins are different
+molecules and are never collapsed in any way. Deletions stay (they are protostar's synthesis products; to
+the PI, independent peptides rather than alleles).
+
+113. **A deletion that is a target's molecule is a route of that target.** Until now it was dropped and
+     counted. It now has no peptide row of its own; its `PEPTIDE_DELETION_TABLE` rows are written on the
+     target's peptide, the target's spelling primary, with the residue loss it was spelled through. A row
+     whose deletion, less that loss, is not the target's spelled sequence (a plain `PEPTIDEK` deletion of
+     `MPEPTIDEK` beside a target spelled `[UNIMOD:765]-MPEPTIDEK`) cannot say how it makes the row; it is
+     left out and counted in `routes_unrecorded`, as decision 101 does for edges.
+     `deletions_equal_to_target` counts the deletion molecules recorded so. `Library` no longer refuses a
+     peptide both span-made and recorded as a deletion (Codex's second review of §2, M10): a subset
+     without the span's protein holds it as a deletion only, which under this rule is so. Families read
+     both routes: such a peptide has its own explanation and each parent's, and is not `is_deletion`; its
+     parent's other deletions join its identity family, so they are its localization alternatives
+     (PR C's science F4: `APPTIDEK`'s localization family holds `APEPTIDK`, both `APEPTIDEK` less an E).
+     A peptide-level decoy of such a target carries mirrored deletion rows on its decoy protein, as every
+     decoy of a deletion does.
+114. **An I/L twin of a target is a peptide of its own.** A deletion was compared with the targets as
+     `observable_keys` gives molecules, I and L made one, so `WPEPTLDEK` less W (`PEPTLDEK`) was dropped
+     beside the target `PEPTIDEK`. It is now compared as the molecule itself (`observable_keys(...,
+     il=False)`: a label changing no atom of the chain is still dropped, being the same molecule), and
+     kept. Where I and L are still made one, all decoy-validity or family rules, see the audit below.
+115. **No budget by default.** `max_peptidoforms` and `max_precursors` default to None (the CLI's too);
+     given, they refuse as before. The counts before and after the build are recorded either way. A
+     budget is not in the stage key (it refuses a build or changes nothing of it), so every space's key
+     changes once and one made before is rebuilt on `--resume`; main's digests hold with the budget
+     fields set back to main's default in the recorded settings.
+116. **Revisions.** `MODE_REVISIONS["deletions"]` is 2 (decisions 113 and 114 change which rows and
+     provenance a deletion space holds). Families need no version: a library without target deletion rows
+     gives the families it gave.
+
+**Where I and L are still made one (audit, for the PI).** Every place the search space and families
+make I and L one, after this round:
+
+| Where | What it does | Class | Changed? |
+|---|---|---|---|
+| `search_space.py`, deletion vs target (decision 114) | dropped a deletion that was a target's I/L twin | degeneracy filter | **yes**: exact molecule |
+| `search_space.py:1604, 1624` (`any_il`) | a decoy protein's deletion equal to any span with I = L is not made | decoy validity | no |
+| `search_space.py`, `target_il` / `collides` | a reversed protein's peptide equal to a target's (or a target deletion's) with I = L is dropped as a decoy | decoy validity | no |
+| `search_space.py`, `taken` (peptide-level decoys) | a peptide-level decoy is not made where it equals any span, deletion or molecule with I = L | decoy validity | no |
+| `decoys.py:285, 303` (`peptide_decoys`) | I/L-twin targets take one permutation, so their decoys are I/L twins; a candidate decoy is checked against `taken` with I = L | decoy validity | no |
+| `families.py:580` (`_il_residues` on the molecule) | I/L twins share the molecule token, so they share an identity and a localization family: neither is the other's competitor | family key | no |
+| `families.py:517, 588` (`_identity`) | a deletion's parent and deleted residue are written with I = L, so deletions of I/L-twin parents (or of an I and an L) share an explanation and join one family | family key | no |
+
+The decoy rules keep a decoy from being a target's twin in the instrument's eyes (it would match the
+target's spectra exactly). The family keys are a scoring choice: two I/L twins are two candidates with
+identical fragments, and competition does not set one against the other. Both are left for the PI.
+
+**Tests.** `tests/test_search_space_molecular_identity.py` (7 tests, every one failing on `38a38b0`):
+the reviewer's example (`MAGKAPEPTIDEKAPEPTIDKAG`, `MAGKAPEPTLDEKGG`: `APEPTIDK` has the row (APEPTIDEK,
+position 7, E) beside its span edge; its family and `APPTIDEK`'s), the decoy's mirrored rows, the I/L-twin
+deletion's own row, and no budget by default (settings, CLI, key). Changed pins, each failing on
+`38a38b0`: main's digests and keys (`test_search_space_deletions.py`), the deletion equal to a target
+(now its route), the revision (2), M10's refusal (now both routes), and the ninth review's Met-loss
+beside its Met's deletion.
+
+**Measured** (`/var/tmp/s2-identity/measure/m.py`, the cost table's 300 human proteins with deletions,
+variable 765, 766, Protein-N-term Acetyl and Oxidation): 7,482 targets now carry 8,622 deletion routes
+(and their decoys mirrored ones: deletion rows 1,423,834 → 1,441,097); 11 I/L-twin deletions are now
+peptides (with their 11 decoys, 1,428,105 → 1,428,127 peptides); 6 routes unrecorded (decision 113's
+case); `deletions_equal_to_target` 7,510 → 7,499 (the 11 twins); 133.6 → 135.6 s, 5.71 → 5.76 GB.
+
 ## 3. The E scorer
 
 A port of the prototype, held to it by parity (§6.1), with departures decided above: eligibility is

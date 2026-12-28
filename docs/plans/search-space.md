@@ -115,7 +115,9 @@ which gave modified and labelled targets no decoys.
   under a per-modification limit refuses a choice before extending it, so its work is
   proportional to what it returns.
 - The number of precursors is counted before any table is built.
-- Over either budget, the build raises with the counts rather than truncating.
+- The budgets are opt-in (PI, 2026-12-28: the search space is the scientist's prior and has no cap
+  by default; ladder-evidence §2, decision 115). Given one, the build raises over it with the counts
+  rather than truncating. A budget is not in the stage key: it refuses a build or changes nothing.
 - `--count` prints every stage's count and writes nothing.
 
 ### Single-residue deletions and family keys (2026-12-24)
@@ -128,8 +130,11 @@ space, its stage key and its metadata are byte-identical to before (held by dige
   `--deletion-min-parent-length N`.
   - Every span of at least N residues gives one deletion per maximal run of one residue, so `PPP` is one
     candidate with the run's extent recorded.
-  - A target deletion that is a target's molecule (one form, I/L twins, or a label changing no atom) is
-    dropped and counted, compared as peptidoforms (since 2026-12-25; by sequence before).
+  - A target deletion that is a target's molecule (one form, or a label changing no atom) is that
+    target: no row of its own, its deletion rows recorded on the target's peptide as a route, the
+    target's spelling primary (since 2026-12-28, decision 113; dropped before). `deletions_equal_to_target`
+    counts them. A deletion that is only a target's I/L twin is another molecule and a peptide of its own
+    (decision 114; dropped as the target before). Compared as molecules, I and L kept apart.
   - Deletion sequences are enumerated beside the spans' sequences under the parent's protein-terminal
     context, so modification rules apply to them as to targets.
 - **Provenance:** `PEPTIDE_DELETION_TABLE` (v2) records the peptidoform, the parent span, the parent's
@@ -142,7 +147,7 @@ space, its stage key and its metadata are byte-identical to before (held by dige
   a deletion carries its deletion's records, each on the decoy protein of its parent's protein, without a
   span. Under `reverse-protein`, deletions are also made from the decoy proteins, and a target's form a
   reversed protein also makes is the target's alone (no edge to the decoy protein, counted as dropped).
-- **Budgets and counts:** deletions count in the peptidoform and precursor budgets, and in `--count`
+- **Budgets and counts:** deletions count in the peptidoform and precursor budgets (when given), and in `--count`
   (`deletions`, `deletion_sequences`, `deletions_equal_to_target`, `deletion_peptidoforms`,
   `deletion_precursors`, `decoy_deletion_peptidoforms`).
 - **Family keys:** `massspec.library.families.peptide_families(library)` gives every peptide an
