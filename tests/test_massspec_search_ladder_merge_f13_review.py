@@ -132,7 +132,7 @@ def test_every_fragment_field_is_compared_by_attribute(field, value):
 @pytest.mark.parametrize("kind", ["scorer", "ions"])
 @pytest.mark.parametrize("field, value", [("own_floor", 1e-4), ("enrichment", 0.95),
                                           ("label_enrichment", {"15N": 0.97}), ("cap", 10),
-                                          ("exclude_own", False)])  # fmt: skip
+                                          ("exclude_own", False), ("own_losses", ("H2O", "NH3"))])  # fmt: skip
 def test_the_reducers_refuse_shadows_of_another_floor_or_enrichment(tmp_path, kind, field, value):
     """A fit and a score cannot count chance under different own-isotope
     rules: every field but ``cells`` is the ladder's."""
@@ -356,3 +356,27 @@ def test_a_sweep_that_counts_own_isotopes_names_no_own_isotope_path(tmp_path):
     assert paths and not any("shadow" in p for p in paths)
     rows = r.table(E).column("experimental").to_pylist()
     assert rows and all(json.loads(x) == paths for x in rows)
+
+
+# ── The merge of §1.3's own_losses (decision 89) ───────────────────────
+
+
+def test_own_losses_need_own_positions_left_out():
+    """A loss form is the ion's own only where own positions are left out:
+    own_losses beside exclude_own=False is a contradiction, refused."""
+    from constellation.massspec.sweep.shadows import ShadowSettings
+
+    with pytest.raises(ValueError, match="own_losses"):
+        ShadowSettings(own_losses=("H2O",), exclude_own=False)
+    assert ShadowSettings(own_losses=("H2O",)).own_losses == ("H2O",)
+    assert ShadowSettings(exclude_own=False).own_losses == ()
+
+
+def test_the_ladders_shadows_leave_own_losses_off():
+    """The ladder's shadows are decision 89's default: no loss forms."""
+    from constellation.massspec.search.ladder.evidence import ladder_shadows
+
+    for configuration in ("production", "parity"):
+        sh = ladder_shadows(configuration)
+        assert sh.own_losses == ()
+        assert "own_losses" not in sh.describe()

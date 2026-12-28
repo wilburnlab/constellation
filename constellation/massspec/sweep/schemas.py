@@ -66,6 +66,9 @@ from constellation.core.io.schemas import register_schema
 #: its atoms reach, and none below 10⁻⁶ of its apex (PI: ``OWN_ISOTOPE_FLOOR``,
 #: recorded with the shadow settings); ``count``, ``hits``, ``exposed`` and ``exposed_hits``
 #: change for those cells, no column changed.
+#: (``ShadowSettings.own_losses``, 2026-12-27, is off by default and leaves
+#: every output as 14 wrote it; set, it is recorded with the shadow
+#: settings, so it needs no version of its own: decision 89.)
 SWEEP_SCHEMA_VERSION: int = 14
 
 
