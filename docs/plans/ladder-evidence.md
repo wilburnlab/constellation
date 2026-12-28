@@ -3006,6 +3006,23 @@ that fails on 9ba7866 (37 of its 39; the other 2 pin fields the old check alread
 - **F5 (boundaries).** The directory case of `test_the_precursor_scores_keep_the_experimental_mark`
   puts the marked file first, in the middle of three, and last, and its rows' own mark is dropped, so
   reading only the first or only the last file fails it.
+- **D63. A reducer's mark is the sweep's whole plan's, in every layout** (the Claude review of PR C
+  after the merges, 2026-12-27: science F1, boundaries F3; the helper is shared, so it is fixed here).
+  - `sweep` and `sweep_precursor_major` put the whole plan's experimental paths on the settings every
+    batch sees (`SweepSettings._experimental`, like `_run` not a setting: neither compared nor
+    recorded). A reducer with `experimental=None` marks its rows by them. It had marked them by its
+    batch's plan, which under precursor-major is a unit's: a labelled target in no unit's reach left
+    every row unmarked there and marked under scan-major. A batch made outside a sweep still takes its
+    own plan's.
+  - A given `experimental` must name every path the sweep's plan takes, or the batch is refused: `()`
+    or another path wrote unmarked rows of an experimental sweep. A path beyond them only marks more
+    and is taken (a fit's own paths are added the same way). `LadderIonReducer` checks it per batch
+    too, as its outputs name it.
+  - Only a tuple or list of distinct non-empty strings is taken: a generator was consumed by the check
+    and became `()`, a dict was taken as its keys, and a set in hash order.
+  - **Fails before:** 12 of the 20 tests in `test_massspec_search_ladder_marks_layout.py` fail on
+    651705b; the other 8 are refusals the old check already made. The layout test fails with the
+    sweep's paths ignored (a mutant).
 
 ### 3.8 Design for the fit, PR B (2026-12-25)
 

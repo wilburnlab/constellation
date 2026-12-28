@@ -407,13 +407,17 @@ def _co_isolation(sub, totals):
 
 
 def _check_experimental(value) -> tuple[str, ...] | None:
-    """A reducer's ``experimental``: None (each batch's plan says), or the
-    paths the sweep's whole plan takes (``QueryPlan.experimental_paths``),
-    distinct strings, in order."""
+    """A reducer's ``experimental``: None (the sweep's whole plan says), or
+    the paths the sweep's whole plan takes (``QueryPlan.experimental_paths``)
+    as a tuple or list of distinct non-empty strings, in order. Nothing else
+    (D63, the Claude review of PR C after the merges, boundaries F3: a
+    generator was consumed by the check and became (), a dict was taken as
+    its keys, a set in hash order)."""
     if value is None:
         return None
-    if isinstance(value, str) or not all(isinstance(x, str) and x for x in value):
-        raise ValueError("experimental names the experimental paths a sweep takes, a sequence of strings, or None")
+    if not isinstance(value, (tuple, list)) or not all(isinstance(x, str) and x for x in value):
+        raise ValueError("experimental names the experimental paths a sweep takes, as a tuple or list of strings, "
+                         f"or None, not {value!r}")  # fmt: skip
     out = tuple(value)
     if len(set(out)) != len(out):
         raise ValueError("experimental names a path twice")
@@ -421,23 +425,37 @@ def _check_experimental(value) -> tuple[str, ...] | None:
 
 
 def _batch_experimental(batch, given: tuple[str, ...] | None, fitted: Sequence[str] = ()) -> tuple[str, ...]:
-    """The experimental paths of the sweep a batch is of: ``given`` (the
-    whole plan's, from :func:`score_ladder`), else the batch's own plan's at
-    its levels, with the MS2 shadows' own isotopes where they are excluded
-    (``sweep.queries.begin_experimental``'s rule); then those the
-    parameters' fit took (``fitted``, D60) not among them."""
-    if given is not None:
-        paths = list(given)
-    else:
+    """The experimental paths of the sweep a batch is of (D63), then those
+    the parameters' fit took (``fitted``, D60) not among them. The sweep's
+    are its whole plan's (``SweepSettings._experimental``, which
+    :func:`sweep` hands every batch), else, for a batch made outside a
+    sweep, the batch's own plan's at its levels, with the MS2 shadows' own
+    isotopes where they are excluded (``sweep.queries.begin_experimental``'s
+    rule). Never the batch's plan inside a sweep: under precursor-major that
+    is a unit's, and a labelled query in no unit's reach left one layout's
+    rows unmarked (the Claude review of PR C after the merges, science F1).
+    ``given`` (the whole plan's, from :func:`score_ladder`) is taken when it
+    names every path the sweep's plan takes, and refused otherwise
+    (boundaries F3: () or another path wrote unmarked rows of an
+    experimental sweep); a path beyond them only marks more."""
+    whole = getattr(batch.settings, "_experimental", None)
+    if whole is None:
         plan = batch.plan
         sh = batch.settings.shadows_for(2)
-        paths = plan.experimental_paths(levels=plan.levels, shadows=sh is not None and sh.exclude_own)
+        whole = tuple(plan.experimental_paths(levels=plan.levels, shadows=sh is not None and sh.exclude_own))
+    if given is None:
+        paths = list(whole)
+    else:
+        missing = [p for p in whole if p not in given]
+        if missing:
+            raise ValueError(f"experimental={list(given)!r} leaves out {missing}, which the sweep's plan takes: "
+                             "give the plan's experimental_paths, or None")  # fmt: skip
+        paths = list(given)
     return tuple(paths + [p for p in fitted if p not in paths])
-
 
 def _output_experimental(given: tuple[str, ...] | None, fitted: Sequence[str]) -> tuple[str, ...] | None:
     """What a reducer's output schemas name: ``given`` and the paths its
-    parameters' fit took (D60); with ``given`` None (each batch's plan's)
+    parameters' fit took (D60); with ``given`` None (the sweep's plan's, D63)
     the latter alone, which every batch's rows name."""
     if given is None:
         return tuple(fitted) or None
@@ -613,6 +631,9 @@ class LadderIonReducer:
         if batch.settings.shadows_for(2).cells != "eligible":
             raise ValueError("the ion rows of a fit need a chance count on every cell: MS2 shadows with "
                              "cells='eligible'")  # fmt: skip
+        # Its outputs name ``experimental``: refused short of the sweep's
+        # plan's paths, as the scorer's (D63).
+        _batch_experimental(batch, self.experimental)
         acq = _acquisition(batch, self.acquisition_id)
         parts = []
         for sub in _chunks(batch, self.max_queries):
