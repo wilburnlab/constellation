@@ -381,9 +381,19 @@ class ParameterSet:
         if raw is None:
             raise ValueError("not a ladder parameter table: its metadata has no parameter description")
         version = meta.get(b"schema_version")
-        if version != LADDER_PARAMETER_TABLE.metadata[b"schema_version"]:
+        if version not in (LADDER_PARAMETER_TABLE.metadata[b"schema_version"], b"3"):
             raise ValueError(f"a ladder parameter table of schema version {version!r}; this code reads "
                              f"{LADDER_PARAMETER_TABLE.metadata[b'schema_version']!r}")  # fmt: skip
+        if version == b"3" and (json.loads(raw).get("meta") or {}).get("fit") == "production":
+            # v4 (D55): a production fit's table is of a fit that records
+            # the feature version of its rows (D53, D54). A v3 production
+            # table is of a fit before them, of rows of version 3 or 4,
+            # whose parameters would score this code's features unrefused
+            # where the description says nothing; the pilot's and a hand-
+            # built set's v3 tables are read as before.
+            raise ValueError("a production ladder parameter table of schema version 3 was fitted before fits recorded "
+                             "the feature version of their rows (D55): fit the parameters again on ion rows of this "
+                             "version")  # fmt: skip
         for f in LADDER_PARAMETER_TABLE:
             if f.name not in table.column_names:
                 raise ValueError(f"a ladder parameter table needs the column {f.name!r}")

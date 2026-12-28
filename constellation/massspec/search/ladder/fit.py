@@ -377,7 +377,7 @@ class _Stamped:
     fold: int
 
 
-def _stamps(sources: list[Path], s: FitSettings, unverified: bool) -> tuple[list[str], int, set, dict, list[str]]:
+def _stamps(sources: list[Path], s: FitSettings, unverified: bool) -> tuple[list[str], int, set, dict, list[str], int]:
     """The ladder stamps of the inputs (their keys), each complete and
     checked against the settings and the feature set the fit models (D26's
     chance rate is version 2's: rows of another version mean another
@@ -388,22 +388,34 @@ def _stamps(sources: list[Path], s: FitSettings, unverified: bool) -> tuple[list
     (:func:`_check_runs`). Rows a scorer wrote (a stamp of a context with
     parameters) are not a fit's: they hold the selected candidate of each
     cell, not every candidate within ±R (the Claude review of PR B, M2).
-    Last, the experimental paths the rows' sweeps took (PR A's mark, D51 and
-    D52, ``sweep.queries.EXPERIMENTAL_KEY``), in the order first named,
-    stamped or not: a fit of labelled rows is experimental too (D54)."""
-    from constellation.massspec.sweep.queries import EXPERIMENTAL_KEY
+    Then the experimental paths the rows' sweeps took (PR A's mark, D51 and
+    D52, ``sweep.queries.EXPERIMENTAL_KEY``), stamped or not: a fit of
+    labelled rows is experimental too (D54). Each file's mark is checked
+    (D57), a stamped file's read from its ladder stamp's sweep record too
+    and refused where the two disagree (D58), and the union is sorted, so
+    that the order the files are named in does not change the key (D56).
+    Last, how many files have no ``feature_version`` column (only
+    ``unverified`` rows can lack it): a fit of them records no feature
+    version (D59)."""
+    from constellation.massspec.sweep.queries import (
+        EXPERIMENTAL_KEY,
+        canonical_experimental,
+        experimental_paths_of,
+    )
 
     keys: set[str] = set()
-    experimental: list[str] = []
+    marks: list[list[str]] = []
     tolerances: set = set()
     identities: dict[Path, _Stamped] = {}
     unstamped = 0
+    versionless = 0
     for src in sources:
         schema = pq.read_schema(src)
         raw_mark = (schema.metadata or {}).get(EXPERIMENTAL_KEY)
-        for path in [] if raw_mark is None else json.loads(raw_mark):
-            if path not in experimental:
-                experimental.append(path)
+        mark = experimental_paths_of(raw_mark, str(src))
+        marks.append(mark)
+        if "feature_version" not in schema.names:
+            versionless += 1
         missing = set(_IN_COLS) - set(schema.names)
         if missing:
             hint = (" (LADDER_ION_TABLE v1 rows have no mode: extract them again)" if "mode" in missing else
@@ -416,6 +428,8 @@ def _stamps(sources: list[Path], s: FitSettings, unverified: bool) -> tuple[list
         if not (pa.types.is_string(schema.field("mode").type) or pa.types.is_large_string(schema.field("mode").type)):
             raise ValueError(f"{src}: mode is {schema.field('mode').type}, not a string")
         raw = (schema.metadata or {}).get(_STAMP)
+        if "shadow_exposable" in schema.names and not pa.types.is_integer(schema.field("shadow_exposable").type):
+            raise ValueError(f"{src}: shadow_exposable is {schema.field('shadow_exposable').type}, not an integer")
         if raw is None:
             if not unverified:
                 raise ValueError(f"{src} has no ladder stamp: ion rows of ladder_ion_rows carry one (pass "
@@ -423,6 +437,18 @@ def _stamps(sources: list[Path], s: FitSettings, unverified: bool) -> tuple[list
             unstamped += 1
             continue
         rec = json.loads(raw)
+        if not isinstance(rec, dict):
+            raise ValueError(f"{src}: its ladder stamp is not a record: extract the rows again")
+        # The mark the ladder stamp's sweep record holds (the stamps the
+        # sweep put on the output, ``_sweep_record``): the same paths as the
+        # file's own mark, or the rows are not what their stamp says (D58).
+        sweep_rec = rec.get("sweep")
+        stamps = sweep_rec.get("stamps") if isinstance(sweep_rec, dict) else None
+        stamped_mark = experimental_paths_of(
+            stamps.get(EXPERIMENTAL_KEY.decode()) if isinstance(stamps, dict) else None, f"{src} (its ladder stamp)")
+        if sorted(stamped_mark) != sorted(mark):
+            raise ValueError(f"{src}: its experimental mark {mark} is not its ladder stamp's {stamped_mark}: "
+                             "extract the rows again")  # fmt: skip
         got = {}
         for name, path in _STAMP_FIELDS:
             d = rec
@@ -458,7 +484,7 @@ def _stamps(sources: list[Path], s: FitSettings, unverified: bool) -> tuple[list
         keys.add(schema.metadata[_STAMP_KEY].decode())
         tol = rec.get("ms1_tolerance")
         tolerances.add(None if tol is None else tuple(tol))
-    return sorted(keys), unstamped, tolerances, identities, experimental
+    return sorted(keys), unstamped, tolerances, identities, canonical_experimental(*marks), versionless
 
 
 def _warn_experimental(paths: list[str]) -> None:
@@ -686,8 +712,11 @@ def _project(sources, member: pa.Table, runs: _Runs, s: FitSettings, work: Path,
     identities = identities or {}
     for i, src in enumerate(sources):
         stamped = identities.get(src)
-        regime = [c for c in _REGIME_COLS if c in pq.read_schema(src).names]
-        for j, batch in enumerate(pq.ParquetFile(src).iter_batches(batch_size=1 << 20, columns=_IN_COLS + regime)):
+        names_ = pq.read_schema(src).names
+        regime = [c for c in _REGIME_COLS if c in names_]
+        extra = ["shadow_exposable"] if "shadow_exposable" in names_ else []  # D61; unverified rows may lack it
+        for j, batch in enumerate(pq.ParquetFile(src).iter_batches(batch_size=1 << 20,
+                                                                   columns=_IN_COLS + extra + regime)):  # fmt: skip
             t = pa.Table.from_batches([batch])
             if t.num_rows == 0:
                 continue
@@ -743,13 +772,21 @@ def _project(sources, member: pa.Table, runs: _Runs, s: FitSettings, work: Path,
         # they are read.
         cols: dict[str, list] = {k: [] for k in ("query", "scan", "channel", "point_index", "has", "_role",
                                                  "ion_class", "g_bin", "shadow_exposed", "shadow_exposed_hits",
-                                                 "mode", "error_raw",
+                                                 "shadow_exposable", "mode", "error_raw",
                                                  "intensity", "percentile")}  # fmt: skip
         for path in sorted(d.glob("*.parquet")):
             t = pq.read_table(path)
             if t.column("shadow_exposed").null_count or t.column("shadow_exposed_hits").null_count:
                 raise ValueError("a cell has no shadow exposure: fit from a sweep with MS2 shadows on every cell "
                                  "(cells='eligible')")  # fmt: skip
+            # What each cell could expose (D61); -1 where the rows do not
+            # say (rows before LADDER_ION_TABLE v5, counted apart: the
+            # column is the diagnostic's alone).
+            ex = t.column("shadow_exposable") if "shadow_exposable" in t.column_names else None
+            if ex is not None and ex.null_count:
+                raise ValueError("a cell with shadow exposure has no shadow_exposable")
+            cols["shadow_exposable"].append(np.full(t.num_rows, -1, np.int64) if ex is None
+                                            else ex.to_numpy().astype(np.int64))  # fmt: skip
             cols["has"].append(~t.column("point_index").is_null().to_numpy(zero_copy_only=False))
             cols["point_index"].append(pc.fill_null(t.column("point_index"), -1).to_numpy().astype(np.int64))
             cols["mode"].append(pc.index_in(t.column("mode"), value_set=mode_names).to_numpy().astype(np.int64))
@@ -788,8 +825,12 @@ def _project(sources, member: pa.Table, runs: _Runs, s: FitSettings, work: Path,
                                  + (" (a purity g_bin under supply 'scan'?)" if name == "g_bin" else ""))  # fmt: skip
         if ((h < 0) | (h > n)).any():
             raise ValueError(f"acquisition {acq}: shadow_exposed_hits outside [0, shadow_exposed]")
+        nx = col["shadow_exposable"]
+        known = nx >= 0
+        if (known & ((nx < n) | (nx > N_SHIFTS))).any():
+            raise ValueError(f"acquisition {acq}: shadow_exposable outside [shadow_exposed, {N_SHIFTS}]")
         for name, v in (("class", cls), ("supply bin", gb), ("shadow exposure", n), ("shadow hits", h),
-                        ("mode", mode)):  # fmt: skip
+                        ("exposable positions", nx), ("mode", mode)):  # fmt: skip
             if (same_cell[1:] & (v[1:] != v[:-1])).any():
                 raise ValueError(f"acquisition {acq}: the rows of one cell disagree on its {name}")
         x, inten, pct = col["error_raw"], col["intensity"], col["percentile"]
@@ -832,6 +873,9 @@ def _project(sources, member: pa.Table, runs: _Runs, s: FitSettings, work: Path,
             "pb": pa.array(pb.astype(np.int8)),
             "x": pa.array(np.where(has, x, 0.0)),
             "h": pa.array(_chance_code(h, n).astype(np.int16)),  # the chance code
+            # Positions the scan did not acquire of those the cell could
+            # expose (D61); -1 where the rows do not say.
+            "short": pa.array(np.where(known, nx - n, -1).astype(np.int8)),
             "has": pa.array(has),
             "shared": pa.array(shared),
         })  # fmt: skip
@@ -1165,13 +1209,13 @@ def _selected(w, mu: float):
     m/z), then the lower point (the row order)."""
     cell = w["cell"]
     if cell.size == 0:
-        return {k: w[k][:0] for k in ("fit", "role", "cls", "gbin", "ib", "pb", "h")} | {"e": np.zeros(0)}
+        return {k: w[k][:0] for k in ("fit", "role", "cls", "gbin", "ib", "pb", "h", "short")} | {"e": np.zeros(0)}
     first = np.r_[True, cell[1:] != cell[:-1]]
     grp = np.cumsum(first) - 1
     e = np.where(w["has"], w["x"] - mu, np.inf)
     order = np.lexsort((np.arange(cell.size), w["x"], np.abs(e), grp))
     pick = order[np.r_[True, grp[order][1:] != grp[order][:-1]]]
-    return {k: w[k][pick] for k in ("fit", "role", "cls", "gbin", "ib", "pb", "h")} | {"e": e[pick]}
+    return {k: w[k][pick] for k in ("fit", "role", "cls", "gbin", "ib", "pb", "h", "short")} | {"e": e[pick]}
 
 
 @dataclass
@@ -1185,6 +1229,10 @@ class _Selection:
     miss_h: np.ndarray  # [fit, class, chance code]: training misses
     exposure: np.ndarray  # [fit, class, g]: training cells
     hit_parts: list[tuple[Path, np.ndarray]]  # each run's training hits and the fits they hold
+    #: [fit, 3]: null cells whose scan acquired every position they could
+    #: expose, those it did not (some unacquired), and those whose rows do
+    #: not say (D61).
+    null_short: np.ndarray = field(default_factory=lambda: np.zeros((0, 3)))
 
 
 def _select(data: _Data, cal: _Calibration, weak: np.ndarray, s: FitSettings, n_g: int, work: Path) -> _Selection:
@@ -1197,7 +1245,8 @@ def _select(data: _Data, cal: _Calibration, weak: np.ndarray, s: FitSettings, n_
                      hits_n0=np.zeros((n_fit, N_CLASSES)),
                      null_pct=np.zeros((n_fit, N_PCT)), n_null=np.zeros(n_fit),
                      miss_g=np.zeros((n_fit, N_CLASSES, n_g)), miss_h=np.zeros((n_fit, N_CLASSES, _NC)),
-                     exposure=np.zeros((n_fit, N_CLASSES, n_g)), hit_parts=[])  # fmt: skip
+                     exposure=np.zeros((n_fit, N_CLASSES, n_g)), hit_parts=[],
+                     null_short=np.zeros((n_fit, 3)))  # fmt: skip
     (work / "hits").mkdir(parents=True, exist_ok=True)
     for r, part in enumerate(data.parts):
         if part is None:
@@ -1212,6 +1261,9 @@ def _select(data: _Data, cal: _Calibration, weak: np.ndarray, s: FitSettings, n_
         sel.hits_n0 += _acc(sel.hits_n0.shape, (f[n0], cls[n0]))
         sel.null_pct += _acc(sel.null_pct.shape, (f[nl & hit], pb[nl & hit]))
         sel.n_null += np.bincount(f[nl], minlength=n_fit)
+        short = c["short"].astype(np.int64)
+        kind = np.where(short < 0, 2, np.where(short > 0, 1, 0))
+        sel.null_short += _acc(sel.null_short.shape, (f[nl], kind[nl]))
         tr = role == 0
         sel.exposure += _acc(sel.exposure.shape, (f[tr], cls[tr], gb[tr]))
         m = tr & ~hit
@@ -1259,7 +1311,8 @@ _CHANCE_MODEL = {
              "log kappa in [-6, 6], over the null cells with exposure (n_a > 0): a cell of n_a = 0 says nothing "
              "of kappa, its rate being the prior's alone (F29)",
     "q_clip": list(Q_CLIP),
-    "deployment_gates": ["low exposure (n_a < 40, n_a = 0) against held-out null cells",
+    "deployment_gates": ["low exposure (n_a below the cell's exposable positions, shadow_exposable: the 40 less "
+                         "its own isotopes'; n_a = 0) against held-out null cells",
                          "the selected-error density against production controls"],
 }  # fmt: skip
 
@@ -1319,7 +1372,14 @@ def _chance(sel: _Selection, data: _Data, ref: int | None, s: FitSettings, trace
             "classes_own": len(own), "classes_global": N_CLASSES - len(own), "classes_pinned": own_pinned,
             "q_clipped_low": int(cells[q <= Q_CLIP[0]].sum()), "q_clipped_high": int(cells[q >= Q_CLIP[1]].sum()),
             "exposure_0": int(by_n[0]), "exposure_below_20": int(by_n[:20].sum()),
-            "exposure_below_40": int(by_n[:_NH - 1].sum()),
+            # Null cells whose scan left some of the positions they could
+            # expose unacquired, against the cell's own maximum (40 less its
+            # own isotopes', D61), not 40: under production most cells have
+            # fewer than 40 with every position acquired (science F3: 88 %
+            # below 40 on real Orbitrap rows, 1.7 % before own isotopes were
+            # excluded); and those whose rows do not say.
+            "exposure_below_exposable": int(sel.null_short[fi, 1]),
+            "exposable_unknown": int(sel.null_short[fi, 2]),
         }  # fmt: skip
     source = np.full(n_fit, -1)
     notes = {}
@@ -1723,7 +1783,7 @@ def fit_ladder(ions, pairs: pa.Table, runs: pa.Table, *, settings: FitSettings |
     root = Path(work_dir)
     root.mkdir(parents=True, exist_ok=True)
     sources = _sources(ions)
-    stamp_keys, unstamped, tolerances, identities, experimental = _stamps(sources, s, unverified)
+    stamp_keys, unstamped, tolerances, identities, experimental, versionless = _stamps(sources, s, unverified)
     _warn_experimental(experimental)
     ms1_tolerance = _ms1_tolerance(s, tolerances, unstamped)
     member = _membership(pairs)
@@ -1852,9 +1912,12 @@ def fit_ladder(ions, pairs: pa.Table, runs: pa.Table, *, settings: FitSettings |
             meta["experimental"] = list(experimental)
             table = _mark(table, experimental)
         # The feature version the parameters were fitted on (PR A's D53): a
-        # scorer refuses them for rows of another version (D54).
+        # scorer refuses them for rows of another version (D54). Rows that
+        # record none (unverified rows without the column) give a set that
+        # records none, which a scorer refuses (D59): they were the version
+        # the fit models only by assumption.
         ps = ParameterSet(params, run_offsets=run_offsets, meta=meta, ms1_tolerance=ms1_tolerance,
-                          feature_version=FEATURE_SET["version"])  # fmt: skip
+                          feature_version=None if versionless else FEATURE_SET["version"])  # fmt: skip
         return LadderFit(parameters=ps, trace=table, skipped=tuple(skipped), weak_runs=tuple(weak_names),
                          warnings=tuple(notes + problems.messages))  # fmt: skip
     finally:
@@ -1906,7 +1969,10 @@ def fit_offsets(ions, pairs: pa.Table, runs: pa.Table, parameters: ParameterSet,
     s = settings or FitSettings()
     if parameters.objective != "production":
         raise ValueError("offsets are fitted for production parameters (parity's offset is a function of RT)")
-    check_feature_set(parameters)  # rows of this version's features, for parameters of the same
+    # Rows of this version's features, for parameters of the same; a set
+    # that records no version (D59) is given offsets, and refused where it
+    # scores.
+    check_feature_set(parameters, scoring=False)
     fitted = parameters.meta.get("settings", {})
     if fitted.get("namespace", s.namespace) != s.namespace:
         raise ValueError(f"the parameters' folds are of namespace {fitted.get('namespace')!r}, not {s.namespace!r}")
@@ -1917,7 +1983,7 @@ def fit_offsets(ions, pairs: pa.Table, runs: pa.Table, parameters: ParameterSet,
     root = Path(work_dir)
     root.mkdir(parents=True, exist_ok=True)
     sources = _sources(ions)
-    stamp_keys, unstamped, tolerances, identities, experimental = _stamps(sources, s, unverified)
+    stamp_keys, unstamped, tolerances, identities, experimental, versionless = _stamps(sources, s, unverified)
     _warn_experimental(experimental)
     ms1_tolerance = _ms1_tolerance(s, tolerances, unstamped)
     if ms1_tolerance != parameters.ms1_tolerance:
@@ -1993,10 +2059,14 @@ def fit_offsets(ions, pairs: pa.Table, runs: pa.Table, parameters: ParameterSet,
         # (the Claude review of PR B, L5), which may differ from the fit's.
         "settings": s.as_dict(), "code": _code_version(),
     }]  # fmt: skip
-    merged = list(meta.get("experimental") or [])
-    for path in experimental:
-        if path not in merged:
-            merged.append(path)
+    from constellation.massspec.sweep.queries import canonical_experimental, experimental_paths_of
+
+    # The set's mark and the rows' (D54), one sorted list (D56); a marked
+    # set warns even for unmarked rows (the Claude review of PR B after the
+    # PR A merge, science F2, D60).
+    merged = canonical_experimental(experimental_paths_of(meta.get("experimental"), "the parameters"),
+                                    experimental)  # fmt: skip
+    _warn_experimental([p for p in merged if p not in experimental])
     if merged:
         meta["experimental"] = merged
     out = dataclasses.replace(parameters, run_offsets=offsets, meta=meta)

@@ -3445,10 +3445,85 @@ chance count in production, every position counted under parity, D50), the evide
     with parameters fitted on labelled rows is, strictly, experimental too; left for the PI.
 - **Fitted numbers.** No test fixture or pinned number of PR B came from version-4 rows: the pilot
   fixtures (`tests/data/ladder_pilot*`) are the prototype's own rows and parity parameters, and the
-  production tests fit synthetic rows made in the test. On real rows the fit's inputs move as PR A's
-  science review measured on RF30: mean exposure 39.9 → 34.6 positions (by up to 12 for large 2+
-  fragments) and present ions' chance count 2.65 → 0.81, so λ falls for present ions and any set
-  fitted on version-4 rows must be fitted again (it is refused).
+  production tests fit synthetic rows made in the test. Any set fitted on version-4 rows must be
+  fitted again (it is refused). Corrected by the review below (D62): the figures first given here
+  ("mean exposure 39.9 → 34.6, present ions' chance count 2.65 → 0.81, so λ falls for present ions")
+  were PR A's simulation (`p5/present.py`), not real rows; the real-row numbers are in D62.
+
+### PR B after the PR A merge: the Claude review (2026-12-27)
+
+Two Claude reviewers read 8bd7615 against a2912b0 (boundaries; science and execution, the latter on
+two real Orbitrap DIA runs, 72292 MOCK and PR8, 1,500 EncyclopeDIA identifications each and their
+pseudo-reversed decoys). They found two Medium defects and seven Low; all are fixed here, each with a
+test in `tests/test_massspec_search_ladder_fit_merge_prA_review.py` that fails on 8bd7615.
+
+- **D55. A set fitted before D54 is refused wherever it would score** (boundaries F1, Medium).
+  `LadderContext` checked `feature_version` only when the set recorded one, and every production set
+  fitted before D54 records none, so `ladder_cells` (which takes a context and never called
+  `check_feature_set`) scored version-5 features with a version-3 fit. `LadderContext.__post_init__`
+  now applies `check_feature_set` itself. And `LADDER_PARAMETER_TABLE` is v4: a v3 table of a
+  production fit is refused on load ("fitted before fits recorded the feature version of their
+  rows"); a v3 table of any other set (the pilot's checked-in `tests/data/ladder_pilot/
+  parameters.parquet`, a hand-built set) is read as before, so the pilot fixtures need no rewrite.
+- **D56. Experimental paths in one order: sorted** (boundaries F2, science F5). The fit recorded the
+  paths in the order its input files were first named, and the list is in the key, so the same rows
+  named in another order gave another key. The union is now sorted (`sweep.queries.
+  canonical_experimental`) in the fit, in `fit_offsets`' merge of the set's and the rows' paths, and
+  in the precursor scores' mark (`_experimental_paths`). A sweep's own mark keeps the plan's order,
+  which is fixed by the plan.
+- **D57. A mark is checked** (boundaries F3). One reader (`sweep.queries.experimental_paths_of`) for
+  the fit and the scorer: a mark is a JSON list of distinct non-empty strings; anything else
+  (`"abc"`, which became three paths; `[1, null]`; `{}`; `null`, which raised a TypeError; text that
+  is not JSON) is refused with a ValueError naming the file.
+- **D58. A stamped file's mark is read from its ladder stamp too** (boundaries F4, science F4). The
+  stamp's sweep record holds the stamps the sweep put on the output, the mark among them. A stamped
+  file whose stamp and top-level mark name different paths (one of them absent included) is refused
+  ("extract the rows again").
+- **D59. Rows that record no feature version give a set that records none** (boundaries F5). The fit
+  wrote the code's version into every set, so `unverified` rows without a `feature_version` column
+  (rows of version 3 or 4 with it dropped, say) gave a set claiming version 5. Such a fit now records
+  `feature_version=None`, and `check_feature_set` refuses a production set of no version wherever it
+  scores (the context, `LadderScorer`, `LadderIonReducer`). `fit_offsets` still gives it offsets
+  (`check_feature_set(..., scoring=False)`). The test fixtures that stand for `ladder_ion_rows`' output
+  (`_stamped`, PR B's `_write`) now write the column, as the producer does.
+- **D60. Parameters fitted on labelled rows mark every score made with them** (science F2, Medium;
+  D54 had left it for the PI, and the session lead decided it). A labelled set scored an unlabelled
+  plan with no warning, a null `experimental` column on every evidence row, and no mark in the
+  metadata, so downstream FDR could not tell. Now the set's `meta["experimental"]` is added to the
+  plan's paths, after them: in every evidence row's `experimental`, in the reducers' output schemas
+  (`_output_experimental`), and in `score_ladder`'s output metadata, which the sweep had stamped with
+  the plan's paths alone. `LadderScorer` and `LadderIonReducer` warn (`ExperimentalWarning`, "these
+  parameters were fitted on labelled rows") when given a marked set, and `fit_offsets` warns for the
+  set's paths its rows do not already name.
+- **D61. Low exposure is judged against what each cell could expose** (boundaries F6, science F3).
+  Since PR A's D50 production excludes an ion's own isotopes from its shadow positions, so most cells
+  expose fewer than 40 with every position acquired: on the real Orbitrap rows 88.2 % of cells are
+  below 40 at version 5, against 1.7 % at version 3. The diagnostic `exposure_below_40` and the
+  deployment gate "n_a < 40" had stopped meaning low exposure. `LADDER_ION_TABLE` is v5 with
+  `shadow_exposable`: the shifts less the ion's own isotopes' (`sweep.shadows.exposure` with no
+  ledger; 40 under parity), null where `shadow_exposed` is. The fit checks `shadow_exposed ≤
+  shadow_exposable ≤ 40` and reports, per κ solve, `exposure_below_exposable` (null cells whose scan
+  left some of their exposable positions unacquired) and `exposable_unknown` (null cells whose rows
+  have no `shadow_exposable`, which only rows before v5 lack: the column is the diagnostic's alone, so
+  such rows are still read). `exposure_0` and `exposure_below_20` stay. The gate reads "low exposure
+  (n_a below the cell's exposable positions …; n_a = 0)". The rate itself is unchanged: it was
+  always over `shadow_exposed`.
+- **D62. The fitted numbers on real rows** (science F1, the plan's text). Measured by the science
+  reviewer on MOCK and PR8 (1.75M ion rows and 875k null cells per commit), v3 (a2912b0) against v5
+  (8bd7615):
+  - Present-hit cells: h 5.15 → 4.83, exposure 39.48 → 36.58, λ mean 0.1573 → 0.1592 (it *rises*),
+    median 0.144 → 0.134. Null cells: λ mean 0.1145 → 0.1159.
+  - Why so little moves: the shifts are ±4..23 positions, so the own isotopes excluded are M+4 and
+    above, which a real Orbitrap spectrum rarely holds; the per-position rate barely moves
+    (0.1306 → 0.1313).
+  - Fitted: run offsets, calibration λ and f_N identical; κ ×0.987 (fold 0) and ×0.988 (fold 1),
+    median 1.70 → 1.68; `a` max |Δ| 0.15 and 0.51; β max |Δ| 0.018; σ 0.009 ppm. The EM ascends and
+    converges in both; parameters are bit-identical across layout, worker count and input order; the
+    fit's cost is unchanged (24–28 s, 319 MB peak).
+  - The scorer's LLR equals an independent recomputation from the fit's own rows to 8.6e-14.
+
+Low, not changed: nothing. Versions: `LADDER_PARAMETER_TABLE` 3 → 4, `LADDER_ION_TABLE` 4 → 5; the
+feature set stays version 5 (E is unchanged).
 
 ## 4. The Counter's joint MS1+MS2 fit
 

@@ -205,10 +205,16 @@ class LadderContext:
             if self.supply is not None and self.supply != p.g:
                 raise ValueError(f"the supply covariate ({self.supply!r}) is not the parameters' ({p.g!r})")
             # Parameters fitted on rows of another feature definition score
-            # features they were not fitted on (F6, D53); a set that records
-            # no version (the pilot's) is not checked.
-            from constellation.massspec.search.ladder.scorer import FEATURE_SET
+            # features they were not fitted on (F6, D53): the rule every
+            # reducer applies (``scorer.check_feature_set``), here so that
+            # ``ladder_cells`` applies it too (the Claude review of PR B after
+            # the PR A merge, F1, D55: a set fitted before D54 recorded no
+            # version and passed). A set that records a version is checked
+            # whatever its fit; the pilot's records none and is the
+            # prototype's.
+            from constellation.massspec.search.ladder.scorer import FEATURE_SET, check_feature_set
 
+            check_feature_set(p)
             fv = getattr(p, "feature_version", None)
             if fv is not None and fv != FEATURE_SET["version"]:
                 raise ValueError(f"these parameters were fitted on ladder features of version {fv}; this code's are "
@@ -332,6 +338,10 @@ class LadderCells:
     cell_chance_count: np.ndarray
     cell_exposed: np.ndarray
     cell_exposed_hits: np.ndarray
+    #: The most positions the cell could expose: the 40 less those on its
+    #: ion's own isotopes where the sweep excludes them (none under parity);
+    #: -1 where ``cell_exposed`` is (D61).
+    cell_exposable: np.ndarray
     cell_class: np.ndarray
     cell_ion_number: np.ndarray
     cell_matched: np.ndarray
@@ -813,6 +823,17 @@ def _ladder_cells(batch, ctx: LadderContext, *, co_isolation=None, queries: np.n
     percentile = pct_row[sel_rows]
     chance = h_row[sel_rows]
     exposed, exposed_hits = exp_row[sel_rows], exp_hits_row[sel_rows]
+    # What each cell could expose were every position acquired: the shifts
+    # less its own isotopes' (``sweep.shadows.exposure`` without a ledger),
+    # what a fit's low-exposure diagnostic is measured against (the Claude
+    # review of PR B after the PR A merge, F6 and science F3, D61).
+    from constellation.massspec.sweep.shadows import exposure as _exposure
+
+    sh2 = batch.settings.shadows_for(2)
+    own = plan.own_positions_at(2, ch, sh2) if ch.size else np.zeros(0, np.int64)
+    exposable = _exposure(None, np.zeros(ch.size, np.int64), channels.mz[ch], channels.fragment_charge[ch], sh2,
+                          own=own) if ch.size else np.zeros(0, np.int64)  # fmt: skip
+    exposable = np.where(np.asarray(exposed) < 0, -1, exposable).astype(np.int64)
 
     # Each cell's LLR, by the parameters of its pair's mode. The prototype's
     # ion rows hold intensity and percentile in float32, and it bins them so
@@ -856,7 +877,7 @@ def _ladder_cells(batch, ctx: LadderContext, *, co_isolation=None, queries: np.n
         cell_pair=cell_pair, cell_channel=cc[sel_rows], cell_channel_index=ch, cell_point=s_point,
         cell_mz_observed=mz_obs[sel_rows], cell_error_raw=s_x, cell_error=s_e, cell_intensity=intensity,
         cell_percentile=percentile, cell_chance_count=chance, cell_exposed=exposed,
-        cell_exposed_hits=exposed_hits, cell_class=cls, cell_ion_number=ion_number,
+        cell_exposed_hits=exposed_hits, cell_exposable=exposable, cell_class=cls, cell_ion_number=ion_number,
         cell_matched=hit, cell_shared=shared, cell_llr=llr,
         cand_cell=group, cand_selected=sel_mask, cand_point=point, cand_mz_observed=mz_obs, cand_error_raw=x,
         cand_error=e_row, cand_intensity=inten_row, cand_percentile=pct_row,

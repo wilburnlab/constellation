@@ -24,6 +24,10 @@ PATHS = ["the lighter forms of labelled ions", "the purity floor"]
 
 
 def _write(table, path, paths=None):
+    if "feature_version" not in table.column_names:  # as ladder_ion_rows writes them (D59)
+        import pyarrow as pa
+
+        table = table.append_column("feature_version", pa.array([FEATURE_SET["version"]] * table.num_rows, pa.int16()))
     if paths is not None:
         table = table.replace_schema_metadata({**(table.schema.metadata or {}),
                                                EXPERIMENTAL_KEY: json.dumps(paths).encode()})  # fmt: skip
@@ -103,15 +107,16 @@ def test_offsets_merge_a_marked_sets_paths_with_their_rows(marked, tmp_path):
                                    acq0=200)  # fmt: skip
     (ps, _), _ = _quiet(_fit_offsets, _write(ions, tmp_path / "part-0.parquet", ["another path", PATHS[0]]),
                         pairs, runs, marked[0].parameters, settings=SETTINGS, work_dir=tmp_path / "w")  # fmt: skip
-    assert list(ps.meta["experimental"]) == [*PATHS, "another path"]
+    # One sorted list (D56), not the order first named.
+    assert list(ps.meta["experimental"]) == sorted([*PATHS, "another path"])
 
 
-def test_stamps_read_the_mark_of_every_file_first_named_first(rows, tmp_path):
+def test_stamps_read_the_mark_of_every_file(rows, tmp_path):
     ions = rows[0].slice(0, 10)
-    files = [_write(ions, tmp_path / "a.parquet", ["x", "y"]), _write(ions, tmp_path / "b.parquet"),
-             _write(ions, tmp_path / "c.parquet", ["y", "z"])]  # fmt: skip
-    *_, experimental = F._stamps(files, SETTINGS, True)
-    assert experimental == ["x", "y", "z"]
+    files = [_write(ions, tmp_path / "a.parquet", ["y", "x"]), _write(ions, tmp_path / "b.parquet"),
+             _write(ions, tmp_path / "c.parquet", ["z", "y"])]  # fmt: skip
+    experimental = F._stamps(files, SETTINGS, True)[4]
+    assert experimental == ["x", "y", "z"]  # sorted, D56
 
 
 def test_rows_of_the_previous_feature_version_are_refused(rows, tmp_path):

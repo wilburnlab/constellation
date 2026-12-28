@@ -201,7 +201,12 @@ def test_parameters_of_another_feature_set_are_refused_by_the_scorer(tmp_path):
     for fs in ({**FEATURE_SET, "version": FEATURE_SET["version"] - 1}, None):
         old = dataclasses.replace(ps, meta={**meta, "feature_set": fs} if fs else
                                   {k: v for k, v in meta.items() if k != "feature_set"})  # fmt: skip
-        ctx = LadderContext(parameters=old, configuration="production")
+        # The context refuses them itself since D55; each reducer's own check
+        # is reached past it.
+        with pytest.raises(ValueError, match="older version"):
+            LadderContext(parameters=old, configuration="production")
+        ctx = LadderContext(parameters=ps, configuration="production")
+        object.__setattr__(ctx, "parameters", old)
         with pytest.raises(ValueError, match="older version"):
             LadderScorer(context=ctx, totals=object())
         with pytest.raises(ValueError, match="older version"):
@@ -303,7 +308,7 @@ def test_sigma_of_an_empty_bin_is_pooled_and_a_pinned_sigma_is_said(tmp_path):
 def _chance_of(h_counts, hits, hits_n0):
     n_fit = h_counts.shape[0]
     sel = SimpleNamespace(h_counts=h_counts, hits=hits, hits_n0=hits_n0, null_pct=np.ones((n_fit, 10)),
-                          n_null=h_counts.sum((1, 2)))  # fmt: skip
+                          n_null=h_counts.sum((1, 2)), null_short=np.zeros((n_fit, 3)))  # fmt: skip
     data = SimpleNamespace(n_fit=n_fit, modes=[MODE])
     s = F.FitSettings(min_null_cells=1, min_kappa_cells=10**9)
     return F._chance(sel, data, None, s, FitTrace("t"), ["m"], F._Problems(False))

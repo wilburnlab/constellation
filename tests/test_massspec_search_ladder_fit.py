@@ -705,12 +705,14 @@ def test_out_of_domain_rows_are_refused(synthetic, tmp_path, column, value, matc
         _fit(tmp_path, _set(ions, column, col), pairs, runs)
 
 
-def test_the_ion_table_is_version_4():
+def test_the_ion_table_is_version_5():
     """v3 added the shadows' exposure (F25); v4 (PR A's D42) each row's
-    regime: the parameters key, the feature version and a fold never null."""
+    regime: the parameters key, the feature version and a fold never null;
+    v5 (D61) what each cell could expose."""
     from constellation.massspec.search.ladder.schemas import LADDER_ION_TABLE
 
-    assert LADDER_ION_TABLE.metadata[b"schema_version"] == b"4"
+    assert LADDER_ION_TABLE.metadata[b"schema_version"] == b"5"
+    assert LADDER_ION_TABLE.field("shadow_exposable").nullable
     assert not LADDER_ION_TABLE.field("fold").nullable
     assert not LADDER_ION_TABLE.field("feature_version").nullable
     assert LADDER_ION_TABLE.field("parameters").nullable  # unscored rows (a fit's) have none
@@ -986,8 +988,9 @@ def test_rows_of_another_feature_set_are_refused(synthetic, tmp_path):
         path = tmp_path / f"fs-{fs and fs['version']}.parquet"
         pq.write_table(ions.slice(0, 10).replace_schema_metadata(stamp), path)
         if ok:
-            keys, unstamped, tols, ids, experimental = F._stamps([path], SETTINGS, False)
-            assert (keys, unstamped, tols, experimental) == (["k"], 0, {None}, [])  # a scan stamp: no MS1 tolerance (F26)
+            keys, unstamped, tols, ids, experimental, versionless = F._stamps([path], SETTINGS, False)
+            # a scan stamp: no MS1 tolerance (F26); rows without a feature_version column (D59)
+            assert (keys, unstamped, tols, experimental, versionless) == (["k"], 0, {None}, [], 1)
             assert ids == {path: F._Stamped(run="run0", analyzer="FTMS", acquisition_id=100, fold=-1)}
         else:
             with pytest.raises(ValueError, match="feature set"):
@@ -1014,7 +1017,10 @@ def test_the_fit_records_its_chance_model_and_diagnostics(synthetic):
     assert d["null_cells"] == p.extra["n_null_cells"] > 0
     assert 0 < d["null_hits"] < d["null_cells"]
     assert d["classes_own"] + d["classes_global"] == 360 and d["classes_own"] >= 1
-    assert 0 < d["exposure_below_40"] <= d["null_cells"] and d["exposure_0"] == 0
+    # These rows say nothing of what a cell could expose (no
+    # shadow_exposable, D61): every null cell is counted as unknown.
+    assert d["exposable_unknown"] == d["null_cells"] and d["exposure_below_exposable"] == 0
+    assert d["exposure_below_20"] == 0 and d["exposure_0"] == 0  # exposure drawn from 20..40
     sparse = np.isclose(np.log(p.kappa), d["global_log_kappa"], rtol=0, atol=1e-12)
     assert int(sparse.sum()) >= d["classes_global"] > 0  # a sparse class takes the global κ
 
@@ -1034,7 +1040,7 @@ def test_an_out_of_reach_class_kappa_is_recorded_as_pinned():
     hits[0, 0], hits[0, 1] = 3000, 300
     sel = F._Selection(h_counts=h, hits=hits, hits_n0=np.zeros((1, 360)), null_pct=np.ones((1, 10)), n_null=np.array([6000.0]),
                        miss_g=np.zeros((1, 360, 6)), miss_h=np.zeros((1, 360, F._NC)), exposure=np.zeros((1, 360, 6)),
-                       hit_parts=[])  # fmt: skip
+                       hit_parts=[], null_short=np.zeros((1, 3)))  # fmt: skip
     data = SimpleNamespace(n_fit=1, modes=[MODE])
     s = F.FitSettings(min_null_cells=1, min_kappa_cells=2000)
     ch = F._chance(sel, data, None, s, FitTrace("t"), ["m"], F._Problems(False))
@@ -1070,6 +1076,10 @@ def _stamped(tmp_path, ions, name, g="purity", tol=(10.0, "ppm"), run=lambda acq
             rec["ms1_tolerance"] = None if tol is None else list(tol)
         stamp = {b"x.massspec.ladder": json.dumps(rec).encode(), b"x.massspec.ladder.key": name.encode()}
         part = ions.filter(pa.compute.equal(ions.column("acquisition_id"), acq))
+        if "feature_version" not in part.column_names:  # as ladder_ion_rows writes them (D59)
+            from constellation.massspec.search.ladder.scorer import FEATURE_SET
+
+            part = part.append_column("feature_version", pa.array([FEATURE_SET["version"]] * part.num_rows, pa.int16()))
         pq.write_table(part.replace_schema_metadata(stamp), d / f"acq-{acq}.parquet")
     return d
 

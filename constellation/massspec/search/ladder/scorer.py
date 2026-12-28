@@ -30,6 +30,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
+from collections.abc import Sequence
 from typing import Any, ClassVar
 
 import numpy as np
@@ -235,6 +236,7 @@ def _ion_rows(batch, lc: LadderCells, ctx: LadderContext, acquisition_id: int, p
     chance = np.asarray(lc.cell_chance_count)[cell]
     exposed = np.asarray(lc.cell_exposed)[cell]
     exposed_hits = np.asarray(lc.cell_exposed_hits)[cell]
+    exposable = np.asarray(lc.cell_exposable)[cell]
     ident = _identity(plan, q, acquisition_id, pass_, role)
     col = {
         **ident,
@@ -259,6 +261,7 @@ def _ion_rows(batch, lc: LadderCells, ctx: LadderContext, acquisition_id: int, p
         "shadow_exposed": pa.array(np.where(exposed < 0, 0, exposed).astype(np.int16), mask=exposed < 0),
         "shadow_exposed_hits": pa.array(np.where(exposed_hits < 0, 0, exposed_hits).astype(np.int16),
                                         mask=exposed_hits < 0),  # fmt: skip
+        "shadow_exposable": pa.array(np.where(exposable < 0, 0, exposable).astype(np.int16), mask=exposable < 0),
         "g_bin": pa.array(lc.g_bin[pair].astype(np.int8)),
         "g_source": pa.array(lc.g_source[pair].tolist(), pa.string()),
         "fold": pa.array(np.full(cell.size, lc.fold, np.int8)),
@@ -354,7 +357,7 @@ def _check_unchanged(parameters: ParameterSet | None, key: str) -> None:
                          "key that is not its parameters'; make a new reducer")  # fmt: skip
 
 
-def check_feature_set(parameters: ParameterSet) -> None:
+def check_feature_set(parameters: ParameterSet, *, scoring: bool = True) -> None:
     """Refuse production parameters fitted to another feature set's rows
     (the Claude review of PR B, M3): a fit models the features of one
     version (``meta["feature_set"]``, what ``fit_ladder`` records), and its
@@ -370,6 +373,29 @@ def check_feature_set(parameters: ParameterSet) -> None:
         raise ValueError(f"these parameters were fitted to the features of {have or 'an unrecorded feature set'}, "
                          f"not this code's {FEATURE_SET}: they are of an older version; fit them again on ion rows "
                          "of this version")  # fmt: skip
+    # A production set records the feature version of the rows it was
+    # fitted on (D53, D54): one that records none was fitted on rows that
+    # recorded none (D59), whose version is not known, and does not score
+    # (``scoring``; offsets can still be fitted for it).
+    fv = getattr(parameters, "feature_version", None)
+    if fv is None and scoring:
+        raise ValueError("these production parameters record no feature version: they were fitted on ion rows "
+                         "that record none (unverified rows without the feature_version column), whose features "
+                         f"may not be version {FEATURE_SET['version']}'s; fit them again on rows that record it")  # fmt: skip
+    if fv is not None and fv != FEATURE_SET["version"]:
+        raise ValueError(f"these parameters were fitted on ladder features of version {fv}; this code's are "
+                         f"version {FEATURE_SET['version']}: fit them again on its rows")  # fmt: skip
+
+
+def parameter_experimental(parameters: ParameterSet | None) -> list[str]:
+    """The experimental paths a set's fit took (``meta["experimental"]``,
+    D54): scores made with it took them too (the Claude review of PR B
+    after the PR A merge, science F2, D60)."""
+    if parameters is None:
+        return []
+    from constellation.massspec.sweep.queries import experimental_paths_of
+
+    return experimental_paths_of(thaw_json(parameters.meta.get("experimental")), "the parameters")
 
 
 def _co_isolation(sub, totals):
@@ -394,16 +420,43 @@ def _check_experimental(value) -> tuple[str, ...] | None:
     return out
 
 
-def _batch_experimental(batch, given: tuple[str, ...] | None) -> tuple[str, ...]:
+def _batch_experimental(batch, given: tuple[str, ...] | None, fitted: Sequence[str] = ()) -> tuple[str, ...]:
     """The experimental paths of the sweep a batch is of: ``given`` (the
     whole plan's, from :func:`score_ladder`), else the batch's own plan's at
     its levels, with the MS2 shadows' own isotopes where they are excluded
-    (``sweep.queries.begin_experimental``'s rule)."""
+    (``sweep.queries.begin_experimental``'s rule); then those the
+    parameters' fit took (``fitted``, D60) not among them."""
     if given is not None:
-        return given
-    plan = batch.plan
-    sh = batch.settings.shadows_for(2)
-    return tuple(plan.experimental_paths(levels=plan.levels, shadows=sh is not None and sh.exclude_own))
+        paths = list(given)
+    else:
+        plan = batch.plan
+        sh = batch.settings.shadows_for(2)
+        paths = plan.experimental_paths(levels=plan.levels, shadows=sh is not None and sh.exclude_own)
+    return tuple(paths + [p for p in fitted if p not in paths])
+
+
+def _output_experimental(given: tuple[str, ...] | None, fitted: Sequence[str]) -> tuple[str, ...] | None:
+    """What a reducer's output schemas name: ``given`` and the paths its
+    parameters' fit took (D60); with ``given`` None (each batch's plan's)
+    the latter alone, which every batch's rows name."""
+    if given is None:
+        return tuple(fitted) or None
+    return tuple(list(given) + [p for p in fitted if p not in given])
+
+
+def _warn_fitted(parameters) -> None:
+    """The experimental warning for parameters whose fit took an
+    experimental path (D60): their scores are experimental whatever the
+    plan they score."""
+    paths = parameter_experimental(parameters)
+    if paths:
+        import warnings
+
+        from constellation.core.warnings import ExperimentalWarning
+
+        warnings.warn(f"EXPERIMENTAL; needs SILAC test data: these parameters were fitted on labelled rows, which "
+                      f"took {'; '.join(paths)}; every score made with them is marked so",
+                      ExperimentalWarning, stacklevel=4)  # fmt: skip
 
 
 def _stamped(schema: pa.Schema, experimental: tuple[str, ...] | None) -> pa.Schema:
@@ -457,6 +510,7 @@ class LadderScorer:
         if self.context.parameters is None:
             raise ValueError("the ladder scorer scores with parameters; LadderIonReducer writes rows for a fit")
         check_feature_set(self.context.parameters)
+        _warn_fitted(self.context.parameters)
         if self.context.g == "purity" and self.totals is None:
             raise ValueError("these parameters' g is the purity's: give the run's window totals (totals=...)")
         object.__setattr__(self, "max_queries", _check_max_queries(self.max_queries))
@@ -475,16 +529,17 @@ class LadderScorer:
 
     @property
     def outputs(self) -> dict[str, pa.Schema]:
-        out = {"ladder_evidence": _stamped(LADDER_EVIDENCE_TABLE, self.experimental)}
+        named = _output_experimental(self.experimental, parameter_experimental(self.context.parameters))
+        out = {"ladder_evidence": _stamped(LADDER_EVIDENCE_TABLE, named)}
         if self.per_ion:
-            out["ladder_ions"] = _stamped(LADDER_ION_TABLE, self.experimental)
+            out["ladder_ions"] = _stamped(LADDER_ION_TABLE, named)
         return out
 
     def reduce(self, batch) -> dict[str, pa.Table]:
         _check_unchanged(self.context.parameters, self._key)
         check_sweep(batch, self.context)
         acq = _acquisition(batch, self.acquisition_id)
-        paths = _batch_experimental(batch, self.experimental)
+        paths = _batch_experimental(batch, self.experimental, parameter_experimental(self.context.parameters))
         mark = json.dumps(list(paths)) if paths else None
         evidence, ions = [], []
         for sub in _chunks(batch, self.max_queries):
@@ -542,13 +597,15 @@ class LadderIonReducer:
             raise ValueError("a purity g needs the run's window totals (totals=...)")
         if self.context.parameters is not None:
             check_feature_set(self.context.parameters)
+            _warn_fitted(self.context.parameters)
             snapshot = self.context.parameters.snapshot()
             object.__setattr__(self, "context", _replace(self.context, parameters=snapshot))
             object.__setattr__(self, "_key", snapshot.key())
 
     @property
     def outputs(self) -> dict[str, pa.Schema]:
-        return {self.name: _stamped(LADDER_ION_TABLE, self.experimental)}
+        return {self.name: _stamped(LADDER_ION_TABLE, _output_experimental(
+            self.experimental, parameter_experimental(self.context.parameters)))}  # fmt: skip
 
     def reduce(self, batch) -> pa.Table:
         _check_unchanged(self.context.parameters, self._key)
@@ -863,6 +920,13 @@ def score_ladder(
         b"x.massspec.ladder": json.dumps(record, default=str).encode(),
         b"x.massspec.ladder.key": stage_key(**json.loads(json.dumps(record, default=str))).encode(),
     }
+    # The outputs' mark names the parameters' fit's paths too, after the
+    # sweep's own (D60): the sweep stamps only its plan's.
+    named = _output_experimental(tuple(experimental), parameter_experimental(parameters))
+    if named:
+        from constellation.massspec.sweep.queries import EXPERIMENTAL_KEY
+
+        stamp[EXPERIMENTAL_KEY] = json.dumps(list(named)).encode()
     for name in scorer.outputs:
         result.metadata[name] = {**result.metadata.get(name, {}), **stamp}
     return result
@@ -1267,20 +1331,21 @@ def _metadata_of(src) -> list:
 
 
 def _experimental_paths(sources, marks: list[str] = ()) -> list[str]:
-    """The experimental paths the sweeps of ``sources`` took, in the order
-    first named: those the rows name (``experimental``, D51), then those
-    any table's, dataset's, child's or file's metadata names
-    (:func:`_metadata_of`; an empty marked file has no rows to name them);
+    """The experimental paths the sweeps of ``sources`` took: those the rows
+    name (``experimental``, D51), and those any table's, dataset's, child's
+    or file's metadata names (:func:`_metadata_of`; an empty marked file has
+    no rows to name them); each mark checked (D57), the union sorted (D56);
     none for unlabelled rows."""
-    from constellation.massspec.sweep.queries import EXPERIMENTAL_KEY
+    from constellation.massspec.sweep.queries import (
+        EXPERIMENTAL_KEY,
+        canonical_experimental,
+        experimental_paths_of,
+    )
 
-    raws = list(marks) + [m.get(EXPERIMENTAL_KEY) for src in _sources(sources) for m in _metadata_of(src) if m]
-    paths: list[str] = []
-    for raw in raws:
-        for path in [] if raw is None else json.loads(raw):
-            if path not in paths:
-                paths.append(path)
-    return paths
+    raws = [("a row's experimental column", m) for m in marks]
+    raws += [("an input's metadata", m.get(EXPERIMENTAL_KEY)) for src in _sources(sources)
+             for m in _metadata_of(src) if m]  # fmt: skip
+    return canonical_experimental(*(experimental_paths_of(raw, where) for where, raw in raws))
 
 
 def _experimental_metadata(sources, marks: list[str] = ()) -> dict[bytes, bytes]:
