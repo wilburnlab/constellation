@@ -7,7 +7,8 @@ finds by chance. The methods (``DECOY_METHODS``):
 ``reverse-interior`` (the default)
     EncyclopeDIA's rule: the first and last residue stay, the residues
     between are reversed (``PeptideUtils`` in EncyclopeDIA 6.9.23; see
-    ``docs/plans/encyclopedia-6.9.23-search-algorithms.md``). Keeping both
+    ``docs/plans/search-space.md``, "Decoys", which also records where this
+    package departs from it: I and L are two residues). Keeping both
     termini keeps a tryptic peptide tryptic and its N-terminal chemistry.
 ``shuffle-interior``
     The same termini kept, the interior shuffled, seeded by the target, so

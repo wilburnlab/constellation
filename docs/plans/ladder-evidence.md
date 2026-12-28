@@ -3949,6 +3949,31 @@ reviews of `aa9c170` (`/var/tmp/ladder-review/claude/s2id-boundaries.md`, `s2id-
        less its A, onto the light `PECPTIDEK`) has a test, which a mutation of its remap fails; PR C's
        routes test is split so decision 113 and decision 114 are each held alone (C33).
 
+121. **The Claude review of decisions 117–120** (2026-12-28; reports
+     `/var/tmp/ladder-review/claude/s2il-{boundaries,science-exec}.md`). No defect in what 865e88c does;
+     the findings were tests that passed on wrong code, one order dependence, and documentation.
+     - **Tests that held nothing** (boundaries F1 Medium, F2–F4; `tests/test_search_space_il_routes_review.py`
+       and the strengthened pair in `test_search_space_il_and_routes.py`, each failing under the mutation
+       named): the decoy-set route onto a decoy span of the same molecule in another form, by a label
+       (`<34S>APECPTIDEK` less its A onto `PEC[UNIMOD:368]PTIDEK`) and through a Met loss (M8, which
+       turned that path off and passed all 851 search-space tests); `--resume` against both budgets at N
+       and N−1, beside a fresh build (M10–M12); `decoy_deletions_equal_to_decoy` mirroring the targets'
+       count across `build(P)` and `build(reverse P)` (M13); `FAMILY_SCHEME` pinned at `family-v3` (M20).
+     - **Decoy sets settled by index** (science F4, Low, also on `aa9c170`): peptide-level sets shared what
+       earlier ones took in the order given, so set 0's decoys (the FDR's) changed with an entrapment set
+       listed first; they are now settled by index and `counts["decoy_sets"]` listed by set. The CLI
+       numbers sets in order, so only the API changes. No stage key changes (the order given stays in the
+       settings).
+     - **The CLI prints** `decoy_deletions_equal_to_decoy` and `routes_unrecorded` (boundaries F4), both
+       already in the manifest.
+     - **Documentation:** the reach of unrecorded routes (science F2, below); the search-space module
+       docstring, which still said a deletion equal to a target is dropped with I and L made one
+       (boundaries F5); the test file's fails-before claim (41 of 50, science F5); `decoys.py`'s citation of
+       a plan that does not exist (science F6).
+     - **Left for the PI:** science F1 (shuffle-interior decoys of I/L-twin targets are not twins) and F3
+       (a decoy that is its own target's I/L twin), with the lead's recommendations; boundaries F6 (stale
+       spaces warned, not refused), in the PI list below.
+
 **Not fixed: an unrecorded route still breaks M1** (science F2, Medium; a departure from the brief, which
 preferred recording it). With excision off and a variable Met-loss, the target `AEPTMDEK` is spelled
 `[UNIMOD:765]-MAEPTMDEK` (its span route ranks first), and its plain deletion route (`AMEPTMDEK` less its
@@ -3958,8 +3983,22 @@ other placement, is the target's identity competitor rather than its localizatio
 it needs a third kind of row (a loss the *spelling* makes that the route does not) or the families to see
 routes the tables do not hold; changing decision 100's spelling order instead would make a deletion spell
 a target. The PI has accepted unrecorded routes as long as they are counted ("if the counts are at least
-recorded, I think that's fine"); the case is counted in `routes_unrecorded` (6 on the 300-protein deletion
-build), and its effect on competition is this one. With excision on, both rows are written and M1 holds.
+recorded, I think that's fine"); the case is counted in `routes_unrecorded`, and its effect on competition
+is this one.
+
+*Its reach, corrected by the Claude review of decisions 117–120 (science F2; decision 121).* It is wider
+than the Met-loss case with excision off, and the "6" above was one build's count, not its reach:
+- **Met loss with excision off.** Every protein-N-terminal span that starts with a single M has its
+  "delete the first M" route unrecorded; M1 breaks wherever such a parent has another M. On human300 with
+  a variable UNIMOD:765 only: 500 routes unrecorded and 100 target parents with M1 broken (3 and 0 with
+  excision on). In 400 random sets, every M1 break found (189 target, 7 decoy) was this case.
+- **C-terminal residue losses, whatever excision is set to.** Lys-loss (UNIMOD:313) and Arg-loss
+  (UNIMOD:1287) do the same at the C-terminus: `APEKAMDLK-[UNIMOD:313]` (the molecule `APEKAMDL`) is also
+  `APEKAMDLK` less its last K, a route that cannot be written, so `APEAMDLK`, the other placement, is its
+  identity competitor. On human300 with excision on and variable 313 and 1287 at Protein C-term: 50
+  routes unrecorded and M1 broken for 26 target parents (e.g. `CKDKQAAAK`, `DKQAAAK`).
+Every such route is counted in `routes_unrecorded` (now printed by `massspec search-space`, decision 121),
+as the PI asked; none of it touches a space without a variable residue loss, which is protostar's.
 
 **For the PI (boundaries F8, Low, not changed):** a span-made target now gains the protein edges of its
 deletion routes (`PROTEIN_PEPTIDE_EDGE` is their projection), so a `.dlib` export's `peptidetoprotein`
@@ -4012,6 +4051,14 @@ The PI accepted, as documented where each is decided:
 - **Today's decisions:** no budget by default (decision 115); every route to a molecule recorded, one
   reference spelling from the primary route (decision 113); unrecorded routes acceptable as long as they
   are counted; I and L two residues everywhere (decision 117).
+
+**For the PI (open, from the Claude review of decisions 117–120, boundaries F6):** a space of an older
+layout or deletions revision is warned about, never refused, by `peptide_families`,
+`targets_from_library` and `subset_proteins`, and is silent through `load_library`, `subset_precursors`,
+`with_content_ids`, `save_library` and `predict_onto` (the `predict-library` CLI warns); `compete` does not
+check it itself, so targets and families saved over a stale space and competed in a later process are not
+warned about, though such a space's decoys lack I/L twins and decoy routes. This follows the existing
+warn-not-refuse convention; whether competition should refuse is the PI's call.
 
 ## 3. The E scorer
 

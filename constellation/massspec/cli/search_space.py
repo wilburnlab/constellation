@@ -207,10 +207,14 @@ def _print_counts(counts: dict) -> None:
             ("deletion parents too short", counts["deletion_parents_too_short"]),
             ("deletion sequences", counts["deletion_sequences"]),
             ("deletion peptidoforms equal to a target", counts["deletions_equal_to_target"]),
+            ("decoy deletion peptidoforms equal to a decoy", counts.get("decoy_deletions_equal_to_decoy", "-")),
             ("deletion peptidoforms", counts["deletion_peptidoforms"]),
             ("deletion precursors", counts["deletion_precursors"]),
             ("decoy deletion peptidoforms", counts["decoy_deletion_peptidoforms"]),
         ]
+    # routes a molecule has but that cannot be written (a residue loss
+    # spelled through another loss): counted, never silently dropped
+    rows.append(("routes unrecorded", counts.get("routes_unrecorded", 0)))
     width = max(len(name) for name, _ in rows)
     for name, value in rows:
         print(f"  {name:<{width}}  {value:>12,}" if isinstance(value, int) else f"  {name:<{width}}  {value:>12}")

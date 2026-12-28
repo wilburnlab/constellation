@@ -2,7 +2,11 @@
 117–120 of ``docs/plans/ladder-evidence.md`` §2; the PI, 2026-12-28, and
 the Claude review of decisions 113–116).
 
-Each test fails on ``aa9c170``.
+41 of the 50 tests here fail on ``aa9c170``; the other nine (the
+label-route pin, two oracle seeds and six seeds of the one-mass check)
+pass there and hold what it already did (the Claude review of decisions
+117–120, science F5). Tests added by that review's fix round, each with
+the mutation it kills, are in ``test_search_space_il_routes_review.py``.
 """
 
 from __future__ import annotations
@@ -150,10 +154,17 @@ def test_decoy_routes_mirror_target_routes_under_reverse_protein(tmp_path):
 
 
 def test_decoy_routes_are_counted_apart(tmp_path):
+    """A decoy set counts its routes as the targets count theirs: build(P)'s
+    targets and build(reverse P)'s decoys are one population, so the counts
+    mirror where no decoy is dropped as a target's (the Claude review of
+    decisions 117–120, boundaries F4: asserted only >= 1 until then)."""
     p1 = "MAGKAPEPTIDEKAPEPTIDKAG"
-    lib = _build(tmp_path, {"Q": p1[::-1]}, decoys=(DecoySet("reverse-protein"),))
-    counts = lib.metadata["x.constellation.search_space"]["counts"]
-    assert counts["decoy_deletions_equal_to_decoy"] >= 1
+    method = (DecoySet("reverse-protein"),)
+    target = _build(tmp_path / "t", {"P1": p1}, decoys=method).metadata["x.constellation.search_space"]["counts"]
+    decoy = _build(tmp_path / "d", {"Q": p1[::-1]}, decoys=method).metadata["x.constellation.search_space"]["counts"]
+    assert target["decoy_sets"][0]["dropped"] == decoy["decoy_sets"][0]["dropped"] == 0
+    assert decoy["decoy_deletions_equal_to_decoy"] == target["deletions_equal_to_target"] >= 1
+    assert target["decoy_deletions_equal_to_decoy"] == decoy["deletions_equal_to_target"]
 
 
 # ── science F1: a row's residue loss is part of its explanation ────────
@@ -257,19 +268,42 @@ def test_a_deletion_equal_to_a_target_once_a_label_is_dropped_is_its_route(tmp_p
 # ── boundaries F6: --resume holds a finished space to a budget given ───
 
 
-def test_resume_refuses_a_finished_space_over_a_budget_given(tmp_path, capsys):
-    from constellation.massspec.cli.search_space import _build_search_space_parser, _cmd_search_space
+def _cli():
     import argparse
 
-    fasta = _fasta(tmp_path, {"P1": "APEPTIDEKAPEPTIDKAGR"})
+    from constellation.massspec.cli.search_space import _build_search_space_parser, _cmd_search_space
+
     parser = argparse.ArgumentParser()
     _build_search_space_parser(parser.add_subparsers())
+    return lambda argv: _cmd_search_space(parser.parse_args(argv))
+
+
+@pytest.mark.parametrize("budget", ["--max-precursors", "--max-peptidoforms"])
+def test_resume_refuses_a_finished_space_over_a_budget_given(tmp_path, capsys, budget):
+    """At the edge of each budget, on a space with deletions and decoys:
+    --resume keeps a space holding exactly N and refuses one over N-1, as a
+    fresh build does (the Claude review of decisions 117–120, boundaries
+    F2: only --max-precursors 1 was tested, so dropping the peptidoform
+    check, > as >=, and counting target precursors only all passed)."""
+    run = _cli()
+    fasta = _fasta(tmp_path, {"P1": "APEPTIDEKAPEPTIDKAGR", "P2": "MSAMPLEIVDEKR"})
     out = tmp_path / "space"
-    base = ["search-space", "--fasta", str(fasta), "--output-dir", str(out)]
-    assert _cmd_search_space(parser.parse_args(base)) == 0
-    assert _cmd_search_space(parser.parse_args([*base, "--resume"])) == 0
-    assert _cmd_search_space(parser.parse_args([*base, "--resume", "--max-precursors", "1"])) == 1
-    assert "over the budget" in capsys.readouterr().err
+    base = ["search-space", "--fasta", str(fasta), "--output-dir", str(out), "--deletions"]
+    assert run(base) == 0
+    counts = json.loads((out / "manifest.json").read_text())["metadata"]["x.constellation.search_space"]["counts"]
+    if budget == "--max-precursors":
+        n = counts["precursors"] + counts["deletion_precursors"] + counts["decoy_precursors"]
+        assert n > counts["precursors"] + counts["deletion_precursors"] > counts["precursors"]
+    else:
+        n = counts["peptidoforms_planned"]
+    capsys.readouterr()
+    assert run([*base, "--resume", budget, str(n)]) == 0
+    assert run([*base, "--resume", budget, str(n - 1)]) == 1
+    assert "budget" in capsys.readouterr().err
+    assert run([*base, "--resume"]) == 0
+    fresh = ["search-space", "--fasta", str(fasta), "--deletions", budget]
+    assert run([*fresh, str(n), "--output-dir", str(tmp_path / "at")]) == 0
+    assert run([*fresh, str(n - 1), "--output-dir", str(tmp_path / "under")]) != 0
 
 
 # ── an independent oracle, I and L apart ───────────────────────────────

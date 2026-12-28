@@ -23,10 +23,14 @@ holds every single-residue deletion of its spans as a hypothesis beside
 the targets (``docs/plans/ladder-evidence.md`` §2): one per run of one
 residue, enumerated with the same rules under its parent span's
 protein-terminal context, recorded in ``PEPTIDE_DELETION_TABLE``
-(parent span, position, run length, residue), dropped where it is a
-target's molecule (I and L made one, and a global label that changes no
-atom of the chain as its modifications leave it dropped), and given
-decoys of its own by the same decoy sets. Its family keys are
+(parent span, position, run length, residue, and any residue loss it was
+spelled through), and given decoys of its own by the same decoy sets. A
+deletion that is a target's molecule is no row of its own: its rows are
+recorded on that target as routes to it (a label that changes no atom of
+the chain as its modifications leave it is no edit; I and L are two
+residues, so an I/L twin of a target is a peptide of its own), and the
+same holds in each decoy set's namespace. A route that cannot be written
+is counted (``routes_unrecorded``). Its family keys are
 ``massspec.library.families.peptide_families``.
 
 A molecule appears once, under its content-derived id
@@ -1967,7 +1971,10 @@ def build_search_space(
     # deletion gets decoys of its own, from the same sets.
     target_peptides = [k for k in range(len(forms)) if keep_peptide[k] and hypothesis[k]]
     decoy_peptides: list[tuple[Peptidoform, str, int, int, list[int]]] = []  # (form, key, target, set, order)
-    peptide_sets = [ds for ds in s.decoys if ds.level == "peptide"]
+    # Settled by index, not in the order given: a set takes what an earlier
+    # one made, so set 0 (the FDR's) must not depend on whether another was
+    # listed first (the Claude review of decisions 117–120, science F4).
+    peptide_sets = sorted((ds for ds in s.decoys if ds.level == "peptide"), key=lambda ds: ds.index)
     decoy_counts: list[dict[str, Any]] = []
     if peptide_sets:
         # A decoy is compared as the molecule it is: a target's residue-loss
@@ -2113,7 +2120,7 @@ def build_search_space(
     counts["precursors"] = n_target_precursors
     counts["decoy_peptidoforms"] = int(protein_decoys.sum()) + len(decoy_peptides)
     counts["decoy_precursors"] = n_decoy_precursors
-    counts["decoy_sets"] = decoy_counts
+    counts["decoy_sets"] = sorted(decoy_counts, key=lambda d: d["set"])
     if s.deletions is not None:
         counts["deletion_peptidoforms"] = int(deletion_kept.sum())
         counts["deletion_precursors"] = n_deletion_precursors
