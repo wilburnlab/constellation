@@ -361,13 +361,17 @@ def _co_isolation(sub, totals):
 
 
 def _check_experimental(value) -> tuple[str, ...] | None:
-    """A reducer's ``experimental``: None (each batch's plan says), or the
-    paths the sweep's whole plan takes (``QueryPlan.experimental_paths``),
-    distinct strings, in order."""
+    """A reducer's ``experimental``: None (the sweep's whole plan says), or
+    the paths the sweep's whole plan takes (``QueryPlan.experimental_paths``)
+    as a tuple or list of distinct non-empty strings, in order. Nothing else
+    (D63, the Claude review of PR C after the merges, boundaries F3: a
+    generator was consumed by the check and became (), a dict was taken as
+    its keys, a set in hash order)."""
     if value is None:
         return None
-    if isinstance(value, str) or not all(isinstance(x, str) and x for x in value):
-        raise ValueError("experimental names the experimental paths a sweep takes, a sequence of strings, or None")
+    if not isinstance(value, (tuple, list)) or not all(isinstance(x, str) and x for x in value):
+        raise ValueError("experimental names the experimental paths a sweep takes, as a tuple or list of strings, "
+                         f"or None, not {value!r}")  # fmt: skip
     out = tuple(value)
     if len(set(out)) != len(out):
         raise ValueError("experimental names a path twice")
@@ -375,15 +379,30 @@ def _check_experimental(value) -> tuple[str, ...] | None:
 
 
 def _batch_experimental(batch, given: tuple[str, ...] | None) -> tuple[str, ...]:
-    """The experimental paths of the sweep a batch is of: ``given`` (the
-    whole plan's, from :func:`score_ladder`), else the batch's own plan's at
-    its levels, with the MS2 shadows' own isotopes where they are excluded
-    (``sweep.queries.begin_experimental``'s rule)."""
-    if given is not None:
-        return given
-    plan = batch.plan
-    sh = batch.settings.shadows_for(2)
-    return tuple(plan.experimental_paths(levels=plan.levels, shadows=sh is not None and sh.exclude_own))
+    """The experimental paths of the sweep a batch is of (D63): the sweep's
+    whole plan's (``SweepSettings._experimental``, which :func:`sweep` hands
+    every batch), else, for a batch made outside a sweep, the batch's own
+    plan's at its levels, with the MS2 shadows' own isotopes where they are
+    excluded (``sweep.queries.begin_experimental``'s rule). Never the
+    batch's plan inside a sweep: under precursor-major that is a unit's, and
+    a labelled query in no unit's reach left one layout's rows unmarked (the
+    Claude review of PR C after the merges, science F1). ``given`` (the
+    whole plan's, from :func:`score_ladder`) is taken when it names every
+    path the sweep's plan takes, and refused otherwise (boundaries F3: ()
+    or another path wrote unmarked rows of an experimental sweep); a path
+    beyond them only marks more."""
+    whole = getattr(batch.settings, "_experimental", None)
+    if whole is None:
+        plan = batch.plan
+        sh = batch.settings.shadows_for(2)
+        whole = tuple(plan.experimental_paths(levels=plan.levels, shadows=sh is not None and sh.exclude_own))
+    if given is None:
+        return tuple(whole)
+    missing = [p for p in whole if p not in given]
+    if missing:
+        raise ValueError(f"experimental={list(given)!r} leaves out {missing}, which the sweep's plan takes: give "
+                         "the plan's experimental_paths, or None")  # fmt: skip
+    return given
 
 
 def _stamped(schema: pa.Schema, experimental: tuple[str, ...] | None) -> pa.Schema:
@@ -534,6 +553,9 @@ class LadderIonReducer:
         if batch.settings.shadows_for(2).cells != "eligible":
             raise ValueError("the ion rows of a fit need a chance count on every cell: MS2 shadows with "
                              "cells='eligible'")  # fmt: skip
+        # Its outputs name ``experimental``: refused short of the sweep's
+        # plan's paths, as the scorer's (D63).
+        _batch_experimental(batch, self.experimental)
         acq = _acquisition(batch, self.acquisition_id)
         parts = []
         for sub in _chunks(batch, self.max_queries):
