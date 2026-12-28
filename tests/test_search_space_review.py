@@ -32,7 +32,7 @@ from constellation.core.sequence.protein import (
     peptide_mass,
     peptide_masses,
 )
-from constellation.massspec.library.decoys import DecoySet, il_key
+from constellation.massspec.library.decoys import DecoySet
 from constellation.massspec.library.digest import precursors_from_library
 from constellation.massspec.library.io import load_library, save_library
 from constellation.massspec.library.search_space import (
@@ -382,12 +382,17 @@ def test_conflicting_fixed_terminal_aliases_are_rejected(tmp_path, reverse):
         _build(tmp_path, rules=rules[::-1] if reverse else rules)
 
 
-def test_reverse_protein_decoys_cannot_be_spectrally_identical_to_targets(tmp_path):
+def test_reverse_protein_decoys_are_never_a_targets_sequence_but_may_be_its_il_twin(tmp_path):
+    """A decoy is never a target's sequence; an I/L twin of one is a decoy
+    like any other (PI, 2026-12-28, decision 117: I and L give different
+    fragment ions and retention times). Until then ALIA, AILA's reversal,
+    was dropped as one of its masses and fragments."""
     lib = _build(tmp_path, "AILA", decoys=(DecoySet("reverse-protein"),))
     rows = lib.peptides.to_pylist()
-    target = {il_key(r["sequence"]) for r in rows if not r["is_decoy"]}
-    decoy = {il_key(r["sequence"]) for r in rows if r["is_decoy"]}
+    target = {r["sequence"] for r in rows if not r["is_decoy"]}
+    decoy = {r["sequence"] for r in rows if r["is_decoy"]}
     assert not target & decoy
+    assert "ALIA" in decoy
 
 
 def test_shuffle_collision_resolution_is_input_order_independent(tmp_path):

@@ -163,8 +163,15 @@ def targets_from_library(library: object) -> pa.Table:
     also the gating centre (``rt_center``) only when that scale is a run's
     own seconds (``observed``, or unstated). A model's time is no run's
     clock: until 2026-11-07 it was used as one, so a window around it
-    gated scans in the wrong place.
+    gated scans in the wrong place. A search space made by older code is
+    warned about, as ``subset_proteins`` warns (the Claude review of
+    decisions 113–116, boundaries F3: the ladder read one silently).
     """
+    from constellation.massspec.library.library import Library
+    from constellation.massspec.library.search_space import check_search_space_layout
+
+    if isinstance(library, Library):
+        check_search_space_layout(library)
     precursors: pa.Table = library.precursors  # type: ignore[attr-defined]
     peptides: pa.Table = library.peptides  # type: ignore[attr-defined]
     joined = _attach_modseq(precursors, peptides)

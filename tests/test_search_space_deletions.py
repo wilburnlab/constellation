@@ -13,7 +13,7 @@ from pathlib import Path
 import pyarrow.compute as pc
 import pytest
 
-from constellation.massspec.library.decoys import DecoySet, il_key
+from constellation.massspec.library.decoys import DecoySet
 from constellation.massspec.library.families import peptide_families
 from constellation.massspec.library.ids import with_content_ids
 from constellation.massspec.library.io import load_library, save_library
@@ -112,6 +112,11 @@ def library_digest(library) -> dict[str, str]:
     for name in ("max_peptidoforms", "max_precursors"):
         if recorded.get(name) is None:
             recorded[name] = 5_000_000
+    # The layout is 3 since 2026-12-28 (decision 117: I and L two residues
+    # in decoys); none of these spaces holds an I/L twin, so the rest is
+    # main's, layout 2.
+    if meta.get("x.constellation.search_space", {}).get("layout") == 3:
+        meta["x.constellation.search_space"]["layout"] = 2
     for record in meta.get("x.constellation.search_space", {}).get("inputs", []):
         record["path"] = Path(record["path"]).name
     out["metadata"] = hashlib.sha256(json.dumps(meta, sort_keys=True).encode()).hexdigest()
@@ -291,11 +296,12 @@ def test_the_pool_gives_the_expected_deletions_and_provenance(tmp_path: Path) ->
     counts = lib.metadata[SEARCH_SPACE_METADATA_KEY]["counts"]
     deletions = lib.peptides.filter(pc.invert(lib.peptides.column("is_decoy")))
     # An oracle apart from deletions_of: every sequence less any one residue,
-    # less those a target is with I and L made one (no terminal rule or
-    # label here sets a deletion's forms apart from a target's).
-    targets = {il_key(seq) for seq in POOL.values()}
+    # less those a target is (no terminal rule or label here sets a
+    # deletion's forms apart from a target's; I and L two residues, decision
+    # 114: an I/L twin of a target is a deletion of its own).
+    targets = set(POOL.values())
     every = {seq[:i] + seq[i + 1 :] for seq in POOL.values() for i in range(len(seq))}
-    expected = {d for d in every if il_key(d) not in targets}
+    expected = {d for d in every if d not in targets}
     held = set(deletions.column("sequence").to_pylist()) - set(POOL.values())
     assert held == expected
     # Every non-decoy peptide is a target or a deletion, and a deletion is a hypothesis.
@@ -407,8 +413,8 @@ def test_decoys_are_deduplicated_against_deletions(tmp_path: Path) -> None:
     assert decoy_of(off, "PEPTIDEK") == "PEDITPEK"
     assert decoy_of(on, "PEPTIDEK") != "PEDITPEK"
     assert _rows(on, "PEDITPEK")["is_decoy"] is False
-    hypotheses = {il_key(s) for s in on.peptides.filter(pc.invert(on.peptides.column("is_decoy"))).column("sequence").to_pylist()}
-    decoys = {il_key(s) for s in on.peptides.filter(on.peptides.column("is_decoy")).column("sequence").to_pylist()}
+    hypotheses = set(on.peptides.filter(pc.invert(on.peptides.column("is_decoy"))).column("sequence").to_pylist())
+    decoys = set(on.peptides.filter(on.peptides.column("is_decoy")).column("sequence").to_pylist())
     assert not hypotheses & decoys
 
 
@@ -442,9 +448,9 @@ def test_reverse_protein_decoys_are_deduplicated_against_deletions(tmp_path: Pat
     acc = dict(zip(on.proteins.column("protein_id").to_pylist(), on.proteins.column("accession").to_pylist(), strict=True))
     pp = on.protein_peptide.filter(pc.equal(on.protein_peptide.column("peptide_id"), pid))
     assert [acc[p] for p in pp.column("protein_id").to_pylist()] == ["B"]
-    hypotheses = {il_key(s) for s in on.peptides.filter(pc.invert(on.peptides.column("is_decoy"))).column("sequence").to_pylist()}
+    hypotheses = set(on.peptides.filter(pc.invert(on.peptides.column("is_decoy"))).column("sequence").to_pylist())
     decoys = on.peptides.filter(on.peptides.column("is_decoy"))
-    assert not hypotheses & {il_key(s) for s in decoys.column("sequence").to_pylist()}
+    assert not hypotheses & set(decoys.column("sequence").to_pylist())
     # deletions of decoy proteins' spans are decoys of their set
     fam = peptide_families(on).join(on.peptides.select(["peptide_id", "is_decoy", "decoy_set"]), keys="peptide_id")
     decoy_deletions = fam.filter(pc.and_(fam.column("is_deletion"), fam.column("is_decoy")))
@@ -494,9 +500,11 @@ def test_family_keys_of_the_plans_examples(tmp_path: Path) -> None:
     fam = _families(lib)
     ident = {k: v["identity_family"] for k, v in fam.items()}
     local = {k: v["localization_family"] for k, v in fam.items()}
-    # I = L: one identity and one localization (not each other's competitors)
-    assert ident["PEPTLDEK"] == ident["PEPTIDEK"]
-    assert local["PEPTLDEK"] == local["PEPTIDEK"]
+    # I and L two residues (PI, 2026-12-28, decision 117): two targets, two
+    # identities, each the other's identity competitor (until then one
+    # identity and one localization, never each other's competitors)
+    assert ident["PEPTLDEK"] != ident["PEPTIDEK"]
+    assert local["PEPTLDEK"] != local["PEPTIDEK"]
     # two placements of one Met-ox: one identity, different localization
     assert ident["AM[UNIMOD:35]SAMEGLR"] == ident["AMSAM[UNIMOD:35]EGLR"]
     assert local["AM[UNIMOD:35]SAMEGLR"] != local["AMSAM[UNIMOD:35]EGLR"]
@@ -542,9 +550,9 @@ def test_decoy_families_mirror_their_targets(tmp_path: Path) -> None:
         assert len(rows) == 1, modseq
         return rows[0]
 
-    # I/L twins have I/L-twin decoys: one family
-    assert decoy("PEPTIDEK")["identity_family"] == decoy("PEPTLDEK")["identity_family"]
-    assert decoy("PEPTIDEK")["localization_family"] == decoy("PEPTLDEK")["localization_family"]
+    # I/L twins are two targets with a decoy each, of two families (decision
+    # 117; until then I/L-twin decoys of one family)
+    assert decoy("PEPTIDEK")["identity_family"] != decoy("PEPTLDEK")["identity_family"]
     # Met-ox placements: one identity, different localization
     a, b = decoy("AM[UNIMOD:35]SAMEGLR"), decoy("AMSAM[UNIMOD:35]EGLR")
     assert a["identity_family"] == b["identity_family"] and a["localization_family"] != b["localization_family"]

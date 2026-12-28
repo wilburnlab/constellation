@@ -90,8 +90,8 @@ def _build_search_space_parser(subs: argparse._SubParsersAction) -> None:
                    help="Also hold every single-residue deletion of each span, a hypothesis beside the "
                         "targets (not a decoy): one per run of one residue (PPP gives one), enumerated "
                         "with the same modification rules under the parent span's protein-terminal "
-                        "context, dropped where it is a target's molecule (I = L, and a label that changes no atom "
-                        "of the chain is no edit), with decoys of its own from the same decoy sets. Recorded in peptide_deletions.parquet. Off by "
+                        "context, recorded on a target as a route where it is that target's molecule (I and L are two residues; "
+                        "a label that changes no atom of the chain is no edit), with decoys of its own from the same decoy sets. Recorded in peptide_deletions.parquet. Off by "
                         "default.")
     g.add_argument("--deletion-min-parent-length", type=int, default=None, metavar="N",
                    help="Make deletions only of spans at least N residues long (default 6, at least 3; needs "
@@ -264,6 +264,14 @@ def _cmd_search_space(args: argparse.Namespace) -> int:
             print(f"error: {exc}", file=sys.stderr)
             return 1
         if is_done(out, key) and args.resume:
+            # A budget is not in the key (decision 115), so a finished space
+            # over one given now is refused as a fresh build would be (the
+            # Claude review of decisions 113–116, boundaries F6: it was
+            # "already built").
+            over = _over_budget(out, settings)
+            if over:
+                print(f"error: {over}", file=sys.stderr)
+                return 1
             print(f"already built: {out}")
             return 0
         if not args.resume:
@@ -282,6 +290,31 @@ def _cmd_search_space(args: argparse.Namespace) -> int:
     print(f"search space → {out}")
     _print_counts(counts)
     return 0
+
+
+def _over_budget(out, settings) -> str | None:
+    """What a finished space at ``out`` holds beyond a budget ``settings``
+    give (its recorded counts, as the build checks them), or None."""
+    import json
+
+    from constellation.massspec.library.search_space import SEARCH_SPACE_METADATA_KEY
+
+    if settings.max_peptidoforms is None and settings.max_precursors is None:
+        return None
+    try:
+        manifest = json.loads((out / "manifest.json").read_text())
+        counts = manifest["metadata"][SEARCH_SPACE_METADATA_KEY]["counts"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return f"{out} records no counts to hold to the budget given; rebuild it without --resume"
+    planned = counts.get("peptidoforms_planned")
+    if settings.max_peptidoforms is not None and isinstance(planned, int) and planned > settings.max_peptidoforms:
+        return (f"the search space at {out} holds over {settings.max_peptidoforms:,} peptidoforms ({planned:,} "
+                "planned), its budget; narrow it or raise max_peptidoforms")  # fmt: skip
+    total = sum(int(counts.get(c) or 0) for c in ("precursors", "deletion_precursors", "decoy_precursors"))
+    if settings.max_precursors is not None and total > settings.max_precursors:
+        return (f"the search space at {out} holds {total:,} precursors, over the budget of "
+                f"{settings.max_precursors:,}; narrow it or raise max_precursors")  # fmt: skip
+    return None
 
 
 __all__ = ["_build_search_space_parser", "_cmd_search_space"]

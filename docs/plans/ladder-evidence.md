@@ -3827,7 +3827,8 @@ the PI, independent peptides rather than alleles).
      `observable_keys` gives molecules, I and L made one, so `WPEPTLDEK` less W (`PEPTLDEK`) was dropped
      beside the target `PEPTIDEK`. It is now compared as the molecule itself (`observable_keys(...,
      il=False)`: a label changing no atom of the chain is still dropped, being the same molecule), and
-     kept. Where I and L are still made one, all decoy-validity or family rules, see the audit below.
+     kept. Where I and L were still made one, all decoy-validity or family rules, see the audit below
+     (all changed since, decision 117).
 115. **No budget by default.** `max_peptidoforms` and `max_precursors` default to None (the CLI's too);
      given, they refuse as before. The counts before and after the build are recorded either way. A
      budget is not in the stage key (it refuses a build or changes nothing of it), so every space's key
@@ -3837,8 +3838,8 @@ the PI, independent peptides rather than alleles).
      provenance a deletion space holds). Families need no version: a library without target deletion rows
      gives the families it gave.
 
-**Where I and L are still made one (audit, for the PI).** Every place the search space and families
-make I and L one, after this round:
+**Where I and L were still made one (audit, for the PI; every row changed since, decision 117).** Every
+place the search space and families made I and L one, after decisions 113–116:
 
 | Where | What it does | Class | Changed? |
 |---|---|---|---|
@@ -3867,6 +3868,143 @@ variable 765, 766, Protein-N-term Acetyl and Oxidation): 7,482 targets now carry
 (and their decoys mirrored ones: deletion rows 1,423,834 → 1,441,097); 11 I/L-twin deletions are now
 peptides (with their 11 decoys, 1,428,105 → 1,428,127 peptides); 6 routes unrecorded (decision 113's
 case); `deletions_equal_to_target` 7,510 → 7,499 (the 11 twins); 133.6 → 135.6 s, 5.71 → 5.76 GB.
+
+#### I and L apart everywhere, and the review of decisions 113–116 (2026-12-28)
+
+The PI, on the audit above: "I/L are different amino acids and need to be thought of as such. They will
+produce different fragment ions and RTs; any decoy generation should be working from predictions off of a
+NN anyway (JChronologer, Koina, or what will be the model built from the revised protostar data)", and,
+asked which rules that covers, "Treat I and L apart everywhere": every row of the audit changes, decoy
+validity and family keys alike. The same round fixes the High and Medium findings of the two Claude
+reviews of `aa9c170` (`/var/tmp/ladder-review/claude/s2id-boundaries.md`, `s2id-science-exec.md`).
+
+117. **I and L are two residues everywhere** (PI). No code in the search space, its decoys or its families
+     makes them one any more; `decoys.il_key`, `families._il_residues` and `observable_keys(..., il=)` are
+     gone. A decoy whose sequence is a target's I/L twin is made (it gives way only to a target's exact
+     sequence); I/L-twin targets get decoys by the method's own rule, each its own (they shared one
+     order); a reversed protein's deletion that is a span's I/L twin is made; I/L twins share no family by
+     being twins, so two I/L-twin targets are each other's identity competitors and E measures the margin
+     between them; a deletion's parent and deleted residue keep I and L, so the deletion of an I and of an
+     L are two explanations. **EncyclopeDIA** makes I and L one in its decoy collision test; this departs
+     from it. `SEARCH_SPACE_LAYOUT` is 3 (every space with decoys may change); `FAMILY_SCHEME` is
+     `family-v3`, so every family id changes.
+
+     | Where (now) | Before | After |
+     |---|---|---|
+     | `search_space.py:1627` (deletions of a decoy protein's spans) | dropped where equal to any span with I = L (`any_il`) | kept, compared as molecules once made (decision 119) |
+     | `search_space.py:1949` (`target_seqs`, `collides`) | a reversed protein's peptide equal to a target's with I = L dropped | dropped only where equal to a target's sequence |
+     | `search_space.py:1972` (`taken`) | peptide-level decoys checked with I = L | checked by sequence |
+     | `decoys.py:280, 298` (`peptide_decoys`) | one order per I/L class of targets; candidates checked with I = L | one order per target sequence; candidates checked by sequence |
+     | `families.py:592` (the molecule token) | I and L made one (`_il_residues`) | the molecule as written |
+     | `families.py:523, 601` (`_identity`) | parent and deleted residue with I = L | as written |
+     | `families.observable_keys` | `il=True` by default | no switch; I and L apart |
+
+118. **A deletion row's residue loss is part of its explanation** (science F1, High). A row records the loss
+     through which its parent less the run makes the peptide (`n_loss` / `c_loss`, the tenth review), but
+     the families wrote its explanation as (parent, the peptide's edits, `del:X`), so `AEPTMDEK` (the
+     target, with the row (`MMAEPTMDEK`, the MM run, M, `UNIMOD:765`)) shared an explanation with
+     `MMAEPTDEK`, one methionine heavier, and was set beside it as a localization alternative while its
+     true one, `[UNIMOD:765]-MMAEPTDEK`, was an identity competitor. The row's loss is now an edit of the
+     explanation, by its accession, as a spelled loss is. A property test holds every identity family to
+     one mass on random builds with a variable Met-loss and reverse-protein decoys (6 of 12 fail on
+     `aa9c170`).
+119. **Routes in a decoy set's own namespace** (boundaries F1, High; science F4). Decisions 113 and 114
+     applied to targets only: a reversed protein's deletion equal to any span (I = L) was dropped before
+     its forms were made, and a decoy span peptide kept none of its deletion rows. So under reverse-protein
+     on human300, 5,054 target peptides were both cut and a deletion against 0 decoys, and `APPTIDEK` and
+     `APEPTIDK` were localization alternatives as targets and identity competitors as decoys. A reversed protein's deletion is now kept and compared as a molecule with its own set's decoy
+     spans: one that is a decoy span's molecule is a route of that decoy (its rows on the decoy's peptide,
+     counted in `decoy_deletions_equal_to_decoy`); one that is a target's sequence is still dropped. Built
+     from `reverse(P1)`, the decoys hold P1's targets' routes, `is_deletion` and family structure (test).
+     On human300 the decoys now hold 4,661 such peptides and 4,677 routes; the 300 reversed proteins built
+     as targets hold 4,669 and 4,685, and the 8 peptides between them are exactly the reversed peptides
+     that are a target's sequence (`DRERDR`, `SRSRSR`, ...), which no decoy may be. (Reversal cuts a
+     protein elsewhere, so the decoys' count is not the targets' 5,054.) `MODE_REVISIONS["deletions"]`
+     is 3.
+120. **The rest of the review.**
+     - **The population covers what the families read** (boundaries F2, Medium). The families read which
+       peptides a span makes and each deletion row's loss; the population fingerprint did not, so a
+       protein subset that kept every peptide and deletion row and dropped a span edge passed
+       `check_family_population` with other families. It now covers both (where there are deletions);
+       `FAMILY_FINGERPRINT_VERSION` 5.
+     - **An older space is warned about where families and targets are read** (boundaries F3, Medium):
+       `peptide_families` and `targets_from_library` call `check_search_space_layout`, as `subset_proteins`
+       and `predict-library` do (a warning, the convention).
+     - **`deletions_equal_to_target` counts only routes recorded** (science F2b): a deletion whose every
+       route onto the target went unrecorded was counted there too. Its routes are in `routes_unrecorded`.
+     - **`--resume` holds a finished space to a budget given** (boundaries F6): a budget is not in the key
+       (decision 115), so `--resume --max-precursors 1` on a 662-precursor space said "already built"; it
+       now refuses from the recorded counts, as a fresh build does.
+     - **0 as a budget** (boundaries F7, Low): documented, not changed. In `SearchSpaceSettings` 0 is a
+       budget of none and refuses every build; on the command line `--max-peptidoforms 0` and
+       `--max-precursors 0` mean no limit, as they always have.
+     - **Tests** (boundaries F4, F5; science F5): the label-equal route (`<34S>APECPTIDEK` under Cys->Dha,
+       less its A, onto the light `PECPTIDEK`) has a test, which a mutation of its remap fails; PR C's
+       routes test is split so decision 113 and decision 114 are each held alone (C33).
+
+**Not fixed: an unrecorded route still breaks M1** (science F2, Medium; a departure from the brief, which
+preferred recording it). With excision off and a variable Met-loss, the target `AEPTMDEK` is spelled
+`[UNIMOD:765]-MAEPTMDEK` (its span route ranks first), and its plain deletion route (`AMEPTMDEK` less its
+first M) cannot be written: a deletion row says the parent less the run (less the row's loss) *is* the
+peptide's spelled sequence, and here the spelling carries a residue the deletion lacks. So `AMEPTDEK`, the
+other placement, is the target's identity competitor rather than its localization alternative. Recording
+it needs a third kind of row (a loss the *spelling* makes that the route does not) or the families to see
+routes the tables do not hold; changing decision 100's spelling order instead would make a deletion spell
+a target. The PI has accepted unrecorded routes as long as they are counted ("if the counts are at least
+recorded, I think that's fine"); the case is counted in `routes_unrecorded` (6 on the 300-protein deletion
+build), and its effect on competition is this one. With excision on, both rows are written and M1 holds.
+
+**For the PI (boundaries F8, Low, not changed):** a span-made target now gains the protein edges of its
+deletion routes (`PROTEIN_PEPTIDE_EDGE` is their projection), so a `.dlib` export's `peptidetoprotein`
+lists `APEPTIDK` under P1 and P2 though P2 only makes it as a deletion of `APEPTIDEK`, and the export's
+deletion warning counts such targets among deletion peptides. The `.dlib` has no field to say which edge
+is a deletion route; our own tables do (`SPAN_PEPTIDE_EDGE` against `PEPTIDE_DELETION_TABLE`), so the
+recommendation is to leave the export as it is, its warning saying so.
+
+**Measured on human300** (300 human proteins, `Deletions()`, the branch before (`aa9c170`) and after;
+`/var/tmp/s2-fix11/h300.py`):
+
+| | reverse-protein before | after | reverse-interior before | after |
+|---|---|---|---|---|
+| peptides | 940,643 | 940,960 | 944,711 | 944,869 |
+| span + deletion peptides, targets / decoys | 5,054 / 0 | 5,054 / 4,661 | 5,054 / 5,052 | 5,054 / 5,053 |
+| `deletions_equal_to_target` / `decoy_deletions_equal_to_decoy` | 5,070 / — | 5,070 / 4,677 | 5,070 / — | 5,070 / 0 |
+| I/L-twin groups / sharing an identity family | 9,501 / 9,501 | 9,536 / 696 | 9,510 / 9,510 | 9,521 / 695 |
+| identity families of several masses | 0 | 0 | 0 | 0 |
+| build / families (s) | 90.5 / 19.0 | 93.5 / 19.0 | 74.5 / 19.4 | 75.4 / 19.2 |
+
+The I/L-twin groups that still share a family are all deletions with one explanation, not twins made
+one: `GLILISPQNPLG...` less one L is `GILISPQNPLG...` or `GLIISPQNPLG...`, two placements of one deletion,
+so one identity family and two localizations (695 of 695 under reverse-interior, by inspection). `routes_unrecorded` is absent from human300's counts:
+the measurement has no variable Met-loss.
+
+**Tests.** `tests/test_search_space_il_and_routes.py`: 50 tests, 41 failing on `aa9c170` (the other 9 are
+the label route, a pin a mutation fails, and oracle and mass cases that pass there too). Among them an
+independent oracle (no production imports; from the science review's `oracle.py`, I and L apart) on 24
+random protein sets: one row per molecule, every route recorded, the oracle's identity families (so M1
+holds), one composition per family and one molecule per localization. Changed pins: I/L twins two
+families (`test_search_space_deletions.py`, `test_search_space_deletions_review.py`), their decoys each
+the method's own (`test_massspec_search_readiness.py`), a decoy that is a target's I/L twin made
+(`test_search_space_review.py`), the layout (3), the deletions revision (3), the fingerprint version (5),
+and `deletions_equal_to_target` (the ninth review's Met-loss tests).
+
+#### Confirmed by the PI, 2026-12-28
+
+The PI accepted, as documented where each is decided:
+- **§2:** decision 102 (the planned count, and so a budget, is an upper bound; the build's count is
+  exact); decision 104 (UNIMOD:822 and Amidated one row or two by mass, per label set); decision 105
+  (UNIMOD:923 is chemistry, decision 91 reversed); the build about 9 % slower on 3,000 proteins (the tenth
+  review's cost table).
+- **§1.3:** decision 89 (a fragment's own H₂O / NH₃ losses an option, off by default); decisions 63 and 68
+  (a heavier isotope's lighter forms, ⁸²Se and ⁵⁷Fe, and S-1) and the refusal of a depleted global label
+  (`<12C>`), all deferred to the isotope-reweighting follow-up (an enrichment as a per-site reweighting of
+  natural abundance); decision 59's routes the guards cannot see, accepted as they stand.
+- **PR C's merge of §2 and §1.3:** a label naming atoms its residue lacks is refused; TMT's experimental
+  mark (the sweep's, not core's) and the two experimental-warning helpers are left as they are, for the
+  reweighting follow-up.
+- **Today's decisions:** no budget by default (decision 115); every route to a molecule recorded, one
+  reference spelling from the primary route (decision 113); unrecorded routes acceptable as long as they
+  are counted; I and L two residues everywhere (decision 117).
 
 ## 3. The E scorer
 
@@ -5807,6 +5945,22 @@ joined to targets by `peptide_id`).
     `tests/test_massspec_search_ladder_compete_routes.py` builds the reviewer's library and reads it
     through `FamilyIndex.of`. Its main test fails on `7685dd9` (APEPTIDK is APPTIDEK's identity
     competitor); its other test, a composition that stays an identity competitor, is a pin.
+  - C33. **I and L apart in competition, and decision 113 held alone** (§2 decisions 117–120, merged
+    here; the Claude boundaries review of §2, F4). With §2's fix round merged, I/L-twin targets
+    (`APEPTIDEK`, `APEPTLDEK`) are two identity families, so each is the other's identity competitor:
+    E measures the margin between them, where before they were one family and never competed. A
+    deletion that is only a target's I/L twin (`APEPTLDK`, `APEPTLDEK` less E, beside the span
+    `APEPTIDK`) is likewise its own family and an identity competitor (decision 114). On human300 under
+    reverse-interior, 695 of 9,521 I/L-twin groups now share a family, against 9,510 of 9,510 before,
+    and all 695 are two placements of one deletion (§2, "Measured on human300"). Nothing in
+    `compete.py` changes, but the family ids it reads do (`family-v3`), and its population
+    fingerprint (v5) refuses a family table made before. **The routes test isolates decision 113:**
+    C32's fixture held `P2` (`APEPTLDEK`), whose deletion `APEPTLDK` was `APEPTIDK`'s twin under
+    I = L, so its main test passed with decision 113 disabled (the boundaries review's probe p09). The
+    test now builds `P1` alone for 113, and `P1` + `P2` for 114 and 117. **Fails before:** on
+    `d69bcb7` the 114 and I/L-twin tests fail (one family). With decision 113's route rows mutated out
+    of `d69bcb7`, the P1-only test fails too. The P1 + P2 copy of the 113 test still passes there (the
+    twin's rescue the review found), so it pins the merged code only.
 - **Not done.**
   - Rank-1 agreement with the prototype's `percand` on a real run needs protostar's output; the PI
     runs it.
@@ -6156,9 +6310,10 @@ Still open:
 - **Families over indirect links** (§2 decision 14): keep the transitive closure, with a population
   fingerprint (built), or move to explanation-set competition in PR C's second pass? Recommended: keep
   it, and measure multi-explanation families on a real pool first.
-- **Deletion decoys' exclusion rule** (§2, after the second review): target deletions are excluded as
-  molecules, a reversed protein's deletions by sequence (I = L); is the decoy population still
-  balanced?
+- ~~**Deletion decoys' exclusion rule**~~ (§2, after the second review): settled 2026-12-28. Both are
+  compared as molecules with I and L apart, a reversed protein's deletions in their own set's namespace;
+  on human300 the decoys' routes are the reversed proteins' own less the 8 that are a target's sequence
+  (§2 decisions 117 and 119).
 - **E's null under density (D39, D45).** The science pre-review of PR A computed the implemented
   per-ion LLR under the model's own generative assumptions (a Poisson null with mean r = κλ points in
   ±W, the real point at π = 0.6 and N(0, 3 ppm), nearest selection, W = 20, f_R = f_N = 1). It found
