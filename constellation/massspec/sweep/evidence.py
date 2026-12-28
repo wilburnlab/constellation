@@ -193,6 +193,21 @@ def possible_channels(plan, channels: Channels, channel_at: np.ndarray, channel_
     any_sent[inside] = (sent[base[inside] + hi[inside] + 1] - sent[base[inside] + lo[inside]]) > 0
     reachable = ~known | (i <= rf)
     ok[ask] = np.where(env.modelled[channel_query[ask]], any_sent & reachable, reachable)
+    # An ion whose fragment or complement might skip an isotope below its
+    # reach (a lone bromine carries 0 or 2 extra neutrons, never 1) is held
+    # to the counts it can carry, not the run up to its reach: its M+1 was
+    # counted as evidence in a window that sent M+1 (Codex's review of
+    # §1.3, M3). Rare: an ion with a few carbons has no hole.
+    rows, supports = plan.fragment_supports_at(channel_at[ask], channel_query[ask])
+    for r, (sf, sc) in zip(rows.tolist(), supports):
+        ii = int(i[r])
+        can = ii < sf.size and bool(sf[ii])
+        if can and env.modelled[channel_query[ask][r]]:
+            base_r = int(offsets[at[r]])
+            ks = np.flatnonzero(weight[base_r:int(offsets[at[r] + 1])] > 0) - ii
+            ks = ks[(ks >= 0) & (ks < sc.size)]
+            can = bool(sc[ks].any()) if ks.size else False
+        ok[ask[r]] = can
     return ok
 
 

@@ -429,11 +429,14 @@ def isotope_bounds(channels, at: np.ndarray, fragment_isotopes: int) -> tuple[np
     sizes = offsets[queries + 1] - offsets[queries]
     every = ragged_arange(offsets[queries], sizes)
 
+    # Gathered, then widened: widening the whole plan's arrays first made
+    # each call cost the plan, not the channels asked (1.6 MB at 50,000
+    # queries for one channel; Codex's review of §1.3).
     def key(c: np.ndarray, q: np.ndarray) -> np.ndarray:
-        return (q << 8) | (np.asarray(channels.precursor_charge, np.int64)[c] & 0xFF)
+        return (q << 8) | (np.asarray(channels.precursor_charge)[c].astype(np.int64) & 0xFF)
 
     groups, inverse = np.unique(key(every, np.repeat(queries, sizes)), return_inverse=True)
-    iso = np.asarray(channels.isotope, np.int64)[every]
+    iso = np.asarray(channels.isotope)[every].astype(np.int64)
     lo = np.full(groups.size, np.iinfo(np.int64).max, np.int64)
     hi = np.full(groups.size, np.iinfo(np.int64).min, np.int64)
     np.minimum.at(lo, inverse.reshape(-1), iso)
@@ -638,8 +641,17 @@ def own_positions(isotope: np.ndarray, bottom: np.ndarray, top: np.ndarray, chan
     hi = np.minimum(hi, isotope + k_hi)
     unknown = ion < 0
     if unknown.any():
-        reach = _half(mz + max(abs(k_lo), abs(k_hi)) * step, settings.tolerance_ppm, "ppm")
-        near = np.floor(reach * z / abs(ISOTOPE_MASS_DIFF - settings.spacing)).astype(np.int64) + 1
+        # Never past the shifts asked, which bound ``hi`` and ``lo`` already;
+        # at a spacing equal to the isotopes' (|Δ − δ| = 0) every shift is
+        # within tolerance: the division gave inf, cast to an invalid
+        # integer, and no position was owned (Codex's review of §1.3, L1).
+        span = max(abs(k_lo), abs(k_hi))
+        diff = abs(ISOTOPE_MASS_DIFF - settings.spacing)
+        if diff == 0:
+            near = np.full(n, span + 1, np.int64)
+        else:
+            reach = _half(mz + span * step, settings.tolerance_ppm, "ppm")
+            near = np.minimum(np.floor(reach * z / diff), span).astype(np.int64) + 1
         hi = np.where(unknown, np.minimum(hi, np.maximum(top, isotope + near)), hi)
         lo = np.where(unknown, np.maximum(lo, np.minimum(bottom, isotope - near)), lo)
     # The shifts below 0 and those above as two ranges a cell (the

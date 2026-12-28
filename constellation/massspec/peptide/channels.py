@@ -80,6 +80,8 @@ FRAGMENTS = 2
 #: enough that the envelope's maximum and its neighbours are among them for
 #: peptides of up to some 10 kDa.
 _TOP_ISOTOPE_WIDTH = 16
+#: The largest MS1 isotope and precursor charge a channel stores (int8).
+_INT8_MAX = 127
 
 
 @dataclass(frozen=True)
@@ -197,6 +199,28 @@ class ChannelSettings:
         if len({IonType(t) for t in self.ion_types}) != len(self.ion_types):
             raise ValueError(f"ion_types names a series more than once: {self.ion_types!r}")
         check_fragment_isotopes(self.fragment_isotopes)
+        # Each loss once: ("H2O", "H2O") was compiled and verified, and a
+        # duplicate stood in for a missing loss in the count that verifies
+        # a plan's losses (Codex's review of §1.3, M1).
+        if self.neutral_losses is not None and len(set(self.neutral_losses)) != len(self.neutral_losses):
+            raise ValueError(f"neutral_losses names a loss more than once: {self.neutral_losses!r}")
+        # What MS1 channels store in int8 (their isotope and precursor
+        # charge): charge 128 was stored as −128 and offset 256 as 0, and the
+        # plan verified, since its check regenerates the same narrowed values
+        # (Codex's review of §1.3).
+        for name in ("charge_range", "fallback_charge_range"):
+            value = getattr(self, name)
+            if value is not None and int(value[1]) > _INT8_MAX:
+                raise ValueError(f"{name} must stay at or below charge {_INT8_MAX}, what a channel stores; got {value!r}")
+        if self.isotope_offsets is not None and any(not -_INT8_MAX - 1 <= int(k) <= _INT8_MAX
+                                                    for k in self.isotope_offsets):  # fmt: skip
+            raise ValueError(f"isotope_offsets must lie in {-_INT8_MAX - 1}..{_INT8_MAX}, what a channel stores; got "
+                             f"{self.isotope_offsets!r}")  # fmt: skip
+        for name in ("n_isotopes", "top_isotopes"):
+            value = getattr(self, name)
+            if value is not None and int(value) > _INT8_MAX + 1:
+                raise ValueError(f"{name} must be at most {_INT8_MAX + 1} (isotopes 0..{_INT8_MAX}, what a channel "
+                                 f"stores); got {value}")  # fmt: skip
 
     def offsets(self) -> tuple[int, ...]:
         if self.isotope_offsets is not None:

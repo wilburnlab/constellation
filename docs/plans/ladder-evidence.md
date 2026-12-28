@@ -1407,7 +1407,10 @@ production on 1,360 MS1 and 6,432 MS2 channels, and the vendored oracle had not 
       registered under a packaged id after the table was swapped, which counts as packaged and is
       neither digested nor sent to workers (G3); the sweep's own frozen fragment-abundance
       description refilled by `__init__` (G7). A custom loss's changed triggers, once listed here,
-      are judged since decision 88.
+      are judged since decision 88. Also not guarded (Codex's review of §1.3, H1; decision 122): a
+      target's Arrow string data rewritten in place after compile, through a caller's `bytearray`
+      behind the buffer (`WWWWWWWK` made `GGGGGGGK` under a verified plan, its conditional shares
+      reaching 2.03). An Arrow buffer is immutable by contract; rewriting one is a bypass.
   60. **A labile label is a label (M-2).** The prefilter and the candidate scan read braces too:
       `{Label:13C(6)15N(2)}PEPTIDEK`, `{TMT6plex}PEPTIDEK` and `{Dimethyl:2H(4)}PEPTIDEK` took the
       label envelopes at MS1 with no warning and no mark, and now warn once and are marked.
@@ -1876,6 +1879,54 @@ bypasses of Python's guards (listed as not guarded in decision 59 instead).
       shadow tables of a fanned-out sweep under both isolations, scan-major and precursor-major, one
       worker and two, 8 tables; and `ShadowSettings().describe()`: all byte-identical.
       `CHEMISTRY_REVISION` unchanged (the own bits are computed when asked, never stored).
+  122. **Codex's review of §1.3 (2026-12-28, at 5a2cfb7;
+      `/var/tmp/ladder-review/codex/f13-review.md`).** 3 High, 5 Medium, 3 Low and two further
+      observations, all reproduced. Each fix has a test in
+      `tests/test_massspec_fragment_envelope_codex_review.py`.
+      - **H1, not fixed:** listed under decision 59.
+      - **H2:** `Modification.mass_override` is kept as a Python float. A NumPy 0-d array was
+        kept as given, so changing it changed the registration and its stamp together, and the
+        plan stayed verified at the old mass. Text is refused.
+      - **H3:** a compile refuses a channel at a non-positive or non-finite m/z, naming the target
+        and the ion, before the plan is verified. `G[Formula:C-5]K`'s b1 was at m/z −1.97: it
+        swept with one worker and was refused by two. The constructor holds a positive m/z too,
+        as a read does.
+      - **M1:** a plan's fragment channels name each ion (series, position, charge, loss, isotope)
+        once, in every revision; a duplicated loss block had stood in for a missing one in
+        decision 88's count. `ChannelSettings` refuses a loss named twice. A test removes the
+        second loss's block (the "first loss only" mutant passed every decision-88 test).
+      - **M2:** `load_xic` refuses a trace of another schema version, or of none
+        (`OutdatedXicError`), as a bundle of another format is refused. A trace without metadata
+        had been stamped with the current version and read.
+      - **M3:** the evidence gate holds an ion whose fragment or complement might skip an isotope
+        to the extra neutrons it can carry (`fragment_envelope.isotope_support`), not the run up to
+        its reach. A lone bromine's M+1 passed; so did y1 M+1 beside it in a window sending M+2
+        alone. A cheap test (`isotope_gapped`: steps of one build a run, a gappier atom extends it
+        when its steps fit) flags no ion with a few carbons, so peptides keep the run; only flagged
+        ions are composed again. Cost: the gate over 20 windows of 5,000 random tryptic peptides
+        (781k fragment channels, three isotopes each, caches cold) went from 0.165 to 0.185 s
+        (best of four; `/var/tmp/f13-codexfix/bench_gate.py`), for the reach cache's third column
+        and its second read.
+      - **M4:** a residue under a global label is judged on its whole inventory as well as its
+        natural atoms (`_UnitTable.deficit`, read by precursor and fragments alike).
+        `<13C>G[Formula:C-3]K` was modelled where `G[Formula:C-3]K` was not.
+      - **M5:** `QueryPlan.from_tables` casts the query table safely (`_cast_queries`), and checks
+        `query` 0, 1, ... and `source_query` present and not negative. The constructor holds
+        `query_ids` to int32. `assigned_scan` 1.8 had become scan 1, and `source_query` 2³² was
+        written as 0.
+      - **L1:** a shadow spacing equal to the isotopes' owns every position; the division had given
+        inf and an invalid integer.
+      - **L2:** heavy atoms a modification removes are counted per element.
+      - **L3:** `isotope_defects` checks its ions through `fragment_compositions`' helper before
+        making its key.
+      - **Further observations:**
+        - `ChannelSettings` refuses MS1 charges, isotope offsets and isotope counts that int8
+          cannot store (charge 128 was stored as −128, offset 256 as 0).
+        - `isotope_bounds` gathers before widening, so it no longer costs the whole plan
+          (1.6 MB at 50,000 queries for one channel).
+      - **Versions:** `CHEMISTRY_REVISION` 6 → 7. M4 changes what a plan stores for such a peptide
+        (envelopes and MS1 abundances), and H3 changes what compiles. The XIC trace version is
+        unchanged: nothing a trace holds changed.
 
 **Confirmed by the PI, 2026-12-28 (§1.3).** Decision 89 stands: a fragment's own H₂O / NH₃ losses
 are an option, off by default. Decisions 63 and 68 (a heavier isotope's lighter forms, ⁸²Se and ⁵⁷Fe;
