@@ -248,7 +248,7 @@ def test_partials_and_candidates_carry_pass_and_role():
     (C18) the regime it was scored in."""
     for schema in (LADDER_PARTIAL_TABLE, LADDER_CANDIDATE_TABLE):
         assert {"pass", "role", "fold", "parameters", "feature_version"} <= set(schema.names)
-        assert schema.metadata[b"schema_version"] == b"4"
+        assert schema.metadata[b"schema_version"] == b"5"  # 5: experimental (C29)
     got = _merge([_tab([_row(query=1, target_id=1, evidence=3.0, **{"pass": 2, "role": "calibrant"})])], 1)
     assert got.select(["pass", "role"]).to_pylist() == [{"pass": 2, "role": "calibrant"}]
 
@@ -871,12 +871,13 @@ def test_tables_of_another_version_are_refused_by_their_version():
     a KeyError, or was read as this version's."""
     t = _tab([_row(query=1, target_id=1, evidence=3.0)])
     kept = C._keep(t, 1)
-    old = kept.replace_schema_metadata({**kept.schema.metadata, b"schema_version": b"3"})
-    with pytest.raises(ValueError, match="LadderPartialTable v3; this code reads LadderPartialTable v4"):
+    # v4: the partials before ``experimental`` (C29), the version just before this one.
+    old = kept.replace_schema_metadata({**kept.schema.metadata, b"schema_version": b"4"})
+    with pytest.raises(ValueError, match="LadderPartialTable v4; this code reads LadderPartialTable v5"):
         C.merge_partials(old, C._counts(t), C._scored_queries(t), k=1)
     cands = C.merge_partials(kept, C._counts(t), C._scored_queries(t), k=1)
-    oldc = cands.replace_schema_metadata({**cands.schema.metadata, b"schema_version": b"3"})
-    with pytest.raises(ValueError, match="LadderCandidateTable v3"):
+    oldc = cands.replace_schema_metadata({**cands.schema.metadata, b"schema_version": b"4"})
+    with pytest.raises(ValueError, match="LadderCandidateTable v4"):
         C.localize(oldc, _pass2(t))
     with pytest.raises(ValueError, match="has no"):
         C.localize(cands.drop_columns(["best_decoy_set"]), _pass2(t))

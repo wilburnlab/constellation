@@ -74,7 +74,9 @@ from constellation.massspec.search.ladder.schemas import (
     LADDER_SCORED_QUERY_TABLE,
 )
 from constellation.massspec.search.ladder.scorer import (
+    _batch_experimental,
     _check_acquisition,
+    _check_experimental,
     _check_max_queries,
     _check_role,
     _chunks,
@@ -84,8 +86,12 @@ from constellation.massspec.search.ladder.scorer import (
     _check_unchanged,
     _ladder_run,
     _ladder_setup,
+    _output_experimental,
     _plan_digest,
+    _stamped,
+    _warn_fitted,
     check_feature_set,
+    parameter_experimental,
     check_population,
     check_sweep,
 )
@@ -581,15 +587,48 @@ def _scored_queries(t: pa.Table) -> pa.Table:
                     schema=LADDER_SCORED_QUERY_TABLE)  # fmt: skip
 
 
+def _mark(batch, given: tuple[str, ...] | None, parameters) -> str | None:
+    """The experimental mark of a competition reducer's rows, as
+    ``LadderScorer`` makes it (D51, D60; C29): the paths the sweep's plan
+    takes, then those the parameters' fit took, as a JSON list; None for
+    none."""
+    paths = _batch_experimental(batch, given, parameter_experimental(parameters))
+    return json.dumps(list(paths)) if paths else None
+
+
+def _union_mark(*tables: pa.Table) -> str | None:
+    """The competition's mark (C29): the sorted union of the experimental
+    paths any row of ``tables`` names (``canonical_experimental``), as a
+    JSON list; None where none names any. A margin is a difference of two
+    scores, so a candidate ranked against an experimental row is as
+    experimental as that row: the mark is the competition's, not the
+    row's."""
+    from constellation.massspec.sweep.queries import canonical_experimental, experimental_paths_of
+
+    marks = set()
+    for t in tables:
+        if t.num_rows and "experimental" in t.column_names:
+            marks.update(m for m in pc.unique(t.column("experimental")).to_pylist() if m is not None)
+    if not marks:
+        return None
+    paths = canonical_experimental(*(experimental_paths_of(m, "a competition row") for m in sorted(marks)))
+    return json.dumps(paths) if paths else None
+
+
 def _check_reducer(reducer, pass_, role) -> None:
     """What both competition reducers check of themselves (C25): parameters
-    of this code's feature set (as the scorer's reducers), a checked family
+    of this code's feature set (as the scorer's reducers), warned of where
+    their fit was experimental, the experimental paths given (C29), a checked family
     index, an acquisition id, a pass and role as the scorer checks them (one
     implementation, ``scorer._check_role``); then their own copy of the
     parameters and its key (D36)."""
     if reducer.context.parameters is None:
         raise ValueError("competition scores with parameters")
     check_feature_set(reducer.context.parameters)
+    # Parameters fitted on labelled rows mark every score made with them,
+    # and are warned of, as the scorer's are (D60; C29).
+    _warn_fitted(reducer.context.parameters)
+    object.__setattr__(reducer, "experimental", _check_experimental(reducer.experimental))
     if not isinstance(reducer.families, FamilyIndex):
         raise TypeError(f"families must be a FamilyIndex; got {type(reducer.families).__name__}")
     object.__setattr__(reducer, "acquisition_id", _check_acquisition(reducer.acquisition_id))
@@ -620,6 +659,9 @@ class LadderCompetitor:
     max_queries: int = 2048
     pass_: int = 1
     role: str = "search"
+    #: As ``LadderScorer``'s: the paths the sweep's whole plan takes (what
+    #: ``compete_ladder`` gives), or None for each batch's plan's (C29).
+    experimental: tuple[str, ...] | None = None
     _key: str = field(default="", init=False, repr=False, compare=False)
     name: ClassVar[str] = "ladder_partials"
     schema: ClassVar[pa.Schema] = LADDER_PARTIAL_TABLE
@@ -643,13 +685,18 @@ class LadderCompetitor:
 
     @property
     def outputs(self) -> dict[str, pa.Schema]:
-        return {"ladder_partials": LADDER_PARTIAL_TABLE, "ladder_scan_counts": LADDER_SCAN_COUNT_TABLE,
-                "ladder_scored_queries": LADDER_SCORED_QUERY_TABLE}  # fmt: skip
+        # Stamped as the scorer's outputs are, so that its part files carry
+        # the mark (D52; C29).
+        named = _output_experimental(self.experimental, parameter_experimental(self.context.parameters))
+        return {"ladder_partials": _stamped(LADDER_PARTIAL_TABLE, named),
+                "ladder_scan_counts": _stamped(LADDER_SCAN_COUNT_TABLE, named),
+                "ladder_scored_queries": _stamped(LADDER_SCORED_QUERY_TABLE, named)}  # fmt: skip
 
     def reduce(self, batch) -> dict[str, pa.Table]:
         _check_unchanged(self.context.parameters, self._key)
         check_sweep(batch, self.context)
         kept, counts, queries = [], [], []
+        mark = _mark(batch, self.experimental, self.context.parameters)
         # Each chunk on a batch of its own, as LadderScorer scores (Codex's
         # review of PR A, M9), its populations checked where rows are made,
         # and kept as it is made (keeping is associative). Every row scored
@@ -657,7 +704,7 @@ class LadderCompetitor:
         for sub in _chunks(batch, self.max_queries):
             check_population(sub.plan, sub.queries)
             lc = ladder_cells(sub, self.context, co_isolation=_co_isolation(sub, self.totals))
-            ev = _evidence_rows(sub, lc, self.context, self.acquisition_id, self.pass_, self.role, self._key)
+            ev = _evidence_rows(sub, lc, self.context, self.acquisition_id, self.pass_, self.role, self._key, mark)
             rows = _partial_rows(ev, sub.plan, lc.query, self.families)
             kept.append(_keep(_ranked(rows), self.k))
             counts.append(_counts(rows))
@@ -892,6 +939,9 @@ def _merge(partials: pa.Table, counts: pa.Table, k: int, scored: _Scored) -> pa.
                    ("evidence", pa.float64()), ("charge", pa.int8()), ("delta_mass", pa.float64())):  # fmt: skip
         col[f"localization_competitor_{n}"] = pa.nulls(top.size, typ)
     col["localization_margin"] = pa.nulls(top.size, pa.float64())
+    # Every candidate names the competition's mark: the union over every
+    # partial row, any of which may be a competitor or the best decoy (C29).
+    col["experimental"] = pa.array([_union_mark(t)] * top.size, pa.string())
     return pa.table({f.name: col[f.name] for f in LADDER_CANDIDATE_TABLE}, schema=LADDER_CANDIDATE_TABLE)
 
 
@@ -1006,6 +1056,8 @@ class LadderLocalizer:
     acquisition_id: int = 0
     pass_: int = 1
     max_queries: int = 2048
+    #: As :class:`LadderCompetitor`'s (C29).
+    experimental: tuple[str, ...] | None = None
     _key: str = field(default="", init=False, repr=False, compare=False)
     _groups: Any = field(default=None, init=False, repr=False, compare=False)
     _leaders: Any = field(default=None, init=False, repr=False, compare=False)
@@ -1030,16 +1082,19 @@ class LadderLocalizer:
 
     @property
     def outputs(self) -> dict[str, pa.Schema]:
-        return {"ladder_localization": LADDER_PARTIAL_TABLE, "ladder_leader_ions": LADDER_ION_TABLE}
+        named = _output_experimental(self.experimental, parameter_experimental(self.context.parameters))
+        return {"ladder_localization": _stamped(LADDER_PARTIAL_TABLE, named),
+                "ladder_leader_ions": _stamped(LADDER_ION_TABLE, named)}  # fmt: skip
 
     def reduce(self, batch) -> dict[str, pa.Table]:
         _check_unchanged(self.context.parameters, self._key)
         check_sweep(batch, self.context)
         rows, ions = [], []
+        mark = _mark(batch, self.experimental, self.context.parameters)
         for sub in _chunks(batch, self.max_queries):
             check_population(sub.plan, sub.queries)
             lc = ladder_cells(sub, self.context, co_isolation=_co_isolation(sub, self.totals))
-            ev = _evidence_rows(sub, lc, self.context, self.acquisition_id, self.pass_, self.role, self._key)
+            ev = _evidence_rows(sub, lc, self.context, self.acquisition_id, self.pass_, self.role, self._key, mark)
             part = _ranked(_partial_rows(ev, sub.plan, lc.query, self.families))
             want = _isin_sorted(_pairs(part.column("scan").to_numpy(), part.column("identity_family").to_numpy()),
                                 self._groups)  # fmt: skip
@@ -1171,6 +1226,8 @@ def localize(candidates: pa.Table, second: pa.Table) -> pa.Table:
         "localization_competitor_charge": _opt(z2[c], pa.int8(), has & (z2[c] > 0)),
         "localization_competitor_delta_mass": _opt(dm, pa.float64(), has & np.isfinite(dm)),
         "localization_reason": pa.array(np.where(has, None, "none eligible").tolist(), pa.string()),
+        # Pass 2's rows are localization competitors: their marks join pass 1's (C29).
+        "experimental": pa.array([_union_mark(candidates, second)] * candidates.num_rows, pa.string()),
     })  # fmt: skip
     return pa.table({f.name: out[f.name] for f in LADDER_CANDIDATE_TABLE}, schema=LADDER_CANDIDATE_TABLE)
 
@@ -1460,7 +1517,7 @@ def compete_ladder(
         store = Path(tempfile.mkdtemp(dir=Path(work_dir).resolve(), prefix="competition-"))
     reducer = LadderCompetitor(context=setup.context, families=index.spill(store) if store else index,
                                totals=setup.totals, acquisition_id=acquisition_id, k=k, max_queries=max_queries,
-                               pass_=pass_, role=role)  # fmt: skip
+                               pass_=pass_, role=role, experimental=setup.experimental)  # fmt: skip
     first = _ladder_run(bundle, setup, reducer, layout=layout, workers=workers, work_dir=work_dir,
                         spill_dir=spill_dir,
                         extra={"pass": pass_, "role": role, "competition": {**competition, "stage": 1}})  # fmt: skip
@@ -1485,7 +1542,7 @@ def compete_ladder(
         acquisition_id=acquisition_id, pass_=pass_,
         group_scan=cands.column("scan").to_numpy(), group_family=cands.column("identity_family").to_numpy(),
         leader_scan=lead.column("scan").to_numpy(), leader_target=lead.column("target_id").to_numpy(),
-        max_queries=max_queries,
+        max_queries=max_queries, experimental=setup.experimental,
     )  # fmt: skip
     second = _ladder_run(bundle, setup2, localizer, layout=layout, workers=workers, work_dir=work_dir,
                          spill_dir=spill_dir,

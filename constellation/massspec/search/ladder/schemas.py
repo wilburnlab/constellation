@@ -254,6 +254,12 @@ LADDER_PARTIAL_TABLE: pa.Schema = pa.schema(
         pa.field("fold", pa.int8(), nullable=False),
         pa.field("parameters", pa.string(), nullable=False),
         pa.field("feature_version", pa.int16(), nullable=False),
+        # The experimental paths its score took, as the evidence row names
+        # them (D51): a labelled plan's, then the parameters' fit's (D60);
+        # null for none. In ``LADDER_CANDIDATE_TABLE``, the competition's:
+        # the sorted union over every row ranked or localized with it, since
+        # a margin is as experimental as its competitor (§3.10, C29).
+        pa.field("experimental", pa.string(), nullable=True),
         pa.field("identity_family", pa.int64(), nullable=False),
         pa.field("localization_family", pa.int64(), nullable=False),
         # The K the partition kept this row at (pass 1; C22): a merge at a
@@ -269,8 +275,9 @@ LADDER_PARTIAL_TABLE: pa.Schema = pa.schema(
     ],
     # v2: ``pass`` and ``role`` (Codex's review of PR C, M9). v3: the
     # regime, ``fold`` / ``parameters`` / ``feature_version`` (C18). v4:
-    # ``k`` (the Claude review of PR C, C22).
-    metadata={b"schema_name": b"LadderPartialTable", b"schema_version": b"4"},
+    # ``k`` (the Claude review of PR C, C22). v5: ``experimental`` (C29, PR C
+    # on the merged stack).
+    metadata={b"schema_name": b"LadderPartialTable", b"schema_version": b"5"},
 )
 
 #: Each partition's count of the eligible candidates it scored at a scan;
@@ -349,8 +356,9 @@ LADDER_CANDIDATE_TABLE: pa.Schema = pa.schema(
     ],
     # v2: ``pass`` and ``role`` from the partials (M9). v3: the regime from
     # the partials (C18). v4: ``k``, ``n_uninformative`` and the decoy sets
-    # (the Claude review of PR C: C20–C22).
-    metadata={b"schema_name": b"LadderCandidateTable", b"schema_version": b"4"},
+    # (the Claude review of PR C: C20–C22). v5: ``experimental``, from the
+    # partials (C29).
+    metadata={b"schema_name": b"LadderCandidateTable", b"schema_version": b"5"},
 )
 
 

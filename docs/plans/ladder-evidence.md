@@ -5546,6 +5546,35 @@ joined to targets by `peptide_id`).
   0.47 GB, no swap. C4 measured 2.91 GB with the same rows: 193,419 candidates and 3,478,828
   leader-ion rows. Writing took 11 s. The leader-ion file is 56.7 MB, against 28.2 MB, because it is
   written a merged piece at a time (smaller row groups compress less).
+- **PR C on the merged stack** (2026-12-27; the merges of §2, f2908ca, and of PR B with PR A, §1.3 and
+  §1.5, 5b027cf).
+  - C29. **Experimental marks reach the competition.** The scorer marks every evidence row and output
+    with the paths its plan took (D51, D52) and those its parameters' fit took (D60), and warns of
+    the latter; the competition reducers did neither.
+    - `LADDER_PARTIAL_TABLE` and `LADDER_CANDIDATE_TABLE` are v5, with `experimental` (a JSON list,
+      null for none), as on the evidence rows.
+    - Both reducers take `experimental` (the plan's paths, which `compete_ladder` gives from
+      `_ladder_setup`), mark their rows as `LadderScorer` does, stamp their outputs' schemas, and warn
+      of parameters fitted on labelled rows.
+    - A candidate's mark is the competition's: the sorted union (`canonical_experimental`) over every
+      partial row merged, and in `localize` over pass 2's rows too. A margin is a difference of two
+      scores, so it is as experimental as its competitor, and the best decoy may be any row.
+    - The candidates and leader ions carry `EXPERIMENTAL_KEY` through `_ladder_run`'s stamp.
+  - PR B's refusals need nothing of competition's own: a production set of another feature set or
+    version, or one recording none (D59), is refused when its `LadderContext` is made, before either
+    reducer exists; `_check_reducer`'s `check_feature_set` stays as the backstop. Parameter tables
+    other than v4 (or v3) are refused where they are read. A test holds the D59 case for
+    competition (a guard: it passes on 5b027cf).
+  - §2's candidate space leaves the margins as §3.5 defines them. One peptide row per molecule, with
+    every route's edges, puts the routes of one molecule in one row where they had been rows of one
+    identity family, which were never each other's competitors; deletions that are a target are gone
+    through `lost_k`, so they compete as that target. I/L twins and forms differing in a label that
+    changes no atom share both family keys (`library.families`), so neither is the other's identity
+    or localization competitor, and positional isomers stay localization competitors. Residue-loss
+    forms are molecules of their own, with their own families. `test_real_families_compete_and_localize`
+    runs on §2's families after the merge unchanged.
+  - **Fails before.** Of the seven tests in `test_massspec_search_ladder_compete_merged.py`, six fail
+    on 5b027cf; the seventh (D59) is a guard.
 - **Not done.**
   - Rank-1 agreement with the prototype's `percand` on a real run needs protostar's output; the PI
     runs it.
