@@ -798,13 +798,18 @@ class QueryPlan:
         shadow below an unlabelled ion's M0 its own, and its S-rich M+4 at
         1–2 % of the apex counted as chance, judged on the ¹³C spacing.
 
+        With ``settings.own_losses`` (none by default: decision 89), a
+        fragment's own water and ammonia losses and their isotopes are its
+        own too (``shadows.own_loss_positions``), from its natural atoms,
+        whatever the loss rules license; MS1 has none.
+
         ``level`` is one of the plan's (whole, 1 or more) and ``settings`` a
         ``ShadowSettings`` (a level of 1.5 or ``"2"`` was cast, and 0 read
         as MS2: the third Claude review of §1.3). Computed for the queries
         asked, a bounded number of channels at a time, once per plan and
         settings, and kept (:class:`_PerQuery`, a bit a shift)."""
         from constellation.core.validate import integral
-        from constellation.massspec.sweep.shadows import ShadowSettings, own_positions
+        from constellation.massspec.sweep.shadows import ShadowSettings, own_loss_positions, own_positions
 
         if isinstance(level, (bool, np.bool_)):
             raise TypeError("a level is a whole number, not a bool")
@@ -820,13 +825,13 @@ class QueryPlan:
         if at.size == 0 or settings.count == "points" or not settings.exclude_own:
             return np.zeros(at.size, np.int64)
         key = ("own", level, settings.tolerance_ppm, tuple(settings.shifts), settings.spacing, settings.own_floor,
-               settings.enrichment, settings.label_enrichment)  # fmt: skip
+               settings.enrichment, settings.label_enrichment) + ((settings.own_losses,) if settings.own_losses else ())  # fmt: skip
         n_bytes = (len(settings.shifts) + 7) // 8
 
         def compute(queries: np.ndarray) -> np.ndarray:
             rows = ragged_arange(channels.offsets[queries], channels.counts(queries))
-            iso, bottom, top, mz, charge, lowest, highest, m0, ion, ions = self._own_ions(
-                channels, queries, rows, settings)  # fmt: skip
+            iso, bottom, top, mz, charge, lowest, highest, m0, ion, ions, losses = self._own_ions(
+                channels, queries, rows, settings, with_losses=True)  # fmt: skip
             # A labelled ion, with lighter forms or without (a global
             # label's ion warned even where it has none: the seventh Claude
             # review of §1.3, N-1; a depleted ``<12C>`` is refused since the
@@ -835,6 +840,10 @@ class QueryPlan:
                 self._warn_experimental()
             bits = own_positions(iso, bottom, top, mz, charge, settings, lowest=lowest, highest=highest, m0=m0,
                                  ion=ion, ions=ions)  # fmt: skip
+            if losses is not None:
+                # A fragment's own water and ammonia losses, where asked
+                # (``ShadowSettings.own_losses``; off by default, decision 89).
+                bits |= own_loss_positions(mz, charge, m0, ion, settings, losses)
             return bits.astype("<i8").view(np.uint8).reshape(-1, 8)[:, :n_bytes]
 
         budget = OWN_CHANNELS.get(int(channels.kind), PER_QUERY_CHANNELS)
@@ -946,13 +955,16 @@ class QueryPlan:
             got[key] = (int(iso.min()), int(iso.max())) if channels.n else (0, 0)
         return got[key]
 
-    def _own_ions(self, channels: Channels, queries: np.ndarray, at: np.ndarray, settings):
+    def _own_ions(self, channels: Channels, queries: np.ndarray, at: np.ndarray, settings, *,
+                  with_losses: bool = False):  # fmt: skip
         """``shadows.own_positions``' arguments for channels ``at`` (whole
         queries' channels, in order): each one's isotope, the lowest and
         highest its plan places for its ion, its m/z and charge, the
         lowest and highest isotope its ion can have, its M0 m/z, and its
         ion's row of the ``OwnIons`` table (-1 where its composition is not
-        known)."""
+        known); with ``with_losses``, also each row's ``shadows.OwnLosses``
+        (fragments where ``settings.own_losses`` names any; None for MS1
+        and without them)."""
         from constellation.core.chem.elements import ISOTOPE_MASS_DIFF
         from constellation.massspec.peptide.fragment_envelope import ISOTOPE_REFERENCE, MODELLED, _distinct_rows
         from constellation.massspec.sweep.shadows import isotope_bounds
@@ -1004,7 +1016,21 @@ class QueryPlan:
                 known_u, limit_u, width, settings, isotope_min=0, isotope_max=per_ion - 1,
                 joint=(limit_u >= 0) & monoisotopic)  # fmt: skip
             row = np.repeat(row_of, per_ion)
+            losses = None
+            if with_losses and settings.own_losses:
+                # What each ion's loss forms can carry: what its isolation
+                # sends it (its own highest, past the table's width its
+                # precursor's limit plus its complement's lighter depth),
+                # and no bound where nothing bounds the isolation.
+                from constellation.core.chem.isotopes import _reference_offsets
+
+                depth = np.asarray(comp.complement_counts[ion_u], np.int64) @ _reference_offsets()[comp.columns]
+                sent = np.where(highest_u >= width - 1, limit_u + depth, highest_u)
+                loss_top = np.where(limit_u >= 0, sent, unbounded)
+                losses = _own_loss_tables(comp.columns, comp.fragment_counts[ion_u], known_u, settings,
+                                          isotope_max=per_ion - 1, highest=loss_top)  # fmt: skip
         else:
+            losses = None
             from constellation.massspec.peptide.fragment_envelope import precursor_compositions
 
             _, distinct, peptide_of = _peptides(self.targets.column("modified_sequence").take(pa.array(queries)))
@@ -1023,6 +1049,8 @@ class QueryPlan:
         ion = np.where(known, row, -1)
         lowest = np.where(known, lowest_u[safe] if lowest_u.size else 0, 0)
         highest = np.where(has, highest_u[safe] if highest_u.size else unbounded, unbounded)
+        if with_losses:
+            return isotope, bottom, top, mz, charge, lowest, highest, m0, ion, ions, losses
         return isotope, bottom, top, mz, charge, lowest, highest, m0, ion, ions
 
     def _precursor_tops(self, queries: np.ndarray, tail: float) -> np.ndarray:
@@ -1650,6 +1678,77 @@ def _own_tables(columns: np.ndarray, natural: np.ndarray, complement: np.ndarray
                 nat_share[rows[with_forms]] = _natural_shares(columns, nat[with_forms], rw, v, v)
     return (OwnIons(reference, table_offset, table_share, forms, steps, masses, ratios, nat_offset, nat_share),
             known, lowest, highest)  # fmt: skip
+
+
+def _own_loss_tables(columns: np.ndarray, natural: np.ndarray, known: np.ndarray, settings, *,
+                     isotope_max: int = 0, highest: np.ndarray | None = None):  # fmt: skip
+    """``shadows.OwnLosses`` of fragment ions (one row each; ``natural``
+    their natural atoms over the elements ``columns``, ``known`` whether
+    they are): each loss form of ``settings.own_losses`` (of
+    :data:`~constellation.massspec.sweep.shadows.OWN_LOSSES`)
+    (the ion less the molecule, from its natural atoms: an ion with too
+    few, a ``<18O>`` ion's water, has none) with its natural isotopes'
+    offsets (bin means less M0, ``isotope_mass_defects``) and which are its
+    own: within its atoms' reach, and not below ``settings.own_floor`` of
+    its apex (its natural shares; ``own_floor`` 0 keeps every one in
+    reach). As many isotopes as a shift can reach from any of an ion's
+    channels (to ``isotope_max``): the largest shift plus the heaviest loss
+    in steps plus that isotope. ``highest`` (per ion, the most isotopes
+    above M0 its isolation lets it carry: 0 under the monoisotopic one, or
+    what its complement's lighter forms add; None for no bound) holds each
+    loss form's isotopes as it holds the ion's own."""
+    from math import ceil
+
+    from constellation.core.chem.composition import Composition
+    from constellation.core.chem.isotopes import _reference_offsets
+    from constellation.massspec.peptide.fragment_envelope import _SPANS
+    from constellation.massspec.sweep.shadows import OwnLosses
+
+    columns = np.asarray(columns, np.int64)
+    nat = np.asarray(natural, np.int64)
+    known = np.asarray(known, bool)
+    n = nat.shape[0]
+    shifts = np.asarray(settings.shifts, np.int64)
+    if not settings.own_losses:
+        return OwnLosses.none()
+    comps = [Composition.from_formula(f) for f in settings.own_losses]
+    mass = np.array([c.mass for c in comps], np.float64)
+    whole = [np.asarray(c.counts.numpy(), np.int64) for c in comps]
+    width = max(int(shifts.max()), 0) + ceil(float(mass.max()) / settings.spacing) + 2 + max(int(isotope_max), 0)
+    refs = _reference_offsets()[columns]
+    ref = nat @ refs if n else np.zeros(0, np.int64)
+    span = width + (int(ref.max()) if ref.size else 0)
+    offset = np.full((len(comps), n, span), np.nan)
+    own = np.zeros((len(comps), n, span), bool)
+    for l_, counts in enumerate(whole):
+        lost = counts[columns]
+        # An element of the molecule the ions do not hold: none can lose it.
+        if lost.sum() != counts.sum() or n == 0:
+            continue
+        rest = nat - lost[None, :]
+        can = known & (rest >= 0).all(axis=1)
+        rows = np.flatnonzero(can)
+        if rows.size == 0:
+            continue
+        left = rest[rows]
+        r = left @ refs
+        reach = left @ _SPANS[columns] - r
+        j = np.arange(span, dtype=np.int64)[None, :] - r[:, None]
+        mine = j <= reach[:, None]
+        if highest is not None:
+            mine &= j <= np.asarray(highest, np.int64)[rows][:, None]
+        if settings.own_floor > 0:
+            shares = _natural_shares(columns, left, r, width, span)
+            mine &= np.nan_to_num(shares, nan=0.0) >= settings.own_floor
+        # Where each own isotope lies, as far as the last of them (a prefix
+        # of the same series at any width, as ``_own_tables``' offsets).
+        last = np.where(mine.any(axis=1), span - 1 - np.argmax(mine[:, ::-1], axis=1), -1)
+        w = int(last.max()) + 1
+        if w <= 0:
+            continue
+        offset[l_, rows, :w] = _natural_offsets(columns, left, w)
+        own[l_, rows] = mine
+    return OwnLosses(mass, offset, own)
 
 
 def _natural_offsets(columns: np.ndarray, natural: np.ndarray, w: int) -> np.ndarray:

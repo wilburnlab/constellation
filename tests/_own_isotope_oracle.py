@@ -442,3 +442,106 @@ def fragment_atoms(seq, ion, pos, mods=None, labels=(), cterm=(), nterm=(), comp
     f, c, _ = fragment_parts(seq, ion, pos, mods=mods, labels=labels, cterm=cterm, nterm=nterm)
     got = ({el: n for el, n in f.nat.items() if n}, list(f.heavy))
     return (*got, {el: n for el, n in c.nat.items() if n}) if complement else got
+
+
+# ── A fragment's own water and ammonia losses (PI, 2026-12-27) ──────────
+
+#: The single losses whose forms are an ion's own: H₂O and NH₃.
+LOSSES = ({"H": 2, "O": 1}, {"N": 1, "H": 3})
+_ENVELOPES = {}
+
+
+def _envelope_cached(nat, nbins):
+    key = (tuple(sorted(nat.items())), nbins)
+    if key not in _ENVELOPES:
+        _ENVELOPES[key] = envelope(nat, nbins)
+    return _ENVELOPES[key]
+
+
+def own_loss_shifts(nat, mz, charge, isotope, shifts, spacing, *, ppm=20.0, floor=FLOOR, highest=None, nbins=72,
+                    m0=None):
+    """The shifts k at which a fragment channel's shadow position (``mz +
+    k·spacing / charge``, the channel its ion's isotope ``isotope``) lies
+    within ``ppm`` of one of its ion's single water or ammonia loss forms'
+    natural isotopes j (from the loss form's M0: within its atoms' reach,
+    from its lightest form, at most ``highest``, None for no bound, and,
+    with ``floor`` above 0, not below ``floor`` of the loss form's apex).
+    ``nat`` is the ion's natural atoms; a loss they cannot give (a
+    ``<18O>`` ion's water) is none of its, and its fixed heavy atoms are
+    kept by every loss form. The ion's M0 is ``m0`` (its isotope-0
+    channel's m/z, where the plan places its isotopes on a spacing: a
+    selenium ion's), or the channel's m/z less its isotope's natural
+    offset."""
+    z = max(abs(charge), 1)
+    _, mean_ion = _envelope_cached(nat, nbins)
+    off_ion = offset(nat)
+    # M0 is the monoisotopic isotopologue, not its bin's mean (a selenium
+    # ion's bin holds lighter Se with heavier others too), as own_shifts.
+    m0_mass = sum(n * mono(el)[1] for el, n in nat.items() if n)
+    if m0 is None:
+        m0 = mz - (mean_ion[off_ion + isotope] - m0_mass) / z
+    tol = ppm * 1e-6
+    out = set()
+    for lost in LOSSES:
+        left = {el: nat.get(el, 0) - lost.get(el, 0) for el in set(nat) | set(lost)}
+        if any(v < 0 for v in left.values()):
+            continue
+        left = {el: v for el, v in left.items() if v}
+        P, mean = _envelope_cached(left, nbins)
+        off, apex = offset(left), max(P)
+        top = reach(left) - off
+        for b in range(nbins):
+            j = b - off
+            if j > top or (highest is not None and j > highest) or P[b] <= 0:
+                continue
+            if floor > 0 and P[b] < floor * apex:
+                continue
+            x = m0 - (m0_mass - mean[b]) / z
+            for k in shifts:
+                pos = mz + k * spacing / z
+                if abs(pos - x) <= tol * pos:
+                    out.add(k)
+    return sorted(out)
+
+
+def ion_highest(nat, *, floor=FLOOR, envelope_top=None, complement=None, nbins=80):
+    """The most isotopes above M0 a fragment ion carries as its own, as
+    :func:`own_shifts` bounds them (its reach; under the monoisotopic
+    isolation, ``envelope_top`` 0, what its complement's lighter forms
+    give, on its joint share; under a modelled one, its precursor's top
+    at the own rule's tail; and, with ``floor`` above 0, its last isotope
+    not below ``floor`` of its apex): what its loss forms' isotopes are
+    held to."""
+    ref = offset(nat)
+    nb = nbins + ref
+    P, _ = _envelope_cached(nat, nb)
+    if envelope_top is None:
+        share, upper = P, reach(nat) - ref
+    elif envelope_top == 0:
+        share = joint_shares(nat, complement, 0, nb)
+        upper = min(reach(nat) - ref, offset(complement))
+    else:
+        precursor = dict(nat)
+        for el, n in complement.items():
+            precursor[el] = precursor.get(el, 0) + n
+        share = P
+        upper = (min(reach(nat) - ref, globals()["envelope_top"](precursor, tail=floor * 1e-6) + offset(complement))
+                 if floor > 0 else reach(nat) - ref)
+    if floor > 0:
+        apex = max(share)
+        upper = min(upper, max(b for b in range(nb) if share[b] >= floor * apex) - ref)
+    return upper
+
+
+def own_shifts_and_losses(nat, heavy, mz, charge, isotope, bottom, top, shifts, spacing, *, on_spacing,
+                          floor=FLOOR, envelope_top=None, complement=None, **kw):
+    """:func:`own_shifts` of a fragment channel with its ion's own water
+    and ammonia losses (:func:`own_loss_shifts`, held to what the ion can
+    carry, :func:`ion_highest`): the PI's decision of 2026-12-27."""
+    own = own_shifts(nat, heavy, mz, charge, isotope, bottom, top, shifts, spacing, on_spacing=on_spacing,
+                     floor=floor, envelope_top=envelope_top, complement=complement, **kw)
+    m0 = mz - isotope * DELTA / max(abs(charge), 1) if on_spacing else None
+    highest = ion_highest(nat, floor=floor, envelope_top=envelope_top, complement=complement)
+    loss = own_loss_shifts(nat, mz, charge, isotope, shifts, spacing, ppm=kw.get("ppm", 20.0), floor=floor,
+                           highest=highest, m0=m0)
+    return sorted(set(own) | set(loss))
