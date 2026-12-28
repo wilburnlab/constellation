@@ -1877,6 +1877,13 @@ bypasses of Python's guards (listed as not guarded in decision 59 instead).
       worker and two, 8 tables; and `ShadowSettings().describe()`: all byte-identical.
       `CHEMISTRY_REVISION` unchanged (the own bits are computed when asked, never stored).
 
+**Confirmed by the PI, 2026-12-28 (§1.3).** Decision 89 stands: a fragment's own H₂O / NH₃ losses
+are an option, off by default. Decisions 63 and 68 (a heavier isotope's lighter forms, ⁸²Se and ⁵⁷Fe;
+S-1) and decision 82's refusal of a depleted global label (`<12C>`) are deferred to the
+isotope-reweighting follow-up after this stack, in which an enrichment is a per-site reweighting of
+natural abundance (the label's isotope weighted e, the others sharing 1 − e in their natural
+proportions). Decision 59's routes that the guards cannot see are accepted as they stand.
+
 ### 1.4 Point features
 
 - **Problem:** the sweep reduces a point to (m/z, intensity). The bundle holds more, and E needs more:
