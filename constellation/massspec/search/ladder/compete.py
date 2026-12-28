@@ -596,23 +596,49 @@ def _mark(batch, given: tuple[str, ...] | None, parameters) -> str | None:
     return json.dumps(list(paths)) if paths else None
 
 
-def _union_mark(*tables: pa.Table) -> str | None:
+def _union_mark(*tables: pa.Table, metadata: tuple[list[str], ...] = ()) -> str | None:
     """The competition's mark (C29): the sorted union of the experimental
-    paths any row of ``tables`` names (``canonical_experimental``), as a
-    JSON list; None where none names any. A margin is a difference of two
+    paths any row of ``tables`` names (``canonical_experimental``) and those
+    its inputs' metadata named (``metadata``, :func:`_metadata_marks`; C30:
+    a mark held only in an input's metadata was dropped with it), as a JSON
+    list; None where none names any. A margin is a difference of two
     scores, so a candidate ranked against an experimental row is as
     experimental as that row: the mark is the competition's, not the
-    row's."""
+    row's. The rows are those the merge kept (``_keep``; C30, the Claude
+    review's F5): within one sweep every row carries the sweep's mark, so a
+    dropped row names nothing a kept one does not."""
     from constellation.massspec.sweep.queries import canonical_experimental, experimental_paths_of
 
     marks = set()
     for t in tables:
         if t.num_rows and "experimental" in t.column_names:
             marks.update(m for m in pc.unique(t.column("experimental")).to_pylist() if m is not None)
-    if not marks:
-        return None
-    paths = canonical_experimental(*(experimental_paths_of(m, "a competition row") for m in sorted(marks)))
+    rows = [experimental_paths_of(m, "a competition row") for m in sorted(marks)]
+    paths = canonical_experimental(*rows, *metadata)
     return json.dumps(paths) if paths else None
+
+
+def _metadata_marks(*named: tuple[pa.Table, str]) -> tuple[list[str], ...]:
+    """The experimental paths each input's schema metadata names
+    (:data:`EXPERIMENTAL_KEY`, what a sweep's outputs are stamped with), read
+    before :func:`_conform` rebuilds the input under the bare schema (C30,
+    the Claude review's F2: ``merge_partials`` and ``localize`` lost a mark
+    held only there, which ``ladder_precursor_scores`` keeps, D51)."""
+    from constellation.massspec.sweep.queries import EXPERIMENTAL_KEY, experimental_paths_of
+
+    return tuple(experimental_paths_of((t.schema.metadata or {}).get(EXPERIMENTAL_KEY), f"{what}'s metadata")
+                 for t, what in named)  # fmt: skip
+
+
+def _marked(table: pa.Table, mark: str | None) -> pa.Table:
+    """``table`` with its competition's mark in its schema metadata too
+    (:data:`EXPERIMENTAL_KEY`; C30), as a sweep's outputs and
+    ``ladder_precursor_scores`` carry it (D51, D52)."""
+    from constellation.massspec.sweep.queries import EXPERIMENTAL_KEY
+
+    if mark is None:
+        return table
+    return table.replace_schema_metadata({**(table.schema.metadata or {}), EXPERIMENTAL_KEY: mark.encode()})
 
 
 def _check_reducer(reducer, pass_, role) -> None:
@@ -824,6 +850,8 @@ def merge_partials(partials: pa.Table, counts: pa.Table, queries: pa.Table, *, k
     another acquisition, or lacks a query a partial row names. ``k`` may
     not exceed the K the partitions kept (C22)."""
     k = _check_k(k)
+    marks = _metadata_marks((partials, "the merge's partials"), (counts, "the merge's counts"),
+                            (queries, "the scored queries"))  # fmt: skip
     q = _conform(queries, LADDER_SCORED_QUERY_TABLE, "the scored queries")
     qq = q.column("query").to_numpy()
     if np.unique(qq).size != qq.size:
@@ -833,17 +861,18 @@ def merge_partials(partials: pa.Table, counts: pa.Table, queries: pa.Table, *, k
     scored = _Scored(lambda x: _isin_sorted(np.asarray(x, np.int64), sq),
                      int(pc.sum(q.column("n_scans")).as_py() or 0),
                      frozenset(pc.unique(q.column("acquisition_id")).to_pylist()))  # fmt: skip
-    return _merge(partials, counts, k, scored)
+    return _merge(partials, counts, k, scored, marks)
 
 
-def _merge(partials: pa.Table, counts: pa.Table, k: int, scored: _Scored) -> pa.Table:
+def _merge(partials: pa.Table, counts: pa.Table, k: int, scored: _Scored,
+           marks: tuple[list[str], ...] = ()) -> pa.Table:  # fmt: skip
     partials = _conform(partials, LADDER_PARTIAL_TABLE, "the merge's partials")
     counts = _conform(counts, LADDER_SCAN_COUNT_TABLE, "the merge's counts")
     if partials.num_rows == 0:
         if counts.num_rows and pc.sum(counts.column("n_candidates")).as_py():
             raise ValueError("counts without partial rows: give the same sweep's ladder_partials")
         _check_scored(counts, scored)
-        return LADDER_CANDIDATE_TABLE.empty_table()
+        return _marked(LADDER_CANDIDATE_TABLE.empty_table(), _union_mark(metadata=marks))
     t = partials.combine_chunks()
     _check_finite(t, "the merge")
     _check_ranked(t, "the merge")
@@ -941,8 +970,10 @@ def _merge(partials: pa.Table, counts: pa.Table, k: int, scored: _Scored) -> pa.
     col["localization_margin"] = pa.nulls(top.size, pa.float64())
     # Every candidate names the competition's mark: the union over every
     # partial row, any of which may be a competitor or the best decoy (C29).
-    col["experimental"] = pa.array([_union_mark(t)] * top.size, pa.string())
-    return pa.table({f.name: col[f.name] for f in LADDER_CANDIDATE_TABLE}, schema=LADDER_CANDIDATE_TABLE)
+    mark = _union_mark(t, metadata=marks)
+    col["experimental"] = pa.array([mark] * top.size, pa.string())
+    return _marked(pa.table({f.name: col[f.name] for f in LADDER_CANDIDATE_TABLE}, schema=LADDER_CANDIDATE_TABLE),
+                   mark)  # fmt: skip
 
 
 class _Running:
@@ -1023,7 +1054,9 @@ def _merge_result(first, k: int, n_queries: int) -> pa.Table:
     counts = _Running(_sum_counts, LADDER_SCAN_COUNT_TABLE.empty_table())
     for t in _stream(first, "ladder_scan_counts"):
         counts.add(t)
-    return _merge(partials.result(), counts.result(), k, _Scored(contains, n_scans, frozenset(acquisitions)))
+    marks = _metadata_marks(*((pa.table({}).replace_schema_metadata(first.metadata.get(n) or {}), n)
+                              for n in ("ladder_partials", "ladder_scan_counts", "ladder_scored_queries")))  # fmt: skip
+    return _merge(partials.result(), counts.result(), k, _Scored(contains, n_scans, frozenset(acquisitions)), marks)
 
 
 # ── pass 2 ────────────────────────────────────────────────────────────
@@ -1133,9 +1166,10 @@ def localize(candidates: pa.Table, second: pa.Table) -> pa.Table:
     family) missing, a better E in pass 1 than any of the group's, or its
     own row with another E, query, m/z or family (C23: the candidate had
     become its own localization competitor)."""
+    marks = _metadata_marks((candidates, "the candidates"), (second, "pass 2"))
     candidates = _conform(candidates, LADDER_CANDIDATE_TABLE, "the candidates")
     if candidates.num_rows == 0:
-        return candidates
+        return _marked(candidates, _union_mark(metadata=marks))
     second = _conform(second, LADDER_PARTIAL_TABLE, "pass 2").combine_chunks()
     _check_finite(candidates, "the candidates")
     _check_finite(second, "pass 2")
@@ -1227,9 +1261,11 @@ def localize(candidates: pa.Table, second: pa.Table) -> pa.Table:
         "localization_competitor_delta_mass": _opt(dm, pa.float64(), has & np.isfinite(dm)),
         "localization_reason": pa.array(np.where(has, None, "none eligible").tolist(), pa.string()),
         # Pass 2's rows are localization competitors: their marks join pass 1's (C29).
-        "experimental": pa.array([_union_mark(candidates, second)] * candidates.num_rows, pa.string()),
+        "experimental": pa.array([_union_mark(candidates, second, metadata=marks)] * candidates.num_rows,
+                                 pa.string()),
     })  # fmt: skip
-    return pa.table({f.name: out[f.name] for f in LADDER_CANDIDATE_TABLE}, schema=LADDER_CANDIDATE_TABLE)
+    table = pa.table({f.name: out[f.name] for f in LADDER_CANDIDATE_TABLE}, schema=LADDER_CANDIDATE_TABLE)
+    return _marked(table, table.column("experimental")[0].as_py())
 
 
 # ── the leaders' ions, in their canonical order ───────────────────────
@@ -1395,6 +1431,16 @@ def read_competition(out: Path | str) -> tuple[pa.Table, pa.Table]:
 
     out = Path(out)
     tables = [pq.read_table(out / f"{name}.parquet") for name in ("candidates", "leader_ions")]
+    # Each of this code's schema and version (C30, the Claude review's F1:
+    # a competition written before C29, v4 and without ``experimental``,
+    # was returned as if current).
+    for t, schema, name in zip(tables, (LADDER_CANDIDATE_TABLE, LADDER_ION_TABLE), ("candidates", "leader ions")):
+        want = (schema.metadata[b"schema_name"], schema.metadata[b"schema_version"])
+        md = t.schema.metadata or {}
+        have = (md.get(b"schema_name"), md.get(b"schema_version"))
+        if have != want:
+            raise ValueError(f"{out}'s {name} are {have[0]!r} v{have[1]!r}; this code reads {want[0].decode()} "
+                             f"v{want[1].decode()}: make the competition again with this version")  # fmt: skip
     keys = [(t.schema.metadata or {}).get(_COMPETITION_KEY) for t in tables]
     if keys[0] is None or keys[0] != keys[1]:
         raise ValueError(f"{out}'s candidates and leader ions are not one competition's (keys {keys[0]!r} and "

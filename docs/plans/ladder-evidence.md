@@ -5670,7 +5670,38 @@ joined to targets by `peptide_id`).
     forms are molecules of their own, with their own families. `test_real_families_compete_and_localize`
     runs on §2's families after the merge unchanged.
   - **Fails before.** Of the seven tests in `test_massspec_search_ladder_compete_merged.py`, six fail
-    on 5b027cf; the seventh (D59) is a guard.
+    on 5b027cf: four only on the missing `experimental` column (a missing API), two on behaviour (no
+    warning; no refusal). The seventh (D59) is a guard.
+- **The Claude review of PR C after the merges** (2026-12-27, at bbfb82f; reports
+  `prC2-boundaries.md` and `prC2-science-exec.md`).
+  - C30. **Marks through every reader of a competition.**
+    - `read_competition` checks each file's schema name and version (candidates and leader ions,
+      both v5) and refuses another, or none, with "make the competition again" (boundaries F1: a
+      competition written before C29, v4 and without `experimental`, was returned as current).
+    - `merge_partials` and `localize` read each input's `EXPERIMENTAL_KEY` before `_conform` rebuilds
+      it under the bare schema, join those paths to the rows' marks, and stamp the candidates'
+      schema with the union (boundaries F2: a mark held only in metadata was dropped; D51 is how
+      `ladder_precursor_scores` reads it). The streamed merge in `compete_ladder` takes the sweep's
+      own stamps the same way.
+    - A candidate's mark is the union over the partial rows the merge **kept** (`_keep`), not over
+      every row a partition scored (boundaries F5, documented, not changed). Within one sweep every
+      row carries the sweep's mark (C31), so a dropped row names nothing a kept one does not; only
+      partials of several sweeps merged by hand can differ.
+    - Tests for the mutants of C29 that survived (science F2, boundaries F4): a competition without
+      localization marks its candidates (pass 2's union had hidden an unmarked competitor), the
+      reducers' part files carry the fitted paths in both layouts, a marked identity competitor
+      outside the top K marks the candidate, and `localize` keeps the candidates' own row marks
+      beside an unmarked pass 2.
+    - **Fails before:** 8 of the 13 tests in `test_massspec_search_ladder_compete_c30.py` fail on
+      bbfb82f; the other five are the mutant tests, each checked to fail with its mutant applied.
+  - C31. **A reducer's mark is the sweep's whole plan's, in every layout** (science F1, boundaries F3,
+    in PR A's shared helper; see D63).
+  - **For the PI (science F4, predates the merge; not changed):** a deletion's other placement can
+    become its identity competitor. With `APEPTIDEK` and `APEPTIDK` both targets, `APEPTIDK` is also
+    `APEPTIDEK` del:E8, so its identity family differs from that of `APPTIDEK` (del:E3), and
+    `APPTIDEK`'s same-composition alternative competes for identity rather than localization;
+    `library.families` (§2 M1) says a deletion's localization alternatives are never its identity
+    competitors. dbbc09e gives the same families. Listed under the open questions.
 - **Not done.**
   - Rank-1 agreement with the prototype's `percand` on a real run needs protostar's output; the PI
     runs it.
@@ -6060,6 +6091,11 @@ Still open:
   leave it to the experimental label paths?
 - **CLI.** Verbs (fit, score, propose, accept) with each part, or after protostar's SLURM use settles
   them? To be decided later; the library API is the deliverable until then.
+- **A deletion that is also a target (§3.10, after C31):** when a deletion's sequence is a target of
+  its own (`APEPTIDK`, also `APEPTIDEK` del:E8), it takes that target's identity family, and another
+  deletion of the same parent with the same composition (`APPTIDEK`, del:E3) then meets it as an
+  identity competitor, not a localization one. Merge such families, or accept it as the target's
+  claim on the sequence?
 
 ## Evidence locations
 
