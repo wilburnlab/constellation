@@ -167,3 +167,60 @@ def test_the_competition_reducers_stamp_their_part_files(run, tmp_path, layout, 
                 assert json.loads(pq.read_schema(f).metadata[EXPERIMENTAL_KEY]) == [_PATH], (name, f)
                 seen += 1
     assert seen
+
+
+# ── C31 (D63 in PR A): the competition reducers used directly ─────────
+
+
+def _direct(run, tmp_path, layout, workers, kw):  # noqa: F811
+    """LadderCompetitor and LadderLocalizer swept directly with
+    ``experimental=None`` on a plan holding a labelled target no window
+    transmits (it scores no row), as compete_ladder sweeps them."""
+    import pyarrow.compute as pc
+
+    from constellation.massspec.search.ladder import scorer as SC
+    from constellation.massspec.sweep.engine import sweep
+
+    bundle, targets, families, ps, _ = run
+    lt, lf = _labelled(targets, families)
+    lt = C._competing(lt, 0)
+    setup = SC._ladder_setup(bundle, lt, ps, configuration=None, acquisition_id=0, raw_ppm=30.0, channels=None,
+                             rt_window=None, isolation=None, mu_run=0.0, mu_source="given", parity_offset=None,
+                             fold=None, ms1_tolerance=(10.0, "ppm"))  # fmt: skip
+    index = C.FamilyIndex.of(lt, lf)
+    settings = dataclasses.replace(setup.settings, **kw)
+    red = C.LadderCompetitor(context=setup.context, families=index, totals=setup.totals, acquisition_id=0, k=2)
+    first = sweep(bundle, setup.plan, settings, reducers=[red], layout=layout, workers=workers,
+                  work_dir=tmp_path / "first")  # fmt: skip
+    part = first.table("ladder_partials")
+    cands = C.merge_partials(part, first.table("ladder_scan_counts"), first.table("ladder_scored_queries"), k=2)
+    lead = cands.filter(pc.equal(cands.column("rank"), 1))
+    loc = C.LadderLocalizer(context=setup.context, families=index, totals=setup.totals, acquisition_id=0,
+                            group_scan=cands.column("scan").to_numpy(),
+                            group_family=cands.column("identity_family").to_numpy(),
+                            leader_scan=lead.column("scan").to_numpy(),
+                            leader_target=lead.column("target_id").to_numpy())  # fmt: skip
+    second = sweep(bundle, setup.plan, settings, reducers=[loc], layout=layout, workers=workers,
+                   work_dir=tmp_path / "second")  # fmt: skip
+    order = [("scan", "ascending"), ("query", "ascending")]
+    return (part.sort_by(order), second.table("ladder_localization").sort_by(order), cands, setup.experimental)
+
+
+def test_the_competition_reducers_used_directly_mark_alike_in_every_layout(run, tmp_path):  # noqa: F811
+    """Each row names the sweep's whole plan's paths, in every layout and
+    at every worker count (D63, C31): under precursor-major a unit without
+    the labelled target had marked its rows by its own plan, i.e. not."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", ExperimentalWarning)
+        got = [_direct(run, tmp_path / f"{i}", layout, workers, kw) for i, (layout, workers, kw) in enumerate([
+            ("scan_major", 1, {}), ("precursor_major", 1, {"unit_cells": 1, "reduce_rows": 1}),
+            ("precursor_major", 2, {"unit_cells": 1, "reduce_rows": 1})])]  # fmt: skip
+    part, loc, cands, whole = got[0]
+    assert whole and part.num_rows and loc.num_rows
+    mark = json.dumps(list(whole))
+    assert _marks(part) == _marks(loc) == _marks(cands) == {mark}
+    # The partitions' own keeps differ by layout (each keeps its top K); the
+    # merged candidates, and every row's mark, do not.
+    for p, lo, c, _ in got[1:]:
+        assert c.equals(cands)
+        assert _marks(p) == _marks(lo) == {mark}

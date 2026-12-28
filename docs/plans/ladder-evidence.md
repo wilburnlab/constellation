@@ -5712,7 +5712,15 @@ joined to targets by `peptide_id`).
     - **Fails before:** 8 of the 13 tests in `test_massspec_search_ladder_compete_c30.py` fail on
       bbfb82f; the other five are the mutant tests, each checked to fail with its mutant applied.
   - C31. **A reducer's mark is the sweep's whole plan's, in every layout** (science F1, boundaries F3,
-    in PR A's shared helper; see D63).
+    in PR A's shared helper; see D63). `LadderCompetitor` and `LadderLocalizer` used directly with
+    `experimental=None` now mark every row with the sweep's plan's paths under scan-major and
+    precursor-major (one unit per cell, 1 and 2 workers), and the merged candidates are identical
+    across them. A given `experimental` short of the plan's is refused per batch. In
+    `compete_ladder`, pass 2 sweeps the plan narrowed to the candidates' families, whose paths are a
+    subset of pass 1's, so the localizer's given (pass 1's) is always taken. With D63, a
+    `compete_ladder` that passed None instead of the plan's paths would mark pass 1 alike, so that
+    mutant (boundaries M5) no longer changes pass 1's rows. **Fails before:** the direct-reducer test
+    fails on 0502231 (rows unmarked under precursor-major).
   - **For the PI (science F4, predates the merge; not changed):** a deletion's other placement can
     become its identity competitor. With `APEPTIDEK` and `APEPTIDK` both targets, `APEPTIDK` is also
     `APEPTIDEK` del:E8, so its identity family differs from that of `APPTIDEK` (del:E3), and
