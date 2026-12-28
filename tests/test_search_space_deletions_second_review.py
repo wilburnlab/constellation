@@ -153,9 +153,10 @@ def test_the_key_of_a_deletion_or_reverse_protein_space_carries_its_revision(tmp
         (replace(plain, deletions=Deletions()), "deletions"),
         (replace(plain, decoys=(DecoySet("reverse-protein"),)), "reverse_protein"),
     ]:
-        # deletions 2 since decision 113 (2026-12-28)
+        # deletions 2 since decision 113 (2026-12-28), 3 since its review's
+        # fixes the same day (decoy routes, boundaries F1)
         now = search_space_module.MODE_REVISIONS[mode]
-        assert search_space_module.search_space_revisions(settings) == {mode: now} and now == {"deletions": 2}.get(
+        assert search_space_module.search_space_revisions(settings) == {mode: now} and now == {"deletions": 3}.get(
             mode, 1)  # fmt: skip
         before, unrelated = search_space_key([fasta], settings), search_space_key([fasta], plain)
         monkeypatch.setitem(search_space_module.MODE_REVISIONS, mode, now + 1)

@@ -94,22 +94,26 @@ def proteins_of(lib: Library, sequence: str) -> set[str]:
         (("APEPTIDEK", "GPEPTLDEK"), "PEPTIDEK", "PEPTLDEK"),  # I/L-twin products of two parents
     ],
 )
-def test_il_twin_deletions_are_one_family(tmp_path, sequences, left, right):
+def test_il_twin_deletions_are_two_identities(tmp_path, sequences, left, right):
+    """I and L are two residues (PI, 2026-12-28, decision 117): the deletion
+    of an I and of an L, or I/L-twin products of two parents, are two
+    explanations, each the other's identity competitor (until then one
+    family, never each other's competitors)."""
     keys = family_map(build(tmp_path, *sequences))
-    assert keys[left]["identity_family"] == keys[right]["identity_family"]
-    assert keys[left]["localization_family"] == keys[right]["localization_family"]
+    assert keys[left]["identity_family"] != keys[right]["identity_family"]
+    assert keys[left]["localization_family"] != keys[right]["localization_family"]
 
 
 @pytest.mark.parametrize("method", ["reverse-interior", "reverse-c-fixed", "shuffle-interior", "reverse-protein"])
-def test_il_twin_deletion_decoys_are_one_family(tmp_path, method):
+def test_il_twin_deletion_decoys_are_two_identities(tmp_path, method):
     lib = build(tmp_path, "PEPILTAK", method=method)
     keys = family_map(lib)
     if method == "reverse-protein":
         left, right = "ATLPEP", "ATIPEP"
     else:
         left, right = (child_decoy(lib, k)["sequence"] for k in ("PEPITAK", "PEPLTAK"))
-    assert keys[left]["identity_family"] == keys[right]["identity_family"]
-    assert keys[left]["localization_family"] == keys[right]["localization_family"]
+    assert keys[left]["identity_family"] != keys[right]["identity_family"]
+    assert keys[left]["localization_family"] != keys[right]["localization_family"]
 
 
 # ── M1: a deletion two parents explain ─────────────────────────────────

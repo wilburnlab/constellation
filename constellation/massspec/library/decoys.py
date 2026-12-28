@@ -31,10 +31,14 @@ isotope labels stay, and the decoy has the target's composition: the same
 precursor m/z, the same isolation windows, the same MS1 channels. What
 differs is the fragments.
 
-A decoy must not be a target. As EncyclopeDIA does, a candidate whose
-sequence, with I and L made equal, is a target's (or a decoy already made
-in the same build) gives way to the next one: after a method's own
-candidate, terminal-preserving shuffles seeded by the target's sequence;
+A decoy must not be a target. A candidate whose sequence is a target's
+(or a decoy already made in the same build) gives way to the next one.
+I and L are two residues here (PI, 2026-12-28): they give different
+fragment ions and retention times, and decoys are judged by a predictor's
+spectra and retention times, so an I/L twin of a target is a decoy like any
+other. EncyclopeDIA makes I and L equal in this test; this departs from it
+(ladder-evidence §2, decision 117). After a collision come, after a
+method's own candidate, terminal-preserving shuffles seeded by the target's sequence;
 if none qualifies, the target goes without a decoy in that set and is
 counted. Seeding by the sequence, not by row, and settling the sequences
 in sorted order (so that, when two propose the same decoy, which keeps it
@@ -103,7 +107,6 @@ __all__ = [
     "DecoyMethod",
     "DecoySet",
     "PeptideDecoys",
-    "il_key",
     "peptide_decoys",
     "reverse_protein",
 ]
@@ -113,11 +116,6 @@ DecoyLevel = Literal["peptide", "protein"]
 #: Shuffles tried, after a method's own candidate, before a target goes
 #: without a decoy.
 MAX_ATTEMPTS = 10
-
-
-def il_key(sequence: str) -> str:
-    """A sequence with I and L made equal (they have one mass)."""
-    return sequence.replace("I", "L")
 
 
 def _rng(sequence: str, set_index: int, seed: int, attempt: int) -> np.random.Generator:
@@ -264,8 +262,8 @@ def peptide_decoys(
 ) -> PeptideDecoys:
     """Decoys of ``targets`` for one peptide-level set.
 
-    ``taken`` holds the I/L keys of every target sequence (and of decoys
-    made already by other sets); this set's decoy sequences are added to
+    ``taken`` holds every target sequence (and the decoys made already by
+    other sets), I and L apart; this set's decoy sequences are added to
     it. ``key`` gives a peptidoform's identity (its canonical key), so
     that two targets cannot be given one decoy molecule. All forms of one
     target sequence get the same decoy sequence: the first form decides it.
@@ -273,16 +271,13 @@ def peptide_decoys(
     method = DECOY_METHODS[decoy_set.method]
     if method.level != "peptide" or method.orders is None:
         raise ValueError(f"{decoy_set.method} is not a peptide-level method")
-    # The order is decided once per I/L class of target sequences, in sorted
-    # order: two sequences can propose the same decoy, and which keeps it
-    # must not depend on the order the FASTA listed them in. Targets that
-    # differ only by I/L have one mass and one spectrum, so their decoys
-    # take one order and are I/L twins too; until 2026-11-09 the second
-    # twin's proposal collided with the first's and fell back to a shuffle,
-    # so one signal counted for two targets against two unrelated decoys.
-    classes: dict[str, list[str]] = {}
-    for seq in sorted({pf.sequence for pf in targets}):
-        classes.setdefault(il_key(seq), []).append(seq)
+    # The order is decided once per target sequence, in sorted order: two
+    # sequences can propose the same decoy, and which keeps it must not
+    # depend on the order the FASTA listed them in. I/L-twin targets are two
+    # molecules, each given a decoy by the method's own rule (PI,
+    # 2026-12-28, decision 117; from 2026-11-09 until then they shared one
+    # order, as I/L twins of one mass and one spectrum).
+    classes: dict[str, list[str]] = {seq: [seq] for seq in sorted({pf.sequence for pf in targets})}
     # Sequences some form of which has an N-terminal modification tied to its
     # first residue: that residue stays where it is. Under reverse-c-fixed it
     # moved and the modification stayed at the N-terminus, on a residue that
@@ -300,7 +295,7 @@ def peptide_decoys(
         pick = None
         keep_first = any(m in anchored for m in members)
         for attempt, order in enumerate(method.orders(seq, decoy_set.index, decoy_set.seed, keep_first)):
-            candidate = il_key("".join(seq[k] for k in order))
+            candidate = "".join(seq[k] for k in order)
             if candidate not in taken:
                 pick = order
                 n_fallback += attempt > 0

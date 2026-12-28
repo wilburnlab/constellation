@@ -284,7 +284,7 @@ def test_a_search_space_records_its_layout_and_one_older_code_made_is_warned_abo
     from constellation.massspec.library.search_space import SEARCH_SPACE_LAYOUT, check_search_space_layout
 
     lib = build_search_space([_fasta(tmp_path, {"P1": P1, "P2": P2})], _settings())
-    assert lib.metadata["x.constellation.search_space"]["layout"] == SEARCH_SPACE_LAYOUT == 2
+    assert lib.metadata["x.constellation.search_space"]["layout"] == SEARCH_SPACE_LAYOUT == 3
     p1 = lib.proteins.filter(pc.equal(lib.proteins.column("accession"), "P1")).column("protein_id").to_pylist()
     with warnings.catch_warnings():
         warnings.simplefilter("error")  # a current one passes without a word
@@ -292,13 +292,13 @@ def test_a_search_space_records_its_layout_and_one_older_code_made_is_warned_abo
         lib.subset_proteins(p1)
         # and so does a library that is no search space (a jar's, a .dlib)
         check_search_space_layout(replace(lib, metadata_extras={}))
-    with pytest.warns(UserWarning, match=r"records no layout, and the current layout is 2.*massspec search-space"):
+    with pytest.warns(UserWarning, match=r"records no layout, and the current layout is 3.*massspec search-space"):
         _without_layout(lib).subset_proteins(p1)
-    with pytest.warns(UserWarning, match=r"has layout 1, and the current layout is 2"):
+    with pytest.warns(UserWarning, match=r"has layout 1, and the current layout is 3"):
         check_search_space_layout(_without_layout(lib, 1))
     # Written and read back, the record survives.
     save_library(lib, tmp_path / "space", format="parquet_dir")
-    assert load_library(tmp_path / "space").metadata["x.constellation.search_space"]["layout"] == 2
+    assert load_library(tmp_path / "space").metadata["x.constellation.search_space"]["layout"] == 3
 
 
 def test_the_resume_key_covers_the_protease_and_element_tables(tmp_path, monkeypatch):

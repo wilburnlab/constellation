@@ -284,8 +284,12 @@ def test_the_population_digest_frames_nulls_and_lengths():
                              "is_decoy": pa.array(cols["is_decoy"], pa.bool_()),
                              "decoy_set": pa.array(cols["decoy_set"], pa.int16())})  # fmt: skip
         deletions = pa.table({"peptide_id": pa.array([], pa.int64()), "parent_sequence": pa.array([], pa.string()),
-                              "residue": pa.array([], pa.string())})  # fmt: skip
-        return population_fingerprint(type("L", (), {"peptides": peptides, "peptide_deletions": deletions})())
+                              "residue": pa.array([], pa.string()), "n_loss": pa.array([], pa.string()),
+                              "c_loss": pa.array([], pa.string())})  # fmt: skip
+        spans = pa.table({"peptide_id": pa.array([], pa.int64())})
+        return population_fingerprint(
+            type("L", (), {"peptides": peptides, "peptide_deletions": deletions, "span_peptide": spans})()
+        )
 
     assert population() != population(decoy_set=[0, 0])
     assert population() != population(modified_sequence=["A", "BC"])
@@ -379,7 +383,7 @@ def test_the_stamp_records_its_version():
     table = pa.table({"peptide_id": pa.array([1], pa.int64()), "identity_family": pa.array([5], pa.int64()),
                       "localization_family": pa.array([7], pa.int64())})  # fmt: skip
     stamp = family_population(stamp_families(table, "hand-built"))
-    assert stamp.startswith("v4.hand-built.") and stamp.endswith(".-.-")
+    assert stamp.startswith("v5.hand-built.") and stamp.endswith(".-.-")
     old = table.replace_schema_metadata({FAMILY_POPULATION_KEY: b"v2.hand-built.0123"})
     with pytest.raises(ValueError, match="not one this code makes"):
         check_family_population(old)

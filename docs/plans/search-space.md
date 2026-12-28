@@ -94,11 +94,13 @@ serves any fragmentation settings.
 move with their residues, while terminal modifications and labels stay put. A decoy therefore has
 the target's composition, precursor m/z and isolation windows.
 
-**Collisions and seeding.** A candidate whose I/L-normalised sequence is a target's falls back as
-EncyclopeDIA does: to seeded terminal-preserving shuffles, and the pair is dropped if none
-qualifies. Seeding by sequence, and settling sequences in sorted order (two can propose one
-decoy), make a set independent of input order and give all forms of a peptide one decoy sequence.
-A reversed protein's peptide that is a target's under I/L is dropped too, and counted.
+**Collisions and seeding.** A candidate whose sequence is a target's falls back as EncyclopeDIA
+does: to seeded terminal-preserving shuffles, and the pair is dropped if none qualifies. Seeding by
+sequence, and settling sequences in sorted order (two can propose one decoy), make a set
+independent of input order and give all forms of a peptide one decoy sequence. A reversed protein's
+peptide that is a target's sequence is dropped too, and counted. I and L are two residues (PI,
+2026-12-28; ladder-evidence §2 decision 117): a decoy may be a target's I/L twin, and I/L-twin targets
+each get their own decoys. EncyclopeDIA makes I and L one here; this departs from it.
 
 **Sets.** Set 0 competes with the targets; sets 1 and up are extra or entrapment sets.
 `--decoys METHOD[:sets=N][:seed=S]` is repeatable.
@@ -290,7 +292,7 @@ markers removed.
 | R5 | Counting without limits visited every combination (2^30 for thirty methionines); a limit filtered after enumerating | The count is always the DP; enumeration under a limit (or a cyclization guard) is a depth-first walk that refuses a choice before extending it, sorted into the old order; with neither it is `itertools` as before. The same speed per form as before on BSA (4.6 µs at two modifications), and whole builds take the same time |
 | R6 | `predict-library --from-library` rebuilt a flat library, losing decoy flags and provenance | `predict_library(library=...)` and the CLI put the predictions onto the source library (`library.attach_predictions`, `Library.subset_precursors`): decoys, spans and modification rows survive; a precursor the model cannot take is left out with what only it needed (a decoy with its target), and counted |
 | R7 | `Acetyl@Protein N-term` and `Dimethyl@N-term`, both fixed, overwrote each other in rule order | Refused where both are licensed for a residue; refused in `enumerate_modforms` too if two fixed modifications meet on a slot |
-| R8 | Reversed-protein decoys could equal targets under I/L | Dropped and counted, as peptide-level collisions are |
+| R8 | Reversed-protein decoys could equal targets under I/L | Dropped and counted, as peptide-level collisions are (by sequence since 2026-12-28, I and L apart: ladder-evidence §2 decision 117) |
 | R9 | Shuffle collisions were resolved in FASTA order | Settled in sorted sequence order |
 | R10 | An unmatched `--protein-terminus` was ignored | Refused |
 | R11 | `D,2H` applied deuterium twice; `33S,34S` both applied | Labels normalised (`D` → `2H`), deduplicated, one isotope per element, checked against the element's isotopes |

@@ -401,7 +401,10 @@ def test_a_met_loss_is_not_built_beside_the_deletion_of_its_met(tmp_path):
         # counted as unrecorded.
         assert (families.get("PEPTIDEK", families.get("[UNIMOD:765]-MPEPTIDEK")) in deleted) is excise
         assert counts.get("routes_unrecorded", 0) >= (0 if excise else 1)
-        assert counts["deletions_equal_to_target"] >= 1
+        # ``deletions_equal_to_target`` counts only deletions with a route
+        # recorded (the Claude review of decisions 113–116, science F2b)
+        assert counts["deletions_equal_to_target"] >= (1 if excise else 0)
+        assert counts["deletions_equal_to_target"] + counts.get("routes_unrecorded", 0) >= 1
         assert count_search_space([fasta], s)["peptidoforms_planned"] == counts["peptidoforms_planned"]
 
 
@@ -435,7 +438,9 @@ def test_a_deletion_of_the_met_a_fixed_met_loss_removes_is_the_target(tmp_path):
     # span MSTEPK's molecule
     assert "[UNIMOD:765]-MMSTEPK" not in rows and "MSTEPK" in rows
     counts = library.metadata["x.constellation.search_space"]["counts"]
-    assert counts["deletions_equal_to_target"] >= 2
+    # recorded or, where the target's spelling cannot say how the deletion
+    # makes it, counted as unrecorded (science F2b)
+    assert counts["deletions_equal_to_target"] + counts.get("routes_unrecorded", 0) >= 2
 
 
 def test_a_deletions_residue_loss_leaves_its_minimum_length(tmp_path):

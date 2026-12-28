@@ -10,22 +10,28 @@ identity family joins.
 Two things are read off each peptide:
 
 its **molecule** (:func:`observable_key`)
-    its namespace and its canonical ProForma key with I and L made one in
-    its residues and every global label dropped that changes no atom of
-    the chain (``<34S>`` on a peptide with no C or M). Two peptides with
-    one molecule are one candidate to a mass spectrometer.
+    its namespace and its canonical ProForma key with every global label
+    dropped that changes no atom of the chain (``<34S>`` on a peptide with
+    no C or M). Two peptides with one molecule are one candidate to a mass
+    spectrometer. I and L are two residues (PI, 2026-12-28: they give
+    different fragment ions and retention times), so I/L twins are two
+    molecules.
 its **explanations**
     ``FAMILY_SCHEME|NAMESPACE|PARENT|EDITS``, one per way the library says
     it was made. NAMESPACE is ``target``, or ``decoy:SET`` for a decoy (a
     null ``is_decoy`` reads as a target). PARENT is the peptide's own
     residues, or for a single-residue deletion (and a decoy made from one)
-    each parent of its ``PEPTIDE_DELETION_TABLE`` rows, I and L made one; a
-    peptide a span makes that is also a deletion (a route of it, decision
-    113) has both, and is not ``is_deletion``.
+    each parent of its ``PEPTIDE_DELETION_TABLE`` rows; a peptide a span
+    makes that is also a deletion (a route of it, decision 113) has both,
+    and is not ``is_deletion``.
     EDITS is the sorted multiset of its edits by type, positions dropped:
     each modification by its canonical accession (terminal and side-chain
     alike), each effective global label as ``label:13C``, a deletion as
-    ``del:L`` (the deleted residue, I and L made one).
+    ``del:L`` (the deleted residue), and a deletion row's residue loss
+    (``n_loss`` / ``c_loss``) by its accession, as a spelled one is: the
+    route's whole change from its parent (decision 118: until then a row's
+    loss was left out, and a deletion that also lost its methionine shared
+    an explanation with one that kept it, 131 Da apart).
 
 Peptides that share a molecule or an explanation are one **identity
 family**, closed transitively (a union-find over both): its id is of the
@@ -42,8 +48,12 @@ together.
 
 The **localization family** is of the identity family's string, ``|`` and
 the molecule: within one identity family, the exact positions of the
-edits. I/L twins, and forms that differ only in a label that changes no
-atom, share both keys.
+edits. Forms that differ only in a label that changes no atom share both
+keys. I/L twins share neither by being twins (decision 117: until then
+they shared both, so neither was ever the other's competitor); a pair of
+them shares an identity family only where an explanation joins them (one
+parent's two deletions), and is then each other's localization
+competitor.
 
 The family is a peptide's, not a precursor's: every charge of a peptide
 is one family, joined to a precursor, a sweep query or an
@@ -79,7 +89,6 @@ from constellation.core.sequence.proforma import (
     parse_isotope_label,
     parse_proforma,
 )
-from constellation.massspec.library.decoys import il_key
 from constellation.massspec.library.ids import NoCanonicalKeyError, canonical_peptide_key, content_ids
 from constellation.massspec.library.library import Library
 from constellation.massspec.library.schemas import PEPTIDE_FAMILY_TABLE
@@ -101,7 +110,10 @@ __all__ = [
 #: new name and new ids. ``family-v2`` (2026-12-25, Codex's review of §2):
 #: the deleted residue with I and L made one, labels that change no atom
 #: dropped, and families closed over shared molecules and explanations.
-FAMILY_SCHEME = "family-v2"
+#: ``family-v3`` (2026-12-28, decisions 117 and 118): I and L two residues
+#: in molecules, parents and deleted residues (PI), and a deletion row's
+#: residue loss an edit of its explanation.
+FAMILY_SCHEME = "family-v3"
 
 _MOD = re.compile(r"\[([^\]]*)\]")
 _LABEL = re.compile(r"<([^>]*)>")
@@ -129,16 +141,6 @@ def _edits(key: str) -> list[str]:
 def _edit_text(edits: list[str]) -> str:
     """A multiset of edits, written sorted: ``1xUNIMOD:35,2xdel:E``."""
     return ",".join(f"{n}x{e}" for e, n in sorted(Counter(edits).items())) if edits else ""
-
-
-def _il_residues(key: str) -> str:
-    """A ProForma key with I and L made one in its residues only (not
-    inside ``[...]``, ``<...>`` or ``{...}``, where ``UNIMOD`` has an I)."""
-    if "I" not in key:
-        return key
-    parts = _BRACKETED.split(key)
-    parts[::2] = [part.replace("I", "L") for part in parts[::2]]
-    return "".join(parts)
 
 
 def _residues(key: str) -> str:
@@ -238,18 +240,16 @@ def observable_keys(
     peptidoforms: Sequence[Peptidoform] | None = None,
     *,
     vocab: ModVocab = UNIMOD,
-    il: bool = True,
 ) -> list[str]:
-    """The molecules canonical peptide keys name, as a mass spectrometer
-    sees them: I and L made one in its residues, and a global label dropped
+    """The molecules canonical peptide keys name: a global label dropped
     when the chain, as its modifications leave it, has no atom of its
     element (:func:`_labelled_elements`). ``peptidoforms`` (the keys'
     parsed forms, labels included) saves parsing them again. The
     chemistry is computed in one batch, for the keys with a label only.
-
-    ``il=False`` keeps I and L apart: the molecule itself, which is what a
-    search space merges on (PI, 2026-12-28: degeneracy is molecular
-    identity, never mass; I/L twins are two molecules, never collapsed)."""
+    I and L are kept apart: the molecule itself, which is what a search
+    space merges on (PI, 2026-12-28: degeneracy is molecular identity,
+    never mass; I/L twins are two molecules, never collapsed; the ``il``
+    switch that made them one is gone, decision 117)."""
     out = list(keys)
     labelled = [i for i, k in enumerate(keys) if "<" in k]
     if labelled:
@@ -259,7 +259,7 @@ def observable_keys(
         ]
         for i, covered in zip(labelled, _labelled_elements(forms, vocab), strict=True):
             out[i] = _drop_labels(keys[i], covered)
-    return [_il_residues(k) for k in out] if il else out
+    return out
 
 
 def observable_key(key: str, residues: str | None = None, *, vocab: ModVocab = UNIMOD) -> str:
@@ -521,7 +521,7 @@ def _refuse_impossible(rows: list, forms: list, vocab: ModVocab) -> None:
 
 
 def _identity(namespace: str, parent: str, edits: list[str]) -> str:
-    return f"{FAMILY_SCHEME}|{namespace}|{il_key(parent.upper())}|{_edit_text(edits)}"
+    return f"{FAMILY_SCHEME}|{namespace}|{parent.upper()}|{_edit_text(edits)}"
 
 
 def _family_rows(library: Library, vocab: ModVocab) -> tuple[list[str], list[str], list[bool], list[int]]:
@@ -529,15 +529,16 @@ def _family_rows(library: Library, vocab: ModVocab) -> tuple[list[str], list[str
     localization string, whether it is a deletion and how many
     explanations its identity family joins (module docstring)."""
     deletions = library.peptide_deletions
-    parents: dict[int, list[tuple[str, str]]] = {}
+    # (parent, residue, the row's residue losses): a row's loss is part of
+    # its route's change from the parent (decision 118)
+    parents: dict[int, list[tuple[str, str, tuple[str, ...]]]] = {}
     if deletions.num_rows:
-        distinct = deletions.select(["peptide_id", "parent_sequence", "residue"]).group_by(
-            ["peptide_id", "parent_sequence", "residue"]
-        ).aggregate([])
-        for pid, parent, residue in zip(
-            *(distinct.column(c).to_pylist() for c in ("peptide_id", "parent_sequence", "residue")), strict=True
+        columns = ("peptide_id", "parent_sequence", "residue", "n_loss", "c_loss")
+        distinct = deletions.select(list(columns)).group_by(list(columns)).aggregate([])
+        for pid, parent, residue, n_loss, c_loss in zip(
+            *(distinct.column(c).to_pylist() for c in columns), strict=True
         ):
-            parents.setdefault(pid, []).append((parent, residue))
+            parents.setdefault(pid, []).append((parent, residue, tuple(x for x in (n_loss, c_loss) if x)))
     # A peptide a span makes is also its own explanation where it is a
     # deletion too (decision 113: a target that is a deletion of another
     # target's span keeps the target's explanation, and is not a deletion).
@@ -588,7 +589,7 @@ def _family_rows(library: Library, vocab: ModVocab) -> tuple[list[str], list[str
     for i, ((pid, _modseq, decoy, decoy_set), (key, unplaced, where, _pf)) in enumerate(zip(rows, forms, strict=True)):
         residues = _residues(key)
         namespace = "target" if not decoy else ("decoy" if decoy_set is None else f"decoy:{decoy_set}")
-        molecule = _il_residues(_drop_labels(key, covered[i]) if i in covered else key)
+        molecule = _drop_labels(key, covered[i]) if i in covered else key
         edits = _edits(molecule)
         if unplaced:  # not one molecule: its own, with what it leaves unplaced and where it may sit
             edits += list(unplaced.elements())
@@ -597,7 +598,8 @@ def _family_rows(library: Library, vocab: ModVocab) -> tuple[list[str], list[str
         found = parents.get(pid)
         spanned = pid in spanned_ids
         mine = sorted(
-            {_identity(namespace, parent, [*edits, f"del:{il_key(residue.upper())}"]) for parent, residue in found or ()}
+            {_identity(namespace, parent, [*edits, *losses, f"del:{residue.upper()}"])
+             for parent, residue, losses in found or ()}
             | ({_identity(namespace, residues, edits)} if spanned or not found else set())
         )
         molecules.append(molecule)
@@ -647,8 +649,11 @@ FAMILY_POPULATION_KEY = b"x.constellation.family_population"
 #: ``<digest>-<ids>``, ``<ids>`` a digest of its peptide ids alone, which
 #: every table stamped with it must hold, whatever the check is given: a
 #: subset's families stamped with a library's population passed with
-#: ``expected=`` (only ``library=`` compared the ids).
-FAMILY_FINGERPRINT_VERSION = 4
+#: ``expected=`` (only ``library=`` compared the ids). 5 (2026-12-28, the
+#: Claude review of decisions 113–116, boundaries F2): the population also
+#: covers each deletion row's residue losses and, where there are
+#: deletions, the peptides a span makes, which the families now read.
+FAMILY_FINGERPRINT_VERSION = 5
 
 #: The columns of a family table its fingerprint covers: always these, as
 #: one digest, and each of :data:`_MAPPING_OPTIONAL` on its own where the
@@ -739,20 +744,31 @@ def population_fingerprint(library: Library) -> str:
     the fourth review of §2, a ``repr`` of every value: 10 s and 240 MB a
     million peptides). ``<digest>-<ids>``: ``<ids>``, of the peptide ids
     alone, lets a table be checked against its population without the
-    library (:data:`FAMILY_FINGERPRINT_VERSION` 4)."""
+    library (:data:`FAMILY_FINGERPRINT_VERSION` 4); since version 5 also
+    each deletion row's residue losses and, where there are deletions, the
+    ids of the peptides a span makes."""
     import xxhash
 
     peptides = library.peptides.select(["peptide_id", "modified_sequence", "is_decoy", "decoy_set"])
     peptides = peptides.take(pc.sort_indices(peptides, sort_keys=[("peptide_id", "ascending")]))
-    deletions = library.peptide_deletions.select(["peptide_id", "parent_sequence", "residue"])
-    deletions = deletions.group_by(["peptide_id", "parent_sequence", "residue"]).aggregate([])
+    columns = ["peptide_id", "parent_sequence", "residue", "n_loss", "c_loss"]
+    deletions = library.peptide_deletions.select(columns).group_by(columns).aggregate([])
     deletions = deletions.take(
-        pc.sort_indices(deletions, sort_keys=[(c, "ascending") for c in ("peptide_id", "parent_sequence", "residue")])
+        pc.sort_indices(deletions, sort_keys=[(c, "ascending") for c in columns], null_placement="at_start")
     )
+    # Where there are deletions, which peptides a span makes: the families
+    # read it (a peptide that is a deletion and a span's is both, decision
+    # 113), so a subset that keeps every peptide and deletion row and drops
+    # a span edge changes them (the Claude review of decisions 113–116,
+    # boundaries F2: FAMILY_FINGERPRINT_VERSION 5).
+    spanned = pa.table({"peptide_id": pa.array([], pa.int64())})
+    if deletions.num_rows:
+        ids_of = pc.unique(library.span_peptide.column("peptide_id")).cast(pa.int64())
+        spanned = pa.table({"peptide_id": ids_of.take(pc.sort_indices(ids_of))})
     ids = _ids_digest(peptides.column("peptide_id"))
     digest = xxhash.xxh3_128()
     digest.update(f"{FAMILY_SCHEME}\x1e".encode())
-    for table in (peptides, deletions):
+    for table in (peptides, deletions, spanned):
         digest.update(f"{table.num_rows}\x1e".encode())
         for column in table.column_names:
             array = table.column(column).combine_chunks()
@@ -983,7 +999,14 @@ def peptide_families(library: Library, *, vocab: ModVocab = UNIMOD) -> pa.Table:
     own rows. Compute the families of a search once, over its whole
     candidate population, check them (:func:`check_family_population`)
     and join them to its queries by ``peptide_id``; never compute them
-    again over a subset or a partition."""
+    again over a subset or a partition. A search space made by older code
+    (its layout, or the revision of a mode it was made in) is warned about,
+    as ``subset_proteins`` and ``predict-library`` warn: its routes and
+    decoys are not what these families assume (the Claude review of
+    decisions 113–116, boundaries F3)."""
+    from constellation.massspec.library.search_space import check_search_space_layout
+
+    check_search_space_layout(library)
     identity, localization, is_deletion, counts = _family_rows(library, vocab)
     table = pa.table(
         {
