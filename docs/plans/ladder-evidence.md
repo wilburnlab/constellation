@@ -5789,12 +5789,24 @@ joined to targets by `peptide_id`).
     `compete_ladder` that passed None instead of the plan's paths would mark pass 1 alike, so that
     mutant (boundaries M5) no longer changes pass 1's rows. **Fails before:** the direct-reducer test
     fails on 0502231 (rows unmarked under precursor-major).
-  - **For the PI (science F4, predates the merge; not changed):** a deletion's other placement can
-    become its identity competitor. With `APEPTIDEK` and `APEPTIDK` both targets, `APEPTIDK` is also
-    `APEPTIDEK` del:E8, so its identity family differs from that of `APPTIDEK` (del:E3), and
-    `APPTIDEK`'s same-composition alternative competes for identity rather than localization;
-    `library.families` (§2 M1) says a deletion's localization alternatives are never its identity
-    competitors. dbbc09e gives the same families. Listed under the open questions.
+  - **Science F4 (predates the merge), fixed in C32 below:** a deletion's other placement could become
+    its identity competitor. With `APEPTIDEK` and `APEPTIDK` both targets, `APEPTIDK` is also
+    `APEPTIDEK` del:E8, so its identity family differed from that of `APPTIDEK` (del:E3), and
+    `APPTIDEK`'s same-composition alternative competed for identity rather than localization.
+  - C32. **A target that is a deletion of a parent is a localization alternative of that parent's other
+    deletions** (science F4; the PI's rule of 2026-12-28, §2 decisions 113–116). It follows from §2,
+    merged here (`fc38025`): such a target now carries its deletion route (`PEPTIDE_DELETION_TABLE`
+    rows on its peptide), and its family has both explanations, its own and the parent's. It therefore
+    shares an identity family with the parent's other deletions of the same residue, under a
+    localization family of its own: `APPTIDEK`'s localization margin has `APEPTIDK`, and its identity
+    margin does not. **The target's own family:** it is still a target, spelled as one and not
+    `is_deletion`. What changes is that its identity margin no longer counts those placements (they are
+    its localization alternatives, as for any deletion two parents explain, §2 M1). Competitors of
+    another composition are unchanged. Competition reads only the two family ids, so nothing in
+    `compete.py` changes and no table or version moves. **Fails before:**
+    `tests/test_massspec_search_ladder_compete_routes.py` builds the reviewer's library and reads it
+    through `FamilyIndex.of`. Its main test fails on `7685dd9` (APEPTIDK is APPTIDEK's identity
+    competitor); its other test, a composition that stays an identity competitor, is a pin.
 - **Not done.**
   - Rank-1 agreement with the prototype's `percand` on a real run needs protostar's output; the PI
     runs it.
@@ -6184,11 +6196,8 @@ Still open:
   leave it to the experimental label paths?
 - **CLI.** Verbs (fit, score, propose, accept) with each part, or after protostar's SLURM use settles
   them? To be decided later; the library API is the deliverable until then.
-- **A deletion that is also a target (§3.10, after C31):** when a deletion's sequence is a target of
-  its own (`APEPTIDK`, also `APEPTIDEK` del:E8), it takes that target's identity family, and another
-  deletion of the same parent with the same composition (`APPTIDEK`, del:E3) then meets it as an
-  identity competitor, not a localization one. Merge such families, or accept it as the target's
-  claim on the sequence?
+- **A deletion that is also a target (§3.10, after C31):** settled by the PI's rule of 2026-12-28
+  (record every route; C32): the target and the parent's other placements are localization alternatives.
 
 ## Evidence locations
 
