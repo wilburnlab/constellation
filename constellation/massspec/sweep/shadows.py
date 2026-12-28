@@ -107,14 +107,15 @@ MAX_CAP = 32767
 #: below 10⁻⁶ of its apex). ``ShadowSettings.own_floor``.
 OWN_ISOTOPE_FLOOR: float = 1e-6
 
-#: The neutral losses whose forms of a fragment ion are its own among its
-#: shadows (PI, 2026-12-27: "exclude the water and ammonia losses now"):
-#: a present fragment's [M−H₂O] lies on its shift −18 (within ±20 ppm from
-#: about 150 Th, at any charge: the loss and the step both scale with
-#: 1/z), and that form's isotopes and [M−NH₃]'s on −17..−14 and up. Single
-#: losses only: a double loss (−36.02, −35.04, −34.05 Da) lies near shift
-#: −35 or −34, past the pilot's |k| ≤ 23. Formulas, so their masses come
-#: from ``core.chem``.
+#: The neutral losses whose forms of a fragment ion can be taken as its own
+#: among its shadows (``ShadowSettings.own_losses``, none by default:
+#: ``ladder-evidence.md`` §1.3, decision 89): a present fragment's [M−H₂O]
+#: lies on its shift −18 (within ±20 ppm from about 101/z Th, the
+#: fragment's m/z at charge z), and that form's isotopes and [M−NH₃]'s on
+#: −17..−14 and up. Single losses only: a double loss's M0 (−36.02,
+#: −35.04, −34.05 Da) lies near shift −36..−34, past the pilot's
+#: |k| ≤ 23 (its deep isotopes can reach −23 from about 3.5 kDa).
+#: Formulas, so their masses come from ``core.chem``.
 OWN_LOSSES: tuple[str, ...] = ("H2O", "NH3")
 
 
@@ -158,6 +159,14 @@ class ShadowSettings:
     #: lighter forms.
     enrichment: float = 0.99
     label_enrichment: Any = ()
+    #: The neutral losses (of :data:`OWN_LOSSES`) whose forms of a fragment
+    #: ion, and their isotopes, are taken as the ion's own among its
+    #: shadows (:func:`own_loss_positions`; MS2 fragment channels only).
+    #: None by default (PI, 2026-12-27): on real data, excluding them raised
+    #: a decoy's E as much as a target's (``ladder-evidence.md`` §1.3,
+    #: decision 89), so the option is kept but off. Recorded in
+    #: ``describe`` only when set.
+    own_losses: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         def fraction(name: str, value) -> float:
@@ -202,6 +211,16 @@ class ShadowSettings:
                 raise ValueError(f"label_enrichment names {key} twice ({label!r} is another spelling of it)")
             named[key] = fraction(f"enrichment ({label})", value)
         object.__setattr__(self, "label_enrichment", tuple(sorted(named.items())))
+        # Names of OWN_LOSSES, each once, held in its order (one value for
+        # one choice, in what is computed, cached and described).
+        losses = self.own_losses
+        if isinstance(losses, str) or not isinstance(losses, (tuple, list)) \
+                or not all(isinstance(x, str) for x in losses):  # fmt: skip
+            raise ValueError(f"own_losses names losses of {list(OWN_LOSSES)}, as a tuple, not {losses!r}")
+        unknown = sorted(set(losses) - set(OWN_LOSSES))
+        if unknown or len(set(losses)) != len(losses):
+            raise ValueError(f"own_losses names each of {list(OWN_LOSSES)} at most once, not {list(losses)!r}")
+        object.__setattr__(self, "own_losses", tuple(x for x in OWN_LOSSES if x in losses))
         if self.count not in ("positions", "points"):
             raise ValueError(f"shadow count must be 'positions' or 'points', got {self.count!r}")
         if self.cells not in ("matched", "eligible"):
@@ -249,7 +268,10 @@ class ShadowSettings:
         return {"count": self.count, "cells": self.cells, "tolerance_ppm": self.tolerance_ppm,
                 "shifts": list(self.shifts), "spacing": self.spacing, "cap": self.cap,
                 "own_floor": self.own_floor, "enrichment": self.enrichment,
-                "label_enrichment": dict(self.label_enrichment)}  # fmt: skip
+                "label_enrichment": dict(self.label_enrichment),
+                # Only when set, so the default's metadata is what it was
+                # before the option (decision 89).
+                **({"own_losses": list(self.own_losses)} if self.own_losses else {})}  # fmt: skip
 
     def enrichment_of(self, isotopes: np.ndarray) -> np.ndarray:
         """Per fixed heavy isotope (``(T, 2)``: element index in
@@ -723,12 +745,13 @@ def own_loss_positions(channel_mz: np.ndarray, channel_charge: np.ndarray, m0: n
     cell's ion's own neutral-loss forms (:data:`OWN_LOSSES`) or their
     isotopes. Such a position is the ion's own signal when the ion is
     present, not chance, and is neither a hit nor exposed, as the ion's own
-    isotopes are (:func:`own_positions`; PI, 2026-12-27).
+    isotopes are (:func:`own_positions`), for the losses
+    ``ShadowSettings.own_losses`` names (none by default: decision 89).
 
-    Whatever the loss rules license: a position excluded that holds no
-    loss removes nothing from the chance rate (positions are judged by
-    geometry alone, never by what lies there), while one left in where a
-    loss is real counts the ion against itself.
+    Whatever the loss rules license. A position excluded is judged by
+    geometry alone, but not for free: on real data the positions excluded
+    were hit about 7 % less often than those kept, so an absent ion's
+    chance rate rises about 4 % (decision 89, why the option is off).
 
     An ion with a row in ``losses`` (``ion``, per cell) has each loss
     form's natural isotopes where ``losses.own`` holds (within what its

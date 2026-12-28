@@ -188,9 +188,7 @@ def test_h9_a_cell_on_a_curve_has_its_shadows_and_their_exposure(tmp_path, layou
 def test_h10_a_shadow_rate_is_of_the_positions_its_scan_acquired(tmp_path, layout):
     """Every one of the 40 positions planted, the lowest's centre not
     acquired but its point moved inside: 40 hits for 39 acquired. The rate
-    is of the hits among the acquired, 39/39; with none acquired, 0/0.
-    Since the PI's decision of 2026-12-27 the b2²⁺'s own water loss and
-    its isotopes (k = −18..−16) are its own, neither hit nor exposed: 36/36."""
+    is of the hits among the acquired, 39/39; with none acquired, 0/0."""
     y, z = float(_PLAN.fragments.mz[5]), int(_PLAN.fragments.fragment_charge[5])
     pts = y + np.r_[-23:-3, 4:24] * MASS_CLUSTER_SPACING / z
     edge = _scans([_X + 0.003], [25.0], start=_X + 0.001)
@@ -200,7 +198,7 @@ def test_h10_a_shadow_rate_is_of_the_positions_its_scan_acquired(tmp_path, layou
     gap = _scans([_X + 0.003], [25.0], start=_X + 0.001)
     gap[1].update(mz=np.array([pts[-1] + 0.0002]), intensity=np.ones(1), scan_window_lower=y - 0.01,
                   scan_windows=[dict(lower=y - 0.01, upper=y + 0.01), dict(lower=pts[-1] + 0.0001, upper=1500.0)])  # fmt: skip
-    for name, s, want in [("edge", edge, (36, 36)), ("gap", gap, (0, 0))]:
+    for name, s, want in [("edge", edge, (39, 39)), ("gap", gap, (0, 0))]:
         b = w._bundle(tmp_path, s, name)
         _Cells.seen = {}
         sweep(b, _PLAN, SweepSettings(w._TOL, shadows={2: dict(cells="eligible")}), reducers=[_Cells()],

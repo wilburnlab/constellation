@@ -798,9 +798,10 @@ class QueryPlan:
         shadow below an unlabelled ion's M0 its own, and its S-rich M+4 at
         1–2 % of the apex counted as chance, judged on the ¹³C spacing.
 
-        A fragment's own water and ammonia losses and their isotopes are
-        its own too (``shadows.own_loss_positions``; PI, 2026-12-27), from
-        its natural atoms, whatever the loss rules license; MS1 has none.
+        With ``settings.own_losses`` (none by default: decision 89), a
+        fragment's own water and ammonia losses and their isotopes are its
+        own too (``shadows.own_loss_positions``), from its natural atoms,
+        whatever the loss rules license; MS1 has none.
 
         ``level`` is one of the plan's (whole, 1 or more) and ``settings`` a
         ``ShadowSettings`` (a level of 1.5 or ``"2"`` was cast, and 0 read
@@ -824,7 +825,7 @@ class QueryPlan:
         if at.size == 0 or settings.count == "points":
             return np.zeros(at.size, np.int64)
         key = ("own", level, settings.tolerance_ppm, tuple(settings.shifts), settings.spacing, settings.own_floor,
-               settings.enrichment, settings.label_enrichment)  # fmt: skip
+               settings.enrichment, settings.label_enrichment) + ((settings.own_losses,) if settings.own_losses else ())  # fmt: skip
         n_bytes = (len(settings.shifts) + 7) // 8
 
         def compute(queries: np.ndarray) -> np.ndarray:
@@ -840,7 +841,8 @@ class QueryPlan:
             bits = own_positions(iso, bottom, top, mz, charge, settings, lowest=lowest, highest=highest, m0=m0,
                                  ion=ion, ions=ions)  # fmt: skip
             if losses is not None:
-                # A fragment's own water and ammonia losses (PI, 2026-12-27).
+                # A fragment's own water and ammonia losses, where asked
+                # (``ShadowSettings.own_losses``; off by default, decision 89).
                 bits |= own_loss_positions(mz, charge, m0, ion, settings, losses)
             return bits.astype("<i8").view(np.uint8).reshape(-1, 8)[:, :n_bytes]
 
@@ -961,7 +963,8 @@ class QueryPlan:
         lowest and highest isotope its ion can have, its M0 m/z, and its
         ion's row of the ``OwnIons`` table (-1 where its composition is not
         known); with ``with_losses``, also each row's ``shadows.OwnLosses``
-        (fragments; None for MS1)."""
+        (fragments where ``settings.own_losses`` names any; None for MS1
+        and without them)."""
         from constellation.core.chem.elements import ISOTOPE_MASS_DIFF
         from constellation.massspec.peptide.fragment_envelope import ISOTOPE_REFERENCE, MODELLED, _distinct_rows
         from constellation.massspec.sweep.shadows import isotope_bounds
@@ -1014,7 +1017,7 @@ class QueryPlan:
                 joint=(limit_u >= 0) & monoisotopic)  # fmt: skip
             row = np.repeat(row_of, per_ion)
             losses = None
-            if with_losses:
+            if with_losses and settings.own_losses:
                 # What each ion's loss forms can carry: what its isolation
                 # sends it (its own highest, past the table's width its
                 # precursor's limit plus its complement's lighter depth),
@@ -1681,7 +1684,8 @@ def _own_loss_tables(columns: np.ndarray, natural: np.ndarray, known: np.ndarray
                      isotope_max: int = 0, highest: np.ndarray | None = None):  # fmt: skip
     """``shadows.OwnLosses`` of fragment ions (one row each; ``natural``
     their natural atoms over the elements ``columns``, ``known`` whether
-    they are): each loss form of :data:`~constellation.massspec.sweep.shadows.OWN_LOSSES`
+    they are): each loss form of ``settings.own_losses`` (of
+    :data:`~constellation.massspec.sweep.shadows.OWN_LOSSES`)
     (the ion less the molecule, from its natural atoms: an ion with too
     few, a ``<18O>`` ion's water, has none) with its natural isotopes'
     offsets (bin means less M0, ``isotope_mass_defects``) and which are its
@@ -1698,14 +1702,16 @@ def _own_loss_tables(columns: np.ndarray, natural: np.ndarray, known: np.ndarray
     from constellation.core.chem.composition import Composition
     from constellation.core.chem.isotopes import _reference_offsets
     from constellation.massspec.peptide.fragment_envelope import _SPANS
-    from constellation.massspec.sweep.shadows import OWN_LOSSES, OwnLosses
+    from constellation.massspec.sweep.shadows import OwnLosses
 
     columns = np.asarray(columns, np.int64)
     nat = np.asarray(natural, np.int64)
     known = np.asarray(known, bool)
     n = nat.shape[0]
     shifts = np.asarray(settings.shifts, np.int64)
-    comps = [Composition.from_formula(f) for f in OWN_LOSSES]
+    if not settings.own_losses:
+        return OwnLosses.none()
+    comps = [Composition.from_formula(f) for f in settings.own_losses]
     mass = np.array([c.mass for c in comps], np.float64)
     whole = [np.asarray(c.counts.numpy(), np.int64) for c in comps]
     width = max(int(shifts.max()), 0) + ceil(float(mass.max()) / settings.spacing) + 2 + max(int(isotope_max), 0)

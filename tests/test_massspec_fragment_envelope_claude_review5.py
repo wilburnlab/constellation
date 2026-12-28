@@ -14,7 +14,6 @@ import numpy as np
 import pyarrow as pa
 import pytest
 
-import _own_isotope_oracle as O
 import _own_isotope_oracle_f13e as F
 from _massspec_fixtures import write_bundle, write_bundle_manifest
 from constellation.core.warnings import ExperimentalWarning
@@ -26,7 +25,7 @@ from constellation.massspec.sweep import compile_queries
 from constellation.massspec.sweep.engine import SweepSettings, sweep
 from constellation.massspec.sweep.isolation import Isolation
 from constellation.massspec.sweep.queries import EXPERIMENTAL_KEY, QueryPlan
-from constellation.massspec.sweep.shadows import MASS_CLUSTER_SPACING, SHADOW_SHIFTS, OwnIons, ShadowSettings
+from constellation.massspec.sweep.shadows import SHADOW_SHIFTS, OwnIons, ShadowSettings
 
 B, Y = int(IonType.B), int(IonType.Y)
 K8 = "PEPTIDEK[Label:13C(6)15N(2)]"
@@ -498,13 +497,6 @@ def test_f1_f2_ms2_own_positions_are_the_science_oracle_s(isolation, floor):
             m0mz = (F.mono_mass(fion) + zc * F.PROTON) / zc
             want = F.own_shifts(comps, m0mz, zc, float(ch.mz[c]), i, 0, 3, floor=floor, rule="summed",
                                 highest=F.reference(cion) if mono else None)  # fmt: skip
-            # and its own water and ammonia losses (the PI, 2026-12-27; the
-            # older oracle's, on this one's atoms and M0).
-            nat = {el: n for el, n in fion.nat.items() if n}
-            top = O.ion_highest(nat, floor=floor, envelope_top=0 if mono else None,
-                                complement={el: n for el, n in cion.nat.items() if n})  # fmt: skip
-            want = set(want) | set(O.own_loss_shifts(nat, float(ch.mz[c]), zc, i, SHADOW_SHIFTS, MASS_CLUSTER_SPACING,
-                                                     floor=floor, highest=top, m0=m0mz))  # fmt: skip
             if _shifts(got[c]) != sorted(want):
                 bad.append((seq, name, pos, zc, i, _shifts(got[c]), sorted(want)))
     assert bad == []

@@ -1,10 +1,12 @@
-"""The PI's decision of 2026-12-27 on ladder-evidence §1.3 ("exclude the
-water and ammonia losses now"), answering the science review's F3: a
-fragment ion's own [M−H₂O] and [M−NH₃] and their isotopes lie on its
-shadow shifts −18 and up, and are its own signal when it is present, so
-they are neither hits nor exposed, as its own isotopes are. Each test
-fails on the code before (aa50766) but the MS1 one, whose claim is that
-nothing moved there."""
+"""``ShadowSettings.own_losses`` (ladder-evidence §1.3, decision 89),
+answering the science review's F3: a fragment ion's own [M−H₂O] and
+[M−NH₃] and their isotopes lie on its shadow shifts −18 and up, and with
+the option they are its own signal, neither hits nor exposed, as its own
+isotopes are. The PI asked for it on 2026-12-27; on real data leaving
+them out moved a target's E as much as a decoy's, so it is kept as an
+option, off by default (PI, the same day), and the default is what the
+code before wrote (aa50766). The tests of the option run with it on
+(``LOSSES``)."""
 
 from __future__ import annotations
 
@@ -25,6 +27,7 @@ from constellation.massspec.sweep.engine import SweepSettings, sweep
 from constellation.massspec.sweep.isolation import Isolation
 from constellation.massspec.sweep.shadows import (
     MASS_CLUSTER_SPACING,
+    OWN_LOSSES,
     SHADOW_SHIFTS,
     OwnLosses,
     ShadowSettings,
@@ -33,6 +36,8 @@ from constellation.massspec.sweep.shadows import (
 )
 
 B, Y = int(IonType.B), int(IonType.Y)
+#: The option on: every own loss of :data:`OWN_LOSSES`.
+LOSSES = ShadowSettings(own_losses=OWN_LOSSES)
 NAMES = {B: "b", Y: "y"}
 
 # ── the oracle (no production imports: masses from the oracle's own table) ──
@@ -91,7 +96,7 @@ def _check_against_oracle(plan, sequence, *, monoisotopic: bool, labels=(), mods
     loss shift (so a test can ask for some)."""
     ch = plan.fragments
     at = np.arange(ch.n)
-    s = ShadowSettings()
+    s = LOSSES
     got = plan.own_positions_at(2, at, s)
     before = _isotope_only(plan, 2, at, s)
     with_loss = 0
@@ -122,7 +127,7 @@ def test_a_fragment_s_own_losses_lie_where_the_oracle_puts_them(envelope):
     assert set(np.unique(ch.fragment_charge).tolist()) == {1, 2, 3}
     n = _check_against_oracle(plan, seq, monoisotopic=envelope == "monoisotopic")
     assert n > ch.n // 2, n
-    got = plan.own_positions_at(2, np.arange(ch.n), ShadowSettings())
+    got = plan.own_positions_at(2, np.arange(ch.n), LOSSES)
     for z in (1, 2, 3):
         big = np.flatnonzero((ch.fragment_charge == z) & (ch.mz > 400) & (ch.isotope == 0))
         assert all(-18 in _shifts(got[c]) for c in big), z
@@ -135,7 +140,7 @@ def test_the_isotope_index_of_the_channel_moves_the_loss_shift():
     plan = compile_queries(_targets([("LVNELTEFAK", 2)]), levels=[2], isolation=Isolation(envelope="monoisotopic"),
                            channels=ChannelSettings(fragment_isotopes=3))  # fmt: skip
     ch = plan.fragments
-    got = plan.own_positions_at(2, np.arange(ch.n), ShadowSettings())
+    got = plan.own_positions_at(2, np.arange(ch.n), LOSSES)
     y = np.flatnonzero((ch.ion_type == Y) & (ch.fragment_charge == 1) & (ch.mz > 600))
     by_iso = {int(ch.isotope[c]): _shifts(got[c]) for c in y if int(ch.position[c]) == int(ch.position[y[0]])}
     assert -18 in by_iso[0] and -19 in by_iso[1] and -20 in by_iso[2]
@@ -154,7 +159,7 @@ def test_unfloored_loss_isotopes_reach_from_every_channel_isotope():
         p = compile_queries(_targets([(seq, 2)]), levels=[2], isolation=Isolation(envelope="isotopes"),
                             channels=ChannelSettings(fragment_isotopes=5))  # fmt: skip
         ch = p.fragments
-        s = ShadowSettings(own_floor=0.0)
+        s = ShadowSettings(own_losses=OWN_LOSSES, own_floor=0.0)
         got = p.own_positions_at(2, np.arange(ch.n), s)
         before = _isotope_only(p, 2, np.arange(ch.n), s)
     far = 0
@@ -201,14 +206,14 @@ def test_a_planted_water_loss_is_not_a_hit(tmp_path):
     ch = plan.fragments
     c = int(np.flatnonzero((ch.ion_type == Y) & (ch.fragment_charge == 1) & (ch.isotope == 0) & (ch.mz > 800))[0])
     ion = float(ch.mz[c])
-    s = SweepSettings(tolerances={2: (20.0, "ppm")}, shadows={2: ShadowSettings(cells="eligible")})
+    s = SweepSettings(tolerances={2: (20.0, "ppm")}, shadows={2: ShadowSettings(own_losses=OWN_LOSSES, cells="eligible")})
     rows = {}
     for name, peaks in (("alone", [ion]), ("loss", [ion, ion - WATER])):
         bundle = write_bundle_manifest(write_bundle(tmp_path, name, [_ms2_scan(plan, peaks)]))
         t = sweep(bundle, plan, s, reducers=[_Ms2Shadows()]).table("sh").to_pylist()
         rows[name] = {r["channel"]: r for r in t}
     local = c - int(ch.offsets[0])
-    assert -18 in _shifts(plan.own_positions_at(2, np.array([c]), ShadowSettings())[0])
+    assert -18 in _shifts(plan.own_positions_at(2, np.array([c]), LOSSES)[0])
     assert rows["loss"][local]["hits"] == 0 == rows["alone"][local]["hits"]
     assert rows["loss"][local]["exposed"] == rows["alone"][local]["exposed"] < 40
     assert rows["loss"][local]["count"] == rows["alone"][local]["count"]
@@ -226,9 +231,9 @@ def test_ms1_has_no_loss_positions():
     at = np.arange(iso.n)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", ExperimentalWarning)
-        got = plan.own_positions_at(1, at, ShadowSettings())
-        assert np.array_equal(got, _isotope_only(plan, 1, at, ShadowSettings()))
-        out = plan._own_ions(iso, np.arange(len(plan.targets)), at, ShadowSettings(), with_losses=True)
+        got = plan.own_positions_at(1, at, LOSSES)
+        assert np.array_equal(got, _isotope_only(plan, 1, at, LOSSES))
+        out = plan._own_ions(iso, np.arange(len(plan.targets)), at, LOSSES, with_losses=True)
     assert out[-1] is None
 
 
@@ -268,7 +273,7 @@ def test_layouts_and_workers_agree_with_losses_fanned_out(tmp_path):
 
     run = bundle("run", True)
     build_precursor_major(run)
-    settings = SweepSettings(tolerances={1: (20.0, "ppm"), 2: (20.0, "ppm")}, shadows={2: ShadowSettings(cells="eligible")},
+    settings = SweepSettings(tolerances={1: (20.0, "ppm"), 2: (20.0, "ppm")}, shadows={2: ShadowSettings(own_losses=OWN_LOSSES, cells="eligible")},
                              shard_rows=40, unit_cells=60, batch_cells=80, reduce_rows=300, block_rows=5)  # fmt: skip
     order = [("query", "ascending"), ("scan", "ascending"), ("channel", "ascending")]
     tables, fanned = [], []
@@ -289,7 +294,7 @@ def test_layouts_and_workers_agree_with_losses_fanned_out(tmp_path):
     # is without the losses.
     q_of = np.searchsorted(ch.offsets, planted, side="right") - 1
     local = planted - ch.offsets[q_of]
-    own = dict(zip(zip(q_of.tolist(), local.tolist()), plan.own_positions_at(2, planted, ShadowSettings()).tolist()))
+    own = dict(zip(zip(q_of.tolist(), local.tolist()), plan.own_positions_at(2, planted, LOSSES).tolist()))
     minus18 = 1 << SHADOW_SHIFTS.index(-18)
     assert all(bits & minus18 for bits in own.values())
     rows = [r for r in tables[0].to_pylist() if (r["query"], r["channel"]) in own]
@@ -327,7 +332,7 @@ def test_a_global_15n_ion_has_no_ammonia_loss_of_its_natural_atoms():
         for seq, nh3 in (("LVNELTEFAK", True), ("<15N>LVNELTEFAK", False)):
             plan = compile_queries(_targets([(seq, 2)]), levels=[2], isolation=Isolation(envelope="monoisotopic"))
             ch = plan.fragments
-            got = plan.own_positions_at(2, np.arange(ch.n), ShadowSettings())
+            got = plan.own_positions_at(2, np.arange(ch.n), LOSSES)
             big = np.flatnonzero((ch.ion_type == Y) & (ch.fragment_charge == 1) & (ch.mz > 950))
             assert big.size
             assert all(-18 in _shifts(got[c]) for c in big)
@@ -345,7 +350,7 @@ def test_an_ion_of_unknown_composition_has_its_loss_forms_m0():
     plan = compile_queries(_targets([("LVNELTEFAKPEPTIDER", 2)]), levels=[2], channels=cs)
     ch = plan.fragments
     at = np.arange(ch.n)
-    s = ShadowSettings()
+    s = LOSSES
     *_, ion, _ions, _losses = plan._own_ions(ch, np.array([0]), at, s, with_losses=True)
     unknown = np.flatnonzero((ion < 0) & (ch.mz > 300))
     assert unknown.size and (ch.loss[unknown] > 0).all()
@@ -381,7 +386,7 @@ def test_a_loss_form_s_own_isotopes_are_its_table_s():
     where the isolation bound is held): its M0 alone (−18), its M+1 too
     (−17), up to its M+3 (−15)."""
     one = np.array([1000.0])
-    s = ShadowSettings()
+    s = LOSSES
     for own_to, want in ((0, [-18]), (1, [-18, -17]), (3, [-18, -17, -16, -15])):
         bits = own_loss_positions(one, np.array([1]), one, np.array([0]), s, _water(own_to))
         assert _shifts(bits[0]) == want, own_to
@@ -396,14 +401,14 @@ def test_the_isolation_bounds_the_loss_isotopes(envelope, top):
     shifts, not of its isolation)."""
     plan = compile_queries(_targets([("LVNELTEFAKPEPTIDER", 2)]), levels=[2], isolation=Isolation(envelope=envelope))
     ch = plan.fragments
-    *_, ion, _ions, losses = plan._own_ions(ch, np.array([0]), np.arange(ch.n), ShadowSettings(own_floor=0.0),
+    *_, ion, _ions, losses = plan._own_ions(ch, np.array([0]), np.arange(ch.n), ShadowSettings(own_losses=OWN_LOSSES, own_floor=0.0),
                                             with_losses=True)  # fmt: skip
     rows = np.unique(ion[ion >= 0])
     last = [int(np.flatnonzero(losses.own[0, r]).max()) for r in rows]
     if top == 0:
         assert max(last) == 0
     else:
-        width = plan._own_width(ch, ShadowSettings(own_floor=0.0))
+        width = plan._own_width(ch, ShadowSettings(own_losses=OWN_LOSSES, own_floor=0.0))
         assert max(last) > width
 
 
@@ -413,13 +418,13 @@ def test_unknown_ions_points_and_budget():
     mz = np.array([1000.0, 600.0, 1500.0])
     charge = np.array([1, 2, 1])
     ion = np.array([-1, 0, 0])
-    s = ShadowSettings()
+    s = LOSSES
     bits = own_loss_positions(mz, charge, mz, ion, s, _water())
     assert _shifts(bits[0]) == [-18]
     assert _shifts(bits[1])[:2] == [-18, -17]
     assert _shifts(bits[2])[:2] == [-18, -17]
     assert np.array_equal(own_loss_positions(mz, charge, mz, ion, s, _water(), budget=1), bits)
-    assert not own_loss_positions(mz, charge, mz, ion, ShadowSettings(count="points"), _water()).any()
+    assert not own_loss_positions(mz, charge, mz, ion, ShadowSettings(own_losses=OWN_LOSSES, count="points"), _water()).any()
 
 
 def test_double_losses_lie_past_the_shifts():
@@ -435,7 +440,7 @@ def test_double_losses_lie_past_the_shifts():
     losses = OwnLosses(np.array(doubles), np.zeros((3, 1, 1)), np.ones((3, 1, 1), bool))
     mz = np.linspace(150.0, 2000.0, 50)
     for z in (1, 2, 3):
-        got = own_loss_positions(mz, np.full(mz.size, z), mz, np.zeros(mz.size, np.int64), ShadowSettings(), losses)
+        got = own_loss_positions(mz, np.full(mz.size, z), mz, np.zeros(mz.size, np.int64), LOSSES, losses)
         assert not got.any()
 
 
@@ -445,13 +450,66 @@ def test_own_losses_validates_its_shapes():
     with pytest.raises(ValueError, match="losses, ions, isotopes"):
         OwnLosses(np.array([18.0]), np.zeros((1, 2, 3)), np.zeros((1, 2, 2), bool))
     with pytest.raises(ValueError, match="names its ion's row"):
-        own_loss_positions(np.array([500.0]), np.array([1]), np.array([500.0]), np.array([3]), ShadowSettings(),
+        own_loss_positions(np.array([500.0]), np.array([1]), np.array([500.0]), np.array([3]), LOSSES,
                            _water())  # fmt: skip
     assert OwnLosses.none(2).offset.shape == (2, 0, 0)
 
 
-def test_the_sweep_schema_moved():
-    """The shadow values moved for MS2 cells: the sweep schema says so."""
-    from constellation.massspec.sweep.schemas import SWEEP_SCHEMA_VERSION
+# ── off by default (PI, 2026-12-27) ─────────────────────────────────────
 
-    assert SWEEP_SCHEMA_VERSION >= 15
+
+def test_the_default_has_no_own_losses():
+    """Decision 89: the default settings exclude no loss, and give a
+    fragment channel its isotopes' own bits alone, as the code before
+    did; the option adds the losses on top of them."""
+    assert ShadowSettings().own_losses == ()
+    plan = compile_queries(_targets([("LVNELTEFAKPEPTIDEMR", 4), ("PEPTIDEMCKR", 3)]), levels=[2],
+                           channels=ChannelSettings(fragment_isotopes=3, max_fragment_charge=3))  # fmt: skip
+    at = np.arange(plan.fragments.n)
+    default = plan.own_positions_at(2, at, ShadowSettings())
+    assert np.array_equal(default, _isotope_only(plan, 2, at, ShadowSettings()))
+    on = plan.own_positions_at(2, at, LOSSES)
+    assert np.array_equal(on & default, default)
+    assert (on != default).sum() > at.size // 4
+    # Asked again, each is its own cache entry.
+    assert np.array_equal(plan.own_positions_at(2, at, ShadowSettings()), default)
+    out = plan._own_ions(plan.fragments, np.arange(len(plan.targets)), at, ShadowSettings(), with_losses=True)
+    assert out[-1] is None
+
+
+def test_a_planted_water_loss_is_a_hit_by_default(tmp_path):
+    """Without the option, a y⁺ ion's own [M−H₂O] beside it is a chance
+    hit at shift −18, as before the PI's decision of 2026-12-27."""
+    plan = compile_queries(_targets([("LVNELTEFAK", 2)]), levels=[2], isolation=Isolation(envelope="monoisotopic"))
+    ch = plan.fragments
+    c = int(np.flatnonzero((ch.ion_type == Y) & (ch.fragment_charge == 1) & (ch.isotope == 0) & (ch.mz > 800))[0])
+    ion = float(ch.mz[c])
+    s = SweepSettings(tolerances={2: (20.0, "ppm")}, shadows={2: ShadowSettings(cells="eligible")})
+    bundle = write_bundle_manifest(write_bundle(tmp_path, "loss", [_ms2_scan(plan, [ion, ion - WATER])]))
+    rows = {r["channel"]: r for r in sweep(bundle, plan, s, reducers=[_Ms2Shadows()]).table("sh").to_pylist()}
+    local = c - int(ch.offsets[0])
+    minus18 = 1 << SHADOW_SHIFTS.index(-18)
+    assert rows[local]["hits"] & minus18
+    assert rows[local]["exposed"] == 40
+
+
+def test_the_option_is_described_and_keyed_only_when_set():
+    """The default's description is the code before's, so its outputs and
+    stage keys are unchanged (no sweep schema version); set, the option is
+    in the description, its own setting and cache entry, and held to
+    :data:`OWN_LOSSES` in their order."""
+    from constellation.massspec.sweep.schemas import SWEEP_SCHEMA_VERSION
+    from constellation.massspec.sweep.shadows import normalize
+
+    assert SWEEP_SCHEMA_VERSION == 14
+    assert "own_losses" not in ShadowSettings().describe()
+    assert LOSSES.describe()["own_losses"] == ["H2O", "NH3"]
+    assert ShadowSettings(own_losses=["NH3", "H2O"]) == LOSSES
+    assert ShadowSettings(own_losses=("NH3",)).describe()["own_losses"] == ["NH3"]
+    assert LOSSES != ShadowSettings() and hash(LOSSES) != hash(ShadowSettings())
+    # A description read back is the same settings.
+    assert normalize({2: LOSSES.describe()})[2] == LOSSES
+    assert normalize({2: ShadowSettings().describe()})[2] == ShadowSettings()
+    for bad in ("H2O", ("CO2",), ("H2O", "H2O"), (18,), {"H2O": 1}):
+        with pytest.raises(ValueError, match="own_losses"):
+            ShadowSettings(own_losses=bad)

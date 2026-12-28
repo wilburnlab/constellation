@@ -267,8 +267,8 @@ def test_sc_under_a_modelled_envelope_the_floor_is_on_the_fragment_s_own_share(f
         seq = _TAIL_PEPTIDES[int(q_of[c])][0]
         i, zc, mz = int(ch.isotope[c]), int(ch.fragment_charge[c]), float(ch.mz[c])
         nat, heavy, comp = O.fragment_atoms(seq, names[int(ch.ion_type[c])], int(ch.position[c]), complement=True)
-        want = O.own_shifts_and_losses(nat, heavy, mz, zc, i, 0, 2, SHADOW_SHIFTS, MASS_CLUSTER_SPACING, on_spacing=False,
-                                       floor=floor, envelope_top=1, complement=comp)  # fmt: skip
+        want = O.own_shifts(nat, heavy, mz, zc, i, 0, 2, SHADOW_SHIFTS, MASS_CLUSTER_SPACING, on_spacing=False,
+                            floor=floor, envelope_top=1, complement=comp)  # fmt: skip
         if _shifts(got[c]) != sorted(want):
             bad.append(c)
     assert bad == []
@@ -503,8 +503,8 @@ def test_f1_ms2_lighter_forms_are_the_oracle_s(case, isolation):
         nat, heavy, comp = O.fragment_atoms(plain, names[int(ch.ion_type[c])], int(ch.position[c]), mods=mods,
                                             labels=labels, cterm=cterm, nterm=nterm, complement=True)  # fmt: skip
         top = 0 if isolation == "monoisotopic" else 1
-        want = O.own_shifts_and_losses(nat, heavy, mz, zc, i, 0, 3, SHADOW_SHIFTS, MASS_CLUSTER_SPACING, on_spacing=False,
-                                       envelope_top=top, complement=comp)  # fmt: skip
+        want = O.own_shifts(nat, heavy, mz, zc, i, 0, 3, SHADOW_SHIFTS, MASS_CLUSTER_SPACING, on_spacing=False,
+                            envelope_top=top, complement=comp)  # fmt: skip
         if _shifts(got[c]) != sorted(want):
             bad.append((c, _shifts(got[c]), sorted(want)))
     assert bad == []
@@ -530,8 +530,8 @@ def test_sa_a_fragment_opposite_selenium_carries_what_its_complement_lacks():
         if int(ch.ion_type[c]) != B or int(ch.position[c]) < 2:
             continue
         nat, heavy, comp = O.fragment_atoms(plain, "b", int(ch.position[c]), mods=mods, complement=True)
-        want = O.own_shifts_and_losses(nat, heavy, float(ch.mz[c]), 1, 0, 0, 0, SHADOW_SHIFTS, MASS_CLUSTER_SPACING,
-                                       on_spacing=False, envelope_top=0, complement=comp)  # fmt: skip
+        want = O.own_shifts(nat, heavy, float(ch.mz[c]), 1, 0, 0, 0, SHADOW_SHIFTS, MASS_CLUSTER_SPACING,
+                            on_spacing=False, envelope_top=0, complement=comp)  # fmt: skip
         assert _shifts(got[c]) == sorted(want)
         above += sum(k > 0 for k in want)
     assert above > 0

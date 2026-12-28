@@ -66,12 +66,10 @@ from constellation.core.io.schemas import register_schema
 #: its atoms reach, and none below 10⁻⁶ of its apex (PI: ``OWN_ISOTOPE_FLOOR``,
 #: recorded with the shadow settings); ``count``, ``hits``, ``exposed`` and ``exposed_hits``
 #: change for those cells, no column changed.
-#: 15 (2026-12-27, PI: "exclude the water and ammonia losses now"): a
-#: fragment's own single water and ammonia losses and their isotopes are
-#: its own positions (``shadows.own_loss_positions``; shifts −18 and up
-#: from about 150 Th): ``count``, ``hits``, ``exposed`` and ``exposed_hits``
-#: change for MS2 cells; MS1 unchanged, no column changed.
-SWEEP_SCHEMA_VERSION: int = 15
+#: (``ShadowSettings.own_losses``, 2026-12-27, is off by default and leaves
+#: every output as 14 wrote it; set, it is recorded with the shadow
+#: settings, so it needs no version of its own: decision 89.)
+SWEEP_SCHEMA_VERSION: int = 14
 
 
 def _meta(name: str) -> dict[bytes, bytes]:

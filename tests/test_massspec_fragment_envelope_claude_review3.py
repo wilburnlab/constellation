@@ -116,11 +116,6 @@ def _ms2_mismatches(case: str, floor: float, isolation: str) -> list:
         spaced = abs((mz - float(ch.mz[c - i])) * zc - i * O.DELTA) < 1e-6
         want = O.own_shifts(nat, heavy, mz, zc, i, 0, 2, SHADOW_SHIFTS, MASS_CLUSTER_SPACING, on_spacing=spaced,
                             floor=floor, envelope_top=top, complement=comp)  # fmt: skip
-        # and its own water and ammonia losses (PI, 2026-12-27).
-        want = set(want) | set(O.own_loss_shifts(nat, mz, zc, i, SHADOW_SHIFTS, MASS_CLUSTER_SPACING, floor=floor,
-                                                 highest=O.ion_highest(nat, floor=floor, envelope_top=top,
-                                                                       complement=comp),
-                                                 m0=float(ch.mz[c - i])))  # fmt: skip
         if _shifts(got[c]) != sorted(want):
             bad.append((c, _shifts(got[c]), sorted(want)))
     return bad
