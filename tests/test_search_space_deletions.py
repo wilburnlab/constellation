@@ -106,6 +106,12 @@ def library_digest(library) -> dict[str, str]:
     # A labelled space says what of it is experimental since the fifth
     # Claude review of §2 (F5); the rest of its record is main's.
     meta.pop("x.massspec.search_space.experimental", None)
+    # The budgets are opt-in since 2026-12-28 (decision 115): main recorded
+    # its default 5M of each, a space now records none; the rest is main's.
+    recorded = meta.get("x.constellation.search_space", {}).get("settings", {})
+    for name in ("max_peptidoforms", "max_precursors"):
+        if recorded.get(name) is None:
+            recorded[name] = 5_000_000
     for record in meta.get("x.constellation.search_space", {}).get("inputs", []):
         record["path"] = Path(record["path"]).name
     out["metadata"] = hashlib.sha256(json.dumps(meta, sort_keys=True).encode()).hexdigest()
@@ -193,10 +199,12 @@ def test_without_deletions_the_output_is_mains(name: str, tmp_path: Path) -> Non
     # §2, F5: its metadata says it is experimental), 2 since the tenth (its
     # experimental record no longer lists a light entry, boundaries F5).
     assert revisions == {"reverse_protein": {"reverse_protein": 1}, "labelled_windowed": {"labels": 3}}.get(name)
-    if name in ("reverse_protein", "labelled_windowed"):
-        assert search_space_key([fasta], settings) != MAIN_KEYS[name]
-    else:
-        assert search_space_key([fasta], settings) == MAIN_KEYS[name]
+    # No key is main's since decision 115 (2026-12-28): a budget is not in
+    # the key, and main's held its default, so a space main made is rebuilt
+    # once on --resume. A budget given or not leaves the key as it is.
+    assert search_space_key([fasta], settings) != MAIN_KEYS[name]
+    assert search_space_key([fasta], replace(settings, max_peptidoforms=7, max_precursors=9)) == \
+        search_space_key([fasta], settings)  # fmt: skip
     assert "deletions" not in settings.as_dict()
     save_library(library, tmp_path / name, format="parquet_dir")
     assert not (tmp_path / name / "peptide_deletions.parquet").exists()
@@ -327,19 +335,28 @@ def test_identical_deletions_collapse_with_a_row_per_parent(tmp_path: Path) -> N
     assert lib.peptides.filter(pc.equal(lib.peptides.column("sequence"), "PEPTDEK")).num_rows == 1
 
 
-def test_a_deletion_equal_to_a_target_is_absent_and_counted(tmp_path: Path) -> None:
-    # APEPTIDEK less A is the target PEPTIDEK; WPEPTLDEK less W is PEPTLDEK,
-    # PEPTIDEK's I/L twin, which is the target too to a mass spectrometer.
+def test_a_deletion_equal_to_a_target_is_its_route_and_counted(tmp_path: Path) -> None:
+    # APEPTIDEK less A is the target PEPTIDEK: one molecule, one row, the
+    # deletion recorded on it as a route (PI, 2026-12-28, decision 113).
+    # WPEPTLDEK less W is PEPTLDEK, PEPTIDEK's I/L twin: another molecule, a
+    # row of its own (decision 114; both were dropped before).
     lib = build_search_space(
         [_pool(tmp_path, {"A": "APEPTIDEK", "B": "PEPTIDEK", "C": "WPEPTLDEK"})], _settings(rules=(), decoys=())
     )
     counts = lib.metadata[SEARCH_SPACE_METADATA_KEY]["counts"]
-    assert counts["deletions_equal_to_target"] == 2
+    assert counts["deletions_equal_to_target"] == 1
     seqs = lib.peptides.column("sequence").to_pylist()
-    assert "PEPTLDEK" not in seqs
     assert seqs.count("PEPTIDEK") == 1
+    assert seqs.count("PEPTLDEK") == 1
     pid = _rows(lib, "PEPTIDEK")["peptide_id"]
-    assert _deletion_rows(lib, pid) == []
+    assert [(r["parent_sequence"], r["position"], r["residue"]) for r in _deletion_rows(lib, pid)] == [
+        ("APEPTIDEK", 0, "A")
+    ]
+    twin = _rows(lib, "PEPTLDEK")["peptide_id"]
+    assert [(r["parent_sequence"], r["residue"]) for r in _deletion_rows(lib, twin)] == [("WPEPTLDEK", "W")]
+    # the target is a target, and its family reads both routes
+    fam = {r["peptide_id"]: r for r in peptide_families(lib).to_pylist()}
+    assert fam[pid]["is_deletion"] is False and fam[twin]["is_deletion"] is True
 
 
 def test_met_ox_applies_to_deletions(tmp_path: Path) -> None:

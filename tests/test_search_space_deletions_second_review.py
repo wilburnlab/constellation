@@ -153,9 +153,12 @@ def test_the_key_of_a_deletion_or_reverse_protein_space_carries_its_revision(tmp
         (replace(plain, deletions=Deletions()), "deletions"),
         (replace(plain, decoys=(DecoySet("reverse-protein"),)), "reverse_protein"),
     ]:
-        assert search_space_module.search_space_revisions(settings) == {mode: 1}
+        # deletions 2 since decision 113 (2026-12-28)
+        now = search_space_module.MODE_REVISIONS[mode]
+        assert search_space_module.search_space_revisions(settings) == {mode: now} and now == {"deletions": 2}.get(
+            mode, 1)  # fmt: skip
         before, unrelated = search_space_key([fasta], settings), search_space_key([fasta], plain)
-        monkeypatch.setitem(search_space_module.MODE_REVISIONS, mode, 2)
+        monkeypatch.setitem(search_space_module.MODE_REVISIONS, mode, now + 1)
         assert search_space_key([fasta], settings) != before
         assert search_space_key([fasta], plain) == unrelated
         monkeypatch.undo()
@@ -302,16 +305,19 @@ def test_a_deletion_decoy_naming_another_parent_is_refused(tmp_path):
         replace(lib, peptide_deletions=pa.Table.from_pylist(rows, schema=lib.peptide_deletions.schema))
 
 
-def test_a_peptide_both_spanned_and_a_deletion_is_refused(tmp_path):
+def test_a_peptide_both_spanned_and_a_deletion_is_a_target_of_both_routes(tmp_path):
+    # M10 refused this; since decision 113 (PI, 2026-12-28: every route to a
+    # molecule is recorded) the build writes it, the library holds it, and a
+    # subset without the span's protein holds the peptide as a deletion only.
     lib = build(tmp_path, "APEPTIDEK", "PEPTIDEK", method=None)
-    row = next(t for t in lib.peptide_deletions.to_pylist() if t["parent_sequence"] == "APEPTIDEK")
-    row.update(peptide_id=peptide_id(lib, "PEPTIDEK"), position=0, run_length=1, residue="A")
-
-    def add(table: pa.Table) -> pa.Table:
-        return pa.Table.from_pylist(table.to_pylist() + [row], schema=table.schema)
-
-    with pytest.raises(ValueError, match="both made by a span and recorded as deletions"):
-        replace(lib, peptide_deletions=add(lib.peptide_deletions), protein_peptide=add(lib.protein_peptide))
+    pid = peptide_id(lib, "PEPTIDEK")
+    rows = [r for r in lib.peptide_deletions.to_pylist() if r["peptide_id"] == pid]
+    assert [(r["parent_sequence"], r["position"], r["residue"]) for r in rows] == [("APEPTIDEK", 0, "A")]
+    fam = {r["peptide_id"]: r for r in peptide_families(lib).to_pylist()}
+    assert fam[pid]["is_deletion"] is False and fam[pid]["family_explanations"] == 2
+    alone = lib.subset_proteins([protein(lib, "A")])
+    fam = {r["peptide_id"]: r for r in peptide_families(alone).to_pylist()}
+    assert fam[pid]["is_deletion"] is True
 
 
 def test_a_protein_subset_still_validates(tmp_path):

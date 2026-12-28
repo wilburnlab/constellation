@@ -19,7 +19,9 @@ its **explanations**
     it was made. NAMESPACE is ``target``, or ``decoy:SET`` for a decoy (a
     null ``is_decoy`` reads as a target). PARENT is the peptide's own
     residues, or for a single-residue deletion (and a decoy made from one)
-    each parent of its ``PEPTIDE_DELETION_TABLE`` rows, I and L made one.
+    each parent of its ``PEPTIDE_DELETION_TABLE`` rows, I and L made one; a
+    peptide a span makes that is also a deletion (a route of it, decision
+    113) has both, and is not ``is_deletion``.
     EDITS is the sorted multiset of its edits by type, positions dropped:
     each modification by its canonical accession (terminal and side-chain
     alike), each effective global label as ``label:13C``, a deletion as
@@ -236,13 +238,18 @@ def observable_keys(
     peptidoforms: Sequence[Peptidoform] | None = None,
     *,
     vocab: ModVocab = UNIMOD,
+    il: bool = True,
 ) -> list[str]:
     """The molecules canonical peptide keys name, as a mass spectrometer
     sees them: I and L made one in its residues, and a global label dropped
     when the chain, as its modifications leave it, has no atom of its
     element (:func:`_labelled_elements`). ``peptidoforms`` (the keys'
     parsed forms, labels included) saves parsing them again. The
-    chemistry is computed in one batch, for the keys with a label only."""
+    chemistry is computed in one batch, for the keys with a label only.
+
+    ``il=False`` keeps I and L apart: the molecule itself, which is what a
+    search space merges on (PI, 2026-12-28: degeneracy is molecular
+    identity, never mass; I/L twins are two molecules, never collapsed)."""
     out = list(keys)
     labelled = [i for i, k in enumerate(keys) if "<" in k]
     if labelled:
@@ -252,7 +259,7 @@ def observable_keys(
         ]
         for i, covered in zip(labelled, _labelled_elements(forms, vocab), strict=True):
             out[i] = _drop_labels(keys[i], covered)
-    return [_il_residues(k) for k in out]
+    return [_il_residues(k) for k in out] if il else out
 
 
 def observable_key(key: str, residues: str | None = None, *, vocab: ModVocab = UNIMOD) -> str:
@@ -531,6 +538,10 @@ def _family_rows(library: Library, vocab: ModVocab) -> tuple[list[str], list[str
             *(distinct.column(c).to_pylist() for c in ("peptide_id", "parent_sequence", "residue")), strict=True
         ):
             parents.setdefault(pid, []).append((parent, residue))
+    # A peptide a span makes is also its own explanation where it is a
+    # deletion too (decision 113: a target that is a deletion of another
+    # target's span keeps the target's explanation, and is not a deletion).
+    spanned_ids = set(library.span_peptide.column("peptide_id").to_pylist()) if parents else set()
     peptides = library.peptides
     n = peptides.num_rows
     up = list(range(n))
@@ -584,15 +595,14 @@ def _family_rows(library: Library, vocab: ModVocab) -> tuple[list[str], list[str
             molecule += "|unplaced:" + ",".join(where)
         molecule = f"{namespace}|{molecule}"
         found = parents.get(pid)
-        mine = (
-            sorted({_identity(namespace, parent, [*edits, f"del:{il_key(residue.upper())}"])
-                    for parent, residue in found})  # fmt: skip
-            if found
-            else [_identity(namespace, residues, edits)]
+        spanned = pid in spanned_ids
+        mine = sorted(
+            {_identity(namespace, parent, [*edits, f"del:{il_key(residue.upper())}"]) for parent, residue in found or ()}
+            | ({_identity(namespace, residues, edits)} if spanned or not found else set())
         )
         molecules.append(molecule)
         explanations.append(mine)
-        is_deletion.append(bool(found))
+        is_deletion.append(bool(found) and not spanned)
         for token in (f"m|{molecule}", *(f"e|{e}" for e in mine)):
             j = first_of.setdefault(token, i)
             if j != i:

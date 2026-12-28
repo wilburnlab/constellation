@@ -393,8 +393,14 @@ def test_a_met_loss_is_not_built_beside_the_deletion_of_its_met(tmp_path):
         assert ("[UNIMOD:765]-MMSTDEQK" in forms) is not excise and ("MSTDEQK" in forms) is excise
         families = {p["modified_sequence"]: p["peptide_id"] for p in library.peptides.to_pylist()}
         deleted = set(library.peptide_deletions.column("peptide_id").to_pylist())
-        assert families.get("PEPTIDEK", families.get("[UNIMOD:765]-MPEPTIDEK")) not in deleted
         counts = library.metadata["x.constellation.search_space"]["counts"]
+        # Since decision 113 (PI, 2026-12-28) the deletion is a route of the
+        # target: recorded on the excised span's PEPTIDEK; beside
+        # [UNIMOD:765]-MPEPTIDEK, whose spelled sequence no deletion of
+        # MPEPTIDEK leaves, it cannot say how it makes the row, and is
+        # counted as unrecorded.
+        assert (families.get("PEPTIDEK", families.get("[UNIMOD:765]-MPEPTIDEK")) in deleted) is excise
+        assert counts.get("routes_unrecorded", 0) >= (0 if excise else 1)
         assert counts["deletions_equal_to_target"] >= 1
         assert count_search_space([fasta], s)["peptidoforms_planned"] == counts["peptidoforms_planned"]
 

@@ -98,13 +98,14 @@ def _build_search_space_parser(subs: argparse._SubParsersAction) -> None:
                         "--deletions).")
 
     g = p.add_argument_group("budget")
-    g.add_argument("--max-peptidoforms", type=int, default=5_000_000,
+    g.add_argument("--max-peptidoforms", type=int, default=None,
                    help="Refuse (before building any) past this many peptidoforms enumerated from spans "
                         "and deletions, an upper bound counted before decoys are made (peptide-level "
-                        "decoys come on top; --max-precursors counts them); 0 for no limit.")
-    g.add_argument("--max-precursors", type=int, default=5_000_000,
+                        "decoys come on top; --max-precursors counts them). Default: no limit (0 too); "
+                        "--count gives the numbers first.")
+    g.add_argument("--max-precursors", type=int, default=None,
                    help="Refuse (before building tables) past this many precursors, decoys "
-                        "included; 0 for no limit.")
+                        "included. Default: no limit (0 too).")
 
 
 def _decoy_sets(specs: list[str] | None):

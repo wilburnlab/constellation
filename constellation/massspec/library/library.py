@@ -243,14 +243,13 @@ class Library:
             raise ValueError(
                 "a PEPTIDE_DELETION_TABLE row names part of a span: start and end go together, and with a protein"
             )
-        # A peptide a span makes is that span's, never also a deletion: with
-        # both, it was a deletion or not depending on which protein a subset
-        # kept (Codex's second review of §2, M10).
-        if self.span_peptide.num_rows:
-            both = pc.is_in(rows.column("peptide_id"), value_set=self.span_peptide.column("peptide_id").combine_chunks())
-            if pc.any(both).as_py():
-                sample = rows.filter(both).column("peptide_id").unique().slice(0, 3).to_pylist()
-                raise ValueError(f"peptides both made by a span and recorded as deletions: {sample}")
+        # A peptide a span makes may also be recorded as a deletion: one
+        # molecule, every route kept (PI, 2026-12-28; ladder-evidence §2,
+        # decision 113). Codex's second review of §2 (M10) had refused it,
+        # because whether such a peptide reads as a deletion depends on which
+        # proteins a subset keeps; under the PI's rule that is so (a subset
+        # without the span's protein holds it only as a deletion), and a
+        # family reads both routes (``library.families``).
         peptides = self.peptides.select(["peptide_id", "sequence", "is_decoy", "decoy_of", "decoy_set"])
         proteins = self.proteins.select(["protein_id", "is_decoy"]).rename_columns(["protein_id", "protein_is_decoy"])
         sources = self.peptides.select(["peptide_id", "sequence"]).rename_columns(["decoy_of", "source_sequence"])

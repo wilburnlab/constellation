@@ -231,7 +231,13 @@ SEARCH_SPACE_LAYOUT = 2
 #: (``<13C><13C>``, ``<D><2H>``; §1.3's eighth Claude review, interim until
 #: the reweighting follow-up), so a labelled space made before is rebuilt,
 #: and refused if it was labelled so.
-MODE_REVISIONS: Mapping[str, int] = {"deletions": 1, "reverse_protein": 1, "residue_chemistry": 4, "labels": 3}
+#:
+#: ``deletions`` 2 (2026-12-28, the PI: degeneracy is molecular identity):
+#: a deletion that is a target's molecule is recorded as a route of that
+#: target (its ``PEPTIDE_DELETION_TABLE`` rows on the target's peptide), and
+#: one that is only a target's I/L twin is a peptide of its own; until now
+#: both were dropped (ladder-evidence §2, decisions 113 and 114).
+MODE_REVISIONS: Mapping[str, int] = {"deletions": 2, "reverse_protein": 1, "residue_chemistry": 4, "labels": 3}
 
 #: Met-loss (UNIMOD:765): the initiator Met taken off, which
 #: initiator-Met excision also does (the fifth Claude review of §2, science F7).
@@ -507,8 +513,12 @@ def search_space_key(fasta: Sequence[Path | str], settings: SearchSpaceSettings)
     revisions = search_space_revisions(settings)
     if revisions:
         extra["revisions"] = revisions
+    # A budget refuses a build or changes nothing of it, so it is not in the
+    # key: a space made under one is the space made under none (decision
+    # 115).
+    keyed = {k: v for k, v in settings.as_dict().items() if k not in ("max_peptidoforms", "max_precursors")}
     return stage_key(
-        settings=settings.as_dict(),
+        settings=keyed,
         inputs=[file_sha256(Path(f)) for f in fasta],
         layout=SEARCH_SPACE_LAYOUT,
         unimod=_vocabulary_digest(),
@@ -1182,10 +1192,14 @@ class SearchSpaceSettings:
     min_mz: float = DEFAULT_MIN_MZ
     max_mz: float = DEFAULT_MAX_MZ
     decoys: tuple[DecoySet, ...] = (DecoySet(),)
-    #: Budgets (None: none). Peptidoforms are counted before any is built
-    #: (an upper bound: a form two contexts make is counted twice).
-    max_peptidoforms: int | None = 5_000_000
-    max_precursors: int | None = 5_000_000
+    #: Budgets, opt-in (None, the default: none; PI, 2026-12-28, decision
+    #: 115: the search space is the scientist's prior, not capped). Given,
+    #: peptidoforms are counted before any is built (an upper bound: a form
+    #: two routes make is counted twice, decision 102) and precursors before
+    #: any table is; either over refuses the build. The counts are recorded
+    #: either way (``peptidoforms_planned``, ``peptidoforms_enumerated``).
+    max_peptidoforms: int | None = None
+    max_precursors: int | None = None
     #: Single-residue deletions (None: none, the default).
     deletions: Deletions | None = None
 
@@ -1811,37 +1825,75 @@ def build_search_space(
             decoy_set_of[k] = min(decoy_set_of[k], p.decoy_set)
         else:
             from_target_deletion[k] = True
-    # A target deletion that is a target's molecule (one form, or I/L twins,
-    # or forms that differ only by a label changing no atom of the chain as
-    # its modifications leave it) is dropped, as the same candidate; compared
-    # as peptidoforms, so a label or a terminal modification that does
-    # change the molecule keeps it (Codex's review of §2, M3 and M4; the
-    # label's effect from the chain's atoms, its second review, H5). The
-    # targets' molecules are made only when there is a deletion to compare
-    # (L9: with deletions off, every target's key was made again).
+    # A target deletion that is a target's molecule (one form, or forms that
+    # differ only by a label changing no atom of the chain as its
+    # modifications leave it) is that target: no row of its own, its
+    # deletion rows recorded on the target's (below), the target's spelling
+    # primary. Compared as molecules, so a label or a terminal modification
+    # that does change the molecule keeps it (Codex's review of §2, M3 and
+    # M4; the label's effect from the chain's atoms, its second review, H5),
+    # and an I/L twin of a target, another molecule, is a row of its own
+    # (PI, 2026-12-28, decision 114: degeneracy is molecular identity, never
+    # mass; until then it was dropped as the target). The targets'
+    # molecules are made only when there is a deletion to compare (L9).
     candidates = np.flatnonzero(from_target_deletion & ~from_target)
     equal: list[int] = []
+    target_of: dict[int, int] = {}  # a deletion's form → the target form it is
     if len(candidates):
         from constellation.massspec.library.families import observable_keys
 
         targets_k = np.flatnonzero(from_target)
         # each compared as the molecule it is (a residue loss written
         # plainly), so a target's Met-loss form meets the deletion of its
-        # methionine, and an I/L twin of either
-        target_molecules = set(observable_keys(
+        # methionine
+        first_target: dict[str, int] = {}
+        for k, m in zip(targets_k.tolist(), observable_keys(
             [canonical_peptide_key(format_proforma(mol_forms[k]), vocab=vocab) for k in targets_k],
-            [mol_forms[k] for k in targets_k], vocab=vocab,
-        ))  # fmt: skip
+            [mol_forms[k] for k in targets_k], vocab=vocab, il=False,
+        ), strict=True):  # fmt: skip
+            first_target.setdefault(m, k)
         spelled = [mol_forms[k] for k in candidates.tolist()]
         molecules = observable_keys(
-            [canonical_peptide_key(format_proforma(f), vocab=vocab) for f in spelled], spelled, vocab=vocab
-        )
-        equal = [int(k) for k, m in zip(candidates, molecules, strict=True) if m in target_molecules]
-        del target_molecules, molecules
+            [canonical_peptide_key(format_proforma(f), vocab=vocab) for f in spelled], spelled, vocab=vocab,
+            il=False,
+        )  # fmt: skip
+        for k, m in zip(candidates.tolist(), molecules, strict=True):
+            t = first_target.get(m)
+            if t is not None:
+                equal.append(int(k))
+                target_of[int(k)] = t
+        del first_target, molecules
     from_deletion = from_target_deletion & ~from_target
     from_deletion[equal] = False
     if s.deletions is not None:
+        # deletion molecules recorded as routes of a target (decision 113)
         counts["deletions_equal_to_target"] = len(equal) + int((from_target_deletion & from_target).sum())
+    # A deletion row onto its target's form: a route of the target, with
+    # the residue loss it was spelled through (``del_loss``). A row whose
+    # deletion, less that loss, is not the target's spelled sequence (a
+    # plain deletion PEPTIDK beside a target spelled [UNIMOD:765]-MPEPTIDK)
+    # cannot say how it makes the target: left out and counted, as
+    # ``routes_unrecorded`` does for edges (decision 113).
+    if s.deletions is not None and (target_of or (from_target_deletion & from_target).any()):
+        kept_rows: list[tuple[int, int]] = []
+        n_unrecorded = 0
+        for di, k in del_edges:
+            t = target_of.get(k, k)
+            if not from_target[t] or proteins[span_rows[del_rows[di][0]][0]].is_decoy:
+                kept_rows.append((di, k))
+                continue
+            loss = del_loss.pop((di, k), None)
+            n, c = loss if loss is not None else (None, None)
+            dseq = del_rows[di][3]
+            if dseq[1 if n else 0 : len(dseq) - (1 if c else 0)] == forms[t].sequence:
+                if loss is not None:
+                    del_loss[(di, t)] = loss
+                kept_rows.append((di, t))
+            else:
+                n_unrecorded += 1
+        if n_unrecorded:
+            counts["routes_unrecorded"] = counts.get("routes_unrecorded", 0) + n_unrecorded
+        del_edges = kept_rows
     hypothesis = from_target | from_deletion
     decoy_deletion = from_decoy_deletion & ~hypothesis & ~from_decoy_span
     made = hypothesis | from_decoy_span | decoy_deletion
@@ -1949,7 +2001,9 @@ def build_search_space(
         if not keep_peptide[k]:
             continue
         on_decoy = proteins[span_rows[del_rows[di][0]][0]].is_decoy
-        if (from_deletion[k] and not on_decoy) or (decoy_deletion[k] and on_decoy):
+        # A target deletion's row also on a target it is (decision 113: a
+        # route of that target, which a span spells first).
+        if ((from_deletion[k] or from_target[k]) and not on_decoy) or (decoy_deletion[k] and on_decoy):
             if (di, k) not in kept_deletions:
                 kept_deletions[(di, k)] = None
                 deletion_rows_of.setdefault(k, []).append(di)
