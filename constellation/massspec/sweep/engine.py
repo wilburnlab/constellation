@@ -203,6 +203,13 @@ class SweepSettings:
     #: :func:`sweep` and handed to every reader (each shard hashed the bundle
     #: again, until Codex's third review of §1.5). Not a setting.
     _run: str | None = field(default=None, repr=False, compare=False)
+    #: The experimental paths the sweep's whole plan takes
+    #: (``QueryPlan.experimental_paths``, as :func:`begin_experimental`
+    #: finds them), set once by :func:`sweep` and handed to every batch: a
+    #: reducer marks its rows by the sweep's plan, not its batch's, which
+    #: under precursor-major is a unit's (ladder-evidence D63). Not a
+    #: setting.
+    _experimental: tuple[str, ...] | None = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         from constellation.massspec.sweep.features import normalize
@@ -1443,8 +1450,9 @@ def sweep(
     # A labelled plan takes experimental paths (PI, 2026-12-26: no labelled
     # test data): warned once a sweep, here, and named in every output's
     # metadata; its parts and workers do not warn again.
-    experimental, warned = begin_experimental(plan, any(lv in plan.levels and sh.exclude_own
-                                                              for lv, sh in (settings.shadows or {}).items()))
+    shadowed = any(lv in plan.levels and sh.exclude_own for lv, sh in (settings.shadows or {}).items())
+    experimental, warned = begin_experimental(plan, shadowed)
+    settings = replace(settings, _experimental=tuple(plan.experimental_paths(levels=plan.levels, shadows=shadowed)))
     try:
         if layout == "precursor_major":
             from constellation.massspec.sweep.precursor_major import sweep_precursor_major
