@@ -3025,6 +3025,83 @@ that fails on 9ba7866 (37 of its 39; the other 2 pin fields the old check alread
   - **Fails before:** 12 of the 20 tests in `test_massspec_search_ladder_marks_layout.py` fail on
     651705b; the other 8 are refusals the old check already made. The layout test fails with the
     sweep's paths ignored (a mutant).
+- **D64. Codex's third review of PR A (2026-12-28, at f50a865): 3 High, 5 Medium, 3 Low, all fixed.**
+  Each has a test in `test_massspec_search_ladder_codex_third.py`.
+  - **H1, a purity at a channel's own MS1 tolerance.** A channel's own tolerance takes precedence
+    over the sweep's (`sweep.engine`). Isotope channels at 30 ppm under a 10 ppm sweep gave purity
+    0.5 for 0 under the parameters' key. `check_sweep` now refuses isotope channels with their own
+    tolerance for a purity g. This matches the rule `check_raw_tolerance` already applies to
+    fragment channels, and covers both reducers and `ladder_cells`.
+  - **H2, parameter identities across inputs.** `ladder_precursor_scores` now decides per input
+    whether it names its parameters. Before, one input without the column, even an empty one,
+    dropped the column from every input, so two parameter sets were reduced under one `engine=`.
+    - Each file of a dataset is checked by its physical schema, since a dataset's schema is one
+      file's. Files that disagree are refused.
+    - Under a caller's engine, rows that name their parameters and rows that name none are refused
+      together. Empty inputs carry no weight.
+  - **H3, a parameter array's layout.** NumPy lets a read-only array's strides be reassigned. A
+    stride of 0 made every class read the first logit and moved E, while the key stayed.
+    - `model.check_frozen` now checks every parameter array, `lam` included, when the parameters are
+      checked, so before every batch (D40). It checks dtype float64, exact shape, packed strides,
+      read-only, and memory that is an immutable `bytes`.
+    - The bin edges are frozen arrays and are checked by value and layout (`check_edges`).
+    - A pickled copy of a reducer with altered parameters reads the altered values and is refused by
+      its key (D36).
+  - **M1, the whole ladder per query.** `check_population` now checks each query's channels against
+    the ladder `for_ladder()` defines (`_check_inventory`): every b and y ion at every bond and every
+    fragment charge 1..min(2, max(1, z − 1)), once each, 2(L − 1)·n_z ions.
+    - A plan compiled with `acquired_ranges` had dropped ions under the ladder's settings: 9 of 18
+      ions scored under one key. Whether a scan acquired an ion is decided per scan, never at compile.
+    - The check also refuses a duplicated ion in place of a missing one. A count alone would not.
+  - **M2, a co-isolation share bound to its batch.** `CoIsolation.binding` is a digest of the batch's
+    run, its MS1 tolerance, rule and channel-tolerance unit, its isolation, and its pairs by global
+    query and scan (`windows.co_isolation_binding`). `ladder_cells` refuses a share bound to another
+    batch. A share from a 30 ppm sweep had scored a 10 ppm batch whose local query and row numbers it
+    shared.
+  - **M3, populations and regimes in their own types.**
+    - Targets' `is_decoy` must be boolean before compilation. A NaN had been cast to True, and 2 and 1
+      to True, True.
+    - The roll-up requires a boolean `is_decoy` and integer acquisition, charge, pass, fold, feature
+      version and scan before grouping. A fold of 0.5 had been taken as held-out, and a feature
+      version of 1.5 had named an engine "v1.5".
+    - The roll-up then refuses two output rows with one `PRECURSOR_SCORE_KEY`.
+  - **M4, a reducer's own experimental paths.** A reducer's paths beyond the sweep's (D63) were
+    overwritten by the sweep's stamp in `table()` and `write()`. The sweep's final stamp now keeps the
+    union: the reducer's own paths, then the sweep's (`engine._merge_experimental`, in both layouts).
+    The new test also kills the "discard the extras" mutant, through the evidence rows' own mark.
+  - **M5, the frozen replay's inputs.**
+    - The replay now uses the scoring context's feature-version check (`evidence.check_feature_version`).
+      The pilot's set records no version and is still taken.
+    - Folds are checked in their own Arrow type before narrowing. A uint64 2⁶⁴ − 1 had wrapped to −1,
+      pooled.
+    - `shift_hits` must be whole numbers, refused before truncation. 0.75 added to every count had
+      left E unchanged.
+  - **L1, `ion_llr`'s inputs.**
+    - It refuses inputs that are not one-dimensional or not of one length, `matched` that is not
+      boolean, and a class or supply bin out of range.
+    - For a matched ion it refuses a non-finite error, intensity or percentile, and a percentile
+      outside [0, 1].
+    - An unmatched ion's observations are not read and may be missing.
+  - **L2, scalars as written.** `LadderParameters.from_dict` and `ParameterSet.from_table` pass
+    `window_ppm`, `mu` and run offsets to their checks (D43) without `float()` first. `True`, `"20"`
+    and `false` had been read under the written key.
+  - **L3, a very broad width.** Production's truncated Gaussian is now taken as exp(−z²/2)/(√π·W·r(x)),
+    with r(x) = erf(x)/x by its series, where x = W/(√2σ) < 10⁻⁴. It tends to the uniform 1/(2W).
+    - At σ = 1e308 the direct form had underflowed and scored a match as a miss.
+    - Every ordinary width keeps the direct form bit for bit, so no stored value changes and no
+      version is bumped.
+  - **Versions:** none. Ordinary inputs give the same rows and E as before: the frozen pilot replays to
+    2.8 × 10⁻¹⁴, and the layout and worker tests are unchanged. Everything changed refuses inputs
+    that had been read wrongly.
+  - **Not fixed, deferred:** Codex's stage-key observation. With a null run identity (D47: no fitted
+    offset, no window totals), the ladder's stage key does not change when the bundle's contents do.
+    It is left to the stage-key chaining that will carry the upstream content identity.
+  - **Fails before:** 36 of the 38 tests fail on f50a865. The other 2 hold behaviour that is meant to
+    stay (an unmatched ion's missing observations; the whole ladder at charges 1, 2, 3 and 6).
+    - 33 fail because nothing was refused, or on an assertion.
+    - 2 fail with an IndexError instead of a refusal (a class of 360, a supply bin of 6).
+    - 1 fails because `_check_inventory` is new. On f50a865 the plan's own evidence-key check already
+      refuses an edited duplicate.
 
 ## 4. The Counter's joint MS1+MS2 fit
 

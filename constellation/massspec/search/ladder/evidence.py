@@ -79,6 +79,7 @@ __all__ = [
     "check_population",
     "ladder_shadows",
     "check_raw_tolerance",
+    "check_feature_version",
 ]
 
 #: Relative room parity's raw window leaves for float32: e = float32(x) −
@@ -121,6 +122,20 @@ def sequence_facts(modified_sequence: str) -> tuple[int, int]:
 
     residues = parse_proforma(modified_sequence).sequence
     return len(residues), terminal_residue(residues)
+
+
+def check_feature_version(parameters: ParameterSet) -> None:
+    """Refuse parameters fitted on rows of another feature definition: they
+    score features they were not fitted on (F6, D53). A set that records no
+    version (the pilot's frozen parity set) is not checked. The one check,
+    for a scoring context and the frozen replay alike (Codex's third review
+    of PR A, M5: the replay scored a set of version 4)."""
+    from constellation.massspec.search.ladder.scorer import FEATURE_SET
+
+    fv = getattr(parameters, "feature_version", None)
+    if fv is not None and fv != FEATURE_SET["version"]:
+        raise ValueError(f"these parameters were fitted on ladder features of version {fv}; this code's are "
+                         f"version {FEATURE_SET['version']}: fit them again on its rows")  # fmt: skip
 
 
 @dataclass(frozen=True)
@@ -204,15 +219,7 @@ class LadderContext:
                 raise ValueError(f"the window ({self.window} ppm) is not the parameters' ({p.window_ppm} ppm)")
             if self.supply is not None and self.supply != p.g:
                 raise ValueError(f"the supply covariate ({self.supply!r}) is not the parameters' ({p.g!r})")
-            # Parameters fitted on rows of another feature definition score
-            # features they were not fitted on (F6, D53); a set that records
-            # no version (the pilot's) is not checked.
-            from constellation.massspec.search.ladder.scorer import FEATURE_SET
-
-            fv = getattr(p, "feature_version", None)
-            if fv is not None and fv != FEATURE_SET["version"]:
-                raise ValueError(f"these parameters were fitted on ladder features of version {fv}; this code's are "
-                                 f"version {FEATURE_SET['version']}: fit them again on its rows")  # fmt: skip
+            check_feature_version(p)
         elif self.window is None or self.supply is None:
             raise ValueError("without parameters, give the matching window (window) and the supply covariate (supply)")
         if self.supply not in (None, "scan", "purity"):
@@ -518,6 +525,16 @@ def check_sweep(batch, ctx: LadderContext) -> None:
         if ctx.parameters is not None and tol != ctx.parameters.ms1_tolerance:
             raise ValueError(f"the sweep's MS1 tolerance {tol} is not the one these parameters' purity g was fitted "
                              f"at {ctx.parameters.ms1_tolerance}: sweep MS1 at theirs")  # fmt: skip
+        # A channel's own tolerance takes precedence over the sweep's
+        # (``sweep.engine``), so the purity is matched at the sweep's MS1
+        # tolerance only when no isotope channel has one (Codex's third
+        # review of PR A, H1: isotopes at 30 ppm under a 10 ppm sweep gave
+        # purity 0.5 for 0, under the parameters' key), as no fragment
+        # channel may (``check_raw_tolerance``).
+        iso = batch.plan.isotopes
+        if iso is not None and iso.tolerance is not None:
+            raise ValueError("a purity g is matched at the sweep's one MS1 tolerance, the parameters': this plan "
+                             "gives its isotope channels tolerances of their own")  # fmt: skip
     _check_channels(batch.plan, channels=False)
 
 
@@ -547,6 +564,53 @@ def check_population(plan, queries: np.ndarray) -> None:
     if empty.size:
         tid = t.column("target_id")[int(empty[0])].as_py()
         raise ValueError(f"target {tid}: its ladder compiled to no channel, so nothing could score it")
+    _check_inventory(plan, queries, t)
+
+
+def _check_inventory(plan, queries: np.ndarray, t: pa.Table) -> None:
+    """Each query's channels are its whole ladder (Codex's third review of PR
+    A, M1): every b and y ion at every bond, at every fragment charge 1..min(2,
+    max(1, z − 1)), once, 2(L − 1)·n_z ions. The settings alone do not say
+    so: a plan compiled with ``acquired_ranges`` dropped ions under
+    ``for_ladder()``'s settings, and E summed over 9 of 18 ions under one key.
+    Whether a scan acquired an ion is decided scan by scan (``Ledger.
+    acquired``), never at compile time. The work is the queries' channels."""
+    from constellation.massspec.sweep.schedule import ragged_arange
+
+    fr = plan.fragments
+    starts, ends = fr.offsets[queries], fr.offsets[queries + 1]
+    n = (ends - starts).astype(np.int64)
+    lengths = np.array([sequence_facts(s)[0] for s in t.column("modified_sequence").to_pylist()], np.int64)
+    z = plan.precursor_charge[queries].astype(np.int64)
+    n_z = np.minimum(2, np.maximum(1, z - 1))
+    want = 2 * (lengths - 1) * n_z
+    bad = np.flatnonzero(n != want)
+    if not bad.size:
+        at = ragged_arange(starts, n)
+        q = np.repeat(np.arange(queries.size), n)
+        pos = np.asarray(fr.position, np.int64)[at]
+        fz = np.asarray(fr.fragment_charge, np.int64)[at]
+        typ = np.asarray(fr.ion_type, np.int64)[at]
+        inside = (pos >= 0) & (pos <= np.repeat(lengths, n) - 2) & (fz >= 1) & (fz <= np.repeat(n_z, n)) & \
+            ((typ == 1) | (typ == 4))  # fmt: skip
+        key = ((q * 2 + (typ == 4)) * 2 + (fz - 1)) * (int(lengths.max(initial=1)) + 1) + pos
+        unique = np.unique(key[inside]).size == key.size if inside.all() else False
+        if unique:
+            return
+        # The first query of a channel outside its ladder or given twice.
+        ok = np.ones(queries.size, bool)
+        ok[q[~inside]] = False
+        order = np.argsort(key, kind="stable")
+        dup = np.zeros(key.size, bool)
+        dup[order[1:]] = key[order[1:]] == key[order[:-1]]
+        ok[q[dup]] = False
+        bad = np.flatnonzero(~ok)
+    i = int(bad[0])
+    tid = t.column("target_id")[i].as_py()
+    raise ValueError(f"target {tid}: its plan's channels are not its whole b/y ladder ({int(n[i])} channels, "
+                     f"{int(want[i])} expected: every b and y ion at every bond and fragment charge, once); a plan "
+                     f"compiled with acquired_ranges or otherwise narrowed is not scored, since a scan's acquired "
+                     f"range is decided scan by scan")  # fmt: skip
 
 
 def ladder_cells(batch, ctx: LadderContext, *, co_isolation=None, queries: np.ndarray | None = None) -> LadderCells:
@@ -627,6 +691,15 @@ def _ladder_cells(batch, ctx: LadderContext, *, co_isolation=None, queries: np.n
     if co_isolation is not None:
         if not (np.array_equal(co_isolation.query, q) and np.array_equal(co_isolation.row, r)):
             raise ValueError("the co-isolation share is not of this batch's eligible pairs")
+        # Of this batch, not only of its coordinates (Codex's third review of
+        # PR A, M2: a share of another sweep, at another MS1 tolerance, has
+        # the same local query and row numbers).
+        from constellation.massspec.sweep.windows import co_isolation_binding
+
+        if getattr(co_isolation, "binding", None) != co_isolation_binding(batch, q, r):
+            raise ValueError("the co-isolation share is not of this batch: it was computed on another sweep (another "
+                             "run, MS1 tolerance, rule or isolation, or other pairs); compute it with "
+                             "sweep.windows.co_isolation on this batch")  # fmt: skip
         purity = np.asarray(co_isolation.purity, np.float64)
         purity_raw = np.asarray(co_isolation.purity_unclipped, np.float64)
         partial = np.asarray(co_isolation.partial, bool)

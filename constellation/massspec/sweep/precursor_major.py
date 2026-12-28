@@ -684,10 +684,14 @@ def sweep_precursor_major(source, plan: QueryPlan, settings, reducers: Sequence,
         if warned is not None:
             _EXPERIMENTAL_WARNED.reset(warned)
     if experimental:
+        from constellation.massspec.sweep.engine import _merge_experimental
         from constellation.massspec.sweep.queries import EXPERIMENTAL_KEY
 
         for name in result.schemas:
             result.metadata[name] = {**result.metadata.get(name, {}), EXPERIMENTAL_KEY: json.dumps(experimental).encode()}
+            # The reducer's own paths kept beside the sweep's (Codex's third
+            # review of PR A, M4).
+            _merge_experimental(result, name)
     return result
 
 
