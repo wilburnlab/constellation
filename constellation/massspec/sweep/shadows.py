@@ -77,8 +77,11 @@ __all__ = [
     "exposure",
     "isotope_bounds",
     "own_positions",
+    "own_loss_positions",
     "OwnIons",
+    "OwnLosses",
     "OWN_ISOTOPE_FLOOR",
+    "OWN_LOSSES",
     "MAX_CAP",
 ]
 
@@ -103,6 +106,16 @@ MAX_CAP = 32767
 #: precursor at 3+ or 4+ had 10 of its 20 excluded positions on isotopes
 #: below 10⁻⁶ of its apex). ``ShadowSettings.own_floor``.
 OWN_ISOTOPE_FLOOR: float = 1e-6
+
+#: The neutral losses whose forms of a fragment ion are its own among its
+#: shadows (PI, 2026-12-27: "exclude the water and ammonia losses now"):
+#: a present fragment's [M−H₂O] lies on its shift −18 (within ±20 ppm from
+#: about 150 Th, at any charge: the loss and the step both scale with
+#: 1/z), and that form's isotopes and [M−NH₃]'s on −17..−14 and up. Single
+#: losses only: a double loss (−36.02, −35.04, −34.05 Da) lies near shift
+#: −35 or −34, past the pilot's |k| ≤ 23. Formulas, so their masses come
+#: from ``core.chem``.
+OWN_LOSSES: tuple[str, ...] = ("H2O", "NH3")
 
 
 #: The least enrichment a label is given: below it the labelled form is no
@@ -663,6 +676,132 @@ def own_positions(isotope: np.ndarray, bottom: np.ndarray, top: np.ndarray, chan
         if mine.any():
             bits = np.left_shift(np.int64(1), shift[mine])
             np.bitwise_or.at(out, cell[mine], bits)
+        a = b
+    return out
+
+
+@dataclass(frozen=True)
+class OwnLosses:
+    """What :func:`own_loss_positions` knows of the ions whose fragment
+    channels it judges, one row an ion (``OwnIons``' rows), for each of
+    :data:`OWN_LOSSES` (axis 0): where the ion's loss form's natural
+    isotopes lie and whether each is its own.
+
+    - ``mass`` (``(L,)`` float64, Da): each loss's monoisotopic mass;
+    - ``offset`` (``(L, I, W)`` float64, Da): isotope j of the loss form
+      (column j + ``reference``, from its lightest) against the loss
+      form's M0, so it lies at M0 − mass/z + offset/z; NaN where the ion
+      has no such isotope, or cannot lose the molecule from its natural
+      atoms (a ``<18O>`` ion's water: experimental, as every label path;
+      a selenium ion's columns start at its lightest isotopologue);
+    - ``own`` (``(L, I, W)`` bool): that isotope is the loss form's own:
+      within its atoms' reach, no more above its M0 than the ion's
+      isolation lets the ion carry (as the ion's own isotopes: its M0 and
+      lighter forms alone under the monoisotopic isolation), and not below
+      ``ShadowSettings.own_floor`` of the loss form's apex (its natural
+      shares: its intensity is not modelled, so it is taken as possibly as
+      intense as the ion)."""
+
+    mass: np.ndarray
+    offset: np.ndarray
+    own: np.ndarray
+
+    def __post_init__(self) -> None:
+        mass, offset, own = np.asarray(self.mass), np.asarray(self.offset), np.asarray(self.own)
+        if offset.ndim != 3 or offset.shape[0] != mass.size or own.shape != offset.shape:
+            raise ValueError("OwnLosses.offset and own are (losses, ions, isotopes), one loss a mass")
+
+    @classmethod
+    def none(cls, n_losses: int = 0) -> OwnLosses:
+        return cls(np.zeros(n_losses), np.zeros((n_losses, 0, 0)), np.zeros((n_losses, 0, 0), bool))
+
+
+def own_loss_positions(channel_mz: np.ndarray, channel_charge: np.ndarray, m0: np.ndarray, ion: np.ndarray,
+                       settings: ShadowSettings, losses: OwnLosses, *, budget: int = OWN_PAIRS) -> np.ndarray:  # fmt: skip
+    """Per fragment cell, a bit mask over the shifts: bit j where the j-th
+    position (``m + k·Δ/z``) lies, within its tolerance, on one of the
+    cell's ion's own neutral-loss forms (:data:`OWN_LOSSES`) or their
+    isotopes. Such a position is the ion's own signal when the ion is
+    present, not chance, and is neither a hit nor exposed, as the ion's own
+    isotopes are (:func:`own_positions`; PI, 2026-12-27).
+
+    Whatever the loss rules license: a position excluded that holds no
+    loss removes nothing from the chance rate (positions are judged by
+    geometry alone, never by what lies there), while one left in where a
+    loss is real counts the ion against itself.
+
+    An ion with a row in ``losses`` (``ion``, per cell) has each loss
+    form's natural isotopes where ``losses.own`` holds (within what its
+    isolation sends: under the monoisotopic one its loss forms' M0 only,
+    as for its own isotopes), each at M0 − mass/z + offset/z (``m0``, the
+    ion's M0 m/z).
+    An ion whose composition is not known (-1) has each loss form's M0
+    only. Under ``count="points"``, none. A bounded number of (cell,
+    isotope) pairs at a time (``budget``)."""
+    from constellation.massspec.sweep.kernel import _half
+    from constellation.massspec.sweep.schedule import ragged_arange
+
+    if not isinstance(settings, ShadowSettings):
+        raise TypeError("own_loss_positions takes ShadowSettings")
+    mz = np.asarray(channel_mz, np.float64)
+    n = mz.size
+    if settings.count == "points" or n == 0:
+        return np.zeros(n, np.int64)
+    z = np.maximum(np.abs(np.asarray(channel_charge, np.float64)), 1.0)
+    m0 = np.asarray(m0, np.float64)
+    ion = np.asarray(ion, np.int64)
+    n_ions = losses.offset.shape[1]
+    if ion.shape != (n,) or (ion >= n_ions).any():
+        raise ValueError(f"each cell names its ion's row of the {n_ions} in losses (-1: none)")
+    shifts = np.asarray(settings.shifts, np.int64)
+    k_lo, k_hi = int(shifts.min()), int(shifts.max())
+    which = np.full(k_hi - k_lo + 1, -1, np.int64)
+    which[shifts - k_lo] = np.arange(shifts.size)
+    mass = np.asarray(losses.mass, np.float64)
+    n_loss = mass.size
+    # Each ion's own loss isotopes, as a ragged list a row: (loss, j, offset).
+    own = np.asarray(losses.own, bool)
+    l_of, r_of, b_of = np.nonzero(own) if own.size else (np.zeros(0, np.int64),) * 3
+    order = np.lexsort((b_of, l_of, r_of))
+    l_of, r_of, b_of = l_of[order], r_of[order], b_of[order]
+    p_off = np.asarray(losses.offset, np.float64)[l_of, r_of, b_of] if l_of.size else np.zeros(0)
+    start = np.searchsorted(r_of, np.arange(n_ions), side="left")
+    many = np.searchsorted(r_of, np.arange(n_ions), side="right") - start
+    known = ion >= 0
+    safe = np.maximum(ion, 0)
+    per_cell = np.where(known, many[safe] if n_ions else 0, n_loss)
+    out = np.zeros(n, np.int64)
+    ends = np.cumsum(per_cell)
+    a = 0
+    while a < n:
+        done = int(ends[a - 1]) if a else 0
+        b = max(int(np.searchsorted(ends, done + budget, side="right")), a + 1)
+        cells = np.arange(a, b, dtype=np.int64)
+        kn = known[a:b]
+        # Known ions: their own pairs.
+        kc = cells[kn]
+        cnt = many[safe[kc]] if kc.size else np.zeros(0, np.int64)
+        p = ragged_arange(start[safe[kc]], cnt) if kc.size else np.zeros(0, np.int64)
+        cell_k = np.repeat(kc, cnt)
+        x_k = m0[cell_k] + (p_off[p] - mass[l_of[p]]) / z[cell_k]
+        # Unknown ions: each loss form's M0.
+        uc = cells[~kn]
+        cell_u = np.repeat(uc, n_loss)
+        x_u = m0[cell_u] - np.tile(mass, uc.size) / z[cell_u]
+        cell = np.concatenate([cell_k, cell_u])
+        x = np.concatenate([x_k, x_u])
+        ok = np.isfinite(x)
+        cell, x = cell[ok], x[ok]
+        # The one shift that can hold it: the nearest lattice step (the
+        # tolerance, ±20 ppm, is far less than a step of 1/z Th).
+        k = np.rint((x - mz[cell]) * z[cell] / settings.spacing).astype(np.int64)
+        inside = (k >= k_lo) & (k <= k_hi)
+        cell, x, k = cell[inside], x[inside], k[inside]
+        shift = which[k - k_lo]
+        pos = mz[cell] + k.astype(np.float64) * settings.spacing / z[cell]
+        mine = (shift >= 0) & (np.abs(pos - x) <= _half(pos, settings.tolerance_ppm, "ppm"))
+        if mine.any():
+            np.bitwise_or.at(out, cell[mine], np.left_shift(np.int64(1), shift[mine]))
         a = b
     return out
 

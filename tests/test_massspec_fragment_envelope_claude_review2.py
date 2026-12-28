@@ -256,9 +256,9 @@ def test_f2_exact_positions_agree_with_the_oracle_at_ms2():
         for c in range(ch.n):
             nat, heavy, comp = O.fragment_atoms(sequence, names[int(ch.ion_type[c])], int(ch.position[c]),
                                                 complement=True)  # fmt: skip
-            want = O.own_shifts(nat, heavy, float(ch.mz[c]), int(ch.fragment_charge[c]), int(ch.isotope[c]), 0, 4,
-                                SHADOW_SHIFTS, MASS_CLUSTER_SPACING, on_spacing=False, envelope_top=top,
-                                complement=comp)  # fmt: skip
+            want = O.own_shifts_and_losses(nat, heavy, float(ch.mz[c]), int(ch.fragment_charge[c]), int(ch.isotope[c]), 0, 4,
+                                           SHADOW_SHIFTS, MASS_CLUSTER_SPACING, on_spacing=False, envelope_top=top,
+                                           complement=comp)  # fmt: skip
             assert got[c] == want, (sequence, c)
 
 
@@ -310,7 +310,11 @@ def test_pi_a_placed_isotope_past_the_ion_s_reach_is_not_its_own(tmp_path, floor
                                             complement=True)  # fmt: skip
         want = O.own_shifts(nat, heavy, float(ch.mz[c]), 1, 0, 0, 20, SHADOW_SHIFTS, MASS_CLUSTER_SPACING,
                             on_spacing=False, floor=floor, envelope_top=top, complement=comp)  # fmt: skip
-        assert rows[local]["exposed"] == 40 - len(want) and rows[local]["dexp"] == 40.0 - len(want)
+        # and its own water and ammonia losses (the PI, 2026-12-27).
+        own = set(O.own_shifts_and_losses(nat, heavy, float(ch.mz[c]), 1, 0, 0, 20, SHADOW_SHIFTS,
+                                          MASS_CLUSTER_SPACING, on_spacing=False, floor=floor, envelope_top=top,
+                                          complement=comp))  # fmt: skip
+        assert rows[local]["exposed"] == 40 - len(own) and rows[local]["dexp"] == 40.0 - len(own)
         assert all(k <= O.reach(nat) for k in want)
         lighter += [k for k in want if k < 0]
     # The labels' lighter forms are among them unfloored; at the floor, b2⁺ and
@@ -577,8 +581,8 @@ def test_f4_cells_and_dense_exposure_agree_at_eight_fragment_isotopes(tmp_path):
         assert float(r["exposed"]) == r["dexp"]
         nat, heavy, comp = O.fragment_atoms("GGPEPK", names[int(ch.ion_type[c])], int(ch.position[c]),
                                             complement=True)  # fmt: skip
-        want = O.own_shifts(nat, heavy, float(ch.mz[c]), 1, int(ch.isotope[c]), 0, 7, SHADOW_SHIFTS,
-                            MASS_CLUSTER_SPACING, on_spacing=False, envelope_top=0, complement=comp)  # fmt: skip
+        want = O.own_shifts_and_losses(nat, heavy, float(ch.mz[c]), 1, int(ch.isotope[c]), 0, 7, SHADOW_SHIFTS,
+                                       MASS_CLUSTER_SPACING, on_spacing=False, envelope_top=0, complement=comp)  # fmt: skip
         acquired = sum(20.0 <= ch.mz[c] + k * MASS_CLUSTER_SPACING <= 2000.0 for k in SHADOW_SHIFTS if k not in want)
         assert r["exposed"] == acquired, c
 

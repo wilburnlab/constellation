@@ -338,10 +338,12 @@ def _own_shifts_of(plan) -> dict:
         assert int(ch.loss[c]) == 0 and int(ch.isotope[c]) == 0
         nat, heavy, comp = O.fragment_atoms(seqs[q_of[c]], names[int(ch.ion_type[c])], int(ch.position[c]),
                                             complement=True)  # fmt: skip
-        out[int(q_of[c]), float(ch.mz[c]), int(ch.fragment_charge[c])] = set(O.own_shifts(nat, heavy, float(ch.mz[c]), int(ch.fragment_charge[c]),
-                                                               0, 0, 0, SHADOW_SHIFTS, MASS_CLUSTER_SPACING,
-                                                               on_spacing=False, envelope_top=tops[int(q_of[c])],
-                                                               complement=comp))  # fmt: skip
+        # Its own isotopes and its own water and ammonia losses (the PI,
+        # 2026-12-27).
+        out[int(q_of[c]), float(ch.mz[c]), int(ch.fragment_charge[c])] = set(
+            O.own_shifts_and_losses(nat, heavy, float(ch.mz[c]), int(ch.fragment_charge[c]), 0, 0, 0, SHADOW_SHIFTS,
+                                    MASS_CLUSTER_SPACING, on_spacing=False, envelope_top=tops[int(q_of[c])],
+                                    complement=comp))  # fmt: skip
     assert len(out) == ch.n
     return out
 

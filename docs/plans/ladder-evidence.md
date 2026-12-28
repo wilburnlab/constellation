@@ -1780,6 +1780,76 @@ bypasses of Python's guards (listed as not guarded in decision 59 instead).
     that models a label as reweighted natural abundance (decision 82), which also answers decision
     63's lighter forms of a heavier isotope; S-1 of the fifth review (decision 68).
 
+  89. **A fragment's own water and ammonia losses are its own positions (the PI, 2026-12-27:
+      "exclude the water and ammonia losses now"; the science review's F3,
+      `/var/tmp/ladder-review/claude/prA-m-science-exec.md`).** A fragment's [M−H₂O] lies within
+      ±20 ppm of its shift −18 from about 150 Th at any charge (the loss and the step both scale
+      with 1/z: 18 steps are 18.0089 Da, the loss 18.0106, 1.7 mDa/z apart), its isotopes on −17,
+      −16, … and its [M−NH₃] on −17 (1+ above about 900 Th, 2+ above 450). Where the fragment is
+      present those peaks are its own signal, so counting them as chance is the bias decision 18's
+      own-isotope exclusion removed for isotopes. Now, for MS2 fragment channels only,
+      `QueryPlan.own_positions_at` (the one source of `own` for the engine, the dense view and the
+      reduce) ORs in `shadows.own_loss_positions`: each of `shadows.OWN_LOSSES` (`H2O`, `NH3`,
+      masses from `core.chem.Composition`) taken from the ion's natural atoms, its loss form's
+      natural isotopes at their exact positions (bin means less M0, as decision 26's own
+      isotopes), each within the loss form's reach, not below `own_floor` (10⁻⁶) of the loss form's
+      own apex (its intensity is not modelled, so it is taken as possibly as intense as the ion),
+      and no more above its M0 than the ion's isolation lets the ion carry (its M0 alone under
+      the monoisotopic isolation, or what its complement's lighter selenium adds; no bound where
+      nothing bounds the isolation, the ion's own `highest` there being its table's width, not a
+      physical bound). Choices recorded:
+      - **Unconditional.** Every b and y ion, whatever the loss rules license: a position excluded
+        that holds no loss removes nothing from the chance rate (positions are judged by geometry,
+        and the previous reviewer measured excluded positions hit at chance rates, 0.070 against
+        0.067 kept), while one left in where a loss is real counts the ion against itself.
+      - **An ion of unknown composition** (a loss channel) has each loss form's M0 alone.
+      - **Labelled ions (experimental, as every label path).** The loss is from the ion's natural
+        atoms, placed from its labelled M0; its lighter forms are not modelled, and an ion with no
+        natural atoms to lose (`<15N>`'s ammonia, `<18O>`'s water) has no such loss form, though it
+        may lose ¹⁵NH₃ or H₂¹⁸O. Both wait on the reweighted-natural-abundance follow-up.
+      - **Single losses only.** A double loss (2 H₂O 36.02 Da, H₂O + NH₃ 35.04, 2 NH₃ 34.05) lies
+        near shift −36..−34, past |k| ≤ 23, at every m/z and charge (tested).
+      - **Not in scope:** a loss channel's intact parent at about +18 from it (only the minus
+        forms were decided; the ladder makes no loss channels); MS1 (a precursor's losses), which
+        is unchanged.
+      - **Parity:** `ShadowSettings.exclude_own` is not on this branch; PR A's parity path, which
+        counts all 40 positions, carries over with its merge.
+
+      Measured (`/var/tmp/f13-losses/measure.py`: 2,000 random tryptic precursors, 7–25 residues,
+      2+ and 3+, MS2 at the default `ChannelSettings`, 124,072 fragment channels, default
+      `ShadowSettings`), mean own positions per channel (exposure is 40 less these, before any
+      acquired-range cut): under the default isolation 4.98 → 14.76 (exposed 35.02 → 25.24, −28 %;
+      9.78 of the new on negative shifts, the losses' envelopes −18..−9); under the monoisotopic
+      isolation 0 → 1.54 (exposed 40 → 38.46, −3.8 %: the two loss forms' M0); with three
+      fragment isotopes under the default isolation 4.22 → 14.05. 99.3 % of fragment channels now
+      own shift −18. The default isolation's loss is large because a loss form is taken as
+      intense as its ion, so its isotopes to 10⁻⁶ of its apex are excluded as the ion's own are;
+      a narrower rule (the loss forms' M0 alone, or a floor scaled by an expected loss fraction)
+      is for the PI. `own_positions_at` for those channels took 0.88 → 2.69 s (first call; cached
+      after), 0.11 → 1.27 s under the monoisotopic isolation and 0.99 → 3.24 s at three fragment
+      isotopes (one run each, base then this code); the loss forms' offsets are computed only to
+      their last own isotope, which halved the first cut's 5.5 s. Tests: 18 in
+      `tests/test_massspec_fragment_envelope_own_losses.py`, all of which fail on aa50766 (12 on
+      values, the 6 that call `own_loss_positions` or `OwnLosses` directly because they are new;
+      `/var/tmp/f13-losses/base`); the
+      older oracle (`tests/_own_isotope_oracle.py`) gains `own_loss_shifts`, `ion_highest` and
+      `own_shifts_and_losses`, and the tests that held MS2 own positions or exposure to it
+      (reviews 2, 3, 4, 5 and 7, the base fragment-envelope file, the ragged and review sweep
+      files) now hold them to the isotopes and the losses; their literals move (y8⁺ of PEPTIDEMK
+      exposed 34/37 → 23/26, W[UNIMOD:995]CFCTSR 111 → 438 own bits, a b2²⁺ with all 40
+      positions planted 39/39 → 36/36). Mutants (`/var/tmp/f13-losses/mutate.py`, 16 on these
+      lines against the new file and reviews 2, 3 and 5): 15 killed. `isotope_max_dropped` (the
+      tables not spanning the plan's highest channel isotope) first survived; an unfloored
+      ¹³C¹⁵N S-rich peptide at five fragment isotopes kills it. `no_isfinite` (a NaN offset
+      dropped in the table) survived as dead code, `own_loss_positions` dropping a non-finite
+      position anyway, and is removed. One survives: `no_cap_fallback`, the isolation's own
+      bound where the ion's `highest` reaches its table's width under a bounded isolation (a
+      modelled envelope of a query holding a loss channel, at a floor above 0), whose loss
+      isotopes there lie on shifts the ion's own isotopes already hold but for a few mDa.
+      Full suite: 8,299 passed, 35 skipped, 1 xfailed. Versions: `SWEEP_SCHEMA_VERSION` 14 → 15
+      (shadow values change for MS2 cells; no column changed). `CHEMISTRY_REVISION` unchanged (what compiles is unchanged; the own bits are
+      computed when asked, never stored).
+
 
 ### 1.4 Point features
 

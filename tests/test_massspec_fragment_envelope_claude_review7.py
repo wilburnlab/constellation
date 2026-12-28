@@ -439,7 +439,8 @@ def test_t1_an_ion_s_bits_do_not_depend_on_its_plan():
     """T-1: under the narrower cap a fragment of ``W[UNIMOD:995]CFCTSR``
     (¹⁵N₂ on W) lost an own bit alone (111 → 110) and kept it beside a K8,
     whose row widened the tables for both. Its bits are the same either
-    way, and there are 111."""
+    way, and there are 111 of its isotopes (438 with its own water and
+    ammonia losses since the PI's decision of 2026-12-27)."""
     settings = dict(levels=[2], channels=ChannelSettings(fragment_isotopes=4, max_fragment_charge=1))
     alone = compile_queries(_targets([("W[UNIMOD:995]CFCTSR", 2)]), **settings)
     both = compile_queries(_targets([("W[UNIMOD:995]CFCTSR", 2), (K8, 2)]), **settings)
@@ -448,7 +449,7 @@ def test_t1_an_ion_s_bits_do_not_depend_on_its_plan():
         a = alone.own_positions_at(2, np.arange(alone.fragments.n), ShadowSettings())
         b = both.own_positions_at(2, np.arange(alone.fragments.n), ShadowSettings())
     assert np.array_equal(a, b)
-    assert sum(bin(int(x)).count("1") for x in a) == 111
+    assert sum(bin(int(x)).count("1") for x in a) == 438
 
 
 # ── T-2: the chemistry revision ──────────────────────────────────────

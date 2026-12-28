@@ -1326,12 +1326,14 @@ def _own_count(nat: dict, heavy: int, mz: float, charge: int, isotope: int, bott
     """How many of a fragment channel's 40 positions lie on its ion's own
     isotopes, by the independent oracle (``tests/_own_isotope_oracle.py``):
     one the ion can have that its plan places (``bottom..top``) or whose
-    mean m/z lies within the position's ±20 ppm."""
+    mean m/z lies within the position's ±20 ppm, or on its own water and
+    ammonia losses and their isotopes (the PI, 2026-12-27)."""
     import _own_isotope_oracle as O
     from constellation.massspec.sweep.shadows import MASS_CLUSTER_SPACING, SHADOW_SHIFTS
 
-    return len(O.own_shifts(nat, heavy, mz, charge, isotope, bottom, top, SHADOW_SHIFTS, MASS_CLUSTER_SPACING,
-                            on_spacing=False))  # fmt: skip
+    own = set(O.own_shifts(nat, heavy, mz, charge, isotope, bottom, top, SHADOW_SHIFTS, MASS_CLUSTER_SPACING,
+                           on_spacing=False))  # fmt: skip
+    return len(own | set(O.own_loss_shifts(nat, mz, charge, isotope, SHADOW_SHIFTS, MASS_CLUSTER_SPACING)))
 
 
 def test_an_ion_s_own_isotopes_are_not_its_shadows(tmp_path):
@@ -1341,10 +1343,11 @@ def test_an_ion_s_own_isotopes_are_not_its_shadows(tmp_path):
     neither a hit nor exposed. Since the second Claude review of §1.3 (F2)
     each is judged at its own mean m/z, which keeps within ±20 ppm of the
     positions to M+14 (9 ppm at M+8, 14 at M+11), and since the PI's floor
-    (2026-12-26) none below 10⁻⁶ of its apex is its own: M0 has 34
-    positions (M+4..M+9), M+4 37 (M0 placed, M+8, M+9), and a point at M0 − 7
-    steps, below what the unlabelled ion can have, is one hit of each (at
-    k = −11 of M+4's)."""
+    (2026-12-26) none below 10⁻⁶ of its apex is its own; and since the PI's
+    decision of 2026-12-27, nor are its own water and ammonia losses and
+    their isotopes (k = −18..−8 of M0's): M0 has 23 positions, M+4 26, and
+    a point at M0 − 7 steps, below what the unlabelled ion can have and
+    above its losses, is one hit of each (at k = −11 of M+4's)."""
     import _own_isotope_oracle as O
     from constellation.massspec.sweep.shadows import MASS_CLUSTER_SPACING
 
@@ -1354,7 +1357,7 @@ def test_an_ion_s_own_isotopes_are_not_its_shadows(tmp_path):
     m0, m4 = float(ch.mz[y8[0]]), float(ch.mz[y8[4]])
     nat, heavy = O.fragment_atoms("PEPTIDEMK", "y", 0)
     exposed = [40 - _own_count(nat, heavy, m0, 1, 0, 0, 4), 40 - _own_count(nat, heavy, m4, 1, 4, 0, 4)]
-    assert exposed == [34, 37]
+    assert exposed == [23, 26]
     for name, extra, counts in (("own", [], [0, 0]), ("other", [m0 - 7 * MASS_CLUSTER_SPACING], [1, 1])):
         mz = np.array(sorted([m0, m4] + extra))
         scans = [dict(scan=2, level=2, rt=1.0, mz=mz, intensity=np.where(mz == m0, 1e5, 100.0),
