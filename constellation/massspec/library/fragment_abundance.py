@@ -151,8 +151,13 @@ class LibraryFragments:
             root = root / "library_pqdir"
         if not (root / "fragments.parquet").exists():
             raise ValueError(f"{root} holds no fragments.parquet: no fragment abundances to read")
+        from constellation.massspec.library.search_space import check_search_space_layout
+
         manifest = root / "manifest.json"
         metadata = json.loads(manifest.read_text()).get("metadata", {}) if manifest.exists() else {}
+        # A prediction onto a stale search space is refused (decision 124):
+        # its fragments are read here without load_library.
+        check_search_space_layout(metadata)
         precursors = pq.read_table(root / "precursors.parquet", columns=["precursor_id"]).column("precursor_id")
         if pq.read_metadata(root / "fragments.parquet").num_rows == 0:
             raise ValueError(f"{root}/fragments.parquet is empty: the library has no fragment intensities")

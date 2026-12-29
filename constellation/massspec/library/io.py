@@ -104,17 +104,32 @@ def _resolve_reader(format: str | None, path: Path) -> LibraryReader:
 def save_library(
     library: Library, path: str | Path, *, format: str | None = None, **opts: Any
 ) -> None:
+    """Write ``library`` to ``path``. A stale search space is refused
+    (decision 124): it would be written as current-looking files."""
+    from constellation.massspec.library.search_space import check_search_space_layout
+
+    check_search_space_layout(library)
     p = Path(path)
     writer = _resolve_writer(format, p)
     writer.write(library, p, **opts)
 
 
 def load_library(
-    path: str | Path, *, format: str | None = None, **opts: Any
+    path: str | Path, *, format: str | None = None, allow_stale: bool = False, **opts: Any
 ) -> Library:
+    """Read the library at ``path``. A search space made by older code is
+    refused (PI, 2026-12-28, ladder-evidence §2 decision 124:
+    ``search_space.StaleSearchSpaceError``); ``allow_stale=True`` reads it
+    with a warning, for tooling that only inspects one (every other use of
+    it refuses it again). ``massspec search-space --resume`` never reads the
+    old space: its stage key holds the layout, so a stale one is rebuilt."""
+    from constellation.massspec.library.search_space import check_search_space_layout
+
     p = Path(path)
     reader = _resolve_reader(format, p)
-    return reader.read(p, **opts)
+    library = reader.read(p, **opts)
+    check_search_space_layout(library, refuse=not allow_stale)
+    return library
 
 
 # ──────────────────────────────────────────────────────────────────────

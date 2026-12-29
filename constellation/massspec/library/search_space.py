@@ -117,13 +117,16 @@ __all__ = [
     "MODE_REVISIONS",
     "SEARCH_SPACE_LAYOUT",
     "SEARCH_SPACE_METADATA_KEY",
+    "SEARCH_SPACE_PROVENANCE_KEY",
     "SearchSpaceBudgetError",
     "SearchSpaceSettings",
+    "StaleSearchSpaceError",
     "build_search_space",
     "check_rule",
     "check_rule_combinations",
     "check_search_space",
     "check_search_space_layout",
+    "check_table_provenance",
     "count_search_space",
     "deletions_of",
     "experimental_record",
@@ -131,7 +134,9 @@ __all__ = [
     "parse_label",
     "parse_protein_terminus",
     "rules_from_mapping",
+    "search_space_provenance",
     "search_space_revisions",
+    "search_space_staleness",
 ]
 
 #: The library metadata key under which a search space records how it was made.
@@ -561,46 +566,119 @@ def _vocabulary_digest() -> str:
     return _data_digest("unimod.json")
 
 
-def check_search_space_layout(library: Library) -> None:
-    """Warn when ``library`` is a search space (it carries
-    :data:`SEARCH_SPACE_METADATA_KEY`) made by code older than this
-    module's: one that records no layout, or an older one than
-    :data:`SEARCH_SPACE_LAYOUT`. What such a space holds is not what this
-    code builds (before layout 1, no decoy proteins, so ``subset_proteins``
-    lost decoys whose target was filtered away), and nothing else says so.
-    A library that is no search space (a jar's prediction, an EncyclopeDIA
-    ``.dlib``) is not warned about. Until 2026-11-11 the layout was only in
-    the resume key, so ``predict-library --from-library`` and
-    ``subset_proteins`` took an old space without a word (review of
-    2026-11-10, B8). A space made in a mode with a revision
-    (:data:`MODE_REVISIONS`) that records an older one, or none, is warned
-    about too (Codex's second review of §2, H4)."""
-    import warnings
+class StaleSearchSpaceError(ValueError):
+    """A search space made by older code: refused wherever it is used (PI,
+    2026-12-28, ladder-evidence §2 decision 124). Rebuild it."""
 
-    record = library.metadata.get(SEARCH_SPACE_METADATA_KEY)
+
+#: Metadata key under which a table derived from a search space (its
+#: families, its targets) records the space's provenance
+#: (:func:`search_space_provenance`), so that a later process can tell a
+#: stale space's tables without the space (PI, 2026-12-28; ladder-evidence
+#: §2 decision 124). JSON; ``null`` for a library that is no search space.
+SEARCH_SPACE_PROVENANCE_KEY = "x.massspec.search_space.provenance"
+
+
+def search_space_provenance(library: Library | Mapping[str, Any]) -> dict[str, Any] | None:
+    """What decides whether ``library``, a search space, is current: its
+    layout, the mode revisions it holds, and the modes it was made in
+    (from its settings). None for a library that is no search space (a
+    jar's prediction, a ``.dlib``). ``library`` may be a library's metadata
+    as its ``manifest.json`` holds it, for readers that stream a library's
+    files without loading it."""
+    metadata = library if isinstance(library, Mapping) else getattr(library, "metadata", {})
+    record = metadata.get(SEARCH_SPACE_METADATA_KEY)
     if not isinstance(record, Mapping):
-        return
-    layout = record.get("layout")
+        return None
     settings = record.get("settings")
     wanted = search_space_revisions(settings) if isinstance(settings, Mapping) else {}
     held = record.get("revisions") if isinstance(record.get("revisions"), Mapping) else {}
-    stale = sorted(
-        mode for mode, revision in wanted.items() if not (isinstance(held.get(mode), int) and held[mode] >= revision)
-    )
+    return {"layout": record.get("layout"), "revisions": dict(held), "modes": sorted(wanted)}
+
+
+def search_space_staleness(provenance: Mapping[str, Any] | None) -> str | None:
+    """Why a search space of this provenance (:func:`search_space_provenance`)
+    is not what this code builds, or None where it is current or is no
+    search space: it records no layout or an older one than
+    :data:`SEARCH_SPACE_LAYOUT`, or a mode it was made in records an older
+    revision (:data:`MODE_REVISIONS`) or none."""
+    if provenance is None:
+        return None
+    layout = provenance.get("layout")
+    held = provenance.get("revisions") if isinstance(provenance.get("revisions"), Mapping) else {}
+    modes = [m for m in provenance.get("modes") or () if m in MODE_REVISIONS]
+    wanted = {m: MODE_REVISIONS[m] for m in modes}
+    stale = sorted(m for m, r in wanted.items() if not (isinstance(held.get(m), int) and held[m] >= r))
     if isinstance(layout, int) and layout >= SEARCH_SPACE_LAYOUT and not stale:
-        return
+        return None
     if stale:
         found = f"was made in {', '.join(stale)} mode by older code (revision {dict(held) or 'none'})"
     else:
         found = "records no layout" if layout is None else f"has layout {layout!r}"
-    warnings.warn(
+    return (
         f"this search space {found}, and the current layout is {SEARCH_SPACE_LAYOUT} "
         f"(revisions {wanted or 'none'}): it was made by "
         "older code, and what it holds (decoys, their proteins, provenance) is not what this code "
-        "builds; rebuild it with `massspec search-space`",
-        UserWarning,
-        stacklevel=2,
+        "builds; rebuild it (`massspec search-space` with its FASTA files and settings; `--resume` rebuilds "
+        "a stale one in place)"
     )
+
+
+def check_search_space_layout(library: Library | Mapping[str, Any], *, refuse: bool = True) -> None:
+    """Refuse ``library`` where it is a search space (it carries
+    :data:`SEARCH_SPACE_METADATA_KEY`) made by code older than this
+    module's: one that records no layout, or an older one than
+    :data:`SEARCH_SPACE_LAYOUT`, or a mode revision (:data:`MODE_REVISIONS`)
+    older than this code's or none. What such a space holds is not what
+    this code builds. A library that is no search space (a jar's
+    prediction, an EncyclopeDIA ``.dlib``) passes.
+
+    Every reader of a search space calls this (``load_library``,
+    ``save_library``, ``subset_proteins``, ``subset_precursors``,
+    ``with_content_ids``, ``peptide_families``, ``targets_from_library``,
+    ``predict_onto``, ``predict-library``, ``LibraryFragments.from_directory``
+    (given a library's manifest metadata), competition), and refuses
+    (:class:`StaleSearchSpaceError`; PI, 2026-12-28, decision 124: "require
+    fresh search spaces everywhere, its cleaner"). Until then each warned,
+    and some were silent (the Claude review of decisions 117–120,
+    boundaries F6). ``refuse=False`` warns instead, for tooling that only
+    inspects a space (``load_library(..., allow_stale=True)``).
+    ``massspec search-space --resume`` never reads the old space: its stage
+    key holds the layout and revisions, so a stale space is rebuilt."""
+    import warnings
+
+    message = search_space_staleness(search_space_provenance(library))
+    if message is None:
+        return
+    if refuse:
+        raise StaleSearchSpaceError(message)
+    warnings.warn(message, UserWarning, stacklevel=2)
+
+
+def check_table_provenance(table, what: str) -> None:
+    """Refuse a table derived from a stale search space (its families, its
+    targets), by the provenance it records
+    (:data:`SEARCH_SPACE_PROVENANCE_KEY`; decision 124), so that tables
+    saved over a stale space are refused in a later process without the
+    space. A table that records none (built by hand, or from no search
+    space) is not judged; family tables made before the record are refused
+    by their fingerprint's version."""
+    import json
+
+    metadata = getattr(getattr(table, "schema", None), "metadata", None) or {}
+    raw = metadata.get(SEARCH_SPACE_PROVENANCE_KEY.encode())
+    if raw is None:
+        return
+    try:
+        record = json.loads(raw)
+    except ValueError as exc:
+        raise ValueError(f"the {what}' search-space provenance is not JSON: {raw[:80]!r}") from exc
+    if record is not None and not isinstance(record, dict):
+        raise ValueError(f"the {what}' search-space provenance is not a record: {record!r}")
+    message = search_space_staleness(record)
+    if message is not None:
+        raise StaleSearchSpaceError(f"the {what} came from a stale search space: {message}; then make the {what} "
+                                    "again from it")  # fmt: skip
 
 
 #: Wide enough for the MS1 scan range of most methods; narrow it to the

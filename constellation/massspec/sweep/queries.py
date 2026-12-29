@@ -575,6 +575,10 @@ def compile_queries(
     if not levels or min(levels) < 1:
         raise ValueError(f"levels must be MS levels ≥ 1; got {levels!r}")
     isolation = Isolation() if isolation is None else isolation
+    # Targets made from a stale search space are refused (decision 124).
+    from constellation.massspec.library.search_space import check_table_provenance
+
+    check_table_provenance(targets, "targets")
     t = cast_to_schema(targets, XIC_TARGET_TABLE)
     n = t.num_rows
     if rt_window is not None:

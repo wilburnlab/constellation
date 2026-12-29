@@ -182,6 +182,11 @@ def predict_onto(
     the reasons and examples) before any model runs, instead of dropping.
     """
     _check_predictors(predictors, collision_energy)
+    # A stale search space is refused (decision 124); until then only the
+    # predict-library CLI warned.
+    from constellation.massspec.library.search_space import check_search_space_layout
+
+    check_search_space_layout(library)
     if min_charge_probability is not None and "charge_state" not in predictors:
         raise ValueError("min_charge_probability needs a charge_state predictor")
     plan = build_requests(library, collision_energy)

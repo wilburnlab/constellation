@@ -22,6 +22,7 @@ import pyarrow.parquet as pq
 import pytest
 from test_search_space_deletions_second_review import build, decoy_of, peptide_id, precursor, protein
 
+from constellation.massspec.library.families import FAMILY_FINGERPRINT_VERSION as _FV
 from constellation.core.chem.composition import Composition, parse_formula
 from constellation.core.sequence.proforma import ModRef, Peptidoform, parse_proforma
 from constellation.core.sequence.protein import peptide_composition, peptide_mass, peptide_masses
@@ -383,7 +384,7 @@ def test_the_stamp_records_its_version():
     table = pa.table({"peptide_id": pa.array([1], pa.int64()), "identity_family": pa.array([5], pa.int64()),
                       "localization_family": pa.array([7], pa.int64())})  # fmt: skip
     stamp = family_population(stamp_families(table, "hand-built"))
-    assert stamp.startswith("v5.hand-built.") and stamp.endswith(".-.-")
+    assert stamp.startswith(f"v{_FV}.hand-built.") and stamp.endswith(".-.-")
     old = table.replace_schema_metadata({FAMILY_POPULATION_KEY: b"v2.hand-built.0123"})
     with pytest.raises(ValueError, match="not one this code makes"):
         check_family_population(old)

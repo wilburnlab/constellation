@@ -652,8 +652,14 @@ FAMILY_POPULATION_KEY = b"x.constellation.family_population"
 #: ``expected=`` (only ``library=`` compared the ids). 5 (2026-12-28, the
 #: Claude review of decisions 113–116, boundaries F2): the population also
 #: covers each deletion row's residue losses and, where there are
-#: deletions, the peptides a span makes, which the families now read.
-FAMILY_FINGERPRINT_VERSION = 5
+#: deletions, the peptides a span makes, which the families now read. 6
+#: (2026-12-28, the PI: a stale search space is refused everywhere,
+#: ladder-evidence §2 decision 124): a
+#: table :func:`peptide_families` makes records the search space's
+#: provenance (``search_space.SEARCH_SPACE_PROVENANCE_KEY``), so that
+#: families of a space made by older code are known as such without the
+#: space; tables of version 5 recorded none and are refused.
+FAMILY_FINGERPRINT_VERSION = 6
 
 #: The columns of a family table its fingerprint covers: always these, as
 #: one digest, and each of :data:`_MAPPING_OPTIONAL` on its own where the
@@ -1000,10 +1006,10 @@ def peptide_families(library: Library, *, vocab: ModVocab = UNIMOD) -> pa.Table:
     candidate population, check them (:func:`check_family_population`)
     and join them to its queries by ``peptide_id``; never compute them
     again over a subset or a partition. A search space made by older code
-    (its layout, or the revision of a mode it was made in) is warned about,
-    as ``subset_proteins`` and ``predict-library`` warn: its routes and
-    decoys are not what these families assume (the Claude review of
-    decisions 113–116, boundaries F3)."""
+    (its layout, or the revision of a mode it was made in) is refused, as
+    every reader of a search space refuses one (decision 124; warned about
+    from the Claude review of decisions 113–116, boundaries F3): its routes
+    and decoys are not what these families assume."""
     from constellation.massspec.library.search_space import check_search_space_layout
 
     check_search_space_layout(library)
@@ -1018,4 +1024,13 @@ def peptide_families(library: Library, *, vocab: ModVocab = UNIMOD) -> pa.Table:
         },
         schema=PEPTIDE_FAMILY_TABLE,
     )
-    return stamp_families(table, population_fingerprint(library))
+    table = stamp_families(table, population_fingerprint(library))
+    # The space's provenance, so that competition can refuse families of a
+    # stale space without the space (decision 124); null for a library that is no
+    # search space.
+    import json
+
+    from constellation.massspec.library.search_space import SEARCH_SPACE_PROVENANCE_KEY, search_space_provenance
+
+    record = json.dumps(search_space_provenance(library), sort_keys=True).encode()
+    return table.replace_schema_metadata({**(table.schema.metadata or {}), SEARCH_SPACE_PROVENANCE_KEY: record})

@@ -277,11 +277,16 @@ def _without_layout(lib, layout=None):
     return lib.with_metadata({"x.constellation.search_space": record})
 
 
-def test_a_search_space_records_its_layout_and_one_older_code_made_is_warned_about(tmp_path):
+def test_a_search_space_records_its_layout_and_one_older_code_made_is_refused(tmp_path):
     """B8: the layout was only in the resume key, so a search space built
-    before PR #110 (no decoy proteins) was predicted and subset silently."""
+    before PR #110 (no decoy proteins) was predicted and subset silently;
+    then warned about; refused since decision 124 (PI, 2026-12-28)."""
     from constellation.massspec.library import load_library, save_library
-    from constellation.massspec.library.search_space import SEARCH_SPACE_LAYOUT, check_search_space_layout
+    from constellation.massspec.library.search_space import (
+        SEARCH_SPACE_LAYOUT,
+        StaleSearchSpaceError,
+        check_search_space_layout,
+    )
 
     lib = build_search_space([_fasta(tmp_path, {"P1": P1, "P2": P2})], _settings())
     assert lib.metadata["x.constellation.search_space"]["layout"] == SEARCH_SPACE_LAYOUT == 4
@@ -292,10 +297,12 @@ def test_a_search_space_records_its_layout_and_one_older_code_made_is_warned_abo
         lib.subset_proteins(p1)
         # and so does a library that is no search space (a jar's, a .dlib)
         check_search_space_layout(replace(lib, metadata_extras={}))
-    with pytest.warns(UserWarning, match=r"records no layout, and the current layout is 4.*massspec search-space"):
+    with pytest.raises(StaleSearchSpaceError, match=r"records no layout, and the current layout is 4.*massspec search-space"):
         _without_layout(lib).subset_proteins(p1)
-    with pytest.warns(UserWarning, match=r"has layout 1, and the current layout is 4"):
+    with pytest.raises(StaleSearchSpaceError, match=r"has layout 1, and the current layout is 4"):
         check_search_space_layout(_without_layout(lib, 1))
+    with pytest.warns(UserWarning, match=r"has layout 1"):  # inspection only
+        check_search_space_layout(_without_layout(lib, 1), refuse=False)
     # Written and read back, the record survives.
     save_library(lib, tmp_path / "space", format="parquet_dir")
     assert load_library(tmp_path / "space").metadata["x.constellation.search_space"]["layout"] == 4

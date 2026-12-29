@@ -164,8 +164,10 @@ def targets_from_library(library: object) -> pa.Table:
     own seconds (``observed``, or unstated). A model's time is no run's
     clock: until 2026-11-07 it was used as one, so a window around it
     gated scans in the wrong place. A search space made by older code is
-    warned about, as ``subset_proteins`` warns (the Claude review of
-    decisions 113–116, boundaries F3: the ladder read one silently).
+    refused, as every reader of one refuses it (decision 124; warned about
+    from the Claude review of decisions 113–116, boundaries F3, when the
+    ladder read one silently). The targets record the space's provenance,
+    so that a later process refuses them too (``compile_queries``).
     """
     from constellation.massspec.library.library import Library
     from constellation.massspec.library.search_space import check_search_space_layout
@@ -192,7 +194,19 @@ def targets_from_library(library: object) -> pa.Table:
             "rt_scale": pa.array([scale] * joined.num_rows, pa.string()),
         }
     )
-    return cast_to_schema(out, XIC_TARGET_TABLE)
+    out = cast_to_schema(out, XIC_TARGET_TABLE)
+    if isinstance(library, Library):
+        # The space's provenance, so that competition can refuse targets of a
+        # stale space without the space (decision 124).
+        import json
+
+        from constellation.massspec.library.search_space import SEARCH_SPACE_PROVENANCE_KEY, search_space_provenance
+
+        record = search_space_provenance(library)
+        if record is not None:
+            meta = {**(out.schema.metadata or {}), SEARCH_SPACE_PROVENANCE_KEY: json.dumps(record, sort_keys=True).encode()}
+            out = out.replace_schema_metadata(meta)
+    return out
 
 
 def _one_run(table: pa.Table, what: str, acquisition_id: int | None, *, raw_file: bool = False) -> pa.Table:

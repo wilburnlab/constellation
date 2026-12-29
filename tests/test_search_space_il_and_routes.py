@@ -234,7 +234,7 @@ def test_the_population_covers_a_rows_residue_loss():
     assert population(None) != population("UNIMOD:765")
 
 
-# ── boundaries F3: an older space is warned about where families are read
+# ── boundaries F3: an older space is refused where families are read (decision 124)
 
 
 def _stale(lib):
@@ -245,13 +245,15 @@ def _stale(lib):
     return replace(lib, metadata_extras=meta)
 
 
-def test_families_and_targets_warn_on_a_space_of_an_older_deletions_revision(tmp_path):
+def test_families_and_targets_refuse_a_space_of_an_older_deletions_revision(tmp_path):
+    # warned until decision 124 (PI, 2026-12-28)
+    from constellation.massspec.library.search_space import StaleSearchSpaceError
     from constellation.massspec.quant.targets import targets_from_library
 
     stale = _stale(_build(tmp_path, {"P1": "APEPTIDEK"}))
-    with pytest.warns(UserWarning, match="made in deletions mode by older code"):
+    with pytest.raises(StaleSearchSpaceError, match="made in deletions mode by older code"):
         peptide_families(stale)
-    with pytest.warns(UserWarning, match="made in deletions mode by older code"):
+    with pytest.raises(StaleSearchSpaceError, match="made in deletions mode by older code"):
         targets_from_library(stale)
 
 
