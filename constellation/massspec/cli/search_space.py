@@ -276,9 +276,12 @@ def _cmd_search_space(args: argparse.Namespace) -> int:
             if over:
                 print(f"error: {over}", file=sys.stderr)
                 return 1
-            print(f"already built: {out}")
-            return 0
-        if not args.resume:
+            differs = _not_as_recorded(out)
+            if differs is None:
+                print(f"already built: {out}")
+                return 0
+            print(f"rebuilding {out}: {differs}", file=sys.stderr)
+        elif not args.resume:
             print(f"error: {out} already holds a finished search space; pass --resume to keep it "
                   "(if its inputs and settings are these), or choose another directory", file=sys.stderr)  # fmt: skip
             return 1
@@ -294,6 +297,34 @@ def _cmd_search_space(args: argparse.Namespace) -> int:
     print(f"search space → {out}")
     _print_counts(counts)
     return 0
+
+
+def _not_as_recorded(out) -> str | None:
+    """What a finished space at ``out`` holds other than its recorded counts
+    (its peptide and precursor tables' rows), or None: a marker says a stage
+    finished, not that nothing was written over it since (Codex's review of
+    §2 at 21b0705, M2: a subset saved over a finished space kept the
+    marker, and ``--resume`` took the subset as the space)."""
+    import json
+
+    import pyarrow.parquet as pq
+
+    from constellation.massspec.library.search_space import SEARCH_SPACE_METADATA_KEY
+
+    try:
+        manifest = json.loads((out / "manifest.json").read_text())
+        counts = manifest["metadata"][SEARCH_SPACE_METADATA_KEY]["counts"]
+        held = {name: pq.ParquetFile(out / f"{name}.parquet").metadata.num_rows for name in ("peptides", "precursors")}
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        return f"its tables or counts cannot be read ({exc})"
+    recorded = {
+        "peptides": sum(int(counts.get(c) or 0) for c in ("peptidoforms", "deletion_peptidoforms", "decoy_peptidoforms")),
+        "precursors": sum(int(counts.get(c) or 0) for c in ("precursors", "deletion_precursors", "decoy_precursors")),
+    }
+    for name, n in held.items():
+        if n != recorded[name]:
+            return f"its {name} table holds {n:,} rows where its build recorded {recorded[name]:,}"
+    return None
 
 
 def _over_budget(out, settings) -> str | None:

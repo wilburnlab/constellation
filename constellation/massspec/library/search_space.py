@@ -239,6 +239,15 @@ SEARCH_SPACE_LAYOUT = 4
 #: removes license no neutral loss. Recorded for every space with a residue
 #: loss.
 #:
+#: ``residue_chemistry`` 5 (2026-12-29, Codex's review of §2 at 21b0705,
+#: decision 125): one molecule key for the enumeration, the routes and the
+#: decoys, each terminus's loss judged on its own (a labelled UNIMOD:822
+#: no longer keeps an N-terminal Met-loss written, H4); a peptide-level
+#: decoy is made of its target's molecule and written plainly, at the
+#: molecule's place on its decoy protein (M1, H2, H5: a Met-loss form's
+#: decoy permuted the methionine too). Recorded for every space with a
+#: residue loss.
+#:
 #: ``labels`` 1 (2026-12-26, the fifth Claude review of §2, F5): a space
 #: with an isotope label records ``x.massspec.search_space.experimental``
 #: (:data:`EXPERIMENTAL_METADATA_KEY`), so one made before is rebuilt.
@@ -247,6 +256,12 @@ SEARCH_SPACE_LAYOUT = 4
 #: beside a label is not in the experimental record (since the ninth; until
 #: now such a space kept the key of one that recorded it, boundaries F5),
 #: and UNIMOD:923 is chemistry, not a label (science F6).
+#:
+#: ``labels`` 3 (2026-12-29, Codex's review of §2 at 21b0705, H3 and H2,
+#: decision 125): a form whose label has no atom of its element left is
+#: its unlabelled molecule's row (``<34S>PEPTIDEK`` is ``PEPTIDEK``,
+#: spelled without the label where any route writes it so), and a decoy
+#: is compared with the targets the same way.
 #:
 #: ``deletions`` 2 (2026-12-28, the PI: degeneracy is molecular identity):
 #: a deletion that is a target's molecule is recorded as a route of that
@@ -260,7 +275,7 @@ SEARCH_SPACE_LAYOUT = 4
 #: molecule is recorded as that decoy's route, not dropped), and
 #: ``deletions_equal_to_target`` counts only deletions with a route
 #: recorded (science F2b).
-MODE_REVISIONS: Mapping[str, int] = {"deletions": 3, "reverse_protein": 1, "residue_chemistry": 4, "labels": 2}
+MODE_REVISIONS: Mapping[str, int] = {"deletions": 3, "reverse_protein": 1, "residue_chemistry": 5, "labels": 3}
 
 #: Met-loss (UNIMOD:765): the initiator Met taken off, which
 #: initiator-Met excision also does (the fifth Claude review of §2, science F7).
@@ -457,17 +472,21 @@ def _term_loss(mods) -> str | None:
     return None
 
 
-def _labelled_loss(form: Peptidoform) -> bool:
-    """Whether a labelled form's loss is a molecule other than its plain
-    spelling: UNIMOD:822's amide keeps the glycine's nitrogen and hydrogen
-    (decision 92), which a label may make heavy, while an Amidated
-    C-terminus adds them light; whether this label does is measured, so
-    that under 13C alone the two are one molecule (decision 104)."""
-    return (
-        bool(form.global_isotopes)
-        and _term_loss(form.c_term_mods) == "UNIMOD:822"
-        and _amide_differs(tuple(sorted(form.global_isotopes)))
-    )
+def _effective_losses(form: Peptidoform) -> tuple[str | None, str | None]:
+    """The residue losses at each terminus of ``form`` that leave a molecule
+    its plain spelling names, judged per terminus. UNIMOD:822's amide keeps
+    the glycine's nitrogen and hydrogen (decision 92), which a label may make
+    heavy, while an Amidated C-terminus adds them light: under such a label
+    the C-terminal loss stays as written (whether this label does is
+    measured, so that under 13C alone the two are one molecule, decision
+    104). The N-terminus is judged apart (Codex's review of §2 at 21b0705,
+    H4: until then that C-terminal exception undid an independent
+    N-terminal Met-loss, so ``<15N>[UNIMOD:765]-MPEPTIDEG-[UNIMOD:822]``
+    and ``<15N>PEPTIDEG-[UNIMOD:822]``, one molecule, were two rows)."""
+    n_loss, c_loss = _term_loss(form.n_term_mods), _term_loss(form.c_term_mods)
+    if c_loss == "UNIMOD:822" and form.global_isotopes and _amide_differs(tuple(sorted(form.global_isotopes))):
+        c_loss = None
+    return n_loss, c_loss
 
 
 @functools.lru_cache(maxsize=None)
@@ -486,8 +505,10 @@ def _residue_loss_molecule(form: Peptidoform) -> Peptidoform | None:
     :func:`enumerate_modforms` places them) is, spelled without it: its
     sequence less the residue, with what stays on the rest and what the
     loss adds (:data:`_LOSS_LEAVES`); None for a form with none, or one
-    that would leave no residue."""
-    n_loss, c_loss = _term_loss(form.n_term_mods), _term_loss(form.c_term_mods)
+    that would leave no residue. Each terminus by its own rule
+    (:func:`_effective_losses`): a labelled UNIMOD:822 stays written while
+    an N-terminal loss beside it is made plain."""
+    n_loss, c_loss = _effective_losses(form)
     if n_loss is None and c_loss is None:
         return None
     sequence, mods = form.sequence, dict(form.residue_mods)
@@ -503,6 +524,52 @@ def _residue_loss_molecule(form: Peptidoform) -> Peptidoform | None:
     if not sequence:
         return None
     return replace(form, sequence=sequence, residue_mods=mods, n_term_mods=n_term, c_term_mods=c_term)
+
+
+def _molecule_trims(form: Peptidoform) -> tuple[Peptidoform, int, int]:
+    """The molecule ``form`` is (:func:`_residue_loss_molecule`, or the form
+    itself), and how many residues its effective losses take off its N- and
+    C-terminus (0 or 1 each)."""
+    molecule = _residue_loss_molecule(form)
+    if molecule is None:
+        return form, 0, 0
+    n_loss, c_loss = _effective_losses(form)
+    return molecule, int(n_loss is not None), int(c_loss is not None)
+
+
+class _MoleculeKeys:
+    """The one key of a physical molecule, used wherever the build asks
+    whether two forms are one molecule: enumeration (one row per molecule),
+    the route a form takes to its row, and decoy settlement (a decoy that is
+    a made molecule is dropped). A molecule is a form with its residue
+    losses written plainly (:func:`_residue_loss_molecule`, per terminus)
+    and with every global label dropped that has no atom of its element
+    left on the chain as its modifications leave it
+    (``families.observable_keys``): ``<34S>[UNIMOD:765]-MFEDQAK`` is
+    ``FEDQAK``, and ``<34S>PEPTIDEK`` is ``PEPTIDEK``. Until Codex's review
+    of §2 at 21b0705 (H2, H3) the enumeration keyed molecules without the
+    label's effect, so ``<34S>PEPTIDEK`` and ``PEPTIDEK`` were two rows, and
+    the decoys compared their own way, so a decoy could be a target. A
+    label's effect is computed once per labelled molecule key."""
+
+    def __init__(self, vocab: ModVocab) -> None:
+        self.vocab = vocab
+        self._labelled: dict[str, str] = {}
+
+    def __call__(self, molecule: Peptidoform, spelled: str | None = None) -> str:
+        """The key of ``molecule`` (a form as :func:`_molecule_trims` gives
+        it); ``spelled`` is its canonical key where already made."""
+        from constellation.massspec.library.ids import canonical_peptide_key
+
+        key = spelled if spelled is not None else canonical_peptide_key(format_proforma(molecule), vocab=self.vocab)
+        if not molecule.global_isotopes:
+            return key
+        hit = self._labelled.get(key)
+        if hit is None:
+            from constellation.massspec.library.families import observable_keys
+
+            hit = self._labelled[key] = observable_keys([key], [molecule], vocab=self.vocab)[0]
+        return hit
 
 
 def search_space_key(fasta: Sequence[Path | str], settings: SearchSpaceSettings) -> str:
@@ -1338,6 +1405,22 @@ class SearchSpaceSettings:
         # those molecules again under another spelling and leave no form with
         # the Met (the fifth Claude review of §2, science F7). A variable one
         # is kept only where excision does not make its molecule.
+        # Reversing a whole protein moves its cleavage residues off the
+        # peptides' termini, and a declared mature terminus has no place on
+        # the reversed protein that keeps the decoys the targets' kind:
+        # refused, with reverse-interior (the default, EncyclopeDIA's rule)
+        # the preferred method (PI, 2026-12-29; Codex's review of §2 at
+        # 21b0705, M5: the reversed proteins silently lost the termini).
+        if self.protein_termini and any(
+            getattr(d, "method", None) == "reverse-protein" for d in self.decoys
+        ):  # fmt: skip
+            raise ValueError(
+                "reverse-protein decoys cannot be made beside declared mature-chain termini (--protein-terminus): "
+                "a reversed protein has no counterpart of a processed terminus. Use reverse-interior (the "
+                "default, EncyclopeDIA's rule), the preferred method: it keeps each peptide's first and last "
+                "residue, so decoys keep the protease's cleavage residues at their termini (no cleavage-site "
+                "bias) and processed termini need no convention; reverse-protein is kept for comparison only"
+            )
         met_loss = [r for r in self.rules if r.kind == "fixed" and r.modification == _MET_LOSS]
         if met_loss and self.digestion.excise_initiator_met:
             # Named by the rule's own sites: UNIMOD places it only at a
@@ -1787,7 +1870,7 @@ def build_search_space(
     mol_forms: list[Peptidoform] = []
     index_of: dict[str, int] = {}
     # per row: its best spelling so far, as (rank, key, form)
-    best: list[tuple[tuple[int, int, str], str, Peptidoform]] = []
+    best: list[tuple[tuple[int, int, int, str], str, Peptidoform]] = []
     # One row per (peptidoform, its spelling, site, modification, origin,
     # rule): a form two paths make (fixed Protein N-term acetyl at one
     # protein's start, variable N-term acetyl inside another) keeps both
@@ -1813,6 +1896,12 @@ def build_search_space(
     # the routes that make a molecule through a residue loss
     loss_routes: list[tuple[bool, list[int], int, Peptidoform]] = []
     enumerated: dict[tuple[str, bool, bool, bool], list] = {}
+    # One key per physical molecule (_MoleculeKeys), the same the decoys
+    # are settled by: a form is filed under its molecule, its labels' effect
+    # included (Codex's review of §2 at 21b0705, H3: until then
+    # ``<34S>PEPTIDEK`` and ``PEPTIDEK``, one molecule, were two rows, and
+    # a deletion of each went to whichever the FASTA listed first).
+    molecule_key = _MoleculeKeys(vocab)
     for is_deletion, ((seq, pn, pc_, state), span_ids) in itertools.chain(
         ((False, g) for g in groups.items()),
         ((True, g) for g in del_groups.items()),
@@ -1830,12 +1919,19 @@ def build_search_space(
         for form, placed, molecule in base:
             if state:
                 form = replace(form, global_isotopes=state)
-                molecule = None if molecule is None else replace(molecule, global_isotopes=state)
-            if molecule is not None and state and _labelled_loss(form):
-                molecule = None
+                if molecule is not None:
+                    # per terminus, under the label (a labelled UNIMOD:822
+                    # stays written; an N-terminal loss beside it does not)
+                    molecule = _residue_loss_molecule(form)
             key = canonical_peptide_key(format_proforma(form), vocab=vocab)
-            mkey = key if molecule is None else canonical_peptide_key(format_proforma(molecule), vocab=vocab)
-            rank = (route, len(form.sequence) - len(molecule.sequence) if molecule is not None else 0, key)
+            mkey = molecule_key(form if molecule is None else molecule, key if molecule is None else None)
+            # A row's spelling is its best route's (below): a target span's
+            # first, then the fewest residues removed, then one that writes
+            # no label that changes nothing (``PEPTIDEK`` before
+            # ``<34S>PEPTIDEK``), then the canonical key; deterministic, so
+            # the FASTA's order decides nothing (H3).
+            removed = len(form.sequence) - len(molecule.sequence) if molecule is not None else 0
+            rank = (route, removed, int(molecule is None and mkey != key), key)
             k = index_of.get(mkey)
             if k is None:
                 k = index_of[mkey] = len(forms)
@@ -1858,6 +1954,11 @@ def build_search_space(
                 loss_routes.append((is_deletion, span_ids, k, form))
     for k, (_rank, key, form) in enumerate(best):
         forms[k], keys[k] = form, key
+    # A span reaches a molecule once, however many of its label states or
+    # forms make it (a label that changes nothing, H3); the first form's
+    # route is the one recorded below.
+    edges = list(dict.fromkeys(edges))
+    del_edges = list(dict.fromkeys(del_edges))
     # Each route through a residue loss whose spelling is not its row's: its
     # edge records the loss, which leaves the row's sequence (a span
     # MPEPTIDEK making PEPTIDEK through UNIMOD:765). One that cannot say so
@@ -1869,7 +1970,7 @@ def build_search_space(
     for is_deletion, span_ids, k, form in loss_routes:
         if form.sequence == forms[k].sequence:
             continue
-        n_loss, c_loss = _term_loss(form.n_term_mods), _term_loss(form.c_term_mods)
+        n_loss, c_loss = _effective_losses(form)
         found = None
         for n, c in ((n_loss, None), (None, c_loss), (n_loss, c_loss)):
             if (n or c) and (n is None or n == n_loss) and (c is None or c == c_loss):
@@ -1925,60 +2026,23 @@ def build_search_space(
             decoy_set_of[k] = min(decoy_set_of[k], p.decoy_set)
         else:
             from_target_deletion[k] = True
-    # A target deletion that is a target's molecule (one form, or forms that
-    # differ only by a label changing no atom of the chain as its
-    # modifications leave it) is that target: no row of its own, its
+    # A target deletion that is a target's molecule is that target's row
+    # already: the enumeration files every form under its molecule's key
+    # (_MoleculeKeys: residue losses plain, a label that changes no atom
+    # dropped), so a deletion and a span of one molecule meet there, its
     # deletion rows recorded on the target's (below), the target's spelling
-    # primary. Compared as molecules, so a label or a terminal modification
-    # that does change the molecule keeps it (Codex's review of §2, M3 and
-    # M4; the label's effect from the chain's atoms, its second review, H5),
-    # and an I/L twin of a target, another molecule, is a row of its own
-    # (PI, 2026-12-28, decision 114: degeneracy is molecular identity, never
-    # mass; until then it was dropped as the target). The targets'
-    # molecules are made only when there is a deletion to compare (L9).
-    # The same rule in each decoy set's own namespace: a reversed protein's
-    # deletion that is a decoy span's molecule of its set is that decoy,
-    # its rows on the decoy's (the Claude review of decisions 113–116,
-    # boundaries F1 and science F4: until then a decoy span peptide kept
-    # none, so targets and decoys competed under two rules).
+    # primary. A label or a terminal modification that does change the
+    # molecule keeps them apart (Codex's review of §2, M3 and M4; its second,
+    # H5), and an I/L twin of a target, another molecule, is a row of its
+    # own (PI, 2026-12-28, decision 114). The same in each decoy set's
+    # namespace (the Claude review of decisions 113–116, boundaries F1 and
+    # science F4). Until Codex's review at 21b0705 (H3) the deletions were
+    # compared here a second time, by a key the enumeration did not use,
+    # and a deletion went to the first owner the FASTA listed.
     hypothesis_pre = from_target | from_target_deletion
     owner_target = from_target
     owner_decoy = from_decoy_span & ~hypothesis_pre
-    candidates = np.flatnonzero(from_target_deletion & ~from_target)
-    candidates_decoy = np.flatnonzero(from_decoy_deletion & ~from_decoy_span & ~hypothesis_pre)
-    equal: list[int] = []
-    equal_decoy: list[int] = []
-    target_of: dict[int, int] = {}  # a deletion's form → the target (or its set's decoy) form it is
-    if len(candidates) or len(candidates_decoy):
-        from constellation.massspec.library.families import observable_keys
-
-        def molecules_of(ks: list[int]) -> list[str]:
-            # each compared as the molecule it is (a residue loss written
-            # plainly), so a target's Met-loss form meets the deletion of
-            # its methionine; I and L apart (decision 114)
-            spelled = [mol_forms[k] for k in ks]
-            return observable_keys(
-                [canonical_peptide_key(format_proforma(f), vocab=vocab) for f in spelled], spelled, vocab=vocab
-            )
-
-        for namespace_candidates, owners, out in (
-            (candidates, owner_target, equal),
-            (candidates_decoy, owner_decoy, equal_decoy),
-        ):
-            if not len(namespace_candidates):
-                continue
-            owners_k = np.flatnonzero(owners).tolist()
-            first: dict[tuple[int, str], int] = {}
-            for k, m in zip(owners_k, molecules_of(owners_k), strict=True):
-                first.setdefault((-1 if owners is owner_target else int(decoy_set_of[k]), m), k)
-            for k, m in zip(namespace_candidates.tolist(), molecules_of(namespace_candidates.tolist()), strict=True):
-                t = first.get((-1 if owners is owner_target else int(decoy_set_of[k]), m))
-                if t is not None:
-                    out.append(int(k))
-                    target_of[int(k)] = t
-            del first
     from_deletion = from_target_deletion & ~from_target
-    from_deletion[equal] = False
     # A deletion row onto the form it is: a route of that target (or of its
     # set's decoy), with the residue loss it was spelled through
     # (``del_loss``). A row whose deletion, less that loss, is not the
@@ -1991,13 +2055,13 @@ def build_search_space(
     routed_target: set[int] = set()
     routed_decoy: set[int] = set()
     if s.deletions is not None and (
-        target_of or (from_target_deletion & from_target).any() or (from_decoy_deletion & owner_decoy).any()
+        (from_target_deletion & from_target).any() or (from_decoy_deletion & owner_decoy).any()
     ):
         kept_rows: list[tuple[int, int]] = []
         n_unrecorded = 0
         for di, k in del_edges:
             row_protein = proteins[span_rows[del_rows[di][0]][0]]
-            t = target_of.get(k, k)
+            t = k
             if row_protein.is_decoy:
                 own = bool(owner_decoy[t]) and int(decoy_set_of[t]) == row_protein.decoy_set
             else:
@@ -2025,7 +2089,6 @@ def build_search_space(
         counts["decoy_deletions_equal_to_decoy"] = len(routed_decoy)
     hypothesis = from_target | from_deletion
     decoy_deletion = from_decoy_deletion & ~hypothesis & ~from_decoy_span
-    decoy_deletion[equal_decoy] = False
     made = hypothesis | from_decoy_span | decoy_deletion
     # A reversed protein's peptide whose sequence is a target's (or a target
     # deletion's) is dropped, as a peptide-level decoy colliding with a
@@ -2045,54 +2108,55 @@ def build_search_space(
     has_deletion = from_deletion | decoy_deletion
 
     # ── peptide-level decoys ─────────────────────────────────────────
-    # Targets, then deletions (whose forms come after every span's): a
-    # deletion gets decoys of its own, from the same sets.
-    target_peptides = [k for k in range(len(forms)) if keep_peptide[k] and hypothesis[k]]
+    # Targets and deletions alike, in the order of their spelled keys, not
+    # of the FASTA: of two targets that would give one decoy molecule, the
+    # first here keeps it (Codex's review of §2 at 21b0705, H5).
+    target_peptides = sorted((k for k in range(len(forms)) if keep_peptide[k] and hypothesis[k]), key=keys.__getitem__)
     decoy_peptides: list[tuple[Peptidoform, str, int, int, list[int]]] = []  # (form, key, target, set, order)
     # Settled by index, not in the order given: a set takes what an earlier
     # one made, so set 0 (the FDR's) must not depend on whether another was
     # listed first (the Claude review of decisions 117–120, science F4).
     peptide_sets = sorted((ds for ds in s.decoys if ds.level == "peptide"), key=lambda ds: ds.index)
     decoy_counts: list[dict[str, Any]] = []
+    # Each target's molecule and the residues its spelling's losses take
+    # off each end (0 for most): a decoy is made of, and spelled as, the
+    # molecule (below).
+    trims = {k: _molecule_trims(forms[k]) for k in target_peptides} if peptide_sets else {}
     if peptide_sets:
-        # A decoy is compared as the molecule it is: a target's residue-loss
-        # form's molecule is taken, and a decoy whose own is a made one is
-        # dropped (the tenth Claude review of §2, boundaries F6: with
-        # excision off, [UNIMOD:765]-MQEQEVER, a decoy, beside the target
-        # QEQEVER).
+        # A decoy is made from, compared as and spelled as the molecule it
+        # is (_molecule_trims, _MoleculeKeys, the enumeration's own): the
+        # method acts on a target's molecule, so a Met-loss form's decoy is
+        # the decoy of the residues it keeps (Codex's review of §2 at
+        # 21b0705, M1: ``[UNIMOD:765]-MAIQDEFK``, the molecule AIQDEFK, was
+        # given FEDQIAK, not the twin of ALQDEFK's AFEDQLK), I/L classes are
+        # its molecule's, and a decoy is written plainly, as a target is
+        # wherever a span spells it so, at its molecule's place on its decoy
+        # protein. Every made molecule's sequence is taken, and a decoy
+        # whose molecule is a made one is dropped (the tenth Claude review
+        # of §2, boundaries F6: with excision off, [UNIMOD:765]-MQEQEVER, a
+        # decoy, beside the target QEQEVER; Codex's review at 21b0705, H2:
+        # <34S>[UNIMOD:765]-MFEDQAK, the molecule FEDQAK once its label has
+        # no sulfur left, beside the target FEDQAK; H5: two targets, A's
+        # Met-loss form and B, whose decoys were one molecule, kept the one
+        # the FASTA listed first).
         taken = {sp.sequence for _pi, sp in span_rows} | {d for _si, _p, _r, d in del_rows}
         taken |= {f.sequence for f in mol_forms}
         made_keys: set[str] = set(keys) | set(index_of)
-
-        # each decoy's molecule key made once (peptide_decoys asks for it,
-        # and the loop below reads it and the decoy's own key, which is the
-        # same string for a decoy with no residue loss)
-        molecule_keys: dict[int, tuple[Peptidoform, str, bool]] = {}
-
-        def molecule_key(f: Peptidoform) -> str:
-            hit = molecule_keys.get(id(f))
-            if hit is not None and hit[0] is f:
-                return hit[1]
-            m = _residue_loss_molecule(f)
-            plain = m is None or _labelled_loss(f)
-            mkey = canonical_peptide_key(format_proforma(f if plain else m), vocab=vocab)
-            molecule_keys[id(f)] = (f, mkey, plain)
-            return mkey
-
+        molecules = [trims[k][0] for k in target_peptides]
         for ds in peptide_sets:
-            out = peptide_decoys([forms[k] for k in target_peptides], ds, taken=taken, key=molecule_key)
-            n_made = 0
+            out = peptide_decoys(molecules, ds, taken=taken, key=lambda f: molecule_key(f))
+            made_here = []
             for ti, decoy, order in zip(out.target, out.decoy, out.order, strict=True):
-                mkey = molecule_key(decoy)
-                plain = molecule_keys[id(decoy)][2]
-                key = mkey if plain else canonical_peptide_key(format_proforma(decoy), vocab=vocab)
+                key = canonical_peptide_key(format_proforma(decoy), vocab=vocab)
+                mkey = molecule_key(decoy, key)
                 if key in made_keys or mkey in made_keys:  # a made molecule, or another set made it already
                     continue
                 made_keys.add(key)
                 made_keys.add(mkey)
-                decoy_peptides.append((decoy, key, target_peptides[ti], ds.index, order))
-                n_made += 1
-            molecule_keys.clear()
+                made_here.append((decoy, key, target_peptides[ti], ds.index, order))
+            # settled in the targets' key order, written in the table's
+            decoy_peptides.extend(sorted(made_here, key=lambda d: d[2]))
+            n_made = len(made_here)
             decoy_counts.append(
                 {"set": ds.index, "method": ds.method, "seed": ds.seed, "made": n_made,
                  "fell_back": out.n_fallback, "dropped": out.n_dropped + (len(out.decoy) - n_made),
@@ -2177,10 +2241,11 @@ def build_search_space(
             pi, sp = span_rows[si]
             dp = decoy_protein(pi, ds_index)
             n_loss, c_loss = edge_loss.get((si, t), (None, None))
-            if n_loss or c_loss:
-                # at the molecule's own place in the protein: the span less
-                # the residue its loss removes
-                sp = replace(sp, start=sp.start + (1 if n_loss else 0), end=sp.end - (1 if c_loss else 0))
+            # at the molecule's own place in the protein: the span less the
+            # residues its route's loss and its target's spelling's remove
+            nt, ct = int(n_loss is not None) + trims[t][1], int(c_loss is not None) + trims[t][2]
+            if nt or ct:
+                sp = replace(sp, start=sp.start + nt, end=sp.end - ct)
             decoy_spans.setdefault((dp, sp.start, sp.end), (sp, form.sequence))
             decoy_edges[(dp, sp.start, sp.end, j)] = None
         for di in deletion_rows_of.get(t, ()):
@@ -2326,7 +2391,8 @@ def build_search_space(
     )
     peptide_deletions = _deletion_table(
         kept_deletions, decoy_deletion_rows, del_rows, span_rows, new_index, n_kept, protein_ids, peptide_ids,
-        del_loss, [t for _f, _k, t, _s, _o in decoy_peptides],
+        del_loss, [(t, _effective_losses(forms[t]) if trims[t][1] or trims[t][2] else (None, None))
+                   for _f, _k, t, _s, _o in decoy_peptides],
     )
     with_span = peptide_deletions.filter(pc.is_valid(peptide_deletions.column("protein_id")))
     pairs = list(dict.fromkeys(zip(span_peptide.column("protein_id").to_pylist()
@@ -2358,8 +2424,28 @@ def build_search_space(
     for k in kept:
         emit(int(peptide_ids[new_index[k]]), by_peptide.get(int(k), []), None)
     for j, (_f, _key, t, _s, order) in enumerate(decoy_peptides):
+        _m, nt, ct = trims[t]
+        rows = by_peptide.get(t, [])
+        if nt or ct:
+            # a decoy is its target's molecule, written plainly: its rows are
+            # the target's on the residues the molecule keeps, and what each
+            # residue loss leaves at its terminus, placed by the loss's rule
+            n_loss, c_loss = _effective_losses(forms[t])
+            lost = {"N": n_loss if nt else None, "C": c_loss if ct else None}
+            n_res = len(forms[t].sequence)
+            moved = []
+            for k_, position, terminus, mod, origin, rule in rows:
+                if position is not None:
+                    if nt <= position < n_res - ct:
+                        moved.append((k_, position - nt, terminus, mod, origin, rule))
+                elif terminus in lost and lost[terminus] == mod:
+                    if _LOSS_LEAVES[mod] is not None:
+                        moved.append((k_, None, terminus, _LOSS_LEAVES[mod], origin, rule))
+                else:
+                    moved.append((k_, position, terminus, mod, origin, rule))
+            rows = moved
         where = {old: new for new, old in enumerate(order)}
-        emit(int(peptide_ids[n_kept + j]), by_peptide.get(t, []), where)
+        emit(int(peptide_ids[n_kept + j]), rows, where)
     peptide_modifications = pa.table(
         {
             "peptide_id": pa.array(m_pep, pa.int64()),
@@ -2409,6 +2495,16 @@ def build_search_space(
     )
 
 
+def _with_spelled(
+    route: tuple[str | None, str | None], spelled: tuple[str | None, str | None]
+) -> tuple[str | None, str | None]:
+    """A route's residue losses with those its target's spelling writes (a
+    terminus has one or the other: a route through a loss reaches the
+    molecule its row names, which a spelling through a loss at that end
+    would not)."""
+    return route[0] or spelled[0], route[1] or spelled[1]
+
+
 def _deletion_table(
     kept: Mapping[tuple[int, int], None],
     decoy_rows: Mapping[tuple[int, int, int], None],
@@ -2419,14 +2515,16 @@ def _deletion_table(
     protein_ids: np.ndarray,
     peptide_ids: np.ndarray,
     del_loss: Mapping[tuple[int, int], tuple[str | None, str | None]],
-    decoy_targets: Sequence[int],
+    decoy_targets: Sequence[tuple[int, tuple[str | None, str | None]]],
 ) -> pa.Table:
     """``PEPTIDE_DELETION_TABLE``: a row per kept (deletion peptidoform,
     parent span, run), then a row per (decoy made from a deletion, its
     deletion's row) on the decoy protein of the parent's protein, with no
-    span (its parent's coordinates are not the decoy's). Sorted by
-    (protein, start, end, peptide, parent, position), rows without a span
-    last."""
+    span (its parent's coordinates are not the decoy's). A decoy is its
+    target's molecule's, so its row records the residue losses its target's
+    spelling writes as well as its route's (``decoy_targets``: each decoy's
+    target and the losses its spelling writes). Sorted by (protein, start,
+    end, peptide, parent, position), rows without a span last."""
     rows: dict[tuple, None] = {}
     for di, k in kept:
         si, position, run, _dseq = del_rows[di]
@@ -2436,7 +2534,7 @@ def _deletion_table(
     for j, dp, di in decoy_rows:
         si, position, run, _dseq = del_rows[di]
         rows[(int(peptide_ids[n_kept + j]), int(protein_ids[dp]), None, None, span_rows[si][1].sequence, position, run,
-              *del_loss.get((di, decoy_targets[j]), (None, None)))] = None  # fmt: skip
+              *_with_spelled(del_loss.get((di, decoy_targets[j][0]), (None, None)), decoy_targets[j][1]))] = None  # fmt: skip
     columns = list(zip(*rows, strict=True)) if rows else [[] for _ in range(9)]
     pep, prot, start, end, parent, position, run, n_loss, c_loss = columns
     table = pa.table(
