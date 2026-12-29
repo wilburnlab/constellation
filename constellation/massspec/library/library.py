@@ -508,9 +508,10 @@ class Library:
         followed its target through ``decoy_of``, so it was lost with it);
         a decoy with no protein edge at all (a library made otherwise) still
         follows the target it was made from. A search space made by older
-        code, whose decoys may have no proteins, is warned about
-        (``search_space.check_search_space_layout``; since 2026-11-11, review
-        of 2026-11-10, B8: it was subset without a word, losing decoys)."""
+        code, whose decoys may have no proteins, is refused
+        (``search_space.check_search_space_layout``; warned about from
+        2026-11-11, review of 2026-11-10, B8, when it was subset without a
+        word, losing decoys; refused since decision 124)."""
         from constellation.massspec.library.search_space import check_search_space_layout
 
         check_search_space_layout(self)
@@ -601,7 +602,11 @@ class Library:
         edges, and the spans still making one or parent to one. Proteins are
         kept. A decoy is kept without
         its target (``decoy_of`` is a record, not a link; until 2026-11-07
-        a decoy whose target had no precursor left was dropped)."""
+        a decoy whose target had no precursor left was dropped). A stale
+        search space is refused (decision 124)."""
+        from constellation.massspec.library.search_space import check_search_space_layout
+
+        check_search_space_layout(self)
         if isinstance(precursor_ids, pa.ChunkedArray):
             precursor_ids = precursor_ids.combine_chunks()
         elif not isinstance(precursor_ids, pa.Array):

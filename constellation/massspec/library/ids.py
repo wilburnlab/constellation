@@ -371,8 +371,11 @@ def with_content_ids(library: Library, *, vocab: ModVocab = UNIMOD) -> Library:
     (two spellings of one peptide; the same peptide and charge twice),
     since the result could not have unique ids, and when ``decoy_of``
     names a peptide the library does not hold under ids that are not
-    already content ids.
+    already content ids. A stale search space is refused (decision 124).
     """
+    from constellation.massspec.library.search_space import check_search_space_layout
+
+    check_search_space_layout(library)
     accessions = library.proteins.column("accession").to_pylist()
     protein_keys = [canonical_protein_key(a) for a in accessions]
     _require_distinct(protein_keys, "protein", accessions)

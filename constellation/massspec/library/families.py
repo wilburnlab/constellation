@@ -653,7 +653,8 @@ FAMILY_POPULATION_KEY = b"x.constellation.family_population"
 #: Claude review of decisions 113–116, boundaries F2): the population also
 #: covers each deletion row's residue losses and, where there are
 #: deletions, the peptides a span makes, which the families now read. 6
-#: (2026-12-28, the PI: competition refuses a stale search space, C35): a
+#: (2026-12-28, the PI: a stale search space is refused everywhere,
+#: ladder-evidence §2 decision 124): a
 #: table :func:`peptide_families` makes records the search space's
 #: provenance (``search_space.SEARCH_SPACE_PROVENANCE_KEY``), so that
 #: families of a space made by older code are known as such without the
@@ -1005,10 +1006,10 @@ def peptide_families(library: Library, *, vocab: ModVocab = UNIMOD) -> pa.Table:
     candidate population, check them (:func:`check_family_population`)
     and join them to its queries by ``peptide_id``; never compute them
     again over a subset or a partition. A search space made by older code
-    (its layout, or the revision of a mode it was made in) is warned about,
-    as ``subset_proteins`` and ``predict-library`` warn: its routes and
-    decoys are not what these families assume (the Claude review of
-    decisions 113–116, boundaries F3)."""
+    (its layout, or the revision of a mode it was made in) is refused, as
+    every reader of a search space refuses one (decision 124; warned about
+    from the Claude review of decisions 113–116, boundaries F3): its routes
+    and decoys are not what these families assume."""
     from constellation.massspec.library.search_space import check_search_space_layout
 
     check_search_space_layout(library)
@@ -1025,7 +1026,7 @@ def peptide_families(library: Library, *, vocab: ModVocab = UNIMOD) -> pa.Table:
     )
     table = stamp_families(table, population_fingerprint(library))
     # The space's provenance, so that competition can refuse families of a
-    # stale space without the space (C35); null for a library that is no
+    # stale space without the space (decision 124); null for a library that is no
     # search space.
     import json
 

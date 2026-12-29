@@ -4063,6 +4063,44 @@ reviews of `aa9c170` (`/var/tmp/ladder-review/claude/s2id-boundaries.md`, `s2id-
      17 fail on `54a8bd8`, each on an assertion (the other 8 are pins: the reversals already gave most
      twins twin decoys, order independence, and the first twin's decoy). Pins changed: the layout (4).
 
+124. **A stale search space is refused everywhere** (PI, 2026-12-28: "require fresh search spaces
+     everywhere, its cleaner"; the Claude review of decisions 117–120, boundaries F6). A search space whose
+     layout is older than `SEARCH_SPACE_LAYOUT`, or which records an older revision (or none) of a mode it
+     was made in (`MODE_REVISIONS`), is refused by every reader with `search_space.StaleSearchSpaceError`
+     (a `ValueError`), whose message says to rebuild it (`massspec search-space` with its FASTA files and
+     settings; `--resume` rebuilds a stale one in place). Until now `peptide_families`,
+     `targets_from_library`, `subset_proteins` and the `predict-library` CLI warned, and `load_library`,
+     `save_library`, `subset_precursors`, `with_content_ids`, `predict_onto` and the sweep said nothing.
+     - **One check:** `check_search_space_layout(library)` (on `search_space_provenance`, which also takes a
+       library's manifest metadata, and `search_space_staleness`), called by `load_library`,
+       `save_library`, `subset_proteins`, `subset_precursors`, `with_content_ids`, `peptide_families`,
+       `targets_from_library` (so `load_targets`, the `chromatogram extract --targets` path),
+       `predict_onto` (after its predictors are checked), the `predict-library` CLI of every backend, and
+       `LibraryFragments.from_directory` (the `--fragment-library` path, which streams a prediction's files
+       without `load_library`). A library that is no search space (a jar's prediction, a `.dlib`) is not
+       judged.
+     - **Tables made from a space carry its provenance.** `peptide_families` and `targets_from_library`
+       record it in their schema metadata (`SEARCH_SPACE_PROVENANCE_KEY`), and
+       `check_table_provenance(table, what)` refuses a table from a stale space in a later process, without
+       the space; `compile_queries` checks its targets with it. A table recording none (built by hand, or
+       from no search space) is not judged. Family tables made before the record are refused by their
+       fingerprint's version: `FAMILY_FINGERPRINT_VERSION` 6.
+     - **Judgement call (`load_library(..., allow_stale=True)`):** reading a stale space is refused too,
+       unless the caller asks for it; then it is read with a warning, for tooling that only inspects a
+       space, and every use of it (subset, families, targets, prediction, writing it) refuses it again.
+       Nothing in the package passes it. `massspec search-space --resume` never reads the old space: its
+       stage key holds the layout and the revisions, so a stale space fails the key and is rebuilt (the
+       resume fixtures of `tests/data/search_space_resume/` are rebuilt this way, and read with
+       `allow_stale=True` only to show how they differ).
+     - **Competition** refuses a stale space and tables made from one by the same check (PR C, C35).
+
+     Tests: `tests/test_search_space_stale_refused.py` (24: each of 11 readers refuses a stale space and
+     passes a current one, `allow_stale`, a non-search-space library); all 11 refusals fail on `54a8bd8`
+     (5 took the space without a word, 4 only warned, the sweep's and the fragment library's had no check).
+     Warnings pinned before are refusals now (`test_jchronologer_cli.py`,
+     `test_search_space_deletions_{second,eighth}_review.py`, `test_search_space_il_and_routes.py`,
+     `test_search_space_pre_scoring.py`).
+
 **Not fixed: an unrecorded route still breaks M1** (science F2, Medium; a departure from the brief, which
 preferred recording it). With excision off and a variable Met-loss, the target `AEPTMDEK` is spelled
 `[UNIMOD:765]-MAEPTMDEK` (its span route ranks first), and its plain deletion route (`AMEPTMDEK` less its
@@ -4141,15 +4179,18 @@ The PI accepted, as documented where each is decided:
   reference spelling from the primary route (decision 113); unrecorded routes acceptable as long as they
   are counted; I and L two residues everywhere (decision 117).
 - **On the Claude review of decisions 117–120 (science F1, F3; boundaries F6):** I/L-twin targets get
-  I/L-twin decoys, and a decoy that is its own target's I/L twin is a collision (decision 123);
-  competition refuses a stale search space (PR C).
+  I/L-twin decoys, and a decoy that is its own target's I/L twin is a collision (decision 123); a
+  stale search space is refused everywhere, not only by competition ("require fresh search spaces
+  everywhere, its cleaner"; decision 124, and PR C's C35).
 
-**Answered by the PI (2026-12-28; from the Claude review of decisions 117–120, boundaries F6):** a space
-of an older layout or deletions revision is warned about, never refused, by `peptide_families`,
-`targets_from_library` and `subset_proteins`, and is silent through `load_library`, `subset_precursors`,
-`with_content_ids`, `save_library` and `predict_onto` (the `predict-library` CLI warns); `compete` did not
-check it at all. The PI: competition refuses a stale space; every other reader keeps warning. Done on
-PR C (§3.10, C35).
+**Answered by the PI (2026-12-28): refuse everywhere** (decision 124; and C35 for competition). The
+question, from the Claude review of decisions 117–120, boundaries F6: a space of an older layout or
+deletions revision was warned about, never refused, by `peptide_families`, `targets_from_library` and
+`subset_proteins`, and was silent through `load_library`, `subset_precursors`, `with_content_ids`,
+`save_library` and `predict_onto` (the `predict-library` CLI warned); `compete` did not check it at all,
+so targets and families saved over a stale space and competed in a later process were not warned about,
+though such a space's decoys lack I/L twins and decoy routes. Every reader now refuses one, competition
+included (§2 decision 124; §3.10, C35).
 
 ## 3. The E scorer
 
@@ -6250,18 +6291,20 @@ joined to targets by `peptide_id`).
     8, and plans of either 7 are compiled again. The tests that pinned 6 or 7 exactly now take any
     revision from theirs on.
   - C35. **Competition refuses a stale search space** (PI, 2026-12-28, on the Claude review of §2's
-    decisions 117–120, boundaries F6). `compete_ladder` refuses (`search_space.StaleSearchSpaceError`, a
-    `ValueError`) a `library=` made by older code (an older `SEARCH_SPACE_LAYOUT`, now 4 by decision
-    123, or an older revision of a mode it was made in), and families or targets that record they came
-    from one, before reading the bundle or the parameters; every other reader keeps warning
-    (`check_search_space_layout`, now with `refuse=`). So that a later process can tell without the
-    space, `peptide_families` and `targets_from_library` record the space's provenance (its layout,
-    held revisions and modes; `search_space.SEARCH_SPACE_PROVENANCE_KEY`, `null` in families of a
-    library that is no search space), and `FAMILY_FINGERPRINT_VERSION` is 6, so a family table of
-    version 5, which records none, is refused wherever it is checked. Targets that record no space
-    (built by hand, or from no search space) are not judged. Tests:
-    `tests/test_massspec_search_ladder_compete_stale.py` (6; 5 fail on `f1ea7ed`: four calls went on
-    past the families to the missing parameters, and the warn-pin because layout 3 was current there).
+    decisions 117–120, boundaries F6: "require fresh search spaces everywhere, its cleaner"; competition
+    is one reader of §2's decision 124, which refuses a stale space everywhere). `compete_ladder`
+    refuses (`search_space.StaleSearchSpaceError`, a `ValueError`) a `library=` made by older code (an
+    older `SEARCH_SPACE_LAYOUT`, now 4 by decision 123, or an older revision of a mode it was made in),
+    and families or targets that record they came from one, before reading the bundle or the
+    parameters, by §2's shared checks (`check_search_space_layout`, `check_table_provenance`). So that a
+    later process can tell without the space, `peptide_families` and `targets_from_library` record the
+    space's provenance (§2, decision 124: its layout, held revisions and modes;
+    `search_space.SEARCH_SPACE_PROVENANCE_KEY`, `null` in families of a library that is no search
+    space), and `FAMILY_FINGERPRINT_VERSION` is 6, so a family table of version 5, which records none,
+    is refused wherever it is checked. Targets that record no space (built by hand, or from no search
+    space) are not judged. Tests: `tests/test_massspec_search_ladder_compete_stale.py` (6; 5 fail on
+    `f1ea7ed`: four calls went on past the families to the missing parameters, and the warn-pin because
+    layout 3 was current there; the warn-pin is a refusal pin since decision 124).
 - **Not done.**
   - Rank-1 agreement with the prototype's `percand` on a real run needs protostar's output; the PI
     runs it.

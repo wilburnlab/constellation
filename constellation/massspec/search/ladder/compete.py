@@ -1484,36 +1484,18 @@ def _version(schema: pa.Schema) -> str:
 
 
 def _check_current(library, families: pa.Table, targets: pa.Table) -> None:
-    """Refuse a stale search space (C35): ``library`` where given, and the
-    space ``families`` and ``targets`` record they came from
-    (``SEARCH_SPACE_PROVENANCE_KEY``). A table that records no space (made
-    by hand, or targets from no search space) is not judged; families made
-    before the record are refused by their fingerprint's version."""
-    import json
-
-    from constellation.massspec.library.search_space import (
-        SEARCH_SPACE_PROVENANCE_KEY,
-        StaleSearchSpaceError,
-        check_search_space_layout,
-        search_space_staleness,
-    )
+    """Refuse a stale search space (C35; §2 decision 124, which refuses one
+    everywhere): ``library`` where given, and the space ``families`` and
+    ``targets`` record they came from (``SEARCH_SPACE_PROVENANCE_KEY``). A
+    table that records no space (made by hand, or targets from no search
+    space) is not judged; families made before the record are refused by
+    their fingerprint's version."""
+    from constellation.massspec.library.search_space import check_search_space_layout, check_table_provenance
 
     if library is not None:
-        check_search_space_layout(library, refuse=True)
-    for what, table in (("families", families), ("targets", targets)):
-        raw = (table.schema.metadata or {}).get(SEARCH_SPACE_PROVENANCE_KEY.encode())
-        if raw is None:
-            continue
-        try:
-            record = json.loads(raw)
-        except ValueError as exc:
-            raise ValueError(f"the {what}' search-space provenance is not JSON: {raw[:80]!r}") from exc
-        if record is not None and not isinstance(record, dict):
-            raise ValueError(f"the {what}' search-space provenance is not a record: {record!r}")
-        message = search_space_staleness(record)
-        if message is not None:
-            raise StaleSearchSpaceError(f"the {what} came from a stale search space: {message}; then compute "
-                                        "its targets and families again")  # fmt: skip
+        check_search_space_layout(library)
+    check_table_provenance(families, "families")
+    check_table_provenance(targets, "targets")
 
 
 def compete_ladder(
@@ -1573,7 +1555,7 @@ def compete_ladder(
     families = _as_table(families)
     population = check_family_population(families, library=library, expected=expected)
     # A search space made by older code is refused here (PI, 2026-12-28;
-    # C35), where every other reader warns: its decoys and routes are not
+    # C35; refused by every reader, §2 decision 124): its decoys and routes are not
     # what the families and margins assume. Judged on the library where
     # given, and on what the families and targets record of the space they
     # came from, so that tables saved over a stale space and competed in a

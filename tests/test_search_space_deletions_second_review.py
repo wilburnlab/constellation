@@ -35,6 +35,7 @@ from constellation.massspec.library.search_space import (
     ModRule,
     SearchSpaceBudgetError,
     SearchSpaceSettings,
+    StaleSearchSpaceError,
     build_search_space,
     check_search_space_layout,
     search_space_key,
@@ -127,7 +128,8 @@ def test_the_reverse_protein_fixture_differs_from_a_fresh_build(tmp_path):
     shutil.copy(FIXTURES / "reverse.fasta", tmp_path / "reverse.fasta")
     cli("--fasta", str(tmp_path / "reverse.fasta"), "--min-mz", "0", "--missed-cleavages", "0",
         "--decoys", "reverse-protein", "-o", str(tmp_path / "fresh"))  # fmt: skip
-    old, fresh = load_library(FIXTURES / "reverse-7a7674b"), load_library(tmp_path / "fresh")
+    old = load_library(FIXTURES / "reverse-7a7674b", allow_stale=True)  # it is stale (decision 124)
+    fresh = load_library(tmp_path / "fresh")
     assert old.protein_peptide.num_rows == 4 and fresh.protein_peptide.num_rows == 3
 
 
@@ -138,9 +140,14 @@ def test_a_version_1_deletion_table_is_refused_when_read():
         load_library(FIXTURES / "deletion-6c58c43")
 
 
-def test_a_deletion_space_older_code_made_is_warned_about():
-    lib = load_library(FIXTURES / "deletion-f3834a3")
+def test_a_deletion_space_older_code_made_is_refused():
+    # warned about until decision 124 (PI, 2026-12-28): refused when read,
+    # and read for inspection only with allow_stale, which warns
+    with pytest.raises(StaleSearchSpaceError, match="deletions mode by older code"):
+        load_library(FIXTURES / "deletion-f3834a3")
     with pytest.warns(UserWarning, match="deletions mode by older code"):
+        lib = load_library(FIXTURES / "deletion-f3834a3", allow_stale=True)
+    with pytest.raises(StaleSearchSpaceError, match="deletions mode by older code"):
         check_search_space_layout(lib)
 
 

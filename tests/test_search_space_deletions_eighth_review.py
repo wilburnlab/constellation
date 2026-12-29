@@ -38,6 +38,7 @@ from constellation.massspec.library.search_space import (
     Digestion,
     ModRule,
     SearchSpaceSettings,
+    StaleSearchSpaceError,
     build_search_space,
     check_search_space_layout,
     count_search_space,
@@ -270,9 +271,10 @@ def test_the_chemistry_revision_follows_the_bytes(rules, labels, revised):
     assert ("residue_chemistry" in search_space_revisions(s)) is revised
 
 
-def test_an_unchanged_space_older_code_made_is_not_warned_about(tmp_path):
-    # Read as 9eacac0 wrote it (no revisions): no "older code" warning for
-    # an unchanged space; one for a space the fixes changed.
+def test_an_unchanged_space_older_code_made_is_not_refused(tmp_path):
+    # Read as 9eacac0 wrote it (no revisions): no "older code" refusal for
+    # an unchanged space; one for a space the fixes changed (a warning
+    # until decision 124).
     fasta = _fasta(tmp_path, "MPEPTIDEKAAGRLLKSTEK")
     rules, excise = UNCHANGED_NO_LOSS
     library = build_search_space([fasta], _settings(*rules, excise=excise))
@@ -282,7 +284,7 @@ def test_an_unchanged_space_older_code_made_is_not_warned_about(tmp_path):
         check_search_space_layout(library)
     library = build_search_space([fasta], _settings(("UNIMOD:765", "variable"), ("Oxidation@M", "variable")))
     library.metadata["x.constellation.search_space"].pop("revisions")
-    with pytest.warns(UserWarning, match="residue_chemistry"):
+    with pytest.raises(StaleSearchSpaceError, match="residue_chemistry"):
         check_search_space_layout(library)
 
 
@@ -585,11 +587,11 @@ def test_an_unlabelled_space_records_nothing_experimental(tmp_path):
     assert "labels" not in library.metadata["x.constellation.search_space"].get("revisions", {})
 
 
-def test_a_labelled_space_older_code_made_is_warned_about(tmp_path):
+def test_a_labelled_space_older_code_made_is_refused(tmp_path):
     library = build_search_space([_fasta(tmp_path, "MPEPTIDEKAAGR")], _settings(("UNIMOD:259@K", "fixed")))
     library.metadata["x.constellation.search_space"].pop("revisions")
     library.metadata.pop(EXPERIMENTAL_METADATA_KEY)
-    with pytest.warns(UserWarning, match="labels mode"):
+    with pytest.raises(StaleSearchSpaceError, match="labels mode"):
         check_search_space_layout(library)
 
 

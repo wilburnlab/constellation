@@ -1,14 +1,14 @@
 """Competition refuses a stale search space (ladder-evidence §3.10, C35; PI,
 2026-12-28, on the Claude review of decisions 117–120, boundaries F6).
 
-Every other reader of a search space made by older code warns (``peptide_families``,
-``targets_from_library``, ``subset_proteins``); ``compete_ladder`` did not
-check one at all, so targets and families saved over a stale space and
-competed in a later process were taken, though such a space's decoys and
-routes are not what the families and margins assume. It now refuses: the
-library where given, and the space the families and targets record they came
-from. Families made before that record are refused by their fingerprint's
-version (6).
+Until §2's decision 124 (PI: "require fresh search spaces everywhere, its
+cleaner") every other reader of a search space made by older code warned, and
+``compete_ladder`` did not check one at all, so targets and families saved
+over a stale space and competed in a later process were taken, though such a
+space's decoys and routes are not what the families and margins assume. It
+now refuses, as every reader does: the library where given, and the space the
+families and targets record they came from. Families made before that record
+are refused by their fingerprint's version (6).
 
 The refusal comes before the bundle or the parameters are read, so these
 tests give neither.
@@ -47,10 +47,18 @@ def _stale(lib, layout=3):
     return lib.with_metadata({"x.constellation.search_space": record})
 
 
-def _quiet(fn, *a):
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        return fn(*a)
+def _from_stale(table, layout=3):
+    """``table`` (families or targets of a current space) as if made from a
+    layout-3 space: its recorded provenance (a stale space can no longer be
+    made into either, decision 124)."""
+    import json
+
+    from constellation.massspec.library.search_space import SEARCH_SPACE_PROVENANCE_KEY
+
+    key = SEARCH_SPACE_PROVENANCE_KEY.encode()
+    record = json.loads(table.schema.metadata[key])
+    record["layout"] = layout
+    return table.replace_schema_metadata({**table.schema.metadata, key: json.dumps(record).encode()})
 
 
 def _compete(tmp_path, targets, families, **kw):
@@ -66,14 +74,14 @@ def test_a_stale_library_is_refused(tmp_path):
 
 def test_families_of_a_stale_space_are_refused_without_the_space(tmp_path):
     lib = _space(tmp_path)
-    families = _quiet(peptide_families, _stale(lib))
+    families = _from_stale(peptide_families(lib))
     with pytest.raises(ValueError, match=STALE):
         _compete(tmp_path, targets_from_library(lib), families)
 
 
 def test_targets_of_a_stale_space_are_refused_without_the_space(tmp_path):
     lib = _space(tmp_path)
-    targets = _quiet(targets_from_library, _stale(lib))
+    targets = _from_stale(targets_from_library(lib))
     with pytest.raises(ValueError, match=STALE):
         _compete(tmp_path, targets, peptide_families(lib))
 
@@ -100,9 +108,12 @@ def test_a_current_space_passes_the_check(tmp_path):
     assert "stale" not in str(caught.value) and "rebuild" not in str(caught.value), caught.value
 
 
-def test_other_readers_still_warn_and_do_not_refuse(tmp_path):
+def test_the_readers_competition_takes_from_refuse_too(tmp_path):
+    # warned until §2's decision 124 (the PI: refuse everywhere)
+    from constellation.massspec.library.search_space import StaleSearchSpaceError
+
     stale = _stale(_space(tmp_path))
-    with pytest.warns(UserWarning, match="has layout 3"):
+    with pytest.raises(StaleSearchSpaceError, match="has layout 3"):
         peptide_families(stale)
-    with pytest.warns(UserWarning, match="has layout 3"):
+    with pytest.raises(StaleSearchSpaceError, match="has layout 3"):
         targets_from_library(stale)

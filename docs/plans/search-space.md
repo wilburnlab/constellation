@@ -128,6 +128,18 @@ which gave modified and labelled targets no decoys.
   rather than truncating. A budget is not in the stage key: it refuses a build or changes nothing.
 - `--count` prints every stage's count and writes nothing.
 
+### A space older code made
+
+A search space records its layout (`SEARCH_SPACE_LAYOUT`) and the revision of each mode it was made
+in (`MODE_REVISIONS`). One whose layout is older, or whose revision of a mode it was made in is older
+or missing, is refused by every reader (PI, 2026-12-28: "require fresh search spaces everywhere, its
+cleaner"; ladder-evidence §2 decision 124): `load_library`, `save_library`, the subsets,
+`with_content_ids`, families, targets, prediction, the sweep's targets and fragment library, and
+competition. `load_library(..., allow_stale=True)` reads one with a warning, for tooling that only
+inspects it. Families and targets record the space's provenance, so a table made from a stale space is
+refused in a later process without the space. `--resume` never reads the old space: the layout and
+revisions are in the stage key, so a stale space is rebuilt.
+
 ### Single-residue deletions and family keys (2026-12-24)
 
 A stage for the E scorer's candidate space ([ladder-evidence.md](ladder-evidence.md) §2, "Design
