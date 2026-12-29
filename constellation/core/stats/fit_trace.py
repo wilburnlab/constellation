@@ -121,8 +121,16 @@ class FitTrace:
 def trace_key(table: pa.Table) -> str:
     """A BLAKE2b digest of a trace's rows in canonical order (by fit, stage,
     group, iteration, parameter, index): the same for the same values
-    however the rows were collected."""
+    however the rows were collected. A trace with two rows of one identity
+    is refused (their order would decide the digest)."""
     keys = ["fit", "stage", "group", "iteration", "parameter", "index"]
+    # Canonical order needs one row per identity: two rows of one identity
+    # and different values sort in the order they came, and the digest of
+    # one trace depended on it.
+    n_ids = table.group_by(keys, use_threads=False).aggregate([]).num_rows
+    if n_ids != table.num_rows:
+        raise ValueError(f"a trace has {table.num_rows - n_ids} row(s) sharing a (fit, stage, group, iteration, "
+                         "parameter, index) with another: its digest would depend on row order")  # fmt: skip
     t = table.select([f.name for f in FIT_TRACE_TABLE]).take(pc.sort_indices(table, [(k, "ascending") for k in keys]))
     digest = hashlib.blake2b(digest_size=16)
     for f in FIT_TRACE_TABLE:

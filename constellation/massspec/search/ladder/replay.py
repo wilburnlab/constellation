@@ -29,6 +29,7 @@ from dataclasses import dataclass
 
 import numpy as np
 import pyarrow as pa
+import pyarrow.compute as pc
 
 from constellation.massspec.search.ladder.model import ion_classes, ion_llr, supply_bins
 from constellation.massspec.search.ladder.parameters import ParameterSet, check_fold
@@ -108,17 +109,37 @@ def pilot_rows(pairs: pa.Table, ions: pa.Table) -> PilotRows:
         log_ions = np.log10(np.maximum(_np(pairs, "tic", np.float64) * _np(pairs, "iit_s", np.float64), 1.0))
     gb = supply_bins(log_ions)[g]
     # A fold exactly (Codex's second re-review of PR A, E: a float fold of
-    # 0.99 was truncated to fold 0).
-    if not pa.types.is_integer(pairs.schema.field("fold").type) or pairs.column("fold").null_count:
-        raise ValueError(f"the pairs' fold must be an integer column without nulls, not "
-                         f"{pairs.schema.field('fold').type}")  # fmt: skip
-    for f in np.unique(_np(pairs, "fold", np.int64)).tolist():
+    # 0.99 was truncated to fold 0), every pair's, in its own type before any
+    # narrowing (its third review, M5: a uint64 fold of 2⁶⁴ − 1 became −1,
+    # pooled).
+    fold_col = pairs.column("fold")
+    if not pa.types.is_integer(fold_col.type) or fold_col.null_count:
+        raise ValueError(f"the pairs' fold must be an integer column without nulls, not {fold_col.type}")
+    for f in pc.unique(fold_col).to_pylist():
         check_fold(f, "a pair's fold")
     return PilotRows(
         g=g, inwin=inwin, e=e, cls=cls.astype(np.int64), gb=gb.astype(np.int64), inten=_np(ions, "inten", np.float32),
-        pct=_np(ions, "pct", np.float32), h=_np(ions, "shift_hits", np.int64),
+        pct=_np(ions, "pct", np.float32), h=_shift_hits(ions),
         mode=_modes(pairs), fold=_np(pairs, "fold", np.int64),
     )  # fmt: skip
+
+
+def _shift_hits(ions: pa.Table) -> np.ndarray:
+    """The ions' chance counts, whole numbers of positions read in their own
+    type (Codex's third review of PR A, M5: 0.75 added to every count was
+    truncated away before ``chance_rate`` could refuse it): an integer
+    column, or a float one of finite whole values; never null."""
+    col = ions.column("shift_hits")
+    if col.null_count:
+        raise ValueError("an ion's shift_hits is null")
+    if pa.types.is_integer(col.type):
+        return pc.cast(col, pa.int64()).to_numpy()
+    if not pa.types.is_floating(col.type):
+        raise ValueError(f"the ions' shift_hits must be whole numbers, not {col.type}")
+    values = col.to_numpy().astype(np.float64)
+    if not np.all(np.isfinite(values)) or np.any(values != np.round(values)):
+        raise ValueError("an ion's shift_hits is not a whole number of positions")
+    return values.astype(np.int64)
 
 
 def _modes(pairs: pa.Table) -> np.ndarray:
@@ -133,8 +154,13 @@ def replay_pilot(pairs: pa.Table, ions: pa.Table, parameters: ParameterSet) -> n
     the prototype's arithmetic, step for step, with the ported model. A pair
     of a mode and fold the fit skipped (``meta["skipped"]``) has E = 0, as
     in the prototype."""
+    from constellation.massspec.search.ladder.evidence import check_feature_version
+
     if parameters.objective != "parity":
         raise ValueError("the pilot's rows are replayed with parameters fitted under the parity objective")
+    # The context's own check (Codex's third review of PR A, M5: a set of
+    # feature version 4 was replayed).
+    check_feature_version(parameters)
     W = parameters.window_ppm
     rows = pilot_rows(pairs, ions)
     matched = np.abs(rows.e) <= W

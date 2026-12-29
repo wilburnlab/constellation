@@ -375,7 +375,10 @@ class ParameterSet:
         names (a group removed whole was read as a fallback's); and rows
         whose digest is not the one written (an optional array lost); and a
         set whose whole key is not the one written (its second re-review, G:
-        a window, a fallback or a run offset edited in the description)."""
+        a window, a fallback or a run offset edited in the description). Its
+        scalars reach the checks as written, never through ``float()`` first
+        (Codex's third review of PR A, L2: ``false`` and ``"20"`` were read
+        as 0 and 20 under the written key)."""
         meta = table.schema.metadata or {}
         raw = meta.get(_META_KEY)
         if raw is None:
@@ -436,13 +439,13 @@ class ParameterSet:
             k = f"{m}|{f}"
             params[(m, f)] = LadderParameters(
                 a=vals["a"], beta=vals["beta"], kappa=vals["kappa"], f_real=vals["f_real"], f_null=vals["f_null"],
-                mu=float(d["mu"][k]), sigma=vals["sigma"], window_ppm=float(d["window_ppm"]), g=d["g"],
+                mu=d["mu"][k], sigma=vals["sigma"], window_ppm=d["window_ppm"], g=d["g"],
                 objective=d["objective"], lam=vals.get("lam"), note=d.get("notes", {}).get(k, ""),
                 extra=d.get("extra", {}).get(k, {}),
             )  # fmt: skip
         tol = d.get("ms1_tolerance")
         out = cls(params=params, fallbacks=dict(d.get("fallbacks", {})),
-                  run_offsets={r: {a: float(x) for a, x in v.items()} for r, v in d.get("run_offsets", {}).items()},
+                  run_offsets={r: dict(v) for r, v in d.get("run_offsets", {}).items()},
                   meta=d.get("meta", {}), ms1_tolerance=None if tol is None else tuple(tol),
                   feature_version=d.get("feature_version"))  # fmt: skip
         want = meta.get(_DIGEST_KEY)

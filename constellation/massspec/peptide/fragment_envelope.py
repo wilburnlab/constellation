@@ -66,6 +66,8 @@ __all__ = [
     "isotope_defects",
     "heavy_isotopes",
     "isotope_reach",
+    "isotope_gapped",
+    "isotope_support",
     "lighter_steps",
     "precursor_compositions",
     "substitution_deficits",
@@ -233,6 +235,25 @@ def _bare_mass(pf: Peptidoform) -> bool:
     )  # fmt: skip
 
 
+def _ion_coordinates(peptide, ion_type, position, loss):
+    """Ions' coordinates as int64 arrays, each a whole number (never a bool
+    or a fraction: ``core.validate.integral_array``), one value per ion;
+    ``loss`` None or at least 0. The one check of
+    :func:`fragment_compositions` and :func:`isotope_defects`, whose key was
+    made before it, so a bond position of 1.5 or True was taken as 1
+    (Codex's review of §1.3, L3)."""
+    from constellation.core.validate import integral_array
+
+    peptide = integral_array("peptide", peptide)
+    ion_type = integral_array("ion_type", ion_type)
+    position = integral_array("position", position)
+    if loss is not None:
+        loss = integral_array("loss", loss, lo=0)
+    if not (peptide.shape == ion_type.shape == position.shape) or (loss is not None and loss.shape != peptide.shape):
+        raise ValueError("peptide, ion_type, position and loss are one value per ion")
+    return peptide, ion_type, position, loss
+
+
 def fragment_compositions(
     peptidoforms: Sequence[Peptidoform],
     peptide: np.ndarray,
@@ -281,15 +302,7 @@ def fragment_compositions(
     its fragments without selenium, the third Claude review of §1.3).
     Refused (``ValueError``): a peptidoform the linear fragment ladder
     refuses, and ions given by numbers that are not whole."""
-    from constellation.core.validate import integral_array
-
-    peptide = integral_array("peptide", peptide)
-    ion_type = integral_array("ion_type", ion_type)
-    position = integral_array("position", position)
-    if loss is not None:
-        loss = integral_array("loss", loss, lo=0)
-    if not (peptide.shape == ion_type.shape == position.shape) or (loss is not None and loss.shape != peptide.shape):
-        raise ValueError("peptide, ion_type, position and loss are one value per ion")
+    peptide, ion_type, position, loss = _ion_coordinates(peptide, ion_type, position, loss)
     n = peptide.size
     n_el = len(ELEMENTS)
     reason = np.zeros(n, np.int8)
@@ -333,7 +346,7 @@ def fragment_compositions(
     whole_k = cum[starts[1:]] - cum[starts[:-1]] - (lengths[known] - 1)[:, None] * w
     whole_full = np.zeros((known.size, n_el), np.int64)
     whole_full[:, cols] = whole_k
-    bad_unit = table.deficit()
+    bad_unit = table.deficit(vocab)
     why[known[bad_unit]] = COMPOSITION_UNKNOWN
     shifted = known[~bad_unit]
     why[shifted[reference_offsets(np.maximum(whole_full[~bad_unit], 0)) != 0]] = ISOTOPE_REFERENCE
@@ -425,7 +438,7 @@ class _UnitTable:
             np.cumsum(natural[unit_of][:, cols], axis=0, out=cum[1:])
         return cls(natural, unit_of, starts, cols, cum, water[cols], tuple(units))
 
-    def deficit(self) -> np.ndarray:
+    def deficit(self, vocab: ModVocab = UNIMOD) -> np.ndarray:
         """Per peptide, whether one of its residues holds fewer of an
         element in the chain than its modifications take: a unit is a
         one-residue peptide, a residue and a water, and in the chain an
@@ -433,18 +446,36 @@ class _UnitTable:
         (the N terminus) and the last an OH more (the C terminus). Until
         Codex's re-review of §1.3 the unit was judged with its water, so
         ``AAAG[Label:18O(2)]K`` (an internal glycine holds one oxygen) and
-        ``[Label:2H(4)]`` on it (three hydrogens) were modelled."""
+        ``[Label:2H(4)]`` on it (three hydrogens) were modelled.
+
+        Judged on the unit's whole inventory as well as its natural atoms
+        where a global label covers some: the label's atoms are taken out of
+        the natural counts with what a modification removes, so
+        ``<13C>G[Formula:C-3]K`` (a glycine holds two carbons) was modelled
+        where ``G[Formula:C-3]K`` was not (Codex's review of §1.3, M4). One
+        rule for the precursor (``substitution_deficits``) and the fragments
+        (``fragment_compositions``), both of which read it."""
         n_pep = self.starts.size - 1
         if self.unit_of.size == 0:
             return np.zeros(n_pep, bool)
-        h, o = np.flatnonzero(self.columns == ELEMENTS.index("H"))[0], np.flatnonzero(self.columns == ELEMENTS.index("O"))[0]
-        chain = self.natural[self.unit_of][:, self.columns] - self.water
+        h, o = ELEMENTS.index("H"), ELEMENTS.index("O")
         first, last = self.starts[:-1], self.starts[1:] - 1
-        chain[first, h] += 1
-        chain[last, h] += 1
-        chain[last, o] += 1
-        neg = (chain < 0).any(axis=1).astype(np.int64)
-        return np.add.reduceat(neg, first) > 0
+        inventories = [self.natural]
+        if any(getattr(u, "global_isotopes", ()) for u in self.units):
+            # Unclamped: a negative count is the deficit this looks for. Over
+            # every element it holds: a label's element has no natural atoms,
+            # so it is not among ``columns``.
+            inventories.append(peptide_compositions(list(self.units), vocab=vocab).numpy().astype(np.int64))
+        neg = np.zeros(self.unit_of.size, bool)
+        for counts in inventories:
+            chain = counts[self.unit_of].copy()
+            chain[:, h] -= 2
+            chain[:, o] -= 1
+            chain[first, h] += 1
+            chain[last, h] += 1
+            chain[last, o] += 1
+            neg |= (chain < 0).any(axis=1)
+        return np.add.reduceat(neg.astype(np.int64), first) > 0
 
 
 def substitution_deficits(peptidoforms: Sequence[Peptidoform], *, vocab: ModVocab = UNIMOD) -> np.ndarray:
@@ -460,7 +491,7 @@ def substitution_deficits(peptidoforms: Sequence[Peptidoform], *, vocab: ModVoca
                 if pf.residue_mods or pf.n_term_mods or pf.c_term_mods or pf.fixed_mods]  # fmt: skip
     if modified:
         table = _UnitTable.of([_placed(peptidoforms[i]) for i in modified], vocab)
-        out[np.asarray(modified)] = table.deficit()
+        out[np.asarray(modified)] = table.deficit(vocab)
     return out
 
 
@@ -555,9 +586,9 @@ def isotope_defects(
     placed at m/z + (i·Δ + defect_i) / z. Until Codex's review it was placed
     on the ladder, which put PEPTIDEMK's y2 M+2 31 ppm from where its
     isotopologues are (mostly ³⁴S): no point within 20 ppm."""
-    from constellation.core.validate import integral, integral_array
+    from constellation.core.validate import integral
 
-    peptide = integral_array("peptide", peptide)
+    peptide, ion_type, position, loss = _ion_coordinates(peptide, ion_type, position, loss)
     n = integral("n", n, lo=0)
     m = peptide.size
     out = np.zeros((m, n))
@@ -565,8 +596,7 @@ def isotope_defects(
         return out
     # A peptide labelled on H or O is not modelled (``label_refused``,
     # :func:`fragment_compositions`'s reason, as every caller reads it).
-    key = np.column_stack([peptide, np.asarray(ion_type, np.int64), np.asarray(position, np.int64),
-                           np.zeros(m, np.int64) if loss is None else np.asarray(loss, np.int64)])  # fmt: skip
+    key = np.column_stack([peptide, ion_type, position, np.zeros(m, np.int64) if loss is None else loss])
     ions, ion_of = _distinct_rows(key)
     comp = fragment_compositions(peptidoforms, ions[:, 0], ions[:, 1], ions[:, 2], ions[:, 3], vocab=vocab)
     ok = comp.modelled
@@ -717,6 +747,79 @@ def isotope_reach(compositions: FragmentCompositions) -> tuple[np.ndarray, np.nd
     f = np.where(ok, compositions.fragment_counts @ spans, -1).astype(np.int64)
     c = np.where(ok, compositions.complement_counts @ spans, -1).astype(np.int64)
     return f, c
+
+
+def _natural_offsets() -> list[np.ndarray]:
+    """Per element (``ELEMENTS`` order), the extra neutrons its natural
+    isotopes carry over its lightest (``[0]`` for none or one)."""
+    out = []
+    for symbol in ELEMENT_SYMBOLS:
+        natural = sorted(i.mass_number for i in ELEMENTS[symbol].isotopes if i.abundance > 0)
+        out.append(np.asarray([m - natural[0] for m in natural] if natural else [0], np.int64))
+    return out
+
+
+_OFFSETS = _natural_offsets()
+#: Per element, the widest step between two of its natural isotopes (1 for
+#: C, H, N, O, 2 for S, Cl, Br, Fe; 0 for an element of one).
+_GAPS = np.asarray([int(np.diff(o).max()) if o.size > 1 else 0 for o in _OFFSETS], np.int64)
+
+
+def _gapped(counts: np.ndarray, columns: np.ndarray) -> np.ndarray:
+    """Per row of element ``counts`` (over ``columns``), whether the
+    extra neutrons its atoms can carry might skip a number (True), or
+    certainly run 0, 1, ..., its reach with none missing (False). The
+    elements of steps of one build a run [0, R]; an atom of a gappier
+    element, its steps at most R + 1 wide, extends it to R + its span with
+    none missing; one wider might not (a lone ⁷⁹Br/⁸¹Br: 0 and 2, never 1).
+    Exact for False, conservative for True (:func:`isotope_support`
+    decides those)."""
+    counts = np.asarray(counts, np.int64)
+    gaps = _GAPS[columns]
+    spans = _SPANS[columns]
+    run = counts[:, gaps <= 1] @ spans[gaps <= 1]
+    out = np.zeros(counts.shape[0], bool)
+    for j in np.flatnonzero(gaps > 1)[np.argsort(gaps[gaps > 1], kind="stable")]:
+        has = counts[:, j] > 0
+        out |= has & (run + 1 < gaps[j])
+        run = run + counts[:, j] * spans[j]
+    return out
+
+
+def isotope_gapped(compositions: FragmentCompositions) -> tuple[np.ndarray, np.ndarray]:
+    """Per ion, whether its fragment's and its complement's possible extra
+    neutrons might have a hole below their reach (:func:`isotope_reach`):
+    False for every ion with a few carbons; True for a fragment of a lone
+    bromine, whose M+1 is impossible (Codex's review of §1.3, M3). Not
+    modelled: False (its reach is -1, unknown)."""
+    ok = compositions.modelled
+    f = _gapped(compositions.fragment_counts, compositions.columns) & ok
+    c = _gapped(compositions.complement_counts, compositions.columns) & ok
+    return f, c
+
+
+def isotope_support(counts: np.ndarray, columns: np.ndarray) -> np.ndarray:
+    """The extra neutron counts one composition (element ``counts`` over
+    ``columns``) can carry: a bool array over 0..its reach, True where some
+    choice of its atoms' natural isotopes gives that many. Structural, never
+    a computed probability compared with 0 (``isotope_reach``); for the few
+    compositions :func:`isotope_gapped` flags, whose reach is small."""
+    counts = np.asarray(counts, np.int64)
+    columns = np.asarray(columns, np.int64)
+    support = np.ones(1, bool)
+    for e, n in zip(columns.tolist(), counts.tolist()):
+        if n <= 0 or _SPANS[e] == 0:
+            continue
+        atom = np.zeros(int(_SPANS[e]) + 1, bool)
+        atom[_OFFSETS[e]] = True
+        power, n = atom, int(n)
+        while n:  # by squaring: n atoms in log n convolutions
+            if n & 1:
+                support = np.convolve(support, power) > 0
+            n >>= 1
+            if n:
+                power = np.convolve(power, power) > 0
+    return support
 
 
 def _compute_width(width: np.ndarray) -> np.ndarray:

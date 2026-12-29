@@ -199,5 +199,5 @@ def test_the_ladders_key_names_the_own_isotope_floor_enrichment_and_chemistry(tm
     record = json.loads(r.metadata[E][b"x.massspec.ladder"])
     shadows = record["sweep"]["shadows"]["2"]
     assert shadows["own_floor"] == 1e-6 and shadows["enrichment"] == 0.99 and shadows["measured"] is True
-    assert record["chemistry"]["revision"] == CHEMISTRY_REVISION >= 6  # 7 since the merge of §2 with PR B
+    assert record["chemistry"]["revision"] == CHEMISTRY_REVISION >= 6
     assert isinstance(record["chemistry"]["data"], str) and record["chemistry"]["data"]

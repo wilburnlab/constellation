@@ -75,7 +75,7 @@ converges when its parameters (logits absolutely near 0) and objective
 stop moving.
 
 **Plan.** A (mode, scoring fold) is scored by its own fit if it had
-``min_train_pairs`` training pairs and a chance model; else by the
+``min_train_pairs`` training pairs (and at least one) and a chance model; else by the
 reference mode's of the same fold (an entry of its own, noted); else it is
 skipped. A scoring fold nothing can score is refused. ``meta["plan"]``
 says which, for every (mode, scoring fold).
@@ -722,6 +722,13 @@ def _project(sources, member: pa.Table, runs: _Runs, s: FitSettings, work: Path,
                 continue
             _check_regime(src, t, stamped)
             t = t.drop_columns(regime)
+            # The join keys, before the join: an inner join drops a row whose
+            # key is null, so the check after it never saw one (Codex's
+            # review of PR B after the PR A merge, M2).
+            for k in keys:
+                if t.column(k).null_count:
+                    raise ValueError(f"{src}: an ion row has no {k}: a row is read by its pair's "
+                                     "(acquisition_id, query, scan)")  # fmt: skip
             for k in keys + ["target_id"]:
                 t = t.set_column(t.schema.get_field_index(k), k, pc.cast(t.column(k), pa.int64()))
             m = index.of(pc.unique(t.column(keys[0])).to_numpy())
@@ -787,7 +794,18 @@ def _project(sources, member: pa.Table, runs: _Runs, s: FitSettings, work: Path,
                 raise ValueError("a cell with shadow exposure has no shadow_exposable")
             cols["shadow_exposable"].append(np.full(t.num_rows, -1, np.int64) if ex is None
                                             else ex.to_numpy().astype(np.int64))  # fmt: skip
-            cols["has"].append(~t.column("point_index").is_null().to_numpy(zero_copy_only=False))
+            # A row is a candidate (a point, and its error, intensity and
+            # percentile, finite: checked below) or an empty cell (none of
+            # them: null, or NaN, which measures nothing). Measurements
+            # without a point had been read as a miss (Codex's review of
+            # PR B after the PR A merge, M3).
+            has_ = ~t.column("point_index").is_null().to_numpy(zero_copy_only=False)
+            for k in ("error_raw", "intensity", "percentile"):
+                v = t.column(k).to_numpy(zero_copy_only=False).astype(np.float64)
+                if (~has_ & ~np.isnan(v)).any():
+                    raise ValueError(f"acquisition {acq}: a row has a {k} but no point index: a row is a whole "
+                                     "candidate or an empty cell")  # fmt: skip
+            cols["has"].append(has_)
             cols["point_index"].append(pc.fill_null(t.column("point_index"), -1).to_numpy().astype(np.int64))
             cols["mode"].append(pc.index_in(t.column("mode"), value_set=mode_names).to_numpy().astype(np.int64))
             for k in ("query", "scan", "channel", "_role", "ion_class", "g_bin", "shadow_exposed",
@@ -840,9 +858,16 @@ def _project(sources, member: pa.Table, runs: _Runs, s: FitSettings, work: Path,
         if bad.any():
             raise ValueError(f"acquisition {acq}: a candidate with a non-finite or out-of-range error (|x| > R = {R}), "
                              "intensity or percentile")  # fmt: skip
+        pair_first = np.r_[True, (q[1:] != q[:-1]) | (sc[1:] != sc[:-1])]
+        # One pair is one scan of one query: one mode and one supply bin
+        # across its cells (Codex's review of PR B after the PR A merge, a
+        # boundary note). A pair split across modes had its training pair
+        # counted for the first mode only.
+        for name, v in (("mode", mode), ("supply bin", gb)):
+            if (~pair_first[1:] & (v[1:] != v[:-1])).any():
+                raise ValueError(f"acquisition {acq}: the cells of one (query, scan) pair disagree on its {name}")
         f = mode * 2 + int(runs.fold[r])
         first = ~same_cell
-        pair_first = np.r_[True, (q[1:] != q[:-1]) | (sc[1:] != sc[:-1])]
         tp = pair_first & (role == 0)
         data.n_pairs += np.bincount(f[tp], minlength=n_fit)
         data.n_null_cells += np.bincount(f[first & (role == 1)], minlength=n_fit)
@@ -1347,7 +1372,11 @@ def _chance(sel: _Selection, data: _Data, ref: int | None, s: FitSettings, trace
         kappa[fi] = math.exp(lk)
         own, own_pinned = [], []
         for c in range(N_CLASSES):
-            if counts[fi, c].sum() >= s.min_kappa_cells:
+            # A class's own κ needs cells of its own, whatever
+            # ``min_kappa_cells`` says (Codex's review of PR B after the PR A
+            # merge, M4): with none its equation is 0 = ½, and log κ ran to
+            # its upper bracket.
+            if counts[fi, c].sum() >= max(s.min_kappa_cells, 1):
                 lk_c, res_c, br_c = _kappa_solve(counts[fi, c], hits[fi, c] + 0.5, rate)
                 kappa[fi, c] = math.exp(lk_c)
                 own.append(c)
@@ -1355,6 +1384,11 @@ def _chance(sel: _Selection, data: _Data, ref: int | None, s: FitSettings, trace
                     own_pinned.append(c)
                 trace.solve("chance", names[fi], 0, f"log_kappa[{c}]", lk_c, residual=res_c, bracket=br_c,
                             lower=_LOG_KAPPA[0], upper=_LOG_KAPPA[1])  # fmt: skip
+        if own_pinned:
+            # Out of reach, as the global κ above (F11): a warning, an error
+            # under ``strict`` (M5); ``classes_pinned`` still records them.
+            problems(f"{names[fi]}: the κ of class(es) {own_pinned} is pinned at a bracket end (their hits are out "
+                     "of reach of the clipped chance rate)")  # fmt: skip
         f_null[fi] = _dirichlet_density(sel.null_pct[fi])
         trace.record("chance", names[fi], 0, kappa=kappa[fi], n_null=sel.n_null[fi], hits=sel.hits[fi].sum())
         # What a reader needs to judge this κ (Codex's second re-review of
@@ -1544,8 +1578,13 @@ def _selected_model(sel: _Selection, chance: _Chance, cal: _Calibration, fits: l
         there = np.clip(1 / (1 + np.exp(-(a[:, None] + b[None, :]))), 1e-3, 0.98)
         info[fi]["pi_fixed_point_gap"] = float(np.max(np.abs(here - there)[seen])) if seen.any() else 0.0
         info[fi]["pi_estimator"] = "hierarchy"
+        # The final σ is recorded once, as the bracketed solve
+        # ``_sigma_report`` writes below: recorded here too, its rows shared
+        # their whole identity with the solve's, and the trace's digest
+        # depended on row order (Codex's review of PR B after the PR A
+        # merge, L2).
         trace.record("selected", names[fi], info[fi]["iterations"], objective=float(obj[fi]), a=theta.a[fi],
-                     beta=theta.beta[fi], sigma=theta.sigma[fi], f_real=theta.f_real[fi])  # fmt: skip
+                     beta=theta.beta[fi], f_real=theta.f_real[fi])  # fmt: skip
         reason = "tolerance" if info[fi]["converged"] else f"max_iter ({s.max_iter})"
         trace.end("selected", names[fi], info[fi]["iterations"], converged=info[fi]["converged"], stop_reason=reason)
         info[fi]["objective"] = float(obj[fi])
@@ -1575,7 +1614,14 @@ def _pi_from_counts(r_cg: np.ndarray, n_cg: np.ndarray, n_g: int, k: float, *, p
 def _fit_pi_weighted(r_ion, cls_m, gb_m, cls_t, gb_t, w_t, n_g, k, *, production: bool = False):
     """``fit_pilot._fit_pi`` with each training channel weighted (a (class,
     bin) cell standing for its count of channels); ``production`` as in
-    :func:`_pi_from_counts`."""
+    :func:`_pi_from_counts`, and with it: a class or supply bin with no
+    channels keeps its parent's value (the coarse class's, or 0) rather than
+    whatever its empty equation's bisection ran to (with ``k = 0`` an empty
+    class's equation is 0 = 0, which ran to −12: Codex's review of PR B after
+    the PR A merge, M4); and the solves left at a bracket end are counted per
+    solve kept, before the supply effects are centred (L1: the count had
+    been taken from the centred coarse intercepts alone, and missed a
+    supply bin's)."""
 
     def sig(x):
         return 1 / (1 + np.exp(-x))
@@ -1586,18 +1632,14 @@ def _fit_pi_weighted(r_ion, cls_m, gb_m, cls_t, gb_t, w_t, n_g, k, *, production
     def p1(c):
         return c % 120
 
-    pinned = 0
-
     def bisect(target, got_of, n):
-        nonlocal pinned
         lo, hi = np.full(n, -12.0), np.full(n, 12.0)
         for _ in range(50):
             mid = (lo + hi) / 2
             up = got_of(mid) < target
             lo, hi = np.where(up, mid, lo), np.where(up, hi, mid)
         x = (lo + hi) / 2
-        pinned += int(np.sum(np.minimum(x + 12.0, 12.0 - x) <= (hi - lo)))
-        return x
+        return x, np.minimum(x + 12.0, 12.0 - x) <= (hi - lo)
 
     def fit_a(r_c, ch_c, ch_g, b, nC, prior_a=None, kk=0.0):
         tgt = r_c + (kk * sig(prior_a) if prior_a is not None else 0.0)
@@ -1608,25 +1650,38 @@ def _fit_pi_weighted(r_ion, cls_m, gb_m, cls_t, gb_t, w_t, n_g, k, *, production
     expo_g = np.bincount(gb_t, w_t, n_g)
     b = np.zeros(n_g)
     a2 = np.zeros(24)
+    a2_pin, b_pin = np.zeros(24, bool), np.zeros(n_g, bool)
     for _ in range(4):
-        a2 = fit_a(np.bincount(p2(cls_m), r_ion, 24) + 0.5, p2(cls_t), gb_t, b, 24)
+        a2, a2_pin = fit_a(np.bincount(p2(cls_m), r_ion, 24) + 0.5, p2(cls_t), gb_t, b, 24)
         tgt = np.bincount(gb_m, r_ion, n_g) + 0.5
-        b = bisect(tgt, lambda mid: np.bincount(gb_t, w_t * sig(a2[p2(cls_t)] + mid[gb_t]), n_g), n_g)
+        b, b_pin = bisect(tgt, lambda mid: np.bincount(gb_t, w_t * sig(a2[p2(cls_t)] + mid[gb_t]), n_g), n_g)
+    pinned = 0
     if production:
         seen_g, seen_2 = expo_g > 0, expo2 > 0
+        # The solves kept, judged where they were solved (before centring).
+        pinned += int(np.sum(b_pin & seen_g)) + int(np.sum(a2_pin & seen_2))
         if seen_g.any():
             c = float(np.sum(expo_g[seen_g] * b[seen_g]) / expo_g[seen_g].sum())
             b = np.where(seen_g, b - c, 0.0)
             a2 = a2 + c
         if (~seen_2).any() and w_t.size:
             # Unsupported coarse classes: the pooled intercept.
-            pool = bisect(np.array([r_ion.sum() + 0.5]),
-                          lambda mid: np.array([np.sum(w_t * sig(mid[0] + b[gb_t]))]), 1)[0]  # fmt: skip
-            a2 = np.where(seen_2, a2, pool)
-        # The unsupported solves above are replaced: count only what is kept.
-        pinned = int(np.sum(np.minimum(a2 + 12.0, 12.0 - a2) <= 1e-9))
-    a1 = fit_a(np.bincount(p1(cls_m), r_ion, 120), p1(cls_t), gb_t, b, 120, a2[p2(np.arange(120))], k)
-    a0 = fit_a(np.bincount(cls_m, r_ion, N_CLASSES), cls_t, gb_t, b, N_CLASSES, a1[p1(np.arange(N_CLASSES))], k)
+            pool, pool_pin = bisect(np.array([r_ion.sum() + 0.5]),
+                                    lambda mid: np.array([np.sum(w_t * sig(mid[0] + b[gb_t]))]), 1)  # fmt: skip
+            pinned += int(pool_pin[0])
+            a2 = np.where(seen_2, a2, pool[0])
+    prior1 = a2[p2(np.arange(120))]
+    a1, a1_pin = fit_a(np.bincount(p1(cls_m), r_ion, 120), p1(cls_t), gb_t, b, 120, prior1, k)
+    if production:
+        seen_1 = np.bincount(p1(cls_t), w_t, 120) > 0
+        a1 = np.where(seen_1, a1, prior1)
+        pinned += int(np.sum(a1_pin & seen_1))
+    prior0 = a1[p1(np.arange(N_CLASSES))]
+    a0, a0_pin = fit_a(np.bincount(cls_m, r_ion, N_CLASSES), cls_t, gb_t, b, N_CLASSES, prior0, k)
+    if production:
+        seen_0 = np.bincount(cls_t, w_t, N_CLASSES) > 0
+        a0 = np.where(seen_0, a0, prior0)
+        pinned += int(np.sum(a0_pin & seen_0))
     return a0, b, pinned
 
 
@@ -1716,8 +1771,22 @@ def _held_out_run(w, hc: _HeldOutCalibration, s: FitSettings, trace: FitTrace, g
     return mu, float(wj.sum()), converged
 
 
+def _requested(member: pa.Table, runs: _Runs) -> np.ndarray:
+    """Per run (canonical index), whether the membership names training
+    pairs of it: a run asked to have an offset, unlike a run the runs table
+    lists only as a registry entry."""
+    train = member.filter(pc.equal(member.column("_role"), 0))
+    return np.isin(runs.acq, pc.unique(train.column("acquisition_id")).to_numpy())
+
+
 def _held_out(data: _Data, runs: _Runs, hc: _HeldOutCalibration, s: FitSettings, trace: FitTrace,
-              problems: _Problems, only=None):  # fmt: skip
+              problems: _Problems, only=None, requested: np.ndarray | None = None):  # fmt: skip
+    """Each run's held-out offset. A run with training pairs (``requested``)
+    whose rows gave no training cell is weak, with weight 0 (§3.2: a run
+    without the anchors for an offset is scored at μ_run = 0; Codex's review
+    of PR B after the PR A merge, H2): it had been left out, so a refit kept
+    the offset its rows no longer support. A run of no rows and no training
+    pairs is absent, as before."""
     R, W = float(s.raw_ppm), float(s.window_ppm)
     n_run = runs.acq.size
     mu, weight = np.zeros(n_run), np.zeros(n_run)
@@ -1728,7 +1797,10 @@ def _held_out(data: _Data, runs: _Runs, hc: _HeldOutCalibration, s: FitSettings,
         if not conv:
             problems(f"the held-out offset of {runs.source[r]} did not converge in {s.max_iter} iterations")
     seen = np.array([data.parts[r] is not None and (only is None or r in only) for r in range(n_run)], bool)
-    weak = seen & (weight < s.min_anchors)  # a run with no rows is absent, not weak
+    asked = np.zeros(n_run, bool) if requested is None else np.asarray(requested, bool)
+    # Rows but too few anchors, or training pairs and no rows: weak. A run
+    # with neither is absent, not weak.
+    weak = (seen & (weight < s.min_anchors)) | (asked & ~seen)
     edge = seen & ~weak & (np.abs(mu) >= (R - W) - 1e-6)
     if edge.any():
         raise ValueError(f"run {runs.source[int(np.flatnonzero(edge)[0])]}'s offset reached R − W ({R - W} ppm): "
@@ -1808,7 +1880,11 @@ def fit_ladder(ions, pairs: pa.Table, runs: pa.Table, *, settings: FitSettings |
         chance = _chance(sel, data, ref, s, trace, names, problems)
 
         # The plan: which fit scores each (mode, scoring fold).
-        train_ok = data.n_pairs >= s.min_train_pairs
+        # A fit needs training pairs of its own, whatever ``min_train_pairs``
+        # says (Codex's review of PR B after the PR A merge, H1): with none,
+        # its π hierarchy solved against empty counts and gave its upper
+        # bracket (π = 0.98) as fitted, from null cells alone.
+        train_ok = (data.n_pairs >= s.min_train_pairs) & (data.n_pairs > 0)
         usable = train_ok & (chance.source >= 0)
         use = np.full(n_fit, -1)
         skipped: list[tuple[str, int, str]] = []
@@ -1826,13 +1902,13 @@ def fit_ladder(ions, pairs: pa.Table, runs: pa.Table, *, settings: FitSettings |
                 notes.append(f"{modes[m]} fold {1 - t}: {why}")
                 plan[f"{modes[m]}|{1 - t}"] = {"status": "reference", "fitted_as": modes[ref], "reason": why}
             else:
-                why = (f"{int(data.n_pairs[fi])} training pairs (< {s.min_train_pairs})" if not train_ok[fi]
+                why = (f"{int(data.n_pairs[fi])} training pairs (< {max(s.min_train_pairs, 1)})" if not train_ok[fi]
                        else chance.notes.get(fi, "no chance model"))  # fmt: skip
                 skipped.append((modes[m], 1 - t, why))
                 plan[f"{modes[m]}|{1 - t}"] = {"status": "skipped", "fitted_as": None, "reason": why}
         for t in (0, 1):
             if not (use[t::2] >= 0).any():
-                raise ValueError(f"nothing can score fold {1 - t}: no mode had {s.min_train_pairs} training pairs "
+                raise ValueError(f"nothing can score fold {1 - t}: no mode had {max(s.min_train_pairs, 1)} training pairs "
                                  f"and a chance model among the runs of fold {t}")  # fmt: skip
         fits = [fi for fi in range(n_fit) if use[fi] == fi]
         theta, info = _selected_model(sel, chance, cal, fits, n_g, s, trace, names, problems)
@@ -1841,7 +1917,7 @@ def fit_ladder(ions, pairs: pa.Table, runs: pa.Table, *, settings: FitSettings |
         hc = _HeldOutCalibration.of({fi: (cal.lam[u], cal.sigma[u], cal.f_real[u], cal.f_null[u])
                                      for fi in np.flatnonzero(data.train_fits.any(0)).tolist()
                                      if (u := int(use[fi ^ 1])) >= 0}, n_fit)  # fmt: skip
-        mu_held, w_held, weak = _held_out(data, rs, hc, s, trace, problems)
+        mu_held, w_held, weak = _held_out(data, rs, hc, s, trace, problems, requested=_requested(member, rs))
 
         params: dict[tuple[str, int], LadderParameters] = {}
         for fi in range(n_fit):
@@ -2024,11 +2100,14 @@ def fit_offsets(ions, pairs: pa.Table, runs: pa.Table, parameters: ParameterSet,
             raise ValueError(f"the parameters were calibrated on ±{sorted(raw)} ppm, not ±{s.raw_ppm}: give the same R")
         hc = _HeldOutCalibration.of(entries, n_fit)
         trace = FitTrace("ladder-offsets")
-        mu, weight, weak = _held_out(data, rs, hc, s, trace, problems)
+        requested = _requested(member, rs)
+        mu, weight, weak = _held_out(data, rs, hc, s, trace, problems, requested=requested)
     finally:
         shutil.rmtree(work, ignore_errors=True)
     offsets = {k: dict(v) for k, v in parameters.run_offsets.items()}
-    seen = [r for r in range(rs.acq.size) if data.parts[r] is not None]
+    # Every run solved, and every run asked for whose rows gave nothing: its
+    # earlier offset is cleared, never kept (H2).
+    seen = [r for r in range(rs.acq.size) if data.parts[r] is not None or requested[r]]
     for r in seen:
         offsets.get(rs.source[r], {}).pop(rs.analyzer[r], None)
         if not weak[r]:
@@ -2069,7 +2148,18 @@ def fit_offsets(ions, pairs: pa.Table, runs: pa.Table, parameters: ParameterSet,
     _warn_experimental([p for p in merged if p not in experimental])
     if merged:
         meta["experimental"] = merged
-    out = dataclasses.replace(parameters, run_offsets=offsets, meta=meta)
+    # Offsets solved on rows that record no feature version (D59) give a
+    # set that records none, as fit_ladder's would (Codex's review of PR B
+    # after the PR A merge, M1): the version they were solved on is known
+    # only by assumption, and a scorer refuses the set (check_feature_set).
+    feature_version = parameters.feature_version
+    if versionless and feature_version is not None:
+        problems.note(f"{versionless} ion row file(s) record no feature version: the offsets were solved on rows of "
+                      "an unknown version, so the set now records none and does not score (fit offsets again on "
+                      "rows that record it)")  # fmt: skip
+        meta["offsets_added"][-1]["warnings"] = list(problems.messages)
+        feature_version = None
+    out = dataclasses.replace(parameters, run_offsets=offsets, meta=meta, feature_version=feature_version)
     return out, tuple(rs.source[r] for r in seen if weak[r])
 
 
@@ -2090,8 +2180,19 @@ def ladder_p0(evidence: pa.Table, null: np.ndarray | pa.Array | None = None, *, 
     for col in ("n_tight", "n_in_range"):
         if evidence.column(col).null_count:
             raise ValueError(f"{col} has nulls: p0 is read from whole counts")
+    for col in ("n_tight", "n_in_range"):
+        if not pa.types.is_integer(evidence.column(col).type):
+            raise ValueError(f"{col} is {evidence.column(col).type}: p0 is read from whole counts")
     n_tight = evidence.column("n_tight").to_numpy().astype(np.float64)
     n_in = evidence.column("n_in_range").to_numpy().astype(np.float64)
+    # Each row's counts, not only their sums (Codex's review of PR B after
+    # the PR A merge, L4): rows of n_tight 150 and −50 of 100 each summed to
+    # a plausible 0.5.
+    bad = (n_tight < 0) | (n_tight > n_in)
+    if bad.any():
+        i = int(np.flatnonzero(bad)[0])
+        raise ValueError(f"evidence row {i}: n_tight {int(n_tight[i])} of n_in_range {int(n_in[i])}; each row needs "
+                         "0 ≤ n_tight ≤ n_in_range")  # fmt: skip
 
     def rate(m):
         if n_in[m].sum() >= min_channels:

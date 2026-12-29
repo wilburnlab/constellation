@@ -1519,7 +1519,33 @@ def sweep(
     if stamp:
         for name in result.schemas:
             result.metadata[name] = {**result.metadata.get(name, {}), **stamp}
+            _merge_experimental(result, name)
     return result
+
+
+def experimental_union(*raws: bytes | None) -> bytes | None:
+    """The experimental paths several marks name (``EXPERIMENTAL_KEY``
+    values, JSON lists), each once, in the order first named; None for none."""
+    paths: list[str] = []
+    for raw in raws:
+        for path in [] if raw is None else json.loads(raw):
+            if path not in paths:
+                paths.append(path)
+    return json.dumps(paths).encode() if paths else None
+
+
+def _merge_experimental(result: SweepResult, name: str) -> None:
+    """The output ``name``'s experimental mark, as the result's metadata
+    carries it to ``table`` and ``write``: the reducer's own (its output
+    schema's, which may name paths beyond the sweep's, D63) and the sweep's,
+    in that order (Codex's third review of PR A, M4: the sweep's stamp
+    replaced the reducer's, so its part files named three paths and its
+    table two)."""
+    own = (result.schemas[name].metadata or {}).get(EXPERIMENTAL_KEY)
+    stamped = result.metadata.get(name, {}).get(EXPERIMENTAL_KEY)
+    merged = experimental_union(own, stamped)
+    if merged is not None:
+        result.metadata[name] = {**result.metadata.get(name, {}), EXPERIMENTAL_KEY: merged}
 
 
 def _window(source, scan_range, rt_range) -> tuple[int, int] | None:

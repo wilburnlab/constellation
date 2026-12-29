@@ -1407,7 +1407,10 @@ production on 1,360 MS1 and 6,432 MS2 channels, and the vendored oracle had not 
       registered under a packaged id after the table was swapped, which counts as packaged and is
       neither digested nor sent to workers (G3); the sweep's own frozen fragment-abundance
       description refilled by `__init__` (G7). A custom loss's changed triggers, once listed here,
-      are judged since decision 88.
+      are judged since decision 88. Also not guarded (Codex's review of §1.3, H1; decision 122): a
+      target's Arrow string data rewritten in place after compile, through a caller's `bytearray`
+      behind the buffer (`WWWWWWWK` made `GGGGGGGK` under a verified plan, its conditional shares
+      reaching 2.03). An Arrow buffer is immutable by contract; rewriting one is a bypass.
   60. **A labile label is a label (M-2).** The prefilter and the candidate scan read braces too:
       `{Label:13C(6)15N(2)}PEPTIDEK`, `{TMT6plex}PEPTIDEK` and `{Dimethyl:2H(4)}PEPTIDEK` took the
       label envelopes at MS1 with no warning and no mark, and now warn once and are marked.
@@ -1876,6 +1879,54 @@ bypasses of Python's guards (listed as not guarded in decision 59 instead).
       shadow tables of a fanned-out sweep under both isolations, scan-major and precursor-major, one
       worker and two, 8 tables; and `ShadowSettings().describe()`: all byte-identical.
       `CHEMISTRY_REVISION` unchanged (the own bits are computed when asked, never stored).
+  122. **Codex's review of §1.3 (2026-12-28, at 5a2cfb7;
+      `/var/tmp/ladder-review/codex/f13-review.md`).** 3 High, 5 Medium, 3 Low and two further
+      observations, all reproduced. Each fix has a test in
+      `tests/test_massspec_fragment_envelope_codex_review.py`.
+      - **H1, not fixed:** listed under decision 59.
+      - **H2:** `Modification.mass_override` is kept as a Python float. A NumPy 0-d array was
+        kept as given, so changing it changed the registration and its stamp together, and the
+        plan stayed verified at the old mass. Text is refused.
+      - **H3:** a compile refuses a channel at a non-positive or non-finite m/z, naming the target
+        and the ion, before the plan is verified. `G[Formula:C-5]K`'s b1 was at m/z −1.97: it
+        swept with one worker and was refused by two. The constructor holds a positive m/z too,
+        as a read does.
+      - **M1:** a plan's fragment channels name each ion (series, position, charge, loss, isotope)
+        once, in every revision; a duplicated loss block had stood in for a missing one in
+        decision 88's count. `ChannelSettings` refuses a loss named twice. A test removes the
+        second loss's block (the "first loss only" mutant passed every decision-88 test).
+      - **M2:** `load_xic` refuses a trace of another schema version, or of none
+        (`OutdatedXicError`), as a bundle of another format is refused. A trace without metadata
+        had been stamped with the current version and read.
+      - **M3:** the evidence gate holds an ion whose fragment or complement might skip an isotope
+        to the extra neutrons it can carry (`fragment_envelope.isotope_support`), not the run up to
+        its reach. A lone bromine's M+1 passed; so did y1 M+1 beside it in a window sending M+2
+        alone. A cheap test (`isotope_gapped`: steps of one build a run, a gappier atom extends it
+        when its steps fit) flags no ion with a few carbons, so peptides keep the run; only flagged
+        ions are composed again. Cost: the gate over 20 windows of 5,000 random tryptic peptides
+        (781k fragment channels, three isotopes each, caches cold) went from 0.165 to 0.185 s
+        (best of four; `/var/tmp/f13-codexfix/bench_gate.py`), for the reach cache's third column
+        and its second read.
+      - **M4:** a residue under a global label is judged on its whole inventory as well as its
+        natural atoms (`_UnitTable.deficit`, read by precursor and fragments alike).
+        `<13C>G[Formula:C-3]K` was modelled where `G[Formula:C-3]K` was not.
+      - **M5:** `QueryPlan.from_tables` casts the query table safely (`_cast_queries`), and checks
+        `query` 0, 1, ... and `source_query` present and not negative. The constructor holds
+        `query_ids` to int32. `assigned_scan` 1.8 had become scan 1, and `source_query` 2³² was
+        written as 0.
+      - **L1:** a shadow spacing equal to the isotopes' owns every position; the division had given
+        inf and an invalid integer.
+      - **L2:** heavy atoms a modification removes are counted per element.
+      - **L3:** `isotope_defects` checks its ions through `fragment_compositions`' helper before
+        making its key.
+      - **Further observations:**
+        - `ChannelSettings` refuses MS1 charges, isotope offsets and isotope counts that int8
+          cannot store (charge 128 was stored as −128, offset 256 as 0).
+        - `isotope_bounds` gathers before widening, so it no longer costs the whole plan
+          (1.6 MB at 50,000 queries for one channel).
+      - **Versions:** `CHEMISTRY_REVISION` 6 → 7. M4 changes what a plan stores for such a peptide
+        (envelopes and MS1 abundances), and H3 changes what compiles. The XIC trace version is
+        unchanged: nothing a trace holds changed.
 
 **Confirmed by the PI, 2026-12-28 (§1.3).** Decision 89 stands: a fragment's own H₂O / NH₃ losses
 are an option, off by default. Decisions 63 and 68 (a heavier isotope's lighter forms, ⁸²Se and ⁵⁷Fe;
@@ -5041,6 +5092,83 @@ that fails on 9ba7866 (37 of its 39; the other 2 pin fields the old check alread
   - **Fails before:** 12 of the 20 tests in `test_massspec_search_ladder_marks_layout.py` fail on
     651705b; the other 8 are refusals the old check already made. The layout test fails with the
     sweep's paths ignored (a mutant).
+- **D64. Codex's third review of PR A (2026-12-28, at f50a865): 3 High, 5 Medium, 3 Low, all fixed.**
+  Each has a test in `test_massspec_search_ladder_codex_third.py`.
+  - **H1, a purity at a channel's own MS1 tolerance.** A channel's own tolerance takes precedence
+    over the sweep's (`sweep.engine`). Isotope channels at 30 ppm under a 10 ppm sweep gave purity
+    0.5 for 0 under the parameters' key. `check_sweep` now refuses isotope channels with their own
+    tolerance for a purity g. This matches the rule `check_raw_tolerance` already applies to
+    fragment channels, and covers both reducers and `ladder_cells`.
+  - **H2, parameter identities across inputs.** `ladder_precursor_scores` now decides per input
+    whether it names its parameters. Before, one input without the column, even an empty one,
+    dropped the column from every input, so two parameter sets were reduced under one `engine=`.
+    - Each file of a dataset is checked by its physical schema, since a dataset's schema is one
+      file's. Files that disagree are refused.
+    - Under a caller's engine, rows that name their parameters and rows that name none are refused
+      together. Empty inputs carry no weight.
+  - **H3, a parameter array's layout.** NumPy lets a read-only array's strides be reassigned. A
+    stride of 0 made every class read the first logit and moved E, while the key stayed.
+    - `model.check_frozen` now checks every parameter array, `lam` included, when the parameters are
+      checked, so before every batch (D40). It checks dtype float64, exact shape, packed strides,
+      read-only, and memory that is an immutable `bytes`.
+    - The bin edges are frozen arrays and are checked by value and layout (`check_edges`).
+    - A pickled copy of a reducer with altered parameters reads the altered values and is refused by
+      its key (D36).
+  - **M1, the whole ladder per query.** `check_population` now checks each query's channels against
+    the ladder `for_ladder()` defines (`_check_inventory`): every b and y ion at every bond and every
+    fragment charge 1..min(2, max(1, z − 1)), once each, 2(L − 1)·n_z ions.
+    - A plan compiled with `acquired_ranges` had dropped ions under the ladder's settings: 9 of 18
+      ions scored under one key. Whether a scan acquired an ion is decided per scan, never at compile.
+    - The check also refuses a duplicated ion in place of a missing one. A count alone would not.
+  - **M2, a co-isolation share bound to its batch.** `CoIsolation.binding` is a digest of the batch's
+    run, its MS1 tolerance, rule and channel-tolerance unit, its isolation, and its pairs by global
+    query and scan (`windows.co_isolation_binding`). `ladder_cells` refuses a share bound to another
+    batch. A share from a 30 ppm sweep had scored a 10 ppm batch whose local query and row numbers it
+    shared.
+  - **M3, populations and regimes in their own types.**
+    - Targets' `is_decoy` must be boolean before compilation. A NaN had been cast to True, and 2 and 1
+      to True, True.
+    - The roll-up requires a boolean `is_decoy` and integer acquisition, charge, pass, fold, feature
+      version and scan before grouping. A fold of 0.5 had been taken as held-out, and a feature
+      version of 1.5 had named an engine "v1.5".
+    - The roll-up then refuses two output rows with one `PRECURSOR_SCORE_KEY`.
+  - **M4, a reducer's own experimental paths.** A reducer's paths beyond the sweep's (D63) were
+    overwritten by the sweep's stamp in `table()` and `write()`. The sweep's final stamp now keeps the
+    union: the reducer's own paths, then the sweep's (`engine._merge_experimental`, in both layouts).
+    The new test also kills the "discard the extras" mutant, through the evidence rows' own mark.
+  - **M5, the frozen replay's inputs.**
+    - The replay now uses the scoring context's feature-version check (`evidence.check_feature_version`).
+      The pilot's set records no version and is still taken.
+    - Folds are checked in their own Arrow type before narrowing. A uint64 2⁶⁴ − 1 had wrapped to −1,
+      pooled.
+    - `shift_hits` must be whole numbers, refused before truncation. 0.75 added to every count had
+      left E unchanged.
+  - **L1, `ion_llr`'s inputs.**
+    - It refuses inputs that are not one-dimensional or not of one length, `matched` that is not
+      boolean, and a class or supply bin out of range.
+    - For a matched ion it refuses a non-finite error, intensity or percentile, and a percentile
+      outside [0, 1].
+    - An unmatched ion's observations are not read and may be missing.
+  - **L2, scalars as written.** `LadderParameters.from_dict` and `ParameterSet.from_table` pass
+    `window_ppm`, `mu` and run offsets to their checks (D43) without `float()` first. `True`, `"20"`
+    and `false` had been read under the written key.
+  - **L3, a very broad width.** Production's truncated Gaussian is now taken as exp(−z²/2)/(√π·W·r(x)),
+    with r(x) = erf(x)/x by its series, where x = W/(√2σ) < 10⁻⁴. It tends to the uniform 1/(2W).
+    - At σ = 1e308 the direct form had underflowed and scored a match as a miss.
+    - Every ordinary width keeps the direct form bit for bit, so no stored value changes and no
+      version is bumped.
+  - **Versions:** none. Ordinary inputs give the same rows and E as before: the frozen pilot replays to
+    2.8 × 10⁻¹⁴, and the layout and worker tests are unchanged. Everything changed refuses inputs
+    that had been read wrongly.
+  - **Not fixed, deferred:** Codex's stage-key observation. With a null run identity (D47: no fitted
+    offset, no window totals), the ladder's stage key does not change when the bundle's contents do.
+    It is left to the stage-key chaining that will carry the upstream content identity.
+  - **Fails before:** 36 of the 38 tests fail on f50a865. The other 2 hold behaviour that is meant to
+    stay (an unmatched ion's missing observations; the whole ladder at charges 1, 2, 3 and 6).
+    - 33 fail because nothing was refused, or on an assertion.
+    - 2 fail with an IndexError instead of a refusal (a class of 360, a supply bin of 6).
+    - 1 fails because `_check_inventory` is new. On f50a865 the plan's own evidence-key check already
+      refuses an edited duplicate.
 
 ### 3.8 Design for the fit, PR B (2026-12-25)
 
@@ -5656,6 +5784,66 @@ test in `tests/test_massspec_search_ladder_fit_merge_prA_review.py` that fails o
 Low, not changed: nothing. Versions: `LADDER_PARAMETER_TABLE` 3 → 4, `LADDER_ION_TABLE` 4 → 5; the
 feature set stays version 5 (E is unchanged).
 
+### PR B after the PR A merge: Codex's review (2026-12-28)
+
+At `e9a9e00` Codex (medium) found 3 High, 7 Medium and 4 Low, each reproduced by a probe
+(`/var/tmp/ladder-review/codex/prB-review.md`); its independent recomputation of the posterior, π's
+hierarchy, κ's moments and f_R agreed to 1e-7 and recovered planted offsets, and the frozen pilot's
+parity held. Each fix has a test in `tests/test_massspec_search_ladder_fit_codex_review.py`; all 23
+fail on `e9a9e00`.
+
+- **F31. What a fit, its offsets and its traces will take** (session lead's decisions where Codex
+  offered a choice).
+  - **H1.** A fit needs training pairs of its own whatever `min_train_pairs` says: with 0 a mode of
+    null rows alone was fitted, π its hierarchy's upper bracket (0.98). Such a mode now borrows the
+    reference mode's parameters of the same fold, as any mode short of pairs does (F22), or is skipped.
+  - **H2.** A run is *requested* when the membership names training pairs of it. A requested run
+    whose rows gave no training cell is weak, of held-out weight 0, with no offset, in `fit_offsets`
+    (its earlier offset is cleared, not kept) and in `fit_ladder` (it had been recorded with zero
+    anchors and `weak=False`). Chosen over refusing the recalibration: §3.2 scores a run without
+    anchors at μ_run = 0, which is what weak says. A run the runs table lists with no pairs and no
+    rows is absent, as before.
+  - **H3.** `ladder_ion_rows` writes into a new or empty directory and refuses any other
+    (`FileExistsError`), the convention of a bundle's output (`bundle._check_replaceable`), checked
+    before the sweep: the surplus parts of an earlier extraction had been read by a fit as its rows.
+  - **M1.** `fit_offsets` on rows without a `feature_version` column gives a set that records none (a
+    warning; `check_feature_set` refuses it where it scores), as `fit_ladder` does (D59); it had kept
+    the set's version.
+  - **M2.** The join keys (acquisition, query, scan) are checked for nulls before the membership
+    join, which had dropped such rows unseen.
+  - **M3.** A row with a measured error, intensity or percentile and no point index is refused
+    (null or NaN measures nothing; a row with a point was already required to be finite).
+  - **M4.** A class's own κ needs cells of its own whatever `min_kappa_cells` says (0 solved every
+    class, a class of none running to κ ≈ 403); a class or supply bin of π's hierarchy with no channels
+    keeps its parent's value exactly in production (with `prior_k=0` it ran to −12). With shrinkage the
+    parent's value was already the solve's to within its bisection: on the synthetic fit the 72 empty
+    classes of 360 move by at most 8.4e-15, and every other parameter and offset is bit-identical.
+  - **M5.** A class κ at a bracket end is a problem (an error under `strict`, else a warning), as the
+    global κ was (F11); `classes_pinned` still lists them.
+  - **M6** (a direct reducer's metadata drops the fitted parameters' experimental paths) is left to the
+    merge of PR A's fix of the same defect (its M4), which makes the union at the sweep boundary. After
+    that merge, `tests/test_massspec_search_ladder_fit_marks.py` holds it: fitted parameters with a path
+    of their own, a labelled plan, both layouts; `table()` and the files `_write_parts` publishes name
+    the union (2 of 2 fail on 856c253). The sweep's internal spill parts keep the reducer's own mark;
+    nothing reads them but the sweep.
+  - **M7.** `fit_pilot_mode` checks its masks as `fit_pilot` does (boolean, one per ion row or pair)
+    and both refuse overlapping training and control pairs and `n_iter < 1`.
+  - **L1.** `pi_pinned` counts each solve kept, judged where it was solved (before centring): supply
+    bins, the coarse and pooled intercepts, and the supported 120- and 360-class intercepts. A
+    per-bisection trace record of the production hierarchy is not added (`_fit_pi_weighted` has no
+    trace; the pilot's has one).
+  - **L2.** `trace_key` refuses a trace with two rows of one identity, and the selected model's final
+    σ is recorded once, as its bracketed solve (it was a parameter row too, and the digest depended
+    on row order).
+  - **L3.** The pilot's EM trace records each iteration's objective with the parameters it was
+    evaluated at (before the update), and the returned parameters with their own objective at
+    iteration `n_iter`; the prototype's 60 updates and returned parameters are unchanged.
+  - **L4.** `ladder_p0` takes integer counts with 0 ≤ `n_tight` ≤ `n_in_range` row by row.
+  - **Pair consistency** (Codex's boundary note). The cells of one (query, scan) agree on mode and
+    supply bin; a pair split across modes had counted as a training pair of the first only.
+  - **Versions:** none. The trace digests in `meta["trace"]` of new fits differ (L2, L3), so a refit
+    gives a new parameter key; tables already written are read as before.
+
 ### 3.10 Competition, PR C, as built (2026-12-25, for the PI's review)
 
 `search.ladder.compete` implements §3.5, on §2's family keys (`library.families.peptide_families`,
@@ -6015,6 +6203,12 @@ joined to targets by `peptide_id`).
     `d69bcb7` the 114 and I/L-twin tests fail (one family). With decision 113's route rows mutated out
     of `d69bcb7`, the P1-only test fails too. The P1 + P2 copy of the 113 test still passes there (the
     twin's rescue the review found), so it pins the merged code only.
+  - C34. **`CHEMISTRY_REVISION` 8** (the merge of Codex's fix rounds of §1.3, PR A and PR B,
+    2026-12-28). §1.3 alone went 6 → 7 for its Codex round (decision 122: a labelled residue judged on
+    its whole inventory; a compile at a non-positive m/z refused), and this branch had gone 6 → 7 when
+    §2's chemistry first met §1.3's. Each 7 covers a change the other does not, so the merged tree is
+    8, and plans of either 7 are compiled again. The tests that pinned 6 or 7 exactly now take any
+    revision from theirs on.
 - **Not done.**
   - Rank-1 agreement with the prototype's `percand` on a real run needs protostar's output; the PI
     runs it.

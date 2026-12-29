@@ -696,6 +696,12 @@ def _check_targets(targets: pa.Table) -> None:
         if name not in targets.column_names or targets.column(name).null_count:
             raise ValueError(f"every ladder target needs {name!r}: a b/y ladder is a sequence's at a charge, a "
                              f"row names its target, and a score belongs to targets or to decoys")  # fmt: skip
+    # A population is a boolean, read as given (Codex's third review of PR A,
+    # M3: a NaN float was cast to True and scored as a decoy, and 2 and 1 to
+    # True, True).
+    if not pa.types.is_boolean(targets.schema.field("is_decoy").type):
+        raise ValueError(f"a ladder target's is_decoy is a boolean, not {targets.schema.field('is_decoy').type}: "
+                         "a score belongs to targets or to decoys, nothing else")  # fmt: skip
     if pc.any(pc.less(targets.column("precursor_charge"), 1)).as_py():
         raise ValueError("every ladder target needs a positive precursor charge")
     if pc.any(pc.equal(pc.utf8_length(targets.column("modified_sequence")), 0)).as_py():
@@ -1054,8 +1060,8 @@ def ladder_ion_rows(
 ) -> Path:
     """The ion rows a fit reads (``fit.fit_ladder``): sweep ``bundle`` for
     ``targets`` with :class:`LadderIonReducer` (every candidate within
-    ``raw_ppm``, MS2 shadows on every eligible cell) and write them into the
-    directory ``out``, part by part, each part stamped as
+    ``raw_ppm``, MS2 shadows on every eligible cell) and write them into
+    ``out``, a new or empty directory (another is refused), part by part, each part stamped as
     :func:`score_ladder` stamps its outputs: the run, its analyzer, the
     acquisition, a digest of the compiled targets, the channels and the
     sweep's settings, under a ``core.stages`` key (Codex's re-review of
@@ -1068,6 +1074,14 @@ def ladder_ion_rows(
     from constellation.massspec.sweep.windows import window_totals, with_ms1_brackets
 
     _check_targets(targets)
+    # A new directory, or an empty one, as a bundle's (``bundle.
+    # _check_replaceable``): parts of an earlier extraction left beside this
+    # one's were read as its rows by a fit, which reads every Parquet file
+    # below a directory (Codex's review of PR B after the PR A merge, H3).
+    out = Path(out)
+    if out.exists() and (not out.is_dir() or any(out.iterdir())):
+        raise FileExistsError(f"{out} is there and not empty: ion rows are written into a new or empty directory "
+                              "(a fit reads every Parquet file below it); choose another, or remove it yourself")  # fmt: skip
     raw_ppm = float(raw_ppm)
     ctx = LadderContext(parameters=None, configuration="production", window=float(window_ppm), supply=supply)
     if not (np.isfinite(raw_ppm) and raw_ppm > ctx.window_ppm and raw_ppm >= ctx.tight_ppm):
@@ -1119,7 +1133,7 @@ def ladder_ion_rows(
         b"x.massspec.ladder.key": stage_key(**json.loads(json.dumps(record, default=str))).encode(),
     }
     result.metadata[reducer.name] = {**result.metadata.get(reducer.name, {}), **stamp}
-    return _write_parts(result, reducer.name, Path(out))
+    return _write_parts(result, reducer.name, out)
 
 
 _SCORE_COLUMNS = ("acquisition_id", "pass", "role", "precursor_id", "modified_sequence", "precursor_charge",
@@ -1215,6 +1229,16 @@ def _check_score_rows(t: pa.Table) -> None:
     if t.column("is_decoy").null_count:
         raise ValueError("an evidence row has no population (is_decoy null): a score belongs to targets or to "
                          "decoys")  # fmt: skip
+    # Each field in its own type, before any grouping or cast (Codex's third
+    # review of PR A, M3: is_decoy 1 and 2 were grouped apart and cast to two
+    # rows of one key; a fold of 0.5 was a held-out fold and a feature
+    # version of 1.5 an engine "v1.5").
+    if not pa.types.is_boolean(t.schema.field("is_decoy").type):
+        raise ValueError(f"an evidence row's is_decoy is a boolean, not {t.schema.field('is_decoy').type}")
+    for name in ("acquisition_id", "precursor_charge", "pass", "fold", "feature_version", "scan"):
+        typ = t.schema.field(name).type
+        if not pa.types.is_integer(typ):
+            raise ValueError(f"an evidence row's {name} is a whole number, not {typ}")
     ev = t.column("evidence")
     if ev.null_count or not pc.all(pc.is_finite(ev)).as_py():
         raise ValueError("an evidence row's E is null or not finite: no score is made of it")
@@ -1292,8 +1316,11 @@ def ladder_precursor_scores(evidence, *, engine: str | None = None, max_rows: in
             "role"]  # fmt: skip
     assert len(keys) == len(PRECURSOR_SCORE_KEY)
     sources = _sources(evidence)
-    has_parameters = all("parameters" in src.schema.names for src in sources)
-    columns = list(_SCORE_COLUMNS) + (["parameters"] if engine is None or has_parameters else [])
+    # Whether each source names its rows' parameters, decided source by
+    # source, over every file of a dataset (Codex's third review of PR A, H2:
+    # one empty table without the column dropped it from every source, and
+    # two parameter sets under one engine= were taken as one).
+    named = [_names_parameters(src) for src in sources]
     held: list[pa.Table] = []
     n_held = 0
     reduced = 0
@@ -1306,11 +1333,29 @@ def ladder_precursor_scores(evidence, *, engine: str | None = None, max_rows: in
 
     marks: list[str] = []
     seen_marks: set[str] = set()
-    for b in (b for src in sources for b in _batches(src, columns + (["experimental"] if "experimental" in
-                                                                     src.schema.names else []), max_rows)):  # fmt: skip
+    identified = unidentified = False
+
+    def read():
+        for src, has in zip(sources, named, strict=True):
+            columns = list(_SCORE_COLUMNS) + (["parameters"] if engine is None or has else [])
+            columns += ["experimental"] if "experimental" in src.schema.names else []
+            yield from _batches(src, columns, max_rows)
+
+    for b in read():
         t = pa.Table.from_batches([b])
         if t.num_rows == 0:
             continue
+        # Under a caller's engine, rows that name their parameters and rows
+        # that name none are not reduced together: the second could be of
+        # any set (H2). Empty inputs carry no weight either way.
+        if engine is not None:
+            if "parameters" in t.column_names:
+                identified = True
+            else:
+                unidentified = True
+            if identified and unidentified:
+                raise ValueError(f"engine={engine!r} would name rows that name their parameters and rows that name "
+                                 "none as one: score them apart")  # fmt: skip
         if "experimental" in t.column_names:
             # The rows' own mark (D51), whatever metadata the input kept.
             for raw in pc.unique(t.column("experimental").drop_null()).to_pylist():
@@ -1379,10 +1424,43 @@ def ladder_precursor_scores(evidence, *, engine: str | None = None, max_rows: in
         col[name] = pa.nulls(n, PRECURSOR_SCORE_TABLE.field(name).type)
     out = pa.table({name: pc.cast(col[name], PRECURSOR_SCORE_TABLE.field(name).type) for name in names},
                    schema=PRECURSOR_SCORE_TABLE)  # fmt: skip
+    # One row per destination key, as written (M3): nothing the casts made
+    # equal may reach the table twice.
+    dest = [k if k != "precursor_charge" else "charge" for k in keys]
+    if out.group_by(dest, use_threads=False).aggregate([]).num_rows != out.num_rows:
+        raise ValueError("two precursor scores share one PRECURSOR_SCORE_KEY after their types were made the "
+                         "table's: their rows differed only in how a field was spelled")  # fmt: skip
     sort = [("acquisition_id", "ascending"), ("pass", "ascending"), ("role", "ascending"),
             ("modified_sequence", "ascending"), ("charge", "ascending"), ("is_decoy", "ascending"),
             ("decoy_set", "ascending"), ("engine", "ascending")]  # fmt: skip
     return _with_metadata(out.sort_by(sort), marked)
+
+
+def _parts(src) -> list[tuple[pa.Schema, int]]:
+    """(schema, rows) of every part of ``src``: a table; each file of a file
+    dataset (its physical schema), each child of a union, an in-memory
+    dataset whole."""
+    import pyarrow.dataset as ds
+
+    if isinstance(src, pa.Table):
+        return [(src.schema, src.num_rows)]
+    if isinstance(src, ds.UnionDataset):
+        return [part for child in src.children for part in _parts(child)]
+    if isinstance(src, ds.FileSystemDataset):
+        return [(f.physical_schema, f.count_rows()) for f in src.get_fragments()]
+    return [(src.schema, src.count_rows())]
+
+
+def _names_parameters(src) -> bool:
+    """Whether ``src``'s rows name their parameters (a ``parameters``
+    column), refused when its parts with rows disagree: a dataset's schema
+    is one file's, and a file whose column differs from it was read with
+    nulls or without the column (H2)."""
+    declared = "parameters" in src.schema.names
+    if any(rows and ("parameters" in schema.names) != declared for schema, rows in _parts(src)):
+        raise ValueError("the evidence's files differ in whether they name their parameters ('parameters' "
+                         "column): read them as separate inputs")  # fmt: skip
+    return declared
 
 
 def _metadata_of(src) -> list:

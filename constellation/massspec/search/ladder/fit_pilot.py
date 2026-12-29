@@ -148,6 +148,8 @@ def fit_pilot_mode(
     """The prototype's ``fit`` for one mode and training fold: ``sel`` the
     ion rows it reads, ``train_pairs`` / ``ctl_pairs`` per pair (already
     restricted to the training fold)."""
+    _check_masks(rows, sel, train_pairs, ctl_pairs)
+    n_iter = _check_iterations(n_iter)
     W = float(window_ppm)
     gid = rows.g[sel]
     e = rows.e[sel]
@@ -170,11 +172,15 @@ def fit_pilot_mode(
     pb = np.clip(np.searchsorted(PCT_EDGES, pct[m], side="right") - 1, 0, 9)
     lam, mu, sg, fR = np.full(N_CLASSES, 0.5), 0.0, np.full(_NI, 3.0), np.ones(10)
     r = np.zeros(ee.size)
-    for it in range(n_iter):
+    def terms(lam, mu, sg, fR):
         a = lam[cc] * np.exp(-0.5 * ((ee - mu) / sg[ib]) ** 2) / (np.sqrt(2 * np.pi) * sg[ib]) * fR[pb]
-        bb = (1 - lam[cc]) / (2 * W) * fN[pb]
+        return a, (1 - lam[cc]) / (2 * W) * fN[pb]
+
+    for it in range(n_iter):
+        a, bb = terms(lam, mu, sg, fR)
         r = a / (a + bb)
         objective = float(np.sum(np.log(a + bb)))
+        before = (lam, mu, sg, fR)
         old = np.concatenate([lam, [mu], sg, fR])
         lam = (np.bincount(cc, r, N_CLASSES) + 1) / (np.bincount(cc, None, N_CLASSES) + 2)
         mu = float(np.sum(r * ee) / r.sum())
@@ -182,12 +188,22 @@ def fit_pilot_mode(
         sg = np.sqrt(np.clip(v, 0.25, 100))
         fR = _hist_density(pct[m], r, PCT_EDGES)
         if trace is not None:
+            # Each iteration's row holds the parameters its objective was
+            # evaluated at, before the step's update, and the step's change,
+            # as the production fit records them (Codex's review of PR B
+            # after the PR A merge, L3: the objective had been paired with
+            # the updated parameters).
             new = np.concatenate([lam, [mu], sg, fR])
             change = float(np.max(np.abs(new - old) / np.maximum(np.abs(old), 1e-9)))
-            trace.record("em", group, it, objective=objective, max_rel_change=change, lam=lam, mu=mu, sigma=sg,
-                         f_real=fR)  # fmt: skip
+            trace.record("em", group, it, objective=objective, max_rel_change=change, lam=before[0], mu=before[1],
+                         sigma=before[2], f_real=before[3])  # fmt: skip
     if trace is not None:
-        trace.end("em", group, n_iter - 1, converged=False, stop_reason="fixed iterations (the prototype's 60)")
+        # The returned parameters and their own objective (the prototype's
+        # update count and parameters unchanged: this is evaluated only).
+        a_end, bb_end = terms(lam, mu, sg, fR)
+        trace.record("em", group, n_iter, objective=float(np.sum(np.log(a_end + bb_end))), lam=lam, mu=mu,
+                     sigma=sg, f_real=fR)  # fmt: skip
+        trace.end("em", group, n_iter, converged=False, stop_reason="fixed iterations (the prototype's 60)")
     gb = rows.gb[sel]
     a_c, b_g = _fit_pi(r, cc, gb[m], cls[t_ion], gb[t_ion], prior_k, trace=trace, group=group)
     return LadderParameters(
@@ -196,6 +212,34 @@ def fit_pilot_mode(
         extra={"n_train_pairs": int(train_pairs.sum()), "n_ctl_ions": int(c_ion.sum()),
                "sig_n": np.bincount(ib, r, _NI).tolist(), "n_ch": np.bincount(cls[t_ion], None, N_CLASSES).tolist()},
     )  # fmt: skip
+
+
+def _check_masks(rows: PilotRows, sel, train_pairs, ctl_pairs) -> None:
+    """``fit_pilot_mode``'s masks, as :func:`fit_pilot` checks its own
+    (Codex's review of PR B after the PR A merge, M7): boolean flags, one per
+    ion row (``sel``) or per pair, the training and control pairs disjoint.
+    An integer 0/1 mask had been read as indices, changing the fit under
+    the same reported counts."""
+    n_pairs = np.asarray(rows.mode).shape[0]
+    for name, m, n, what in (("sel", sel, np.asarray(rows.g).shape[0], "ion row"),
+                             ("train_pairs", train_pairs, n_pairs, "pair"),
+                             ("ctl_pairs", ctl_pairs, n_pairs, "pair")):  # fmt: skip
+        m = np.asarray(m)
+        if m.dtype != np.bool_:
+            raise ValueError(f"{name} is boolean flags, not {m.dtype}")
+        if m.shape != (n,):
+            raise ValueError(f"{name} has shape {m.shape}: one flag per {what} ({n})")
+    both = np.asarray(train_pairs) & np.asarray(ctl_pairs)
+    if both.any():
+        raise ValueError(f"{int(both.sum())} pair(s) are both training and control pairs: a pair is one or the other")
+
+
+def _check_iterations(n_iter) -> int:
+    """A positive whole number of EM iterations (0 returned the starting
+    widths and μ = 0 as fitted)."""
+    if isinstance(n_iter, (bool, np.bool_)) or not isinstance(n_iter, (int, np.integer)) or int(n_iter) < 1:
+        raise ValueError(f"n_iter is a whole number ≥ 1, not {n_iter!r}")
+    return int(n_iter)
 
 
 @dataclass(frozen=True)
@@ -239,6 +283,9 @@ def fit_pilot(
         raise ValueError(f"train and control are boolean flags, not {train.dtype} and {control.dtype}")
     if train.shape != (pairs.num_rows,) or control.shape != (pairs.num_rows,):
         raise ValueError("train and control mark the pairs, one flag each")
+    if (train & control).any():
+        raise ValueError(f"{int((train & control).sum())} pair(s) are both training and control pairs")
+    n_iter = _check_iterations(n_iter)
     mode, fold = rows.mode, rows.fold
     if not np.isin(fold, (0, 1)).all():
         bad = sorted({str(x) for x in np.asarray(fold)[~np.isin(fold, (0, 1))]})[:5]
