@@ -3810,7 +3810,11 @@ fail on `e9a9e00`.
   - **M5.** A class κ at a bracket end is a problem (an error under `strict`, else a warning), as the
     global κ was (F11); `classes_pinned` still lists them.
   - **M6** (a direct reducer's metadata drops the fitted parameters' experimental paths) is left to the
-    merge of PR A's fix of the same defect (its M4), which makes the union at the sweep boundary.
+    merge of PR A's fix of the same defect (its M4), which makes the union at the sweep boundary. After
+    that merge, `tests/test_massspec_search_ladder_fit_marks.py` holds it: fitted parameters with a path
+    of their own, a labelled plan, both layouts; `table()` and the files `_write_parts` publishes name
+    the union (2 of 2 fail on 856c253). The sweep's internal spill parts keep the reducer's own mark;
+    nothing reads them but the sweep.
   - **M7.** `fit_pilot_mode` checks its masks as `fit_pilot` does (boolean, one per ion row or pair)
     and both refuse overlapping training and control pairs and `n_iter < 1`.
   - **L1.** `pi_pinned` counts each solve kept, judged where it was solved (before centring): supply
