@@ -3645,6 +3645,62 @@ test in `tests/test_massspec_search_ladder_fit_merge_prA_review.py` that fails o
 Low, not changed: nothing. Versions: `LADDER_PARAMETER_TABLE` 3 → 4, `LADDER_ION_TABLE` 4 → 5; the
 feature set stays version 5 (E is unchanged).
 
+### PR B after the PR A merge: Codex's review (2026-12-28)
+
+At `e9a9e00` Codex (medium) found 3 High, 7 Medium and 4 Low, each reproduced by a probe
+(`/var/tmp/ladder-review/codex/prB-review.md`); its independent recomputation of the posterior, π's
+hierarchy, κ's moments and f_R agreed to 1e-7 and recovered planted offsets, and the frozen pilot's
+parity held. Each fix has a test in `tests/test_massspec_search_ladder_fit_codex_review.py`; all 23
+fail on `e9a9e00`.
+
+- **F31. What a fit, its offsets and its traces will take** (session lead's decisions where Codex
+  offered a choice).
+  - **H1.** A fit needs training pairs of its own whatever `min_train_pairs` says: with 0 a mode of
+    null rows alone was fitted, π its hierarchy's upper bracket (0.98). Such a mode now borrows the
+    reference mode's parameters of the same fold, as any mode short of pairs does (F22), or is skipped.
+  - **H2.** A run is *requested* when the membership names training pairs of it. A requested run
+    whose rows gave no training cell is weak, of held-out weight 0, with no offset, in `fit_offsets`
+    (its earlier offset is cleared, not kept) and in `fit_ladder` (it had been recorded with zero
+    anchors and `weak=False`). Chosen over refusing the recalibration: §3.2 scores a run without
+    anchors at μ_run = 0, which is what weak says. A run the runs table lists with no pairs and no
+    rows is absent, as before.
+  - **H3.** `ladder_ion_rows` writes into a new or empty directory and refuses any other
+    (`FileExistsError`), the convention of a bundle's output (`bundle._check_replaceable`), checked
+    before the sweep: the surplus parts of an earlier extraction had been read by a fit as its rows.
+  - **M1.** `fit_offsets` on rows without a `feature_version` column gives a set that records none (a
+    warning; `check_feature_set` refuses it where it scores), as `fit_ladder` does (D59); it had kept
+    the set's version.
+  - **M2.** The join keys (acquisition, query, scan) are checked for nulls before the membership
+    join, which had dropped such rows unseen.
+  - **M3.** A row with a measured error, intensity or percentile and no point index is refused
+    (null or NaN measures nothing; a row with a point was already required to be finite).
+  - **M4.** A class's own κ needs cells of its own whatever `min_kappa_cells` says (0 solved every
+    class, a class of none running to κ ≈ 403); a class or supply bin of π's hierarchy with no channels
+    keeps its parent's value exactly in production (with `prior_k=0` it ran to −12). With shrinkage the
+    parent's value was already the solve's to within its bisection: on the synthetic fit the 72 empty
+    classes of 360 move by at most 8.4e-15, and every other parameter and offset is bit-identical.
+  - **M5.** A class κ at a bracket end is a problem (an error under `strict`, else a warning), as the
+    global κ was (F11); `classes_pinned` still lists them.
+  - **M6** (a direct reducer's metadata drops the fitted parameters' experimental paths) is left to the
+    merge of PR A's fix of the same defect (its M4), which makes the union at the sweep boundary.
+  - **M7.** `fit_pilot_mode` checks its masks as `fit_pilot` does (boolean, one per ion row or pair)
+    and both refuse overlapping training and control pairs and `n_iter < 1`.
+  - **L1.** `pi_pinned` counts each solve kept, judged where it was solved (before centring): supply
+    bins, the coarse and pooled intercepts, and the supported 120- and 360-class intercepts. A
+    per-bisection trace record of the production hierarchy is not added (`_fit_pi_weighted` has no
+    trace; the pilot's has one).
+  - **L2.** `trace_key` refuses a trace with two rows of one identity, and the selected model's final
+    σ is recorded once, as its bracketed solve (it was a parameter row too, and the digest depended
+    on row order).
+  - **L3.** The pilot's EM trace records each iteration's objective with the parameters it was
+    evaluated at (before the update), and the returned parameters with their own objective at
+    iteration `n_iter`; the prototype's 60 updates and returned parameters are unchanged.
+  - **L4.** `ladder_p0` takes integer counts with 0 ≤ `n_tight` ≤ `n_in_range` row by row.
+  - **Pair consistency** (Codex's boundary note). The cells of one (query, scan) agree on mode and
+    supply bin; a pair split across modes had counted as a training pair of the first only.
+  - **Versions:** none. The trace digests in `meta["trace"]` of new fits differ (L2, L3), so a refit
+    gives a new parameter key; tables already written are read as before.
+
 ## 4. The Counter's joint MS1+MS2 fit
 
 Planned in a new Counter revision plan, to be written, which supersedes the MS2 parts (CR-D3) of

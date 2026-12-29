@@ -75,7 +75,10 @@ def test_the_driver_trains_each_fold_on_the_other_and_traces_it(frozen):
     t = fit.trace
     assert t.schema.equals(FIT_TRACE_TABLE, check_metadata=False)
     em = t.filter(pa.compute.equal(t.column("stage"), "em"))
-    assert set(em.column("iteration").to_pylist()) == set(range(60))
+    # The 60 updates, each row at the state its objective was evaluated at,
+    # and the returned state's own objective at iteration 60 (Codex's review
+    # of PR B after the PR A merge, L3).
+    assert set(em.column("iteration").to_pylist()) == set(range(61))
     solves = t.filter(pa.compute.equal(t.column("stage"), "pi"))
     assert solves.num_rows > 0 and solves.column("residual").null_count == 0
     assert fit.parameters.meta["trace"] == trace_key(t)

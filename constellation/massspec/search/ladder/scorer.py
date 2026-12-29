@@ -1000,8 +1000,8 @@ def ladder_ion_rows(
 ) -> Path:
     """The ion rows a fit reads (``fit.fit_ladder``): sweep ``bundle`` for
     ``targets`` with :class:`LadderIonReducer` (every candidate within
-    ``raw_ppm``, MS2 shadows on every eligible cell) and write them into the
-    directory ``out``, part by part, each part stamped as
+    ``raw_ppm``, MS2 shadows on every eligible cell) and write them into
+    ``out``, a new or empty directory (another is refused), part by part, each part stamped as
     :func:`score_ladder` stamps its outputs: the run, its analyzer, the
     acquisition, a digest of the compiled targets, the channels and the
     sweep's settings, under a ``core.stages`` key (Codex's re-review of
@@ -1014,6 +1014,14 @@ def ladder_ion_rows(
     from constellation.massspec.sweep.windows import window_totals, with_ms1_brackets
 
     _check_targets(targets)
+    # A new directory, or an empty one, as a bundle's (``bundle.
+    # _check_replaceable``): parts of an earlier extraction left beside this
+    # one's were read as its rows by a fit, which reads every Parquet file
+    # below a directory (Codex's review of PR B after the PR A merge, H3).
+    out = Path(out)
+    if out.exists() and (not out.is_dir() or any(out.iterdir())):
+        raise FileExistsError(f"{out} is there and not empty: ion rows are written into a new or empty directory "
+                              "(a fit reads every Parquet file below it); choose another, or remove it yourself")  # fmt: skip
     raw_ppm = float(raw_ppm)
     ctx = LadderContext(parameters=None, configuration="production", window=float(window_ppm), supply=supply)
     if not (np.isfinite(raw_ppm) and raw_ppm > ctx.window_ppm and raw_ppm >= ctx.tight_ppm):
@@ -1065,7 +1073,7 @@ def ladder_ion_rows(
         b"x.massspec.ladder.key": stage_key(**json.loads(json.dumps(record, default=str))).encode(),
     }
     result.metadata[reducer.name] = {**result.metadata.get(reducer.name, {}), **stamp}
-    return _write_parts(result, reducer.name, Path(out))
+    return _write_parts(result, reducer.name, out)
 
 
 _SCORE_COLUMNS = ("acquisition_id", "pass", "role", "precursor_id", "modified_sequence", "precursor_charge",
