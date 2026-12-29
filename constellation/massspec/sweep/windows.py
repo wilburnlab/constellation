@@ -990,6 +990,12 @@ class CoIsolation:
     coverage_prev: np.ndarray
     coverage_next: np.ndarray
     complete: np.ndarray
+    #: What the shares are of (:func:`co_isolation_binding`): the batch's
+    #: run, MS1 matching and isolation, and its pairs by global query and
+    #: scan. A consumer handed a share checks it against its own batch
+    #: (Codex's third review of PR A, M2: a share of a 30 ppm sweep scored a
+    #: 10 ppm batch, whose local query and row numbers it shared).
+    binding: str | None = None
 
     def table(self, plan, scans) -> pa.Table:
         def opt(values):
@@ -1440,4 +1446,29 @@ def co_isolation(batch, totals: WindowTotals, *, level: int = 2, queries: np.nda
                        purity_unclipped=raw, purity=np.minimum(raw, 1.0),
                        clipped=usable & (raw > 1.0 + _CLIP_SLACK), partial=partial, status=status, weight_next=f,
                        coverage_prev=w["prev_coverage"], coverage_next=w["next_coverage"],
-                       complete=complete)  # fmt: skip
+                       complete=complete, binding=co_isolation_binding(batch, q, r))  # fmt: skip
+
+
+def co_isolation_binding(batch, query: np.ndarray, row: np.ndarray) -> str:
+    """A digest of what a batch's co-isolation shares are of: the run
+    (``Ledger.source``), the MS1 tolerance, rule and any per-channel
+    tolerance unit, the isolation, and the pairs by global query id and scan
+    number. Two batches that agree on all of it read the same MS1 at the
+    same tolerance for the same pairs; local query and row numbers, which
+    repeat across sweeps, are not compared."""
+    import hashlib
+
+    plan, scans, settings = batch.plan, batch.scans, batch.settings
+    iso = plan.isotopes
+    tol = settings.tolerances.get(1)
+    head = json.dumps({
+        "run": scans.source,
+        "ms1": None if tol is None else [float(tol[0]), str(tol[1])],
+        "rule": settings.rule_for(1).name if tol is not None else None,
+        "own_tolerance": None if iso is None or iso.tolerance is None else str(iso.tolerance_unit),
+        "isolation": plan.isolation.describe(),
+    }, sort_keys=True, default=str)  # fmt: skip
+    h = hashlib.blake2b(head.encode(), digest_size=16)
+    h.update(np.ascontiguousarray(plan.global_query(np.asarray(query, np.int64)), np.int64).tobytes())
+    h.update(np.ascontiguousarray(scans.scan[np.asarray(row, np.int64)], np.int64).tobytes())
+    return h.hexdigest()

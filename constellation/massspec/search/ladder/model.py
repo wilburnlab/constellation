@@ -94,17 +94,31 @@ N_CLASSES = 360
 #: position, and the middle: each class pooled over its terminal residue.
 N_COARSE = 24
 N_MIDDLE = 120
+
+
+def _frozen_edges(values) -> np.ndarray:
+    """A bin-edge constant as an array that cannot be written (its memory an
+    immutable ``bytes``; Codex's third review of PR A, H3): the edges are
+    part of every parameter set's key, so they are checked by value and
+    layout before scoring (:func:`check_edges`)."""
+    a = np.ascontiguousarray(np.asarray(values, np.float64))
+    return np.frombuffer(a.tobytes(), np.float64).reshape(a.shape)
+
+
 #: Quarter edges of n/L for the position classes past ion 2; searched on the
 #: left, so the quarters are right-closed (ion 3 of 12 is in the first).
-POS_EDGES = np.array([0.25, 0.5, 0.75])
+POS_EDGES = _frozen_edges([0.25, 0.5, 0.75])
 #: log10 intensity bin edges for σ(I): 11 bins.
-INT_EDGES = np.arange(2.5, 7.01, 0.5)
+INT_EDGES = _frozen_edges(np.arange(2.5, 7.01, 0.5))
 N_INT = INT_EDGES.size + 1
 #: Percentile bin edges for f_R and f_N: 10 bins on [0, 1].
-PCT_EDGES = np.linspace(0.0, 1.0, 11)
+PCT_EDGES = _frozen_edges(np.linspace(0.0, 1.0, 11))
 N_PCT = PCT_EDGES.size - 1
 #: log10 supply edges for β_g: 6 bins; a missing g is bin 2.
-G_EDGES = np.array([4.3, 4.7, 5.0, 5.3, 5.6])
+G_EDGES = _frozen_edges([4.3, 4.7, 5.0, 5.3, 5.6])
+#: The edges' values, as this code defines them (a tuple cannot change).
+_EDGE_VALUES = {"POS_EDGES": tuple(POS_EDGES.tolist()), "INT_EDGES": tuple(INT_EDGES.tolist()),
+                "PCT_EDGES": tuple(PCT_EDGES.tolist()), "G_EDGES": tuple(G_EDGES.tolist())}  # fmt: skip
 N_G = G_EDGES.size + 1
 G_MISSING_BIN = 2
 #: Production's purity g: bins 0..5 of log10(purity·TIC·iit) where the
@@ -127,6 +141,38 @@ Q_CLIP = (1e-4, 0.98)
 PI_CLIP = (1e-3, 0.98)
 
 Configuration = Literal["parity", "production"]
+
+
+def check_frozen(name: str, value, shape: tuple[int, ...]) -> None:
+    """Refuse an array that is not a frozen parameter array of ``shape``
+    (plan §3.7, D40, D64): an ndarray of float64, exactly that shape, packed
+    (C-contiguous, strides of one float64), read-only, its memory an
+    immutable ``bytes``. Its interpretation is checked as well as its bytes:
+    NumPy lets a read-only array's strides, shape or dtype be reassigned in
+    place, so a stride of 0 made every class read the first logit, E moved,
+    and the key stayed (Codex's third review of PR A, H3)."""
+    if not isinstance(value, np.ndarray) or value.flags.writeable:
+        raise ValueError(f"{name} is not a frozen parameter array")
+    if value.dtype != np.float64 or value.shape != tuple(shape):
+        raise ValueError(f"{name} must be {shape} float64 values; got {value.dtype} of shape {value.shape}")
+    if not value.flags.c_contiguous or value.strides != tuple(
+            int(np.prod(shape[i + 1:], dtype=np.int64)) * 8 for i in range(len(shape))):  # fmt: skip
+        raise ValueError(f"{name}'s layout was changed (strides {value.strides}): it no longer reads its own values")
+    base = value
+    while isinstance(base, np.ndarray):
+        base = base.base
+    if not isinstance(base, bytes):
+        raise ValueError(f"{name} is not the parameters' own frozen array (its memory is not immutable)")
+
+
+def check_edges() -> None:
+    """The bin edges are this code's, by value and layout (D64): they are
+    read by every bin and named by every parameter set's key."""
+    for name, values in _EDGE_VALUES.items():
+        arr = globals()[name]
+        check_frozen(name, arr, (len(values),))
+        if tuple(arr.tolist()) != values:
+            raise ValueError(f"the bin edges {name} were changed: {arr.tolist()} is not {list(values)}")
 
 
 def check_number(name: str, value, *, positive: bool = False) -> float:
@@ -397,11 +443,10 @@ class LadderParameters:
         n_g = N_G_PURITY if self.g == "purity" else N_G
         for name, size in (("a", N_CLASSES), ("beta", n_g), ("kappa", N_CLASSES), ("f_real", N_PCT),
                            ("f_null", N_PCT), ("sigma", N_INT)):  # fmt: skip
-            value = getattr(self, name)
-            if not isinstance(value, np.ndarray) or value.flags.writeable:
-                raise ValueError(f"LadderParameters.{name} is not the parameters' own frozen array")
-            if value.shape != (size,):
-                raise ValueError(f"LadderParameters.{name} must have {size} values; got shape {value.shape}")
+            check_frozen(f"LadderParameters.{name}", getattr(self, name), (size,))
+        if self.lam is not None:
+            check_frozen("LadderParameters.lam", self.lam, (N_CLASSES,))
+        check_edges()
         if self.g not in ("scan", "purity"):
             raise ValueError(f"g must be 'scan' or 'purity', got {self.g!r}")
         if self.objective not in ("parity", "production"):
@@ -445,7 +490,7 @@ class LadderParameters:
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> LadderParameters:
         return cls(**{k: d[k] for k in ("a", "beta", "kappa", "f_real", "f_null", "mu", "sigma")},
-                   window_ppm=float(d.get("window_ppm", 20.0)), g=d.get("g", "scan"),
+                   window_ppm=d.get("window_ppm", 20.0), g=d.get("g", "scan"),
                    objective=d.get("objective", "parity"), lam=d.get("lam"), note=d.get("note", ""),
                    extra=d.get("extra", {}))  # fmt: skip
 
@@ -490,9 +535,9 @@ def ion_llr(
                          "instead of passing mu")  # fmt: skip
     if params.density == "pilot" and exposed is not None:
         raise ValueError("the pilot's chance count is out of its 40 positions: parity takes no exposure")
-    matched = np.asarray(matched, bool)
-    cls = np.asarray(cls, np.int64)
-    g_bin = np.asarray(g_bin, np.int64)
+    matched, cls, g_bin = _check_ions(params, cls=cls, g_bin=g_bin, matched=matched, error=error,
+                                      intensity=intensity, percentile=percentile, chance_count=chance_count,
+                                      exposed=exposed)  # fmt: skip
     pi = pi_prob(params.a[cls], params.beta[g_bin])
     out = torch.log1p(-pi)
     if not matched.any():
@@ -527,7 +572,7 @@ def ion_llr(
     if params.density == "selected":
         # Normalized on ±W: the selected real point's error is the
         # Gaussian's conditioned on |e| ≤ W.
-        norm = norm / torch.erf(W / (math.sqrt(2.0) * sig))
+        norm = _selected_density(e - m, sig, W, norm)
     null = q / (2 * W) * f_n
     alt = pi[at] * norm * f_r + (1 - pi[at]) * null
     out[at] = torch.log(alt) - torch.log(null)
@@ -535,6 +580,77 @@ def ion_llr(
     if not np.all(np.isfinite(out)):
         raise ValueError("an ion's LLR is not finite: the parameters or the ion's values are out of their domain")
     return out
+
+
+#: Below this x = W/(√2σ), production's truncated Gaussian is taken in its
+#: stable form (:func:`_selected_density`); above it, as before, bit for bit.
+_SMALL_X = 1e-4
+
+
+def _selected_density(e: torch.Tensor, sig: torch.Tensor, W: float, plain: torch.Tensor) -> torch.Tensor:
+    """N(e; 0, σ) conditioned on |e| ≤ W, given ``plain`` = N(e; 0, σ).
+
+    The direct form, N / erf(x) with x = W/(√2σ), is kept wherever x is not
+    small, so every ordinary width scores as before, bit for bit. Where σ is
+    so broad that x is small, √(2π)σ overflows (σ = 1e308) or N underflows
+    before the division, and a match scored as a miss (Codex's third review
+    of PR A, L3); there the density is exp(−z²/2)/(√π·W·r(x)), r(x) = erf(x)/x
+    by its series 2/√π·(1 − x²/3 + x⁴/10), which tends to 1/(2W), the
+    uniform it becomes."""
+    x = W / (math.sqrt(2.0) * sig)
+    direct = plain / torch.erf(x)
+    small = x < _SMALL_X
+    if not bool(small.any()):
+        return direct
+    r = (2.0 / math.sqrt(math.pi)) * (1.0 - x * x / 3.0 + x**4 / 10.0)
+    z = e / sig
+    stable = torch.exp(-0.5 * z * z) / (math.sqrt(math.pi) * W * r)
+    return torch.where(small, stable, direct)
+
+
+def _check_ions(params: LadderParameters, *, cls, g_bin, matched, error, intensity, percentile, chance_count,
+                exposed) -> tuple[np.ndarray, np.ndarray, np.ndarray]:  # fmt: skip
+    """The per-ion inputs of :func:`ion_llr`, refused unless well formed
+    (Codex's third review of PR A, L1: a NaN intensity or percentile took the
+    last bin, a class of −1 the last class, and a mask longer than its ions
+    scored one): every input one-dimensional and of one length; ``matched``
+    booleans; ``cls`` whole numbers in 0..359 and ``g_bin`` in the
+    parameters' supply bins; and a matched ion's error, intensity and
+    percentile finite, its percentile in [0, 1]. An unmatched ion's error,
+    intensity and percentile are not read and may be missing. Returns
+    (matched, cls, g_bin) as bool, int64 and int64."""
+    arrays = {"cls": cls, "g_bin": g_bin, "matched": matched, "error": error, "intensity": intensity,
+              "percentile": percentile, "chance_count": chance_count}  # fmt: skip
+    if exposed is not None:
+        arrays["exposed"] = exposed
+    arrays = {k: np.asarray(v) for k, v in arrays.items()}
+    n = arrays["cls"].size
+    for k, v in arrays.items():
+        if v.ndim != 1 or v.size != n:
+            raise ValueError(f"ion_llr's inputs are one value per ion, one-dimensional and of one length: {k} has "
+                             f"shape {v.shape}, cls {arrays['cls'].shape}")  # fmt: skip
+    m = arrays["matched"]
+    if m.dtype != np.bool_:
+        raise ValueError(f"matched must be booleans, not {m.dtype}")
+    out = []
+    for k, top in (("cls", N_CLASSES), ("g_bin", params.beta.size)):
+        v = arrays[k]
+        if v.dtype.kind not in "iu":
+            raise ValueError(f"{k} must be whole numbers, not {v.dtype}")
+        if v.size and (int(v.min()) < 0 or int(v.max()) >= top):
+            raise ValueError(f"{k} must be in 0..{top - 1}; got {int(v.min())}..{int(v.max())}")
+        out.append(v.astype(np.int64))
+    if m.any():
+        for k in ("error", "intensity", "percentile"):
+            v = arrays[k]
+            if v.dtype.kind not in "iuf":
+                raise ValueError(f"{k} must be numbers, not {v.dtype}")
+            if not np.all(np.isfinite(v[m])):
+                raise ValueError(f"a matched ion's {k} is not finite")
+        pct = arrays["percentile"][m]
+        if np.any((pct < 0) | (pct > 1)):
+            raise ValueError("a matched ion's percentile is outside [0, 1]")
+    return m, out[0], out[1]
 
 
 def ladder_s(n_tight: np.ndarray, n_channels: np.ndarray, p0: float) -> np.ndarray:

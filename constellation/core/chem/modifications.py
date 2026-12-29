@@ -132,6 +132,7 @@ def _checked_heavy_atoms(mod: "Modification") -> dict[str, int]:
     if not isinstance(mod.heavy_atoms, Mapping):
         raise ValueError(f"{mod.id}: heavy_atoms maps an isotope ('13C') to a count, not {mod.heavy_atoms!r}")
     out: dict[str, int] = {}
+    removed: dict[str, int] = {}
     excess = 0.0
     for label, count in mod.heavy_atoms.items():
         try:
@@ -160,13 +161,19 @@ def _checked_heavy_atoms(mod: "Modification") -> dict[str, int]:
             # Claude review of §1.3, F5).
             raise ValueError(f"{mod.id}: heavy_atoms counts {label!r} as {int(count)}, more than "
                              f"{MAX_HEAVY_ATOM_COUNT} atoms")  # fmt: skip
-        if int(count) < 0 and mod.delta_composition.atoms.get(symbol, 0) > int(count):
-            # A heavy atom is removed only with an atom of its element: the
-            # composition must lose at least as many (the fifth Claude
-            # review of §1.3, L-6: −6 ¹³C on an empty composition put a
-            # peptide 8 Da light with no label path to say so).
-            raise ValueError(f"{mod.id}: heavy_atoms counts {label!r} as {int(count)}, a heavy atom removed, but its "
-                             f"composition removes {max(0, -mod.delta_composition.atoms.get(symbol, 0))} {symbol}")  # fmt: skip
+        if int(count) < 0:
+            removed[symbol] = removed.get(symbol, 0) - int(count)
+            if mod.delta_composition.atoms.get(symbol, 0) > -removed[symbol]:
+                # A heavy atom is removed only with an atom of its element:
+                # the composition must lose at least as many, counted over
+                # every isotope of the element together (the fifth Claude
+                # review of §1.3, L-6: −6 ¹³C on an empty composition put a
+                # peptide 8 Da light with no label path to say so; Codex's
+                # review of §1.3, L2: −1 ¹⁷O and −1 ¹⁸O were each checked
+                # against one O removed, and taken).
+                raise ValueError(f"{mod.id}: heavy_atoms remove {removed[symbol]} heavy {symbol} (up to {label!r}), "
+                                 f"but its composition removes {max(0, -mod.delta_composition.atoms.get(symbol, 0))} "
+                                 f"{symbol}")  # fmt: skip
         key = f"{int(mass_number)}{symbol}"
         if key in out:
             raise ValueError(f"{mod.id}: heavy_atoms names {key} twice ({label!r} is another spelling of it)")
@@ -287,8 +294,13 @@ class Modification:
         # took a ³⁴S label at ³²S's mass and ``register_custom`` took a NaN
         # mass, a count of 6.7 (used as 6), "6", and ¹²C.
         if self.mass_override is not None:
-            if isinstance(self.mass_override, bool) or not math.isfinite(float(self.mass_override)):
+            if isinstance(self.mass_override, (bool, str, bytes)) or not math.isfinite(float(self.mass_override)):
                 raise ValueError(f"{self.id}: its mass_override is a finite mass in Da, not {self.mass_override!r}")
+            # Kept as a Python float, never the caller's object: a NumPy
+            # 0-d array kept as given changed the registration, and the
+            # stamp a plan was verified under, when the caller changed it
+            # (Codex's review of §1.3, H2).
+            object.__setattr__(self, "mass_override", float(self.mass_override))
         # Read-only, as the rest of the modification is (the sixth Claude
         # review of §1.3, M-1: ``mod.heavy_atoms["13C"] = 2`` changed a
         # registered label in place, unseen by the chemistry a plan was
