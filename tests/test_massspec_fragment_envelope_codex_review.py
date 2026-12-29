@@ -109,7 +109,11 @@ def test_h3_a_negative_fragment_mz_is_refused_at_compile_naming_its_target():
     verified and swept with one worker, and was refused by the workers of
     two."""
     targets = _targets([("PEPTIDEK", 2), ("G[Formula:C-5]K", 2)])
-    with pytest.raises(ValueError, match=r"target 1: its fragment \(B ion, position 0.*finite and positive"):
+    # Refused at compile, in every worker count: by this round's m/z check, or
+    # earlier where §2's site-inventory check is merged (five carbons off a
+    # glycine and its terminus, which hold two, is no molecule).
+    with pytest.raises(ValueError, match=r"target 1: its fragment \(B ion, position 0.*finite and positive"
+                                         r"|takes more \['C'\] off residue G1"):  # fmt: skip
         compile_queries(targets, levels=[2], channels=ChannelSettings(fragment_isotopes=2))
 
 
@@ -275,11 +279,23 @@ def test_m4_a_global_label_does_not_hide_an_impossible_removal():
     """M4: three carbons off a glycine (two) was not modelled unlabelled,
     and modelled under ``<13C>`` (b1 M0 0.994), the label's carbons taken
     out of the natural counts with what the formula removed."""
+    from constellation.core.sequence.protein import ImpossibleCompositionError
+
+    outcomes = []
     for seq in ("G[Formula:C-3]K", "<13C>G[Formula:C-3]K"):
         pf = parse_proforma(seq)
-        assert FE.substitution_deficits([pf]).tolist() == [True], seq
+        try:
+            deficit = FE.substitution_deficits([pf]).tolist()
+        except ImpossibleCompositionError:
+            # Refused in core where §2's site-inventory check is merged.
+            outcomes.append("refused")
+            continue
+        assert deficit == [True], seq
         comp = FE.fragment_compositions([pf], [0], [int(IonType.B)], [0])
         assert comp.reason.tolist() == [FE.COMPOSITION_UNKNOWN], seq
+        outcomes.append("unknown")
+    # The label hides nothing: labelled and unlabelled are judged alike.
+    assert outcomes[0] == outcomes[1], outcomes
 
 
 def test_m4_labelled_peptides_that_hold_their_atoms_are_modelled():
