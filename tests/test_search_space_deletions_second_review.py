@@ -100,7 +100,9 @@ def cli(*argv: str) -> int:
 @pytest.mark.parametrize(
     ("made_by", "fasta", "mode"),
     [
-        ("reverse-7a7674b", "reverse.fasta", ["--decoys", "reverse-protein"]),
+        # without excision, which reverse-protein is refused beside since
+        # decision 126 (no protein of reverse.fasta starts with M)
+        ("reverse-7a7674b", "reverse.fasta", ["--decoys", "reverse-protein", "--no-initiator-met-excision"]),
         ("deletion-6c58c43", "deletion.fasta", ["--deletions"]),
         ("deletion-f3834a3", "deletion.fasta", ["--deletions"]),
     ],
@@ -127,7 +129,7 @@ def test_the_reverse_protein_fixture_differs_from_a_fresh_build(tmp_path):
     # had an edge to DECOY_A too (the first review's H2).
     shutil.copy(FIXTURES / "reverse.fasta", tmp_path / "reverse.fasta")
     cli("--fasta", str(tmp_path / "reverse.fasta"), "--min-mz", "0", "--missed-cleavages", "0",
-        "--decoys", "reverse-protein", "-o", str(tmp_path / "fresh"))  # fmt: skip
+        "--decoys", "reverse-protein", "--no-initiator-met-excision", "-o", str(tmp_path / "fresh"))  # fmt: skip
     old = load_library(FIXTURES / "reverse-7a7674b", allow_stale=True)  # it is stale (decision 124)
     fresh = load_library(tmp_path / "fresh")
     assert old.protein_peptide.num_rows == 4 and fresh.protein_peptide.num_rows == 3
@@ -158,13 +160,15 @@ def test_the_key_of_a_deletion_or_reverse_protein_space_carries_its_revision(tmp
     assert search_space_module.search_space_revisions(plain) == {}
     for settings, mode in [
         (replace(plain, deletions=Deletions()), "deletions"),
-        (replace(plain, decoys=(DecoySet("reverse-protein"),)), "reverse_protein"),
+        (replace(plain, decoys=(DecoySet("reverse-protein"),),
+                 digestion=replace(plain.digestion, excise_initiator_met=False)), "reverse_protein"),
     ]:
         # deletions 2 since decision 113 (2026-12-28), 3 since its review's
         # fixes the same day (decoy routes, boundaries F1)
         now = search_space_module.MODE_REVISIONS[mode]
+        # reverse_protein 2 since decision 126 (refused beside excision)
         assert search_space_module.search_space_revisions(settings) == {mode: now} and now == {"deletions": 3}.get(
-            mode, 1)  # fmt: skip
+            mode, 2)  # fmt: skip
         before, unrelated = search_space_key([fasta], settings), search_space_key([fasta], plain)
         monkeypatch.setitem(search_space_module.MODE_REVISIONS, mode, now + 1)
         assert search_space_key([fasta], settings) != before

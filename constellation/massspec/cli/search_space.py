@@ -212,8 +212,9 @@ def _print_counts(counts: dict) -> None:
             ("deletion precursors", counts["deletion_precursors"]),
             ("decoy deletion peptidoforms", counts["decoy_deletion_peptidoforms"]),
         ]
-    # routes a molecule has but that cannot be written (a residue loss
-    # spelled through another loss): counted, never silently dropped
+    # routes a molecule has but that cannot be written: counted, never
+    # silently dropped (none since decision 126, which writes every row as
+    # its molecule; until then a row spelled through another loss)
     rows.append(("routes unrecorded", counts.get("routes_unrecorded", 0)))
     width = max(len(name) for name, _ in rows)
     for name, value in rows:

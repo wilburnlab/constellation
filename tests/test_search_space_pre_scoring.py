@@ -248,7 +248,8 @@ def test_two_methods_under_one_set_index_are_refused_and_apart_are_built(tmp_pat
 
 def test_the_cli_refuses_reverse_protein_sets_of_two(tmp_path, capsys):
     fasta = _fasta(tmp_path, {"P1": P1})
-    assert _cli("--fasta", str(fasta), "--output-dir", str(tmp_path / "o"), "--decoys", "reverse-protein:sets=2") == 2
+    assert _cli("--fasta", str(fasta), "--output-dir", str(tmp_path / "o"), "--decoys", "reverse-protein:sets=2",
+                "--no-initiator-met-excision") == 2  # excision refused beside it since decision 126
     assert "copy the first" in capsys.readouterr().err
 
 

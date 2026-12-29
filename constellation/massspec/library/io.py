@@ -129,26 +129,40 @@ def load_library(
     reader = _resolve_reader(format, p)
     library = reader.read(p, **opts)
     check_search_space_layout(library, refuse=not allow_stale)
-    _refuse_a_space_without_its_manifest(p, library, refuse=not allow_stale)
+    _refuse_a_space_without_its_record(p, library, refuse=not allow_stale)
     return library
 
 
-def _refuse_a_space_without_its_manifest(path: Path, library: Library, *, refuse: bool) -> None:
+def _refuse_a_space_without_its_record(path: Path, library: Library, *, refuse: bool) -> None:
     """A directory holding what only a search space makes (its spans,
-    their edges or its deletion rows) but no ``manifest.json``, the record
-    its staleness is judged by, is refused as a stale one is: it cannot
-    say it is current (Codex's review of §2 at 21b0705, M4: such a bundle
-    was read as no search space, and compiled to queries). A library in
-    memory without the record is not judged (it was made by hand)."""
+    their edges or its deletion rows) but not the record its staleness is
+    judged by (``manifest.json``, and in it the search space's metadata)
+    is refused as a stale one is: it cannot say it is current (Codex's
+    review of §2 at 21b0705, M4: such a bundle was read as no search
+    space, and compiled to queries; until decision 126, the Claude review
+    of decision 125, L-3, only a missing ``manifest.json`` was, and one
+    whose record had been deleted or whose metadata emptied passed). A
+    library in memory without the record is not judged (it was made by
+    hand)."""
     import warnings
 
-    from constellation.massspec.library.search_space import StaleSearchSpaceError, search_space_staleness
+    from constellation.massspec.library.search_space import (
+        SEARCH_SPACE_METADATA_KEY,
+        StaleSearchSpaceError,
+        search_space_staleness,
+    )
 
-    if not path.is_dir() or (path / "manifest.json").exists():
+    if not path.is_dir():
         return
     if not any(getattr(library, name).num_rows for name in ("peptide_spans", "span_peptide", "peptide_deletions")):
         return
-    message = (f"{path} holds a search space's spans but no manifest.json: "
+    if not (path / "manifest.json").exists():
+        what = "no manifest.json"
+    elif not isinstance(library.metadata_extras.get(SEARCH_SPACE_METADATA_KEY), dict):
+        what = f"no search-space record ({SEARCH_SPACE_METADATA_KEY}) in its manifest.json"
+    else:
+        return
+    message = (f"{path} holds a search space's spans but {what}: "
                + search_space_staleness({"layout": None, "revisions": {}, "modes": []}))  # fmt: skip
     if refuse:
         raise StaleSearchSpaceError(message)

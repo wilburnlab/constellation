@@ -18,12 +18,14 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 import pytest
+from _search_space_routes import loss_routes
 
 from constellation.core.sequence.proforma import format_proforma, parse_proforma
 from constellation.core.sequence.protein import SiteContext, count_modforms, enumerate_modforms, peptide_mass
 from constellation.core.warnings import ExperimentalWarning
 from constellation.massspec.library.decoys import DecoySet
 from constellation.massspec.library.ids import canonical_peptide_key
+from constellation.massspec.library.library import Library
 from constellation.massspec.library.search_space import (
     MODE_REVISIONS,
     Deletions,
@@ -151,9 +153,13 @@ def test_a_lys_loss_is_the_deletion_of_its_lysine(tmp_path):
     s = _settings(("UNIMOD:313@Protein C-term", "variable"), deletions=Deletions(min_parent_length=4))
     library = build_search_space([fasta], s)
     rows = {p["modified_sequence"]: p for p in library.peptides.to_pylist()}
-    assert "AAGRPEPTIDEK-[UNIMOD:313]" in rows and "AAGRPEPTIDE" not in rows
+    # one row, written as its molecule since decision 126 (AAGRPEPTIDE, the
+    # Lys-loss on its span's edge), and the deletion of the lysine a route
+    # of it (until then, beside AAGRPEPTIDEK-[UNIMOD:313], it could not say
+    # how it made the row)
+    assert "AAGRPEPTIDE" in rows and (None, "UNIMOD:313") in _edge_losses(library, "AAGRPEPTIDE")
     deleted = set(library.peptide_deletions.column("peptide_id").to_pylist())
-    assert rows["AAGRPEPTIDEK-[UNIMOD:313]"]["peptide_id"] not in deleted
+    assert rows["AAGRPEPTIDE"]["peptide_id"] in deleted
     assert not _twice(library)
 
 
@@ -216,7 +222,8 @@ def test_partial_coverage_keeps_only_the_molecule_no_other_route_makes(tmp_path)
     library = build_search_space([fasta], s)
     forms = _forms(library)
     assert "[UNIMOD:765]-MAEPTIDEK" not in forms and "AEPTIDEK" in forms
-    assert "[UNIMOD:765]-MAEPTIDEK-[UNIMOD:2]" in forms
+    # written as its molecule since decision 126
+    assert "AEPTIDEK-[UNIMOD:2]" in forms and _edge_losses(library, "AEPTIDEK-[UNIMOD:2]") == {("UNIMOD:765", None)}
     assert _claims(library, "AEPTIDEK") == {"A", "B"}
     assert not _twice(library)
 
@@ -230,10 +237,14 @@ def test_a_met_loss_target_stays_a_target_beside_the_deletion_of_its_met(tmp_pat
     s = _settings(("UNIMOD:765", kind), deletions=Deletions(min_parent_length=4), missed=0)
     library = build_search_space([fasta], s)
     rows = {p["modified_sequence"]: p for p in library.peptides.to_pylist()}
-    assert "[UNIMOD:765]-MPEPTIDEK" in rows and "PEPTIDEK" not in rows
-    assert _claims(library, "[UNIMOD:765]-MPEPTIDEK") == {"A"}
+    # written as its molecule since decision 126: a target by its span, the
+    # deletion of its Met a route of it (until then, beside the target
+    # [UNIMOD:765]-MPEPTIDEK, the deletion could not say how it made it)
+    assert "PEPTIDEK" in rows and not rows["PEPTIDEK"]["is_decoy"]
+    assert _edge_losses(library, "PEPTIDEK") == {("UNIMOD:765", None)}
+    assert _claims(library, "PEPTIDEK") == {"A"}
     deleted = set(library.peptide_deletions.column("peptide_id").to_pylist())
-    assert rows["[UNIMOD:765]-MPEPTIDEK"]["peptide_id"] not in deleted
+    assert rows["PEPTIDEK"]["peptide_id"] in deleted
 
 
 def test_a_met_loss_is_not_lost_to_a_deletion_dropped_as_an_il_twin(tmp_path):
@@ -364,7 +375,10 @@ def test_a_deletions_residue_loss_leaves_the_deletions_own_minimum(tmp_path):
     rows = {p["modified_sequence"]: p["peptide_id"] for p in library.peptides.to_pylist()}
     shortest = min(len(molecule(f)) for f, pid in rows.items() if pid in deleted)
     assert shortest == 6
-    assert rows.get("[UNIMOD:765]-MGEPTIK") in deleted
+    # written as its molecule since decision 126, the deletion's Met-loss on
+    # its deletion row
+    assert rows.get("GEPTIK") in deleted
+    assert ("GEPTIK", "UNIMOD:765", None) in loss_routes(library)
 
 
 # ── science (b): the compound dipeptide ─────────────────────────────────
@@ -438,11 +452,31 @@ def test_a_removed_residue_licenses_no_neutral_loss(lossy, plain):
 
 
 def test_koina_counts_the_fragments_on_dead_bonds(tmp_path):
-    from constellation.massspec.library.koina.api import predict_library
-
     fasta = _fasta(tmp_path, "MPEPTIDEKLVNELTEFAKSAMPLER")
     s = _settings(("UNIMOD:765", "variable"), missed=0, min_length=6, decoys=())
     library = build_search_space([fasta], s)
+    # Since decision 126 a search space writes every row as its molecule
+    # (PEPTIDEK), so none has a dead bond: a library another producer wrote
+    # through the loss ([UNIMOD:765]-MPEPTIDEK) still has one
+    _out, plain = _koina(library)
+    assert plain.n_dead_bond_fragments == 0
+    peptides = library.peptides
+    spelled = ["[UNIMOD:765]-MPEPTIDEK" if m == "PEPTIDEK" else m
+               for m in peptides.column("modified_sequence").to_pylist()]  # fmt: skip
+    assert "[UNIMOD:765]-MPEPTIDEK" in spelled
+    peptides = peptides.set_column(peptides.schema.get_field_index("modified_sequence"), "modified_sequence",
+                                   pa.array(spelled, pa.string()))  # fmt: skip
+    peptides = peptides.set_column(peptides.schema.get_field_index("sequence"), "sequence",
+                                   pa.array([parse_proforma(m).sequence for m in spelled], pa.string()))  # fmt: skip
+    library = Library(proteins=library.proteins, peptides=peptides, precursors=library.precursors,
+                      fragments=library.fragments, protein_peptide=library.protein_peptide)  # fmt: skip
+    out, stats = _koina(library)
+    dead = out.metadata_extras["x.massspec.prediction.report"]["fragments_on_dead_bonds"]
+    assert dead > 0 and stats.n_dead_bond_fragments == dead
+
+
+def _koina(library):
+    from constellation.massspec.library.koina.api import predict_library
 
     class Client:
         model_inputs = {"peptide_sequences": ((-1, 1), "BYTES"), "precursor_charges": ((-1, 1), "INT32"),
@@ -465,10 +499,8 @@ def test_koina_counts_the_fragments_on_dead_bonds(tmp_path):
                         j += 1
             return {"intensities": inten, "mz": mz, "annotation": ann}
 
-    out, stats = predict_library(library=library, ms2_model_name="Prosit_2025_intensity_22PTM", rt_model_name=None,
-                                 collision_energy=30.0, ms2_client=Client(), on_unsupported="skip")  # fmt: skip
-    dead = out.metadata_extras["x.massspec.prediction.report"]["fragments_on_dead_bonds"]
-    assert dead > 0 and stats.n_dead_bond_fragments == dead
+    return predict_library(library=library, ms2_model_name="Prosit_2025_intensity_22PTM", rt_model_name=None,
+                           collision_energy=30.0, ms2_client=Client(), on_unsupported="skip")  # fmt: skip
 
 
 # ── boundaries F5, F7, I2 ───────────────────────────────────────────────

@@ -531,7 +531,9 @@ def _route_edits(edits: list[str], losses: tuple[str, ...]) -> list[str]:
     counted twice, so ``[UNIMOD:766]-MMAEPTDEK[UNIMOD:1]``, 42 Da heavier,
     shared its identity family). The spelling holds what the loss leaves
     whenever a loss is recorded (the route's sequence less the residue is
-    the spelling's, and the two are one molecule)."""
+    the spelling's, and the two are one molecule). Since decision 126 a
+    search space writes every row as its molecule, so a row's own edits
+    hold no loss, and its span routes' losses are on their edges."""
     if not losses:
         return list(edits)
     from constellation.massspec.library.search_space import _LOSS_LEAVES

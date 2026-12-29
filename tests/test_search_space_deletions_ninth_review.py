@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 import numpy as np
 import pyarrow.compute as pc
 import pytest
+from _search_space_routes import loss_routes
 
 from constellation.core.sequence.proforma import format_proforma, parse_proforma
 from constellation.core.sequence.protein import (
@@ -175,38 +176,30 @@ def test_ladders_with_losses_look_up_a_residue_loss_peptide():
 
 
 @pytest.mark.parametrize(
-    ("rule", "spelled", "dead_ions"),
-    [("UNIMOD:765", "[UNIMOD:765]-MPEPTIDEK", {(int(IonType.B), 1), (int(IonType.Y), 8)}),
-     ("UNIMOD:313@Protein C-term", "QTALVELLK-[UNIMOD:313]", None)],
+    ("rule", "molecule", "losses"),
+    [("UNIMOD:765", "PEPTIDEK", ("UNIMOD:765", None)),
+     ("UNIMOD:313@Protein C-term", "QTALVELL", (None, "UNIMOD:313"))],
 )  # fmt: skip
-def test_predict_onto_drops_and_counts_the_ions_of_dead_bonds(tmp_path, rule, spelled, dead_ions):
-    # 2c9e0df: ValueError for the whole library; 400f44c: phantom b1 and y8
+def test_predict_onto_drops_and_counts_the_ions_of_dead_bonds(tmp_path, rule, molecule, losses):
+    # 2c9e0df: ValueError for the whole library; 400f44c: phantom b1 and y8.
+    # Since decision 126 (the Claude review of decision 125, H-1) a search
+    # space writes every row as its molecule, its residue loss on its
+    # span's edge, so none of its rows has a dead bond: every b and y of the
+    # molecule is predicted, and none is counted as dead
     lib = _prediction_space(tmp_path, rule)
     peptides = {p["peptide_id"]: p["modified_sequence"] for p in lib.peptides.to_pylist()}
-    assert spelled in peptides.values()
+    assert (molecule, *losses) in loss_routes(lib, decoys=False)
     out, report = predict_onto(lib, {"fragments": EveryIon()})
     frags = out.fragments
     mz = frags.column("mz_theoretical").to_numpy()
     assert np.isfinite(mz).all()
     precursor_of = {r["precursor_id"]: peptides[r["peptide_id"]] for r in out.precursors.to_pylist()}
-    on_loss = [r for r in frags.to_pylist() if precursor_of[r["precursor_id"]] == spelled]
-    L = len(parse_proforma(spelled).sequence)
-    form = parse_proforma(spelled)
-    dead = set(dead_bonds(L, removed_residues(form)))
-    assert on_loss and not [r for r in on_loss if r["position"] in dead]
-    # every b and y of the bonds left, once per precursor charge
-    n_precursors = sum(1 for v in precursor_of.values() if v == spelled)
-    assert len(on_loss) == n_precursors * 2 * (L - 1 - len(dead))
-    # every precursor's, its decoys' included
-    expected = 0
-    for v in precursor_of.values():
-        f = parse_proforma(v)
-        expected += 2 * len(dead_bonds(len(f.sequence), removed_residues(f)))
-    assert report.fragments_on_dead_bonds == expected > 0
+    on_loss = [r for r in frags.to_pylist() if precursor_of[r["precursor_id"]] == molecule]
+    L = len(molecule)
+    n_precursors = sum(1 for v in precursor_of.values() if v == molecule)
+    assert on_loss and len(on_loss) == n_precursors * 2 * (L - 1)
+    assert report.fragments_on_dead_bonds == 0
     assert report.to_dict()["fragments_on_dead_bonds"] == report.fragments_on_dead_bonds
-    if dead_ions is not None:
-        assert not {(r["ion_type"], r["position"] + 1 if r["ion_type"] == IonType.B else L - 1 - r["position"])
-                    for r in on_loss} & dead_ions  # fmt: skip
 
 
 def test_a_dlib_is_written_from_a_prediction_of_a_residue_loss_space(tmp_path):
@@ -220,11 +213,11 @@ def test_a_dlib_is_written_from_a_prediction_of_a_residue_loss_space(tmp_path):
     back = load_library(path)
     peptides = {p["peptide_id"]: p["modified_sequence"] for p in back.peptides.to_pylist()}
     precursor_of = {r["precursor_id"]: peptides[r["peptide_id"]] for r in back.precursors.to_pylist()}
-    met_loss = [r for r in back.fragments.to_pylist() if "MPEPTIDEK" in precursor_of[r["precursor_id"]]
-                and precursor_of[r["precursor_id"]].startswith("[")]  # fmt: skip
+    # the Met-loss molecule, written PEPTIDEK since decision 126: every bond
+    met_loss = [r for r in back.fragments.to_pylist() if precursor_of[r["precursor_id"]] == "PEPTIDEK"]
     assert met_loss
     assert np.isfinite([r["mz_theoretical"] for r in met_loss]).all()
-    assert 0 not in {r["position"] for r in met_loss if r["ion_type"] is not None}
+    assert 0 in {r["position"] for r in met_loss if r["ion_type"] is not None}
 
 
 def test_the_reported_mz_check_skips_dead_bonds(tmp_path):
@@ -389,22 +382,24 @@ def test_a_met_loss_is_not_built_beside_the_deletion_of_its_met(tmp_path):
         s = _settings(("UNIMOD:765", "variable"), excise=excise, deletions=Deletions(min_parent_length=4), missed=0)
         library = build_search_space([fasta], s)
         forms = _forms(library)
-        assert ("[UNIMOD:765]-MPEPTIDEK" in forms) is not excise and ("PEPTIDEK" in forms) is excise
-        assert ("[UNIMOD:765]-MMSTDEQK" in forms) is not excise and ("MSTDEQK" in forms) is excise
+        # written as its molecule since decision 126, its Met-loss on the
+        # span's edge (beside the excised span's, with excision)
+        routes = loss_routes(library, decoys=False)
+        assert "PEPTIDEK" in forms and "MSTDEQK" in forms
+        assert ("PEPTIDEK", "UNIMOD:765", None) in routes and ("MSTDEQK", "UNIMOD:765", None) in routes
         families = {p["modified_sequence"]: p["peptide_id"] for p in library.peptides.to_pylist()}
         deleted = set(library.peptide_deletions.column("peptide_id").to_pylist())
         counts = library.metadata["x.constellation.search_space"]["counts"]
         # Since decision 113 (PI, 2026-12-28) the deletion is a route of the
-        # target: recorded on the excised span's PEPTIDEK; beside
-        # [UNIMOD:765]-MPEPTIDEK, whose spelled sequence no deletion of
-        # MPEPTIDEK leaves, it cannot say how it makes the row, and is
-        # counted as unrecorded.
-        assert (families.get("PEPTIDEK", families.get("[UNIMOD:765]-MPEPTIDEK")) in deleted) is excise
-        assert counts.get("routes_unrecorded", 0) >= (0 if excise else 1)
+        # target, recorded on PEPTIDEK. Until decision 126, beside
+        # [UNIMOD:765]-MPEPTIDEK (excision off), whose spelled sequence no
+        # deletion of MPEPTIDEK leaves, it could not say how it made the
+        # row, and was counted as unrecorded; the row is PEPTIDEK now.
+        assert families["PEPTIDEK"] in deleted
+        assert counts.get("routes_unrecorded", 0) == 0
         # ``deletions_equal_to_target`` counts only deletions with a route
         # recorded (the Claude review of decisions 113–116, science F2b)
-        assert counts["deletions_equal_to_target"] >= (1 if excise else 0)
-        assert counts["deletions_equal_to_target"] + counts.get("routes_unrecorded", 0) >= 1
+        assert counts["deletions_equal_to_target"] >= 1
         assert count_search_space([fasta], s)["peptidoforms_planned"] == counts["peptidoforms_planned"]
 
 
@@ -413,8 +408,10 @@ def test_a_met_loss_is_built_where_its_twin_carries_a_fixed_n_terminal_modificat
     # 2c9e0df: not built, though the excised twin is acetylated (or TMT)
     fasta = _fasta(tmp_path, "MPEPTIDEKAAGR")
     s = _settings(("UNIMOD:765", "variable"), (fixed, "fixed"), excise=True, missed=0)
-    forms = _forms(build_search_space([fasta], s))
-    assert [f for f in forms if f.startswith("[UNIMOD:765]-MPEPTIDEK")], forms
+    library = build_search_space([fasta], s)
+    # the Met-loss molecule PEPTIDEK, unmodified at its N-terminus beside
+    # the excised twin's fixed modification (written so since decision 126)
+    assert ("PEPTIDEK", "UNIMOD:765", None) in loss_routes(library), _forms(library)
 
 
 def test_a_met_loss_is_not_built_beside_an_internal_span_of_its_rest(tmp_path):
@@ -433,14 +430,20 @@ def test_a_deletion_of_the_met_a_fixed_met_loss_removes_is_the_target(tmp_path):
     s = _settings(("UNIMOD:765", "fixed"), deletions=Deletions(min_parent_length=4), missed=1)
     library = build_search_space([fasta], s)
     rows = {p["modified_sequence"]: p for p in library.peptides.to_pylist()}
-    assert "[UNIMOD:765]-MPEPTIDEK" in rows and "PEPTIDEK" not in rows
-    # the deletion MMSTEPK (of MKMSTEPK) spelled with the fixed loss is the
-    # span MSTEPK's molecule
-    assert "[UNIMOD:765]-MMSTEPK" not in rows and "MSTEPK" in rows
+    # written as its molecule since decision 126: PEPTIDEK, through the
+    # fixed loss on its span's edge, and the deletion of its Met a route of
+    # it
+    routes = loss_routes(library)
+    assert "PEPTIDEK" in rows and ("PEPTIDEK", "UNIMOD:765", None) in routes
+    deleted = set(library.peptide_deletions.column("peptide_id").to_pylist())
+    assert rows["PEPTIDEK"]["peptide_id"] in deleted
+    # the deletion MMSTEPK (of MKMSTEPK) through the fixed loss is the span
+    # MSTEPK's molecule, a route of it
+    assert "MSTEPK" in rows and ("MSTEPK", "UNIMOD:765", None) in routes
     counts = library.metadata["x.constellation.search_space"]["counts"]
-    # recorded or, where the target's spelling cannot say how the deletion
-    # makes it, counted as unrecorded (science F2b)
-    assert counts["deletions_equal_to_target"] + counts.get("routes_unrecorded", 0) >= 2
+    # recorded (until decision 126 some were counted as unrecorded, the
+    # target's spelling unable to say how the deletion made it)
+    assert counts["deletions_equal_to_target"] >= 2 and counts.get("routes_unrecorded", 0) == 0
 
 
 def test_a_deletions_residue_loss_leaves_its_minimum_length(tmp_path):
@@ -452,13 +455,11 @@ def test_a_deletions_residue_loss_leaves_its_minimum_length(tmp_path):
     library = build_search_space([fasta], s)
     forms = _forms(library)
     assert "MAK" in forms and "MPK" in forms
-    # the span's Met-loss (APK, 3 residues) stands, spelled by the target's
-    # span, beside no deletion; no deletion's Met-loss (2 residues) is made
-    targets = [f for f in forms if f.startswith("[UNIMOD:765]")
-               and not library.peptides.filter(pc.equal(library.peptides.column("modified_sequence"), f))
-               .column("is_decoy")[0].as_py()]  # fmt: skip
-    assert targets == ["[UNIMOD:765]-MAPK"]
-    assert "APK" not in forms
+    # the span's Met-loss (APK, 3 residues) stands, written as its molecule
+    # since decision 126, beside no deletion; no deletion's Met-loss (2
+    # residues) is made
+    assert loss_routes(library, decoys=False) == {("APK", "UNIMOD:765", None)}
+    assert "AK" not in forms and "PK" not in forms
     counts = library.metadata["x.constellation.search_space"]["counts"]
     assert count_search_space([fasta], s)["peptidoforms_planned"] == counts["peptidoforms_planned"]
 
@@ -468,12 +469,16 @@ def test_a_target_met_loss_does_not_yield_to_a_decoy(tmp_path):
     # protein, a decoy, makes PEPTIDEK, which is the target's
     # [UNIMOD:765]-MPEPTIDEK (since the tenth Claude review of §2 one row,
     # the target's, which its decoy protein does not claim)
+    # Since decision 126 (the Claude review of decision 125, M-2) a residue
+    # loss beside reverse-protein decoys is refused (reverse-interior is the
+    # preferred method), so this is reached only with the PI's preferred
+    # decoys, where a target's molecule is never a decoy's
+    with pytest.raises(ValueError, match=r"residue-loss rules \(UNIMOD:765\)"):
+        _settings(("UNIMOD:765", "variable"), missed=0, decoys=(DecoySet("reverse-protein"),))
     fasta = _fasta(tmp_path, "MPEPTIDEKAAGR", "GGRKEDITPEP")
-    s = _settings(("UNIMOD:765", "variable"), missed=0, decoys=(DecoySet("reverse-protein"),))
-    library = build_search_space([fasta], s)
+    library = build_search_space([fasta], _settings(("UNIMOD:765", "variable"), missed=0))
     rows = {p["modified_sequence"]: p["is_decoy"] for p in library.peptides.to_pylist()}
-    assert "PEPTIDEK" not in rows
-    assert rows.get("[UNIMOD:765]-MPEPTIDEK") is False
+    assert rows.get("PEPTIDEK") is False
 
 
 # a form's molecule, every residue loss written as its residue's absence
@@ -554,8 +559,10 @@ def test_the_search_space_builds_the_displaced_form_labelled(tmp_path):
                   min_length=1)  # fmt: skip
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", ExperimentalWarning)
-        forms = _forms(build_search_space([fasta], s))
-    assert "[UNIMOD:765]-MK[UNIMOD:259]" in forms and "[UNIMOD:765]-MK" not in forms
+        library = build_search_space([fasta], s)
+    # written as its molecule since decision 126: the labelled lysine
+    assert ("K[UNIMOD:259]", "UNIMOD:765", None) in loss_routes(library)
+    assert "K" not in _forms(library)
 
 
 # ── boundaries I2: the molecule meets min_length ───────────────────────
@@ -568,8 +575,10 @@ def test_a_residue_loss_leaves_at_least_min_length_residues(tmp_path):
     s = _settings(("UNIMOD:765", "variable"), ("UNIMOD:313@C-term", "variable"), min_length=2, missed=1)
     library = build_search_space([fasta], s)
     forms = _forms(library)
-    assert "[UNIMOD:765]-MAK-[UNIMOD:313]" not in forms and "[UNIMOD:765]-MK" not in forms
-    assert {"[UNIMOD:765]-MAK", "MAK-[UNIMOD:313]"} <= set(forms)
+    # written as their molecules since decision 126: no lone A or K
+    assert "A" not in forms and "K" not in forms
+    routes = loss_routes(library, decoys=False)
+    assert {("AK", "UNIMOD:765", None), ("MA", None, "UNIMOD:313")} <= routes
     for f in forms:
         form = parse_proforma(f)
         assert len(form.sequence) - len(removed_residues(form)) >= 2, f
@@ -683,10 +692,11 @@ def test_the_glycine_losss_ions_keep_its_nitrogen():
      ((("UNIMOD:313@Protein C-term", "variable"),), dict())],
 )  # fmt: skip
 def test_every_residue_loss_space_carries_the_third_chemistry_revision(rules, digestion):
-    # 2c9e0df: revision 2 (and the third row none); 4 since the tenth review
+    # 2c9e0df: revision 2 (and the third row none); 4 since the tenth review,
+    # 6 since decision 126
     s = SearchSpaceSettings(digestion=Digestion(**digestion), rules=tuple(ModRule.parse(r, k) for r, k in rules))
-    assert MODE_REVISIONS["residue_chemistry"] == 5
-    assert search_space_revisions(s) == {"residue_chemistry": 5}
+    assert MODE_REVISIONS["residue_chemistry"] == 6
+    assert search_space_revisions(s) == {"residue_chemistry": 6}
 
 
 # ── boundaries I3: the refusal names the rule's terminus ───────────────
