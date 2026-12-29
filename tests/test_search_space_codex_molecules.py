@@ -167,7 +167,8 @@ def test_h1_a_766_route_counts_its_acetyl_once(tmp_path):
                  decoys=(), deletions=True)  # fmt: skip
     fam = {r["peptide_id"]: r["identity_family"] for r in peptide_families(lib).to_pylist()}
     by = {r["modified_sequence"]: fam[r["peptide_id"]] for r in _rows(lib)}
-    heavier = [s for s in by if s.startswith("[UNIMOD:766]-MMAEPTDEK") and "K[UNIMOD:1]" in s]
+    # written as its molecule, Ac-MAEPTDEK, since decision 126
+    heavier = [s for s in by if s.startswith("[UNIMOD:1]-MAEPTDEK") and "K[UNIMOD:1]" in s]
     assert heavier and "[UNIMOD:1]-AEPTMDEK" in by
     for s in heavier:
         # its family is that of the molecule of its mass, Ac-AEPTMDEK with

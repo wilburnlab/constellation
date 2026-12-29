@@ -17,6 +17,7 @@ from dataclasses import replace
 
 import numpy as np
 import pytest
+from _search_space_routes import loss_routes
 from test_search_space_deletions_second_review import cli
 
 from constellation.core.chem.modifications import UNIMOD
@@ -342,8 +343,10 @@ def test_silac_lysine_with_lys_loss_is_the_peptide_without_it(tmp_path):
     s = _settings(ModRule.parse("UNIMOD:259@K", "fixed"), ModRule.parse("UNIMOD:313@Protein C-term", "variable"))
     library = build_search_space([fasta], s)
     forms = _forms(library)
-    # 9eacac0: GGDLLTEAFK[UNIMOD:259]-[UNIMOD:313], 929.4586 (+8.0142)
-    assert "GGDLLTEAFK-[UNIMOD:313]" in forms
+    # 9eacac0: GGDLLTEAFK[UNIMOD:259]-[UNIMOD:313], 929.4586 (+8.0142);
+    # written as its molecule since decision 126
+    assert ("GGDLLTEAF", None, "UNIMOD:313") in loss_routes(library, decoys=False)
+    assert mass("GGDLLTEAF") == pytest.approx(921.4444, abs=1e-4)
     assert not any("[UNIMOD:259]-[UNIMOD:313]" in f for f in forms)
     assert mass("GGDLLTEAFK-[UNIMOD:313]") == pytest.approx(921.4444, abs=1e-4)
     assert len(forms) == count_search_space([fasta], s)["peptidoforms"] + count_search_space([fasta], s).get(
@@ -357,9 +360,12 @@ def test_silac_methionine_with_met_loss_is_the_peptide_without_it(tmp_path, kind
     # M2): 13C5 15N1 methionine (UNIMOD:268) is removed with the methionine.
     fasta = _fasta(tmp_path, "MPEPTIDEK")
     s = _settings(ModRule.parse("UNIMOD:268@M", kind), ModRule.parse("UNIMOD:765@Protein N-term", "variable"))
-    forms = _forms(build_search_space([fasta], s))
-    assert "[UNIMOD:765]-MPEPTIDEK" in forms
-    assert not any(f.startswith("[UNIMOD:765]-M[") for f in forms)
+    library = build_search_space([fasta], s)
+    forms = _forms(library)
+    # written as its molecule since decision 126: PEPTIDEK, its Met (and
+    # the Met's label) gone
+    assert ("PEPTIDEK", "UNIMOD:765", None) in loss_routes(library, decoys=False)
+    assert not any("UNIMOD:765" in f for f in forms)
     assert ("M[UNIMOD:268]PEPTIDEK" in forms) and (("MPEPTIDEK" in forms) == (kind == "variable"))
     counts = count_search_space([fasta], s)
     assert len(forms) == counts["peptidoforms"] + counts.get("decoy_peptidoforms", 0)
@@ -368,9 +374,11 @@ def test_silac_methionine_with_met_loss_is_the_peptide_without_it(tmp_path, kind
 def test_silac_arginine_with_arg_loss_is_the_peptide_without_it(tmp_path):
     fasta = _fasta(tmp_path, "STEPTIDER")
     s = _settings(ModRule.parse("UNIMOD:267@R", "fixed"), ModRule.parse("UNIMOD:1287@Protein C-term", "variable"))
-    forms = _forms(build_search_space([fasta], s))
-    # 9eacac0: STEPTIDER[UNIMOD:267]-[UNIMOD:1287], 900.3952 (+10.0083)
-    assert "STEPTIDER-[UNIMOD:1287]" in forms
+    library = build_search_space([fasta], s)
+    # 9eacac0: STEPTIDER[UNIMOD:267]-[UNIMOD:1287], 900.3952 (+10.0083);
+    # written as its molecule since decision 126
+    assert ("STEPTIDE", None, "UNIMOD:1287") in loss_routes(library, decoys=False)
+    assert mass("STEPTIDE") == pytest.approx(890.3869, abs=1e-4)
     assert mass("STEPTIDER-[UNIMOD:1287]") == pytest.approx(890.3869, abs=1e-4)
 
 
@@ -378,11 +386,13 @@ def test_silac_arginine_with_arg_loss_is_the_peptide_without_it(tmp_path):
 def test_met_loss_takes_the_methionines_oxidation(tmp_path, kind):
     fasta = _fasta(tmp_path, "MPEPTIDEK")
     s = _settings(ModRule.parse("UNIMOD:765", "variable"), ModRule.parse("UNIMOD:35@M", kind))
-    forms = _forms(build_search_space([fasta], s))
+    library = build_search_space([fasta], s)
+    forms = _forms(library)
     # 9eacac0: [UNIMOD:765]-M[UNIMOD:35]PEPTIDEK (943.4498); with the
-    # oxidation fixed the Met-loss product itself was never made
-    assert "[UNIMOD:765]-MPEPTIDEK" in forms
-    assert not any(f.startswith("[UNIMOD:765]-M[") for f in forms)
+    # oxidation fixed the Met-loss product itself was never made. Written
+    # as its molecule, PEPTIDEK, since decision 126
+    assert ("PEPTIDEK", "UNIMOD:765", None) in loss_routes(library, decoys=False)
+    assert not any("UNIMOD:765" in f for f in forms)
     assert mass("[UNIMOD:765]-MPEPTIDEK") == pytest.approx(927.4549, abs=1e-4)
 
 

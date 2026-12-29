@@ -2589,6 +2589,98 @@ normalised chemistry their own way.
      479,090 after, of which 13,957 were spelled through a loss before and none after; 0 own-twin decoys,
      29 classes split, 500 routes unrecorded (decision 121's count) before and after.
 
+#### The Claude review of decision 125 (2026-12-29)
+
+A Claude review of `21b0705..4c35f39` (`/var/tmp/ladder-review/claude/s2-d125.md`, probes in
+`/var/tmp/claude-review/s2-d125/probes/`) found one high, two medium and three low defects. Its
+independent oracle found the molecule key sound on about 400 random builds; the defects are where a
+target's spelling and its decoy's had come apart.
+
+126. **Every row written as its molecule; reverse-protein refused beside excision and residue losses.**
+     - **H-1, M-1, L-1: a target is written as its molecule, as its decoy is.** Decision 125 wrote a
+       decoy as its target's molecule but kept the target's spelling through its residue loss, so the
+       two were written differently: JChronologer refused `[UNIMOD:766]-MSEPTIDEK` and
+       `[UNIMOD:765]-MPEPTIDEGAAGR` (`unsupported_modification`) and kept their plainly written decoys
+       (3 targets dropped, 0 decoys; 13,964 targets spelled through a loss on human300 with 765 and
+       766), and the positional isomers `[UNIMOD:766]-MSEPTIDEK` and `SEPTIDEK[UNIMOD:1]` were two
+       families of one while their decoys were one family of two. Now the enumeration writes every form
+       as its molecule (`_residue_loss_molecule`, each terminus by its own rule) and keeps the loss on the
+       edge or deletion row of each route that takes it (`SPAN_PEPTIDE_EDGE.n_loss` / `c_loss`,
+       `PEPTIDE_DELETION_TABLE.n_loss` / `c_loss`), so every route is still recorded. Its modification
+       rows are placed on the molecule (`_placed_on_molecule`: a residue's at its place, a loss's as what
+       it leaves, under the loss's rule). The spelling's rank is `(route kind, writes a label that
+       changes nothing, canonical key)`, which also fixes L-1 (the light protein's Met-loss molecule had
+       been written `<34S>[UNIMOD:765]-MPEPTIDEK`, since `<` sorts before `[`). A labelled UNIMOD:822
+       that makes another molecule (under 15N, decision 104) stays written. Decoys need no trims or
+       moved rows now: `_molecule_trims` and `_with_spelled` are gone. The routes decision 121 counted as
+       unrecorded (a deletion or a loss beside a target spelled through another loss) are recorded:
+       `routes_unrecorded` 500 → 0 on human300. The counter and its CLI line stay, for a route that
+       cannot be written.
+     - **M-2: reverse-protein refused beside initiator-Met excision and residue-loss rules.** Excision
+       (on by default in `Digestion()`) and a residue loss make a target without its terminal residue
+       that the reversed protein has no counterpart of (`MPEPTIDEK` and `PEPTIDEK`, but only
+       `EDITPEPM`: 6 targets, 4 decoys). By the PI's rule for M5 (refuse reverse-protein's edge cases,
+       do not engineer conventions; reverse-interior is preferred), `SearchSpaceSettings` refuses
+       `reverse-protein` beside `excise_initiator_met=True` (the message names
+       `Digestion(excise_initiator_met=False)` and `--no-initiator-met-excision`) and beside any rule
+       of `RESIDUE_LOSSES` (765, 766, 313, 822, 1287), each named, as beside declared termini, with
+       reverse-interior recommended and why.
+     - **L-2:** every peptide's modification rows are its spelling (the test the review asked for, with
+       loss-made molecules carrying Oxidation, labelled and not, with deletions); the mutant that left
+       residue rows at the loss spelling's positions, which passed all of decision 125's tests, is
+       killed.
+     - **L-3:** a directory holding a search space's spans, edges or deletion rows whose `manifest.json`
+       has no search-space record (deleted, or the metadata emptied) is refused as one without
+       `manifest.json` is (`io._refuse_a_space_without_its_record`). No producer writes spans without
+       the record: only `build_search_space` makes spans, and the subsets and `with_content_ids` keep
+       its metadata. A library made by hand with span tables and saved is refused on reading too
+       (`test_massspec_library_provenance.py::test_parquet_dir_round_trip` now stamps a record, and
+       checks the bare one is refused): fail-closed, since such a directory cannot say it is current.
+
+     | Finding | Fix | Tests (`tests/test_search_space_d126.py`) |
+     |---|---|---|
+     | H-1 a predictor dropped loss-spelled targets, kept their decoys | rows written as molecules | `test_h1_a_predictor_refuses_a_target_and_its_decoy_together` (JChronologer's real tokenizer, `FakeBundle`), `test_h1_no_row_is_written_through_a_residue_loss` (5 losses × 3 methods), `test_h1_a_labelled_822_stays_written` (pin) |
+     | M-1 families of different shapes | the same | `test_m1_targets_and_decoys_have_families_of_the_same_sizes` |
+     | M-2 reverse-protein beside excision or a residue loss | refused with the settings | `test_m2_…_refused_…` (4), `test_m2_reverse_protein_without_excision_is_built_and_symmetric` (pin) |
+     | L-1 a label that changes nothing written through a loss | the rank | `test_l1_…` (2 FASTA orders) |
+     | L-2 decoy modification rows untested | — | `test_l2_every_peptides_modification_rows_are_its_spelling` (6 seeds) |
+     | L-3 a manifest without its record accepted | refused | `test_l3_…` (2), a current bundle read (pin) |
+
+     **Fails before:** 31 of the file's 34 tests fail on `4c35f39`; the 3 that pass are pins (the
+     labelled 822, reverse-protein without excision, a current bundle read). The L-2 tests fail there on
+     their check that a loss-made molecule carries its oxidation on a route (rows spelled through the
+     loss had none to check); their row check passes on `4c35f39`, whose rows were right. Mutants, each
+     killed by the file: the spelling through the loss, no position shift (killed by the L-2 test
+     alone), no leaving written for a loss, no label rank, no excision refusal, no loss refusal, and the
+     manifest check alone. The review's oracles (`p7_oracle.py`, `p8_oracle2.py`) on 220 random builds
+     (reverse-interior 80, shuffle-interior 40, reverse-c-fixed 40, two sets 60, three FASTA orders
+     each): 0 defects; their reverse-protein runs with residue losses are now refused. The probes:
+     `p16_predict.py` 0 targets and 0 decoys dropped (3 and 0 before); `p10_famsym.py` targets and
+     decoys of one family shape; `p5_labeltie.py` `PEPTIDEK` and `PEDITPEK` with no label row;
+     `p14_rpexc.py` refused; `p13_manifest.py` all four variants refused.
+
+     **Revisions:** `MODE_REVISIONS` `residue_chemistry` 6 (every space with a residue loss changes its
+     rows) and `reverse_protein` 2 (a reverse-protein space made with excision is no longer buildable,
+     and every one is rebuilt or refused); `SEARCH_SPACE_LAYOUT` stays 4, `labels` 3, `deletions` 3 and
+     `FAMILY_FINGERPRINT_VERSION` 6 (a family table records its space's provenance, and these revisions
+     make an older one stale). Pins changed, each now asking for the molecule and its route's loss
+     (`tests/_search_space_routes.loss_routes`) where it asked for a loss spelling:
+     `test_search_space_deletions{,_second_review,_seventh_review,_eighth_review,_ninth_review,
+     _tenth_review}.py`, `test_search_space_il_and_routes.py`, `test_search_space_il_routes_review.py`,
+     `test_search_space_codex_molecules.py`, `test_search_space.py`, `test_search_space_pre_scoring.py`,
+     `test_massspec_library_provenance.py`.
+     The reverse-protein baseline of `test_search_space_deletions.py` is built without excision, its
+     digests main's (`7a7674b`) for that configuration. Two prediction tests that counted the dead bonds
+     of a loss-spelled search-space row now find none (a search space has no such row), and Koina's
+     dead-bond count is tested on a library written through the loss by hand. Unrecorded-route tests
+     now find the routes recorded; the reverse-protein tests with a Met-loss now expect the refusal.
+
+     **Measured on human300** (`Deletions()`, reverse-interior; one build at a time,
+     `/var/tmp/s2-d126/{measure,loss_measure}.py`). Default rules: 78.1 s on `4c35f39`, 74.3 s after,
+     the same 472,534 targets and 472,321 decoys and the same I/L counts. Variable UNIMOD:765 and 766,
+     excision off: 80.4 s before and after, the same 479,090 decoys; targets spelled through a loss
+     13,964 → 0; `routes_unrecorded` 500 → 0.
+
 #### Confirmed by the PI, 2026-12-28
 
 The PI accepted, as documented where each is decided:

@@ -105,7 +105,20 @@ needs no convention, since a decoy is made from a peptide its target's protein a
 Reversing a whole protein moves the cleavage residues off the peptides' ends and has no counterpart of
 a processed terminus: `reverse-protein` beside declared mature-chain termini (`--protein-terminus`) is
 refused with the settings (ladder-evidence §2 decision 125; until then the reversed proteins silently
-lost the termini). `reverse-protein` is kept for comparison only.
+lost the termini), and so is it beside initiator-Met excision (on by default: pass
+`--no-initiator-met-excision`, `Digestion(excise_initiator_met=False)`) and beside a residue-loss rule
+(UNIMOD:765, 766, 313, 822, 1287), which make a target without its terminal residue that the reversed
+protein has no counterpart of (`MPEPTIDEK` and `PEPTIDEK`, but only `EDITPEPM`; decision 126, the
+Claude review of decision 125, M-2). `reverse-protein` is kept for comparison only.
+
+**A row is written as the molecule it is**, target and decoy alike (decision 126): a residue loss is
+recorded on the edge (`SPAN_PEPTIDE_EDGE.n_loss` / `c_loss`) or deletion row of each route that takes
+it, never in the spelling. The Met-loss form of `MSEPTIDEK` under UNIMOD:766 is the row
+`[UNIMOD:1]-SEPTIDEK`, its span's edge recording UNIMOD:766. Until then a target was spelled through its
+loss (`[UNIMOD:766]-MSEPTIDEK`) while its decoy was written plainly, so a predictor refused the target
+and kept its decoy, and the two had identity families of different shapes. The one exception is a
+labelled UNIMOD:822 that makes another molecule than the amidated shorter span (under 15N), which stays
+written.
 
 **Peptide-level decoys** permute a target's residues with `permute_peptidoform`: modifications
 move with their residues, while terminal modifications and labels stay put. A decoy therefore has

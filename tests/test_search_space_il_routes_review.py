@@ -92,21 +92,23 @@ def test_a_decoy_deletion_equal_to_a_decoy_once_a_label_is_dropped_is_its_route(
 
 def test_a_decoy_deletion_through_a_met_loss_equal_to_a_decoy_is_its_route(tmp_path):
     """The same with the deletion spelled through a Met loss (excision on):
-    [UNIMOD:765]-MAPECPTIDEK less its A, labelled, is the light decoy
-    PEC[UNIMOD:368]PTIDEK; both routes, the Met-loss one with its loss, are
-    recorded on it. With M8 they sat on a second row,
-    <34S>PEC[UNIMOD:368]PTIDEK."""
-    target, decoy = _mirror(
-        tmp_path, {"A": "MAPECPTIDEK", "B": "PECPTIDEK"}, rules=(MET_LOSS, DHA), labels=LABEL, excise=True
-    )
-    d = _namespace(decoy, decoy=True)
-    assert "<34S>PEC[UNIMOD:368]PTIDEK" not in d
-    assert d["PEC[UNIMOD:368]PTIDEK"] == {
+    [UNIMOD:765]-MAPECPTIDEK less its A, labelled, was the light decoy
+    PEC[UNIMOD:368]PTIDEK, both routes recorded on it (with M8 they sat on
+    a second row). Since decision 126 (the Claude review of decision 125,
+    M-2) reverse-protein decoys are refused beside a residue loss and
+    beside initiator-Met excision, so no decoy protein makes such a route;
+    the target side keeps both."""
+    with pytest.raises(ValueError, match="reverse-protein decoys cannot be made beside initiator-Met excision"):
+        _mirror(tmp_path, {"A": "MAPECPTIDEK", "B": "PECPTIDEK"}, rules=(MET_LOSS, DHA), labels=LABEL, excise=True)
+    target = _build(tmp_path / "t", {"A": "MAPECPTIDEK", "B": "PECPTIDEK"}, rules=(MET_LOSS, DHA), labels=LABEL,
+                    excise=True)  # fmt: skip
+    t = _namespace(target, decoy=False)
+    assert "<34S>PEC[UNIMOD:368]PTIDEK" not in t
+    assert t["PEC[UNIMOD:368]PTIDEK"] == {
         ("APECPTIDEK", 0, "A", None, None),
         ("MAPECPTIDEK", 1, "A", "UNIMOD:765", None),
     }
-    assert d == _namespace(target, decoy=False)
-    assert _counts(decoy)["decoy_deletions_equal_to_decoy"] == _counts(target)["deletions_equal_to_target"] == 2
+    assert _counts(target)["deletions_equal_to_target"] == 2
 
 
 # ── boundaries F3: the family scheme is pinned (mutation M20) ──────────
@@ -156,8 +158,11 @@ def test_the_cli_prints_decoy_routes_and_unrecorded_routes(tmp_path, capsys, cou
     path.write_text(">A\nMAEPTMDEKR\n>B\nGGKAMEPTMDEKR\n")
     parser = argparse.ArgumentParser()
     _build_search_space_parser(parser.add_subparsers())
+    # reverse-interior since decision 126 (reverse-protein is refused beside
+    # a residue loss), where the route is recorded: the target is written
+    # as its molecule, AEPTMDEK
     argv = ["search-space", "--fasta", str(path), "--output-dir", str(tmp_path / "space"), "--deletions",
-            "--variable", "UNIMOD:765@Protein N-term", "--decoys", "reverse-protein", "--no-initiator-met-excision",
+            "--variable", "UNIMOD:765@Protein N-term", "--no-initiator-met-excision",
             "--missed-cleavages", "0", "--min-length", "5"]  # fmt: skip
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
@@ -165,4 +170,6 @@ def test_the_cli_prints_decoy_routes_and_unrecorded_routes(tmp_path, capsys, cou
     out = capsys.readouterr().out
     assert "decoy deletion peptidoforms equal to a decoy" in out
     line = next(x for x in out.splitlines() if "routes unrecorded" in x)
+    assert int(line.split()[-1].replace(",", "")) == 0
+    line = next(x for x in out.splitlines() if "deletion peptidoforms equal to a target" in x)
     assert int(line.split()[-1].replace(",", "")) >= 1

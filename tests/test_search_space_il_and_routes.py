@@ -178,12 +178,13 @@ def test_decoy_routes_are_counted_apart(tmp_path):
 
 def test_a_rows_residue_loss_keeps_its_family_one_composition(tmp_path):
     """AEPTMDEK is MMAEPTMDEK less one M of its run and its first M
-    (UNIMOD:765): one family with [UNIMOD:765]-MMAEPTDEK, its placement
+    (UNIMOD:765): one family with MAEPTDEK (MMAEPTDEK's Met-loss molecule,
+    written [UNIMOD:765]-MMAEPTDEK until decision 126), its placement
     alternative, never with MMAEPTDEK, 131 Da heavier."""
     met_loss = (ModRule.parse("UNIMOD:765@Protein N-term", "variable"),)
     by = _by(_build(tmp_path, {"A": "MMAEPTMDEKR", "B": "GGKAEPTMDEKR"}, rules=met_loss))
     assert ("MMAEPTMDEK", 0, "M", "UNIMOD:765", None) in by["AEPTMDEK"]["routes"]
-    assert by["AEPTMDEK"]["identity_family"] == by["[UNIMOD:765]-MMAEPTDEK"]["identity_family"]
+    assert by["AEPTMDEK"]["identity_family"] == by["MAEPTDEK"]["identity_family"]
     assert by["AEPTMDEK"]["identity_family"] != by["MMAEPTDEK"]["identity_family"]
 
 
@@ -191,14 +192,18 @@ def test_a_rows_residue_loss_keeps_its_family_one_composition(tmp_path):
 
 
 def test_an_unrecorded_route_is_not_counted_as_recorded(tmp_path):
-    """A deletion whose only route onto the target cannot be written (the
-    target spelled [UNIMOD:765]-MAEPTMDEK, the deletion AEPTMDEK) is
-    counted in routes_unrecorded, not in deletions_equal_to_target."""
+    """A deletion whose only route onto the target could not be written (the
+    target spelled [UNIMOD:765]-MAEPTMDEK, the deletion AEPTMDEK) was
+    counted in routes_unrecorded, not in deletions_equal_to_target. Since
+    decision 126 the target is written as its molecule, AEPTMDEK, so the
+    deletion is recorded as its route and counted as such."""
     met_loss = (ModRule.parse("UNIMOD:765@Protein N-term", "variable"),)
     lib = _build(tmp_path, {"A": "MAEPTMDEKR", "B": "GGKAMEPTMDEKR"}, rules=met_loss)
     counts = lib.metadata["x.constellation.search_space"]["counts"]
-    assert counts["routes_unrecorded"] >= 1
-    assert counts["deletions_equal_to_target"] == 0
+    assert counts.get("routes_unrecorded", 0) == 0
+    assert counts["deletions_equal_to_target"] >= 1
+    by = _by(lib)
+    assert ("AMEPTMDEK", 1, "M", None, None) in by["AEPTMDEK"]["routes"]
 
 
 # ── boundaries F2: the population covers the span edges ────────────────
@@ -411,12 +416,15 @@ def test_the_build_is_the_oracles(tmp_path, seed):
 
 @pytest.mark.parametrize("seed", range(12))
 def test_no_identity_family_holds_two_masses_with_met_loss_and_decoys(tmp_path, seed):
-    """Science F1 at random: with a variable Met-loss and reverse-protein
-    decoys, every identity family is one composition (one neutral mass)."""
+    """Science F1 at random: with a variable Met-loss and decoys, every
+    identity family is one composition (one neutral mass). Reverse-interior
+    decoys since decision 126 (reverse-protein is refused beside a residue
+    loss)."""
     rng = random.Random(1000 + seed)
     proteins = {k: "M" + v for k, v in _random_proteins(rng, rng.randint(2, 4)).items()}
     met_loss = (ModRule.parse("UNIMOD:765@Protein N-term", "variable"),)
-    lib = _build(tmp_path, proteins, rules=met_loss, decoys=(DecoySet("reverse-protein"),), excise=rng.random() < 0.5)
+    excise = rng.random() < 0.5
+    lib = _build(tmp_path, proteins, rules=met_loss, decoys=(DecoySet("reverse-interior"),), excise=excise)
     mass = {}
     for r in lib.precursors.to_pylist():
         mass[r["peptide_id"]] = round((r["precursor_mz"] - 1.007276467) * r["charge"], 4)

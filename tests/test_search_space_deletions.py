@@ -68,7 +68,13 @@ def _baseline_settings(**kw) -> SearchSpaceSettings:
 
 BASELINE_CONFIGS = {
     "peptide_decoys": _baseline_settings(),
-    "reverse_protein": _baseline_settings(decoys=(DecoySet("reverse-protein"),)),
+    # without initiator-Met excision since decision 126 (2026-12-29, the
+    # Claude review of decision 125, M-2): reverse-protein is refused beside
+    # it, so main's digests here are of this configuration, built by main
+    "reverse_protein": _baseline_settings(
+        decoys=(DecoySet("reverse-protein"),),
+        digestion=Digestion(missed_cleavages=1, min_length=5, max_length=30, excise_initiator_met=False),
+    ),
     "labelled_windowed": _baseline_settings(
         labels=(("PB", ("13C", "15N")), ("PB", ())), min_mz=400.0, max_mz=900.0, charges=(2, 3, 4)
     ),
@@ -139,14 +145,14 @@ MAIN_DIGESTS = {
     },
     "reverse_protein": {
         "proteins": "14463a436995dbc893370993374271308fd59b4dabc0a6b4b3537ebf745368e2",
-        "peptides": "375a2dfd1306552233f4ef02f47a1f6bdfb573823dec6e69351b7a17d042f3eb",
-        "precursors": "d073db8402dc47d3a3446a1428f8946f2a995d6f3a7864e35d4607ea2b1bb216",
+        "peptides": "e8997a90e1d711312747e46575a0e2bf6a69891ecda660aee8936457f7730639",
+        "precursors": "a5e6c9306f8f1338e9a15858bf9f996224cdaf0005fe2fd92037373dded8bfd5",
         "fragments": "d141daa82cc5ede93fea3f6a10fe01db05e329461dc81281316bcc8e51970f09",
-        "protein_peptide": "2aecaef42c3479d4554ad5b1b1e643738c64e551a01de170ee3e73bb7151a6df",
-        "peptide_spans": "413cf8937db26801ab8c67d17145bea1548d36784cbfce0bc516942c82499657",
-        "span_peptide": "ff05cd74824aebc11546573a66b65adda12b04f3bbd695988fe702b54c763800",
-        "peptide_modifications": "e6937d4e12fc7e8cd0e53b0abcc0d71d4982c52386356cb03c5cb74cf0f14e76",
-        "metadata": "41f620df8e67d0be58fb2e427caf90ed5b153768c2dc4f7750287a8dd6fc0941",
+        "protein_peptide": "0dec18feaf55ba96dec8a8075dbeb4ce44b17a26b9ab7221f04cda0a442e1ab7",
+        "peptide_spans": "c99da9eeea866b1e56a9c0cb6699ec9999d818bf3473a7706ab79f0e717fa094",
+        "span_peptide": "b5750f6a09580f601c7d57a83b0d3655a50cba04d562188c0672c34611e29660",
+        "peptide_modifications": "c025860f2f0fe4a14bd8913089a94fd8f63c1d8d87e8c6a20d57f214205a61d8",
+        "metadata": "56a3b42fb152e3dc48b4304b189a7a0c6de1d0e4c8b6cb436bbce3e83b48476c",
     },
     "labelled_windowed": {
         "proteins": "b91e3a0155f10ac00171d9bc70b108ddf770ce0ec6217bc5d749e96374cb0b35",
@@ -164,7 +170,7 @@ MAIN_DIGESTS = {
 #: Their stage keys on main's code: deletions off adds nothing to the key.
 MAIN_KEYS = {
     "peptide_decoys": "1b29b0083458e126a5c9c9b90c31ce3b",
-    "reverse_protein": "7d54565f0f547931384f4fe733afb6d8",
+    "reverse_protein": "6a0bf1e78206d16e2a482cd83129b890",
     "labelled_windowed": "c2aa66e6301aa166a1b90c521e4f71de",
 }
 
@@ -203,7 +209,7 @@ def test_without_deletions_the_output_is_mains(name: str, tmp_path: Path) -> Non
     # A labelled space has the labels revision (the fifth Claude review of
     # §2, F5: its metadata says it is experimental), 2 since the tenth (its
     # experimental record no longer lists a light entry, boundaries F5).
-    assert revisions == {"reverse_protein": {"reverse_protein": 1}, "labelled_windowed": {"labels": 3}}.get(name)
+    assert revisions == {"reverse_protein": {"reverse_protein": 2}, "labelled_windowed": {"labels": 3}}.get(name)
     # No key is main's since decision 115 (2026-12-28): a budget is not in
     # the key, and main's held its default, so a space main made is rebuilt
     # once on --resume. A budget given or not leaves the key as it is.

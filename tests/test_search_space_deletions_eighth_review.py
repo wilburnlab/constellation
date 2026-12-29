@@ -14,6 +14,7 @@ import warnings
 
 import numpy as np
 import pytest
+from _search_space_routes import loss_routes
 from test_search_space_deletions_second_review import cli
 
 from constellation.core.chem.elements import ELEMENTS
@@ -233,8 +234,9 @@ def test_a_residue_loss_space_is_revised_by_the_sixth_review(tmp_path, name):
     rules, excise = UNCHANGED[name]
     fasta = _fasta(tmp_path, "MPEPTIDEKAAGRLLKSTEK")
     s = _settings(*rules, excise=excise)
-    # 4 since the tenth review (one molecule, one row)
-    assert search_space_revisions(s) == {"residue_chemistry": 5}
+    # 4 since the tenth review (one molecule, one row), 6 since decision 126
+    # (every row written as its molecule)
+    assert search_space_revisions(s) == {"residue_chemistry": 6}
     assert search_space_key([fasta], s) != KEYS_9EACAC0[name]
 
 
@@ -291,9 +293,9 @@ def test_an_unchanged_space_older_code_made_is_not_refused(tmp_path):
 def test_a_space_400f44c_revised_and_this_round_changes_is_stale():
     # residue_chemistry 2 (3 since the sixth review, 4 since the tenth): a
     # space 400f44c made (revision 1) whose bytes this round changes is rebuilt
-    assert MODE_REVISIONS["residue_chemistry"] == 5
+    assert MODE_REVISIONS["residue_chemistry"] == 6
     s = _settings(("UNIMOD:765", "variable"), ("Oxidation@M", "variable"), excise=True)
-    assert search_space_revisions(s)["residue_chemistry"] == 5
+    assert search_space_revisions(s)["residue_chemistry"] == 6
 
 
 # ── boundaries F4: combined residue losses under a global label ──────────
@@ -630,12 +632,14 @@ def test_a_met_loss_without_an_excised_twin_is_kept(tmp_path):
     # residues: at 6 it is not made, at 5 it is); with excision off every
     # Met-loss form is kept
     fasta = _fasta(tmp_path, "MPEPTK")
+    # (each written as its molecule since decision 126, its Met-loss on its
+    # span's edge)
     library = build_search_space([fasta], _settings(("UNIMOD:765", "variable"), excise=True, min_length=6))
-    assert "[UNIMOD:765]-MPEPTK" not in _forms(library)
+    assert ("PEPTK", "UNIMOD:765", None) not in loss_routes(library)
     library = build_search_space([fasta], _settings(("UNIMOD:765", "variable"), excise=False, min_length=5))
-    assert "[UNIMOD:765]-MPEPTK" in _forms(library)
+    assert ("PEPTK", "UNIMOD:765", None) in loss_routes(library)
     library = build_search_space([_fasta(tmp_path, "MPEPTIDEK")], _settings(("UNIMOD:765", "variable")))
-    assert "[UNIMOD:765]-MPEPTIDEK" in _forms(library)
+    assert ("PEPTIDEK", "UNIMOD:765", None) in loss_routes(library)
 
 
 def test_a_fixed_met_loss_with_excision_is_refused():
