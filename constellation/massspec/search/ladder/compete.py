@@ -86,9 +86,11 @@ from constellation.massspec.search.ladder.scorer import (
     _check_unchanged,
     _ladder_run,
     _ladder_setup,
+    _metadata_of,
     _output_experimental,
     _plan_digest,
     _stamped,
+    _sweep_record,
     _warn_fitted,
     check_feature_set,
     parameter_experimental,
@@ -259,7 +261,13 @@ class FamilyIndex:
         partitions, C24) by ``peptide_id``, refusing what would merge a decoy
         into a target's family or make a false rival (Codex's review of PR
         C, M7): a null family, an identity family of targets and decoys, a
-        localization family in two identity families."""
+        localization family in two identity families. Stale tables are
+        refused here too (C36; Codex's review of PR C at d84c3cc, M2: the
+        exported constructor built an index of two layout-3 tables), every
+        part of a dataset judged (M1); tables that record no search space
+        (made by hand) are not judged."""
+        _check_provenance(targets, "targets")
+        _check_provenance(families, "families")
         families = _as_table(families)
         for name in ("target_id", "peptide_id", "is_decoy"):
             if name not in targets.column_names or targets.column(name).null_count:
@@ -288,14 +296,22 @@ class FamilyIndex:
         decoy = targets.column("is_decoy").to_numpy(zero_copy_only=False).astype(bool)
         return cls(_int_column(targets, "target_id", "the targets"), ident, loc, decoy)
 
-    def lookup(self, target_id) -> tuple[np.ndarray, np.ndarray]:
+    def _at(self, target_id) -> np.ndarray:
         target_id = np.asarray(target_id, np.int64)
         at = np.searchsorted(self.target_id, target_id)
         ok = at < self.target_id.size
         ok[ok] = self.target_id[at[ok]] == target_id[ok]
         if not ok.all():
             raise KeyError("a target the family index does not hold")
+        return at
+
+    def lookup(self, target_id) -> tuple[np.ndarray, np.ndarray]:
+        at = self._at(target_id)
         return self.identity[at], self.localization[at]
+
+    def decoys(self, target_id) -> np.ndarray:
+        """Whether each of ``target_id`` is a decoy, as the index holds it."""
+        return self.is_decoy[self._at(target_id)]
 
     def subset(self, target_id) -> FamilyIndex:
         """The index of ``target_id`` alone (pass 2's, narrowed to its plan)."""
@@ -344,6 +360,56 @@ def _family_digest(target_id: np.ndarray, identity: np.ndarray, localization: np
     return _index_digest((target_id[o], identity[o], localization[o]))
 
 
+def _check_provenance(src, what: str) -> None:
+    """Every part of ``src`` (a table; a dataset's own schema and each of
+    its files' or children's, ``scorer._metadata_of``) records one search
+    space, and not a stale one (C36; Codex's review of PR C at d84c3cc, M1:
+    a dataset of a current and a stale family partition passed or failed by
+    file order, since only the first file's metadata survived reading it
+    whole). Parts with and without a record are refused together; a table
+    with none at all (made by hand) is not judged. Tables concatenated in
+    memory keep their first's metadata only: with ``library=``, the targets
+    are checked row by row against the library instead (H1)."""
+    from constellation.massspec.library.search_space import SEARCH_SPACE_PROVENANCE_KEY, check_table_provenance
+
+    key = SEARCH_SPACE_PROVENANCE_KEY.encode()
+    metas = [m or {} for m in _metadata_of(src)] if not isinstance(src, pa.RecordBatch) else [src.schema.metadata or {}]
+    if len({m.get(key) for m in metas}) > 1:
+        raise ValueError(f"the {what} are parts of more than one search space's tables (or parts with and without "
+                         f"a record of one): make them again, together, from one current search space")  # fmt: skip
+    for m in metas:
+        check_table_provenance(pa.table({}).replace_schema_metadata(m), what)
+
+
+def _context_base(ctx, settings, plan_key: str | None) -> str:
+    """What moves E besides the regime (parameters, fold, feature version)
+    and the offset applied (each row's, :func:`_row_context`): the context's
+    configuration, window, supply covariate, header and tight tolerances and
+    parity grid, the sweep's matching settings (``scorer._sweep_record``,
+    less layout and its own stamps), and the pass-1 plan's key (C36; Codex's
+    review of PR C at d84c3cc, H2 and H3)."""
+    d = {k: v for k, v in ctx.describe().items() if k not in ("parameters", "fold", "mu_run", "mu_source")}
+    sweep = {k: v for k, v in _sweep_record(settings, {}).items() if k not in ("stamps", "mz_axis_digest")}
+    raw = json.dumps({"context": d, "sweep": sweep, "plan": plan_key}, sort_keys=True, default=repr)
+    return hashlib.blake2b(raw.encode(), digest_size=16).hexdigest()
+
+
+def _row_context(base: str, mu_run: pa.Array, mu_source: pa.Array) -> pa.Array:
+    """Each row's context: ``base`` and the offset applied to it and where
+    it came from (two sweeps of one acquisition at offsets 0 and 9 ppm
+    merged into a margin neither had: H2)."""
+    mu = np.asarray(mu_run.to_numpy(zero_copy_only=False), np.float64)
+    src = mu_source.to_pylist()
+    memo: dict = {}
+    out = []
+    for m, s_ in zip(mu.tolist(), src, strict=True):
+        key = (float(m).hex(), s_)
+        if key not in memo:
+            memo[key] = hashlib.blake2b(f"{base}|{key[0]}|{s_}".encode(), digest_size=16).hexdigest()
+        out.append(memo[key])
+    return pa.array(out, pa.string())
+
+
 # ── the rows a competition reads ──────────────────────────────────────
 
 
@@ -388,6 +454,12 @@ def _decoy_sets(t: pa.Table) -> np.ndarray:
     ``quant.targets`` writes a decoy of no set); −1 for a target."""
     decoy = t.column("is_decoy").to_numpy(zero_copy_only=False).astype(bool)
     sets = pc.fill_null(t.column("decoy_set"), 0).to_numpy().astype(np.int64)
+    # A decoy's set in its own range before −1 marks the targets (C36;
+    # Codex's review of PR C at d84c3cc, L1: a decoy of set −1 was taken for
+    # a target's sentinel and passed the one-set check).
+    if (decoy & (sets < 0)).any():
+        raise ValueError(f"a decoy's decoy_set is {int(sets[decoy & (sets < 0)][0])}: a set is an integer in "
+                         f"0..32767")  # fmt: skip
     return np.where(decoy, sets, -1)
 
 
@@ -523,11 +595,27 @@ def _keep_localization(t: pa.Table) -> pa.Table:
 # ── pass 1 ────────────────────────────────────────────────────────────
 
 
-def _partial_rows(ev: pa.Table, plan, local: np.ndarray, families: FamilyIndex) -> pa.Table:
+def _partial_rows(ev: pa.Table, plan, local: np.ndarray, families: FamilyIndex, *, context: str,
+                  decoy_set: int) -> pa.Table:  # fmt: skip
+    """Pass 1's (or pass 2's) rows of a chunk's evidence, each with its
+    families and context (C36), refused where a row's population is not the
+    index's (M2: a decoy scored as a target in a target's family) or a
+    decoy's set is not the one that competes (H4: a partition's pruning
+    dropped a decoy of another set before the merge could see it, so the
+    outcome depended on the partitions)."""
     tid = ev.column("target_id").to_numpy()
     ident, loc = families.lookup(tid)
     if ev.column("is_decoy").null_count:
         raise ValueError("a competing target's is_decoy is null")
+    decoy = ev.column("is_decoy").to_numpy(zero_copy_only=False).astype(bool)
+    if (decoy != families.decoys(tid)).any():
+        raise ValueError("a scored target's is_decoy is not the family index's: the index was made of another "
+                         "population")  # fmt: skip
+    sets = _decoy_sets(ev)
+    if (sets[decoy] != decoy_set).any():
+        raise ValueError(f"a scored decoy of set {int(sets[decoy][sets[decoy] != decoy_set][0])} where set "
+                         f"{decoy_set} competes: one decoy set competes with the targets (C21); leave the others "
+                         f"out of the plan (compete_ladder(decoy_set=))")  # fmt: skip
     col = {
         **{f.name: ev.column(f.name) for f in LADDER_PARTIAL_TABLE if f.name in ev.column_names},
         # The compiled m/z: a target's own column may be null or absent
@@ -536,6 +624,7 @@ def _partial_rows(ev: pa.Table, plan, local: np.ndarray, families: FamilyIndex) 
         "identity_family": pa.array(ident.astype(np.int64)),
         "localization_family": pa.array(loc.astype(np.int64)),
         "k": pa.nulls(ev.num_rows, pa.int32()),
+        "context": _row_context(context, ev.column("mu_run"), ev.column("mu_source")),
     }  # fmt: skip
     out = pa.table({f.name: col[f.name] for f in LADDER_PARTIAL_TABLE}, schema=LADDER_PARTIAL_TABLE)
     _check_finite(out, "competition")
@@ -661,6 +750,9 @@ def _check_reducer(reducer, pass_, role) -> None:
     pass_, role = _check_role(pass_, role)
     object.__setattr__(reducer, "pass_", pass_)
     object.__setattr__(reducer, "max_queries", _check_max_queries(reducer.max_queries))
+    object.__setattr__(reducer, "decoy_set", _check_decoy_set(reducer.decoy_set))
+    if reducer.plan_key is not None and not isinstance(reducer.plan_key, str):
+        raise ValueError(f"plan_key must be a string (the pass-1 plan's digest) or None; got {reducer.plan_key!r}")
     # The reducer's own copy of the parameters and its key, checked again
     # before every batch, as LadderScorer does (Codex's second re-review of
     # PR A, B; D36).
@@ -688,6 +780,12 @@ class LadderCompetitor:
     #: As ``LadderScorer``'s: the paths the sweep's whole plan takes (what
     #: ``compete_ladder`` gives), or None for each batch's plan's (C29).
     experimental: tuple[str, ...] | None = None
+    #: The decoy set that competes (C21): a scored decoy of another is
+    #: refused before any row is kept, in every partition alike (C36, H4).
+    decoy_set: int = 0
+    #: The pass-1 plan's digest (``scorer._plan_digest``), in every row's
+    #: context (C36, H3); ``compete_ladder`` gives it.
+    plan_key: str | None = None
     _key: str = field(default="", init=False, repr=False, compare=False)
     name: ClassVar[str] = "ladder_partials"
     schema: ClassVar[pa.Schema] = LADDER_PARTIAL_TABLE
@@ -727,11 +825,12 @@ class LadderCompetitor:
         # review of PR A, M9), its populations checked where rows are made,
         # and kept as it is made (keeping is associative). Every row scored
         # is counted; only those with a channel in range are ranked (C20).
+        context = _context_base(self.context, batch.settings, self.plan_key)
         for sub in _chunks(batch, self.max_queries):
             check_population(sub.plan, sub.queries)
             lc = ladder_cells(sub, self.context, co_isolation=_co_isolation(sub, self.totals))
             ev = _evidence_rows(sub, lc, self.context, self.acquisition_id, self.pass_, self.role, self._key, mark)
-            rows = _partial_rows(ev, sub.plan, lc.query, self.families)
+            rows = _partial_rows(ev, sub.plan, lc.query, self.families, context=context, decoy_set=self.decoy_set)
             kept.append(_keep(_ranked(rows), self.k))
             counts.append(_counts(rows))
             queries.append(_scored_queries(rows))
@@ -773,10 +872,15 @@ class _Scored:
     acquisitions: frozenset
 
 
-def _check_counts(t: pa.Table, counts: pa.Table, acquisition: int) -> pa.Table:
+def _check_counts(t: pa.Table, counts: pa.Table, acquisition: int, kept: int | None = None) -> pa.Table:
     """``counts`` summed per scan, checked against the partials (M4): one
     acquisition, every partial scan counted, no ranked count without
-    partials, no scan with more kept rows or decoys than it counted."""
+    partials, no scan with more kept rows or decoys than it counted; and,
+    given the K the partitions ``kept`` (C36; Codex's review of PR C at
+    d84c3cc, M3: one partial row of three merged at k=3 as a scan of three
+    candidates, the other two lost), at least min(K, candidates) rows per
+    scan, a decoy wherever one was counted, and no more targets than the
+    scan's targets."""
     if counts.num_rows:
         acq = np.unique(counts.column("acquisition_id").to_numpy())
         if acq.size != 1 or int(acq[0]) != acquisition:
@@ -806,11 +910,20 @@ def _check_counts(t: pa.Table, counts: pa.Table, acquisition: int) -> pa.Table:
     n_dec_rows = np.bincount(np.searchsorted(us, scan[decoy]), minlength=us.size)
     if (n_rows > n_cand[at]).any() or (n_dec_rows > n_dec[at]).any() or (n_dec > n_cand).any():
         raise ValueError("counts below what the partials hold: counts of another sweep?")
+    if kept is not None:
+        short = n_rows < np.minimum(kept, n_cand[at])
+        no_decoy = (n_dec[at] > 0) & (n_dec_rows == 0)
+        targets_over = (n_rows - n_dec_rows) > (n_cand[at] - n_dec[at])
+        if (bad := short | no_decoy | targets_over).any():
+            j = int(np.flatnonzero(bad)[0])
+            raise ValueError(f"scan {int(us[j])} counts {int(n_cand[at][j])} candidates ({int(n_dec[at][j])} "
+                             f"decoys) and its partials hold {int(n_rows[j])} rows ({int(n_dec_rows[j])} decoys) "
+                             f"kept at K={kept}: partials lost, or counts of another sweep")  # fmt: skip
     return pa.table({"scan": pa.array(cs), "n_candidates": pa.array(n_cand), "n_decoys": pa.array(n_dec),
                      "n_uninformative": pa.array(n_unin)})  # fmt: skip
 
 
-_REGIME_COLUMNS = ("parameters", "fold", "feature_version")
+_REGIME_COLUMNS = ("parameters", "fold", "feature_version", "context")
 
 
 def _regime(t: pa.Table, what: str) -> tuple | None:
@@ -824,9 +937,27 @@ def _regime(t: pa.Table, what: str) -> tuple | None:
         return None
     seen = t.select(list(_REGIME_COLUMNS)).group_by(list(_REGIME_COLUMNS)).aggregate([])
     if seen.num_rows > 1:
-        raise ValueError(f"{what} holds rows of {seen.num_rows} regimes (parameters, fold, feature version): "
-                         "candidates scored in different regimes are not ranked together; compete them apart")  # fmt: skip
+        raise ValueError(f"{what} holds rows of {seen.num_rows} regimes (parameters, fold, feature version, "
+                         f"scoring context): candidates scored in different regimes are not ranked together; "
+                         f"compete them apart")  # fmt: skip
     return tuple(seen.column(c)[0].as_py() for c in _REGIME_COLUMNS)
+
+
+def _check_partials(t: pa.Table, what: str, like: tuple | None = None) -> tuple | None:
+    """One pass, one role, one regime and scoring context (C36; Codex's
+    review of PR C at d84c3cc, H2: a calibrant's pass-2 row and a search's,
+    and two sweeps at different offsets, merged into one ranking), families
+    as C10 has them (M2), and, given ``like``, the same as another table's:
+    judged on each table of a stream before a prune could drop the odd rows."""
+    if t.num_rows == 0:
+        return like
+    got = (_one(t, "pass", what), _one(t, "role", what), _regime(t, what))
+    if like is not None and got != like:
+        raise ValueError(f"{what} holds rows of another pass, role or regime ({got} against {like}): one "
+                         f"competition is of one search's rows")  # fmt: skip
+    _check_families(t.column("identity_family").to_numpy(), t.column("localization_family").to_numpy(),
+                    t.column("is_decoy").to_numpy(zero_copy_only=False).astype(bool))  # fmt: skip
+    return got
 
 
 def _check_scored(counts: pa.Table, scored: _Scored) -> None:
@@ -878,7 +1009,7 @@ def _merge(partials: pa.Table, counts: pa.Table, k: int, scored: _Scored,
     _check_ranked(t, "the merge")
     if _LOCALIZATION in pc.unique(t.column("role")).to_pylist():
         raise ValueError("the merge's partials hold pass 2's rows (role 'localization'): they are localize's")
-    _regime(t, "the merge's partials")
+    _check_partials(t, "the merge's partials")
     _check_decoy_sets(t, what="the merge's partials")
     acq = np.unique(t.column("acquisition_id").to_numpy())
     if acq.size > 1:
@@ -901,7 +1032,7 @@ def _merge(partials: pa.Table, counts: pa.Table, k: int, scored: _Scored,
     dup = t.group_by(["scan", "query"]).aggregate([("evidence", "count")])
     if pc.max(dup.column("evidence_count")).as_py() > 1:
         raise ValueError("a (scan, query) pair is in two partitions: partials of two sweeps mixed?")
-    cnt = _check_counts(t, counts, int(acq[0]))
+    cnt = _check_counts(t, counts, int(acq[0]), kept=lo)
     _check_scored(counts, scored)
     s = _select(t, k)
     scan = t.column("scan").to_numpy()
@@ -1049,7 +1180,10 @@ def _merge_result(first, k: int, n_queries: int) -> pa.Table:
         return ok
 
     partials = _Running(lambda t: _keep(t, k), LADDER_PARTIAL_TABLE.empty_table())
+    like = None
     for t in _stream(first, "ladder_partials"):
+        # Each part judged before the running keep prunes it (C36, H2).
+        like = _check_partials(t, "pass 1's partials", like)
         partials.add(t)
     counts = _Running(_sum_counts, LADDER_SCAN_COUNT_TABLE.empty_table())
     for t in _stream(first, "ladder_scan_counts"):
@@ -1091,6 +1225,11 @@ class LadderLocalizer:
     max_queries: int = 2048
     #: As :class:`LadderCompetitor`'s (C29).
     experimental: tuple[str, ...] | None = None
+    #: As :class:`LadderCompetitor`'s (C36): the set that competes, and the
+    #: pass-1 plan's digest (pass 2 runs on that plan narrowed, and its rows
+    #: carry pass 1's key, so ``localize`` refuses another plan's rows).
+    decoy_set: int = 0
+    plan_key: str | None = None
     _key: str = field(default="", init=False, repr=False, compare=False)
     _groups: Any = field(default=None, init=False, repr=False, compare=False)
     _leaders: Any = field(default=None, init=False, repr=False, compare=False)
@@ -1124,11 +1263,13 @@ class LadderLocalizer:
         check_sweep(batch, self.context)
         rows, ions = [], []
         mark = _mark(batch, self.experimental, self.context.parameters)
+        context = _context_base(self.context, batch.settings, self.plan_key)
         for sub in _chunks(batch, self.max_queries):
             check_population(sub.plan, sub.queries)
             lc = ladder_cells(sub, self.context, co_isolation=_co_isolation(sub, self.totals))
             ev = _evidence_rows(sub, lc, self.context, self.acquisition_id, self.pass_, self.role, self._key, mark)
-            part = _ranked(_partial_rows(ev, sub.plan, lc.query, self.families))
+            part = _ranked(_partial_rows(ev, sub.plan, lc.query, self.families, context=context,
+                                         decoy_set=self.decoy_set))  # fmt: skip
             want = _isin_sorted(_pairs(part.column("scan").to_numpy(), part.column("identity_family").to_numpy()),
                                 self._groups)  # fmt: skip
             rows.append(_keep_localization(part.filter(pa.array(want))))
@@ -1154,6 +1295,78 @@ def _own_rows(second: pa.Table, scan: np.ndarray, key: np.ndarray, by: str) -> t
     idx = np.zeros(kc.size, np.int64)
     idx[own] = o[np.searchsorted(k2[o], kc[own])]
     return own, idx
+
+
+def _check_query_targets(candidates: pa.Table, second: pa.Table) -> None:
+    """Pass 2's queries name pass 1's targets (C36; Codex's review of PR C
+    at d84c3cc, H3: pass 2 of the targets permuted gave a competitor whose
+    query, in pass 1, was another target): every (query, target) pair the
+    candidates know, their own and their identity competitors', is pass 2's
+    where pass 2 names either."""
+    q = np.concatenate([candidates.column("query").to_numpy(),
+                        candidates.column("identity_competitor_query").drop_null().to_numpy()])  # fmt: skip
+    tid = np.concatenate([candidates.column("target_id").to_numpy(),
+                          candidates.column("identity_competitor_target_id").drop_null().to_numpy()])  # fmt: skip
+    known = np.unique(_pairs(q, tid))
+    q2, t2 = second.column("query").to_numpy(), second.column("target_id").to_numpy()
+    for a, b, a2, b2 in ((known["a"], known["b"], q2, t2), (known["b"], known["a"], t2, q2)):
+        o = np.argsort(a, kind="stable")
+        if a.size and (a[o][1:] == a[o][:-1]).any():
+            raise ValueError("the candidates name a query with two targets (or a target at two queries)")
+        at = np.searchsorted(a[o], a2)
+        hit = at < a.size
+        hit[hit] = a[o][at[hit]] == a2[hit]
+        if (b[o][at[hit]] != b2[hit]).any():
+            raise ValueError("pass 2 names a query of pass 1 with another target: pass 2 of another plan")
+
+
+def _check_sufficient(candidates: pa.Table, kept: pa.Table, g1: np.ndarray, g2: np.ndarray) -> None:
+    """Pass 2's kept rows are a sufficient statistic of what pass 1 knew
+    (C36; Codex's review of PR C at d84c3cc, H3): every candidate's
+    localization family is among its group's two kept families with a best
+    E at least the candidate's, or both kept families score at least as
+    well (a known member of a family pass 2 dropped, the margins otherwise
+    taken against one family alone); and no kept row pass 1 did not rank
+    among its candidates scores above them where they are the scan's top
+    ranks (rank 1 to m with nothing missing): above the m-th, or at all
+    where m is every target the scan counted (a foreign competitor)."""
+    cl = candidates.column("localization_family").to_numpy()
+    ev = candidates.column("evidence").to_numpy()
+    loc2 = kept.column("localization_family").to_numpy()
+    ev2 = kept.column("evidence").to_numpy()
+    has2 = g2 >= 0
+    g2c = np.maximum(g2, 0)
+    in1 = loc2[g1] == cl
+    in2 = has2 & (loc2[g2c] == cl)
+    ok = (in1 & (ev2[g1] >= ev)) | (in2 & (ev2[g2c] >= ev)) | (~in1 & ~in2 & has2 & (ev2[g2c] >= ev))
+    if not ok.all():
+        j = int(np.flatnonzero(~ok)[0])
+        raise ValueError(f"pass 2 kept no row of candidate target {int(candidates.column('target_id')[j].as_py())}'s "
+                         f"localization family at scan {int(candidates.column('scan')[j].as_py())} and fewer than two "
+                         f"families scoring as well: pass 2 lost a family pass 1 knew")  # fmt: skip
+    cs = candidates.column("scan").to_numpy()
+    rank = candidates.column("rank").to_numpy()
+    n_cand = candidates.column("n_candidates").to_numpy()
+    us, first, m = np.unique(cs, return_index=True, return_counts=True)
+    top = np.zeros(us.size, np.int64)
+    np.maximum.at(top, np.searchsorted(us, cs), rank)
+    complete = top == m
+    floor = np.full(us.size, np.inf)
+    np.minimum.at(floor, np.searchsorted(us, cs), ev)
+    every = complete & (m >= n_cand[first])
+    known = np.unique(_pairs(cs, candidates.column("target_id").to_numpy()))
+    s2 = kept.column("scan").to_numpy()
+    foreign = ~_isin_sorted(_pairs(s2, kept.column("target_id").to_numpy()), known)
+    at = np.searchsorted(us, s2)
+    hit = at < us.size
+    hit[hit] = us[at[hit]] == s2[hit]
+    a = np.minimum(at, max(us.size - 1, 0))
+    bad = foreign & hit & complete[a] & (every[a] | (ev2 > floor[a]))
+    if bad.any():
+        j = int(np.flatnonzero(bad)[0])
+        raise ValueError(f"pass 2 kept target {int(kept.column('target_id')[j].as_py())} at scan {int(s2[j])}, "
+                         f"which pass 1 did not rank among its candidates and which scores above them: pass 2 "
+                         f"scored another population")  # fmt: skip
 
 
 def localize(candidates: pa.Table, second: pa.Table) -> pa.Table:
@@ -1187,11 +1400,17 @@ def localize(candidates: pa.Table, second: pa.Table) -> pa.Table:
         if (other := _one(second, "role", "pass 2")) != _LOCALIZATION:
             raise ValueError(f"pass 2's rows have role {other!r}, not 'localization': pass 1's partials are not "
                              f"pass 2's sufficient statistic (a partition dropped positional isomers)")  # fmt: skip
-    _check_decoy_sets(candidates, second, what="the candidates and pass 2")
+    # The sets the candidates record of their competitors and best decoys
+    # count too (C36; Codex's review of PR C at d84c3cc, L1).
+    recorded = [candidates.column(n).drop_null() for n in ("identity_competitor_decoy_set", "best_decoy_set")]
+    rec = pa.table({"is_decoy": pa.array([True] * sum(len(r) for r in recorded)),
+                    "decoy_set": pa.concat_arrays([r.combine_chunks().cast(pa.int16()) for r in recorded])})  # fmt: skip
+    _check_decoy_sets(candidates, second, rec, what="the candidates and pass 2")
     first, other = _regime(candidates, "the candidates"), _regime(second, "pass 2")
     if other is not None and other != first:
         raise ValueError(f"pass 2 was scored in another regime than pass 1's candidates ({other} against {first}): "
-                         "localize with the same parameters, fold and feature version")  # fmt: skip
+                         "localize with the same parameters, fold, feature version and scoring context (the "
+                         "offset, settings and pass-1 plan, C36)")  # fmt: skip
     cs = candidates.column("scan").to_numpy()
     ci = candidates.column("identity_family").to_numpy()
     cl = candidates.column("localization_family").to_numpy()
@@ -1210,6 +1429,14 @@ def localize(candidates: pa.Table, second: pa.Table) -> pa.Table:
     own_q, at_q = _own_rows(second, cs, cq, "query")
     if (second.column("target_id").to_numpy()[at_q[own_q]] != ctid[own_q]).any():
         raise ValueError("a candidate's query names another target in pass 2: the passes disagree")
+    # C10 over both passes, and pass 1's queries in pass 2 (C36: M2, H3).
+    _check_families(np.concatenate([candidates.column("identity_family").to_numpy(),
+                                    second.column("identity_family").to_numpy()]),
+                    np.concatenate([candidates.column("localization_family").to_numpy(),
+                                    second.column("localization_family").to_numpy()]),
+                    np.concatenate([candidates.column("is_decoy").to_numpy(zero_copy_only=False),
+                                    second.column("is_decoy").to_numpy(zero_copy_only=False)]).astype(bool))  # fmt: skip
+    _check_query_targets(candidates, second)
     kept = _keep_localization(second)
     scan2 = kept.column("scan").to_numpy()
     ident2 = kept.column("identity_family").to_numpy()
@@ -1240,6 +1467,7 @@ def localize(candidates: pa.Table, second: pa.Table) -> pa.Table:
     if (ev2[g1] < ev).any():
         raise ValueError("a candidate's family scored below the candidate in pass 2: the passes disagree")
     g2 = g_second[g]
+    _check_sufficient(candidates, kept, g1, g2)
     comp = np.where(loc2[g1] != cl, g1, g2)
     has = comp >= 0
     c = np.maximum(comp, 0)
@@ -1276,6 +1504,10 @@ _ION_KEY = np.dtype([("scan", "<i8"), ("query", "<i8"), ("channel", "<i8")])
 #: least a run's batch holds.
 _ION_MERGE_ROWS = 1 << 18
 _ION_MIN_BATCH = 256
+#: Runs open at once in a merge (C36; Codex's review of PR C at d84c3cc,
+#: M4: every run was opened at once, 65 of them past a limit of 64 open
+#: files): more are merged a group at a time into intermediate runs first.
+_ION_FAN_IN = 64
 
 
 def _ion_key(t: pa.Table) -> np.ndarray:
@@ -1306,11 +1538,65 @@ def _sorted_runs(files, directory: Path, batch_rows: int) -> list[Path]:
     return runs
 
 
-def _merge_runs(runs: list[Path]) -> Iterator[pa.Table]:
+def _fan_in() -> int:
+    """:data:`_ION_FAN_IN`, or half the files this process may still open
+    where that is fewer (at least 2): the limit is the process's, not the
+    merge's (Codex's probe ran it under 64)."""
+    fan_in = _ION_FAN_IN
+    try:
+        import os
+        import resource
+
+        soft = resource.getrlimit(resource.RLIMIT_NOFILE)[0]
+        if soft != resource.RLIM_INFINITY:
+            fan_in = min(fan_in, max(2, (soft - len(os.listdir("/proc/self/fd"))) // 2))
+    except (ImportError, OSError, ValueError):
+        pass
+    return fan_in
+
+
+def _merge_runs(runs: list[Path], fan_in: int | None = None) -> Iterator[pa.Table]:
+    """The sorted runs merged into one sorted stream: at most ``fan_in``
+    runs open at once (C36, M4), more merged a group at a time into
+    intermediate sorted runs (beside the first, removed once merged) until
+    ``fan_in`` or fewer remain, which are merged as they are read."""
+    fan_in = _fan_in() if fan_in is None else int(fan_in)
+    if fan_in < 2:
+        raise ValueError(f"fan_in must be at least 2; got {fan_in}")
+    runs = [Path(r) for r in runs]
+    made: list[Path] = []
+    level = 0
+    try:
+        while len(runs) > fan_in:
+            nxt = []
+            for g in range(0, len(runs), fan_in):
+                group = runs[g : g + fan_in]
+                if len(group) == 1:
+                    nxt.append(group[0])
+                    continue
+                path = Path(tempfile.mkstemp(dir=runs[0].parent, prefix=f"merge-{level}-", suffix=".arrow")[1])
+                made.append(path)
+                with pa.OSFile(str(path), "wb") as sink, pa.ipc.new_file(sink, LADDER_ION_TABLE) as writer:
+                    for piece in _merge_open(group):
+                        for b in piece.to_batches():
+                            writer.write_batch(b)
+                nxt.append(path)
+            for r in runs:
+                if r in made and r not in nxt:
+                    r.unlink()
+                    made.remove(r)
+            runs, level = nxt, level + 1
+        yield from _merge_open(runs)
+    finally:
+        for r in made:
+            r.unlink(missing_ok=True)
+
+
+def _merge_open(runs: list[Path]) -> Iterator[pa.Table]:
     """The sorted runs merged into one sorted stream (a k-way merge, C26):
     each run's next batch held, and at each step every held row up to the
     least of the runs' last held keys given, sorted. What is held is a batch
-    per run."""
+    per run, and every run is open: :func:`_merge_runs` bounds how many."""
     files = [pa.OSFile(str(p), "rb") for p in runs]
     try:
         readers = [pa.ipc.open_file(f) for f in files]
@@ -1359,7 +1645,8 @@ class _LeaderIons:
             return cls(schema, table=_cast(table, LADDER_ION_TABLE).sort_by(_ION_ORDER))
         base = directory if directory is not None else Path(files[0]).resolve().parent
         out = Path(tempfile.mkdtemp(dir=base, prefix="leader-ions-"))
-        return cls(schema, runs=_sorted_runs(files, out, max(_ION_MIN_BATCH, _ION_MERGE_ROWS // len(files))))
+        batch = max(_ION_MIN_BATCH, _ION_MERGE_ROWS // min(len(files), _ION_FAN_IN))
+        return cls(schema, runs=_sorted_runs(files, out, batch))
 
     def pieces(self) -> Iterator[pa.Table]:
         if self._table is not None:
@@ -1498,6 +1785,66 @@ def _check_current(library, families: pa.Table, targets: pa.Table) -> None:
     check_table_provenance(targets, "targets")
 
 
+def _check_library_targets(library, targets: pa.Table) -> None:
+    """The competing targets are ``library``'s precursors (C36; Codex's
+    review of PR C at d84c3cc, H1: a target given another peptide's id, or
+    its is_decoy flipped, was competed in that peptide's family, the
+    families being looked up by peptide): each target's ``precursor_id`` is
+    one of the library's, with its peptide, modified sequence, charge,
+    is_decoy and (a decoy's) decoy set. A subset of the library, and any
+    other column (a retention time given for the run), are the caller's."""
+    from constellation.massspec.quant.targets import _attach_modseq
+
+    need = ("precursor_id", "peptide_id", "modified_sequence", "precursor_charge", "is_decoy")
+    missing = [c for c in need if c not in targets.column_names]
+    if missing:
+        raise ValueError(f"targets competed against a library need {missing}: make them with targets_from_library")
+    lib = _attach_modseq(library.precursors.select(["precursor_id", "peptide_id", "charge"]), library.peptides)
+    if "is_decoy" not in lib.column_names:
+        lib = lib.append_column("is_decoy", pa.array(np.zeros(lib.num_rows, bool)))
+    if "decoy_set" not in lib.column_names:
+        lib = lib.append_column("decoy_set", pa.nulls(lib.num_rows, pa.int16()))
+    lib = pa.table({"precursor_id": lib.column("precursor_id").cast(pa.int64()),
+                    **{f"lib_{c}": lib.column(c) for c in ("peptide_id", "modified_sequence", "charge", "is_decoy",
+                                                            "decoy_set")}})  # fmt: skip
+    if pc.count_distinct(lib.column("precursor_id")).as_py() != lib.num_rows:
+        raise ValueError("the library names a precursor twice")
+    if targets.column("precursor_id").null_count:
+        raise ValueError("a target without a precursor_id is no precursor of the library")
+    sets = targets.column("decoy_set") if "decoy_set" in targets.column_names else pa.nulls(targets.num_rows, pa.int16())
+    t = pa.table({"precursor_id": targets.column("precursor_id").cast(pa.int64()),
+                  "peptide_id": targets.column("peptide_id"), "modified_sequence": targets.column("modified_sequence"),
+                  "charge": targets.column("precursor_charge"), "is_decoy": targets.column("is_decoy"),
+                  "decoy_set": sets, "__row__": pa.array(np.arange(targets.num_rows, dtype=np.int64))})  # fmt: skip
+    j = t.join(lib, keys="precursor_id", join_type="left outer")
+    found = pc.is_valid(j.column("lib_is_decoy"))
+    if not pc.all(found).as_py():
+        bad = j.filter(pc.invert(found)).column("precursor_id")[0].as_py()
+        raise ValueError(f"target precursor {bad} is not the library's: compete the library's own precursors")
+
+    def same(a, b) -> pa.ChunkedArray:
+        a, b = (x.cast(pa.int64()) if pa.types.is_integer(x.type) else x for x in (a, b))
+        both_null = pc.and_(pc.is_null(a), pc.is_null(b))
+        return pc.or_(pc.fill_null(pc.equal(a, b), False), both_null)
+
+    decoy = pc.fill_null(j.column("lib_is_decoy"), False)
+    checks = {
+        "peptide_id": same(j.column("peptide_id"), j.column("lib_peptide_id")),
+        "modified_sequence": same(j.column("modified_sequence"), j.column("lib_modified_sequence")),
+        "precursor_charge": same(j.column("charge"), j.column("lib_charge")),
+        "is_decoy": same(j.column("is_decoy"), j.column("lib_is_decoy")),
+        "decoy_set": pc.or_(pc.invert(decoy), same(pc.fill_null(j.column("decoy_set").cast(pa.int64()), 0),
+                                                   pc.fill_null(j.column("lib_decoy_set").cast(pa.int64()), 0))),
+    }  # fmt: skip
+    for name, ok in checks.items():
+        if not pc.all(ok).as_py():
+            bad = j.filter(pc.invert(ok)).slice(0, 1).to_pylist()[0]
+            col = name.replace("precursor_", "")
+            raise ValueError(f"target precursor {bad['precursor_id']} has another {name} than the library's "
+                             f"({bad[col]!r} against {bad['lib_' + col]!r}): a target is its library precursor's, "
+                             f"families and decoys alike")  # fmt: skip
+
+
 def compete_ladder(
     bundle: Path | str,
     targets: pa.Table,
@@ -1552,7 +1899,12 @@ def compete_ladder(
     # computed over is taken, against the search's library where given, and
     # that population goes into the stamp, so two competitions over
     # differently computed families never compare.
+    # Every part of a dataset judged before it is read whole (C36, M1).
+    _check_provenance(families, "families")
+    _check_provenance(targets, "targets")
     families = _as_table(families)
+    if not isinstance(targets, pa.Table):
+        targets = targets.to_table() if hasattr(targets, "to_table") else pa.table(targets)
     population = check_family_population(families, library=library, expected=expected)
     # A search space made by older code is refused here (PI, 2026-12-28;
     # C35; refused by every reader, §2 decision 124): its decoys and routes are not
@@ -1561,6 +1913,8 @@ def compete_ladder(
     # came from, so that tables saved over a stale space and competed in a
     # later process are refused too.
     _check_current(library, families, targets)
+    if library is not None:
+        _check_library_targets(library, targets)
     targets = _competing(targets, decoy_set)
     index = FamilyIndex.of(targets, families)
     common = dict(configuration=None, acquisition_id=acquisition_id, raw_ppm=raw_ppm, channels=channels,
@@ -1570,6 +1924,9 @@ def compete_ladder(
     plan = setup.plan
     plan_tid = np.asarray(plan.targets.column("target_id").to_numpy(), np.int64)
     plan_ident, plan_loc = index.lookup(plan_tid)
+    # Pass 1's plan, query by query: in both passes' contexts, so pass 2's
+    # rows bind to this plan (C36, H3).
+    plan_key = _index_digest([plan_tid])
     # What the rows depend on, and nothing else (C25): not max_queries (a
     # chunk size), and whether pass 2 runs only in the record of both.
     checked = [n for n, v in (("library", library), ("expected", expected)) if v is not None]
@@ -1585,7 +1942,8 @@ def compete_ladder(
         store = Path(tempfile.mkdtemp(dir=Path(work_dir).resolve(), prefix="competition-"))
     reducer = LadderCompetitor(context=setup.context, families=index.spill(store) if store else index,
                                totals=setup.totals, acquisition_id=acquisition_id, k=k, max_queries=max_queries,
-                               pass_=pass_, role=role, experimental=setup.experimental)  # fmt: skip
+                               pass_=pass_, role=role, experimental=setup.experimental, decoy_set=decoy_set,
+                               plan_key=plan_key)  # fmt: skip
     first = _ladder_run(bundle, setup, reducer, layout=layout, workers=workers, work_dir=work_dir,
                         spill_dir=spill_dir,
                         extra={"pass": pass_, "role": role, "competition": {**competition, "stage": 1}})  # fmt: skip
@@ -1610,7 +1968,7 @@ def compete_ladder(
         acquisition_id=acquisition_id, pass_=pass_,
         group_scan=cands.column("scan").to_numpy(), group_family=cands.column("identity_family").to_numpy(),
         leader_scan=lead.column("scan").to_numpy(), leader_target=lead.column("target_id").to_numpy(),
-        max_queries=max_queries, experimental=setup.experimental,
+        max_queries=max_queries, experimental=setup.experimental, decoy_set=decoy_set, plan_key=plan_key,
     )  # fmt: skip
     second = _ladder_run(bundle, setup2, localizer, layout=layout, workers=workers, work_dir=work_dir,
                          spill_dir=spill_dir,

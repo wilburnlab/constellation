@@ -6397,6 +6397,86 @@ joined to targets by `peptide_id`).
     space) are not judged. Tests: `tests/test_massspec_search_ladder_compete_stale.py` (6; 5 fail on
     `f1ea7ed`: four calls went on past the families to the missing parameters, and the warn-pin because
     layout 3 was current there; the warn-pin is a refusal pin since decision 124).
+  - C36. **Codex's review of PR C at `d84c3cc`: ten findings, all fixed.**
+    - **H1, targets against the library.** With `library=`, each competing target must be one of the
+      library's precursors (`_check_library_targets`), matched on `precursor_id`. Its peptide, modified
+      sequence, charge, `is_decoy` and (for a decoy) `decoy_set` must equal the library's. Before this,
+      a target given another peptide's id was competed in that peptide's family, and a flipped
+      `is_decoy` was taken. A subset of the library and the caller's own retention times are allowed.
+    - **H2, one context, pass and role.** Every partial row carries a scoring context, a digest in the
+      new `context` column. It covers:
+      - the context less its regime;
+      - the configuration, window, supply, header and tight tolerances and parity grid;
+      - the sweep's matching settings (`_sweep_record`, less its stamps and the axis digest);
+      - the pass-1 plan's key;
+      - the offset applied to the row and where it came from.
+
+      `context` joins `_REGIME_COLUMNS`. So the merge and `localize` refuse a mix: two offsets (Codex's
+      probe merged rows at 0 and 9 ppm into a margin neither had), two settings or two plans. The merge
+      also takes one `pass` and one `role` (`_check_partials`). The streamed merge (`_merge_result`)
+      judges each part before the running keep prunes it; before this, a part of another role ranking
+      below K vanished. The acquisition is checked as before. The run's source is not in the context,
+      because `batch.scans` is not there for every reducer. `LADDER_PARTIAL_TABLE` and
+      `LADDER_CANDIDATE_TABLE` are now **v6**.
+    - **H3, pass 2 bound to pass 1.** `compete_ladder` gives both reducers `plan_key`, a digest of pass
+      1's `target_id` in query order, which goes into every row's context. Pass 2 of another plan is
+      therefore another regime; Codex's probe, which permuted the targets, is refused. `localize` also
+      checks that every (query, target) pair the candidates know is pass 2's wherever pass 2 names
+      either (`_check_query_targets`). It checks the sufficient statistic (`_check_sufficient`):
+      - every candidate's localization family is among its group's two kept families with a best E at
+        least its own, or both kept families score as well (a pass 2 that lost a family pass 1 knew is
+        refused);
+      - where the candidates are a scan's ranks 1 to m with none missing, no pass-2 row that pass 1 did
+        not rank scores above the m-th, or scores at all where m is every target the scan counted (an
+        unknown competitor at E 13 above a leader at 10 is refused).
+    - **H4, the reducer competes one set.** `LadderCompetitor` and `LadderLocalizer` take `decoy_set`
+      (default 0, checked by `_check_decoy_set`) and refuse a scored decoy of another set before keeping
+      or counting a row. The outcome therefore no longer depends on the partitions. In Codex's probe,
+      sets 0, 0 and 1 at k=1 kept set 1's decoy under one unit size and not under another; both now
+      refuse. `compete_ladder` passes its own `decoy_set`.
+    - **M1, every part's provenance.** `_check_provenance` reads the provenance record of a table, or of
+      every file and child of a dataset (`scorer._metadata_of`). It refuses parts of two spaces, or parts
+      with and without a record, before the table is read whole; families and targets alike. A family
+      dataset of a current and a stale partition passed or failed by file order; now it is refused in
+      either order. Tables concatenated in memory keep only their first part's metadata; with `library=`,
+      H1 then checks their rows. In Codex's "stale tail" probe the rows are the library's own, so it
+      competes as it should.
+    - **M2, the index and C10 at every entry.**
+      - `FamilyIndex.of` runs the shared stale checks; hand-made tables that record no space still pass.
+      - The reducers refuse a scored row whose `is_decoy` is not the index's (`FamilyIndex.decoys`).
+      - `merge_partials` and `localize` check C10 over their rows.
+      - The test generator `_rows` drew `is_decoy` independently of the family, against C10; it now
+        follows the family (a third of the families are decoys, and the draw is kept so the random
+        stream is unchanged). `_row`'s default localization family is its identity family's own.
+    - **M3, what a scan's partials must hold.** Given the K they were kept at, `_check_counts` requires
+      per scan:
+      - at least min(K, candidates) rows;
+      - a decoy row wherever a decoy was counted;
+      - no more target rows than the scan's targets.
+
+      One row of three, merged at k=3 as a scan of three candidates, is refused.
+    - **M4, a bounded merge of the leaders' ions.**
+      - `_merge_runs` opens at most a fan-in of runs at once. Beyond that it first merges groups into
+        intermediate sorted runs, which are removed once merged.
+      - The fan-in is `_ION_FAN_IN`, 64, or half the files the process may still open (`RLIMIT_NOFILE`
+        less the files open now), at least 2.
+      - Batch rows are 2^18 divided by min(parts, fan-in), so a merge holds about 2^18 rows.
+
+      Codex's probe, 65 runs under a limit of 64 open files, now merges.
+    - **L1, a decoy's set in its range.** `_decoy_sets` refuses a decoy whose set is negative before −1
+      marks the targets. `localize`'s one-set check also counts the sets the candidates record of their
+      identity competitors and best decoys.
+    - **L2, test strength.**
+      - A revision-7 plan with a valid digest is refused, and `CHEMISTRY_REVISION ≥ 8` is asserted. Codex's
+        mutation, the revision set back to 7, passed the earlier revision tests and fails this one.
+      - The bench's `random_targets` draws each target until its m/z is 5 Th inside the isolation range.
+        111 of 120 had been eligible on seed 5's three scans, and 113 of 120 in the crowded fixture; now
+        120 of 120 are.
+      - The crowded test asserts that every target is eligible at every scan.
+
+    Tests: `tests/test_massspec_search_ladder_compete_codex_c36.py` (19). Updated:
+    `test_massspec_search_ladder_compete.py` (version pins v6; `_rows` and `_row` follow C10; the
+    crowded eligibility assert).
 - **Not done.**
   - Rank-1 agreement with the prototype's `percand` on a real run needs protostar's output; the PI
     runs it.

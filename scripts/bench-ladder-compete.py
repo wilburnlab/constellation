@@ -40,13 +40,22 @@ MODES = ("score", "compete", "compete-localize")
 ALPHABET = list("ACDEFGHILMNPQSTVWY")
 
 
-def random_targets(bundle: Path, n: int, family_size: int, seed: int = 0):
+def random_targets(bundle: Path, n: int, family_size: int, seed: int = 0, isolation=(350.0, 1250.0)):
+    """``n`` random tryptic targets in families of ``family_size`` (every
+    other family decoys), each drawn until its precursor m/z is inside the
+    synthetic bundle's isolation range, 5 Th clear of its edges (Codex's
+    review of PR C at d84c3cc, L2: 9 of 120 fell outside it, so a fixture
+    called "every target eligible" was not)."""
+    from constellation.core.sequence.proforma import parse_proforma
     from constellation.massspec.library.families import stamp_families
+    from constellation.massspec.peptide.mz import precursor_mz
 
     import pyarrow as pa
     import pyarrow.parquet as pq
 
     from constellation.massspec.quant.schemas import XIC_TARGET_TABLE
+
+    lo_mz, hi_mz = isolation[0] + 5.0, isolation[1] - 5.0
 
     rng = np.random.default_rng(seed)
     rt = pq.read_table(bundle / "scan_metadata.parquet", columns=["rt"]).column("rt").to_numpy()
@@ -54,10 +63,13 @@ def random_targets(bundle: Path, n: int, family_size: int, seed: int = 0):
     rows, fam = [], []
     for i in range(n):
         f = i // family_size
-        body = "".join(rng.choice(ALPHABET, int(rng.integers(6, 20))))
+        while True:
+            seq = "".join(rng.choice(ALPHABET, int(rng.integers(6, 20)))) + str(rng.choice(["K", "R"]))
+            z = int(rng.integers(2, 4))
+            if lo_mz <= precursor_mz(parse_proforma(seq), charge=z) <= hi_mz:
+                break
         rows.append({"target_id": i, "peptide_id": 10_000 + i, "precursor_id": 20_000 + i,
-                     "modified_sequence": body + str(rng.choice(["K", "R"])),
-                     "precursor_charge": int(rng.integers(2, 4)), "is_decoy": bool(f % 2),
+                     "modified_sequence": seq, "precursor_charge": z, "is_decoy": bool(f % 2),
                      "rt_center": float(rng.uniform(lo, hi))})  # fmt: skip
         fam.append({"peptide_id": 10_000 + i, "identity_family": f, "localization_family": i})
     return pa.Table.from_pylist(rows, schema=XIC_TARGET_TABLE), stamp_families(pa.Table.from_pylist(fam), "bench-random")

@@ -254,6 +254,14 @@ LADDER_PARTIAL_TABLE: pa.Schema = pa.schema(
         pa.field("fold", pa.int8(), nullable=False),
         pa.field("parameters", pa.string(), nullable=False),
         pa.field("feature_version", pa.int16(), nullable=False),
+        # The scoring context (C36; Codex's review of PR C at d84c3cc, H2/H3):
+        # a digest of everything else that moves E (the offset applied and
+        # where it came from, the configuration, window, supply covariate,
+        # header and tight tolerances, the sweep's matching settings) and of
+        # the pass-1 plan's query → target mapping. One per competition: two
+        # sweeps scored at other offsets, or a pass 2 of another plan, are
+        # never merged or localized together. Null in rows made by hand.
+        pa.field("context", pa.string(), nullable=True),
         # The experimental paths its score took, as the evidence row names
         # them (D51): a labelled plan's, then the parameters' fit's (D60);
         # null for none. In ``LADDER_CANDIDATE_TABLE``, the competition's:
@@ -276,8 +284,8 @@ LADDER_PARTIAL_TABLE: pa.Schema = pa.schema(
     # v2: ``pass`` and ``role`` (Codex's review of PR C, M9). v3: the
     # regime, ``fold`` / ``parameters`` / ``feature_version`` (C18). v4:
     # ``k`` (the Claude review of PR C, C22). v5: ``experimental`` (C29, PR C
-    # on the merged stack).
-    metadata={b"schema_name": b"LadderPartialTable", b"schema_version": b"5"},
+    # on the merged stack). v6: ``context`` (C36).
+    metadata={b"schema_name": b"LadderPartialTable", b"schema_version": b"6"},
 )
 
 #: Each partition's count of the eligible candidates it scored at a scan;
@@ -357,8 +365,8 @@ LADDER_CANDIDATE_TABLE: pa.Schema = pa.schema(
     # v2: ``pass`` and ``role`` from the partials (M9). v3: the regime from
     # the partials (C18). v4: ``k``, ``n_uninformative`` and the decoy sets
     # (the Claude review of PR C: C20–C22). v5: ``experimental``, from the
-    # partials (C29).
-    metadata={b"schema_name": b"LadderCandidateTable", b"schema_version": b"5"},
+    # partials (C29). v6: ``context``, from the partials (C36).
+    metadata={b"schema_name": b"LadderCandidateTable", b"schema_version": b"6"},
 )
 
 

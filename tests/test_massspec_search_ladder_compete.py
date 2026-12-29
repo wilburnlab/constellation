@@ -31,6 +31,9 @@ def _row(**kw) -> dict:
             "is_decoy": False, "decoy_set": None, "pass": 1, "role": "search", "fold": -1, "parameters": "p",
             "feature_version": 3, "identity_family": 1,
             "localization_family": 10, "evidence": 0.0, "n_in_range": 9, "n_matched": 5, "header_match": 1}  # fmt: skip
+    # A localization family refines one identity family (C10, checked on
+    # every merge since C36): the default is the identity family's own.
+    base["localization_family"] = 10 * kw.get("identity_family", 1)
     base.update(kw)
     return base
 
@@ -46,10 +49,14 @@ def _rows(rng, n_scans=6, n_per=40, n_fam=12, ties=False):
         for _ in range(n_per):
             fam = int(rng.integers(0, n_fam))
             e = float(rng.integers(-5, 6)) if ties else float(rng.normal(0, 5))
+            # A family is of targets or of decoys (C10; the merge checks it
+            # since C36): a third of the families are decoys. The draw that
+            # made is_decoy is kept so the random stream is unchanged.
+            rng.uniform()
             rows.append(_row(scan=100 + s, rt=10.0 + s, query=q, target_id=1000 + q,
                              precursor_id=None if q % 7 == 0 else 5000 + (q * 7919) % 9973, peptide_id=2000 + q,
                              precursor_charge=2 + q % 2, precursor_mz=500.0 + q % 5,
-                             is_decoy=bool(rng.uniform() < 0.3), identity_family=fam,
+                             is_decoy=fam % 3 == 0, identity_family=fam,
                              localization_family=fam * 10 + int(rng.integers(0, 3)), evidence=e))  # fmt: skip
             q += 1
     return _tab(rows)
@@ -248,7 +255,7 @@ def test_partials_and_candidates_carry_pass_and_role():
     (C18) the regime it was scored in."""
     for schema in (LADDER_PARTIAL_TABLE, LADDER_CANDIDATE_TABLE):
         assert {"pass", "role", "fold", "parameters", "feature_version"} <= set(schema.names)
-        assert schema.metadata[b"schema_version"] == b"5"  # 5: experimental (C29)
+        assert schema.metadata[b"schema_version"] == b"6"  # 5: experimental (C29); 6: context (C36)
     got = _merge([_tab([_row(query=1, target_id=1, evidence=3.0, **{"pass": 2, "role": "calibrant"})])], 1)
     assert got.select(["pass", "role"]).to_pylist() == [{"pass": 2, "role": "calibrant"}]
 
@@ -871,9 +878,9 @@ def test_tables_of_another_version_are_refused_by_their_version():
     a KeyError, or was read as this version's."""
     t = _tab([_row(query=1, target_id=1, evidence=3.0)])
     kept = C._keep(t, 1)
-    # v4: the partials before ``experimental`` (C29), the version just before this one.
-    old = kept.replace_schema_metadata({**kept.schema.metadata, b"schema_version": b"4"})
-    with pytest.raises(ValueError, match="LadderPartialTable v4; this code reads LadderPartialTable v5"):
+    # v5: the partials before ``context`` (C36), the version just before this one.
+    old = kept.replace_schema_metadata({**kept.schema.metadata, b"schema_version": b"5"})
+    with pytest.raises(ValueError, match="LadderPartialTable v5; this code reads LadderPartialTable v6"):
         C.merge_partials(old, C._counts(t), C._scored_queries(t), k=1)
     cands = C.merge_partials(kept, C._counts(t), C._scored_queries(t), k=1)
     oldc = cands.replace_schema_metadata({**cands.schema.metadata, b"schema_version": b"4"})
@@ -1258,6 +1265,10 @@ def test_every_layout_gives_the_same_crowded_competition(crowded, layout, worker
     a = C.compete_ladder(bundle, targets, families, ps, layout="scan_major", **kw)
     assert a.candidates.num_rows > 60 and a.leader_ions.num_rows > 0
     assert len(set(a.candidates.filter(pc.equal(a.candidates.column("rank"), 1)).column("scan").to_pylist())) == 30
+    # Every target is eligible at every scan, as the fixture says (Codex's
+    # review of PR C at d84c3cc, L2: 113 of 120 were).
+    eligible = pc.add(a.candidates.column("n_candidates"), a.candidates.column("n_uninformative"))
+    assert set(eligible.to_pylist()) == {targets.num_rows}
     assert pc.sum(pc.equal(a.candidates.column("localization_margin"), 0.0)).as_py() > 0  # localization twins
     _small_units(monkeypatch, **units)
     b = C.compete_ladder(bundle, targets, families, ps, layout=layout, workers=workers, work_dir=tmp_path,
