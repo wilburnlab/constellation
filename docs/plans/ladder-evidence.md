@@ -4144,13 +4144,12 @@ The PI accepted, as documented where each is decided:
   I/L-twin decoys, and a decoy that is its own target's I/L twin is a collision (decision 123);
   competition refuses a stale search space (PR C).
 
-**For the PI (open, from the Claude review of decisions 117–120, boundaries F6):** a space of an older
-layout or deletions revision is warned about, never refused, by `peptide_families`,
+**Answered by the PI (2026-12-28; from the Claude review of decisions 117–120, boundaries F6):** a space
+of an older layout or deletions revision is warned about, never refused, by `peptide_families`,
 `targets_from_library` and `subset_proteins`, and is silent through `load_library`, `subset_precursors`,
-`with_content_ids`, `save_library` and `predict_onto` (the `predict-library` CLI warns); `compete` does not
-check it itself, so targets and families saved over a stale space and competed in a later process are not
-warned about, though such a space's decoys lack I/L twins and decoy routes. This follows the existing
-warn-not-refuse convention; whether competition should refuse is the PI's call.
+`with_content_ids`, `save_library` and `predict_onto` (the `predict-library` CLI warns); `compete` did not
+check it at all. The PI: competition refuses a stale space; every other reader keeps warning. Done on
+PR C (§3.10, C35).
 
 ## 3. The E scorer
 
@@ -6250,6 +6249,19 @@ joined to targets by `peptide_id`).
     §2's chemistry first met §1.3's. Each 7 covers a change the other does not, so the merged tree is
     8, and plans of either 7 are compiled again. The tests that pinned 6 or 7 exactly now take any
     revision from theirs on.
+  - C35. **Competition refuses a stale search space** (PI, 2026-12-28, on the Claude review of §2's
+    decisions 117–120, boundaries F6). `compete_ladder` refuses (`search_space.StaleSearchSpaceError`, a
+    `ValueError`) a `library=` made by older code (an older `SEARCH_SPACE_LAYOUT`, now 4 by decision
+    123, or an older revision of a mode it was made in), and families or targets that record they came
+    from one, before reading the bundle or the parameters; every other reader keeps warning
+    (`check_search_space_layout`, now with `refuse=`). So that a later process can tell without the
+    space, `peptide_families` and `targets_from_library` record the space's provenance (its layout,
+    held revisions and modes; `search_space.SEARCH_SPACE_PROVENANCE_KEY`, `null` in families of a
+    library that is no search space), and `FAMILY_FINGERPRINT_VERSION` is 6, so a family table of
+    version 5, which records none, is refused wherever it is checked. Targets that record no space
+    (built by hand, or from no search space) are not judged. Tests:
+    `tests/test_massspec_search_ladder_compete_stale.py` (6; 5 fail on `f1ea7ed`: four calls went on
+    past the families to the missing parameters, and the warn-pin because layout 3 was current there).
 - **Not done.**
   - Rank-1 agreement with the prototype's `percand` on a real run needs protostar's output; the PI
     runs it.

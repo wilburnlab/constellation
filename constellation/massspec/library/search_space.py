@@ -117,8 +117,10 @@ __all__ = [
     "MODE_REVISIONS",
     "SEARCH_SPACE_LAYOUT",
     "SEARCH_SPACE_METADATA_KEY",
+    "SEARCH_SPACE_PROVENANCE_KEY",
     "SearchSpaceBudgetError",
     "SearchSpaceSettings",
+    "StaleSearchSpaceError",
     "build_search_space",
     "check_rule",
     "check_rule_combinations",
@@ -131,7 +133,9 @@ __all__ = [
     "parse_label",
     "parse_protein_terminus",
     "rules_from_mapping",
+    "search_space_provenance",
     "search_space_revisions",
+    "search_space_staleness",
 ]
 
 #: The library metadata key under which a search space records how it was made.
@@ -567,7 +571,61 @@ def _vocabulary_digest() -> str:
     return _data_digest("unimod.json")
 
 
-def check_search_space_layout(library: Library) -> None:
+class StaleSearchSpaceError(ValueError):
+    """A search space made by older code, where its use is refused
+    (competition, decision C35): rebuild it."""
+
+
+#: Metadata key under which a table derived from a search space (its
+#: families, its targets) records the space's provenance
+#: (:func:`search_space_provenance`), so that a later process can tell a
+#: stale space's tables without the space (PI, 2026-12-28; ladder-evidence
+#: §3.10, C35). JSON; ``null`` for a library that is no search space.
+SEARCH_SPACE_PROVENANCE_KEY = "x.massspec.search_space.provenance"
+
+
+def search_space_provenance(library: Library) -> dict[str, Any] | None:
+    """What decides whether ``library``, a search space, is current: its
+    layout, the mode revisions it holds, and the modes it was made in
+    (from its settings). None for a library that is no search space (a
+    jar's prediction, a ``.dlib``)."""
+    record = getattr(library, "metadata", {}).get(SEARCH_SPACE_METADATA_KEY)
+    if not isinstance(record, Mapping):
+        return None
+    settings = record.get("settings")
+    wanted = search_space_revisions(settings) if isinstance(settings, Mapping) else {}
+    held = record.get("revisions") if isinstance(record.get("revisions"), Mapping) else {}
+    return {"layout": record.get("layout"), "revisions": dict(held), "modes": sorted(wanted)}
+
+
+def search_space_staleness(provenance: Mapping[str, Any] | None) -> str | None:
+    """Why a search space of this provenance (:func:`search_space_provenance`)
+    is not what this code builds, or None where it is current or is no
+    search space: it records no layout or an older one than
+    :data:`SEARCH_SPACE_LAYOUT`, or a mode it was made in records an older
+    revision (:data:`MODE_REVISIONS`) or none."""
+    if provenance is None:
+        return None
+    layout = provenance.get("layout")
+    held = provenance.get("revisions") if isinstance(provenance.get("revisions"), Mapping) else {}
+    modes = [m for m in provenance.get("modes") or () if m in MODE_REVISIONS]
+    wanted = {m: MODE_REVISIONS[m] for m in modes}
+    stale = sorted(m for m, r in wanted.items() if not (isinstance(held.get(m), int) and held[m] >= r))
+    if isinstance(layout, int) and layout >= SEARCH_SPACE_LAYOUT and not stale:
+        return None
+    if stale:
+        found = f"was made in {', '.join(stale)} mode by older code (revision {dict(held) or 'none'})"
+    else:
+        found = "records no layout" if layout is None else f"has layout {layout!r}"
+    return (
+        f"this search space {found}, and the current layout is {SEARCH_SPACE_LAYOUT} "
+        f"(revisions {wanted or 'none'}): it was made by "
+        "older code, and what it holds (decoys, their proteins, provenance) is not what this code "
+        "builds; rebuild it with `massspec search-space`"
+    )
+
+
+def check_search_space_layout(library: Library, *, refuse: bool = False) -> None:
     """Warn when ``library`` is a search space (it carries
     :data:`SEARCH_SPACE_METADATA_KEY`) made by code older than this
     module's: one that records no layout, or an older one than
@@ -580,33 +638,16 @@ def check_search_space_layout(library: Library) -> None:
     ``subset_proteins`` took an old space without a word (review of
     2026-11-10, B8). A space made in a mode with a revision
     (:data:`MODE_REVISIONS`) that records an older one, or none, is warned
-    about too (Codex's second review of §2, H4)."""
+    about too (Codex's second review of §2, H4). With ``refuse``, raise
+    :class:`StaleSearchSpaceError` instead (competition, C35)."""
     import warnings
 
-    record = library.metadata.get(SEARCH_SPACE_METADATA_KEY)
-    if not isinstance(record, Mapping):
+    message = search_space_staleness(search_space_provenance(library))
+    if message is None:
         return
-    layout = record.get("layout")
-    settings = record.get("settings")
-    wanted = search_space_revisions(settings) if isinstance(settings, Mapping) else {}
-    held = record.get("revisions") if isinstance(record.get("revisions"), Mapping) else {}
-    stale = sorted(
-        mode for mode, revision in wanted.items() if not (isinstance(held.get(mode), int) and held[mode] >= revision)
-    )
-    if isinstance(layout, int) and layout >= SEARCH_SPACE_LAYOUT and not stale:
-        return
-    if stale:
-        found = f"was made in {', '.join(stale)} mode by older code (revision {dict(held) or 'none'})"
-    else:
-        found = "records no layout" if layout is None else f"has layout {layout!r}"
-    warnings.warn(
-        f"this search space {found}, and the current layout is {SEARCH_SPACE_LAYOUT} "
-        f"(revisions {wanted or 'none'}): it was made by "
-        "older code, and what it holds (decoys, their proteins, provenance) is not what this code "
-        "builds; rebuild it with `massspec search-space`",
-        UserWarning,
-        stacklevel=2,
-    )
+    if refuse:
+        raise StaleSearchSpaceError(message)
+    warnings.warn(message, UserWarning, stacklevel=2)
 
 
 #: Wide enough for the MS1 scan range of most methods; narrow it to the
