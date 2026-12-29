@@ -217,7 +217,7 @@ space, its stage key and its metadata are byte-identical to before (held by dige
   (`deletions`, `deletion_sequences`, `deletions_equal_to_target`, `deletion_peptidoforms`,
   `deletion_precursors`, `decoy_deletion_peptidoforms`).
 - **Family keys:** `massspec.library.families.peptide_families(library)` gives every peptide an
-  identity family and a localization family (`PEPTIDE_FAMILY_TABLE` v2, content ids of `family-v2`
+  identity family and a localization family (`PEPTIDE_FAMILY_TABLE` v2, content ids of `family-v3`
   strings), `is_deletion` and `family_explanations`. The table is computed from any library rather than
   stored, and joins `XIC_TARGET_TABLE` by `peptide_id`.
 - **Scale:** deletions are generated in Python per span and run. A proteome's spans (about 17M human)
