@@ -38,14 +38,29 @@ I and L are two residues here (PI, 2026-12-28): they give different
 fragment ions and retention times, and decoys are judged by a predictor's
 spectra and retention times, so an I/L twin of a target is a decoy like any
 other. EncyclopeDIA makes I and L equal in this test; this departs from it
-(ladder-evidence §2, decision 117). After a collision come, after a
-method's own candidate, terminal-preserving shuffles seeded by the target's sequence;
-if none qualifies, the target goes without a decoy in that set and is
-counted. Seeding by the sequence, not by row, and settling the sequences
-in sorted order (so that, when two propose the same decoy, which keeps it
-is decided the same way every time) make a set independent of the order
-targets come in, and give all modified forms of one peptide the same
-decoy sequence.
+(ladder-evidence §2, decision 117). Two exceptions, both decoy making's
+alone (PI, 2026-12-28, decision 123), use a sequence's I/L class (its
+sequence with every I written L), which nothing else in the package does:
+
+- **A decoy is never its own target's I/L twin.** Reversing VALYIAR's
+  interior gives VAIYLAR, whose precursor and every b/y ion are the
+  target's: such a candidate is a collision and gives way, as a target's
+  sequence does.
+- **I/L-twin targets get I/L-twin decoys.** The targets of one class are
+  settled together, with one residue order for them all, the first that
+  every member can take; so twins' decoys are twins, as their targets are
+  each other's identity competitors. Where no order suits every member
+  (one member's candidate is taken), each takes the first of the class's
+  orders it can, and the class is counted (``n_il_split``).
+
+After a collision come, after a method's own candidate, terminal-preserving
+shuffles seeded by the class's first sequence (in sorted order; a target
+with no twin, by its own); if none qualifies, the target goes without a
+decoy in that set and is counted. Seeding by sequence, not by row, and
+settling the classes in sorted order (so that, when two propose the same
+decoy, which keeps it is decided the same way every time) make a set
+independent of the order targets come in, and give all modified forms of
+one peptide the same decoy sequence.
 
 A set is a method, a seed and an index: index 0 is the set that competes
 with the targets, 1 and up are extra sets (entrapment). Every decoy
@@ -108,6 +123,7 @@ __all__ = [
     "DecoyMethod",
     "DecoySet",
     "PeptideDecoys",
+    "il_class",
     "peptide_decoys",
     "reverse_protein",
 ]
@@ -252,6 +268,9 @@ class PeptideDecoys:
     order: list[list[int]]
     n_fallback: int
     n_dropped: int
+    #: I/L classes of several target sequences that no one order suited, so
+    #: that their decoys are not all twins (decision 123).
+    n_il_split: int = 0
 
 
 def peptide_decoys(
@@ -272,13 +291,17 @@ def peptide_decoys(
     method = DECOY_METHODS[decoy_set.method]
     if method.level != "peptide" or method.orders is None:
         raise ValueError(f"{decoy_set.method} is not a peptide-level method")
-    # The order is decided once per target sequence, in sorted order: two
-    # sequences can propose the same decoy, and which keeps it must not
-    # depend on the order the FASTA listed them in. I/L-twin targets are two
-    # molecules, each given a decoy by the method's own rule (PI,
-    # 2026-12-28, decision 117; from 2026-11-09 until then they shared one
-    # order, as I/L twins of one mass and one spectrum).
-    classes: dict[str, list[str]] = {seq: [seq] for seq in sorted({pf.sequence for pf in targets})}
+    # The order is decided once per I/L class of target sequences, in sorted
+    # order: two classes can propose the same decoy, and which keeps it must
+    # not depend on the order the FASTA listed them in. I/L-twin targets are
+    # two molecules (decision 117), settled together so that their decoys
+    # are twins too (PI, 2026-12-28, decision 123; from 2026-11-09 until
+    # decision 117 they shared one order as one class, and under 117 each
+    # had its own, so 4,696 of 4,747 twin groups on 300 human proteins got
+    # decoys that were not twins).
+    classes: dict[str, list[str]] = {}
+    for seq in sorted({pf.sequence for pf in targets}):
+        classes.setdefault(il_class(seq), []).append(seq)
     # Sequences some form of which has an N-terminal modification tied to its
     # first residue: that residue stays where it is. Under reverse-c-fixed it
     # moved and the modification stayed at the N-terminus, on a residue that
@@ -290,20 +313,48 @@ def peptide_decoys(
     # review of 2026-11-10, B10).
     anchored = {pf.sequence for pf in targets if any(_anchors_first_residue(t) for t in pf.n_term_mods)}
     chosen: dict[str, list[int] | None] = {}  # target sequence → order (None: dropped)
-    n_fallback = n_dropped = 0
-    for members in classes.values():
-        seq = members[0]
-        pick = None
+    n_fallback = n_dropped = n_il_split = 0
+
+    def fits(member: str, cls: str, order: list[int]) -> str | None:
+        """The member's candidate under ``order``, or None where it is taken
+        or is its own target's I/L twin (decision 123)."""
+        candidate = "".join(member[k] for k in order)
+        if candidate in taken or il_class(candidate) == cls:
+            return None
+        return candidate
+
+    for cls in sorted(classes):
+        members = classes[cls]
         keep_first = any(m in anchored for m in members)
-        for attempt, order in enumerate(method.orders(seq, decoy_set.index, decoy_set.seed, keep_first)):
-            candidate = "".join(seq[k] for k in order)
-            if candidate not in taken:
-                pick = order
-                n_fallback += attempt > 0
-                taken.add(candidate)
+        # Seeded by the class's first sequence in sorted order, as from
+        # 2026-11-09 until decision 117: a target with no twin keeps the
+        # decoy it had, and twins take the order their first member would.
+        # Drawn lazily (each shuffle a generator's draw), kept for a split.
+        orders = _Lazy(method.orders(members[0], decoy_set.index, decoy_set.seed, keep_first))
+        settled = False
+        for attempt, order in enumerate(orders):
+            candidates = [fits(m, cls, order) for m in members]
+            if all(c is not None for c in candidates):
+                taken.update(candidates)
+                for m in members:
+                    chosen[m] = order
+                n_fallback += len(members) * (attempt > 0)
+                settled = True
                 break
-        for member in members:
-            chosen[member] = pick
+        if settled:
+            continue
+        # No one order suits every member: each takes the first of the
+        # class's orders it can, in sorted order.
+        n_il_split += len(members) > 1
+        for m in members:
+            chosen[m] = None
+            for attempt, order in enumerate(orders):
+                candidate = fits(m, cls, order)
+                if candidate is not None:
+                    taken.add(candidate)
+                    chosen[m] = order
+                    n_fallback += attempt > 0
+                    break
     made: set[str] = set()
     target: list[int] = []
     decoy: list[Peptidoform] = []
@@ -322,7 +373,37 @@ def peptide_decoys(
         target.append(i)
         decoy.append(form)
         orders.append(order)
-    return PeptideDecoys(target, decoy, orders, n_fallback, n_dropped)
+    return PeptideDecoys(target, decoy, orders, n_fallback, n_dropped, n_il_split)
+
+
+class _Lazy:
+    """An iterator's items, drawn once each as first asked for and kept, so
+    that it can be walked again: a class's orders, the first of which almost
+    always settles it."""
+
+    __slots__ = ("_it", "_seen")
+
+    def __init__(self, it: Iterator[list[int]]) -> None:
+        self._it, self._seen = it, []
+
+    def __iter__(self) -> Iterator[list[int]]:
+        i = 0
+        while True:
+            if i == len(self._seen):
+                try:
+                    self._seen.append(next(self._it))
+                except StopIteration:
+                    return
+            yield self._seen[i]
+            i += 1
+
+
+def il_class(sequence: str) -> str:
+    """A sequence's I/L class: every I written L. Decoy making's alone
+    (decision 123): two targets of one class get twin decoys, and a decoy of
+    its own target's class is a collision. Nothing else in the package takes
+    I and L as one (decision 117)."""
+    return sequence.replace("I", "L")
 
 
 def reverse_protein(sequence: str) -> str:

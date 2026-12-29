@@ -113,9 +113,9 @@ def library_digest(library) -> dict[str, str]:
         if recorded.get(name) is None:
             recorded[name] = 5_000_000
     # The layout is 3 since 2026-12-28 (decision 117: I and L two residues
-    # in decoys); none of these spaces holds an I/L twin, so the rest is
-    # main's, layout 2.
-    if meta.get("x.constellation.search_space", {}).get("layout") == 3:
+    # in decoys), 4 since decision 123 (I/L classes in decoy making); none of
+    # these spaces holds an I/L twin, so the rest is main's, layout 2.
+    if meta.get("x.constellation.search_space", {}).get("layout") in (3, 4):
         meta["x.constellation.search_space"]["layout"] = 2
     for record in meta.get("x.constellation.search_space", {}).get("inputs", []):
         record["path"] = Path(record["path"]).name
