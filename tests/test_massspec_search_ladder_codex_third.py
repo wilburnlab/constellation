@@ -334,7 +334,8 @@ def test_a_reducers_extra_experimental_paths_reach_every_output(labelled, tmp_pa
         t = r.table(name)
         assert t.num_rows and set(t.column("experimental").to_pylist()) == {json.dumps(want)}
         rolled = ladder_precursor_scores(t)
-        assert json.loads(rolled.schema.metadata[EXPERIMENTAL_KEY]) == want
+        # The roll-up's union is sorted (D56), whatever order its inputs give.
+        assert json.loads(rolled.schema.metadata[EXPERIMENTAL_KEY]) == sorted(want)
 
 
 # ── M5: the frozen replay's inputs ────────────────────────────────────
