@@ -4161,6 +4161,98 @@ the method's own (`test_massspec_search_readiness.py`), a decoy that is a target
 (`test_search_space_review.py`), the layout (3), the deletions revision (3), the fingerprint version (5),
 and `deletions_equal_to_target` (the ninth review's Met-loss tests).
 
+#### Codex's review of §2 at `21b0705` (2026-12-29)
+
+Codex's review (`/var/tmp/ladder-review/codex/s2-review.md`) found five high and five medium defects,
+and traced H1–H5 and M1 to one cause: the enumeration, the routes, the families and the decoys each
+normalised chemistry their own way.
+
+125. **One physical-molecule key, and the stale guards at the lowest entry points.**
+     - **The key** (`search_space._MoleculeKeys`, on `_molecule_trims` / `_effective_losses`): a form's
+       residue loss written plainly, each terminus judged on its own (decision 104's labelled UNIMOD:822
+       stays written, and no longer keeps an N-terminal Met-loss written beside it), and every global
+       label dropped that has no atom of its element left on the chain (`families.observable_keys`, the
+       families' own rule). The enumeration files every form under it (`index_of`), so one molecule is
+       one row; the routes are reconstructed from it; the families and the decoys use it.
+     - **The spelling** is the best route's, ranked `(route kind, residues a loss removes, writes a label
+       that changes nothing, canonical key)`: deterministic, so the FASTA's order decides nothing, and a
+       label's provenance stays in the edges from the labelled protein's spans. The second deletion
+       comparison (a key the enumeration did not use, its owner the FASTA's first) is gone.
+     - **Decoys are of molecules.** A peptide-level method acts on each target's molecule and the decoy is
+       written plainly (`[UNIMOD:765]-MAIQDEFK`'s decoy is `AFEDQIK`, the twin of `ALQDEFK`'s `AFEDQLK`),
+       at the molecule's place on its decoy protein, its modification rows its target's on the residues
+       kept, and what a loss leaves (766's acetyl) in the loss's place; a decoy deletion row records the
+       losses its target's spelling writes. I/L classes are therefore classes of molecules. Targets are
+       settled in the order of their keys and written in the table's (so a space without residue losses
+       or labels keeps its bytes: the main-digest test). A candidate whose molecule's sequence is taken
+       falls back to the method's next order, as a taken sequence always did; a decoy whose molecule is a
+       target's, labels included, is dropped.
+     - **Families:** a deletion route's explanation is its parent, the peptide's edits less what each of
+       the route's losses leaves, the losses, and the deletion (`families._route_edits`), so UNIMOD:766's
+       acetyl is counted once.
+
+     | Finding | Fix | Tests (`tests/test_search_space_codex_molecules.py` unless named) |
+     |---|---|---|
+     | H1 766's acetyl counted twice in a family | `_route_edits` | `test_h1_a_766_route_counts_its_acetyl_once` |
+     | H2 a decoy that is a target through a label with nothing left | the key in decoy settlement | `test_h2_…`, the oracle |
+     | H3 `<34S>PEPTIDEK` beside `PEPTIDEK`; deletion owner by FASTA order | the key in `index_of`, ranked spelling, no second comparison | `test_h3_…` (2), the oracle's permutations |
+     | H4 a labelled 822 undid an N-terminal Met-loss | `_effective_losses` per terminus | `test_h4_…` |
+     | H5 decoy collisions settled in input order | targets in key order, molecules as units | `test_h5_…`, `test_ids_do_not_change_with_the_fasta_order` |
+     | M1 I/L classes of written sequences | classes of molecules | `test_m1_twin_molecules_get_twin_decoys` |
+     | M2 a subset saved over a finished space kept `_SUCCESS` | `ParquetDirWriter.write` invalidates first; `--resume` holds the tables to the recorded counts (`_not_as_recorded`) | `test_m2_…` (2) |
+     | M3 a plan read with stale or other targets | `QueryPlan.from_tables` checks provenance and each identity column row for row | `test_m3_…` (2) |
+     | M4 guards above the entry points | `targets_from_precursor_quant` (checks and records), `family_strings`, `check_family_population` (families' own provenance and the library's), `LibraryFragments.from_library`, `build_requests`, `attach_predictions` (both); `load_library` refuses a search-space directory without `manifest.json` | `test_m4_…` (9) |
+     | M5 reverse-protein decoys silently lost declared termini | refused with the settings: `reverse-protein` beside `protein_termini` | `test_m5_…_are_refused`; the symmetry without termini, `test_reverse_protein_decoys_are_the_reversed_proteins_targets` (3: plain, terminal modifications, deletions; pins, passing before) |
+
+     **M5 refused (PI, 2026-12-29).** No convention (same positions or mirror) maps a processed terminus
+     onto a reversed protein: M5 is an artefact of whole-protein reversal. Reverse-interior (the default,
+     EncyclopeDIA's rule) is the preferred strategy precisely because it keeps each peptide's first and
+     last residue, so the protease's cleavage residues stay at the decoy's termini (no tryptic, or any
+     protease's, cleavage-site bias) and processed termini need no special case: a decoy is made from a
+     peptide its target's protein yields. So `reverse-protein` decoys beside declared mature-chain termini
+     (`--protein-terminus`, `SearchSpaceSettings.protein_termini`) raise a `ValueError` naming
+     reverse-interior and why; `reverse-protein` stays for comparison only. No stored value changes (the
+     combination made nothing before that is kept), so `reverse_protein` stays at revision 1.
+
+     **The oracle** (`test_the_build_is_the_molecule_oracles`, 6 seeds × 3 FASTA orders, 18 builds; an
+     independent molecule function: a loss written plainly where the mass allows, a label dropped where it
+     changes no mass). Each seed's five proteins hold the same chains twice (one protein without its
+     initiator M and unlabelled; a single-span protein without its M under the same label), so Met-loss
+     molecules, 34S peptides with no sulfur and 822 forms meet plain spans: 173 forms, 28 each through 765
+     and 766, 36 through 822 (17 under 15N), 12 with an N- and a C-terminal loss on one peptide, 17 labelled
+     34S with no sulfur left. All 519 span routes the oracle expects are recorded (0 unrecorded), one row
+     per molecule, no decoy a target's molecule, and every FASTA order gives the same rows, edges,
+     deletion rows, population fingerprint and families; on `21b0705` all six seeds fail (two rows of one
+     molecule). A deletion run over the six orders of three proteins with 765/766/822 and 34S/15N labels
+     gives one population. Codex's own oracle (24 random sets, deletions, oxidation, reverse-protein)
+     matches all 4,183 of its routes; its last case, reverse-protein beside a declared terminus, is now
+     refused.
+
+     **Fails before:** 26 of the file's 32 tests fail on `21b0705`; the 6 that pass are pins (the three
+     reverse-protein symmetry cases, `attach_predictions` with a stale source, which `subset_precursors`
+     refused already, the deletion permutations and the id test). Codex's probes (`family.py`,
+     `labels.py`, `loss.py`, `check.py`, `resume.py`, `oracle.py`) each show its finding fixed.
+
+     **Revisions:** `MODE_REVISIONS` `residue_chemistry` 5, `labels` 3 (4 on PR C, whose merge of PR B had
+     made it 3 already; so a labelled space either branch made before is rebuilt); `SEARCH_SPACE_LAYOUT` stays 4,
+     `deletions` 3 and `reverse_protein` 1 (a space without a residue loss or a global label keeps its
+     bytes, held by the main digests); `FAMILY_FINGERPRINT_VERSION` stays 6
+     (a family table records its space's provenance, and one of a space these revisions make stale is
+     refused by it). Pins changed: the revisions (`test_search_space_deletions{,_eighth_review,
+     _ninth_review,_tenth_review}.py`), and two label tests that held `<34S>PEPTIDEK` (or a
+     34S deletion) as a row beside its light molecule now hold one row
+     (`test_search_space_deletions_review.py`, `test_search_space_deletions_second_review.py`).
+
+     **Measured on human300** (`Deletions()`, one set; `/var/tmp/s2-pi3/measure.py` on `21b0705` and after,
+     one build at a time). Default rules (no residue loss, no label): the same 472,534 targets and the same decoy
+     counts under every method, the I/L counts unchanged (reverse-interior / shuffle-interior /
+     reverse-c-fixed: 4 / 4 / 4 twin groups whose decoys are not twins, 0 own-twin decoys, 29 / 29 / 19 classes
+     split); reverse-interior builds in 72.5 s before and 75.1 s after (shuffle-interior 95.4 s, reverse-c-fixed
+     81.5 s after). With variable UNIMOD:765 and 766 at Protein N-term and excision off
+     (`/var/tmp/s2-codexfix/loss_measure.py`): 94.5 s before, 83.6 s after; 479,072 decoys before and
+     479,090 after, of which 13,957 were spelled through a loss before and none after; 0 own-twin decoys,
+     29 classes split, 500 routes unrecorded (decision 121's count) before and after.
+
 #### Confirmed by the PI, 2026-12-28
 
 The PI accepted, as documented where each is decided:

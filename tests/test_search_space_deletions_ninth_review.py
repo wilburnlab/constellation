@@ -685,8 +685,8 @@ def test_the_glycine_losss_ions_keep_its_nitrogen():
 def test_every_residue_loss_space_carries_the_third_chemistry_revision(rules, digestion):
     # 2c9e0df: revision 2 (and the third row none); 4 since the tenth review
     s = SearchSpaceSettings(digestion=Digestion(**digestion), rules=tuple(ModRule.parse(r, k) for r, k in rules))
-    assert MODE_REVISIONS["residue_chemistry"] == 4
-    assert search_space_revisions(s) == {"residue_chemistry": 4}
+    assert MODE_REVISIONS["residue_chemistry"] == 5
+    assert search_space_revisions(s) == {"residue_chemistry": 5}
 
 
 # ── boundaries I3: the refusal names the rule's terminus ───────────────

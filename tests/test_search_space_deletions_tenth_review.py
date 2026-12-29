@@ -478,7 +478,7 @@ def test_a_light_entry_beside_a_label_revises_the_space():
     # boundaries F5: 924c1db kept 2c9e0df's key (labels 1) for a space whose
     # experimental record no longer lists the light entry
     s = _settings(labels=(("p.fa", ()), ("p.fa", ("13C",))))
-    assert search_space_revisions(s)["labels"] == MODE_REVISIONS["labels"] >= 2  # 3 since the merge with PR B
+    assert search_space_revisions(s)["labels"] == MODE_REVISIONS["labels"] == 4  # 3 since the merge with PR B, 4 since decision 125
 
 
 @pytest.mark.parametrize("bad", [True, 2.5, float("nan"), np.float64(3.0)])

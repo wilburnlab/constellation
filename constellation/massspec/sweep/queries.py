@@ -1343,6 +1343,14 @@ class QueryPlan:
         revision must have, so files of different plans are not read as one;
         tables given here may have been edited, and are checked for what
         they hold, not for where they came from."""
+        # Targets of a stale search space are refused here as where they are
+        # compiled (decision 124), before anything else is judged: until
+        # Codex's review of §2 at 21b0705 (M3) a plan whose targets file was
+        # replaced by a stale space's was read.
+        if targets is not None:
+            from constellation.massspec.library.search_space import check_table_provenance
+
+            check_table_provenance(targets, "targets")
         meta = channels.schema.metadata or {}
         revision = meta.get(_CHEMISTRY_KEY)
         if revision is not None and revision.decode() != str(CHEMISTRY_REVISION):

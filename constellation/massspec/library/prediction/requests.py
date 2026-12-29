@@ -104,8 +104,13 @@ def build_requests(library: Library, collision_energy: CollisionEnergy | None = 
 
     ``collision_energy`` sets each request's energy from its charge
     (``CollisionEnergy.resolve``); without it the energies are NaN, for
-    predictors that take none.
+    predictors that take none. A stale search space is refused (decision
+    124; Codex's review of §2 at 21b0705, M4: ``predict_onto`` refused one,
+    its requests did not).
     """
+    from constellation.massspec.library.search_space import check_search_space_layout
+
+    check_search_space_layout(library)
     precursors = library.precursors
     peptides = library.peptides
     n = precursors.num_rows

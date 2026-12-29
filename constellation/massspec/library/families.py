@@ -520,6 +520,33 @@ def _refuse_impossible(rows: list, forms: list, vocab: ModVocab) -> None:
         refuse_impossible_composition(parsed, vocab=vocab, taken_of=taken_of, where=f" (peptide {pid})", memo=memo)
 
 
+def _route_edits(edits: list[str], losses: tuple[str, ...]) -> list[str]:
+    """A deletion route's edits from its parent: the peptide's own (its
+    spelling's, where the loss's product is written plainly) less what each
+    residue loss on the route leaves at its terminus, plus the loss itself
+    (decision 118). UNIMOD:766 is the methionine's loss and an N-terminal
+    acetyl: a peptide spelled ``[UNIMOD:1]-AEPTMDEK`` made through it is
+    ``UNIMOD:766`` and the deletion from its parent, not ``UNIMOD:766`` and
+    an acetyl too (Codex's review of §2 at 21b0705, H1: the acetyl was
+    counted twice, so ``[UNIMOD:766]-MMAEPTDEK[UNIMOD:1]``, 42 Da heavier,
+    shared its identity family). The spelling holds what the loss leaves
+    whenever a loss is recorded (the route's sequence less the residue is
+    the spelling's, and the two are one molecule)."""
+    if not losses:
+        return list(edits)
+    from constellation.massspec.library.search_space import _LOSS_LEAVES
+
+    left = Counter(edits)
+    for loss in losses:
+        leaves = _LOSS_LEAVES.get(loss)
+        if leaves is not None:
+            if not left[leaves]:
+                raise ValueError(f"a route through {loss} is recorded on a peptide that holds no {leaves}, what "
+                                 "that loss leaves: its spelling is not the molecule the route makes")  # fmt: skip
+            left[leaves] -= 1
+    return [*left.elements(), *losses]
+
+
 def _identity(namespace: str, parent: str, edits: list[str]) -> str:
     return f"{FAMILY_SCHEME}|{namespace}|{parent.upper()}|{_edit_text(edits)}"
 
@@ -598,7 +625,7 @@ def _family_rows(library: Library, vocab: ModVocab) -> tuple[list[str], list[str
         found = parents.get(pid)
         spanned = pid in spanned_ids
         mine = sorted(
-            {_identity(namespace, parent, [*edits, *losses, f"del:{residue.upper()}"])
+            {_identity(namespace, parent, [*_route_edits(edits, losses), f"del:{residue.upper()}"])
              for parent, residue, losses in found or ()}
             | ({_identity(namespace, residues, edits)} if spanned or not found else set())
         )
@@ -626,7 +653,12 @@ def _family_rows(library: Library, vocab: ModVocab) -> tuple[list[str], list[str
 def family_strings(library: Library, *, vocab: ModVocab = UNIMOD) -> tuple[list[str], list[str], list[bool]]:
     """Per peptide, in the peptide table's order: its identity string, its
     localization string and whether it is a deletion (or a decoy made from
-    one). :func:`peptide_families` hashes the strings."""
+    one). :func:`peptide_families` hashes the strings. A stale search space
+    is refused, as :func:`peptide_families` refuses it (decision 124;
+    Codex's review of §2 at 21b0705, M4)."""
+    from constellation.massspec.library.search_space import check_search_space_layout
+
+    check_search_space_layout(library)
     identity, localization, is_deletion, _counts = _family_rows(library, vocab)
     return identity, localization, is_deletion
 
@@ -946,8 +978,19 @@ def check_family_population(
     A family table is used whole, as :func:`peptide_families` made it:
     check it here, then join it to queries by ``peptide_id``; a join's
     output carries no fingerprint. A table written as partitions is
-    checked as the dataset of all of them, never part by part."""
+    checked as the dataset of all of them, never part by part.
+
+    Families of a stale search space are refused by the provenance they
+    record, and ``library``, when given, by its own (decision 124; Codex's
+    review of §2 at 21b0705, M4: a stale table stamped with its stale
+    library's fingerprint passed, both judged only against each other)."""
+    from constellation.massspec.library.search_space import check_search_space_layout, check_table_provenance
+
     tables = [_as_table(f) for f in families]
+    for table in tables:
+        check_table_provenance(table, "families")
+    if library is not None:
+        check_search_space_layout(library)
     found = [family_population(t) for t in tables]
     if not found or any(f is None for f in found):
         raise ValueError("a family table records no population fingerprint; compute it with peptide_families")

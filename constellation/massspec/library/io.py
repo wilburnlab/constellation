@@ -129,7 +129,30 @@ def load_library(
     reader = _resolve_reader(format, p)
     library = reader.read(p, **opts)
     check_search_space_layout(library, refuse=not allow_stale)
+    _refuse_a_space_without_its_manifest(p, library, refuse=not allow_stale)
     return library
+
+
+def _refuse_a_space_without_its_manifest(path: Path, library: Library, *, refuse: bool) -> None:
+    """A directory holding what only a search space makes (its spans,
+    their edges or its deletion rows) but no ``manifest.json``, the record
+    its staleness is judged by, is refused as a stale one is: it cannot
+    say it is current (Codex's review of §2 at 21b0705, M4: such a bundle
+    was read as no search space, and compiled to queries). A library in
+    memory without the record is not judged (it was made by hand)."""
+    import warnings
+
+    from constellation.massspec.library.search_space import StaleSearchSpaceError, search_space_staleness
+
+    if not path.is_dir() or (path / "manifest.json").exists():
+        return
+    if not any(getattr(library, name).num_rows for name in ("peptide_spans", "span_peptide", "peptide_deletions")):
+        return
+    message = (f"{path} holds a search space's spans but no manifest.json: "
+               + search_space_staleness({"layout": None, "revisions": {}, "modes": []}))  # fmt: skip
+    if refuse:
+        raise StaleSearchSpaceError(message)
+    warnings.warn(message, UserWarning, stacklevel=3)
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -218,7 +241,15 @@ class ParquetDirWriter:
     lossy: ClassVar[bool] = False
 
     def write(self, library: Library, path: Path, **opts: Any) -> None:
+        from constellation.core.stages import invalidate
+
         path.mkdir(parents=True, exist_ok=True)
+        # A stage's marker says the directory holds what its stage made; a
+        # library written over it is something else until that stage marks
+        # it again (Codex's review of §2 at 21b0705, M2: a subset saved over
+        # a finished search space kept its marker, and ``--resume`` took
+        # the subset as the space).
+        invalidate(path)
         written = list(_PARQUET_TABLES)
         for name in _PARQUET_TABLES:
             pq.write_table(getattr(library, name), path / f"{name}.parquet")

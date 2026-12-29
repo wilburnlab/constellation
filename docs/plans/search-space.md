@@ -41,6 +41,13 @@ behind `constellation massspec search-space`. The output is a library directory 
 The search space stops at precursors and records nothing about fragmentation, so one search space
 serves any fragmentation settings.
 - A molecule appears once, under its content-derived id, with an edge to every span that makes it.
+  One key names it wherever the build asks (the enumeration, each route, the decoys; ladder-evidence
+  §2 decision 125): a residue loss written plainly, each terminus judged on its own (a labelled
+  UNIMOD:822 stays written, decision 104, without keeping an N-terminal Met-loss written beside it),
+  and a global label dropped where no atom of its element is left (`<34S>PEPTIDEK` is `PEPTIDEK`). Its
+  spelling is its best route's: a target span's first, then the fewest residues a loss removes, then
+  one writing no label that changes nothing, then the canonical key, so the FASTA's order decides
+  nothing; the other routes stay as edges.
 - `PROTEIN_PEPTIDE_EDGE` is the projection of the span edges, checked equal.
 - A Protein N-term modification is linked only from spans at a protein N-terminus. These are the
   protein's first residue, the residue after an initiator Met, or a declared mature-chain start
@@ -88,7 +95,17 @@ serves any fragmentation settings.
 | `reverse-interior` (default) | peptide | first and last residue kept, the interior reversed (EncyclopeDIA 6.9.23) |
 | `shuffle-interior` | peptide | both termini kept, the interior shuffled, seeded by the target's sequence, the set and the seed; for extra and entrapment sets |
 | `reverse-c-fixed` | peptide | pseudo-reverse, for comparison |
-| `reverse-protein` | protein | proteins reversed before digestion (FragPipe-style), for comparison |
+| `reverse-protein` | protein | proteins reversed before digestion (FragPipe-style), for comparison only |
+
+**Reverse-interior is the preferred strategy** (PI, 2026-12-29). Keeping each peptide's first and last
+residue keeps the protease's cleavage residues at the decoy's termini (a tryptic decoy ends in K or R,
+as its target does), so decoys carry the targets' cleavage signature and there is no cleavage-site bias
+between the populations; and a processed terminus (initiator-Met excision, a declared mature chain)
+needs no convention, since a decoy is made from a peptide its target's protein already yields.
+Reversing a whole protein moves the cleavage residues off the peptides' ends and has no counterpart of
+a processed terminus: `reverse-protein` beside declared mature-chain termini (`--protein-terminus`) is
+refused with the settings (ladder-evidence §2 decision 125; until then the reversed proteins silently
+lost the termini). `reverse-protein` is kept for comparison only.
 
 **Peptide-level decoys** permute a target's residues with `permute_peptidoform`: modifications
 move with their residues, while terminal modifications and labels stay put. A decoy therefore has
@@ -107,6 +124,13 @@ collision and falls back; and the target sequences of one class are settled with
 the class's first sequence, so I/L-twin targets get I/L-twin decoys, as they are each other's
 competitors. Where no one order suits every member, each takes the first it can and the class is
 counted (`il_twins_split`, recorded where non-zero).
+
+**A decoy is of a molecule** (decision 125). A peptide-level method acts on its target's molecule, so
+a Met-loss form's decoy is the decoy of the residues it keeps (`[UNIMOD:765]-MAIQDEFK` is `AIQDEFK`,
+whose decoy `AFEDQIK` is the twin of `ALQDEFK`'s `AFEDQLK`), and the decoy is written plainly, at the
+molecule's place on its decoy protein. Targets are settled in the order of their keys, and a decoy whose
+molecule is a target's (a label with nothing left included) is a collision.
+
 
 **Sets.** Set 0 competes with the targets; sets 1 and up are extra or entrapment sets.
 `--decoys METHOD[:sets=N][:seed=S]` is repeatable.
@@ -139,6 +163,15 @@ competition. `load_library(..., allow_stale=True)` reads one with a warning, for
 inspects it. Families and targets record the space's provenance, so a table made from a stale space is
 refused in a later process without the space. `--resume` never reads the old space: the layout and
 revisions are in the stage key, so a stale space is rebuilt.
+
+The guards sit at the lowest entry points (decision 125): targets from quantities (which record the
+space's provenance too), `family_strings`, `check_family_population` (the families' own provenance, and
+the library's), `LibraryFragments.from_library`, `build_requests`, and `attach_predictions` (both
+libraries). A plan read back (`QueryPlan.read` / `from_tables`) refuses stale targets and targets that
+are not its own, row for row. A directory holding a search space's spans without its `manifest.json`
+is refused as stale by `load_library`. Writing a library into a directory removes a stage's `_SUCCESS`
+there, and `--resume` also holds a finished space's table rows to its recorded counts, rebuilding it
+where they differ.
 
 ### Single-residue deletions and family keys (2026-12-24)
 

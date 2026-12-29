@@ -234,7 +234,7 @@ def test_a_residue_loss_space_is_revised_by_the_sixth_review(tmp_path, name):
     fasta = _fasta(tmp_path, "MPEPTIDEKAAGRLLKSTEK")
     s = _settings(*rules, excise=excise)
     # 4 since the tenth review (one molecule, one row)
-    assert search_space_revisions(s) == {"residue_chemistry": 4}
+    assert search_space_revisions(s) == {"residue_chemistry": 5}
     assert search_space_key([fasta], s) != KEYS_9EACAC0[name]
 
 
@@ -291,9 +291,9 @@ def test_an_unchanged_space_older_code_made_is_not_refused(tmp_path):
 def test_a_space_400f44c_revised_and_this_round_changes_is_stale():
     # residue_chemistry 2 (3 since the sixth review, 4 since the tenth): a
     # space 400f44c made (revision 1) whose bytes this round changes is rebuilt
-    assert MODE_REVISIONS["residue_chemistry"] == 4
+    assert MODE_REVISIONS["residue_chemistry"] == 5
     s = _settings(("UNIMOD:765", "variable"), ("Oxidation@M", "variable"), excise=True)
-    assert search_space_revisions(s)["residue_chemistry"] == 4
+    assert search_space_revisions(s)["residue_chemistry"] == 5
 
 
 # ── boundaries F4: combined residue losses under a global label ──────────
@@ -577,7 +577,7 @@ def test_a_labelled_space_records_that_it_is_experimental(tmp_path, rules, label
     got = library.metadata[EXPERIMENTAL_METADATA_KEY]
     assert {k: got[k] for k in ("labels", "rules")} == record
     assert got["what"] == "isotope labels" and "experimental" in got["reason"]
-    assert library.metadata["x.constellation.search_space"]["revisions"]["labels"] == MODE_REVISIONS["labels"]  # 2: the tenth review; 3: the merge with PR B
+    assert library.metadata["x.constellation.search_space"]["revisions"]["labels"] == MODE_REVISIONS["labels"] == 4  # 2: the tenth review; 3: the merge with PR B; 4: decision 125
 
 
 def test_an_unlabelled_space_records_nothing_experimental(tmp_path):

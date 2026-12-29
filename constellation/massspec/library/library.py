@@ -293,7 +293,11 @@ class Library:
         # spanned, source sequence). A decoy's row without a span is its
         # deletion's: where that deletion is held, the parent less the run's
         # residue is its sequence exactly, not only a permutation of the
-        # decoy's (M10: a decoy of PPTIDEK could name EPTPIDEK less its E).
+        # decoy's (M10: a decoy of PPTIDEK could name EPTPIDEK less its E),
+        # as its target spells it or less the losses the row records (a
+        # decoy is its target's molecule, written plainly, where the target
+        # is written through a residue loss: Codex's review of §2 at
+        # 21b0705, M1).
         columns = ["parent_sequence", "position", "run_length", "residue", "sequence", "spanned", "source_sequence",
                    "n_loss", "c_loss"]  # fmt: skip
         edits = joined.select(columns).group_by(columns).aggregate([])
@@ -312,7 +316,7 @@ class Library:
                 and (end == len(parent) or parent[end] != residue)
                 and sequence is not None
                 and (sequence == less if has_span else sorted(sequence) == sorted(less))
-                and (has_span or source is None or source == less)
+                and (has_span or source is None or _spelled_source(source, n_loss, c_loss, less))
             ):
                 raise ValueError(
                     f"a PEPTIDE_DELETION_TABLE row is not a deletion of the run of {residue!r} at {position} "
@@ -676,8 +680,14 @@ def attach_predictions(source: Library, predicted: Library) -> tuple[Library, di
     −1.0 cannot be told from unset. A source precursor the predictor did
     not return (a modification the model cannot take, skipped) is left out,
     with what only it needed (:meth:`Library.subset_precursors`), and
-    counted. Returns the library and the counts.
+    counted. Returns the library and the counts. Either library a stale
+    search space is refused (decision 124; Codex's review of §2 at 21b0705,
+    M4: a prediction of a stale space put onto a current one passed).
     """
+    from constellation.massspec.library.search_space import check_search_space_layout
+
+    check_search_space_layout(source)
+    check_search_space_layout(predicted)
     values = list(_PREDICTED_PRECURSOR_VALUES)
 
     def keyed(lib: Library) -> pa.Table:
@@ -743,6 +753,18 @@ _PREDICTION_METADATA_PREFIX = "x.massspec.prediction."
 # ──────────────────────────────────────────────────────────────────────
 # Validation helpers
 # ──────────────────────────────────────────────────────────────────────
+
+
+def _spelled_source(source: str, n_loss: str | None, c_loss: str | None, less: str | None) -> bool:
+    """Whether a decoy's source (its target's sequence as spelled) is the
+    deletion ``less`` (its parent less the run's residue and the row's
+    losses), as written or less some of the row's losses: those its target
+    writes rather than its route takes (a decoy is its target's molecule,
+    written plainly)."""
+    return any(
+        _less_losses(source, n, c) == less
+        for n in dict.fromkeys((None, n_loss)) for c in dict.fromkeys((None, c_loss))
+    )
 
 
 def _less_losses(sequence: str, n_loss: str | None, c_loss: str | None) -> str | None:

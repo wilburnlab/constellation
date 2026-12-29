@@ -186,12 +186,12 @@ def sulfur_space(tmp_path: Path, light_target: bool) -> Library:
 def test_a_label_a_modification_leaves_no_atom_of_is_no_edit(tmp_path):
     lib = sulfur_space(tmp_path, light_target=False)
     forms = [x for x, v in lookup(lib).items() if v["sequence"] == "PECPTIDEK"]
-    assert len(forms) == 2
+    # One molecule, one row since Codex's review of §2 at 21b0705 (H3,
+    # decision 125): until then the light and the 34S deletion were two
+    # rows of one mass, in one family. The reference spelling is the light
+    # one, which writes no label that changes nothing.
+    assert forms == ["PEC[UNIMOD:368]PTIDEK"]
     assert labelled_compositions([parse_proforma(x) for x in forms]).sum() == 0
-    a, b = (precursor(lib, x)["precursor_mz"] for x in forms)
-    assert a == b
-    assert lookup(lib)[forms[0]]["local"] == lookup(lib)[forms[1]]["local"]
-    assert lookup(lib)[forms[0]]["ident"] == lookup(lib)[forms[1]]["ident"]
 
 
 def test_a_deletion_that_is_a_target_once_its_modification_removes_the_label_is_dropped(tmp_path):

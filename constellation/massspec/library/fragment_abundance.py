@@ -128,7 +128,12 @@ class LibraryFragments:
 
     @classmethod
     def from_library(cls, library, *, annotation_tolerance: tuple[float, str] | None = None) -> LibraryFragments:
-        """From a ``Library`` held in memory."""
+        """From a ``Library`` held in memory. A prediction onto a stale search
+        space is refused, as :meth:`from_directory` refuses it (decision
+        124; Codex's review of §2 at 21b0705, M4)."""
+        from constellation.massspec.library.search_space import check_search_space_layout
+
+        check_search_space_layout(library)
         extras = library.metadata_extras or {}
         return cls(
             source=library.fragments,

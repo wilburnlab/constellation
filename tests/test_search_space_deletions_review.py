@@ -165,8 +165,10 @@ def test_a_label_on_no_atom_of_the_product_is_no_edit(tmp_path):
         charges=(2,), min_mz=0, max_mz=1e6, decoys=(), deletions=Deletions(),
     )  # fmt: skip
     keys = family_map(build_search_space([path], settings))
-    assert keys["PEPTIDEK"]["identity_family"] == keys["<34S>PEPTIDEK"]["identity_family"]
-    assert keys["PEPTIDEK"]["localization_family"] == keys["<34S>PEPTIDEK"]["localization_family"]
+    # one molecule, one row since Codex's review of §2 at 21b0705 (H3,
+    # decision 125): until then <34S>PEPTIDEK was a row beside PEPTIDEK,
+    # in its family
+    assert "PEPTIDEK" in keys and "<34S>PEPTIDEK" not in keys
     # ... where the product keeps a sulfur, the label is an edit
     assert keys["PEPCTIDEK"]["identity_family"] != keys["<34S>PEPCTIDEK"]["identity_family"]
     # and the targets keep theirs

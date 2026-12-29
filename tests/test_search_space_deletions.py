@@ -203,7 +203,7 @@ def test_without_deletions_the_output_is_mains(name: str, tmp_path: Path) -> Non
     # A labelled space has the labels revision (the fifth Claude review of
     # §2, F5: its metadata says it is experimental), 2 since the tenth (its
     # experimental record no longer lists a light entry, boundaries F5).
-    assert revisions == {"reverse_protein": {"reverse_protein": 1}, "labelled_windowed": {"labels": 3}}.get(name)
+    assert revisions == {"reverse_protein": {"reverse_protein": 1}, "labelled_windowed": {"labels": 4}}.get(name)
     # No key is main's since decision 115 (2026-12-28): a budget is not in
     # the key, and main's held its default, so a space main made is rebuilt
     # once on --resume. A budget given or not leaves the key as it is.
