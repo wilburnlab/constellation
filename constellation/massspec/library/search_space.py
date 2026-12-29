@@ -168,7 +168,13 @@ SEARCH_SPACE_METADATA_KEY = "x.constellation.search_space"
 #: shared one order), and a reversed protein's deletion that is a span's I/L
 #: twin is made. Every space with decoys may change, so this is the layout's
 #: and not one mode's.
-SEARCH_SPACE_LAYOUT = 3
+#:
+#: 4 (2026-12-28, the PI, decision 123): a peptide-level set settles each
+#: I/L class of target sequences with one order (twin targets get twin
+#: decoys; shuffles seeded by the class), and a decoy that is its own
+#: target's I/L twin is a collision. Every space with peptide-level decoys
+#: whose targets hold an I may change.
+SEARCH_SPACE_LAYOUT = 4
 
 #: Revisions of what a search space made in one mode holds, beside
 #: :data:`SEARCH_SPACE_LAYOUT`: bumped when only spaces made in that mode
@@ -2011,7 +2017,11 @@ def build_search_space(
             molecule_keys.clear()
             decoy_counts.append(
                 {"set": ds.index, "method": ds.method, "seed": ds.seed, "made": n_made,
-                 "fell_back": out.n_fallback, "dropped": out.n_dropped + (len(out.decoy) - n_made)}
+                 "fell_back": out.n_fallback, "dropped": out.n_dropped + (len(out.decoy) - n_made),
+                 # I/L classes whose decoys are not all twins (decision 123);
+                 # recorded where there are any, so a space with none keeps
+                 # its record
+                 **({"il_twins_split": out.n_il_split} if out.n_il_split else {})}
             )
     for ds in s.decoys:
         if ds.level == "protein":

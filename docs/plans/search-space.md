@@ -99,8 +99,14 @@ does: to seeded terminal-preserving shuffles, and the pair is dropped if none qu
 sequence, and settling sequences in sorted order (two can propose one decoy), make a set
 independent of input order and give all forms of a peptide one decoy sequence. A reversed protein's
 peptide that is a target's sequence is dropped too, and counted. I and L are two residues (PI,
-2026-12-28; ladder-evidence §2 decision 117): a decoy may be a target's I/L twin, and I/L-twin targets
-each get their own decoys. EncyclopeDIA makes I and L one here; this departs from it.
+2026-12-28; ladder-evidence §2 decision 117): a decoy may be another target's I/L twin. EncyclopeDIA
+makes I and L one here; this departs from it. Decoy making alone uses a sequence's I/L class (every I
+written L) for two rules (PI, 2026-12-28; decision 123): a decoy that is *its own* target's I/L twin
+(reverse-interior of `VALYIAR` is `VAIYLAR`, with the target's precursor and every b/y m/z) is a
+collision and falls back; and the target sequences of one class are settled with one order, seeded by
+the class's first sequence, so I/L-twin targets get I/L-twin decoys, as they are each other's
+competitors. Where no one order suits every member, each takes the first it can and the class is
+counted (`il_twins_split`, recorded where non-zero).
 
 **Sets.** Set 0 competes with the targets; sets 1 and up are extra or entrapment sets.
 `--decoys METHOD[:sets=N][:seed=S]` is repeatable.

@@ -219,7 +219,7 @@ def _print_counts(counts: dict) -> None:
     for name, value in rows:
         print(f"  {name:<{width}}  {value:>12,}" if isinstance(value, int) else f"  {name:<{width}}  {value:>12}")
     for d in counts.get("decoy_sets", []):
-        extra = "".join(f", {k} {d[k]:,}" for k in ("fell_back", "dropped") if k in d)
+        extra = "".join(f", {k} {d[k]:,}" for k in ("fell_back", "dropped", "il_twins_split") if k in d)
         print(f"  decoy set {d['set']} ({d['method']}, seed {d['seed']}): {d['made']:,} made{extra}")
 
 

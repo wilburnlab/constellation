@@ -2289,7 +2289,7 @@ reviews of `aa9c170` (`/var/tmp/ladder-review/claude/s2id-boundaries.md`, `s2id-
      | `search_space.py:1627` (deletions of a decoy protein's spans) | dropped where equal to any span with I = L (`any_il`) | kept, compared as molecules once made (decision 119) |
      | `search_space.py:1949` (`target_seqs`, `collides`) | a reversed protein's peptide equal to a target's with I = L dropped | dropped only where equal to a target's sequence |
      | `search_space.py:1972` (`taken`) | peptide-level decoys checked with I = L | checked by sequence |
-     | `decoys.py:280, 298` (`peptide_decoys`) | one order per I/L class of targets; candidates checked with I = L | one order per target sequence; candidates checked by sequence |
+     | `decoys.py:280, 298` (`peptide_decoys`) | one order per I/L class of targets; candidates checked with I = L | one order per target sequence; candidates checked by sequence (since decision 123: one order per I/L class again, and a candidate of its own target's class refused; collisions by sequence) |
      | `families.py:592` (the molecule token) | I and L made one (`_il_residues`) | the molecule as written |
      | `families.py:523, 601` (`_identity`) | parent and deleted residue with I = L | as written |
      | `families.observable_keys` | `il=True` by default | no switch; I and L apart |
@@ -2361,6 +2361,44 @@ reviews of `aa9c170` (`/var/tmp/ladder-review/claude/s2id-boundaries.md`, `s2id-
      - **Left for the PI:** science F1 (shuffle-interior decoys of I/L-twin targets are not twins) and F3
        (a decoy that is its own target's I/L twin), with the lead's recommendations; boundaries F6 (stale
        spaces warned, not refused), in the PI list below.
+
+123. **I/L classes in decoy making** (PI, 2026-12-28, on the Claude review of decisions 117–120, science
+     F1 and F3; `SEARCH_SPACE_LAYOUT` 4). I and L stay two residues everywhere (decision 117); decoy
+     making alone takes a sequence's I/L class (`decoys.il_class`: every I written L), for two rules:
+     - **I/L-twin targets get I/L-twin decoys.** A peptide-level set settles each class of target
+       sequences with one residue order, the first every member can take, its shuffles seeded by the
+       class's first sequence in sorted order (so a target with no twin keeps the decoy it had, and the
+       decoys of a space without twins are unchanged). Under decision 117 each twin had its own seeded
+       shuffle, so under shuffle-interior (the entrapment method) the decoys lacked the near-identical
+       competitor the targets have. Where no order suits every member, each takes the first of the
+       class's orders it can, and the class is counted (`counts["decoy_sets"][i]["il_twins_split"]`,
+       recorded where non-zero, printed by `massspec search-space`).
+     - **A decoy is never its own target's I/L twin.** Reverse-interior of `VALYIAR` is `VAIYLAR`, with the
+       target's precursor and every b/y m/z: such a candidate is a collision and gives way, like a
+       target's sequence. A decoy may still be *another* target's I/L twin (decision 117).
+
+     Measured on human300 (`Deletions()`, one set of each method; `/var/tmp/s2-pi3/measure.py`, before
+     `54a8bd8` and after; of 4,772 target I/L-twin groups):
+
+     | | shuffle-interior before | after | reverse-interior before | after | reverse-c-fixed before | after |
+     |---|---|---|---|---|---|---|
+     | groups whose decoys are twins | 51 | 4,743 | 4,712 | 4,743 | 4,735 | 4,753 |
+     | groups whose decoys are not | 4,696 | 4 | 36 | 4 | 23 | 4 |
+     | groups with a member without a decoy | 25 | 25 | 24 | 25 | 14 | 15 |
+     | decoys that are their own target's I/L twin | 126 | 0 | 109 | 0 | 42 | 0 |
+     | decoys that are another target's I/L twin (reported only) | 310 | 294 | 305 | 304 | 308 | 295 |
+     | classes split (`il_twins_split`) | — | 29 | — | 29 | — | 19 |
+
+     What remains split are short, crowded classes (`IQILK` / `LQILK` / `LQLIK`, `KQLIK` / `KQLLK` /
+     `KLLIK` / `KLLLK`): every order of a three-residue interior is some target, or some member's own
+     twin. Build on human300 under shuffle-interior, one after the other: 85.0 s before, 83.7 s after (a
+     class's orders are drawn lazily, as before). Every space with peptide-level decoys whose targets hold
+     an I may change, hence the layout. The family fingerprint needs no version: it digests the
+     population, decoys included, so a family table of a space made before is refused by its contents.
+     Tests: `tests/test_search_space_il_decoys.py` (16) and the twin test of
+     `test_search_space_il_and_routes.py` rewritten (it held decision 117's each-its-own rule); 9 of the
+     17 fail on `54a8bd8`, each on an assertion (the other 8 are pins: the reversals already gave most
+     twins twin decoys, order independence, and the first twin's decoy). Pins changed: the layout (4).
 
 **Not fixed: an unrecorded route still breaks M1** (science F2, Medium; a departure from the brief, which
 preferred recording it). With excision off and a variable Met-loss, the target `AEPTMDEK` is spelled
@@ -2439,6 +2477,9 @@ The PI accepted, as documented where each is decided:
 - **Today's decisions:** no budget by default (decision 115); every route to a molecule recorded, one
   reference spelling from the primary route (decision 113); unrecorded routes acceptable as long as they
   are counted; I and L two residues everywhere (decision 117).
+- **On the Claude review of decisions 117–120 (science F1, F3; boundaries F6):** I/L-twin targets get
+  I/L-twin decoys, and a decoy that is its own target's I/L twin is a collision (decision 123);
+  competition refuses a stale search space (PR C).
 
 **For the PI (open, from the Claude review of decisions 117–120, boundaries F6):** a space of an older
 layout or deletions revision is warned about, never refused, by `peptide_families`,

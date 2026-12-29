@@ -87,17 +87,23 @@ def test_a_decoy_may_be_a_targets_il_twin(tmp_path):
     assert not {r["sequence"] for r in rows if r["is_decoy"]} & {r["sequence"] for r in rows if not r["is_decoy"]}
 
 
-def test_il_twin_targets_get_the_decoys_each_would_get_alone(tmp_path):
-    """Under a shuffle, each I/L twin's decoy is its own seeded shuffle (until
-    then the second twin took the first's order)."""
+def test_il_twin_targets_get_twin_decoys(tmp_path):
+    """Under a shuffle, I/L twins' decoys are twins (decision 123), the
+    first twin's (in sorted order) the decoy it gets alone. Under decision
+    117 each twin had its own seeded shuffle, and the decoys were not twins
+    (the science review of 117–120, F1)."""
+    def il_class(seq: str) -> str:
+        return seq.replace("I", "L")
+
     method = (DecoySet("shuffle-interior"),)
     both = _build(tmp_path / "both", {"A": "SAMPLEIVDEKAGR", "B": "SAMPLELVDEKAGR"}, decoys=method, deletions=False)
     rows = both.peptides.to_pylist()
     by_id = {r["peptide_id"]: r for r in rows}
     decoy_of = {by_id[r["decoy_of"]]["sequence"]: r["sequence"] for r in rows if r["is_decoy"]}
-    for acc, seq in (("A", "SAMPLEIVDEK"), ("B", "SAMPLELVDEK")):
-        alone = _build(tmp_path / acc, {acc: seq + "AGR"}, decoys=method, deletions=False).peptides.to_pylist()
-        assert decoy_of[seq] == next(r["sequence"] for r in alone if r["is_decoy"])
+    assert decoy_of["SAMPLEIVDEK"] != decoy_of["SAMPLELVDEK"]
+    assert il_class(decoy_of["SAMPLEIVDEK"]) == il_class(decoy_of["SAMPLELVDEK"])
+    alone = _build(tmp_path / "A", {"A": "SAMPLEIVDEKAGR"}, decoys=method, deletions=False).peptides.to_pylist()
+    assert decoy_of["SAMPLEIVDEK"] == next(r["sequence"] for r in alone if r["is_decoy"])
 
 
 def test_peptide_decoys_take_no_il_equivalence():
