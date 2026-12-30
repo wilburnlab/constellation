@@ -295,11 +295,16 @@ def middle_class(c: np.ndarray) -> np.ndarray:
 def intensity_bins(intensity: np.ndarray) -> np.ndarray:
     """σ's bin of each intensity (0..10). The logarithm is taken in the
     intensity's own precision: float32 intensities (the prototype's ion
-    rows) take a float32 log10, as the prototype does."""
+    rows) take a float32 log10, as the prototype does. That float32 log10
+    is the float64 one rounded to float32 (correctly rounded), not numpy's
+    float32 kernel, whose last bit depends on the CPU's SIMD path: on a CI
+    runner ``log10(float32(10000.001))`` came out one ulp above 4.0, so the
+    bin moved from 3 to 4 (D65)."""
     intensity = np.asarray(intensity)
-    if intensity.dtype != np.float32:
-        intensity = intensity.astype(np.float64)
-    x = np.log10(np.maximum(intensity, intensity.dtype.type(1.0)))
+    if intensity.dtype == np.float32:
+        x = np.log10(np.maximum(intensity, np.float32(1.0)).astype(np.float64)).astype(np.float32)
+    else:
+        x = np.log10(np.maximum(intensity.astype(np.float64), 1.0))
     return np.clip(np.searchsorted(INT_EDGES, x), 0, INT_EDGES.size).astype(np.int16)
 
 
