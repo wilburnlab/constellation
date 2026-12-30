@@ -5429,6 +5429,14 @@ that fails on 9ba7866 (37 of its 39; the other 2 pin fields the old check alread
     - 2 fail with an IndexError instead of a refusal (a class of 360, a supply bin of 6).
     - 1 fails because `_check_inventory` is new. On f50a865 the plan's own evidence-key check already
       refuses an edited duplicate.
+- **D65. A float32 log10 that depends on the CPU (2026-12-29, CI on #139).** `intensity_bins` took a
+  float32 intensity's log10 with numpy's float32 kernel, whose last bit follows the CPU's SIMD path:
+  on the GitHub runner `log10(float32(10000.001))` was one ulp above 4.0 (bin 4), on the workstation
+  exactly 4.0 (bin 3, the correctly rounded value). It is now the float64 log10 rounded to float32,
+  the same on every machine and equal to the workstation's (and so the frozen pilot's) value. The two
+  tests that pin the case (`test_float32_inputs_are_binned_in_float32`,
+  `test_pinned_replay_cases_at_the_edges`) failed in CI before and pass after; locally they passed
+  either way, so no local test fails before. Every other transcendental in `search.ladder` is float64.
 
 ## 4. The Counter's joint MS1+MS2 fit
 
