@@ -24,8 +24,10 @@ class FakeEvent:
     every reaction, or a sequence of one per reaction (an MS3 scan's
     reaction 0 isolates the precursor, reaction 1 the MS2 fragment)."""
 
-    def __init__(self, mass=None, width=None, offset=0.0):
+    def __init__(self, mass=None, width=None, offset=0.0, dependent=None):
         self._mass, self._width, self._offset = mass, width, offset
+        if dependent is not None:  # CommonCore's TriState, as its name ("On", "Off", "Any")
+            self.Dependent = dependent
 
     @staticmethod
     def _at(value, idx):

@@ -21,7 +21,13 @@ def _curve(x: torch.Tensor) -> torch.Tensor:
 
 def _pairs(n: int, *, outliers: float, seed: int, warp=_curve, noise: float = 0.3):
     g = torch.Generator().manual_seed(seed)
-    x = torch.distributions.Beta(1.6, 1.4).sample((n,)).double() * 100
+    # torch.distributions samples from the global generator and takes no
+    # other, so x is drawn under the seed in a forked state: otherwise it
+    # depends on what ran before the test (CI's order found a dataset on
+    # which refine="density" fails, 2026-12-19).
+    with torch.random.fork_rng():
+        torch.manual_seed(seed)
+        x = torch.distributions.Beta(1.6, 1.4).sample((n,)).double() * 100
     y = warp(x) + noise * torch.randn(n, generator=g, dtype=torch.float64)
     bad = torch.rand(n, generator=g) < outliers
     y[bad] = torch.rand(int(bad.sum()), generator=g, dtype=torch.float64) * 105

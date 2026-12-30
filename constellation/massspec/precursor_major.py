@@ -16,14 +16,17 @@ DDA, native windows or bins) has to be decided:
 
 - ``ms<L>/part-RRRRR.parquet`` for L ≥ 2: ``lower`` (the scan's isolation
   lower bound; -inf for a scan missing either bound, which the sweep
-  treats as unbounded), ``scan``, ``mz``, ``intensity``,
+  treats as unbounded), ``scan``, ``mz``, ``intensity``, and the
+  instrument's point columns the peak part has (``peak_noise``,
+  ``peak_baseline``, ``peak_resolution``: ``PEAK_INSTRUMENT_COLUMNS``),
   stably sorted by ``lower``, so each scan's points stay together and in
   stored order (a point's position among its scan's rows is its stored
   position). A row group closes where ``lower`` changes once it holds
   :data:`MIN_GROUP_ROWS`, and never holds more than :data:`MAX_GROUP_ROWS`,
   so a window's rows are a few row groups found by their statistics.
 - ``ms1/part-RRRRR.parquet``: ``mz``, ``intensity``, ``scan``, ``point``
-  (the stored position), stably sorted by ``mz``, row groups of
+  (the stored position) and the same instrument columns, stably sorted by
+  ``mz``, row groups of
   :data:`MAX_GROUP_ROWS`, so an m/z interval is a few row groups.
 - ``scans.parquet``: every scan's ``scan``, ``level`` and ``n_points``,
   scans without points included.
@@ -51,7 +54,7 @@ import json
 import os
 from collections.abc import Iterable
 from concurrent.futures import ProcessPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from multiprocessing import get_context
 from pathlib import Path
 from typing import Any
@@ -64,6 +67,7 @@ import pyarrow.parquet as pq
 from constellation.core import stages
 from constellation.massspec.bundle import MANIFEST_FILENAME as BUNDLE_MANIFEST
 from constellation.massspec.bundle import peak_paths, read_bundle_manifest, require_scans
+from constellation.massspec.schemas import PEAK_INSTRUMENT_COLUMNS
 
 __all__ = [
     "LAYOUT_VERSION",
@@ -71,12 +75,18 @@ __all__ = [
     "MAX_GROUP_ROWS",
     "MIN_GROUP_ROWS",
     "PRECURSOR_MAJOR_DIR",
+    "BundleRead",
     "PrecursorMajor",
     "PrecursorMajorWriter",
     "build_precursor_major",
+    "bundle_files",
+    "check_digests",
     "finish_precursor_major",
     "find_precursor_major",
     "layout_key",
+    "layout_stamp",
+    "read_bundle",
+    "stat_stamp",
 ]
 
 PRECURSOR_MAJOR_DIR = "precursor_major"
@@ -88,7 +98,9 @@ MAX_BUILD_WORKERS = 4
 #: unbounded (``lower`` -inf), as the sweep treats it; version 1 kept a
 #: finite ``lower`` when only the upper bound was missing, and its points
 #: were never read for that scan's queries.
-LAYOUT_VERSION = 2
+#: 3 (2026-12-24, ladder-evidence §1.4): the instrument's point columns are
+#: copied, for the sweep's point features.
+LAYOUT_VERSION = 3
 MIN_GROUP_ROWS = 1 << 13
 MAX_GROUP_ROWS = 1 << 16
 SCANS_FILENAME = "scans.parquet"
@@ -181,6 +193,10 @@ class PrecursorMajorWriter:
             # Missing either bound is unbounded, as the sweep's schedule has it.
             "lower": np.where(np.isnan(lower) | np.isnan(upper), -np.inf, lower),
         }
+        # The instrument's point columns, null as NaN (written back as null).
+        for name in PEAK_INSTRUMENT_COLUMNS:
+            if name in peaks.column_names:
+                cols[name] = peaks.column(name).cast(pa.float32()).fill_null(np.nan).to_numpy()
         levels = np.unique(level)
         for lv in levels.tolist():
             sel = None if levels.size == 1 else level == lv
@@ -199,7 +215,7 @@ class PrecursorMajorWriter:
             if not parts:
                 continue
             # Whole scans of one part: what it holds since the last piece.
-            rows = {k: np.concatenate([p[k] for p in parts]) for k in ("scan", "mz", "intensity", "lower")}
+            rows = {k: np.concatenate([p[k] for p in parts]) for k in parts[0]}
             self._rows[level] = []
             path = self.root / level_dir(level) / name
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -253,6 +269,7 @@ def _write_fragments(rows: dict[str, np.ndarray], path: Path, types: dict[str, p
         "scan": pa.array(rows["scan"][order]),
         "mz": pa.array(rows["mz"][order], types.get("mz")),
         "intensity": pa.array(rows["intensity"][order], types.get("intensity")),
+        **_instrument_columns(rows, order),
     })  # fmt: skip
     cuts = _group_cuts(lower)
     _replace_into((table.slice(a, b - a) for a, b in zip(cuts[:-1], cuts[1:], strict=True)), path, table.schema)
@@ -285,8 +302,19 @@ def _write_ms1(rows: dict[str, np.ndarray], path: Path, types: dict[str, pa.Data
         "intensity": pa.array(rows["intensity"][order], types.get("intensity")),
         "scan": pa.array(scan[order]),
         "point": pa.array(point[order]),
+        **_instrument_columns(rows, order),
     })  # fmt: skip
     _replace_into([table], path, table.schema)
+
+
+def _instrument_columns(rows: dict[str, np.ndarray], order: np.ndarray) -> dict[str, pa.Array]:
+    """The instrument's point columns held, in ``order``, NaN written as null."""
+    out = {}
+    for name in PEAK_INSTRUMENT_COLUMNS:
+        if name in rows:
+            values = rows[name][order]
+            out[name] = pa.array(values, pa.float32(), mask=np.isnan(values))
+    return out
 
 
 # ── the whole layout ─────────────────────────────────────────────────
@@ -306,28 +334,179 @@ def _content_digest(path: Path) -> str:
     return f"{path.stat().st_size}:{digest.hexdigest()}"
 
 
-def layout_key(bundle: Path | str) -> str:
+#: The digest of a file's bytes that keys what is made from a bundle (the
+#: layout here, the sweep's window totals).
+content_digest = _content_digest
+
+
+def bundle_files(bundle: Path | str) -> list[Path]:
+    """The files a bundle's run is made of, in the order their digests are
+    taken: its peak parts, then its scan metadata."""
+    bundle = Path(bundle)
+    return [*peak_paths(bundle), bundle / "scan_metadata.parquet"]
+
+
+#: A secret of this process that seals what :func:`read_bundle` read, so a
+#: check takes digests only with the stat they were read under.
+_SEAL = os.urandom(16)
+
+
+def _seal_of(bundle: str, digests: tuple, stamp: tuple) -> str:
+    import xxhash
+
+    described = json.dumps([bundle, [[str(f), d] for f, d in digests], [list(s) for s in stamp]])
+    return xxhash.xxh3_128_hexdigest(_SEAL + described.encode())
+
+
+@dataclass(frozen=True, eq=False)
+class BundleRead:
+    """What :func:`read_bundle` read of a bundle's run: each of
+    :func:`bundle_files`' content digest and the stat they were read under,
+    bound together. Opaque: made by :func:`read_bundle` alone (sealed with a
+    secret of this process), and taken by every check where digests are
+    (``check_digests``, ``layout_key``, ``find_precursor_major``,
+    ``sweep.engine.run_identity``), so stale digests cannot travel with a
+    stat taken later (the Claude review of §1.5, its third pass: a bundle's
+    old digests with a stamp taken now judged its stale layout current and
+    named the old run). It is checked in the process that read it, never
+    sent to another."""
+
+    bundle: str
+    digests: tuple[tuple[Path, str], ...]
+    stamp: tuple
+    _seal: str = field(repr=False)
+
+    def __reduce__(self):
+        raise TypeError("a bundle's read is checked in the process that read it: send what is made from it")
+
+
+def read_bundle(bundle: Path | str) -> BundleRead:
+    """Each of :func:`bundle_files`' content digest (:func:`content_digest`),
+    with their stat (:func:`stat_stamp`) as they were read, sealed together
+    (:class:`BundleRead`). Every file's stat is taken before and after the
+    whole is read, and a file that changed meanwhile (its size, its times,
+    or the file itself replaced) is refused: the digests would be of no one
+    state of the bundle."""
+    files = bundle_files(bundle)
+    before = _stat_stamp(files)
+    out = tuple((f, _content_digest(f)) for f in files)
+    if stat_stamp(bundle) != before:
+        raise ValueError(f"{bundle}: its peak parts or scan metadata changed while they were read")
+    where = os.path.abspath(bundle)
+    return BundleRead(where, out, before, _seal_of(where, out, before))
+
+
+def stat_stamp(bundle: Path | str) -> tuple:
+    """Each of :func:`bundle_files`' path, device, inode, size and
+    modification and change times: free to take, and different after any
+    rewrite through new files (``convert --force`` replaces each part). It
+    does not say a file's bytes are the ones read (a write through a
+    writable memory mapping keeps it), so it is a check beside the digests,
+    never in their place."""
+    return _stat_stamp(bundle_files(bundle))
+
+
+def layout_stamp(bundle: Path | str) -> tuple:
+    """The stat (:func:`stat_stamp`'s fields) of what a precursor-major
+    sweep reads: the bundle's scan metadata and every file of its layout.
+    Taken when the layout is found current and again when the sweep ends,
+    it says the files read are the ones the layout's key was judged on."""
+    bundle = Path(bundle)
+    root = bundle / PRECURSOR_MAJOR_DIR
+    return _stat_stamp([bundle / "scan_metadata.parquet", *sorted(p for p in root.rglob("*") if p.is_file())])
+
+
+def _stat_stamp(files) -> tuple:
+    out = []
+    for f in files:
+        st = os.stat(f)
+        out.append((str(f), st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns))
+    return tuple(out)
+
+
+def _check_own_read(bundle: Path, read) -> None:
+    """``read`` is :func:`read_bundle`'s, sealed in this process, and of
+    ``bundle`` (its path; whether its files are still the ones read, a part
+    added or removed included, is the stat's to say: :func:`check_digests`).
+    Until the Claude review of §1.5, its sixth pass, the files were compared
+    here too, so a part added during a build was called another bundle's
+    read, not a change, and lost the advice to build again."""
+    if not isinstance(read, BundleRead) or read._seal != _seal_of(read.bundle, read.digests, read.stamp):
+        raise ValueError(f"{bundle}: a bundle's files are given as read_bundle read them (its BundleRead, "
+                         f"made in this process), not as digests and a stat put together")  # fmt: skip
+    if read.bundle != os.path.abspath(bundle):
+        raise ValueError(f"{bundle}: the file digests given are not of its own peak parts and scan metadata")
+
+
+def check_digests(bundle: Path | str, read: BundleRead) -> None:
+    """Refuse ``read`` (:func:`read_bundle`'s) unless it is of ``bundle``'s
+    own files, each in its place (:func:`bundle_files`), as they are now.
+    Another bundle's digests, or a list cut short: the layout key took any
+    list ending in a file named ``scan_metadata.parquet`` (the Claude review
+    of §1.5: another copy's digests judged a stale layout current), where
+    the run identity refused another bundle's paths. Digests no longer
+    current: a file replaced or rewritten since changes the stat they were
+    read under (its second pass: a bundle's own digests, read before its
+    peaks were replaced, judged its stale layout current). And anything not
+    made by :func:`read_bundle` in this process: digests and a stat given
+    apart could pair stale digests with a stat taken now (its third pass)."""
+    _check_own_read(bundle, read)
+    if stat_stamp(bundle) != read.stamp:
+        raise ValueError(f"{bundle}: its peak parts or scan metadata changed since the file digests given were "
+                         f"read: read them again")  # fmt: skip
+
+
+def layout_key(bundle: Path | str, *, read: BundleRead | None = None) -> str:
     """The stage key of a bundle's precursor-major layout: the layout
     version and a digest of every byte of each peak part and of the scan
     metadata. Until 2026-11-09 each file's size and Parquet footer stood in
     for its bytes, and two intensities swapped inside a page kept both, so
     an obsolete layout passed as current (review by Codex). About a second
-    for 2 GB of peaks, paid once by a sweep's parent and once by a build."""
+    for 2 GB of peaks, paid once by a sweep's parent and once by a build.
+    ``read`` (:func:`read_bundle`'s) must be the bundle's own and current
+    (:func:`check_digests`), read already."""
     bundle = Path(bundle)
-    parts = [[p.name, _content_digest(p)] for p in peak_paths(bundle)]
-    return stages.stage_key(
-        layout=LAYOUT_VERSION, peaks=parts, scan_metadata=_content_digest(bundle / "scan_metadata.parquet")
-    )
+    if read is None:
+        read = read_bundle(bundle)
+    check_digests(bundle, read)
+    parts = [[f.name, d] for f, d in read.digests[:-1]]
+    return stages.stage_key(layout=LAYOUT_VERSION, peaks=parts, scan_metadata=read.digests[-1][1])
 
 
-def finish_precursor_major(bundle: Path | str, counts: Iterable[pa.Table]) -> Path:
+def finish_precursor_major(bundle: Path | str, counts: Iterable[pa.Table], *, read: BundleRead) -> Path:
     """Write ``scans.parquet`` (from the parts' point counts), the manifest
     and ``_SUCCESS``, after every part is written and the scan metadata is.
-    Refuses a layout whose rows are not the peak list's."""
+    Refuses a layout whose rows are not the peak list's. ``read``
+    (:func:`read_bundle`'s) is what the build read before it read the
+    parts: the layout's key is taken from it (:func:`layout_key`, which
+    refuses a read that is not the bundle's own and current), so the files'
+    stat is compared with it here and a change refused, and every count
+    table must carry that key (:func:`_build_part` stamps it), so the
+    layout is never stamped current for peaks it was not made from (the
+    Claude review of §1.5, its second pass: the key was taken from the peaks
+    as they were after the build, and peaks replaced during it left a layout
+    of the old points current, 21 read where scan-major read 50; its fourth:
+    a key and a read both taken after the peaks were replaced, given apart,
+    finished a layout of the old points)."""
     bundle = Path(bundle)
+    if not isinstance(read, BundleRead):
+        raise TypeError("finish_precursor_major needs the read the build took before it read the parts "
+                        "(read_bundle's)")  # fmt: skip
+    # The read judged as this bundle's first, its stat after: until the
+    # Claude review of §1.5, its fifth pass, the stat came first and named
+    # another bundle's read a change during the build.
+    _check_own_read(bundle, read)
+    if stat_stamp(bundle) != read.stamp:
+        raise ValueError(f"{bundle}: its peak parts or scan metadata changed while its precursor-major layout was "
+                         f"built from them: build it again on a bundle no one is writing")  # fmt: skip
+    key = layout_key(bundle, read=read)
+    counts = list(counts)
+    if any((t.schema.metadata or {}).get(_BUILD_KEY) != key.encode() for t in counts):
+        raise ValueError(f"{bundle}: point counts not made by a build under this read of the bundle (each part's "
+                         f"counts carry the layout key the build took first): build it again")  # fmt: skip
     root = bundle / PRECURSOR_MAJOR_DIR
     root.mkdir(parents=True, exist_ok=True)
-    tables = [t for t in counts if t.num_rows]
+    tables = [t.replace_schema_metadata(None) for t in counts if t.num_rows]
     scans = (pa.concat_tables(tables) if tables else
              pa.table({"scan": pa.array([], pa.int32()), "level": pa.array([], pa.int8()),
                        "n_points": pa.array([], pa.int32())}))  # fmt: skip
@@ -342,11 +521,12 @@ def finish_precursor_major(bundle: Path | str, counts: Iterable[pa.Table]) -> Pa
             f"{root}: {held} rows written and {counted} counted for a peak list of {peak_rows}: not its points"
         )
     pq.write_table(scans, root / SCANS_FILENAME, compression="zstd")
-    key = layout_key(bundle)
     levels = sorted(int(d.name[2:]) for d in root.glob("ms*") if d.is_dir())
     manifest = {
         "kind": KIND,
         "layout_version": LAYOUT_VERSION,
+        # The instrument's point columns copied, with the bytes they add.
+        "point_columns": _column_bytes(root.glob("ms*/part-*.parquet")),
         "levels": levels,
         "parts": {level_dir(lv): sorted(p.name for p in (root / level_dir(lv)).glob("part-*.parquet")) for lv in levels},
         "rows": held,
@@ -360,6 +540,21 @@ def finish_precursor_major(bundle: Path | str, counts: Iterable[pa.Table]) -> Pa
     return root
 
 
+def _column_bytes(paths: Iterable[Path]) -> dict[str, int]:
+    """Compressed bytes of each instrument point column over ``paths``."""
+    out: dict[str, int] = {}
+    for path in paths:
+        meta = pq.read_metadata(path)
+        names = meta.schema.to_arrow_schema().names
+        for name in PEAK_INSTRUMENT_COLUMNS:
+            if name not in names:
+                continue
+            i = names.index(name)
+            size = sum(meta.row_group(g).column(i).total_compressed_size for g in range(meta.num_row_groups))
+            out[name] = out.get(name, 0) + int(size)
+    return out
+
+
 @dataclass(frozen=True)
 class PrecursorMajor:
     """A bundle's finished precursor-major layout."""
@@ -367,6 +562,8 @@ class PrecursorMajor:
     root: Path
     levels: tuple[int, ...]
     key: str
+    #: The instrument's point columns it holds (``PEAK_INSTRUMENT_COLUMNS``).
+    point_columns: tuple[str, ...] = ()
 
     def files(self, level: int) -> list[Path]:
         return sorted((self.root / level_dir(level)).glob("part-*.parquet"))
@@ -375,15 +572,22 @@ class PrecursorMajor:
         return pq.read_table(self.root / SCANS_FILENAME)
 
 
-def find_precursor_major(bundle: Path | str) -> PrecursorMajor | None:
+def find_precursor_major(bundle: Path | str, *, read: BundleRead | None = None) -> PrecursorMajor | None:
     """The bundle's precursor-major layout if it is finished and still the
-    peak list's (its key holds); None otherwise."""
+    peak list's (its key holds); None otherwise. ``read``: the bundle's
+    files read already (:func:`read_bundle`)."""
     bundle = Path(bundle)
     root = bundle / PRECURSOR_MAJOR_DIR
     if not (root / MANIFEST_FILENAME).exists():
         return None
+    if read is not None:
+        # Refused, not taken for a missing layout: digests of another bundle
+        # are the caller's mistake (another copy's judged a stale layout
+        # current), as are digests no longer current (its own, read before
+        # its peaks changed).
+        check_digests(bundle, read)
     try:
-        key = layout_key(bundle)
+        key = layout_key(bundle, read=read)
     except (OSError, ValueError):
         return None
     if not stages.is_done(root, key):
@@ -391,7 +595,9 @@ def find_precursor_major(bundle: Path | str) -> PrecursorMajor | None:
     manifest = json.loads((root / MANIFEST_FILENAME).read_text())
     if manifest.get("kind") != KIND or manifest.get("layout_version") != LAYOUT_VERSION:
         return None
-    return PrecursorMajor(root=root, levels=tuple(manifest["levels"]), key=key)
+    return PrecursorMajor(root=root, levels=tuple(manifest["levels"]), key=key,
+                          point_columns=tuple(c for c in PEAK_INSTRUMENT_COLUMNS
+                                              if c in manifest.get("point_columns", {})))  # fmt: skip
 
 
 # ── building one for an existing bundle ──────────────────────────────
@@ -403,12 +609,23 @@ _COLUMNS = ["scan", "level", "mz", "intensity", "isolation_lower", "isolation_up
 BUILD_BATCH_ROWS = 1 << 20
 
 
-def _build_part(part: str, root: str, index: int) -> pa.Table:
+#: The layout key a build took first, on each part's point counts
+#: (:func:`finish_precursor_major` takes counts made under its read alone).
+_BUILD_KEY = b"x.massspec.precursor_major.build_key"
+
+
+def _build_part(part: str, root: str, index: int, key: str) -> pa.Table:
     writer = PrecursorMajorWriter(root, index)
     f = pq.ParquetFile(part)
-    for batch in f.iter_batches(columns=_COLUMNS, batch_size=BUILD_BATCH_ROWS):
+    present = set(f.schema_arrow.names)
+    columns = [*_COLUMNS, *(c for c in PEAK_INSTRUMENT_COLUMNS if c in present)]
+    for batch in f.iter_batches(columns=columns, batch_size=BUILD_BATCH_ROWS):
         writer.write(pa.Table.from_batches([batch]))
-    return writer.close()
+    return _stamped(writer.close(), key)
+
+
+def _stamped(counts: pa.Table, key: str) -> pa.Table:
+    return counts.replace_schema_metadata({**(counts.schema.metadata or {}), _BUILD_KEY: key.encode()})
 
 
 def build_precursor_major(bundle: Path | str, *, workers: int = 1, force: bool = False) -> Path:
@@ -426,9 +643,12 @@ def build_precursor_major(bundle: Path | str, *, workers: int = 1, force: bool =
     if root.exists():
         shutil.rmtree(root)
     root.mkdir(parents=True)
+    # The key of the peaks about to be read, taken first (finish_precursor_major).
+    read = read_bundle(bundle)
+    key = layout_key(bundle, read=read)
     parts = peak_paths(bundle)
     indices = [_part_index(p, i) for i, p in enumerate(parts)]
-    jobs = [(str(p), str(root), k) for p, k in zip(parts, indices, strict=True)]
+    jobs = [(str(p), str(root), k, key) for p, k in zip(parts, indices, strict=True)]
     if workers > 1 and len(jobs) > 1:
         with ProcessPoolExecutor(max_workers=workers, mp_context=get_context("spawn")) as pool:
             counts = list(pool.map(_build_part, *zip(*jobs, strict=True)))
@@ -438,7 +658,7 @@ def build_precursor_major(bundle: Path | str, *, workers: int = 1, force: bool =
     meta = pq.read_table(bundle / "scan_metadata.parquet", columns=["scan", "level"])
     every = pa.table({"scan": meta.column("scan").cast(pa.int32()), "level": meta.column("level").cast(pa.int8()),
                       "n_points": pa.array(np.zeros(meta.num_rows, np.int32))})  # fmt: skip
-    return finish_precursor_major(bundle, [every, *counts])
+    return finish_precursor_major(bundle, [_stamped(every, key), *counts], read=read)
 
 
 def _part_index(path: Path, i: int) -> int:

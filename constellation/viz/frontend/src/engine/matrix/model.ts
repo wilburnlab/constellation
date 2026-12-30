@@ -13,6 +13,14 @@ export const ALLELE_GAP = 4;
 export const ALLELE_N = 5;
 export const N_ALLELES = 6;
 
+/** What lies beyond a row's span at one end, when the matrix says
+ *  (`end5Kind` / `end3Kind`): nothing; sequence past the reference's own
+ *  end (an *overhang*: the span reaches that end of the reference); or
+ *  sequence the aligner left unplaced beside an internal end (a *clip*). */
+export const END_NONE = 0;
+export const END_OVERHANG = 1;
+export const END_CLIP = 2;
+
 export interface MatrixData {
   nRows: number;
   nCols: number;
@@ -30,6 +38,12 @@ export interface MatrixData {
   /** Per column, the reference's allele (for letters at matches); omit
    *  and matches draw as a plain span. */
   refAllele?: Int8Array;
+  /** Per row, what lies beyond its span's low (5') and high (3') ends
+   *  (`END_*`) and how many bases; omit and no end is marked. */
+  end5Kind?: Int8Array;
+  end5Length?: Int32Array;
+  end3Kind?: Int8Array;
+  end3Length?: Int32Array;
 }
 
 /** {@link MatrixData} with each row's departures and insertions found in

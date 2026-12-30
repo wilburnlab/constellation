@@ -412,8 +412,14 @@ def _brute_pairs(plan, s, level, queries):
             if not plan.rt_lo[q] <= s.rt[r] <= plan.rt_hi[q]:
                 continue
             if level > 1:
+                # Transmitted: an isotope of the precursor's envelope with a
+                # share of at least epsilon inside the window (§1.2).
                 lo, hi, p = s.lower[r], s.upper[r], plan.precursor_mz[q]
-                if not (np.isnan(lo) or np.isnan(hi) or np.isnan(p) or lo <= p <= hi):
+                env = plan.isolation_envelope
+                k = slice(env.offsets[q], env.offsets[q + 1])
+                inside = any(lo <= m <= hi for m, w in zip(env.mz[k], env.share[k], strict=True)
+                             if w >= plan.isolation.epsilon)  # fmt: skip
+                if not (np.isnan(lo) or np.isnan(hi) or np.isnan(p) or inside):
                     continue
                 a = plan.assigned_scan[q]
                 if a >= 0 and a != s.scan[r]:

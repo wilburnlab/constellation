@@ -246,3 +246,29 @@ def test_batched_distributions_are_the_single_ones_as_shares_of_the_whole():
         assert np.abs(got[i] - want).max() < 1e-6
     assert np.allclose(isotope_distributions(counts, 3), got[:, :3], atol=1e-15)
     assert (got.sum(axis=1) <= 1 + 1e-12).all()
+
+
+def test_isotope_distributions_give_each_row_its_own_bits_whatever_the_batch():
+    """A row depends on its own composition alone: computed alone, in a
+    batch with a composition whose transform is longer, or with elements
+    the row lacks, it is the same to the bit (review by Codex, 2026-12-24:
+    the transform's length was the batch's, and a share moved by 2e-15)."""
+    import numpy as np
+
+    from constellation.core.chem.elements import ELEMENT_SYMBOLS
+    from constellation.core.chem.isotopes import isotope_distributions
+
+    def counts(**atoms):
+        row = np.zeros(len(ELEMENT_SYMBOLS), np.int64)
+        for symbol, n in atoms.items():
+            row[ELEMENT_SYMBOLS.index(symbol)] = n
+        return row
+
+    small = counts(C=53, H=87, N=13, O=16)  # about LVNELTEFAK
+    huge = counts(C=1100, H=1200, N=200, O=110, S=4)  # a transform several times as long
+    sulfur = counts(C=40, H=70, N=10, O=12, S=2)
+    batch = np.stack([small, huge, sulfur, small])
+    for n_peaks in (5, 40):
+        together = isotope_distributions(batch, n_peaks)
+        for i, row in enumerate(batch):
+            np.testing.assert_array_equal(isotope_distributions(row[None], n_peaks)[0], together[i])

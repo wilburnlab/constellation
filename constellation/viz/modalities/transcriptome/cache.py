@@ -286,13 +286,15 @@ def atlas_handle(atlas_dir: Path, revision: str | None = None):
         if revision is None:
             _evict_superseded(source, key)
         while len(_ATLASES) > _MAX_ATLASES:
-            _ATLASES.popitem(last=False)
+            gone, _ = _ATLASES.popitem(last=False)
+            _drop_explore({gone})
     return handle
 
 
 def _evict_superseded(source: str, current: str) -> None:
-    """Under the lock: drop the handles (and list orders) of ``source``'s
-    revisions other than ``current``, the one it serves now (V6)."""
+    """Under the lock: drop the handles (and list orders, and what Explore
+    holds of them) of ``source``'s revisions other than ``current``, the one
+    it serves now (V6)."""
     stale = [k for k, (src, _h) in _ATLASES.items() if src == source and k != current]
     for k in stale:
         del _ATLASES[k]
@@ -300,6 +302,17 @@ def _evict_superseded(source: str, current: str) -> None:
         gone = set(stale)
         for k in [k for k in _SORTS if k[0] in gone]:
             del _SORTS[k]
+        _drop_explore(gone)
+
+
+def _drop_explore(revision_dirs: set[str]) -> None:
+    """Release what the Explore budget holds of these revisions (keyed by
+    ``("atlas", <revision dir>)``); entries a running request leases stay
+    until it is done."""
+    from constellation.viz.explore.budget import BUDGET
+
+    keys = {("atlas", d) for d in revision_dirs}
+    BUDGET.drop(lambda k: isinstance(k, tuple) and bool(k) and k[0] in keys)
 
 
 def atlas_mismatch(handle, run_dir: Path) -> str | None:
@@ -387,6 +400,7 @@ def clear_all() -> None:
     for cache in (REPLAYS, SUPPORT, INDEXES, STORE_SUPPORT):
         cache.clear()
     with _ATLAS_LOCK:
+        _drop_explore({k for k in _ATLASES})
         _ATLASES.clear()
         _SORTS.clear()
         _VERDICTS.clear()

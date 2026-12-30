@@ -57,12 +57,13 @@ import pyarrow.parquet as pq
 from constellation.core.io.schemas import cast_to_schema
 from constellation.massspec.bundle import open_peaks
 from constellation.massspec.peptide.ions import IonType
-from constellation.massspec.quant.schemas import XIC_TRACE_TABLE
+from constellation.massspec.quant.schemas import XIC_TRACE_SCHEMA_VERSION, XIC_TRACE_TABLE
 
 if TYPE_CHECKING:
     from constellation.massspec.sweep import ChannelSettings
     from constellation.massspec.sweep.engine import SweepResult
     from constellation.massspec.sweep.evidence import EvidenceGate
+    from constellation.massspec.sweep.isolation import Isolation
     from constellation.massspec.sweep.reduce import QueryBatch
 
 __all__ = [
@@ -73,6 +74,7 @@ __all__ = [
     "save_xic",
     "write_xic_manifest",
     "load_xic",
+    "OutdatedXicError",
 ]
 
 _XIC_MANIFEST = "manifest.json"
@@ -337,14 +339,35 @@ def write_xic_manifest(path: Path | str, *, metadata: dict[str, Any] | None = No
     return p
 
 
+class OutdatedXicError(ValueError):
+    """An XIC trace written under another trace schema version, or with
+    none recorded: its values were computed by other code, so it is
+    extracted again rather than read."""
+
+
 def load_xic(path: Path | str) -> pa.Table:
-    """Read an XIC trace bundle written by :func:`save_xic`. Tolerates a
-    bare ``xic_trace.parquet`` and back-fills schema metadata."""
+    """Read an XIC trace bundle written by :func:`save_xic`, or a bare
+    ``xic_trace.parquet``, written under this code's
+    :data:`XIC_TRACE_SCHEMA_VERSION`.
+
+    A trace of another version, or with no version recorded, is refused
+    (:class:`OutdatedXicError`), as a bundle of another format is: it was
+    computed under other chemistry or gating (version 4 follows the
+    fragment-isotope reach), which a version stamp cannot make current.
+    Until Codex's review of §1.3 (M2) a trace without metadata was stamped
+    with the current version and read, its m/z those of the code that
+    wrote it (``A[Formula:H-2]K``'s fragment 3.02 Da off)."""
     p = Path(path)
     table_file = p / _XIC_TABLE_FILE if p.is_dir() else p
     table = pq.read_table(table_file)
-    if table.schema.metadata is None:
-        table = table.replace_schema_metadata(XIC_TRACE_TABLE.metadata)
+    meta = table.schema.metadata or {}
+    version = meta.get(b"schema_version")
+    if version != str(XIC_TRACE_SCHEMA_VERSION).encode("utf-8"):
+        found = "none recorded" if version is None else version.decode("utf-8", "replace")
+        raise OutdatedXicError(
+            f"{table_file} is an XIC trace of schema version {found}; this code reads version "
+            f"{XIC_TRACE_SCHEMA_VERSION}. Extract it again (`constellation massspec chromatogram extract`)."
+        )
     return table
 
 
@@ -376,12 +399,12 @@ class XicTraceReducer:
 
     def reduce(self, batch: "QueryBatch") -> pa.Table:
         plan, s = batch.plan, batch.scans
-        fill = not self.drop_unmatched and batch.settings.rule.name != "all"
         parts = []
         for level in plan.levels:
             channels = plan.channels_for_level(level)
             if channels is None:
                 continue
+            fill = not self.drop_unmatched and batch.settings.rule_for(level).name != "all"
             c = batch.cells(level, fill=fill)
             parts.append((level, channels, c.query, c.row, c.channel, c.point_index, c.mz_observed, c.intensity,
                           c.matched))  # fmt: skip
@@ -407,7 +430,10 @@ def _trace_table(plan, s, scan_order, parts, acquisition_id) -> pa.Table:
         cols["channel"].append(ch)
         cols["point"].append(point)
         cols["charge"].append(channels.precursor_charge[g])
-        cols["isotope"].append(np.ma.masked_array(channels.isotope[g], mask=np.full(n, frag)))
+        # A fragment's isotope where the plan makes fragment isotope channels;
+        # null otherwise, as before them.
+        named = not frag or plan.settings.fragment_isotopes > 1
+        cols["isotope"].append(np.ma.masked_array(channels.isotope[g], mask=np.full(n, not named)))
         for name, values in (("ion_type", channels.ion_type), ("position", channels.position),
                              ("fragment_charge", channels.fragment_charge)):  # fmt: skip
             cols[name].append(np.ma.masked_array(values[g], mask=np.full(n, not frag)))
@@ -483,6 +509,7 @@ def extract_xic(
     layout: str = "scan_major",
     spill_dir: Path | str | None = None,
     acquired_ranges: Any = "bundle",
+    isolation: "Isolation | None" = None,
 ) -> "SweepResult":
     """Extract XIC traces for ``targets`` at every MS level in ``levels`` in
     one sweep of ``peaks`` (a bundle, streamed, or a peak table), each level
@@ -512,7 +539,12 @@ def extract_xic(
     it from a bundle's scan metadata by isolation window, None makes every
     channel, and anything else is given to the compile as it is. Until
     2026-11-11 every channel was made, so the top N fragments counted ions
-    the scans never acquired (review of 2026-11-10, C6)."""
+    the scans never acquired (review of 2026-11-10, C6). ``isolation``
+    (``sweep.isolation.Isolation``; the precursor's isotopes through a
+    rectangle by default) decides which MS2 windows a target is matched
+    in: since 2026-12-24 any of its isotopes with a share of at least
+    ``epsilon``, not its precursor m/z alone, which
+    ``Isolation(envelope="monoisotopic")`` still gives."""
     from constellation.massspec.sweep import ChannelSettings, compile_queries
     from constellation.massspec.sweep.engine import SweepSettings, sweep
     from constellation.massspec.sweep.reduce import QuerySummaryReducer
@@ -535,6 +567,7 @@ def extract_xic(
         assigned_scans_only=assigned_scans_only,
         fragment_abundance=fragment_abundance if fragment_abundance is not None else UNMODELLED,
         acquired_ranges=acquired_ranges,
+        isolation=isolation,
     )
     settings = SweepSettings(
         tolerances=dict(tolerances),
@@ -594,6 +627,7 @@ def extract_xic_scan_major(
     mz_axis: str | None = None,
     workers: int = 1,
     output_path: Path | str | None = None,
+    isolation: "Isolation | None" = None,
 ) -> pa.Table | Path:
     """Mode A scan-major XIC extraction. See module docstring.
 
@@ -603,7 +637,8 @@ def extract_xic_scan_major(
     chimeric work).
     ``mz_axis`` (a bundle's measured m/z axis key, or ``latest``) corrects
     the observed m/z before matching. ``workers > 1`` sweeps a bundle's scan
-    ranges in that many processes; the rows are the same.
+    ranges in that many processes; the rows are the same. ``isolation`` is
+    as for :func:`extract_xic`.
     """
     from constellation.massspec.sweep import ChannelSettings
 
@@ -626,5 +661,6 @@ def extract_xic_scan_major(
         drop_unmatched=drop_unmatched,
         mz_axis=mz_axis,
         workers=workers,
+        isolation=isolation,
     )
     return _finalize(result.table("xic_trace"), output_path)

@@ -95,6 +95,10 @@ _COLUMNS = ["precursor_id", "ion_type", "position", "charge", "loss_id", "mz_the
 _N_TERMINAL = (int(IonType.A), int(IonType.B), int(IonType.C))
 
 
+#: ``prediction.run.LAYOUT_KEY``, named here so as not to import it
+_LAYOUT_KEY = "x.massspec.prediction.layout"
+
+
 @dataclass
 class LibraryFragments:
     """Fragment abundances from a library's fragment table (module
@@ -113,6 +117,10 @@ class LibraryFragments:
     annotation_tolerance: tuple[float, str] | None = None
     label: str = ""
     report: dict[str, Any] = field(default_factory=dict)
+    #: the prediction layout its fragments were made at (None: not recorded,
+    #: a library predicted before the tenth Claude review of §2, or not
+    #: predicted)
+    layout: int | None = None
     ranks: bool = field(default=True, init=False)
     _predicted_sorted: np.ndarray | None = field(default=None, init=False, repr=False)
     _cache: pa.Table | None = field(default=None, init=False, repr=False)
@@ -120,7 +128,12 @@ class LibraryFragments:
 
     @classmethod
     def from_library(cls, library, *, annotation_tolerance: tuple[float, str] | None = None) -> LibraryFragments:
-        """From a ``Library`` held in memory."""
+        """From a ``Library`` held in memory. A prediction onto a stale search
+        space is refused, as :meth:`from_directory` refuses it (decision
+        124; Codex's review of §2 at 21b0705, M4)."""
+        from constellation.massspec.library.search_space import check_search_space_layout
+
+        check_search_space_layout(library)
         extras = library.metadata_extras or {}
         return cls(
             source=library.fragments,
@@ -128,6 +141,7 @@ class LibraryFragments:
             predicted=library.precursors.column("precursor_id").to_numpy(),
             annotation_tolerance=annotation_tolerance or _tolerance(extras.get(ANNOTATION_TOLERANCE_KEY)),
             label="library",
+            layout=extras.get(_LAYOUT_KEY),
         )
 
     @classmethod
@@ -142,16 +156,34 @@ class LibraryFragments:
             root = root / "library_pqdir"
         if not (root / "fragments.parquet").exists():
             raise ValueError(f"{root} holds no fragments.parquet: no fragment abundances to read")
+        from constellation.massspec.library.search_space import check_search_space_layout
+
         manifest = root / "manifest.json"
         metadata = json.loads(manifest.read_text()).get("metadata", {}) if manifest.exists() else {}
+        # A prediction onto a stale search space is refused (decision 124):
+        # its fragments are read here without load_library.
+        check_search_space_layout(metadata)
         precursors = pq.read_table(root / "precursors.parquet", columns=["precursor_id"]).column("precursor_id")
         if pq.read_metadata(root / "fragments.parquet").num_rows == 0:
             raise ValueError(f"{root}/fragments.parquet is empty: the library has no fragment intensities")
         return cls(source=root / "fragments.parquet", coverage=metadata.get(COVERAGE_KEY),
-                   predicted=precursors.to_numpy(), label=str(root),
+                   predicted=precursors.to_numpy(), label=str(root), layout=metadata.get(_LAYOUT_KEY),
                    annotation_tolerance=annotation_tolerance or _tolerance(metadata.get(ANNOTATION_TOLERANCE_KEY)))  # fmt: skip
 
     # ── the FragmentAbundance contract ────────────────────────────────
+
+    def _layout_hint(self) -> str:
+        """Where a predicted library's fragments were made at another
+        prediction layout than this code's, a sentence saying so: the likely
+        cause (boundaries I2: a library predicted before layout 3 holds ions
+        on bonds a residue loss leaves with none)."""
+        from constellation.massspec.library.prediction import PREDICTION_LAYOUT
+
+        if self.coverage is None or self.layout == PREDICTION_LAYOUT:
+            return ""
+        made = f"layout {self.layout}" if self.layout is not None else "an older layout (none recorded)"
+        return (f"; it was predicted at {made}, and this code's is {PREDICTION_LAYOUT}: "
+                "predict it again")  # fmt: skip
 
     def model_losses(self) -> tuple[str, ...]:
         return tuple(self.coverage.get("losses") or ()) if self.coverage else ()
@@ -284,7 +316,7 @@ class LibraryFragments:
                 f"beyond the library's {limit_text} (precursor "
                 f"{int(r_key[row_of[bad]])}, ion type {IonType(int(r_type[row_of[bad]])).name.lower()}, position "
                 f"{int(r_pos[row_of[bad]])}, charge {int(r_charge[row_of[bad]])}): the library and the query "
-                f"describe different molecules (labels, modifications)"
+                f"describe different molecules (labels, modifications)" + self._layout_hint()
             )
         whole = total[r_dense[row_of]]
         share = np.full(row_of.size, np.nan)
@@ -362,7 +394,7 @@ class LibraryFragments:
                 f"{len(problems)} library fragment(s) inside the channel settings match no channel of their "
                 f"query, e.g. precursor {int(r_key[i])}, ion type {IonType(int(r_type[i])).name.lower()}, position "
                 f"{int(rows.column('position')[i].as_py())}, charge {int(r_charge[i])}, loss {names[i].as_py()}: the "
-                f"library and the query describe different molecules"
+                f"library and the query describe different molecules" + self._layout_hint()
             )
 
 

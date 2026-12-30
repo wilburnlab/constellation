@@ -65,7 +65,7 @@ import pyarrow as pa
 from constellation.massspec.bundle import peak_rows
 from constellation.massspec.schemas import SCAN_METADATA_TABLE
 
-from ._filter import parse_filter_string
+from ._filter import dependent_from_filter, parse_filter_string
 from ._trailer import (
     _TRAILER_FIELDS,
     TRAILER_KEY_CHARGE,
@@ -529,10 +529,25 @@ def _scan_row(
         "precursor_charge": precursor_charge,
         "master_scan": master_scan_f,
         "monoisotopic_mz_override": mono_override,
+        "dependent": _dependent(event, filter_str),
         "trailer_extras": trailer.extras() if capture_trailer_extras else None,
     }
     row.update(trailer.promoted())
     return row
+
+
+def _dependent(event, filter_str: str) -> bool | None:
+    """Whether the scan was data-dependent: its scan event's ``Dependent``
+    (On / Off; Any says nothing), else what its filter string says."""
+    try:
+        state = str(event.Dependent) if event is not None else None
+    except Exception:
+        state = None
+    if state == "On":
+        return True
+    if state == "Off":
+        return False
+    return dependent_from_filter(filter_str)
 
 
 # ── blocks ────────────────────────────────────────────────────────────

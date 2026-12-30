@@ -284,8 +284,9 @@ def test_v2_saved_session_round_trip(tmp_path: Path, monkeypatch) -> None:
     assert by_kind["reference_sequence"]["source_id"] == ""
 
 
-def test_v1_rewrites_as_v2_on_next_write(tmp_path: Path, monkeypatch) -> None:
-    """When a v1 file gets re-saved, it comes back as v2."""
+def test_v1_rewrites_as_current_on_next_write(tmp_path: Path, monkeypatch) -> None:
+    """When a v1 file gets re-saved, it comes back in the current schema
+    (3 since saved views, docs/plans/explore-v2.md §3.11)."""
     monkeypatch.setenv("CONSTELLATION_SESSIONS_HOME", str(tmp_path))
     v1_path = tmp_path / "legacy.toml"
     v1_path.write_text(
@@ -311,7 +312,8 @@ def test_v1_rewrites_as_v2_on_next_write(tmp_path: Path, monkeypatch) -> None:
         saved_at=saved.saved_at,
     )
     raw = v1_path.read_text(encoding="utf-8")
-    assert "schema_version = 2" in raw
+    assert "schema_version = 3" in raw
+    assert "generation = 1" in raw
 
 
 # ----------------------------------------------------------------------

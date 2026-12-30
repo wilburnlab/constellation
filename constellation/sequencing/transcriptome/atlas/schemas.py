@@ -182,6 +182,48 @@ ATLAS_INDEX_TABLE = pa.schema(
     metadata={b"schema_name": b"AtlasIndexTable"},
 )
 
+#: What each index column is, for a reader that lists them (Explore's column
+#: catalogue, docs/plans/explore-v2.md §3.3.1): ``kind`` as a feature
+#: descriptor's (``id``, ``count``, ``length``, ``fraction``, ``flag``,
+#: ``category``, ``label``, ``digest``, ``offset``), ``units`` where one is
+#: declared, ``reducer`` as a feature descriptor's.
+ATLAS_INDEX_DESCRIPTORS: dict[str, dict] = {
+    "cluster_id": {"kind": "id", "description": "the cluster's id (a position: an id names a cluster only within one population)"},
+    "n_reads": {"kind": "count", "units": "reads", "reducer": "sum", "description": "member reads"},
+    "length": {"kind": "length", "units": "nt", "reducer": "max", "description": "consensus length"},
+    "protein_length": {"kind": "length", "units": "aa", "reducer": "max", "description": "length of the protein the run's ORF call gives (0 without a call)"},
+    "orf_start": {"kind": "length", "units": "nt", "description": "the ORF call's start on the consensus (0-based)"},
+    "orf_end": {"kind": "length", "units": "nt", "description": "the ORF call's end on the consensus (half-open)"},
+    "orf_strand": {"kind": "category", "levels": ["+", "-"], "description": "the ORF call's strand"},
+    "codon_table": {"kind": "category", "description": "the NCBI codon table the call used"},
+    "n_unique_sequences": {"kind": "count", "units": "reads", "reducer": "sum", "description": "distinct read sequences among the members"},
+    "representative_read_id": {"kind": "label", "description": "the cluster's representative read"},
+    "round": {"kind": "count", "description": "the EM round the cluster's node is of"},
+    "parent_template_id": {"kind": "id", "description": "the template the cluster's node came from"},
+    "haplotype_id": {"kind": "id", "description": "the node's haplotype within its template"},
+    "node_template_id": {"kind": "id", "description": "the node's id as a template of the next round"},
+    "rebuilt": {"kind": "flag", "description": "the final merge rebuilt this consensus from pooled reads"},
+    "n_absorbed": {"kind": "count", "reducer": "sum", "description": "clusters the final merge absorbed into this one"},
+    "n_folded": {"kind": "count", "reducer": "sum", "description": "clusters the closing fold folded into this one"},
+    "consensus_content_id": {"kind": "id", "description": "xxh64 content id of the consensus"},
+    "protein_content_id": {"kind": "id", "description": "xxh64 content id of the protein"},
+    "consensus_digest": {"kind": "digest", "description": "xxh3-128 digest of the consensus"},
+    "protein_digest": {"kind": "digest", "description": "xxh3-128 digest of the protein"},
+    "read_lo": {"kind": "offset", "description": "the cluster's first row in support/reads.arrow"},
+    "read_hi": {"kind": "offset", "description": "past the cluster's last row in support/reads.arrow"},
+    "n_placed": {"kind": "count", "units": "reads", "reducer": "sum", "description": "members the fresh alignment placed"},
+    "n_admitted": {"kind": "count", "units": "reads", "reducer": "sum", "description": "members that pass the final rules against the consensus"},
+    "n_below_floor": {"kind": "count", "units": "reads", "reducer": "sum", "description": "members placed below the identity floor"},
+    "n_under_placed": {"kind": "count", "units": "reads", "reducer": "sum", "description": "members placed over too little of themselves or the consensus"},
+    "n_extent_refused": {"kind": "count", "units": "reads", "reducer": "sum", "description": "members whose ends do not agree with the consensus's"},
+    "n_unplaced": {"kind": "count", "units": "reads", "reducer": "sum", "description": "members the fresh alignment could not place"},
+    "n_absorbed_reads": {"kind": "count", "units": "reads", "reducer": "sum", "description": "members from clusters the final merge absorbed"},
+    "n_folded_reads": {"kind": "count", "units": "reads", "reducer": "sum", "description": "members from clusters the closing fold folded in"},
+    "median_aln_identity": {"kind": "fraction", "description": "median identity of the placed members to the consensus"},
+    "evidence_status": {"kind": "category", "description": "whether the M-step evidence was put on the cluster"},
+}
+
+
 #: ``tables/sequences.parquet``: each cluster's consensus and protein, sorted
 #: by id in small row groups, so one cluster is one small read.
 ATLAS_SEQUENCE_TABLE = pa.schema(

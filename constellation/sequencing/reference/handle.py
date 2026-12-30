@@ -222,6 +222,9 @@ class InstalledReference:
     has_annotation: bool | None = None
     has_proteome: bool | None = None
     has_cdna: bool | None = None
+    # Bytes under ``derived/`` (what is built from the install, §2.1), kept
+    # apart from ``size_bytes``, which counts the install's own files.
+    derived_bytes: int = 0
 
     def is_default(self, defaults: dict[str, str]) -> bool:
         target = defaults.get(self.organism)
@@ -606,45 +609,116 @@ def update_current_pointer(organism_dir: Path, release_slug: str) -> str:
 # ──────────────────────────────────────────────────────────────────────
 
 
-@contextmanager
-def acquire_fetch_lock(handle: Handle, *, root: Path | None = None) -> Iterator[Path]:
-    """Acquire a per-release fetch lock; blocks concurrent invocations.
+#: Where the cache's coordination locks live: ``<root>/.locks/``, never
+#: removed, so a lock outlives every release and organism directory it
+#: guards, and a process waiting on one holds the inode the next holder
+#: opens (genome-frame.md §2.1).
+LOCKS_DIRNAME = ".locks"
 
-    Uses ``fcntl.flock`` on POSIX (Linux + WSL2 + macOS); on platforms
-    without ``fcntl`` (Windows native), degrades to a best-effort
-    presence check — concurrent fetches on Windows are rare enough that
-    a hard mutex isn't justified.
+
+def _locks_dir(root: Path) -> Path:
+    return Path(root) / LOCKS_DIRNAME
+
+
+def organism_lock_path(root: Path, organism: str) -> Path:
+    """``<root>/.locks/<organism>.organism.lock``."""
+    return _locks_dir(root) / f"{organism}.organism.lock"
+
+
+def fetch_lock_path(root: Path, handle: Handle) -> Path:
+    """``<root>/.locks/<organism>/<release>.fetch.lock``."""
+    return _locks_dir(root) / handle.organism / f"{handle.release_slug()}.fetch.lock"
+
+
+def release_lock_path(release_dir: Path) -> Path:
+    """``<root>/.locks/<organism>/<release>.release.lock`` for the release at
+    ``<root>/<organism>/<release>``: outside the release and its organism's
+    directory, so removing either leaves the lock to whoever waits on it."""
+    release_dir = Path(release_dir)
+    return _locks_dir(release_dir.parent.parent) / release_dir.parent.name / f"{release_dir.name}.release.lock"
+
+
+@contextmanager
+def organism_lock(
+    root: Path, organism: str, *, shared: bool = True, wait: bool = True
+) -> Iterator[Path]:
+    """The organism's lock: **shared** by everything that installs, replaces
+    or removes one of its releases (every fetch-lock holder), **exclusive** by
+    removing the organism whole, which lists its releases only once it holds
+    it, so no release is installed outside what it removes."""
+    from constellation.core.locks import file_lock
+
+    path = organism_lock_path(root, organism)
+    with file_lock(path, shared=shared, wait=wait):
+        yield path
+
+
+@contextmanager
+def _fetch_lock_only(handle: Handle, *, root: Path, wait: bool) -> Iterator[Path]:
+    from constellation.core.locks import file_lock
+
+    path = fetch_lock_path(root, handle)
+    with file_lock(path, wait=wait):
+        yield path
+
+
+@contextmanager
+def acquire_fetch_lock(
+    handle: Handle, *, root: Path | None = None, wait: bool = True
+) -> Iterator[Path]:
+    """Hold the release's fetch lock: one installer (fetch, import,
+    replacement or removal) of a release at a time.
+
+    Taken after the organism's lock (shared) and before the release's own
+    lock; that order is the only one anything here takes them in. Both are
+    :func:`core.locks.file_lock` locks in ``<root>/.locks/``: across processes
+    where ``fcntl`` exists (Linux, WSL, macOS), between threads of one process
+    otherwise (:data:`core.locks.CROSS_PROCESS`). ``wait=False`` raises
+    :class:`core.locks.LockHeld` at once when either is held against us.
     """
     if not handle.is_qualified():
         raise ValueError(f"fetch lock requires a qualified handle; got {handle!r}")
     if root is None:
         root = cache_root()
-    organism_dir = root / handle.organism
-    organism_dir.mkdir(parents=True, exist_ok=True)
-    lock_path = organism_dir / f"{handle.release_slug()}.lock"
+    (Path(root) / handle.organism).mkdir(parents=True, exist_ok=True)
+    with organism_lock(root, handle.organism, shared=True, wait=wait):
+        with _fetch_lock_only(handle, root=Path(root), wait=wait) as path:
+            yield path
 
-    if _fcntl is None:
-        # Windows fallback — write a sentinel file; trust the user not to
-        # spawn two concurrent fetches on Windows.
-        lock_path.touch()
-        try:
-            yield lock_path
-        finally:
-            if lock_path.exists():
-                lock_path.unlink()
-        return
 
-    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR)
-    try:
-        _fcntl.flock(fd, _fcntl.LOCK_EX)
-        yield lock_path
-    finally:
-        try:
-            _fcntl.flock(fd, _fcntl.LOCK_UN)
-        finally:
-            os.close(fd)
-            # Lock file is left behind intentionally — keeps the inode
-            # stable for any blocked-but-not-yet-resumed waiters.
+@contextmanager
+def release_lock(
+    release_dir: Path, *, shared: bool = True, wait: bool = True
+) -> Iterator[Path]:
+    """Hold the release's lock (genome-frame.md §2.1).
+
+    **Shared** by every operation that reads the release's files (a derived
+    build, a mapping, a page's FASTA read), for the whole operation;
+    **exclusive** for removing or replacing it, so a release is never removed
+    or replaced under a reader. Taken once, at the operation's boundary: the
+    functions under it have forms that assume it held (``derived``'s
+    ``*_locked``). A shared holder may take it shared again (both lock
+    implementations allow it), never exclusively. Taken after the fetch lock,
+    never before it. ``wait=False`` raises :class:`core.locks.LockHeld` at once
+    when it is held against us. A shared holder that finds the release gone
+    once it holds the lock (removed while it waited) gets
+    :class:`ReferenceNotInstalledError`.
+
+    The guarantee across processes is ``fcntl``'s (Linux, WSL, macOS); without
+    it the lock keeps threads of one process apart and nothing else
+    (:data:`core.locks.CROSS_PROCESS`).
+
+    A cache root that cannot hold the lock file (read-only) raises the
+    ``OSError``; callers that only read may treat that as unlocked and say so."""
+    from constellation.core.locks import file_lock
+
+    path = release_lock_path(release_dir)
+    with file_lock(path, shared=shared, wait=wait):
+        if shared and not Path(release_dir).is_dir():
+            raise ReferenceNotInstalledError(
+                f"no cached release at {release_dir} (removed while waiting for its lock?)"
+            )
+        yield path
 
 
 def partial_dir(release_dir: Path) -> Path:
@@ -723,7 +797,12 @@ def list_installed(*, root: Path | None = None) -> list[InstalledReference]:
                 assembly_name=_str_or_none(meta, "assembly_name"),
                 annotation_release=_str_or_none(meta, "annotation_release"),
                 fetched_at=_str_or_none(meta, "fetched_at"),
-                size_bytes=_dir_size(release_dir),
+                size_bytes=_dir_size(release_dir, skip=(DERIVED_DIRNAME,)),
+                derived_bytes=(
+                    _dir_size(release_dir / DERIVED_DIRNAME)
+                    if (release_dir / DERIVED_DIRNAME).is_dir()
+                    else 0
+                ),
                 strain=_str_or_none(meta, "strain"),
                 scientific_name=_str_or_none(meta, "scientific_name"),
                 taxid=taxid_int,
@@ -750,10 +829,17 @@ def _str_or_none(meta: dict[str, Any] | None, key: str) -> str | None:
     return str(value) if value is not None else None
 
 
-def _dir_size(path: Path) -> int:
-    """Sum of file sizes under ``path``; silent on transient errors."""
+#: The directory under a release that holds what is built from it.
+DERIVED_DIRNAME = "derived"
+
+
+def _dir_size(path: Path, *, skip: tuple[str, ...] = ()) -> int:
+    """Sum of file sizes under ``path``, leaving out the top-level entries
+    named in ``skip``; silent on transient errors."""
     total = 0
     for entry in path.rglob("*"):
+        if skip and entry.relative_to(path).parts[0] in skip:
+            continue
         try:
             if entry.is_file():
                 total += entry.stat().st_size
@@ -867,7 +953,7 @@ def _remove_current_pointer(organism_dir: Path) -> None:
 
 
 def remove_release(
-    handle: Handle, *, root: Path | None = None
+    handle: Handle, *, root: Path | None = None, wait: bool = True
 ) -> RemovedRelease:
     """Delete one cached (organism, release) entry; clean up pointers.
 
@@ -876,10 +962,12 @@ def remove_release(
     isn't fully qualified, and ``ReferenceNotInstalledError`` if the
     release directory doesn't exist.
 
-    No fetch-lock is acquired — the race window between a concurrent
-    ``fetch`` and ``remove`` of the same handle is tiny, and if it does
-    collide, ``shutil.rmtree`` will surface the OS error directly. Don't
-    interleave the two on the same handle.
+    The organism's lock (shared), the release's fetch lock and then its
+    release lock exclusive are taken, so the release is not removed under a
+    fetch or under anything reading it (a derived build, a mapping); with
+    ``wait=False`` a held lock raises :class:`core.locks.LockHeld` instead of
+    waiting. What is deleted is the release directory, whole, ``derived/``
+    included. The locks themselves are kept (``<root>/.locks/``).
     """
     if not handle.is_qualified():
         raise ValueError(
@@ -895,26 +983,58 @@ def remove_release(
             f"no cached release at {release_dir}; nothing to remove"
         )
 
-    size_bytes = _dir_size(release_dir)
-    defaults = read_defaults(root)
-    default_targeted = defaults.get(handle.organism) == release_slug
-    current_path = _read_current(organism_dir)
-    current_targeted = (
-        current_path is not None and current_path.name == release_slug
+    with _held_for_removal(handle, root=root, release_dirs=[release_dir], wait=wait):
+        if not release_dir.is_dir():
+            raise ReferenceNotInstalledError(
+                f"no cached release at {release_dir}; it was removed while we waited"
+            )
+        size_bytes = _dir_size(release_dir)
+        defaults = read_defaults(root)
+        default_targeted = defaults.get(handle.organism) == release_slug
+        current_path = _read_current(organism_dir)
+        current_targeted = (
+            current_path is not None and current_path.name == release_slug
+        )
+        shutil.rmtree(release_dir)
+        # Sibling scratch artefacts from a previous crashed fetch (or a still-
+        # running one that we lost the race against). Best-effort cleanup.
+        clean_partial(release_dir)
+        _remove_legacy_locks(organism_dir, release_slug)
+        remaining = _installed_release_slugs(organism_dir)
+        result = _after_removal(
+            handle, root=root, organism_dir=organism_dir, remaining=remaining,
+            default_targeted=default_targeted, current_targeted=current_targeted,
+        )
+    return RemovedRelease(
+        handle=str(handle),
+        path=release_dir,
+        size_bytes=size_bytes,
+        **result,
     )
 
-    shutil.rmtree(release_dir)
-    # Sibling scratch artefacts from a previous crashed fetch (or a still-
-    # running one that we lost the race against). Best-effort cleanup.
-    clean_partial(release_dir)
-    lock_path = organism_dir / f"{release_slug}.lock"
-    if lock_path.exists():
-        try:
-            lock_path.unlink()
-        except OSError:
-            pass
 
-    remaining = _installed_release_slugs(organism_dir)
+def _remove_legacy_locks(organism_dir: Path, release_slug: str) -> None:
+    """Lock files earlier versions kept inside the organism's directory
+    (``<release>.lock``, ``.<release>.release.lock``); nothing locks them now."""
+    for name in (f"{release_slug}.lock", f".{release_slug}.release.lock"):
+        path = organism_dir / name
+        if path.is_file():
+            try:
+                path.unlink()
+            except OSError:
+                pass
+
+
+def _after_removal(
+    handle: Handle,
+    *,
+    root: Path,
+    organism_dir: Path,
+    remaining: set[str],
+    default_targeted: bool,
+    current_targeted: bool,
+) -> dict:
+    """Move the organism's pointers off a removed release (under its locks)."""
 
     default_changed = False
     default_retargeted_to: str | None = None
@@ -966,16 +1086,39 @@ def remove_release(
                 _remove_current_pointer(organism_dir)
                 current_changed = True
 
-    return RemovedRelease(
-        handle=str(handle),
-        path=release_dir,
-        size_bytes=size_bytes,
-        organism_dir_removed=organism_dir_removed,
-        default_changed=default_changed,
-        default_retargeted_to=default_retargeted_to,
-        current_changed=current_changed,
-        current_retargeted_to=current_retargeted_to,
-    )
+    return {
+        "organism_dir_removed": organism_dir_removed,
+        "default_changed": default_changed,
+        "default_retargeted_to": default_retargeted_to,
+        "current_changed": current_changed,
+        "current_retargeted_to": current_retargeted_to,
+    }
+
+
+@contextmanager
+def _held_for_removal(
+    handle: "Handle | None",
+    *,
+    root: Path,
+    release_dirs: list[Path],
+    wait: bool,
+    organism: str | None = None,
+) -> Iterator[None]:
+    """The locks a removal holds: the organism's (shared for one release,
+    exclusive when ``organism`` is given, for removing it whole), then the
+    fetch lock and the release lock exclusive of every release about to be
+    removed, in name order (one order for every remover, so two cannot
+    deadlock)."""
+    from contextlib import ExitStack
+
+    with ExitStack() as stack:
+        org = organism if organism is not None else handle.organism  # type: ignore[union-attr]
+        stack.enter_context(organism_lock(root, org, shared=organism is None, wait=wait))
+        for release_dir in sorted(release_dirs):
+            h = handle if handle is not None else parse_release_slug(release_dir.name, organism=org)
+            stack.enter_context(_fetch_lock_only(h, root=Path(root), wait=wait))
+            stack.enter_context(release_lock(release_dir, shared=False, wait=wait))
+        yield
 
 
 def remove_organism_all_releases(
@@ -991,6 +1134,10 @@ def remove_organism_all_releases(
     + ``{default,current}_changed`` cleanup flags, the earlier ones do
     not. Raises ``ReferenceNotInstalledError`` if the organism dir is
     missing or empty.
+
+    The organism's lock is taken exclusive before its releases are listed,
+    so no release can be installed (every installer holds it shared) between
+    the listing and the removal; then each release's fetch and release locks.
     """
     if root is None:
         root = cache_root()
@@ -999,24 +1146,34 @@ def remove_organism_all_releases(
         raise ReferenceNotInstalledError(
             f"no cached organism dir at {organism_dir}; nothing to remove"
         )
-    slugs = sorted(_installed_release_slugs(organism_dir))
-    if not slugs:
-        raise ReferenceNotInstalledError(
-            f"no cached releases for organism {organism!r} at {organism_dir}"
-        )
+    from contextlib import ExitStack
 
-    defaults = read_defaults(root)
-    had_default = organism in defaults
-    had_current = _read_current(organism_dir) is not None
+    with ExitStack() as stack:
+        stack.enter_context(organism_lock(root, organism, shared=False))
+        if not organism_dir.is_dir():
+            raise ReferenceNotInstalledError(
+                f"no cached organism dir at {organism_dir}; it was removed while we waited"
+            )
+        slugs = sorted(_installed_release_slugs(organism_dir))
+        if not slugs:
+            raise ReferenceNotInstalledError(
+                f"no cached releases for organism {organism!r} at {organism_dir}"
+            )
+        for slug in slugs:
+            h = parse_release_slug(slug, organism=organism)
+            stack.enter_context(_fetch_lock_only(h, root=Path(root), wait=True))
+            stack.enter_context(release_lock(organism_dir / slug, shared=False))
 
-    snapshots = [
-        (slug, _dir_size(organism_dir / slug), organism_dir / slug)
-        for slug in slugs
-    ]
-
-    shutil.rmtree(organism_dir)
-    if had_default:
-        unset_default(organism, root=root)
+        defaults = read_defaults(root)
+        had_default = organism in defaults
+        had_current = _read_current(organism_dir) is not None
+        snapshots = [
+            (slug, _dir_size(organism_dir / slug), organism_dir / slug)
+            for slug in slugs
+        ]
+        shutil.rmtree(organism_dir)
+        if had_default:
+            unset_default(organism, root=root)
 
     last_idx = len(snapshots) - 1
     return [
@@ -1040,7 +1197,12 @@ __all__ = [
     "ReferenceNotInstalledError",
     "RemovedRelease",
     "VALID_SOURCES",
+    "DERIVED_DIRNAME",
+    "LOCKS_DIRNAME",
     "acquire_fetch_lock",
+    "fetch_lock_path",
+    "organism_lock",
+    "organism_lock_path",
     "cache_root",
     "clean_partial",
     "format_size",
@@ -1050,6 +1212,8 @@ __all__ = [
     "parse_release_slug",
     "partial_dir",
     "promote_partial",
+    "release_lock",
+    "release_lock_path",
     "read_defaults",
     "read_meta_toml",
     "release_has_genome",

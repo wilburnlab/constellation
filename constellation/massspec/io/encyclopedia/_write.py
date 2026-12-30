@@ -121,6 +121,19 @@ def write_encyclopedia(
         raise FileExistsError(f"refusing to overwrite existing {p}")
 
     library, n_decoy_peptides, decoy_precursors = _without_decoys(library)
+    deleted = library.peptide_deletions
+    if deleted.num_rows:
+        # The container has no place for it: read back, a deletion is a
+        # plain peptide, and its family keys (``library.families``) are a
+        # plain peptide's (Codex's review of §2, M6).
+        n_deleted = pc.count_distinct(deleted.column("peptide_id")).as_py()
+        warnings.warn(
+            f"{n_deleted} single-residue deletion peptide(s) written to {p.name} without their provenance "
+            f"(PEPTIDE_DELETION_TABLE): read back they are plain peptides, with a plain peptide's family "
+            f"keys; keep the Parquet library for anything that needs them",
+            UserWarning,
+            stacklevel=2,
+        )
     if n_decoy_peptides:
         warnings.warn(
             f"{n_decoy_peptides} decoy peptide(s) ({len(decoy_precursors)} precursors) left out "
@@ -397,37 +410,74 @@ UNMAPPED_ACCESSION_PREFIX = "UNMAPPED_"
 
 
 def _write_peptidetoprotein(con: Any, library: Library) -> None:
-    accession_for = dict(
-        zip(
-            library.proteins.column("protein_id").to_pylist(),
-            library.proteins.column("accession").to_pylist(),
-            strict=True,
-        )
+    peptides = library.peptides.select(["peptide_id", "sequence"])
+    mapped = (
+        library.protein_peptide.select(["protein_id", "peptide_id"])
+        .join(library.proteins.select(["protein_id", "accession"]), keys="protein_id", join_type="inner")
+        .join(peptides, keys="peptide_id", join_type="inner")
+        .select(["peptide_id", "sequence", "accession"])
     )
-    seq_for = dict(
-        zip(
-            library.peptides.column("peptide_id").to_pylist(),
-            library.peptides.column("sequence").to_pylist(),
-            strict=True,
-        )
+    unmapped = peptides.filter(
+        pc.invert(pc.is_in(peptides.column("peptide_id"), value_set=mapped.column("peptide_id").combine_chunks()))
     )
-    mapped_peptide_ids = set(library.protein_peptide.column("peptide_id").to_pylist())
-    rows = {
-        (seq_for[k], False, accession_for[p])
-        for p, k in zip(
-            library.protein_peptide.column("protein_id").to_pylist(),
-            library.protein_peptide.column("peptide_id").to_pylist(),
-            strict=True,
-        )
-    }
-    rows |= {
-        (seq, False, f"{UNMAPPED_ACCESSION_PREFIX}{seq}")
-        for pid, seq in seq_for.items()
-        if pid not in mapped_peptide_ids
-    }
+    unmapped = unmapped.append_column(
+        "accession", pc.binary_join_element_wise(UNMAPPED_ACCESSION_PREFIX, unmapped.column("sequence"), "")
+    )
+    # Every form's accessions as the file will hold them (an unmapped form's
+    # its UNMAPPED_ one).
+    columns = pa.schema([("peptide_id", pa.int64()), ("sequence", pa.string()), ("accession", pa.string())])
+    forms = pa.concat_tables([mapped.cast(columns), unmapped.select(columns.names).cast(columns)])
+    _warn_divergent_forms(forms)
+    rows = forms.select(["sequence", "accession"]).group_by(["sequence", "accession"]).aggregate([])
     _sql.insert_many(
-        con, "peptidetoprotein", ("PeptideSeq", "isDecoy", "ProteinAccession"), sorted(rows)
+        con,
+        "peptidetoprotein",
+        ("PeptideSeq", "isDecoy", "ProteinAccession"),
+        sorted(zip(rows.column("sequence").to_pylist(), [False] * rows.num_rows,
+                   rows.column("accession").to_pylist(), strict=True)),  # fmt: skip
     )
+
+
+def _warn_divergent_forms(forms: pa.Table) -> None:
+    """Warn where forms of one sequence have different accessions: the
+    table maps a sequence, not a form, so each is read back on the union of
+    them (an acetylated protein N-terminus's deletion beside an internal
+    span of that sequence; Codex's second review of §2, M12). Every form
+    is compared, an unmapped one by its own ``UNMAPPED_`` accession (until
+    2026-12-25 only mapped forms were, so a mapped form and an unmapped one
+    of one sequence went by without a word), and only sequences held by
+    more than one form, compared in Arrow (the Python sets of every
+    peptide's accessions had tripled the writer's memory; third review,
+    M18)."""
+    per_sequence = forms.group_by("sequence").aggregate([("peptide_id", "count_distinct")])
+    repeated = per_sequence.filter(pc.greater(per_sequence.column("peptide_id_count_distinct"), 1))
+    if not repeated.num_rows:
+        return
+    shared = forms.join(repeated.select(["sequence"]), keys="sequence", join_type="left semi")
+    # Each form's accessions as a set (a protein row twice under one
+    # accession is one accession), then: the forms of a sequence agree iff
+    # every accession any of them has, all of them have. Compared as sets,
+    # not as joined strings: until the Claude review of §2's third fix
+    # round a "\x1f"-joined list let an accession holding "\x1f" pass for
+    # two, and a list kept a repeated accession (boundaries F4, execution
+    # F4).
+    distinct = shared.select(["sequence", "peptide_id", "accession"]).group_by(
+        ["sequence", "peptide_id", "accession"], use_threads=False
+    ).aggregate([])
+    held_by = distinct.group_by(["sequence", "accession"], use_threads=False).aggregate([("peptide_id", "count")])
+    held_by = held_by.join(
+        repeated.select(["sequence", "peptide_id_count_distinct"]), keys="sequence", join_type="inner"
+    )
+    partial = pc.less(held_by.column("peptide_id_count"), held_by.column("peptide_id_count_distinct"))
+    divergent = held_by.filter(partial).column("sequence").unique()
+    if len(divergent):
+        warnings.warn(
+            f"{len(divergent)} sequence(s) have forms from different proteins (e.g. {min(divergent.to_pylist())}); "
+            "the file maps proteins by sequence, so read back each form maps to every protein of its sequence: "
+            "keep the Parquet library for protein inference",
+            UserWarning,
+            stacklevel=4,
+        )
 
 
 # ──────────────────────────────────────────────────────────────────────

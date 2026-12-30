@@ -1,0 +1,235 @@
+{
+ "19": {
+  "cluster_id": 19,
+  "layers": [
+   {
+    "directed": true,
+    "edges": [],
+    "family": "relation",
+    "layer": "contained",
+    "total": 0,
+    "truncated": false
+   },
+   {
+    "directed": false,
+    "edges": [],
+    "family": "relation",
+    "layer": "equivalent",
+    "total": 0,
+    "truncated": false
+   },
+   {
+    "directed": false,
+    "edges": [],
+    "family": "relation",
+    "layer": "protein_homology",
+    "total": 0,
+    "truncated": false
+   },
+   {
+    "class": 20,
+    "directed": false,
+    "family": "equivalence",
+    "layer": "same_gene",
+    "members": [
+     {
+      "attrs": {
+       "gene": "Gene3",
+       "gene_id": "9007199254740999"
+      },
+      "cluster_id": 18,
+      "direction": "member",
+      "weight": 1.0
+     },
+     {
+      "attrs": {
+       "gene": "Gene3",
+       "gene_id": "9007199254740999"
+      },
+      "cluster_id": 19,
+      "direction": "member",
+      "weight": 1.0
+     },
+     {
+      "attrs": {
+       "gene": "Gene3",
+       "gene_id": "9007199254740999"
+      },
+      "cluster_id": 21,
+      "direction": "member",
+      "weight": 1.0
+     },
+     {
+      "attrs": {
+       "gene": "Gene3",
+       "gene_id": "9007199254740999"
+      },
+      "cluster_id": 22,
+      "direction": "member",
+      "weight": 1.0
+     },
+     {
+      "attrs": {
+       "gene": "Gene3",
+       "gene_id": "9007199254740999"
+      },
+      "cluster_id": 23,
+      "direction": "member",
+      "weight": 1.0
+     }
+    ],
+    "total": 6,
+    "truncated": false
+   },
+   {
+    "class": null,
+    "directed": false,
+    "family": "equivalence",
+    "layer": "same_protein",
+    "members": [],
+    "total": 0,
+    "truncated": false
+   },
+   {
+    "directed": true,
+    "edges": [],
+    "family": "relation",
+    "layer": "shared_reads",
+    "total": 0,
+    "truncated": false
+   }
+  ],
+  "population": "fixture",
+  "revision": "20261207T000000Z-fixture"
+ },
+ "21": {
+  "cluster_id": 21,
+  "layers": [
+   {
+    "directed": true,
+    "edges": [
+     {
+      "attrs": {
+       "delta_3p": 0,
+       "delta_5p": 0,
+       "mergeable": false,
+       "n_edits": 0,
+       "same_split_origin": false,
+       "truncation": "5p"
+      },
+      "cluster_id": 20,
+      "direction": "in",
+      "weight": 1.0
+     },
+     {
+      "attrs": {
+       "delta_3p": 0,
+       "delta_5p": 0,
+       "mergeable": false,
+       "n_edits": 0,
+       "same_split_origin": false,
+       "truncation": "3p"
+      },
+      "cluster_id": 22,
+      "direction": "out",
+      "weight": 1.0
+     }
+    ],
+    "family": "relation",
+    "layer": "contained",
+    "total": 2,
+    "truncated": false
+   },
+   {
+    "directed": false,
+    "edges": [],
+    "family": "relation",
+    "layer": "equivalent",
+    "total": 0,
+    "truncated": false
+   },
+   {
+    "directed": false,
+    "edges": [],
+    "family": "relation",
+    "layer": "protein_homology",
+    "total": 0,
+    "truncated": false
+   },
+   {
+    "class": 20,
+    "directed": false,
+    "family": "equivalence",
+    "layer": "same_gene",
+    "members": [
+     {
+      "attrs": {
+       "gene": "Gene3",
+       "gene_id": "9007199254740999"
+      },
+      "cluster_id": 18,
+      "direction": "member",
+      "weight": 1.0
+     },
+     {
+      "attrs": {
+       "gene": "Gene3",
+       "gene_id": "9007199254740999"
+      },
+      "cluster_id": 19,
+      "direction": "member",
+      "weight": 1.0
+     },
+     {
+      "attrs": {
+       "gene": "Gene3",
+       "gene_id": "9007199254740999"
+      },
+      "cluster_id": 21,
+      "direction": "member",
+      "weight": 1.0
+     },
+     {
+      "attrs": {
+       "gene": "Gene3",
+       "gene_id": "9007199254740999"
+      },
+      "cluster_id": 22,
+      "direction": "member",
+      "weight": 1.0
+     },
+     {
+      "attrs": {
+       "gene": "Gene3",
+       "gene_id": "9007199254740999"
+      },
+      "cluster_id": 23,
+      "direction": "member",
+      "weight": 1.0
+     }
+    ],
+    "total": 6,
+    "truncated": false
+   },
+   {
+    "class": null,
+    "directed": false,
+    "family": "equivalence",
+    "layer": "same_protein",
+    "members": [],
+    "total": 0,
+    "truncated": false
+   },
+   {
+    "directed": true,
+    "edges": [],
+    "family": "relation",
+    "layer": "shared_reads",
+    "total": 0,
+    "truncated": false
+   }
+  ],
+  "population": "fixture",
+  "revision": "20261207T000000Z-fixture"
+ }
+}

@@ -354,7 +354,19 @@ def _describe(src: TxSource) -> tuple[TxRun, list[str]]:
         names = {int(k): v for k, v in a_info["samples"].items()}
     demux = src.demux_dir or (Path(info["demux_dir"]) if info.get("demux_dir") else None)
     if src.demux_dir is not None or not names:
-        names = _sample_names(demux) or names
+        # The atlas's samples are authoritative (docs/plans/explore-v2.md
+        # §3.2): a demultiplexing directory fills only the names it lacks,
+        # and a name it gives otherwise is a warning, not a replacement.
+        found = _sample_names(demux)
+        clash = sorted(i for i in found if i in names and found[i] != names[i])
+        if clash:
+            warnings.append(
+                f"{src.label}: the demultiplexing at {demux} names sample(s) "
+                f"{', '.join(f'{i} {found[i]!r}' for i in clash[:3])}"
+                f"{' and more' if len(clash) > 3 else ''} otherwise than the atlas "
+                f"does; the atlas's names are used"
+            )
+        names = {**found, **names}
         if demux is not None and not names:
             warnings.append(
                 f"{src.label}: no samples at {demux / 'samples'}; sample ids are shown "

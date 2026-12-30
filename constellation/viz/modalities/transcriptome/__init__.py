@@ -30,13 +30,25 @@ from constellation.viz.modalities.transcriptome.session import (
     inspect_source,
     session_from_saved,
 )
+from constellation.viz.modalities.transcriptome.views import prepare_view, present_view
 
 #: Every name this modality imports from a domain module, as
 #: ``(module, name)``; see ``tests/test_viz_import_boundary.py``.
 DOMAIN_IMPORTS = (
     ("constellation.sequencing.transcriptome.atlas.read", "AtlasError"),
+    ("constellation.sequencing.transcriptome.atlas.read", "align_group"),
     ("constellation.sequencing.transcriptome.atlas.read", "atlas_cluster"),
+    ("constellation.sequencing.transcriptome.annotate.export", "read_feature_columns"),
+    ("constellation.sequencing.transcriptome.annotate.export", "read_feature_descriptors"),
+    ("constellation.sequencing.transcriptome.annotate.export", "read_features"),
+    ("constellation.sequencing.transcriptome.annotate.export", "read_layer"),
+    ("constellation.sequencing.transcriptome.annotate.export", "read_layer_descriptors"),
+    ("constellation.sequencing.transcriptome.annotate.layers", "relation_layers"),
+    ("constellation.sequencing.transcriptome.atlas.read", "atlas_index_descriptors"),
     ("constellation.sequencing.transcriptome.atlas.read", "atlas_info"),
+    ("constellation.sequencing.transcriptome.atlas.read", "atlas_population"),
+    ("constellation.sequencing.transcriptome.atlas.read", "atlas_sample_bundle"),
+    ("constellation.sequencing.transcriptome.atlas.read", "atlas_samples"),
     ("constellation.sequencing.transcriptome.atlas.read", "atlas_run_mismatch"),
     ("constellation.sequencing.transcriptome.atlas.read", "atlas_support_tables"),
     ("constellation.sequencing.transcriptome.atlas.read", "find_in_atlas"),
@@ -77,5 +89,7 @@ MODALITY = register_modality(
         session_from_saved=session_from_saved,
         save_request=TranscriptomeSaveRequest,
         routers=_routers,
+        prepare_view=prepare_view,
+        present_view=present_view,
     )
 )

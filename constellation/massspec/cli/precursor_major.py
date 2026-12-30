@@ -39,4 +39,8 @@ def _cmd_massspec_precursor_major(args: argparse.Namespace) -> int:
     info = describe(args.bundle) or {}
     print(f"{root}: {info.get('rows', 0):,} points, levels "
           f"{', '.join(f'MS{lv}' for lv in info.get('levels', []))}")  # fmt: skip
+    extra = info.get("point_columns") or {}
+    if extra:
+        print("  instrument point columns: "
+              + ", ".join(f"{name} {size / 1e6:.1f} MB" for name, size in extra.items()))  # fmt: skip
     return 0

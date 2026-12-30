@@ -98,12 +98,12 @@ def _with_library_decoys(targets: pa.Table) -> pa.Table:
     """A library's targets with a decoy each, from the search space's decoy
     engine: same composition, so the same precursor m/z and charge."""
     from constellation.core.sequence.proforma import format_proforma, parse_proforma
-    from constellation.massspec.library.decoys import DecoySet, il_key, peptide_decoys
+    from constellation.massspec.library.decoys import DecoySet, peptide_decoys
     from constellation.massspec.library.ids import canonical_peptide_key, content_id
 
     rows = targets.to_pylist()
     forms = [parse_proforma(r["modified_sequence"]) for r in rows]
-    taken = {il_key(f.sequence) for f in forms}
+    taken = {f.sequence for f in forms}
     out = peptide_decoys(forms, DecoySet(), taken=taken, key=lambda f: canonical_peptide_key(format_proforma(f)))
     decoys = []
     for i, form in zip(out.target, out.decoy, strict=True):

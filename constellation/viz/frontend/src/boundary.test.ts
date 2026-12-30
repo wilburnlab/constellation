@@ -78,6 +78,25 @@ describe('frontend layering', () => {
     expect(violations(sourceFiles())).toEqual([]);
   });
 
+  it('the table widget reaches nothing but itself and engine/', () => {
+    // widgets/table is the list behind Explore and, later, other browsers'
+    // tables; it stays usable by any of them only while it depends on
+    // nothing beyond the transport and drawing primitives.
+    const table = join('widgets', 'table');
+    const problems: string[] = [];
+    const files = sourceFiles().filter((f) => f.path.startsWith(table + sep));
+    expect(files.length).toBeGreaterThan(0);
+    for (const file of files) {
+      for (const spec of relativeImports(file.text)) {
+        const target = relative(SRC, resolve(SRC, dirname(file.path), spec));
+        if (target === table || target.startsWith(table + sep)) continue;
+        if (target.split(sep)[0] === 'engine') continue;
+        problems.push(`${file.path}: imports ${spec}`);
+      }
+    }
+    expect(problems).toEqual([]);
+  });
+
   it('has something to check in every layer it guards', () => {
     const layers = new Set(sourceFiles().map((f) => f.path.split(sep)[0]));
     for (const layer of [...GENERIC_LAYERS, 'modalities', 'dashboard']) {

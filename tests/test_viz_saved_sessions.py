@@ -461,3 +461,61 @@ def test_viz_genome_refuses_a_saved_session_it_cannot_open(
     assert "schema_version=99" in capsys.readouterr().err
     assert run("missing") == 2
     assert "no saved session" in capsys.readouterr().err
+
+
+def test_a_transcriptome_source_keeps_its_demux_dir(tmp_path: Path, monkeypatch) -> None:
+    """A modality's own source fields survive a save, a GET, a layout PATCH
+    and the session rebuilt from the file (docs/plans/explore-v2.md §1: a
+    transcriptome source's ``demux_dir`` was dropped on write)."""
+    from constellation.viz.modalities.transcriptome.session import session_from_saved
+    from constellation.viz.sessions import read_saved
+
+    app = _make_app(tmp_path, monkeypatch)
+    client = TestClient(app)
+    source = {"path": "/runs/em", "kind": "em_run", "label": "em", "demux_dir": "/runs/demux"}
+    r = client.post(
+        "/api/saved-sessions",
+        json={"modality": "transcriptome", "label": "tx", "sources": [source]},
+    )
+    assert r.status_code == 201, r.text
+    slug = r.json()["slug"]
+    assert client.get(f"/api/saved-sessions/{slug}").json()["sources"] == [source]
+    r = client.patch(f"/api/saved-sessions/{slug}/layout", json={"track_layout": []})
+    assert r.status_code == 200, r.text
+    saved = read_saved(slug)
+    assert saved.sources == [source]
+
+    seen = {}
+
+    def fake_open(**kwargs):
+        seen.update(kwargs)
+        return None
+
+    from constellation.viz.modalities.transcriptome import session as tx_session
+
+    monkeypatch.setattr(tx_session.TranscriptomeSession, "open", staticmethod(fake_open))
+    session_from_saved(saved)
+    assert seen["sources"][0]["demux_dir"] == "/runs/demux"
+
+
+def test_a_source_s_odd_fields_are_dropped_not_written(tmp_path: Path) -> None:
+    saved = write_saved(
+        label="x",
+        modality="toy",
+        sources=[
+            {
+                "path": "/p",
+                "kind": "k",
+                "none": None,
+                "nested": {"a": 1},
+                "bad key": "v",
+                "flag": True,
+                "n": 3,
+            }
+        ],
+        root=tmp_path,
+    )
+    from constellation.viz.sessions import read_saved
+
+    again = read_saved(saved.slug, root=tmp_path)
+    assert again.sources == [{"path": "/p", "kind": "k", "label": "p", "flag": True, "n": 3}]

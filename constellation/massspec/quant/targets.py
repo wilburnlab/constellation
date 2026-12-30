@@ -163,8 +163,17 @@ def targets_from_library(library: object) -> pa.Table:
     also the gating centre (``rt_center``) only when that scale is a run's
     own seconds (``observed``, or unstated). A model's time is no run's
     clock: until 2026-11-07 it was used as one, so a window around it
-    gated scans in the wrong place.
+    gated scans in the wrong place. A search space made by older code is
+    refused, as every reader of one refuses it (decision 124; warned about
+    from the Claude review of decisions 113–116, boundaries F3, when the
+    ladder read one silently). The targets record the space's provenance,
+    so that a later process refuses them too (``compile_queries``).
     """
+    from constellation.massspec.library.library import Library
+    from constellation.massspec.library.search_space import check_search_space_layout
+
+    if isinstance(library, Library):
+        check_search_space_layout(library)
     precursors: pa.Table = library.precursors  # type: ignore[attr-defined]
     peptides: pa.Table = library.peptides  # type: ignore[attr-defined]
     joined = _attach_modseq(precursors, peptides)
@@ -185,7 +194,26 @@ def targets_from_library(library: object) -> pa.Table:
             "rt_scale": pa.array([scale] * joined.num_rows, pa.string()),
         }
     )
-    return cast_to_schema(out, XIC_TARGET_TABLE)
+    return _stamped(cast_to_schema(out, XIC_TARGET_TABLE), library)
+
+
+def _stamped(targets: pa.Table, library: object) -> pa.Table:
+    """``targets`` with the provenance of ``library`` where it is a search
+    space, so that a later process refuses them without the space
+    (``compile_queries``, competition; decision 124)."""
+    from constellation.massspec.library.library import Library
+
+    if not isinstance(library, Library):
+        return targets
+    import json
+
+    from constellation.massspec.library.search_space import SEARCH_SPACE_PROVENANCE_KEY, search_space_provenance
+
+    record = search_space_provenance(library)
+    if record is None:
+        return targets
+    meta = {**(targets.schema.metadata or {}), SEARCH_SPACE_PROVENANCE_KEY: json.dumps(record, sort_keys=True).encode()}
+    return targets.replace_schema_metadata(meta)
 
 
 def _one_run(table: pa.Table, what: str, acquisition_id: int | None, *, raw_file: bool = False) -> pa.Table:
@@ -322,8 +350,16 @@ def targets_from_precursor_quant(quant: object, library: object, *, acquisition_
     RT). The quantities must be of one run, or ``acquisition_id`` says which:
     a table over several runs made one target per run under one id (until
     2026-11-10), and dropped the window and the decoy flags. Rows come in
-    the quantities' order.
+    the quantities' order. A stale search space is refused, and the
+    targets record the space's provenance, as :func:`targets_from_library`
+    does (decision 124; Codex's review of §2 at 21b0705, M4: these were
+    made from a stale space and carried nothing to refuse them by).
     """
+    from constellation.massspec.library.library import Library
+    from constellation.massspec.library.search_space import check_search_space_layout
+
+    if isinstance(library, Library):
+        check_search_space_layout(library)
     pq_tbl: pa.Table = quant.precursor_quant  # type: ignore[attr-defined]
     for name, kind in (("acquisition_id", pa.int64()), ("rt_start", pa.float64()), ("rt_end", pa.float64())):
         if name not in pq_tbl.column_names:
@@ -353,7 +389,7 @@ def targets_from_precursor_quant(quant: object, library: object, *, acquisition_
             **{c: joined.column(c) for c in ("is_decoy", "decoy_set") if c in joined.column_names},
         }
     )
-    return cast_to_schema(out, XIC_TARGET_TABLE)
+    return _stamped(cast_to_schema(out, XIC_TARGET_TABLE), library)
 
 
 def targets_from_table(table: pa.Table | str | Path) -> pa.Table:

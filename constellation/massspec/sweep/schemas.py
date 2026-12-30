@@ -33,7 +33,43 @@ from constellation.core.io.schemas import register_schema
 #: its intensity floor and where that came from, its centroider, and the
 #: ranges of a scan acquired over several (a cell between them is not
 #: acquired).
-SWEEP_SCHEMA_VERSION: int = 7
+#: 8 (2026-12-24): the scan ledger carries each scan's header description
+#: (analyzer, activation, collision energy, precursor m/z and charge, the
+#: instrument's monoisotopic m/z), from which a fragmentation mode is keyed
+#: (ladder-evidence plan §1.1).
+#: 9 (2026-12-24): the scan ledger carries whether each scan was
+#: data-dependent, and keeps a DIA run's header charge and monoisotopic m/z
+#: (whether they are an assignment is the scan's, not the run's; review of
+#: §1.1 by Codex).
+#: 10 (2026-12-24): shadow counts per cell (:data:`SWEEP_SHADOW_TABLE`;
+#: ladder-evidence §1.5), and a query's own MS1 bounds (``ms1_rt_lo`` /
+#: ``ms1_rt_hi``), so that its MS1 cells reach the scans bracketing its MS2;
+#: a channel's own tolerance (window channels).
+#: 11 (2026-12-24, Codex's second review of §1.5): a shadow row says how many
+#: of its cell's positions the scan acquired (``exposed``).
+#: 12 (2026-12-25, Codex's third review of §1.5): and how many of those were
+#: hit (``exposed_hits``, never more than ``exposed``); the scan ledger's
+#: acquired ranges are on the m/z axis the sweep corrected by (its digest
+#: in the table's metadata), and nested ranges are merged.
+#: 13 (2026-12-25, the Claude review of §1.3): a shadow position on the
+#: cell's ion's own isotopes, placed by its plan (M7, and below an MS1
+#: plan's 0 where it places negative isotopes, M2) or physical within the
+#: position's tolerance (S2), is neither a hit nor exposed: ``count``,
+#: ``hits``, ``exposed`` and ``exposed_hits`` change for a lone ion's cells
+#: above about 600 Th at 1+ (and lower at higher charges); no column
+#: changed. A ladder ``feature_version`` that counts shadows moves with it.
+#: 14 (2026-12-26, the second Claude review of §1.3): an ion's own isotopes
+#: are judged at their exact positions (their mass defects, not the cluster
+#: spacing: S-rich M+4 and above, F2), below its monoisotope only as far as
+#: its labels reach (0 unlabelled, minus its heavy atoms' excess labelled,
+#: whatever offsets the plan places: F1 / L-8), and above it only as far as
+#: its atoms reach, and none below 10⁻⁶ of its apex (PI: ``OWN_ISOTOPE_FLOOR``,
+#: recorded with the shadow settings); ``count``, ``hits``, ``exposed`` and ``exposed_hits``
+#: change for those cells, no column changed.
+#: (``ShadowSettings.own_losses``, 2026-12-27, is off by default and leaves
+#: every output as 14 wrote it; set, it is recorded with the shadow
+#: settings, so it needs no version of its own: decision 89.)
+SWEEP_SCHEMA_VERSION: int = 14
 
 
 def _meta(name: str) -> dict[bytes, bytes]:
@@ -60,6 +96,11 @@ SWEEP_QUERY_TABLE: pa.Schema = pa.schema(
         # Inclusive retention-time bounds (s); ±inf when unbounded.
         pa.field("rt_lo", pa.float64(), nullable=False),
         pa.field("rt_hi", pa.float64(), nullable=False),
+        # Its MS1 bounds where they differ (widened to the MS1 scans that
+        # bracket its MS2 scans, ``sweep.windows.with_ms1_brackets``); null:
+        # ``rt_lo`` / ``rt_hi``.
+        pa.field("ms1_rt_lo", pa.float64(), nullable=True),
+        pa.field("ms1_rt_hi", pa.float64(), nullable=True),
         # The one scan its fragments may be matched in, if any.
         pa.field("assigned_scan", pa.int32(), nullable=True),
         pa.field("precursor_id", pa.int64(), nullable=True),
@@ -82,6 +123,9 @@ SWEEP_CHANNEL_TABLE: pa.Schema = pa.schema(
         pa.field("channel", pa.int32(), nullable=False),
         pa.field("mz_theoretical", pa.float64(), nullable=False),
         pa.field("precursor_charge", pa.int8(), nullable=False),
+        # The precursor's isotope; a fragment's where the plan makes fragment
+        # isotope channels (``ChannelSettings.fragment_isotopes`` above 1;
+        # ladder-evidence §1.3), null otherwise. Likewise in every table here.
         pa.field("isotope", pa.int8(), nullable=True),
         pa.field("ion_type", pa.int8(), nullable=True),
         pa.field("position", pa.int32(), nullable=True),
@@ -93,6 +137,9 @@ SWEEP_CHANNEL_TABLE: pa.Schema = pa.schema(
         # the fragment's (ion type, position) within the query, so that one
         # fragment ion seen at two charges or with a loss counts once.
         pa.field("evidence_key", pa.int32(), nullable=False),
+        # The channel's own tolerance and its unit; null: the level's.
+        pa.field("tolerance", pa.float64(), nullable=True),
+        pa.field("tolerance_unit", pa.string(), nullable=True),
     ],
     metadata=_meta("SweepChannel"),
 )
@@ -136,6 +183,24 @@ SWEEP_SCAN_TABLE: pa.Schema = pa.schema(
             pa.list_(pa.struct([pa.field("lower", pa.float64()), pa.field("upper", pa.float64())])),
             nullable=True,
         ),
+        # The scan's header, as scan metadata records it (null where it does
+        # not): the mass analyzer, the primary activation and its collision
+        # energy; the precursor m/z stored (the instrument's monoisotopic
+        # m/z where it assigned one, else the isolation target) and charge;
+        # and the monoisotopic m/z alone, null where the instrument assigned
+        # none (always, for a .dia import). They are the header's: an
+        # Orbitrap DIA method records its default charge on every MS2 scan,
+        # and `dependent` says whether they are an assignment (true: a
+        # data-dependent scan; false: a scan the method fixed, such as a DIA
+        # window; null: nothing says). The isolation bounds above are the
+        # window isolated, with the instrument's isolation offset applied.
+        pa.field("analyzer", pa.string(), nullable=True),
+        pa.field("activation_type", pa.string(), nullable=True),
+        pa.field("collision_energy", pa.float32(), nullable=True),
+        pa.field("precursor_mz", pa.float64(), nullable=True),
+        pa.field("precursor_charge", pa.int8(), nullable=True),
+        pa.field("monoisotopic_mz_override", pa.float64(), nullable=True),
+        pa.field("dependent", pa.bool_(), nullable=True),
     ],
     metadata=_meta("SweepScan"),
 )
@@ -176,6 +241,33 @@ SWEEP_EVIDENCE_TABLE: pa.Schema = pa.schema(
         pa.field("intensity", pa.float64(), nullable=False),
     ],
     metadata=_meta("SweepEvidence"),
+)
+
+
+# One row per cell with a shadow hit (``sweep.shadows``; ladder-evidence
+# §1.5): how many of the cell's shadow positions hold a point (or, counted
+# as ``points``, how many points lie near the channel itself), the mean of
+# those positions' most intense points, and which positions they were (bit
+# j for the j-th shift), and how many of the cell's positions its scan
+# acquired (inside its range and not in a gap: what a chance model divides
+# by; ``count`` stays out of every position, the pilot's) and how many of
+# those were hit (``exposed_hits``: a chance rate is ``exposed_hits /
+# exposed``, none where ``exposed`` is 0). A cell the sweep gave shadows
+# with no row has none.
+SWEEP_SHADOW_TABLE: pa.Schema = pa.schema(
+    [
+        pa.field("query", pa.int32(), nullable=False),
+        pa.field("level", pa.int8(), nullable=False),
+        pa.field("scan", pa.int32(), nullable=False),
+        pa.field("channel", pa.int32(), nullable=False),
+        pa.field("count", pa.int16(), nullable=False),
+        # NaN when counted as points.
+        pa.field("intensity", pa.float64(), nullable=False),
+        pa.field("hits", pa.int64(), nullable=False),
+        pa.field("exposed", pa.int16(), nullable=False),
+        pa.field("exposed_hits", pa.int16(), nullable=False),
+    ],
+    metadata=_meta("SweepShadow"),
 )
 
 
@@ -295,6 +387,7 @@ register_schema("SweepChannel", SWEEP_CHANNEL_TABLE)
 register_schema("SweepScan", SWEEP_SCAN_TABLE)
 register_schema("SweepMatch", SWEEP_MATCH_TABLE)
 register_schema("SweepEvidence", SWEEP_EVIDENCE_TABLE)
+register_schema("SweepShadow", SWEEP_SHADOW_TABLE)
 register_schema("SweepClaim", SWEEP_CLAIM_TABLE)
 register_schema("SweepQuerySummary", SWEEP_QUERY_SUMMARY_TABLE)
 register_schema("SweepPointClaim", SWEEP_POINT_CLAIM_TABLE)
@@ -302,6 +395,7 @@ register_schema("SweepPointClaim", SWEEP_POINT_CLAIM_TABLE)
 __all__ = [
     "SWEEP_SCHEMA_VERSION",
     "SWEEP_CELL_TABLE",
+    "SWEEP_SHADOW_TABLE",
     "SWEEP_QUERY_TABLE",
     "SWEEP_CHANNEL_TABLE",
     "SWEEP_SCAN_TABLE",

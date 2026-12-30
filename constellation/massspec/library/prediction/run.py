@@ -96,6 +96,10 @@ class PredictionReport:
     #: peptide sent (None when the backend reports none).
     max_reported_mz_error_ppm: float | None = None
     caveats: list[str] = field(default_factory=list)
+    #: Predicted fragments left out because they sit on a bond a residue
+    #: loss leaves without a fragment (``[UNIMOD:765]-MPEPTIDEK``'s b1, the
+    #: methionine's; the sixth Claude review of §2, boundaries F1).
+    fragments_on_dead_bonds: int = 0
 
     @property
     def dropped(self) -> int:
@@ -118,6 +122,7 @@ class PredictionReport:
             "collision_energy": self.collision_energy,
             "rt_scale": self.rt_scale,
             "max_reported_mz_error_ppm": self.max_reported_mz_error_ppm,
+            "fragments_on_dead_bonds": self.fragments_on_dead_bonds,
             "caveats": list(self.caveats),
         }
 
@@ -135,6 +140,11 @@ class PredictionRefused(ValueError):
         ]
         super().__init__("precursors the predictors cannot take:\n  " + "\n  ".join(lines))
 
+
+#: The library metadata key recording the ``PREDICTION_LAYOUT`` its
+#: fragments were predicted at (since the tenth Claude review of §2; absent
+#: on a library predicted before).
+LAYOUT_KEY = "x.massspec.prediction.layout"
 
 def _check_predictors(predictors: Mapping[str, Predictor], collision_energy: CollisionEnergy | None) -> None:
     if not predictors:
@@ -172,6 +182,11 @@ def predict_onto(
     the reasons and examples) before any model runs, instead of dropping.
     """
     _check_predictors(predictors, collision_energy)
+    # A stale search space is refused (decision 124); until then only the
+    # predict-library CLI warned.
+    from constellation.massspec.library.search_space import check_search_space_layout
+
+    check_search_space_layout(library)
     if min_charge_probability is not None and "charge_state" not in predictors:
         raise ValueError("min_charge_probability needs a charge_state predictor")
     plan = build_requests(library, collision_energy)
@@ -221,6 +236,7 @@ def predict_onto(
     fragment_parts: list[pa.Table] = []
     n_fragments = 0
     worst_ppm: float | None = None
+    dropped: dict[str, int] = {}
     fragments_predictor = predictors.get("fragments")
     kept_request_of_row = np.searchsorted(kept_requests, plan.request[kept_rows])
     # Kept rows by request chunk, each chunk's in precursor id order: a
@@ -249,6 +265,7 @@ def predict_onto(
                     plan.precursor_id[kept_rows[rows]],
                     source_peptide,
                     ladders,
+                    dropped,
                 )
                 n_fragments += part.num_rows
                 predicted = _as_fragments(answer, predictor.name)
@@ -305,6 +322,7 @@ def predict_onto(
         ),
         rt_scale=rt_predictor.capabilities.rt_scale if rt_predictor is not None else None,
         max_reported_mz_error_ppm=worst_ppm,
+        fragments_on_dead_bonds=dropped.get("fragments_on_dead_bonds", 0),
         caveats=(
             ["isotope labels were removed before prediction: fragment m/z are the labelled peptide's, "
              "intensities and retention times its light form's (deuterium's retention shift is not modelled)"]
@@ -332,6 +350,13 @@ def _metadata(source: Mapping[str, Any], report: PredictionReport, predictors: M
         k: v for k, v in report.to_dict().items() if k not in ("predictors", "examples")
     }
     fragments = predictors.get("fragments")
+    if "fragments" in predictors:
+        # the layout its fragments were made at, which a reader of them
+        # names when they do not fit its ions (the tenth Claude review of
+        # §2, boundaries I2)
+        from constellation.massspec.library.prediction import PREDICTION_LAYOUT
+
+        extras[LAYOUT_KEY] = PREDICTION_LAYOUT
     for prop, key, value in (
         ("fragments", "x.massspec.prediction.collision_energy", report.collision_energy),
         (

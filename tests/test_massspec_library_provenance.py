@@ -3,6 +3,7 @@ columns (2026-11-05)."""
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 
 import pyarrow as pa
@@ -128,7 +129,21 @@ def test_subset_keeps_spans_and_decoys_of_kept_targets() -> None:
 
 
 def test_parquet_dir_round_trip(tmp_path: Path) -> None:
+    # Since decision 126 (ladder-evidence §2, the Claude review of decision
+    # 125, L-3) a directory holding span tables is read only with its search
+    # space's record, as build_search_space writes it; without one it is
+    # refused, as a stale search space is
+    from constellation.massspec.library.search_space import (
+        SEARCH_SPACE_LAYOUT,
+        SEARCH_SPACE_METADATA_KEY,
+        StaleSearchSpaceError,
+    )
+
     lib = _library()
+    save_library(lib, tmp_path / "bare", format="parquet_dir")
+    with pytest.raises(StaleSearchSpaceError, match="no search-space record"):
+        load_library(tmp_path / "bare", format="parquet_dir")
+    lib = replace(lib, metadata_extras={SEARCH_SPACE_METADATA_KEY: {"layout": SEARCH_SPACE_LAYOUT}})
     save_library(lib, tmp_path / "lib", format="parquet_dir")
     back = load_library(tmp_path / "lib", format="parquet_dir")
     for name in ("peptide_spans", "span_peptide", "peptide_modifications", "peptides"):

@@ -1,0 +1,95 @@
+{
+  "format": "parquet_dir",
+  "tables": [
+    "proteins",
+    "peptides",
+    "precursors",
+    "fragments",
+    "protein_peptide",
+    "peptide_spans",
+    "span_peptide",
+    "peptide_deletions"
+  ],
+  "metadata": {
+    "x.constellation.id_scheme": "content-v1",
+    "x.constellation.search_space": {
+      "layout": 2,
+      "settings": {
+        "digestion": {
+          "protease": "Trypsin",
+          "missed_cleavages": 0,
+          "specificity": "specific",
+          "min_length": 6,
+          "max_length": 30,
+          "excise_initiator_met": true
+        },
+        "rules": [],
+        "max_variable": 2,
+        "labels": [],
+        "protein_termini": [],
+        "charges": [
+          2,
+          3,
+          4
+        ],
+        "min_mz": 0.0,
+        "max_mz": 2000.0,
+        "decoys": [
+          {
+            "method": "reverse-interior",
+            "index": 0,
+            "seed": 0
+          }
+        ],
+        "max_peptidoforms": 5000000,
+        "max_precursors": 5000000,
+        "deletions": {
+          "min_parent_length": 6
+        }
+      },
+      "inputs": [
+        {
+          "path": "deletion.fasta",
+          "sha256": "f6ff11eb8f9eee5dbcaa987c5838ccfeca2dd299e7f2cca5d470bd5651ea279a",
+          "n_records": 1
+        }
+      ],
+      "counts": {
+        "proteins": 1,
+        "decoy_proteins": 1,
+        "spans": 1,
+        "spans_noncanonical_skipped": 0,
+        "deletions": 8,
+        "deletion_parents_too_short": 0,
+        "deletion_sequences": 8,
+        "deletions_equal_to_target": 0,
+        "enumeration_groups": 1,
+        "deletion_enumeration_groups": 8,
+        "peptidoforms_planned": 9,
+        "peptidoforms_enumerated": 9,
+        "peptidoforms_out_of_mz_range": 0,
+        "decoy_named_targets": 0,
+        "peptidoforms": 1,
+        "precursors": 3,
+        "decoy_peptidoforms": 9,
+        "decoy_precursors": 27,
+        "decoy_sets": [
+          {
+            "set": 0,
+            "method": "reverse-interior",
+            "seed": 0,
+            "made": 9,
+            "fell_back": 0,
+            "dropped": 0
+          }
+        ],
+        "deletion_peptidoforms": 8,
+        "deletion_precursors": 24,
+        "decoy_deletion_peptidoforms": 8,
+        "spans_used": 1,
+        "decoy_spans": 1
+      },
+      "vocab_size": 1560
+    }
+  }
+}

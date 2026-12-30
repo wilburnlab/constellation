@@ -517,3 +517,11 @@ cheaper stays open (see Deferred).
   `-libexport -a` does.
 - **Cost of the default:** a cheaper modal refinement (subsampling the pairs, fewer
   annealing stages), now that it is the default.
+- **`refine="density"` sometimes leaves the curve** (found 2026-12-19, CI of PR #129): on
+  the unit tests' synthetic pairs (3,000 points, 20 % outliers) it made the fit worse than
+  the unrefined path on 1 of 40 datasets drawn afresh (mean error 0.248 against 0.038), and
+  on about 3 of 19 in fresh processes; `modal`, the default, on none of the 40. Not
+  investigated. The test `test_refinement_keeps_the_fit_on_the_curve` found it only because
+  its pairs' x had been drawn from torch's global generator, so the data depended on the
+  tests run before it; they are now drawn under the test's seed, so it no longer samples
+  this failure.

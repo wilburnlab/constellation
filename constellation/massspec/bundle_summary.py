@@ -22,7 +22,7 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 from constellation.massspec.bundle import read_bundle_manifest
-from constellation.massspec.mz_axis import MzAxis, load_mz_axis, scale_error_ppm
+from constellation.massspec.mz_axis import MzAxis, _is_number, load_mz_axis, scale_error_ppm
 from constellation.massspec.scans import open_acquisition
 
 #: The width of the m/z bins a curve is shown in, in Th. Its knots are finer.
@@ -57,7 +57,13 @@ def _binned_curve(axis: MzAxis, level: int, profile: MzAxis | None) -> dict[floa
     at = np.flatnonzero(axis.table.column("level").to_numpy() == level)
     mz = axis.table.column("mz").to_numpy()[at]
     shift = axis.table.column("shift_th").to_numpy()[at]
-    coherence = axis.table.column("coherence").to_numpy()[at]
+    # Coherence is the module's own measure, not part of what makes a curve
+    # (``MzAxis`` does not ask for it): a curve without it, or with one that
+    # is not a number, is described with none (the Claude review of §1.5,
+    # its sixth pass: a KeyError; its seventh: text gave a ValueError).
+    coherence = np.full(at.size, np.nan)
+    if "coherence" in axis.table.column_names and _is_number(axis.table.column("coherence").type):
+        coherence = np.asarray(axis.table.column("coherence").to_numpy(zero_copy_only=False), np.float64)[at]
     bias = np.full(mz.shape, np.nan)
     # A profile curve whose branch is undetermined at this level has no shift
     # to compare with (``summarize`` raised there; review A9).
@@ -72,15 +78,39 @@ def _binned_curve(axis: MzAxis, level: int, profile: MzAxis | None) -> dict[floa
         known = bias[members][np.isfinite(bias[members])]
         bins[float(low)] = {
             "shift_th": float(shift[members].mean()),
-            "coherence": float(np.median(coherence[members])),
+            "coherence": _median_or_none(coherence[members]),
             "bias_th": float(known.mean()) if known.size else None,
         }
     return bins
 
 
-def _curves(members: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _median_or_none(values: np.ndarray) -> float | None:
+    known = values[np.isfinite(values)]
+    return float(np.median(known)) if known.size else None
+
+
+def _load_curves(members: list[dict[str, Any]]) -> tuple[dict[str, MzAxis], dict[str, str]]:
+    """Each member's latest curve, and why each one that cannot be applied
+    was refused: a summary describes a bundle whatever its curve (the Claude
+    review of §1.5, its third pass: a stored curve that ``MzAxis`` now
+    refuses made the whole summary raise, hiding the reason)."""
+    loaded: dict[str, MzAxis] = {}
+    refused: dict[str, str] = {}
+    for m in members:
+        if not m["mz_axes"]:
+            continue
+        try:
+            axis = load_mz_axis(m["bundle"])
+        except (ValueError, OSError) as error:  # an unreadable file too (its sixth pass)
+            refused[m["name"]] = str(error)
+            continue
+        if axis is not None:
+            loaded[m["name"]] = axis
+    return loaded, refused
+
+
+def _curves(members: list[dict[str, Any]], loaded: dict[str, MzAxis]) -> list[dict[str, Any]]:
     """The run's curves level by level, the profile's first."""
-    loaded = {m["name"]: load_mz_axis(m["bundle"]) for m in members if m["mz_axes"]}
     profile = next(
         (loaded[m["name"]] for m in members if m["holds_profile"] and m["name"] in loaded), None
     )
@@ -117,6 +147,8 @@ def summarize_bundle(bundle_dir: Path | str) -> dict[str, Any]:
                                run's bundles beside this one, this one included
         mz_axis                [{level, lists: [{name, key, scale_error_ppm,
                                bins: {low m/z: {shift_th, coherence, bias_th}}}]}]
+        mz_axis_refused        {name: why}, each bundle whose stored curve
+                               cannot be applied (it is described, not used)
 
     Raises what ``read_bundle_manifest`` raises for a directory that is not a
     current bundle.
@@ -136,6 +168,7 @@ def summarize_bundle(bundle_dir: Path | str) -> dict[str, Any]:
         [this, *info.related],
         key=lambda m: (not m["holds_profile"], str(m["bundle"])),
     )
+    loaded, refused = _load_curves(members)
     return {
         "path": str(bundle),
         "name": info.peak_list,
@@ -162,7 +195,8 @@ def summarize_bundle(bundle_dir: Path | str) -> dict[str, Any]:
             }
             for m in members
         ],
-        "mz_axis": _curves(members),
+        "mz_axis": _curves(members, loaded),
+        "mz_axis_refused": refused,
     }
 
 
@@ -188,7 +222,8 @@ def _axis_lines(entry: Mapping[str, Any]) -> list[str]:
             if cell is None:
                 row += "  " + " " * (14 + (8 if has_bias else 0)) + " "
                 continue
-            row += f"  {cell['shift_th']:>+7.3f} {cell['coherence']:>6.2f}"
+            coherence = f"{cell['coherence']:>6.2f}" if cell["coherence"] is not None else " " * 6
+            row += f"  {cell['shift_th']:>+7.3f} {coherence}"
             if has_bias:
                 row += f" {cell['bias_th']:>+7.3f}" if cell["bias_th"] is not None else " " * 8
             row += " "
@@ -249,6 +284,8 @@ def format_bundle_summary(summary: Mapping[str, Any]) -> str:
     for entry in summary["mz_axis"]:
         lines += ["", f"m/z axis, MS{entry['level']} (Th; bias is a list's shift minus the profile's):"]
         lines += _axis_lines(entry)
+    for name, why in summary.get("mz_axis_refused", {}).items():
+        lines += ["", f"{name}: its stored m/z curve cannot be applied ({why})"]
     if missing:
         lines += ["", "To measure what is missing:"]
         lines += [f"  constellation massspec mz-axis {path}" for path in missing]

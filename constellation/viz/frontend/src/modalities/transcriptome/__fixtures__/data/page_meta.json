@@ -1,0 +1,28 @@
+{
+ "frame": 0,
+ "frame_kind": "de_novo",
+ "frame_length": 240,
+ "frame_sequence": "CCGATGTAGCACTCATGGGTTTGCAAAACTTGCTGGATTCGGTATTGATGCACTTCTCGATTGTGCATGCCCCATCTCGTTACCCGCATAGGTTCGACAAAGGCGTTTGTGCTACATGGATGCCGGTCCACTGGCTTCCCGTTATTCAGTACCTAGCGTAGGTCTCAGGCGCTTATGCAATTTACGCCTCCGCCACACCTAAGGTCGCGTGCTTCTCGCGGGTATCTAGACAATATGTCA",
+ "left_out": 0,
+ "members": {
+  "count": 9,
+  "population": "f9dd64dc1132173d310d999b149223e9",
+  "provenance": {
+   "frame": 0,
+   "kind": "page",
+   "page": "6ab9c72d2c28af8c68816cd0"
+  },
+  "selection": "61817e062672a62b730d76ce08b24b4d"
+ },
+ "n_aligned": 8,
+ "n_members": 9,
+ "n_source": 9,
+ "n_unaligned": 1,
+ "orf_end": 210,
+ "orf_start": 20,
+ "page": "6ab9c72d2c28af8c68816cd0",
+ "population": "f9dd64dc1132173d310d999b149223e9",
+ "revision": "20261214T000000Z-0000e4f1",
+ "sequence_source": "fasta",
+ "warnings": []
+}

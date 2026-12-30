@@ -16,14 +16,17 @@ same schedule the map used.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, NamedTuple, Protocol
 
 import numpy as np
 import pyarrow as pa
+import pyarrow.compute as pc
 
 from constellation.massspec.sweep.evidence import Decision, Evidence
+from constellation.massspec.sweep.shadows import Shadows
+from constellation.massspec.sweep.header import HeaderMatch, header_match
 from constellation.massspec.sweep.queries import Channels, QueryPlan
 from constellation.massspec.sweep.schedule import (
     WindowIndex,
@@ -43,17 +46,47 @@ from constellation.massspec.sweep.schemas import (
 if TYPE_CHECKING:
     from constellation.massspec.sweep.engine import SweepSettings
 
-__all__ = ["Cells", "Ledger", "Matches", "QueryBatch", "Reducer", "QuerySummaryReducer",
-           "FLOOR_NONE", "FLOOR_RECORDED", "FLOOR_MAP", "gaps_from_windows"]
+__all__ = ["Cells", "FragmentationMode", "Transmission", "Ledger", "Matches", "QueryBatch", "Reducer",
+           "QuerySummaryReducer", "FLOOR_NONE", "FLOOR_RECORDED", "FLOOR_MAP", "encode_strings",
+           "gaps_from_windows"]
 
 #: Where a scan's floor came from (``Ledger.floor_source``).
 FLOOR_NONE, FLOOR_RECORDED, FLOOR_MAP = 0, 1, 2
 
 
+class FragmentationMode(NamedTuple):
+    """How a scan's fragments were made and measured: the mass analyzer, the
+    primary activation and the collision energy rounded to a whole number
+    (half up). A ladder model is fitted per mode (ladder-evidence plan
+    §1.1); the prototype parsed it from the file name."""
+
+    analyzer: str
+    activation: str
+    energy: int
+
+
+def encode_strings(values: pa.Array | pa.ChunkedArray) -> tuple[np.ndarray, tuple[str, ...]]:
+    """A string column as int16 codes into its sorted distinct values (-1
+    for null), the way the ledger holds a scan's centroider, analyzer and
+    activation."""
+    vocabulary = tuple(sorted(v for v in pc.unique(values).to_pylist() if v is not None))
+    codes = pc.index_in(values, value_set=pa.array(vocabulary, pa.string())).fill_null(-1)
+    return np.asarray(codes.to_numpy(zero_copy_only=False), np.int16).reshape(len(values)), vocabulary
+
+
+def _decode(codes: np.ndarray, vocabulary: tuple[str, ...]) -> pa.Array:
+    return pa.array([vocabulary[c] if c >= 0 else None for c in codes.tolist()], pa.string())
+
+
 def gaps_from_windows(windows: list) -> tuple[np.ndarray | None, np.ndarray, np.ndarray]:
     """``Ledger`` gaps (offsets, lower, upper) from each scan's list of
     ``(lower, upper)`` ranges (None, or a list of one, for a scan of one
-    range): None offsets when no scan has several."""
+    range): None offsets when no scan has several. A gap is what no range
+    covers between the lowest and the highest: the ranges are merged first
+    (by the highest upper bound so far), so a range inside another makes no
+    gap (Codex's third review of §1.5: [-2, 5], [-1, 1], [6, 8] made a gap
+    from 1 to 6 and a coverage of 0.5 where it was 0.9). The gaps are
+    disjoint and in order."""
     if not any(w is not None and len(w) > 1 for w in windows):
         return None, np.empty(0), np.empty(0)
     offsets = [0]
@@ -63,13 +96,19 @@ def gaps_from_windows(windows: list) -> tuple[np.ndarray | None, np.ndarray, np.
         if w is not None and len(w) > 1:
             ranges = sorted((float(r["lower"] if isinstance(r, dict) else r[0]),
                              float(r["upper"] if isinstance(r, dict) else r[1])) for r in w)  # fmt: skip
-            for (_, hi), (lo, _) in zip(ranges[:-1], ranges[1:]):
-                if lo > hi:
-                    lower.append(hi)
+            reach = ranges[0][1]
+            for lo, hi in ranges[1:]:
+                if lo > reach:
+                    lower.append(reach)
                     upper.append(lo)
+                reach = max(reach, hi)
         offsets.append(len(lower))
     return np.asarray(offsets, np.int64), np.asarray(lower, np.float64), np.asarray(upper, np.float64)
 
+#: The run a ledger's table is of (``Ledger.source``), in its schema metadata.
+RUN_KEY = b"x.massspec.sweep.run"
+#: The m/z curve a ledger's acquired ranges are on (``Ledger.mz_axis_digest``).
+AXIS_DIGEST_KEY = b"x.massspec.sweep.ledger_mz_axis_digest"
 
 @dataclass(frozen=True)
 class Ledger:
@@ -78,7 +117,13 @@ class Ledger:
     scan: np.ndarray  # int64
     level: np.ndarray  # int8
     rt: np.ndarray  # float64
-    lower: np.ndarray  # float64, NaN without bounds
+    #: The isolation bounds (NaN without): for a Thermo scan the window the
+    #: instrument isolated, ``target + offset ± width / 2``, with the scan
+    #: event's width and its isolation offset applied
+    #: (``readers.thermo._scans``); for a ``.dia`` import the file's bounds.
+    #: The 2026-12-24 survey of two real DIA runs (Orbitrap and Stellar)
+    #: found every offset 0 and every window centred on ``precursor_mz``.
+    lower: np.ndarray  # float64
     upper: np.ndarray
     n_points: np.ndarray  # int64
     #: Each scan's total ion current and ion injection time (ms), NaN where
@@ -119,6 +164,44 @@ class Ledger:
     gap_offsets: np.ndarray | None = None
     gap_lower: np.ndarray | None = None
     gap_upper: np.ndarray | None = None
+    #: The scan's description from its header (scan metadata's columns of
+    #: the same names; ladder-evidence plan §1.1). ``analyzer`` and
+    #: ``activation`` are codes into ``analyzers`` / ``activations`` (-1 not
+    #: recorded: MS1 has no activation, a ``.dia`` import neither);
+    #: ``collision_energy`` NaN where not recorded.
+    analyzer: np.ndarray | None = None
+    analyzers: tuple[str, ...] = ()
+    activation: np.ndarray | None = None
+    activations: tuple[str, ...] = ()
+    collision_energy: np.ndarray | None = None
+    #: ``precursor_mz`` is what the bundle stores: the instrument's
+    #: monoisotopic m/z where it assigned one, else the isolation target (a
+    #: ``.dia`` import's is always the target). ``monoisotopic_mz`` is the
+    #: assignment alone (scan metadata's ``monoisotopic_mz_override``), NaN
+    #: where the instrument made none, so anything judged against the
+    #: instrument's assignment is unknown there, not false.
+    #: ``precursor_charge`` is 0 where none is recorded. Both are the
+    #: header's as recorded; whether they are an assignment is
+    #: ``dependent``'s to say (:meth:`assignment`): an Orbitrap DIA method
+    #: records its default charge state on every MS2 scan.
+    precursor_mz: np.ndarray | None = None
+    precursor_charge: np.ndarray | None = None
+    monoisotopic_mz: np.ndarray | None = None
+    #: Whether the instrument chose the scan's precursor from data (1, a
+    #: data-dependent scan), the method fixed it (0: a DIA window, an MS1
+    #: scan) or nothing says (-1: an imported ``.dia``, a bundle with no
+    #: filter strings): scan by scan, from the scan event or filter string,
+    #: never from a test of the whole run.
+    dependent: np.ndarray | None = None
+    #: The run the scans are of (``engine.run_identity``: its scan metadata's
+    #: bytes and its peak parts), so that something made of one run (window
+    #: totals) is never joined to another's by scan number; None for a
+    #: table of points.
+    source: str | None = None
+    #: The m/z curve (``MzAxis.content_digest``) the acquired ranges
+    #: (``scan_lower`` / ``scan_upper`` and the gaps) are on, None for the
+    #: m/z the instrument stored (:meth:`on_axis`).
+    mz_axis_digest: str | None = None
     #: Built on first use: each level's WindowIndex (eligibility is
     #: decided on it at every call, so it is built once, not regrouped).
     _cache: dict = field(default_factory=dict, compare=False, repr=False)
@@ -140,8 +223,74 @@ class Ledger:
         if self.floor_source is None:
             source = np.where(np.isnan(self.floor), FLOOR_NONE, FLOOR_RECORDED).astype(np.int8)
             object.__setattr__(self, "floor_source", source)
-        if self.centroider is None:
-            object.__setattr__(self, "centroider", np.full(self.scan.size, -1, np.int16))
+        for name in ("centroider", "analyzer", "activation"):
+            if getattr(self, name) is None:
+                object.__setattr__(self, name, np.full(self.scan.size, -1, np.int16))
+        for name in ("collision_energy", "precursor_mz", "monoisotopic_mz"):
+            if getattr(self, name) is None:
+                object.__setattr__(self, name, np.full(self.scan.size, np.nan))
+        if self.precursor_charge is None:
+            object.__setattr__(self, "precursor_charge", np.zeros(self.scan.size, np.int8))
+        if self.dependent is None:
+            object.__setattr__(self, "dependent", np.full(self.scan.size, -1, np.int8))
+
+    def assignment(self) -> np.ndarray:
+        """Whether each scan's header names its precursor: 1 where the
+        scan was data-dependent and records a charge or a monoisotopic m/z
+        (the instrument's assignment), -1 where it records one and nothing
+        says whether the scan was data-dependent (unknown, not false), 0
+        otherwise (a scan the method fixed, whatever its header carries,
+        or one recording neither)."""
+        recorded = (self.precursor_charge > 0) | np.isfinite(self.monoisotopic_mz)
+        return np.where(recorded, np.where(self.dependent < 0, -1, (self.dependent > 0).astype(np.int8)), 0).astype(np.int8)
+
+    def assigned_charge(self) -> np.ndarray:
+        """The precursor charge where the header assigns one (:meth:`assignment`
+        1), else 0."""
+        return np.where(self.assignment() == 1, self.precursor_charge, 0).astype(np.int8)
+
+    def assigned_monoisotopic_mz(self) -> np.ndarray:
+        """The instrument's monoisotopic m/z where the header assigns one
+        (:meth:`assignment` 1), else NaN."""
+        return np.where(self.assignment() == 1, self.monoisotopic_mz, np.nan)
+
+    def fragmentation_modes(self) -> tuple[np.ndarray, tuple[FragmentationMode, ...]]:
+        """Each scan's :class:`FragmentationMode` as an int32 code into the
+        sorted modes returned with it: -1 for an MS1 scan and for one whose
+        analyzer, activation or collision energy is not recorded (a ``.dia``
+        import records none of them)."""
+        found = self._cache.get("modes")
+        if found is not None:
+            return found
+        known = (self.level >= 2) & (self.analyzer >= 0) & (self.activation >= 0) & np.isfinite(self.collision_energy)
+        energy = np.floor(np.where(known, self.collision_energy, 0.0) + 0.5).astype(np.int64)
+        modes = sorted({FragmentationMode(self.analyzers[a], self.activations[c], int(e))
+                        for a, c, e in zip(self.analyzer[known], self.activation[known], energy[known], strict=True)})  # fmt: skip
+        index = {m: i for i, m in enumerate(modes)}
+        codes = np.full(self.n, -1, np.int32)
+        rows = np.flatnonzero(known)
+        codes[rows] = [index[FragmentationMode(self.analyzers[self.analyzer[r]], self.activations[self.activation[r]],
+                                               int(energy[r]))] for r in rows]  # fmt: skip
+        found = (codes, tuple(modes))
+        self._cache["modes"] = found
+        return found
+
+    def one_analyzer(self, level: int, where: str) -> str | None:
+        """The one mass analyzer of the scans read at ``level``, None when
+        none records one. A run that measures a level with several analyzers
+        (an ion trap and an Orbitrap) is refused: a tolerance, and a ladder
+        model, belong to one analyzer, and keying them by analyzer waits on
+        the global-extraction plan's GE-3. So is a run where only some
+        scans say which analyzer they used."""
+        at = (self.level == level) & self.read
+        codes = np.unique(self.analyzer[at])
+        named = [self.analyzers[c] for c in codes if c >= 0]
+        if len(named) > 1:
+            raise ValueError(f"{where}: MS{level} was measured with several analyzers ({', '.join(named)}); "
+                             f"split the run by analyzer first.")  # fmt: skip
+        if named and codes[0] < 0:
+            raise ValueError(f"{where}: some MS{level} scans record their analyzer ({named[0]}) and some do not.")
+        return named[0] if named else None
 
     @property
     def range_known(self) -> np.ndarray:
@@ -241,7 +390,7 @@ class Ledger:
 
     def table(self) -> pa.Table:
         parent = np.where(self.parent >= 0, self.scan[np.maximum(self.parent, 0)], -1) if self.n else self.parent
-        return pa.table(
+        table = pa.table(
             {
                 "scan": pa.array(self.scan.astype(np.int32)),
                 "level": pa.array(self.level.astype(np.int8)),
@@ -259,13 +408,25 @@ class Ledger:
                 "iit_imputed": pa.array(self.iit_imputed.astype(bool)),
                 "intensity_floor": pa.array(self.floor, mask=np.isnan(self.floor)),
                 "floor_source": pa.array(self.floor_source.astype(np.int8)),
-                "centroider": pa.array(
-                    [self.centroiders[c] if c >= 0 else None for c in self.centroider.tolist()], pa.string()
-                ),
+                "centroider": _decode(self.centroider, self.centroiders),
                 "scan_windows": self._windows_column(),
+                "analyzer": _decode(self.analyzer, self.analyzers),
+                "activation_type": _decode(self.activation, self.activations),
+                "collision_energy": pa.array(self.collision_energy.astype(np.float32),
+                                             mask=np.isnan(self.collision_energy)),
+                "precursor_mz": pa.array(self.precursor_mz, mask=np.isnan(self.precursor_mz)),
+                "precursor_charge": pa.array(self.precursor_charge.astype(np.int8), mask=self.precursor_charge <= 0),
+                "monoisotopic_mz_override": pa.array(self.monoisotopic_mz, mask=np.isnan(self.monoisotopic_mz)),
+                "dependent": pa.array(self.dependent > 0, mask=self.dependent < 0),
             },
             schema=SWEEP_SCAN_TABLE,
         )
+        meta = dict(table.schema.metadata or {})
+        if self.source is not None:
+            meta[RUN_KEY] = self.source.encode()
+        if self.mz_axis_digest is not None:
+            meta[AXIS_DIGEST_KEY] = self.mz_axis_digest.encode()
+        return table.replace_schema_metadata(meta)
 
     def _windows_column(self) -> pa.Array:
         """Each scan's ranges when it has several (null otherwise), from its
@@ -284,19 +445,70 @@ class Ledger:
             out.append([{"lower": float(lo), "upper": float(hi)} for lo, hi in zip(edges[0::2], edges[1::2])])
         return pa.array(out, windows_type)
 
+    def on_axis(self, axis) -> Ledger:
+        """This ledger with its scans' acquired ranges (the scan range and
+        the gaps between ranges) taken through ``axis``'s correction at each
+        scan's level, so that a corrected point, a theoretical channel and
+        a shadow position are judged against the range on the axis they are
+        on (Codex's third review of §1.5: coverage, channels and shadows
+        were judged corrected against stored bounds, and a point's stored
+        m/z recovered from its corrected one by a fixed point that lost a
+        point on a bound by 1.9e-12 Th). A level whose curve is undetermined
+        keeps its stored ranges (a sweep refuses to correct it). The curve
+        must keep the order of m/z values (its shift rising by less than
+        half a Th per Th), so a corrected point lies inside a corrected range
+        exactly where its stored m/z lies inside the stored one, up to a
+        tie within one floating step of a bound (``MzAxis`` holds every curve
+        to that, ``mz_axis.STEEPEST_SHIFT``); and the point and the bound
+        go through the same arithmetic, so a point on a bound stays on it.
+        The ranges recorded are those of the ledger given, never corrected
+        twice."""
+        if self.mz_axis_digest is not None:
+            raise ValueError("this ledger's acquired ranges are already on an m/z axis")
+        levels = [int(lv) for lv in np.unique(self.level) if axis.is_determined(int(lv))]
+        # Every knot finite, in order, and the shift's slope bounded: ``MzAxis``
+        # refuses another curve where it is made (the Claude review of §1.5,
+        # its second pass, moved the order and slope rule there from here).
+        # In float64 whatever they were given in: a float32 bound kept its
+        # dtype, and corrected in it lay below the corrected point it was
+        # recorded at (an integer one lost its fraction, 464 for 464.997;
+        # Codex's fourth review of §1.5).
+        lower, upper = (np.array(v, np.float64) for v in (self.scan_lower, self.scan_upper))
+        gap_lower = None if self.gap_lower is None else np.array(self.gap_lower, np.float64)
+        gap_upper = None if self.gap_upper is None else np.array(self.gap_upper, np.float64)
+        gap_level = (np.repeat(self.level, np.diff(self.gap_offsets)) if self.gap_offsets is not None
+                     else np.empty(0, self.level.dtype))  # fmt: skip
+        for lv in levels:
+            at = self.level == lv
+            for values in (lower, upper):
+                known = at & ~np.isnan(values)
+                values[known] = axis.corrected(lv, values[known])
+            if self.gap_offsets is not None:
+                g = gap_level == lv
+                gap_lower[g] = axis.corrected(lv, gap_lower[g])
+                gap_upper[g] = axis.corrected(lv, gap_upper[g])
+        out = replace(self, scan_lower=lower, scan_upper=upper, gap_lower=gap_lower, gap_upper=gap_upper,
+                      mz_axis_digest=axis.content_digest(), _cache={})  # fmt: skip
+        return out
+
     def acquired(self, rows: np.ndarray, mz: np.ndarray) -> np.ndarray:
         """Whether each m/z lies inside its scan's (ledger ``rows``)
         acquired range, inclusive, and not between two of its ranges; a
         scan with no recorded range counts as having acquired everything
-        (:attr:`range_known` says which do)."""
+        (:attr:`range_known` says which do). An m/z that is not finite was
+        acquired nowhere (no comparison with it is true, so it passed for
+        acquired, and a channel of NaN m/z had 40 of 40 shadow positions
+        exposed and none hit: the Claude review of §1.5)."""
         lo, hi = self.scan_lower[rows], self.scan_upper[rows]
-        inside = ~((mz < lo) | (mz > hi))
+        inside = np.isfinite(mz) & ~((mz < lo) | (mz > hi))
         if self.gap_offsets is not None:
             inside &= ~self.in_gap(rows, mz)
         return inside
 
 
 _MATCH_FIELDS = ("query", "level", "scan", "channel", "point_index", "mz", "intensity", "n_points")
+#: A point feature's column in a table of matches (``sweep.features``).
+FEATURE_PREFIX = "feature_"
 
 
 @dataclass(frozen=True)
@@ -304,7 +516,9 @@ class Matches:
     """Matched cells, one row per (cell, point). ``channel`` is the channel's
     position among its query's channels of the level's kind; ``point_index``
     the point's position in its scan's stored order, -1 when a rule
-    aggregated several."""
+    aggregated several. ``features`` holds the point features the sweep
+    carries (``SweepSettings.point_features``), float64 per match, NaN
+    where the match's level carries none or a rule aggregated."""
 
     query: np.ndarray  # int64
     level: np.ndarray  # int8
@@ -314,6 +528,7 @@ class Matches:
     mz: np.ndarray  # float64
     intensity: np.ndarray  # float64
     n_points: np.ndarray  # int64
+    features: Mapping[str, np.ndarray] = field(default_factory=dict)
 
     @property
     def n(self) -> int:
@@ -326,15 +541,32 @@ class Matches:
 
     @classmethod
     def concat(cls, parts: list[Matches]) -> Matches:
+        """The parts one after another; a feature some part lacks is NaN
+        there (matches of a level that carries none)."""
         parts = [p for p in parts if p.n]
         if not parts:
             return cls.empty()
         if len(parts) == 1:
             return parts[0]
-        return cls(*(np.concatenate([getattr(p, f) for p in parts]) for f in _MATCH_FIELDS))
+        names = _feature_names(parts)
+        features = {name: np.concatenate([p.feature(name) for p in parts]) for name in names}
+        return cls(*(np.concatenate([getattr(p, f) for p in parts]) for f in _MATCH_FIELDS), features=features)
+
+    def feature(self, name: str) -> np.ndarray:
+        """A feature's values, NaN throughout when it is not held."""
+        return self.features[name] if name in self.features else np.full(self.n, np.nan)
+
+    def with_features(self, names: Sequence[str]) -> Matches:
+        """These matches holding exactly ``names``, in that order (NaN for
+        one not held): what a reducer gets whichever levels matched and
+        whether the sweep ran in memory or on disk (Codex's review B3)."""
+        if tuple(self.features) == tuple(names):
+            return self
+        return replace(self, features={name: self.feature(name) for name in names})
 
     def take(self, idx: np.ndarray) -> Matches:
-        return Matches(*(getattr(self, f)[idx] for f in _MATCH_FIELDS))
+        return Matches(*(getattr(self, f)[idx] for f in _MATCH_FIELDS),
+                       features={k: v[idx] for k, v in self.features.items()})  # fmt: skip
 
     def sorted(self, scan_order: np.ndarray) -> Matches:
         """Sorted by (query, level, scan order, channel, point); ``scan_order``
@@ -342,20 +574,31 @@ class Matches:
         by = order_by(self.query, self.level, scan_order, self.channel, self.point_index)
         return self.take(by)
 
-    def table(self) -> pa.Table:
-        return pa.table(
-            {
-                "query": pa.array(self.query.astype(np.int32)),
-                "level": pa.array(self.level.astype(np.int8)),
-                "scan": pa.array(self.scan.astype(np.int32)),
-                "channel": pa.array(self.channel.astype(np.int32)),
-                "point_index": pa.array(self.point_index.astype(np.int32), mask=self.point_index < 0),
-                "mz_observed": pa.array(self.mz),
-                "intensity": pa.array(self.intensity),
-                "n_points": pa.array(self.n_points.astype(np.int32)),
-            },
-            schema=SWEEP_MATCH_TABLE,
-        )
+    def table(self, features: Sequence[str] = ()) -> pa.Table:
+        """As ``SWEEP_MATCH_TABLE``, then a nullable float64 column
+        ``feature_<name>`` for each of ``features``, in that order, and
+        each other feature held (null where none): runs written with one
+        sweep's whole set of features have one schema whichever levels they
+        hold (until Codex's review A1 the features held came first, so a
+        run's columns were in the order its own matches gave them)."""
+        names = [*features, *(n for n in self.features if n not in features)]
+        schema = SWEEP_MATCH_TABLE
+        for name in names:
+            schema = schema.append(pa.field(FEATURE_PREFIX + name, pa.float64(), nullable=True))
+        columns = {
+            "query": pa.array(self.query.astype(np.int32)),
+            "level": pa.array(self.level.astype(np.int8)),
+            "scan": pa.array(self.scan.astype(np.int32)),
+            "channel": pa.array(self.channel.astype(np.int32)),
+            "point_index": pa.array(self.point_index.astype(np.int32), mask=self.point_index < 0),
+            "mz_observed": pa.array(self.mz),
+            "intensity": pa.array(self.intensity),
+            "n_points": pa.array(self.n_points.astype(np.int32)),
+        }
+        for name in names:
+            values = self.feature(name)
+            columns[FEATURE_PREFIX + name] = pa.array(values, pa.float64(), mask=np.isnan(values))
+        return pa.table(columns, schema=schema)
 
     @classmethod
     def from_table(cls, t: pa.Table) -> Matches:
@@ -374,7 +617,17 @@ class Matches:
             mz=col("mz_observed", np.float64),
             intensity=col("intensity", np.float64),
             n_points=col("n_points", np.int64),
+            features={name[len(FEATURE_PREFIX):]: col(name, np.float64, np.nan)
+                      for name in t.column_names if name.startswith(FEATURE_PREFIX)},  # fmt: skip
         )
+
+
+def _feature_names(parts: Sequence[Matches]) -> list[str]:
+    """The features any of ``parts`` holds, in first-seen order."""
+    names: list[str] = []
+    for p in parts:
+        names += [n for n in p.features if n not in names]
+    return names
 
 
 def _eligible_ranges(plan: QueryPlan, s: Ledger, level: int, queries: np.ndarray):
@@ -393,13 +646,19 @@ def _eligible_ranges(plan: QueryPlan, s: Ledger, level: int, queries: np.ndarray
     channels = plan.channels_for_level(level)
     if channels is None or queries.size == 0:
         return
-    queries = queries[channels.counts()[queries] > 0]
+    # The queries' own counts, not the plan's (a batch's cost is its own).
+    queries = queries[channels.offsets[queries + 1] > channels.offsets[queries]]
     index = s.window_index(level)
     fragments = level > 1
     assigned = plan.assigned_scan if fragments else None
-    scan_rows = s.scan_rows(plan.assigned_scan) if fragments and (plan.assigned_scan >= 0).any() else None
-    q, start, count = eligible_pairs(index, queries, plan.precursor_mz, plan.rt_lo, plan.rt_hi, assigned,
-                                     gate=fragments, scan_rows=scan_rows)  # fmt: skip
+    # Each query's assigned scan as a ledger row, looked up for the pairs
+    # that need it (the whole plan's were, for every batch, until Codex's
+    # third review of §1.5).
+    scan_rows = (lambda qs: s.scan_rows(plan.assigned_scan[qs])) if fragments else None
+    rt_lo, rt_hi = plan.rt_bounds(level)
+    q, start, count = eligible_pairs(index, queries, plan.isolation_points if fragments else None, rt_lo,
+                                     rt_hi, assigned, gate=fragments, isolation=plan.isolation,
+                                     scan_rows=scan_rows)  # fmt: skip
     if q.size:
         yield q, index.rows, start, count
 
@@ -432,19 +691,31 @@ def eligible_counts(plan: QueryPlan, s: Ledger, level: int, queries: np.ndarray)
 
 
 def _windows_per_query(plan: QueryPlan, s: Ledger, level: int, queries: np.ndarray) -> np.ndarray:
-    """How many of ``level``'s windows each query falls in (what building
-    its (window, query) pairs costs), counted from the windows' sorted
-    bounds alone."""
+    """How many (window, isotope) hits building each query's (window,
+    query) pairs costs (``isolation.windows_per_query``), counted from the
+    windows' sorted bounds alone."""
+    from constellation.massspec.sweep.isolation import windows_per_query
+
     index = s.window_index(level)
     if level == 1:
         return np.full(queries.size, index.n_windows, np.int64)
-    free = int(index.unbounded.sum())
-    lower = np.sort(index.lower[~index.unbounded])
-    upper = np.sort(index.upper[~index.unbounded])
-    pmz = plan.precursor_mz[queries]
-    finite = ~np.isnan(pmz)
-    inside = np.searchsorted(lower, pmz, side="right") - np.searchsorted(upper, pmz, side="left")
-    return np.where(finite, inside, lower.size).astype(np.int64) + free
+    return windows_per_query(np.where(index.unbounded, np.nan, index.lower),
+                             np.where(index.unbounded, np.nan, index.upper), plan.isolation_points,
+                             np.asarray(queries, np.int64), plan.isolation)  # fmt: skip
+
+
+@dataclass(frozen=True)
+class Transmission:
+    """:meth:`QueryBatch.transmission`: per eligible (query, ledger row)
+    pair, sorted as :meth:`QueryBatch.eligible` sorts them, each isotope's
+    transmission ``weight[offsets[i]:offsets[i + 1]]`` and the transmitted
+    share ``share[i]``."""
+
+    query: np.ndarray
+    row: np.ndarray
+    offsets: np.ndarray
+    weight: np.ndarray
+    share: np.ndarray
 
 
 @dataclass(frozen=True)
@@ -471,6 +742,9 @@ class QueryBatch:
     #: it a bucket is sized by matches alone and its dense views can be
     #: many times larger (5× in a test; review V6).
     sized_for_cells: bool = True
+    #: Shadow counts of these queries' cells, sorted by (query, level, scan,
+    #: channel); at the levels ``SweepSettings.shadows`` names.
+    shadows: Shadows = field(default_factory=Shadows.empty)
     #: Built on first use (not copied by ``replace``): facts about the
     #: matches a dense view asks again at every call.
     _cache: dict = field(default_factory=dict, init=False, compare=False, repr=False)
@@ -489,6 +763,7 @@ class QueryBatch:
             queries=kept,
             matches=m.take(np.flatnonzero(np.isin(m.query, kept))),
             evidence=None if e is None else e.take(np.flatnonzero(np.isin(e.query, kept))),
+            shadows=self.shadows.take(np.flatnonzero(np.isin(self.shadows.query, kept))),
             shared=None if self.shared is None else self.shared[keep],
             decision=Decision(*(getattr(self.decision, f)[keep] for f in
                                 ("applicable", "passed", "n_evidence_scans", "longest_run",
@@ -508,13 +783,14 @@ class QueryBatch:
         stands for the query's cells in that scan. Only eligible pairs are
         built, so the cost is theirs, not the batch's queries × scans."""
         s = self.scans
+        queries = self._subset(queries, "eligible")
         qs = self.queries if queries is None else queries
         q_parts, r_parts = [], []
         for q, r, start, count in _eligible_ranges(self.plan, s, level, qs):
             qq = np.repeat(q, count)
             rr = r[ragged_arange(start, count)]
             # The ranges are the map's test; held to it rather than trusted.
-            ok = pair_eligible(qq, s.rt[rr], s.scan[rr], self.plan.rt_lo, self.plan.rt_hi,
+            ok = pair_eligible(qq, s.rt[rr], s.scan[rr], *self.plan.rt_bounds(level),
                                self.plan.assigned_scan if level > 1 else None)  # fmt: skip
             q_parts.append(qq[ok])
             r_parts.append(rr[ok])
@@ -524,6 +800,71 @@ class QueryBatch:
         r = np.concatenate(r_parts)
         by = order_by(q, self.scan_order[r])
         return q[by], r[by]
+
+    def transmission(self, level: int, queries: np.ndarray | None = None) -> Transmission:
+        """What each eligible (query, scan) pair's window transmitted of the
+        query's precursor (ladder-evidence plan §1.2): the pairs of
+        :meth:`eligible`, each isotope's transmission T_k (ragged by pair,
+        aligned with the query's ``plan.isolation_envelope``) and the
+        transmitted share S = Σ_k p_k T_k. At MS1, which isolates nothing,
+        every T is 1."""
+        from constellation.massspec.sweep.isolation import transmission
+
+        q, r = self.eligible(level, self._subset(queries, "transmission"))
+        lower = self.scans.lower[r] if level > 1 else np.full(r.size, np.nan)
+        upper = self.scans.upper[r] if level > 1 else np.full(r.size, np.nan)
+        weight, offsets, share = transmission(self.plan.isolation_envelope, self.plan.isolation, q, lower, upper)
+        return Transmission(query=q, row=r, offsets=offsets, weight=weight, share=share)
+
+    def fragment_envelope(self, level: int = 2, queries: np.ndarray | None = None):
+        """Each fragment channel's isotope share given what each eligible
+        scan transmitted (ladder-evidence plan §1.3;
+        ``sweep.fragment_envelope``): the pairs of :meth:`transmission`, and
+        per pair each of the query's fragment channels, the joint share
+        J_F(i) = P_F(i) · Σ_k T_k P_C(k − i) of the channel's isotope i and
+        the pair's transmitted share S. NaN where not modelled (a query
+        without a modelled precursor envelope; a channel that is not a b or
+        y ion without a loss). Computed from the plan as it stands (no plan
+        column), so every layout and worker count gives the same values.
+        ``.to_dense(self.dense(level))`` lays it onto the dense view. It
+        builds an entry for every eligible cell, so a reducer calling it
+        declares ``zero_fills``, as for :meth:`dense`; ``queries`` is an
+        ascending subset of the batch's."""
+        from constellation.massspec.sweep.fragment_envelope import fragment_envelope_rows
+
+        return fragment_envelope_rows(self, level, queries)
+
+    def _subset(self, queries: np.ndarray | None, what: str) -> np.ndarray | None:
+        """``queries`` checked as a strictly ascending subset of the batch's
+        (None stays None: all of them). Until Codex's review of §1.3
+        :meth:`fragment_envelope` took any numbers, so a reducer could read
+        queries outside its batch, and -1 gave rows of query 0; until the
+        Claude review of §1.3 (L2) :meth:`eligible`, :meth:`header`,
+        :meth:`cells` and :meth:`shadows_of` did the same."""
+        if queries is None:
+            return None
+        qs = np.asarray(queries)
+        if qs.ndim != 1 or (qs.size and not np.issubdtype(qs.dtype, np.integer)):
+            raise ValueError(f"{what}(queries=...) takes a one-dimensional array of the batch's query numbers")
+        qs = qs.astype(np.int64)
+        if qs.size > 1 and not (np.diff(qs) > 0).all():
+            raise ValueError(f"{what}(queries=...) takes the batch's queries in strictly ascending order")
+        at = np.searchsorted(self.queries, qs)
+        if qs.size and ((at >= self.queries.size).any()
+                        or (self.queries[np.minimum(at, max(self.queries.size - 1, 0))] != qs).any()):  # fmt: skip
+            raise ValueError(f"{what}(queries=...) takes queries of the batch only")
+        return qs
+
+    def header(self, level: int = 2, queries: np.ndarray | None = None) -> HeaderMatch:
+        """Whether each eligible (query, scan) pair's scan header names the
+        query's precursor (ladder-evidence plan §1.2; ``sweep.header``): the
+        pairs of :meth:`eligible` at MS2, a reported flag that gates
+        nothing, unknown where the scan was not data-dependent or nothing
+        says. ``HeaderMatch.matches(tolerance_ppm)`` gives the flag."""
+        if level != 2:
+            raise ValueError(f"a scan's header names a query's precursor at MS2, not MS{level}")
+        q, r = self.eligible(level, self._subset(queries, "header"))
+        return header_match(self.scans, self.plan.precursor_mz, self.plan.precursor_charge, q, r)
 
     def eligible_counts(self, level: int) -> np.ndarray:
         """Per query of the batch, how many (scan, query) pairs ``level``
@@ -589,7 +930,7 @@ class QueryBatch:
 
     def _acquired_cells(self, level: int, q: np.ndarray, r: np.ndarray):
         channels = self.plan.channels_for_level(level)
-        n = channels.counts()[q]
+        n = channels.offsets[q + 1] - channels.offsets[q]
         channel = ragged_arange(np.zeros(q.size, np.int64), n)
         cq, cr = np.repeat(q, n), np.repeat(r, n)
         keep = self.scans.acquired(cr, channels.mz[channels.offsets[cq] + channel])
@@ -604,7 +945,60 @@ class QueryBatch:
         dense over the scans each query could have been matched in (a cell
         outside its scan's acquired m/z range is not one: it was never
         measured; :meth:`eligible_cells`). A rule
-        that gives several points a cell (``all``) gives several rows."""
+        that gives several points a cell (``all``) gives several rows, each
+        with what the cell has (its shadows among them)."""
+        cells = self._with_shadows(self._cells(level, fill=fill, queries=self._subset(queries, "cells")))
+        # A plan with fragment isotope channels names each fragment's isotope.
+        return replace(cells, fragment_isotopes=True) if self.plan.settings.fragment_isotopes > 1 else cells
+
+    def shadows_of(self, level: int, queries: np.ndarray | None = None) -> Shadows:
+        """The shadow rows at ``level`` (of ``queries``, an ascending subset)."""
+        queries = self._subset(queries, "shadows_of")
+        sh = self.shadows
+        keep = sh.level == level
+        if queries is not None:
+            keep &= np.isin(sh.query, queries)
+        return sh.take(np.flatnonzero(keep))
+
+    def _with_shadows(self, cells: Cells) -> Cells:
+        """``cells`` with their shadows (``sweep.shadows``), where the level has
+        them: each row its cell's chance count, mean hit intensity, hit mask
+        and the positions its scan acquired. A cell given shadows with no
+        row has none (0, NaN, 0, and its exposure); with ``cells="matched"``
+        an unmatched cell was given none (-1, NaN, 0, -1), nor was a cell
+        whose channel its scan did not acquire (a match there is kept as a
+        cell, but no shadow is judged around a channel never measured)."""
+        from constellation.massspec.sweep.shadows import exposure
+
+        shadowed = self.settings.shadows_for(cells.level)
+        if shadowed is None:
+            return cells
+        sh = self.shadows_of(cells.level)
+        at = _find_cells((sh.query, sh.scan, sh.channel), (cells.query, cells.scan, cells.channel))
+        found = at >= 0
+        src = np.maximum(at, 0)
+        defined = cells.matched if shadowed.cells == "matched" else np.ones(cells.n, bool)
+        defined = defined & self.scans.acquired(cells.row, cells.mz_theoretical)
+        count = np.where(found, sh.count[src] if sh.n else 0, np.where(defined, 0, -1)).astype(np.int64)
+        intensity = np.where(found, sh.intensity[src] if sh.n else np.nan, np.nan)
+        hits = np.where(found, sh.hits[src] if sh.n else 0, 0).astype(np.int64)
+        exposed = np.full(cells.n, -1, np.int64)
+        exposed_hits = np.where(defined & ~found, 0, -1).astype(np.int64)
+        if found.any():
+            exposed[found] = sh.exposed[src[found]]
+            exposed_hits[found] = sh.exposed_hits[src[found]]
+        rest = np.flatnonzero(defined & ~found)
+        if rest.size:
+            kind = "fragment_charge" if cells.level > 1 else "precursor_charge"
+            idx = cells.channel_index[rest]
+            charge = getattr(cells.channels, kind)[idx]
+            own = self.plan.own_positions_at(cells.level, idx, shadowed)
+            exposed[rest] = exposure(self.scans, cells.row[rest], cells.channels.mz[idx], charge, shadowed,
+                                     own=own)  # fmt: skip
+        return replace(cells, shadow_count=count, shadow_intensity=intensity, shadow_hits=hits,
+                       shadow_exposed=exposed, shadow_exposed_hits=exposed_hits)  # fmt: skip
+
+    def _cells(self, level: int, *, fill: bool = True, queries: np.ndarray | None = None) -> Cells:
         channels = self.plan.channels_for_level(level)
         if channels is None:
             raise ValueError(f"the plan has no channels at MS{level}")
@@ -617,13 +1011,20 @@ class QueryBatch:
         parts = dict(query=mq, row=mr, channel=mc, matched=np.ones(at.size, dtype=bool),
                      point_index=m.point_index[at], n_points=m.n_points[at], mz_observed=m.mz[at],
                      intensity=m.intensity[at])  # fmt: skip
+        # The level's point features ride with the rest, NaN for an empty cell.
+        for name in self.settings.features_for(level):
+            values = m.features.get(name)
+            parts[FEATURE_PREFIX + name] = values[at] if values is not None else np.full(at.size, np.nan)
         order = self.scan_order
         # Matches come sorted by (query, scan order, channel, point) and the
         # eligible cells by (query, scan order, channel): a cell key makes
         # both one sequence, and the unmatched cells are merged in by one
         # search (until 2026-11-09 both were re-sorted on four keys, twice).
         sub = self.queries if queries is None else queries
-        width = int(channels.counts().max()) + 1 if channels.n else 1
+        # The batch's own widest query (the plan's, until Codex's second
+        # review of §1.5, cost a pass over the whole plan per call).
+        own = channels.offsets[sub + 1] - channels.offsets[sub] if sub.size else np.zeros(1, np.int64)
+        width = int(own.max()) + 1 if channels.n and own.size else 1
         span = int(order.max()) + 1 if order.size else 1
         fits = float(sub.size + 1) * span * width < 2.0**62
 
@@ -656,16 +1057,16 @@ class QueryBatch:
                     "n_points": np.concatenate([parts["n_points"], np.zeros(empty.size, np.int64)]),
                     "mz_observed": np.concatenate([parts["mz_observed"], np.full(empty.size, np.nan)]),
                     "intensity": np.concatenate([parts["intensity"], np.zeros(empty.size)]),
+                    **_unmatched_features(parts, empty.size),
                 }  # fmt: skip
-                return Cells(level=int(level), channels=channels, scans=self.scans, query_ids=self.plan.query_ids,
-                             **{k: np.asarray(v)[src] for k, v in columns.items()})  # fmt: skip
+                return _cells(level, channels, self.scans, self.plan.query_ids,
+                              {k: np.asarray(v)[src] for k, v in columns.items()})  # fmt: skip
             return self._cells_by_sort(level, channels, parts, cq, cr, ci)
         if in_order:
-            return Cells(level=int(level), channels=channels, scans=self.scans, query_ids=self.plan.query_ids,
-                         **{k: np.asarray(v) for k, v in parts.items()})  # fmt: skip
+            return _cells(level, channels, self.scans, self.plan.query_ids, {k: np.asarray(v) for k, v in parts.items()})
         by = order_by(parts["query"], order[parts["row"]], parts["channel"], parts["point_index"])
-        return Cells(level=int(level), channels=channels, scans=self.scans, query_ids=self.plan.query_ids,
-                     **{k: np.asarray(v)[by] for k, v in parts.items()})  # fmt: skip
+        return _cells(level, channels, self.scans, self.plan.query_ids,
+                      {k: np.asarray(v)[by] for k, v in parts.items()})  # fmt: skip
 
     def _cells_by_sort(self, level, channels, parts, cq, cr, ci) -> Cells:
         """:meth:`cells` by sorting, for matches out of order or keys too
@@ -692,15 +1093,53 @@ class QueryBatch:
             "n_points": np.concatenate([parts["n_points"], np.zeros(take.size, np.int64)]),
             "mz_observed": np.concatenate([parts["mz_observed"], np.full(take.size, np.nan)]),
             "intensity": np.concatenate([parts["intensity"], np.zeros(take.size)]),
+            **_unmatched_features(parts, take.size),
         }  # fmt: skip
         by = order_by(parts["query"], order[parts["row"]], parts["channel"], parts["point_index"])
-        return Cells(level=int(level), channels=channels, scans=self.scans, query_ids=self.plan.query_ids,
-                     **{k: np.asarray(v)[by] for k, v in parts.items()})  # fmt: skip
+        return _cells(level, channels, self.scans, self.plan.query_ids,
+                      {k: np.asarray(v)[by] for k, v in parts.items()})  # fmt: skip
 
     def eligible_cells_of(self, level: int, queries: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """:meth:`eligible_cells` for ``queries``, an ascending subset."""
-        q, r = self.eligible(level, queries)
+        q, r = self.eligible(level, self._subset(queries, "eligible_cells_of"))
         return self._acquired_cells(level, q, r)
+
+
+def _unmatched_features(parts: Mapping[str, np.ndarray], n: int) -> dict[str, np.ndarray]:
+    """The feature columns of ``parts`` extended by ``n`` empty cells (NaN)."""
+    return {k: np.concatenate([v, np.full(n, np.nan)]) for k, v in parts.items() if k.startswith(FEATURE_PREFIX)}
+
+
+def _find_cells(have: tuple[np.ndarray, ...], want: tuple[np.ndarray, ...]) -> np.ndarray:
+    """For each key of ``want`` (columns of non-negative integers), its row
+    in ``have`` (unique keys), or -1."""
+    n = want[0].size
+    if have[0].size == 0 or n == 0:
+        return np.full(n, -1, np.int64)
+    width = [int(max(h.max(), w.max())) + 1 for h, w in zip(have, want)]
+    if float(np.prod([float(x) for x in width])) < 2.0**62:
+        def key(cols):
+            k = np.zeros(cols[0].size, np.int64)
+            for c, w in zip(cols, width):
+                k = k * w + c.astype(np.int64)
+            return k
+
+        hk, wk = key(have), key(want)
+    else:
+        _, inverse = np.unique(np.concatenate([np.c_[have], np.c_[want]]), axis=0, return_inverse=True)
+        inverse = inverse.ravel()
+        hk, wk = inverse[: have[0].size], inverse[have[0].size :]
+    order = np.argsort(hk, kind="stable")
+    at = np.searchsorted(hk[order], wk)
+    at_c = np.minimum(at, hk.size - 1)
+    return np.where((at < hk.size) & (hk[order][at_c] == wk), order[at_c], -1)
+
+
+def _cells(level: int, channels: Channels, scans: Ledger, query_ids, columns: Mapping[str, np.ndarray]) -> Cells:
+    """A :class:`Cells` from its columns, the feature columns gathered."""
+    features = {k[len(FEATURE_PREFIX):]: v for k, v in columns.items() if k.startswith(FEATURE_PREFIX)}
+    rest = {k: v for k, v in columns.items() if not k.startswith(FEATURE_PREFIX)}
+    return Cells(level=int(level), channels=channels, scans=scans, query_ids=query_ids, features=features, **rest)
 
 
 @dataclass(frozen=True)
@@ -726,6 +1165,33 @@ class Cells:
     #: Each query's number in the whole plan, for a batch of a plan taken
     #: from it (``QueryPlan.query_ids``); None: the numbers are the plan's.
     query_ids: np.ndarray | None = None
+    #: The level's point features (``SweepSettings.point_features``), float64
+    #: per row, NaN for an empty cell or an aggregated match.
+    features: Mapping[str, np.ndarray] = field(default_factory=dict)
+    #: The cell's shadows (``SweepSettings.shadows``, ``sweep.shadows``;
+    #: ladder-evidence §1.5), None at a level without them: the chance
+    #: count h (-1 for a cell not given shadows: unmatched, under
+    #: ``cells="matched"``), the mean intensity of the positions hit (NaN
+    #: with none, or counted as points), and which positions hit (bit j for
+    #: the j-th shift).
+    shadow_count: np.ndarray | None = None
+    shadow_intensity: np.ndarray | None = None
+    shadow_hits: np.ndarray | None = None
+    #: Whether the plan makes fragment isotope channels
+    #: (``ChannelSettings.fragment_isotopes`` above 1): then :meth:`table`
+    #: writes a fragment's isotope, and null otherwise, as before them.
+    fragment_isotopes: bool = False
+    #: How many of the cell's shadow positions its scan acquired (inside its
+    #: range and not in a gap; -1 for a cell not given shadows): what a
+    #: chance model divides ``shadow_count`` by, which is out of every
+    #: position, the pilot's (Codex's second review of §1.5).
+    shadow_exposed: np.ndarray | None = None
+    #: How many of those acquired positions were hit (-1 for a cell not
+    #: given shadows): a chance rate is ``shadow_exposed_hits /
+    #: shadow_exposed``, and there is none where ``shadow_exposed`` is 0
+    #: (Codex's third review of §1.5: ``shadow_count`` counts a position its
+    #: scan did not acquire when a point within its tolerance was).
+    shadow_exposed_hits: np.ndarray | None = None
 
     @property
     def n(self) -> int:
@@ -800,7 +1266,7 @@ class Cells:
                 "iit": pa.array(iit, mask=np.isnan(iit)),
                 "channel": pa.array(self.channel.astype(np.int32)),
                 "precursor_charge": pa.array(c.precursor_charge[g].astype(np.int8)),
-                "isotope": pa.array(c.isotope[g], mask=none if frag else None),
+                "isotope": pa.array(c.isotope[g], mask=none if frag and not self.fragment_isotopes else None),
                 "ion_type": pa.array(c.ion_type[g], mask=None if frag else none),
                 "position": pa.array(c.position[g], mask=None if frag else none),
                 "fragment_charge": pa.array(c.fragment_charge[g], mask=None if frag else none),
@@ -830,7 +1296,11 @@ class Reducer(Protocol):
     queries that passed the evidence gate. A reducer that builds a row for
     every eligible cell (zero-filling, or the dense view) says so with a
     true ``zero_fills`` attribute, so that a sweep sizes its buckets by
-    those rows rather than by matches alone, in memory and on disk.
+    those rows rather than by matches alone, in memory and on disk. A
+    reducer that joins its batch to something else of the run by scan
+    number (window totals) says so with a true ``joins_by_run``
+    (``engine.joins_by_run``): only then is the run's identity read and
+    given to the ledger (``Ledger.source``).
 
     A query's rows may depend only on that query (and the scans), never on
     which other queries share its batch: batches are cut by size, and a

@@ -62,6 +62,12 @@ LAYER_COLUMNS = pa.schema(
 )
 
 
+#: What a layer's edges mean (docs/plans/explore-v2.md §3.5): ``relation``,
+#: edges as stored; ``equivalence``, a class held as a star on its
+#: representative (``dst``), whose members are the class.
+FAMILIES = ("relation", "equivalence")
+
+
 @dataclass(frozen=True)
 class LayerDescriptor:
     name: str
@@ -71,10 +77,16 @@ class LayerDescriptor:
     weight: str
     source: str
     attrs: tuple[Descriptor, ...] = ()
+    family: str = "relation"
+
+    def __post_init__(self) -> None:
+        if self.family not in FAMILIES:
+            raise ValueError(f"layer {self.name}: family {self.family!r} is not one of {FAMILIES}")
 
     def to_dict(self) -> dict:
         return {
             "name": self.name,
+            "family": self.family,
             "directed": self.directed,
             "inferred": self.inferred,
             "description": self.description,
@@ -228,6 +240,7 @@ SAME_GENE = LayerDescriptor(
         Descriptor("gene_id", "int64", "id", "the gene", "the read vote"),
         Descriptor("gene", "string", "label", "its name", "the read vote"),
     ),
+    family="equivalence",
 )
 
 
@@ -471,6 +484,7 @@ SAME_PROTEIN = LayerDescriptor(
             "protein_content_id", "int64", "id", "the protein's content id", "the atlas index"
         ),
     ),
+    family="equivalence",
 )
 
 
@@ -637,6 +651,7 @@ def protein_homology_layer(atlas, cluster_ids, entry, *, reused: bool = False) -
 __all__ = [
     "CONTAINED",
     "EQUIVALENT",
+    "FAMILIES",
     "LAYER_COLUMNS",
     "Layer",
     "LayerDescriptor",

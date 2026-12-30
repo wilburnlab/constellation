@@ -185,6 +185,16 @@ def build_parser(subs: argparse._SubParsersAction) -> None:
         default=None,
         help="human-readable label for the session (default: the first run's name).",
     )
+    p_tx.add_argument(
+        "--memory-budget",
+        default="4G",
+        metavar="SIZE",
+        help=(
+            "what Explore may hold at once: loaded columns, quantities, sorted "
+            "rows, groups (e.g. 4G, 1500M; default 4G). A query needing more is "
+            "refused with what it would need."
+        ),
+    )
     _add_server_arguments(p_tx)
     p_tx.set_defaults(func=cmd_viz_transcriptome)
 
@@ -625,8 +635,16 @@ def cmd_viz_transcriptome(args: argparse.Namespace) -> int:
         TranscriptomeSession,
         session_from_saved,
     )
+    from constellation.viz.explore.budget import BUDGET, parse_size
     from constellation.viz.sessions import read_saved
 
+    try:
+        budget = getattr(args, "memory_budget", None)  # absent: keep the default
+        if budget is not None:
+            BUDGET.set_limit(parse_size(budget))
+    except ValueError as exc:
+        print(f"error: --memory-budget: {exc}", file=sys.stderr)
+        return 2
     runs = list(args.run or [])
     if args.saved_session is not None:
         if runs:

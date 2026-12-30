@@ -474,8 +474,10 @@ no stage key changes because of it. An ion the model covers and did not report w
 its floor, an abundance of 0. An ion it does not cover was never predicted. Query channels are
 built on that distinction (`massspec.library.fragment_abundance`, `docs/plans/sweep.md`).
 
-**Layout.** Both `predict-library` resume keys carry `PREDICTION_LAYOUT` (2), so a prediction made
+**Layout.** Both `predict-library` resume keys carry `PREDICTION_LAYOUT` (3), so a prediction made
 under the old refusal rule is not resumed. A keyless `_SUCCESS` is no longer reused unchecked.
+Layout 3 (2026-12-26, `docs/plans/ladder-evidence.md` decision 88) drops a predicted ion on a bond a
+residue loss leaves without a fragment, and counts it, where layout 2 aborted the prediction.
 
 **RT scale.** Every library states the clock of `rt_predicted` in `x.massspec.prediction.rt_scale`:
 - JChronologer: `chronologer_hi_seconds`.

@@ -42,6 +42,7 @@ of points, and a bundle without a current layout.
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import tempfile
@@ -51,7 +52,7 @@ from dataclasses import replace
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 from multiprocessing import get_context
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 import numpy as np
 import pyarrow as pa
@@ -61,7 +62,7 @@ import pyarrow.parquet as pq
 from constellation.core import stages
 from constellation.core.progress import emit_done, emit_progress, emit_start
 from constellation.massspec.precursor_major import PrecursorMajor, find_precursor_major
-from constellation.massspec.sweep.queries import QueryPlan
+from constellation.massspec.sweep.queries import QueryPlan, custom_registrations
 from constellation.massspec.sweep.reduce import Ledger, eligible_counts
 
 __all__ = ["LAYOUT_KEY", "sweep_precursor_major", "precursor_units"]
@@ -74,7 +75,7 @@ _CACHE: dict[str, Any] = {}
 _STATS: dict[str, int] = {}
 
 
-def _refuse(source, plan: QueryPlan, settings) -> PrecursorMajor:
+def _refuse(source, plan: QueryPlan, settings, read=None) -> PrecursorMajor:
     if isinstance(source, pa.Table):
         raise ValueError("a table of points has no precursor-major layout: give a bundle, or sweep scan-major")
     if settings.claims:
@@ -87,8 +88,21 @@ def _refuse(source, plan: QueryPlan, settings) -> PrecursorMajor:
             "the gate's MS1 isotope evidence ranks a whole MS1 scan's points, and a precursor-major sweep "
             "reads each unit's slice of them: sweep with layout='scan_major' for min_isotopes"
         )
+    from constellation.massspec.sweep.features import POINT_FEATURES
+
+    whole = [n for n in settings.features_for(1) if POINT_FEATURES[n].whole_scan]
+    if whole and 1 in plan.levels:
+        raise ValueError(
+            f"the point feature(s) {', '.join(whole)} rank a whole MS1 scan's points, and a precursor-major "
+            "sweep reads each unit's m/z slice of them: sweep with layout='scan_major' for them at MS1"
+        )
+    if settings.shadows_for(1) is not None and 1 in plan.levels:
+        raise ValueError(
+            "MS1 shadows lie up to 23 lattice steps from each channel, and a precursor-major sweep reads each "
+            "unit's MS1 points within its channels' tolerance: sweep with layout='scan_major' for them at MS1"
+        )
     bundle = Path(source)
-    layout = find_precursor_major(bundle)
+    layout = find_precursor_major(bundle, read=read)
     if layout is None:
         raise ValueError(
             f"{bundle} has no current precursor-major layout: write it with `constellation massspec "
@@ -97,12 +111,16 @@ def _refuse(source, plan: QueryPlan, settings) -> PrecursorMajor:
     return layout
 
 
-def _ledger(bundle: Path, layout: PrecursorMajor, window: tuple[int, int] | None) -> Ledger:
+def _ledger(bundle: Path, layout: PrecursorMajor, window: tuple[int, int] | None, *, source=None,
+            axis=None) -> Ledger:  # fmt: skip
     """The scan-major sweep's ledger: every scan, with the points of those
-    the sweep reads (all levels, in the range when there is one)."""
+    the sweep reads (all levels, in the range when there is one), of the run
+    ``source`` (as the sweep's parent read it; None where no reducer joins
+    by run, ``engine.joins_by_run``, and nothing is read for it), its
+    acquired ranges on ``axis``."""
     from constellation.massspec.sweep.engine import _scan_metadata
 
-    ledger = _scan_metadata(bundle, window)
+    ledger = _scan_metadata(bundle, window, source=source, axis=axis)
     counts = layout.scans()
     scan = counts.column("scan").to_numpy().astype(np.int64)
     n = counts.column("n_points").to_numpy().astype(np.int64)
@@ -165,25 +183,7 @@ def _units_and_groups(plan: QueryPlan, ledger: Ledger, unit_cells: int,
     pmz = plan.precursor_mz[order]
     finite = int(np.count_nonzero(~np.isnan(pmz)))
     weight = cells[order] + 1
-    frag = next((lv for lv in plan.levels if lv > 1), None)
-    segment = np.zeros(finite, np.int64)
-    points = np.zeros(finite, np.float64)
-    if frag is not None:
-        index = ledger.window_index(frag)
-        bounded = ~index.unbounded
-        lower, upper = index.lower[bounded], index.upper[bounded]
-        held = np.add.reduceat(ledger.n_points[index.rows], index.starts[:-1]) if index.rows.size else np.zeros(0)
-        held = held[bounded] if held.size == index.n_windows else np.zeros(bounded.sum())
-        bounds = np.unique(np.concatenate([lower, upper]))
-        segment = np.searchsorted(bounds, pmz[:finite], side="right")
-        # Points of the windows holding each query's precursor: those with
-        # lower <= pmz, less those with upper < pmz (prefix sums over each).
-        by_lower, by_upper = np.argsort(lower), np.argsort(upper)
-        cum_lower = np.r_[0.0, np.cumsum(held[by_lower])]
-        cum_upper = np.r_[0.0, np.cumsum(held[by_upper])]
-        p = pmz[:finite]
-        points = (cum_lower[np.searchsorted(lower[by_lower], p, side="right")]
-                  - cum_upper[np.searchsorted(upper[by_upper], p, side="left")])  # fmt: skip
+    segment, points = _segment_points(plan, ledger, order, finite)
     units: list[np.ndarray] = []
     groups: list[list[int]] = []
     # Segments, in m/z order: [starts[k], starts[k + 1]).
@@ -220,6 +220,49 @@ def _units_and_groups(plan: QueryPlan, ledger: Ledger, unit_cells: int,
     close(finite)
     cut(finite, n)
     return units, groups
+
+
+def _segment_points(plan: QueryPlan, ledger: Ledger, order: np.ndarray, finite: int) -> tuple[np.ndarray, np.ndarray]:
+    """For the first ``finite`` queries of ``order`` (by precursor m/z,
+    those with one): each one's window segment (between which two window
+    bounds its M0 lies) and the points of the windows its segment's queries
+    can be transmitted in, the same for every query of a segment."""
+    frag = next((lv for lv in plan.levels if lv > 1), None)
+    segment = np.zeros(finite, np.int64)
+    points = np.zeros(finite, np.float64)
+    if frag is not None:
+        index = ledger.window_index(frag)
+        bounded = ~index.unbounded
+        lower, upper = index.lower[bounded], index.upper[bounded]
+        held = np.add.reduceat(ledger.n_points[index.rows], index.starts[:-1]) if index.rows.size else np.zeros(0)
+        held = held[bounded] if held.size == index.n_windows else np.zeros(bounded.sum())
+        bounds = np.unique(np.concatenate([lower, upper]))
+        segment = np.searchsorted(bounds, plan.precursor_mz[order][:finite], side="right")
+        # Points of the windows that can transmit a segment's queries:
+        # those whose support reaches the lowest eligible isotope of any
+        # of them and starts at or below the highest (prefix sums over
+        # each), the envelopes' extent and not M0 alone (§1.2). Queries of
+        # one segment share their M0's windows but not their envelopes'
+        # (charges and isotopes differ), so the segment's extent is all of
+        # theirs: until Codex's review (2026-12-24) it was its first
+        # query's, which could leave out a window the others read.
+        s_lo, s_hi = plan.isolation.transmission.support(lower, upper)
+        pt_q, pt_mz, _ = plan.isolation_points
+        q_lo = plan.precursor_mz.copy()
+        q_hi = plan.precursor_mz.copy()
+        np.minimum.at(q_lo, pt_q, pt_mz)
+        np.maximum.at(q_hi, pt_q, pt_mz)
+        by_lower, by_upper = np.argsort(s_lo), np.argsort(s_hi)
+        cum_lower = np.r_[0.0, np.cumsum(held[by_lower])]
+        cum_upper = np.r_[0.0, np.cumsum(held[by_upper])]
+        top, bottom = q_hi[order][:finite], q_lo[order][:finite]
+        if finite:
+            first = np.flatnonzero(np.r_[True, segment[1:] != segment[:-1]])
+            top = np.repeat(np.maximum.reduceat(top, first), np.diff(np.r_[first, finite]))
+            bottom = np.repeat(np.minimum.reduceat(bottom, first), np.diff(np.r_[first, finite]))
+        points = (cum_lower[np.searchsorted(s_lo[by_lower], top, side="right")]
+                  - cum_upper[np.searchsorted(s_hi[by_upper], bottom, side="left")])  # fmt: skip
+    return segment, points
 
 
 def _cut_by_cells(order, weight, lo: int, hi: int, budget: int, units: list) -> None:
@@ -272,7 +315,8 @@ def _eligible_scans(plan: QueryPlan, ledger: Ledger, level: int, window, scans_o
         if scans_of_windows is None else scans_of_windows  # fmt: skip
     if not has.any():
         return np.empty(0, np.int64)
-    t0, t1 = float(plan.rt_lo[has].min()), float(plan.rt_hi[has].max())
+    rt_lo, rt_hi = plan.rt_bounds(level)
+    t0, t1 = float(rt_lo[has].min()), float(rt_hi[has].max())
     rt = ledger.rt[rows]
     rows = rows[(rt >= t0) & (rt <= t1)]
     scan = ledger.scan[rows]
@@ -281,21 +325,26 @@ def _eligible_scans(plan: QueryPlan, ledger: Ledger, level: int, window, scans_o
     return np.sort(scan)
 
 
-def _read_fragment_level(layout: PrecursorMajor, plan: QueryPlan, ledger: Ledger, level: int, window):
+def _read_fragment_level(layout: PrecursorMajor, plan: QueryPlan, ledger: Ledger, level: int, window,
+                         extra: Sequence[str] = ()):  # fmt: skip
     """The points of every scan of ``level`` (≥ 2) in a window holding one
-    of the unit's precursors: (scan, mz, intensity, stored position) per
-    point, each scan's points together and in stored order."""
+    of the unit's precursors: (scan, mz, intensity, stored position, the
+    instrument columns ``extra``) per point, each scan's points together
+    and in stored order."""
+    from constellation.massspec.sweep.isolation import transmitting_windows
+
     index = ledger.window_index(level)
-    has = plan.channels_for_level(level).counts() > 0
-    pmz = plan.precursor_mz[has]
-    finite = np.sort(pmz[~np.isnan(pmz)])
-    every = bool(np.isnan(pmz).any())
-    lo = np.searchsorted(finite, index.lower, side="left")
-    hi = np.searchsorted(finite, index.upper, side="right")
-    chosen = index.unbounded | (hi > lo) | every if pmz.size else np.zeros(index.n_windows, bool)
-    if not chosen.any():
+    has = np.flatnonzero(plan.channels_for_level(level).counts() > 0)
+    # The windows transmitting one of the unit's queries (the rule the
+    # sweep matches by, so both layouts give the same rows): an eligible
+    # isotope of its envelope, not M0 alone (§1.2). Found without the
+    # pairs, which for a group's queries on a DDA run's windows need not
+    # fit in memory (review by Codex, 2026-12-24).
+    windows = transmitting_windows(np.where(index.unbounded, np.nan, index.lower),
+                                   np.where(index.unbounded, np.nan, index.upper), plan.isolation_points, has,
+                                   plan.isolation)  # fmt: skip
+    if windows.size == 0:
         return None
-    windows = np.flatnonzero(chosen)
     rows = np.concatenate([index.rows[index.starts[w]:index.starts[w + 1]] for w in windows])
     scans = _eligible_scans(plan, ledger, level, window, rows)
     if scans.size == 0:
@@ -324,14 +373,14 @@ def _read_fragment_level(layout: PrecursorMajor, plan: QueryPlan, ledger: Ledger
             groups.append(g)
         if not groups:
             continue
-        t = f.read_row_groups(groups, columns=["scan", "mz", "intensity"])
+        t = f.read_row_groups(groups, columns=["scan", "mz", "intensity", *_present(f, extra)])
         _STATS["fragment_rows_decoded"] = _STATS.get("fragment_rows_decoded", 0) + t.num_rows
         t = t.filter(pc.is_in(t.column("scan"), value_set=wanted))
         if t.num_rows:
             parts.append(t)
     if not parts:
         return None
-    t = pa.concat_tables(parts)  # one unit's points: what it is matched against
+    t = pa.concat_tables(parts, promote_options="default")  # one unit's points: what it is matched against
     scan = t.column("scan").to_numpy().astype(np.int64)
     starts = np.flatnonzero(np.r_[True, scan[1:] != scan[:-1]])
     point = np.arange(scan.size, dtype=np.int64) - np.repeat(starts, np.diff(np.r_[starts, scan.size]))
@@ -339,7 +388,26 @@ def _read_fragment_level(layout: PrecursorMajor, plan: QueryPlan, ledger: Ledger
     # A fragment scan is read whole: its lowest point is its floor, where
     # the bundle records none (MS1 is read in m/z slices, so has none here).
     ledger.fill_floor(ledger.rows_of(scan[starts]), np.minimum.reduceat(intensity.astype(np.float64), starts))
-    return scan, t.column("mz").to_numpy(), intensity, point
+    return scan, t.column("mz").to_numpy(), intensity, point, _extra_columns(t, extra, None)
+
+
+def _present(f: pq.ParquetFile, extra: Sequence[str]) -> list[str]:
+    """The instrument columns of ``extra`` that a layout file holds."""
+    names = set(f.schema_arrow.names)
+    return [c for c in extra if c in names]
+
+
+def _extra_columns(t: pa.Table, extra: Sequence[str], by: np.ndarray | None) -> dict[str, np.ndarray]:
+    """``extra`` columns of ``t`` as float64 (NaN where null or absent), in
+    the order ``by`` when given."""
+    out = {}
+    for name in extra:
+        if name in t.column_names:
+            v = t.column(name).cast(pa.float64()).fill_null(np.nan).to_numpy()
+        else:
+            v = np.full(t.num_rows, np.nan)
+        out[name] = v if by is None else v[by]
+    return out
 
 
 def _ms1_intervals(plan: QueryPlan, settings, axis) -> np.ndarray:
@@ -351,7 +419,10 @@ def _ms1_intervals(plan: QueryPlan, settings, axis) -> np.ndarray:
     if mz.size == 0:
         return np.empty((0, 2))
     value, unit = settings.tolerance(1)
-    half = mz * value * 1e-6 if unit == "ppm" else np.full(mz.size, float(value))
+    if channels.tolerance is not None:
+        # A channel's own tolerance (window channels, §1.5).
+        value, unit = channels.tolerance, channels.tolerance_unit
+    half = mz * value * 1e-6 if unit == "ppm" else np.broadcast_to(np.asarray(value, np.float64), mz.shape)
     shift = 0.0
     if axis is not None:
         _, ys = axis.knots(1)
@@ -367,9 +438,11 @@ def _ms1_intervals(plan: QueryPlan, settings, axis) -> np.ndarray:
     return np.stack([lo[starts], reach[ends]], axis=1)
 
 
-def _read_ms1(layout: PrecursorMajor, plan: QueryPlan, ledger: Ledger, settings, axis, window):
+def _read_ms1(layout: PrecursorMajor, plan: QueryPlan, ledger: Ledger, settings, axis, window,
+             extra: Sequence[str] = ()):  # fmt: skip
     """The MS1 points the unit's isotope channels can reach, each scan's in
-    stored order: (scan, mz, intensity, stored position)."""
+    stored order: (scan, mz, intensity, stored position, the instrument
+    columns ``extra``)."""
     intervals = _ms1_intervals(plan, settings, axis)
     scans = _eligible_scans(plan, ledger, 1, window)
     if intervals.size == 0 or scans.size == 0:
@@ -386,7 +459,7 @@ def _read_ms1(layout: PrecursorMajor, plan: QueryPlan, ledger: Ledger, settings,
                 groups.append(g)
         if not groups:
             continue
-        t = f.read_row_groups(groups, columns=["mz", "intensity", "scan", "point"])
+        t = f.read_row_groups(groups, columns=["mz", "intensity", "scan", "point", *_present(f, extra)])
         mz = t.column("mz").to_numpy()
         k = np.searchsorted(starts, mz, side="right") - 1
         inside = (k >= 0) & (mz <= ends[np.maximum(k, 0)])
@@ -396,14 +469,16 @@ def _read_ms1(layout: PrecursorMajor, plan: QueryPlan, ledger: Ledger, settings,
             parts.append(t)
     if not parts:
         return None
-    t = pa.concat_tables(parts)
+    t = pa.concat_tables(parts, promote_options="default")
     scan = t.column("scan").to_numpy().astype(np.int64)
     point = t.column("point").to_numpy().astype(np.int64)
     by = np.lexsort((point, scan))
-    return scan[by], t.column("mz").to_numpy()[by], t.column("intensity").to_numpy()[by], point[by]
+    return (scan[by], t.column("mz").to_numpy()[by], t.column("intensity").to_numpy()[by], point[by],
+            _extra_columns(t, extra, by))  # fmt: skip
 
 
-def _blocks(rows, ledger: Ledger, axis, block_rows: int, rt_span: float | None = None):
+def _blocks(rows, ledger: Ledger, axis, block_rows: int, rt_span: float | None = None,
+            features: Mapping[int, Sequence[str]] | None = None):  # fmt: skip
     """Blocks of whole scans from a level's points (``_make_block``), of at
     most ``block_rows`` points and, with ``rt_span``, at most that many
     seconds: a unit holds one window over the whole gradient, and a block
@@ -414,9 +489,10 @@ def _blocks(rows, ledger: Ledger, axis, block_rows: int, rt_span: float | None =
 
     if rows is None:
         return
-    scan, mz, intensity, point = rows
+    scan, mz, intensity, point, extra = rows
     by = np.argsort(scan, kind="stable")  # each scan's points stay in stored order
     scan, mz, intensity, point = scan[by], mz[by], intensity[by], point[by]
+    extra = {name: v[by] for name, v in extra.items()}
     starts = np.flatnonzero(np.r_[True, scan[1:] != scan[:-1]])
     edges = np.r_[starts, scan.size]
     numbers = scan[starts]
@@ -440,7 +516,8 @@ def _blocks(rows, ledger: Ledger, axis, block_rows: int, rt_span: float | None =
         last = min(max(last, first + 1), numbers.size)
         a, b = int(edges[first]), int(edges[last])
         yield _make_block(ledger, at[first:last], numbers[first:last], edges[first:last + 1] - a,
-                          mz[a:b], intensity[a:b], point[a:b], axis)  # fmt: skip
+                          mz[a:b], intensity[a:b], point[a:b], axis, features=features,
+                          columns={name: v[a:b] for name, v in extra.items()})  # fmt: skip
         first = last
 
 
@@ -480,23 +557,30 @@ def _worker_state(bundle: str, window, settings, sweep_id: str, layout: Precurso
         # since then has another key in its marker.
         if not stages.is_done(layout.root, layout.key):
             raise ValueError(f"{b}: its precursor-major layout changed during the sweep")
-        ledger = _ledger(b, layout, window)
-        _CACHE.update(sweep=sweep_id, ledger=ledger, order=ledger.order(), axis=_load_axis(b, settings))
+        axis = _load_axis(b, settings)
+        ledger = _ledger(b, layout, window, source=settings._run, axis=axis)
+        _CACHE.update(sweep=sweep_id, ledger=ledger, order=ledger.order(), axis=axis)
     return _CACHE["ledger"], _CACHE["order"], _CACHE["axis"]
 
 
 def _read_blocks(layout: PrecursorMajor, plan: QueryPlan, ledger: Ledger, settings, axis, window,
                  levels=None) -> list:  # fmt: skip
     """The blocks of every point ``plan``'s queries can be matched against,
-    at each of its levels (or of ``levels``)."""
+    at each of its levels (or of ``levels``), with the point features the
+    settings ask at each."""
+    from constellation.massspec.sweep.engine import _by_level
+    from constellation.massspec.sweep.features import columns_for
+
     blocks = []
     for level in plan.levels if levels is None else levels:
         channels = plan.channels_for_level(level)
         if channels is None or channels.n == 0:
             continue
-        rows = (_read_ms1(layout, plan, ledger, settings, axis, window) if level == 1
-                else _read_fragment_level(layout, plan, ledger, level, window))  # fmt: skip
-        blocks.extend(_blocks(rows, ledger, axis, settings.block_rows, _block_span(plan)))
+        features = _by_level(settings, [level])
+        extra = columns_for(features.get(level, ()))
+        rows = (_read_ms1(layout, plan, ledger, settings, axis, window, extra) if level == 1
+                else _read_fragment_level(layout, plan, ledger, level, window, extra))  # fmt: skip
+        blocks.extend(_blocks(rows, ledger, axis, settings.block_rows, _block_span(plan), features))
     return blocks
 
 
@@ -557,7 +641,7 @@ def _unit_task(work: str, index: int, unit: QueryPlan, blocks: list, ledger: Led
                 _STATS["gate_first_matched"] = _STATS.get("gate_first_matched", 0) + int(passing.sum())
                 found = _MapOut.concat([_map_block(block, batch_plan, settings, evidence=False, only=passing)
                                         for block in blocks]) if passing.any() else _MapOut.concat([])  # fmt: skip
-                out = _MapOut(found.matches, ev.evidence, ev.claims)
+                out = _MapOut(found.matches, ev.evidence, ev.claims, shadows=found.shadows)
             else:
                 out = _MapOut.concat([_map_block(block, batch_plan, settings) for block in blocks])
             batch = _batch(batch_plan, queries, out, ledger, order, settings, None)
@@ -576,8 +660,44 @@ def _unit_task(work: str, index: int, unit: QueryPlan, blocks: list, ledger: Led
 
 
 def sweep_precursor_major(source, plan: QueryPlan, settings, reducers: Sequence, workers: int,
-                          work_dir, progress, window, *, spill_dir=None):  # fmt: skip
-    """The sweep, read precursor-major (module docstring)."""
+                          work_dir, progress, window, *, spill_dir=None, read=None):  # fmt: skip
+    """The sweep, read precursor-major (module docstring). ``read``: the
+    bundle's files as the parent read them for the run's identity, so the
+    layout's key is made from the same read (``precursor_major.read_bundle``)."""
+    # Held to its queries' chemistry here too, as ``sweep`` holds it: this
+    # function is exported, and took a plan whose fragment m/z ``replace``
+    # had moved (the fourth Claude review of §1.3, L-3).
+    plan._verify()
+    # Its experimental warning and mark, as ``sweep`` gives them, where no
+    # sweep around it has (the fifth Claude review of §1.3, L-1).
+    from constellation.massspec.sweep.queries import _EXPERIMENTAL_WARNED, begin_experimental
+
+    shadowed = any(lv in plan.levels and sh.exclude_own for lv, sh in (settings.shadows or {}).items())
+    experimental, warned = begin_experimental(plan, shadowed)
+    # The whole plan's paths reach every unit's batches (D63), as ``sweep``
+    # hands them on.
+    settings = replace(settings, _experimental=tuple(plan.experimental_paths(levels=plan.levels, shadows=shadowed)))
+    try:
+        result = _sweep_precursor_major(source, plan, settings, reducers, workers, work_dir, progress, window,
+                                        spill_dir=spill_dir, read=read)  # fmt: skip
+    finally:
+        if warned is not None:
+            _EXPERIMENTAL_WARNED.reset(warned)
+    if experimental:
+        from constellation.massspec.sweep.engine import _merge_experimental
+        from constellation.massspec.sweep.queries import EXPERIMENTAL_KEY
+
+        for name in result.schemas:
+            result.metadata[name] = {**result.metadata.get(name, {}), EXPERIMENTAL_KEY: json.dumps(experimental).encode()}
+            # The reducer's own paths kept beside the sweep's (Codex's third
+            # review of PR A, M4).
+            _merge_experimental(result, name)
+    return result
+
+
+def _sweep_precursor_major(source, plan: QueryPlan, settings, reducers: Sequence, workers: int,
+                           work_dir, progress, window, *, spill_dir=None, read=None):  # fmt: skip
+    """:func:`sweep_precursor_major` once its warning is given."""
     from constellation.massspec.bundle import read_bundle_manifest
     from constellation.massspec.sweep.engine import (
         SweepResult,
@@ -589,7 +709,7 @@ def sweep_precursor_major(source, plan: QueryPlan, settings, reducers: Sequence,
         own_dir,
     )
 
-    layout = _refuse(source, plan, settings)
+    layout = _refuse(source, plan, settings, read)
     bundle = Path(source)
     read_bundle_manifest(bundle)
     axis = _load_axis(bundle, settings)
@@ -597,7 +717,7 @@ def sweep_precursor_major(source, plan: QueryPlan, settings, reducers: Sequence,
     # what they read for this sweep only.
     settings = replace(settings, mz_axis=None if axis is None else axis.key)
     sweep_id = uuid.uuid4().hex
-    ledger = _ledger(bundle, layout, window)
+    ledger = _ledger(bundle, layout, window, source=settings._run, axis=axis)
     units, groups = _units_and_groups(plan, ledger, settings.unit_cells)
     tasks = _tasks(groups, workers)
     if work_dir is None:
@@ -613,7 +733,8 @@ def sweep_precursor_major(source, plan: QueryPlan, settings, reducers: Sequence,
         work, temporary = own_dir(work_dir), False
     try:
         pool = (
-            ProcessPoolExecutor(max_workers=workers, mp_context=get_context("spawn"), initializer=_init_worker)
+            ProcessPoolExecutor(max_workers=workers, mp_context=get_context("spawn"), initializer=_init_worker,
+                                initargs=(custom_registrations(),))  # fmt: skip
             if workers > 1
             else _Inline()
         )
