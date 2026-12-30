@@ -448,6 +448,8 @@ def _from_repo_root(test: str, cwd: Path, repo: Path) -> str:
     rel = os.path.relpath(os.path.normpath(os.path.join(cwd, path)), repo)
     if rel == ".." or rel.startswith(".." + os.sep):
         raise Usage(f"{test} is outside the repository")
+    if rel == ".":
+        raise Usage(f"{test} is the repository root; name test files or directories")
     return Path(rel).as_posix() + sep + rest
 
 

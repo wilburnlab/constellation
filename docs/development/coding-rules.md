@@ -236,7 +236,9 @@ still passed all 102 tests.*
 [`scripts/review/fails_before.py`](../../scripts/review/fails_before.py) classifies each new test as
 fails-before, missing-api, error-before, passes-before, skipped-before, not-run-before, fails-now or
 skipped-now, with the line where each fails-before test failed. It never runs in the caller's
-checkout, and `--strict` exits non-zero unless there is evidence. Its own hostile cases are in `tests/test_review_fails_before.py`. Mutation is by review.
+checkout, and `--strict` exits non-zero unless there is evidence. Its own hostile cases are in `tests/test_review_fails_before.py`, and
+[`scripts/review/mutate_fails_before.py`](../../scripts/review/mutate_fails_before.py) checks that each
+of its guards has a test only it fails. Mutation of other code is by review.
 
 ## R14. No unconditional claim without the command and counts behind it
 

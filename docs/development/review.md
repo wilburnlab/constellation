@@ -265,7 +265,7 @@ Claude reviewers' briefs need to improve.
 
 ## Where the evidence came from
 
-The ledger starts with 589 findings:
+The ledger starts with 592 findings:
 - 248 from Codex's reviews of the ladder-evidence stack before the Claude pass existed, analysed in
   [ladder-evidence-findings-2026-12-25.md](../reviews/ladder-evidence-findings-2026-12-25.md);
 - 64 from Codex's final reviews of the same branches, after the Claude rounds (runs `codex-136-final`
@@ -273,13 +273,13 @@ The ledger starts with 589 findings:
 - 241 from the earlier reviews in [`docs/reviews/`](../reviews/) and the review sections of the
   transcriptome-atlas and explore-v2 plans, classified on 2026-12-30;
 - 4 from 2026-12-29 and 30: the CI failures of D65, and the evidence a scratch cleanup nearly deleted;
-- 32 from the reviews of the change that introduced this process:
+- 35 from the reviews of the change that introduced this process:
   - 9 from a Claude review (`rr.*`);
   - 17 from a Codex review (`codex142.*`);
-  - 6 from the final check of the fixes to Codex's review (`fc142.*`).
+  - 9 from the two final checks of the fixes that followed (`fc142.*`, `fc142b.*`).
   
   Those reviews' fixes include the test suite for `fails_before.py`
-  (`tests/test_review_fails_before.py`).
+  (`tests/test_review_fails_before.py`) and its mutation check (`scripts/review/mutate_fails_before.py`).
 
 The first corpus gave R1–R14; the second added R15–R19, and showed defect classes (deletion,
 concurrency, lost evidence, frames, unmapped errors) that the ladder corpus had not shown.

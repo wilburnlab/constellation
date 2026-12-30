@@ -7,6 +7,7 @@ review of PR #142 reproduced against the first version of the script.
 
 from __future__ import annotations
 
+import importlib.util
 import os
 import signal
 import subprocess
@@ -266,10 +267,62 @@ def test_test_paths_are_relative_to_the_current_directory(repo: Path):
     _commit(repo)
     out, v = _run(repo, "test_b.py::test_b", cwd=repo / "tests")
     assert v == {"tests/test_b.py::test_b": "fails-before"}, out.stdout + out.stderr
-    out, _ = _run(repo, "tests/test_nope.py")
-    assert out.returncode == 2 and "does not exist in the change" in out.stderr
-    out, _ = _run(repo, "--strict", base="no-such-ref")
-    assert out.returncode == 2 and "is not a commit" in out.stderr
+
+
+@pytest.mark.parametrize(
+    "args, message",
+    [
+        (["tests/test_nope.py"], "does not exist in the change"),
+        (["../outside.py"], "is outside the repository"),
+        (["."], "is the repository root"),
+        (["--base", "no-such-ref"], "is not a commit"),
+        (["--base", "HEAD"], "no test file added or modified"),
+    ],
+    ids=["missing", "outside", "root", "bad-ref", "no-tests"],
+)
+def test_usage_errors_exit_2(repo: Path, args: list[str], message: str):
+    (repo / "README").write_text("x")
+    _commit(repo)
+    (repo / "tests" / "test_ok.py").write_text("def test_me():\n    pass\n")
+    _commit(repo)
+    out, _ = _run(repo, *args)  # a later --base overrides the default one
+    assert out.returncode == 2 and message in out.stderr, out.stdout + out.stderr
+    _no_leftovers(repo)
+
+
+def test_a_crash_never_reads_as_no_evidence(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+):
+    spec = importlib.util.spec_from_file_location("fails_before_under_test", SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    def crash(*args, **kwargs):
+        raise RuntimeError("unexpected")
+
+    (repo / "README").write_text("x")
+    _commit(repo)
+    monkeypatch.chdir(repo)
+    monkeypatch.setattr(module, "_changed_tests", crash)
+    assert module.main(["--base", "HEAD", "--head", "HEAD", "--strict"]) == 3
+    assert "failed unexpectedly" in capsys.readouterr().err
+
+
+def test_the_failing_line_is_the_innermost_in_the_test_file(repo: Path):
+    (repo / "app.py").write_text("new = False\n")
+    _commit(repo)
+    (repo / "app.py").write_text("new = True\n")
+    (repo / "tests" / "test_n.py").write_text(
+        "from app import new\n"
+        "def test_n():\n"
+        "    def inner():\n"
+        "        assert new\n"
+        "    inner()\n"
+    )
+    _commit(repo)
+    out, v = _run(repo)
+    assert v == {"tests/test_n.py::test_n": "fails-before"}, out.stdout
+    assert "AssertionError at tests/test_n.py:4" in out.stdout
 
 
 @pytest.mark.parametrize(
