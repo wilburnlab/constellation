@@ -11,6 +11,8 @@ composition layer that unifies all three is intentionally deferred.
     library       Library container + assign_ids builder
     ids           content-derived ids (opt-in): canonical ProForma keys
                   and ids any producer can recompute, with_content_ids
+    families      identity and localization family keys of a library's
+                  peptides (peptide_families), for per-spectrum margins
     io            LibraryReader / LibraryWriter Protocols + registry +
                   native ParquetDirReader/Writer. EncyclopeDIA
                   ``.dlib`` / ``.elib`` adapters live in
@@ -33,6 +35,8 @@ from constellation.massspec.library.io import (
 from constellation.massspec.library.library import Library, assign_ids, attach_predictions
 from constellation.massspec.library.schemas import (
     LIBRARY_FRAGMENT_TABLE,
+    PEPTIDE_DELETION_TABLE,
+    PEPTIDE_FAMILY_TABLE,
     PEPTIDE_MODIFICATION_TABLE,
     PEPTIDE_SPAN_TABLE,
     PEPTIDE_TABLE,
@@ -54,6 +58,8 @@ __all__ = [
     "PEPTIDE_SPAN_TABLE",
     "SPAN_PEPTIDE_EDGE",
     "PEPTIDE_MODIFICATION_TABLE",
+    "PEPTIDE_DELETION_TABLE",
+    "PEPTIDE_FAMILY_TABLE",
     "LibraryReader",
     "LibraryWriter",
     "LIBRARY_READERS",

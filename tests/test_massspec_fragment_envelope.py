@@ -740,9 +740,18 @@ def test_a_substitution_naming_atoms_its_residue_lacks_is_not_modelled():
     the complement (b1 H₃O, the lysine complement short of four carbons).
     So too where the prefix's other residues hide the deficit; heavy
     lysine on lysine is modelled."""
-    pfs = [_pf("G[Label:13C(6)15N(2)]K"), _pf("AAAG[Label:13C(6)]K"), _pf("GK[Label:13C(6)15N(2)]")]
-    c = fragment_compositions(pfs, [0, 0, 1, 1, 2, 2], [B, Y, B, Y, B, Y], [0, 0, 3, 0, 0, 0])
-    np.testing.assert_array_equal(c.reason, [COMPOSITION_UNKNOWN] * 4 + [MODELLED] * 2)
+    # Since the merge of the candidate space (§2) with §1.3 the two
+    # impossible ones are refused in core, before any unit is composed
+    # (``core.sequence.protein.refuse_impossible_composition``, §2's science
+    # F5: "six 13C on a glycine"), so they never reach the not-modelled path
+    # this test first held; one rule for both branches.
+    from constellation.core.sequence.protein import ImpossibleCompositionError
+
+    for bad in ("G[Label:13C(6)15N(2)]K", "AAAG[Label:13C(6)]K"):
+        with pytest.raises(ImpossibleCompositionError, match="takes more"):
+            fragment_compositions([_pf(bad)], [0, 0], [B, Y], [0, 0])
+    c = fragment_compositions([_pf("GK[Label:13C(6)15N(2)]")], [0, 0], [B, Y], [0, 0])
+    np.testing.assert_array_equal(c.reason, [MODELLED] * 2)
 
 
 def test_a_signed_formula_count_is_a_loss():
@@ -1149,8 +1158,13 @@ def test_a_label_on_atoms_inside_the_chain_its_residue_lacks_is_not_modelled(lab
 
     c = fragment_compositions([_pf(f"AAAG[Label:{label}]K"), _pf(f"AAAGK[Label:{label}]")], [0, 1], [B, B], [3, 3])
     assert not c.modelled[0] and c.reason[0] == COMPOSITION_UNKNOWN
-    _, shares = neutral_envelopes([_pf(f"AAAG[Label:{label}]K")], n_peaks=5)
-    assert np.isnan(shares[0]).all()
+    # The precursor's envelope is refused in core since the merge of §2 with
+    # §1.3 (a label naming more atoms than its site holds, §2's science F5),
+    # where §1.3 alone left it not modelled (NaN shares).
+    from constellation.core.sequence.protein import ImpossibleCompositionError
+
+    with pytest.raises(ImpossibleCompositionError, match="takes more"):
+        neutral_envelopes([_pf(f"AAAG[Label:{label}]K")], n_peaks=5)
 
 
 def test_a_plan_s_channels_moved_between_ions_are_refused():

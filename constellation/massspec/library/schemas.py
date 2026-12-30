@@ -36,8 +36,18 @@ file leaves empty (2026-11-05):
     PEPTIDE_MODIFICATION_TABLE each modification of a peptidoform and why it
                                is there (fixed, variable, label; the rule)
 
+and, when the search space was asked for single-residue deletions
+(2026-12-24, ``docs/plans/ladder-evidence.md`` §2):
+
+    PEPTIDE_DELETION_TABLE     which parent span and which deleted run make
+                               each deletion peptidoform
+
 ``PROTEIN_PEPTIDE_EDGE`` is then the projection of ``SPAN_PEPTIDE_EDGE``
-onto (protein, peptide). ``is_decoy`` on proteins and peptides, and a
+and of the deletion rows onto (protein, peptide).
+
+``PEPTIDE_FAMILY_TABLE`` is not stored in a library: it is what
+``massspec.library.families.peptide_families`` computes from one, the
+identity and localization family of every peptide. ``is_decoy`` on proteins and peptides, and a
 peptide's ``decoy_of`` / ``decoy_set``, are null where a source says
 nothing about decoys.
 
@@ -193,12 +203,20 @@ PEPTIDE_SPAN_TABLE: pa.Schema = pa.schema(
 
 # Which spans can make which peptidoform: the span's sequence is the
 # peptidoform's, and its context licenses the peptidoform's modifications.
+# ``n_loss`` / ``c_loss`` (nullable; the tenth Claude review of
+# ladder-evidence §2): the residue loss (UNIMOD accession) through which the
+# span makes the peptidoform, which is the molecule the span less that
+# terminal residue is, spelled as another route spells it (a span MPEPTIDEK
+# makes PEPTIDEK through UNIMOD:765); null where the span's sequence is the
+# peptidoform's.
 SPAN_PEPTIDE_EDGE: pa.Schema = pa.schema(
     [
         pa.field("protein_id", pa.int64(), nullable=False),
         pa.field("start", pa.int32(), nullable=False),
         pa.field("end", pa.int32(), nullable=False),
         pa.field("peptide_id", pa.int64(), nullable=False),
+        pa.field("n_loss", pa.string(), nullable=True),
+        pa.field("c_loss", pa.string(), nullable=True),
     ],
     metadata={b"schema_name": b"SpanPeptideEdge"},
 )
@@ -223,6 +241,74 @@ PEPTIDE_MODIFICATION_TABLE: pa.Schema = pa.schema(
 )
 
 
+# A single-residue deletion's provenance: one row per (peptidoform, parent
+# span, deleted run), as SPAN_PEPTIDE_EDGE is per peptidoform. ``protein_id``,
+# ``start`` and ``end`` key the parent span in PEPTIDE_SPAN_TABLE. A decoy
+# made from a deletion by a peptide-level method has rows recording the
+# deletion it was made from (as ``decoy_of`` does): its ``protein_id`` is
+# the decoy protein of its set made from the parent's protein
+# (``DECOY_<accession>``), and ``start`` and ``end`` are null, since the
+# parent's coordinates are not the decoy's. So a decoy has one row per
+# distinct (decoy protein, parent sequence, run), not one per row of its
+# deletion (Codex's third review of §2, L12: this said both): a parent a protein holds twice (``AEPTIDEKAEPTIDEK``'s two
+# ``AEPTIDEK`` spans) gives its deletion two rows and the deletion's decoy
+# one (Codex's second review of §2, L8). ``position`` is 0-based in
+# ``parent_sequence`` and is the first residue of the maximal run of
+# ``residue`` it lies in, ``run_length`` residues long: deleting any residue
+# of a run gives one sequence, so a run is one deletion. Version 2
+# (2026-12-25, Codex's review of §2; version 1 was never on main): a decoy's
+# rows name its decoy protein, and ``run_length`` is int32.
+PEPTIDE_DELETION_SCHEMA_VERSION = 2
+PEPTIDE_DELETION_TABLE: pa.Schema = pa.schema(
+    [
+        pa.field("peptide_id", pa.int64(), nullable=False),
+        pa.field("protein_id", pa.int64(), nullable=True),
+        pa.field("start", pa.int32(), nullable=True),
+        pa.field("end", pa.int32(), nullable=True),
+        pa.field("parent_sequence", pa.string(), nullable=False),
+        pa.field("position", pa.int32(), nullable=False),
+        pa.field("run_length", pa.int32(), nullable=False),
+        pa.field("residue", pa.string(), nullable=False),
+        # as on SPAN_PEPTIDE_EDGE: the parent less the run, less the
+        # terminal residue these remove, is the peptidoform's sequence
+        # (the tenth Claude review of §2; null on every row before it)
+        pa.field("n_loss", pa.string(), nullable=True),
+        pa.field("c_loss", pa.string(), nullable=True),
+    ],
+    metadata={
+        b"schema_name": b"PeptideDeletionTable",
+        b"schema_version": str(PEPTIDE_DELETION_SCHEMA_VERSION).encode(),
+    },
+)
+
+
+# The families a candidate's margins compare (ladder-evidence §2, §3.5), one
+# row per peptide: computed from a library by
+# ``massspec.library.families.peptide_families``, not stored in one.
+# ``is_deletion`` is true for a single-residue deletion and for a decoy made
+# from one; with ``PEPTIDE_TABLE.is_decoy`` it tells target, deletion and
+# decoy apart. The two families are content ids (xxh64) of the recipe's
+# strings (``families.FAMILY_SCHEME``). ``family_explanations`` is how many
+# distinct explanations (parent and edits) the identity family joins: above
+# one, its members are not all localization alternatives of one parent.
+# Version 2 (2026-12-25, Codex's review of §2; version 1 was never on main):
+# ``family_explanations``, and the ``family-v2`` recipe.
+PEPTIDE_FAMILY_SCHEMA_VERSION = 2
+PEPTIDE_FAMILY_TABLE: pa.Schema = pa.schema(
+    [
+        pa.field("peptide_id", pa.int64(), nullable=False),
+        pa.field("is_deletion", pa.bool_(), nullable=False),
+        pa.field("identity_family", pa.int64(), nullable=False),
+        pa.field("localization_family", pa.int64(), nullable=False),
+        pa.field("family_explanations", pa.int32(), nullable=False),
+    ],
+    metadata={
+        b"schema_name": b"PeptideFamilyTable",
+        b"schema_version": str(PEPTIDE_FAMILY_SCHEMA_VERSION).encode(),
+    },
+)
+
+
 # ──────────────────────────────────────────────────────────────────────
 # Registration
 # ──────────────────────────────────────────────────────────────────────
@@ -236,6 +322,8 @@ register_schema("ProteinPeptideEdge", PROTEIN_PEPTIDE_EDGE)
 register_schema("PeptideSpanTable", PEPTIDE_SPAN_TABLE)
 register_schema("SpanPeptideEdge", SPAN_PEPTIDE_EDGE)
 register_schema("PeptideModificationTable", PEPTIDE_MODIFICATION_TABLE)
+register_schema("PeptideDeletionTable", PEPTIDE_DELETION_TABLE)
+register_schema("PeptideFamilyTable", PEPTIDE_FAMILY_TABLE)
 
 
 __all__ = [
@@ -247,4 +335,8 @@ __all__ = [
     "PEPTIDE_SPAN_TABLE",
     "SPAN_PEPTIDE_EDGE",
     "PEPTIDE_MODIFICATION_TABLE",
+    "PEPTIDE_DELETION_SCHEMA_VERSION",
+    "PEPTIDE_DELETION_TABLE",
+    "PEPTIDE_FAMILY_SCHEMA_VERSION",
+    "PEPTIDE_FAMILY_TABLE",
 ]

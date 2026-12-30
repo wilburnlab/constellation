@@ -106,17 +106,21 @@ def test_a_search_space_is_predicted_and_written(fake, search_space, tmp_path):
     assert _sorted_by_precursor(pq.ParquetFile(out / "library_pqdir" / "fragments.parquet"))
 
 
-def test_a_search_space_older_code_made_is_predicted_with_a_warning(fake, search_space, tmp_path):
+def test_a_search_space_older_code_made_is_refused(fake, search_space, tmp_path, capsys):
     """Until 2026-11-11 one with no layout (built before PR #110, with no
-    decoy proteins) was predicted without a word (review of 2026-11-10, B8)."""
+    decoy proteins) was predicted without a word (review of 2026-11-10, B8);
+    then with a warning; refused since decision 124 (PI, 2026-12-28)."""
     import warnings
 
-    source = load_library(search_space)
-    record = {k: v for k, v in source.metadata["x.constellation.search_space"].items() if k != "layout"}
     old = tmp_path / "old_space"
-    save_library(source.with_metadata({"x.constellation.search_space": record}), old, format="parquet_dir")
-    with pytest.warns(UserWarning, match=r"search space records no layout.*rebuild it with `massspec search-space`"):
-        assert _jc(old, tmp_path / "old_out") == 0
+    save_library(load_library(search_space), old, format="parquet_dir")
+    manifest = json.loads((old / "manifest.json").read_text())
+    del manifest["metadata"]["x.constellation.search_space"]["layout"]  # as older code wrote it
+    (old / "manifest.json").write_text(json.dumps(manifest))
+    assert _jc(old, tmp_path / "old_out") == 1
+    err = capsys.readouterr().err
+    assert "search space records no layout" in err and "rebuild it" in err
+    assert not (tmp_path / "old_out" / "_SUCCESS").exists()
     with warnings.catch_warnings(record=True) as seen:
         warnings.simplefilter("always")
         assert _jc(search_space, tmp_path / "out") == 0

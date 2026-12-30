@@ -104,17 +104,69 @@ def _resolve_reader(format: str | None, path: Path) -> LibraryReader:
 def save_library(
     library: Library, path: str | Path, *, format: str | None = None, **opts: Any
 ) -> None:
+    """Write ``library`` to ``path``. A stale search space is refused
+    (decision 124): it would be written as current-looking files."""
+    from constellation.massspec.library.search_space import check_search_space_layout
+
+    check_search_space_layout(library)
     p = Path(path)
     writer = _resolve_writer(format, p)
     writer.write(library, p, **opts)
 
 
 def load_library(
-    path: str | Path, *, format: str | None = None, **opts: Any
+    path: str | Path, *, format: str | None = None, allow_stale: bool = False, **opts: Any
 ) -> Library:
+    """Read the library at ``path``. A search space made by older code is
+    refused (PI, 2026-12-28, ladder-evidence §2 decision 124:
+    ``search_space.StaleSearchSpaceError``); ``allow_stale=True`` reads it
+    with a warning, for tooling that only inspects one (every other use of
+    it refuses it again). ``massspec search-space --resume`` never reads the
+    old space: its stage key holds the layout, so a stale one is rebuilt."""
+    from constellation.massspec.library.search_space import check_search_space_layout
+
     p = Path(path)
     reader = _resolve_reader(format, p)
-    return reader.read(p, **opts)
+    library = reader.read(p, **opts)
+    check_search_space_layout(library, refuse=not allow_stale)
+    _refuse_a_space_without_its_record(p, library, refuse=not allow_stale)
+    return library
+
+
+def _refuse_a_space_without_its_record(path: Path, library: Library, *, refuse: bool) -> None:
+    """A directory holding what only a search space makes (its spans,
+    their edges or its deletion rows) but not the record its staleness is
+    judged by (``manifest.json``, and in it the search space's metadata)
+    is refused as a stale one is: it cannot say it is current (Codex's
+    review of §2 at 21b0705, M4: such a bundle was read as no search
+    space, and compiled to queries; until decision 126, the Claude review
+    of decision 125, L-3, only a missing ``manifest.json`` was, and one
+    whose record had been deleted or whose metadata emptied passed). A
+    library in memory without the record is not judged (it was made by
+    hand)."""
+    import warnings
+
+    from constellation.massspec.library.search_space import (
+        SEARCH_SPACE_METADATA_KEY,
+        StaleSearchSpaceError,
+        search_space_staleness,
+    )
+
+    if not path.is_dir():
+        return
+    if not any(getattr(library, name).num_rows for name in ("peptide_spans", "span_peptide", "peptide_deletions")):
+        return
+    if not (path / "manifest.json").exists():
+        what = "no manifest.json"
+    elif not isinstance(library.metadata_extras.get(SEARCH_SPACE_METADATA_KEY), dict):
+        what = f"no search-space record ({SEARCH_SPACE_METADATA_KEY}) in its manifest.json"
+    else:
+        return
+    message = (f"{path} holds a search space's spans but {what}: "
+               + search_space_staleness({"layout": None, "revisions": {}, "modes": []}))  # fmt: skip
+    if refuse:
+        raise StaleSearchSpaceError(message)
+    warnings.warn(message, UserWarning, stacklevel=3)
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -138,6 +190,9 @@ _OPTIONAL_TABLES = (
     "peptide_spans",
     "span_peptide",
     "peptide_modifications",
+    # Single-residue deletions (2026-12-24): only when a search space was
+    # asked for them.
+    "peptide_deletions",
 )
 
 
@@ -200,7 +255,15 @@ class ParquetDirWriter:
     lossy: ClassVar[bool] = False
 
     def write(self, library: Library, path: Path, **opts: Any) -> None:
+        from constellation.core.stages import invalidate
+
         path.mkdir(parents=True, exist_ok=True)
+        # A stage's marker says the directory holds what its stage made; a
+        # library written over it is something else until that stage marks
+        # it again (Codex's review of §2 at 21b0705, M2: a subset saved over
+        # a finished search space kept its marker, and ``--resume`` took
+        # the subset as the space).
+        invalidate(path)
         written = list(_PARQUET_TABLES)
         for name in _PARQUET_TABLES:
             pq.write_table(getattr(library, name), path / f"{name}.parquet")
@@ -244,6 +307,20 @@ class ParquetDirReader:
         }
         if not fragments:
             tables["fragments"] = LIBRARY_FRAGMENT_TABLE.empty_table()
+        # A table the manifest lists is part of the library: one missing is a
+        # broken directory, not a library without it (until 2026-12-25 a
+        # missing peptide_deletions.parquet read as a library of no
+        # deletions, and its deletions as plain peptides; Codex's review of
+        # §2, M6).
+        missing = [
+            name for name in manifest.get("tables", ())
+            if name in _OPTIONAL_TABLES and not (path / f"{name}.parquet").exists()
+        ]  # fmt: skip
+        if missing:
+            raise FileNotFoundError(
+                f"{path}: its manifest lists {', '.join(missing)}, which "
+                f"{'is' if len(missing) == 1 else 'are'} not there"
+            )
         optional = {
             name: pq.read_table(path / f"{name}.parquet")
             for name in _OPTIONAL_TABLES

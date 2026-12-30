@@ -56,7 +56,11 @@ from constellation.massspec.library.prediction.run import PredictionReport, pred
 #:
 #: 1: until 2026-11-07; a refused precursor took its target/decoy partners.
 #: 2: each precursor judged on its own; fragment coverage recorded.
-PREDICTION_LAYOUT = 2
+#: 3: a predicted fragment on a bond a residue loss leaves without one
+#:    (``[UNIMOD:765]-MPEPTIDEK``'s b1) dropped and counted, never written
+#:    as an ion; a residue loss inside a peptide kills its own bond too (the
+#:    sixth Claude review of §2, boundaries F1, science F5).
+PREDICTION_LAYOUT = 3
 
 __all__ = [
     "DEFAULT_REFERENCE_CHARGE",

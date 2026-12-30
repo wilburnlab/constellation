@@ -401,11 +401,18 @@ _DATA_DIGEST: str | None = None
 #: §1.3 (2026-12-27): a depleted global label (``<12C>``, interim until the
 #: follow-up PR that models a label as reweighted natural abundance) and two
 #: global labels of one element (``<13C><13C>``, ``<D><2H>``) are refused,
-#: in core. 7 since Codex's review of §1.3 (2026-12-28): a labelled residue
-#: is judged on its whole inventory (``<13C>G[Formula:C-3]K``, three carbons
-#: off a glycine, is no longer modelled: its precursor envelope, MS1
-#: abundances and fragment envelopes change), and a compile giving a channel
-#: at a non-positive m/z is refused. A plan written under another revision
+#: in core. 7 since the merge of the candidate space (ladder-evidence §2)
+#: with PR B (2026-12-27): §2's chemistry meets §1.3's in one tree for the
+#: first time, and §2 changed masses and compositions a plan holds (a
+#: residue loss takes its residue whole, UNIMOD:923 is chemistry again, a
+#: terminus UNIMOD writes at "Anywhere" licenses its modification, a removal
+#: from a labelled residue takes heavy atoms, a composition taking more
+#: atoms than its site holds is refused), which revision 6 (§1.3 alone) did
+#: not cover. 8 since that merge met Codex's review of §1.3 (2026-12-28),
+#: which had taken §1.3 alone to 7: a labelled residue is judged on its
+#: whole inventory (``<13C>G[Formula:C-3]K``, three carbons off a glycine,
+#: is no longer modelled), and a compile giving a channel at a non-positive
+#: m/z is refused. A plan written under another revision
 #: is refused, to be compiled again. One written before revisions
 #: were recorded (1, no marker), or under other chemistry data
 #: (:func:`chemistry_data_digest`), is read only where what it holds is
@@ -418,7 +425,7 @@ _DATA_DIGEST: str | None = None
 #: (``A[Formula:H-2]K``'s M0 conditional share came out 1.00035); until
 #: the Claude review of §1.3 a pattern over formulas judged it, which
 #: missed ``formula:`` in another case and every MS1-only plan.
-CHEMISTRY_REVISION = 7
+CHEMISTRY_REVISION = 8
 
 
 @dataclass(frozen=True)
@@ -1409,6 +1416,15 @@ class QueryPlan:
         if targets is not None:
             if targets.num_rows != n:
                 raise ValueError(f"{targets.num_rows} targets for a plan of {n} queries")
+            # Targets of a stale search space are refused here as where they
+            # are compiled (decision 124), and they must be the plan's own,
+            # row for row: until Codex's review of §2 at 21b0705 (M3) a plan
+            # whose targets file was replaced by a stale space's was read,
+            # and targets given in another order were paired with the wrong
+            # queries.
+            from constellation.massspec.library.search_space import check_table_provenance
+
+            check_table_provenance(targets, "targets")
             targets = cast_to_schema(targets, XIC_TARGET_TABLE)
             _check_targets(targets, queries)
         else:
@@ -3536,6 +3552,10 @@ def compile_queries(
     if not levels or min(levels) < 1:
         raise ValueError(f"levels must be MS levels ≥ 1; got {levels!r}")
     isolation = Isolation() if isolation is None else isolation
+    # Targets made from a stale search space are refused (decision 124).
+    from constellation.massspec.library.search_space import check_table_provenance
+
+    check_table_provenance(targets, "targets")
     t = cast_to_schema(targets, XIC_TARGET_TABLE)
     n = t.num_rows
     if rt_window is not None:

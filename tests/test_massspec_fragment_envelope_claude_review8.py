@@ -320,7 +320,7 @@ def test_g6_a_whole_mass_number_is_heavy_as_it_was(value):
 def test_the_chemistry_revision_is_six():
     """What compiles changed (depleted and repeated global labels refused),
     so plans written under 5 are compiled again (at least six: 7 since
-    Codex's review of §1.3)."""
+    Codex's review of §1.3 or the merge of §2 with PR B, 8 since both)."""
     assert Q.CHEMISTRY_REVISION >= 6
 
 

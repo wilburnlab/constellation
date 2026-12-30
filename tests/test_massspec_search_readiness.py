@@ -14,7 +14,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pytest
 
-from constellation.massspec.library.decoys import DecoySet, il_key
+from constellation.massspec.library.decoys import DecoySet
 from constellation.massspec.library.fragment_abundance import (
     ANNOTATION_TOLERANCE_KEY,
     COVERAGE_KEY,
@@ -129,17 +129,17 @@ def test_reading_an_elib_records_the_tolerance_it_annotated_at(predicted, tmp_pa
 # ── (d) I/L twins ───────────────────────────────────────────────────
 
 
-def test_targets_differing_only_by_i_and_l_get_decoys_that_do_too(tmp_path):
-    """One signal serves both twins, so their decoys must share one too."""
+def test_targets_differing_only_by_i_and_l_get_decoys_by_the_methods_own_rule(tmp_path):
+    """I/L twins are two molecules (PI, 2026-12-28, decision 117): each gets
+    its own decoy by the method's rule. Under the interior reversal that is
+    each one's own reversal (from 2026-11-09 until then they shared one
+    order, as one signal serving both)."""
     lib = _search_space(tmp_path, {"A": "SAMPLEIVDEKAGR", "B": "SAMPLELVDEKAGR"}, charges=(2,))
     rows = lib.peptides.to_pylist()
     by_id = {r["peptide_id"]: r for r in rows}
     decoy_of = {by_id[r["decoy_of"]]["sequence"]: r["sequence"] for r in rows if r["is_decoy"]}
     assert set(decoy_of) == {"SAMPLEIVDEK", "SAMPLELVDEK"}
-    a, b = decoy_of["SAMPLEIVDEK"], decoy_of["SAMPLELVDEK"]
-    assert a != b and il_key(a) == il_key(b)
-    # Both are the interior reversal, as a lone target's would be.
-    assert {a, b} == {"SEDVIELPMAK", "SEDVLELPMAK"}
+    assert decoy_of == {"SAMPLEIVDEK": "SEDVIELPMAK", "SAMPLELVDEK": "SEDVLELPMAK"}
 
 
 # ── (e) charge 0 ────────────────────────────────────────────────────
