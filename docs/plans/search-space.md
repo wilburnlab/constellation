@@ -41,6 +41,13 @@ behind `constellation massspec search-space`. The output is a library directory 
 The search space stops at precursors and records nothing about fragmentation, so one search space
 serves any fragmentation settings.
 - A molecule appears once, under its content-derived id, with an edge to every span that makes it.
+  One key names it wherever the build asks (the enumeration, each route, the decoys; ladder-evidence
+  §2 decision 125): a residue loss written plainly, each terminus judged on its own (a labelled
+  UNIMOD:822 stays written, decision 104, without keeping an N-terminal Met-loss written beside it),
+  and a global label dropped where no atom of its element is left (`<34S>PEPTIDEK` is `PEPTIDEK`). Its
+  spelling is its best route's: a target span's first, then the fewest residues a loss removes, then
+  one writing no label that changes nothing, then the canonical key, so the FASTA's order decides
+  nothing; the other routes stay as edges.
 - `PROTEIN_PEPTIDE_EDGE` is the projection of the span edges, checked equal.
 - A Protein N-term modification is linked only from spans at a protein N-terminus. These are the
   protein's first residue, the residue after an initiator Met, or a declared mature-chain start
@@ -88,17 +95,55 @@ serves any fragmentation settings.
 | `reverse-interior` (default) | peptide | first and last residue kept, the interior reversed (EncyclopeDIA 6.9.23) |
 | `shuffle-interior` | peptide | both termini kept, the interior shuffled, seeded by the target's sequence, the set and the seed; for extra and entrapment sets |
 | `reverse-c-fixed` | peptide | pseudo-reverse, for comparison |
-| `reverse-protein` | protein | proteins reversed before digestion (FragPipe-style), for comparison |
+| `reverse-protein` | protein | proteins reversed before digestion (FragPipe-style), for comparison only |
+
+**Reverse-interior is the preferred strategy** (PI, 2026-12-29). Keeping each peptide's first and last
+residue keeps the protease's cleavage residues at the decoy's termini (a tryptic decoy ends in K or R,
+as its target does), so decoys carry the targets' cleavage signature and there is no cleavage-site bias
+between the populations; and a processed terminus (initiator-Met excision, a declared mature chain)
+needs no convention, since a decoy is made from a peptide its target's protein already yields.
+Reversing a whole protein moves the cleavage residues off the peptides' ends and has no counterpart of
+a processed terminus: `reverse-protein` beside declared mature-chain termini (`--protein-terminus`) is
+refused with the settings (ladder-evidence §2 decision 125; until then the reversed proteins silently
+lost the termini), and so is it beside initiator-Met excision (on by default: pass
+`--no-initiator-met-excision`, `Digestion(excise_initiator_met=False)`) and beside a residue-loss rule
+(UNIMOD:765, 766, 313, 822, 1287), which make a target without its terminal residue that the reversed
+protein has no counterpart of (`MPEPTIDEK` and `PEPTIDEK`, but only `EDITPEPM`; decision 126, the
+Claude review of decision 125, M-2). `reverse-protein` is kept for comparison only.
+
+**A row is written as the molecule it is**, target and decoy alike (decision 126): a residue loss is
+recorded on the edge (`SPAN_PEPTIDE_EDGE.n_loss` / `c_loss`) or deletion row of each route that takes
+it, never in the spelling. The Met-loss form of `MSEPTIDEK` under UNIMOD:766 is the row
+`[UNIMOD:1]-SEPTIDEK`, its span's edge recording UNIMOD:766. Until then a target was spelled through its
+loss (`[UNIMOD:766]-MSEPTIDEK`) while its decoy was written plainly, so a predictor refused the target
+and kept its decoy, and the two had identity families of different shapes. The one exception is a
+labelled UNIMOD:822 that makes another molecule than the amidated shorter span (under 15N), which stays
+written.
 
 **Peptide-level decoys** permute a target's residues with `permute_peptidoform`: modifications
 move with their residues, while terminal modifications and labels stay put. A decoy therefore has
 the target's composition, precursor m/z and isolation windows.
 
-**Collisions and seeding.** A candidate whose I/L-normalised sequence is a target's falls back as
-EncyclopeDIA does: to seeded terminal-preserving shuffles, and the pair is dropped if none
-qualifies. Seeding by sequence, and settling sequences in sorted order (two can propose one
-decoy), make a set independent of input order and give all forms of a peptide one decoy sequence.
-A reversed protein's peptide that is a target's under I/L is dropped too, and counted.
+**Collisions and seeding.** A candidate whose sequence is a target's falls back as EncyclopeDIA
+does: to seeded terminal-preserving shuffles, and the pair is dropped if none qualifies. Seeding by
+sequence, and settling sequences in sorted order (two can propose one decoy), make a set
+independent of input order and give all forms of a peptide one decoy sequence. A reversed protein's
+peptide that is a target's sequence is dropped too, and counted. I and L are two residues (PI,
+2026-12-28; ladder-evidence §2 decision 117): a decoy may be another target's I/L twin. EncyclopeDIA
+makes I and L one here; this departs from it. Decoy making alone uses a sequence's I/L class (every I
+written L) for two rules (PI, 2026-12-28; decision 123): a decoy that is *its own* target's I/L twin
+(reverse-interior of `VALYIAR` is `VAIYLAR`, with the target's precursor and every b/y m/z) is a
+collision and falls back; and the target sequences of one class are settled with one order, seeded by
+the class's first sequence, so I/L-twin targets get I/L-twin decoys, as they are each other's
+competitors. Where no one order suits every member, each takes the first it can and the class is
+counted (`il_twins_split`, recorded where non-zero).
+
+**A decoy is of a molecule** (decision 125). A peptide-level method acts on its target's molecule, so
+a Met-loss form's decoy is the decoy of the residues it keeps (`[UNIMOD:765]-MAIQDEFK` is `AIQDEFK`,
+whose decoy `AFEDQIK` is the twin of `ALQDEFK`'s `AFEDQLK`), and the decoy is written plainly, at the
+molecule's place on its decoy protein. Targets are settled in the order of their keys, and a decoy whose
+molecule is a target's (a label with nothing left included) is a collision.
+
 
 **Sets.** Set 0 competes with the targets; sets 1 and up are extra or entrapment sets.
 `--decoys METHOD[:sets=N][:seed=S]` is repeatable.
@@ -115,8 +160,72 @@ which gave modified and labelled targets no decoys.
   under a per-modification limit refuses a choice before extending it, so its work is
   proportional to what it returns.
 - The number of precursors is counted before any table is built.
-- Over either budget, the build raises with the counts rather than truncating.
+- The budgets are opt-in (PI, 2026-12-28: the search space is the scientist's prior and has no cap
+  by default; ladder-evidence §2, decision 115). Given one, the build raises over it with the counts
+  rather than truncating. A budget is not in the stage key: it refuses a build or changes nothing.
 - `--count` prints every stage's count and writes nothing.
+
+### A space older code made
+
+A search space records its layout (`SEARCH_SPACE_LAYOUT`) and the revision of each mode it was made
+in (`MODE_REVISIONS`). One whose layout is older, or whose revision of a mode it was made in is older
+or missing, is refused by every reader (PI, 2026-12-28: "require fresh search spaces everywhere, its
+cleaner"; ladder-evidence §2 decision 124): `load_library`, `save_library`, the subsets,
+`with_content_ids`, families, targets, prediction, the sweep's targets and fragment library, and
+competition. `load_library(..., allow_stale=True)` reads one with a warning, for tooling that only
+inspects it. Families and targets record the space's provenance, so a table made from a stale space is
+refused in a later process without the space. `--resume` never reads the old space: the layout and
+revisions are in the stage key, so a stale space is rebuilt.
+
+The guards sit at the lowest entry points (decision 125): targets from quantities (which record the
+space's provenance too), `family_strings`, `check_family_population` (the families' own provenance, and
+the library's), `LibraryFragments.from_library`, `build_requests`, and `attach_predictions` (both
+libraries). A plan read back (`QueryPlan.read` / `from_tables`) refuses stale targets and targets that
+are not its own, row for row. A directory holding a search space's spans without its `manifest.json`
+is refused as stale by `load_library`. Writing a library into a directory removes a stage's `_SUCCESS`
+there, and `--resume` also holds a finished space's table rows to its recorded counts, rebuilding it
+where they differ.
+
+### Single-residue deletions and family keys (2026-12-24)
+
+A stage for the E scorer's candidate space ([ladder-evidence.md](ladder-evidence.md) §2, "Design
+(2026-12-24)", which states every decision and its reason). It is off by default: without it, a search
+space, its stage key and its metadata are byte-identical to before (held by digests of main's output in
+`tests/test_search_space_deletions.py`).
+- **The stage:** `SearchSpaceSettings.deletions = Deletions(min_parent_length=6)`, or `--deletions` and
+  `--deletion-min-parent-length N`.
+  - Every span of at least N residues gives one deletion per maximal run of one residue, so `PPP` is one
+    candidate with the run's extent recorded.
+  - A target deletion that is a target's molecule (one form, or a label changing no atom) is that
+    target: no row of its own, its deletion rows recorded on the target's peptide as a route, the
+    target's spelling primary (since 2026-12-28, decision 113; dropped before). `deletions_equal_to_target`
+    counts them. A deletion that is only a target's I/L twin is another molecule and a peptide of its own
+    (decision 114; dropped as the target before). Compared as molecules, I and L kept apart.
+  - Deletion sequences are enumerated beside the spans' sequences under the parent's protein-terminal
+    context, so modification rules apply to them as to targets.
+- **Provenance:** `PEPTIDE_DELETION_TABLE` (v2) records the peptidoform, the parent span, the parent's
+  sequence, the run's first position, the run's length and the residue. `PROTEIN_PEPTIDE_EDGE` is the
+  projection of the span edges and of these rows. `Library` validates each row as a deletion of its
+  span, and its subsets, `with_content_ids` and the Parquet directory (`peptide_deletions.parquet`)
+  carry the table.
+- **Deletions and decoys:** a deletion is not a decoy, and it gets decoys of its own from the same
+  sets. Peptide-level decoys are deduplicated against targets and deletions together. A decoy made from
+  a deletion carries its deletion's records, each on the decoy protein of its parent's protein, without a
+  span. Under `reverse-protein`, deletions are also made from the decoy proteins, and a target's form a
+  reversed protein also makes is the target's alone (no edge to the decoy protein, counted as dropped).
+- **Budgets and counts:** deletions count in the peptidoform and precursor budgets (when given), and in `--count`
+  (`deletions`, `deletion_sequences`, `deletions_equal_to_target`, `deletion_peptidoforms`,
+  `deletion_precursors`, `decoy_deletion_peptidoforms`).
+- **Family keys:** `massspec.library.families.peptide_families(library)` gives every peptide an
+  identity family and a localization family (`PEPTIDE_FAMILY_TABLE` v2, content ids of `family-v3`
+  strings), `is_deletion` and `family_explanations`. The table is computed from any library rather than
+  stored, and joins `XIC_TARGET_TABLE` by `peptide_id`.
+- **Scale:** deletions are generated in Python per span and run. A proteome's spans (about 17M human)
+  would give about 15 times as many deletion rows, which the stage was not built or measured for. It
+  is meant for synthetic pools and purified proteins. The peptidoform budget is checked as each group
+  is counted, so a space over it is refused before its deletions are all held.
+- **Revised after Codex's review (2026-12-25):** [ladder-evidence.md](ladder-evidence.md) §2, "§2 as
+  built, revised after Codex's review", lists each change and decision.
 
 ## Review of the machinery under it (2026-11-05)
 
@@ -247,7 +356,7 @@ markers removed.
 | R5 | Counting without limits visited every combination (2^30 for thirty methionines); a limit filtered after enumerating | The count is always the DP; enumeration under a limit (or a cyclization guard) is a depth-first walk that refuses a choice before extending it, sorted into the old order; with neither it is `itertools` as before. The same speed per form as before on BSA (4.6 µs at two modifications), and whole builds take the same time |
 | R6 | `predict-library --from-library` rebuilt a flat library, losing decoy flags and provenance | `predict_library(library=...)` and the CLI put the predictions onto the source library (`library.attach_predictions`, `Library.subset_precursors`): decoys, spans and modification rows survive; a precursor the model cannot take is left out with what only it needed (a decoy with its target), and counted |
 | R7 | `Acetyl@Protein N-term` and `Dimethyl@N-term`, both fixed, overwrote each other in rule order | Refused where both are licensed for a residue; refused in `enumerate_modforms` too if two fixed modifications meet on a slot |
-| R8 | Reversed-protein decoys could equal targets under I/L | Dropped and counted, as peptide-level collisions are |
+| R8 | Reversed-protein decoys could equal targets under I/L | Dropped and counted, as peptide-level collisions are (by sequence since 2026-12-28, I and L apart: ladder-evidence §2 decision 117) |
 | R9 | Shuffle collisions were resolved in FASTA order | Settled in sorted sequence order |
 | R10 | An unmatched `--protein-terminus` was ignored | Refused |
 | R11 | `D,2H` applied deuterium twice; `33S,34S` both applied | Labels normalised (`D` → `2H`), deduplicated, one isotope per element, checked against the element's isotopes |

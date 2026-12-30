@@ -737,30 +737,33 @@ class _ModInternal:
     """
     entries: list[tuple[ModRef, "_Label | None"]]
 
-    def _primary(self) -> tuple[ModRef, "_Label | None"]:
-        # The first entry that names the chemistry: an INFO tag is a comment
-        # on it, not another reference to it, so `[INFO:x|Oxidation]` is
-        # Oxidation (it was the INFO tag alone, the oxidation dropped; the
-        # fifth Claude review of §1.3, M-2's aside). All INFO: the first.
-        for entry in self.entries:
-            if entry[0].cv != "INFO":
-                return entry
-        return self.entries[0]
+    def _chosen(self) -> int:
+        """The entry that names the modification: the first that is not an
+        ``INFO:`` note (spec §4.2.10: the alternatives name one chemical
+        entity, and a note names none), else the first. Until 2026-12-25 it
+        was always the first, so ``[INFO:x|Oxidation]`` lost its oxidation
+        and read as a bare note (the Claude review of ladder-evidence §2's
+        third fix round, science F5; §1.3's fifth Claude review, M-2's
+        aside, found it too, and the merge keeps this one definition, whose
+        test of a note also covers a ModRef carrying ``info_text``)."""
+        for i, (modref, _label) in enumerate(self.entries):
+            if not (modref.cv == "INFO" or modref.info_text is not None):
+                return i
+        return 0
 
     def first_modref(self) -> ModRef:
-        return self._primary()[0]
+        return self.entries[self._chosen()][0]
 
     def first_label(self) -> "_Label | None":
-        # The primary entry's label, else the first any entry carries: a
-        # group label on an INFO tag still says the modification is one of
-        # a group (the sixth Claude review of §1.3, L-5:
-        # ``PEPTIDES[INFO:x#g1|Phospho]K[#g1]`` became a definite phospho
-        # on S once the INFO tag stopped being the primary entry, its
-        # ``#g1`` dropped and ``K[#g1]`` left dangling).
-        label = self._primary()[1]
+        """The chosen entry's group label, else the first label any entry
+        carries: a group label on an INFO tag still says the modification
+        is one of a group (§1.3's sixth Claude review, L-5:
+        ``PEPTIDES[INFO:x#g1|Phospho]K[#g1]`` became a definite phospho on
+        S once the INFO tag stopped being the chosen entry)."""
+        label = self.entries[self._chosen()][1]
         if label is not None:
             return label
-        return next((entry[1] for entry in self.entries if entry[1] is not None), None)
+        return next((lab for _m, lab in self.entries if lab is not None), None)
 
 
 @dataclass
