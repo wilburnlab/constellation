@@ -223,6 +223,22 @@ class Channels:
     abundance: np.ndarray  # float32; share of the group's modelled whole, NaN where not modelled
     evidence_key: np.ndarray  # int32
     loss_ids: tuple[str, ...] = ()
+    #: Each channel's own tolerance, in ``tolerance_unit``, where it is not
+    #: the level's (a window channel's is its isolation window's half-width;
+    #: ladder-evidence §1.5). None: the level's, for every channel.
+    tolerance: np.ndarray | None = None
+    tolerance_unit: str | None = None
+
+    def __post_init__(self) -> None:
+        if (self.tolerance is None) != (self.tolerance_unit is None):
+            raise ValueError("a channel tolerance needs its unit, and a unit its tolerances")
+        if self.tolerance is not None:
+            if self.tolerance_unit not in ("ppm", "Da"):
+                raise ValueError(f"a channel tolerance is in 'ppm' or 'Da', not {self.tolerance_unit!r}")
+            tol = np.asarray(self.tolerance, np.float64)
+            if tol.shape != self.mz.shape or not (np.isfinite(tol) & (tol >= 0)).all():
+                raise ValueError("a channel tolerance is one finite, non-negative value per channel")
+            object.__setattr__(self, "tolerance", tol)
 
     @property
     def n(self) -> int:
@@ -248,6 +264,7 @@ class Channels:
         return replace(
             self,
             offsets=_offsets(counts),
+            tolerance=None if self.tolerance is None else self.tolerance[rows],
             **{name: getattr(self, name)[rows] for name in _PER_CHANNEL},
         )
 
@@ -272,8 +289,12 @@ def concat_channels(parts: Sequence[Channels]) -> Channels:
         remap = np.array([0] + [loss_ids.index(name) + 1 for name in c.loss_ids], dtype=np.int16)
         losses.append(remap[c.loss.astype(np.int64)])
     counts = np.concatenate([c.counts() for c in parts])
+    units = {c.tolerance_unit for c in parts}
+    if len(units) != 1:
+        raise ValueError(f"channels with tolerances of their own and without, or in several units: {units}")
     return replace(
         parts[0],
+        tolerance=None if parts[0].tolerance is None else np.concatenate([c.tolerance for c in parts]),
         offsets=_offsets(counts),
         loss_ids=loss_ids,
         loss=np.concatenate(losses).astype(np.int16) if losses else parts[0].loss,

@@ -1,0 +1,417 @@
+"""Shadow channels: how often a channel's m/z would hold a point by chance.
+
+A ladder score asks whether a fragment ion's point is the ion or a point
+that happens to lie there (ladder-evidence §1.5). The chance rate is local:
+a scan's points crowd onto the peptide mass lattice, where fragment masses
+cluster on the mass-defect band, so the average point density understates
+it. A cell's **shadows** answer that from the scan itself: the channel's
+m/z moved by whole steps of the lattice, ``m + k·Δ/z`` for the channel's
+charge ``z`` and ``|k| = 4..23`` (40 positions; ``|k| <= 3`` is left out,
+where the ion's own isotopes lie), each matched within ±20 ppm by
+:class:`~constellation.massspec.sweep.rules.AnyWithin`. The **chance
+count** h is the number of positions that hold a point (0–40), as the
+pilot defines it, and the cell is also given the mean intensity of those
+positions' most intense points.
+
+The bench defined it otherwise, as the points within ±20 ppm of the ion
+itself, capped at 40. That definition is kept as ``count="points"`` for
+parity with the bench only.
+
+Shadows are reduced where they are matched, in the map: never cells or
+match rows. A sweep that asks for them at a level carries one row per cell
+with a hit (:class:`Shadows`, :data:`~constellation.massspec.sweep.schemas.SWEEP_SHADOW_TABLE`),
+which travels with the evidence counts to the reducers and onto
+:class:`~constellation.massspec.sweep.reduce.Cells` and
+:class:`~constellation.massspec.sweep.dense.Dense`. Which cells are given
+shadows is a setting: those with a match (``cells="matched"``, scoring),
+or every eligible cell, matched or not (``cells="eligible"``, fitting a
+chance model). Each row records which positions hit (``hits``, bit j for
+the j-th shift), so the shadow matches themselves are not needed for
+diagnostics, and how many of the cell's positions its scan acquired
+(``exposed``: inside the scan's acquired range and not in a gap between its
+ranges, judged at each position's m/z by ``Ledger.acquired``, the rule the
+cell view uses). A cell near the end of a scan's range has fewer than 40
+positions to hit: the pilot's h is kept as it was, out of the 40 (for
+parity), and ``exposed`` is what a chance model is to divide by (Codex's
+second review of §1.5: a channel at 100 Th in a scan from 100 Th, every
+position it has occupied, read h = 20 where one at 200 Th read 40), over
+``exposed_hits``, the positions hit among those acquired, by the one rule
+of ``exposed``. h can count a position its scan did not acquire, where a
+point inside the range lies within the tolerance of a position outside it
+(Codex's third review of §1.5: 40 hits over 39 exposed, 1 over 0 across a
+gap), so h over ``exposed`` is no rate; and a cell with nothing exposed
+has no chance rate at all (0 over 0), which a model is to treat as
+unknown. Only a cell whose channel its scan acquired is given shadows at
+all. Acquisition is judged on the axis the channels are on: where a sweep
+corrects m/z, the ledger's ranges are corrected with the points
+(``Ledger.on_axis``).
+
+The positions are searched for here, not by either matching kernel: a
+binary search per position in its own scan, with ``AnyWithin``'s test
+(inclusive at both ends of ``q ± half``, the most intense point by
+``fmax``, non-finite m/z never a hit), which the tests hold to a brute
+force over ties, NaNs, gaps and points exactly on a window's edge.
+
+Each cell's positions are matched in that cell's own scan alone (a binary
+search in the scan's sorted points per position, :func:`shadow_cells`),
+never against the other scans of its chunk: until Codex's second review of
+§1.5 the chunk's channels were matched against all its scans and what no
+cell asked for dropped after, so N queries sharing a fragment m/z, each in
+a scan of its own, cost N² matches (155 MB at N = 1,000).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Literal
+
+import numpy as np
+
+__all__ = [
+    "MASS_CLUSTER_SPACING",
+    "SHADOW_SHIFTS",
+    "ShadowSettings",
+    "Shadows",
+    "shadow_cells",
+    "positions",
+    "exposure",
+    "MAX_CAP",
+]
+
+#: Da between neighbouring peptide mass clusters: the period of the peptide
+#: mass lattice, on which peptide and fragment masses cluster for the
+#: elemental composition of peptides (the lattice ``massspec.mz_axis`` folds
+#: points on). The value is protostar's pilot's, ``SPACING`` in
+#: ``pipelines/experiments/pilots/pool_dda_frag_ions.py`` (and
+#: ``PEPTIDE_DALTON`` in ``step1_standards_dense.py``), which the
+#: ladder-evidence plan ports.
+MASS_CLUSTER_SPACING: float = 1.000495
+
+#: The pilot's shadow positions, in steps of the lattice: ``|k| = 4..23``.
+SHADOW_SHIFTS: tuple[int, ...] = tuple(range(-23, -3)) + tuple(range(4, 24))
+
+#: The largest count the shadow table holds (``count`` is int16).
+MAX_CAP = 32767
+
+
+@dataclass(frozen=True)
+class ShadowSettings:
+    """How one level's cells are given shadows."""
+
+    #: ``positions`` (the pilot's: shadow positions holding a point) or
+    #: ``points`` (the bench's: points near the channel itself, capped).
+    count: Literal["positions", "points"] = "positions"
+    #: ``matched`` (cells with a match, for scoring) or ``eligible`` (every
+    #: eligible cell, matched or not, for fitting).
+    cells: Literal["matched", "eligible"] = "matched"
+    #: Half-width of a position's window, in ppm.
+    tolerance_ppm: float = 20.0
+    #: The positions, in steps of ``spacing`` / the channel's charge.
+    shifts: tuple[int, ...] = SHADOW_SHIFTS
+    spacing: float = MASS_CLUSTER_SPACING
+    #: The most a ``points`` count can be; at most 32,767, what the shadow
+    #: table stores a count as (a larger count was stored negative on disk
+    #: and whole in memory, until Codex's second review of §1.5).
+    cap: int = 40
+
+    def __post_init__(self) -> None:
+        if self.count not in ("positions", "points"):
+            raise ValueError(f"shadow count must be 'positions' or 'points', got {self.count!r}")
+        if self.cells not in ("matched", "eligible"):
+            raise ValueError(f"shadow cells must be 'matched' or 'eligible', got {self.cells!r}")
+        # Whole steps (a fractional one was truncated: (4.9,) became (4,), a
+        # position 0.9 periods from the one asked; Codex's fourth review of
+        # §1.5).
+        for k in self.shifts:
+            if isinstance(k, (bool, np.bool_)) or not isinstance(k, (int, np.integer, float, np.floating)) \
+                    or not np.isfinite(k) or float(k) != int(k):  # fmt: skip
+                raise ValueError(f"shadow shifts are whole lattice steps, not {k!r}")
+        shifts = tuple(int(k) for k in self.shifts)
+        if not shifts or 0 in shifts or len(set(shifts)) != len(shifts) or len(shifts) > 63:
+            raise ValueError("shadow shifts must be 1 to 63 distinct steps, none of them 0")
+        object.__setattr__(self, "shifts", shifts)
+        # Finite numbers (a NaN passed every comparison below, and a cap of
+        # NaN counted INT64_MIN in memory and 0 on disk: Codex's third review
+        # of §1.5); the cap a whole number in [1, MAX_CAP].
+        for name in ("tolerance_ppm", "spacing"):
+            value = float(getattr(self, name))
+            if not (np.isfinite(value) and value > 0):
+                raise ValueError(f"a shadow's {name} must be a positive finite number, not {getattr(self, name)!r}")
+        cap = self.cap
+        if isinstance(cap, (bool, np.bool_)) or not isinstance(cap, (int, np.integer, float, np.floating)) \
+                or not np.isfinite(cap) or float(cap) != int(cap):  # fmt: skip
+            raise ValueError(f"a shadow count's cap must be a whole number, not {cap!r}")
+        if not 1 <= int(cap) <= MAX_CAP:
+            raise ValueError(f"a shadow count's cap is at most {MAX_CAP}, what the shadow table stores a count as "
+                             f"(int16), and at least 1, not {cap}")  # fmt: skip
+        object.__setattr__(self, "cap", int(cap))
+
+    def describe(self) -> dict:
+        """The settings as plain data, for an output's metadata."""
+        return {"count": self.count, "cells": self.cells, "tolerance_ppm": self.tolerance_ppm,
+                "shifts": list(self.shifts), "spacing": self.spacing, "cap": self.cap}  # fmt: skip
+
+
+def normalize(shadows) -> dict[int, ShadowSettings]:
+    """``{level: ShadowSettings}`` from settings, ``True`` (the defaults) or a dict of fields."""
+    out = {}
+    for level, value in dict(shadows or {}).items():
+        if value is True:
+            value = ShadowSettings()
+        elif isinstance(value, dict):
+            value = ShadowSettings(**value)
+        elif not isinstance(value, ShadowSettings):
+            raise TypeError(f"shadows at MS{level}: give ShadowSettings, a dict of them, or True")
+        out[int(level)] = value
+    return out
+
+
+@dataclass(frozen=True)
+class Shadows:
+    """One row per cell with a shadow hit."""
+
+    query: np.ndarray  # int64
+    level: np.ndarray  # int8
+    scan: np.ndarray  # int64
+    channel: np.ndarray  # int64, ordinal among the query's channels of the level's kind
+    count: np.ndarray  # int64
+    intensity: np.ndarray  # float64; NaN counted as points
+    hits: np.ndarray  # int64 bit mask over the shifts
+    exposed: np.ndarray  # int64, the cell's positions its scan acquired
+    #: int64: the positions hit among those acquired (under ``points``, 1
+    #: where the one position, the acquired channel's own, holds any point,
+    #: whatever ``count`` is: Codex's fourth review of §1.5): what a chance
+    #: rate puts over ``exposed``, so it is at most 1.
+    exposed_hits: np.ndarray
+
+    @property
+    def n(self) -> int:
+        return int(self.query.size)
+
+    @classmethod
+    def empty(cls) -> Shadows:
+        i = np.empty(0, np.int64)
+        return cls(i, np.empty(0, np.int8), i, i, i, np.empty(0, np.float64), i, i, i)
+
+    @classmethod
+    def concat(cls, parts: list[Shadows]) -> Shadows:
+        parts = [p for p in parts if p.n]
+        if not parts:
+            return cls.empty()
+        return cls(*(np.concatenate([getattr(p, f) for p in parts]) for f in _FIELDS))
+
+    def take(self, idx: np.ndarray) -> Shadows:
+        return Shadows(*(getattr(self, f)[idx] for f in _FIELDS))
+
+    def table(self):
+        import pyarrow as pa
+
+        from constellation.massspec.sweep.schemas import SWEEP_SHADOW_TABLE
+
+        return pa.table(
+            {
+                "query": pa.array(self.query.astype(np.int32)),
+                "level": pa.array(self.level.astype(np.int8)),
+                "scan": pa.array(self.scan.astype(np.int32)),
+                "channel": pa.array(self.channel.astype(np.int32)),
+                "count": pa.array(self.count.astype(np.int16)),
+                "intensity": pa.array(self.intensity.astype(np.float64)),
+                "hits": pa.array(self.hits.astype(np.int64)),
+                "exposed": pa.array(self.exposed.astype(np.int16)),
+                "exposed_hits": pa.array(self.exposed_hits.astype(np.int16)),
+            },
+            schema=SWEEP_SHADOW_TABLE,
+        )
+
+    @classmethod
+    def from_table(cls, t) -> Shadows:
+        def col(name, dtype):
+            return t.column(name).to_numpy().astype(dtype)
+
+        return cls(col("query", np.int64), col("level", np.int8), col("scan", np.int64), col("channel", np.int64),
+                   col("count", np.int64), col("intensity", np.float64), col("hits", np.int64),
+                   col("exposed", np.int64), col("exposed_hits", np.int64))  # fmt: skip
+
+
+_FIELDS = ("query", "level", "scan", "channel", "count", "intensity", "hits", "exposed", "exposed_hits")
+
+
+def positions(channel_mz: np.ndarray, channel_charge: np.ndarray, settings: ShadowSettings) -> np.ndarray:
+    """``[cells, positions]``: each cell's shadow positions, ``m + k·Δ/z``
+    for its channel's m/z and charge (``|z|``, at least 1) over the shifts,
+    or under ``count="points"`` its channel's own m/z alone."""
+    mz = np.asarray(channel_mz, np.float64)
+    if settings.count == "points":
+        return mz[:, None]
+    shifts = np.asarray(settings.shifts, np.float64)
+    charge = np.maximum(np.abs(np.asarray(channel_charge, np.float64)), 1.0)
+    return mz[:, None] + shifts[None, :] * (settings.spacing / charge[:, None])
+
+
+#: The most (position, gap) comparisons :func:`exposure` makes at once.
+EXPOSURE_ELEMENTS = 1 << 18
+
+
+def exposure(ledger, rows: np.ndarray, channel_mz: np.ndarray, channel_charge: np.ndarray,
+             settings: ShadowSettings, *, mask: bool = False, budget: int = EXPOSURE_ELEMENTS):  # fmt: skip
+    """How many of each cell's positions (:func:`positions`) its scan
+    (ledger ``rows``) acquired, by ``Ledger.acquired`` at each position's
+    m/z; every one where there is no ledger (a scan with no recorded range
+    acquired everything). With ``mask``, also which (bit j for the j-th
+    position). Cells are taken a chunk at a time, sized so that a chunk's
+    positions times the most gaps any of its scans has stays within
+    ``budget`` (a fixed chunk of 65,536 cells held 258 MB with one gap,
+    Codex's third review of §1.5)."""
+    rows = np.asarray(rows, np.int64)
+    n = rows.size
+    k = 1 if settings.count == "points" else len(settings.shifts)
+    full = np.int64((1 << k) - 1)
+    if ledger is None:
+        count = np.full(n, k, np.int64)
+        return (count, np.full(n, full, np.int64)) if mask else count
+    # The asked rows' gap counts alone (a diff over the whole ledger was 8 MB
+    # for one cell of a million-scan run; Codex's fourth review of §1.5).
+    gaps = (ledger.gap_offsets[rows + 1] - ledger.gap_offsets[rows] if ledger.gap_offsets is not None and n
+            else np.zeros(n, np.int64))  # fmt: skip
+    per_cell = k * (1 + gaps)
+    ends = np.cumsum(per_cell)
+    out = np.empty(n, np.int64)
+    bits = np.empty(n, np.int64) if mask else None
+    weights = np.left_shift(np.int64(1), np.arange(k, dtype=np.int64))
+    a = 0
+    while a < n:
+        done = int(ends[a - 1]) if a else 0
+        b = max(int(np.searchsorted(ends, done + budget, side="right")), a + 1)
+        pos = positions(channel_mz[a:b], channel_charge[a:b], settings)
+        seen = ledger.acquired(rows[a:b, None], pos)
+        out[a:b] = seen.sum(axis=1)
+        if mask:
+            bits[a:b] = (seen.astype(np.int64) * weights[None, :]).sum(axis=1)
+        a = b
+    return (out, bits) if mask else out
+
+
+def shadow_cells(
+    points_mz: np.ndarray,
+    points_intensity: np.ndarray,
+    offsets: np.ndarray,
+    rows: np.ndarray,
+    channel_mz: np.ndarray,
+    channel_charge: np.ndarray,
+    cell_row: np.ndarray,
+    cell_channel: np.ndarray,
+    settings: ShadowSettings,
+    *,
+    finite: bool = False,
+    **kernel,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """The shadows of cells ``(rows[cell_row], cell_channel)`` of one window
+    group (scans ``rows``, channels ``channel_mz`` at ``channel_charge``).
+    Returns, for each such cell with a hit, its position in the cells given,
+    its count, mean intensity and hit mask.
+
+    Each cell's positions are looked for in its own scan only: a binary
+    search per position in the scan's points (sorted by m/z), for the points
+    within ``settings.tolerance_ppm`` by the rule of ``AnyWithin`` (``q −
+    half <= a <= q + half``, ``half`` from ``core.signal.tolerance_window``,
+    as both kernels have it), the most intense of them taken by ``fmax`` (a
+    NaN intensity never wins). So the work is the cells' positions, never
+    the chunk's scans times its channels. A point of non-finite m/z is never
+    a hit; ``finite`` says the caller has dropped them (a sweep's blocks
+    have none), so the group's points are not looked over again for each
+    call. Of ``kernel``, ``max_elements`` bounds the points gathered at once
+    for the most intense of each position (:func:`_interval_max`; the
+    Claude review of §1.5: the caller's budget did not reach it), the rest
+    not needed: the rows are the kernels'."""
+    from constellation.massspec.sweep.kernel import _finite_points, _half
+
+    none = (np.empty(0, np.int64), np.empty(0, np.int64), np.empty(0, np.float64), np.empty(0, np.int64))
+    if cell_row.size == 0:
+        return none
+    compact = None if finite else _finite_points(points_mz, points_intensity, offsets, rows)
+    if compact is not None:
+        points_mz, points_intensity, offsets, rows, _ = compact
+    pos = positions(channel_mz[cell_channel], channel_charge[cell_channel], settings)
+    n_cells, k = pos.shape
+    q = pos.ravel()
+    scan = np.repeat(rows[cell_row], k)
+    half = _half(q, settings.tolerance_ppm, "ppm")
+    start, end = offsets[scan], offsets[scan + 1]
+    a = _segment_search(points_mz, start, end, q - half, right=False)
+    b = _segment_search(points_mz, start, end, q + half, right=True)
+    n = b - a
+    hit = n > 0
+    if not hit.any():
+        return none
+    if settings.count == "points":
+        cell = np.flatnonzero(hit)
+        return (cell, np.minimum(n[cell], settings.cap).astype(np.int64), np.full(cell.size, np.nan),
+                np.zeros(cell.size, np.int64))  # fmt: skip
+    top = np.zeros(q.size)
+    at = np.flatnonzero(hit)
+    top[at] = _interval_max(points_intensity, a[at], b[at],
+                            budget=int(kernel.get("max_elements") or INTERVAL_POINTS))  # fmt: skip
+    hit2, top2 = hit.reshape(n_cells, k), top.reshape(n_cells, k)
+    count = hit2.sum(axis=1).astype(np.int64)
+    cell = np.flatnonzero(count > 0)
+    count = count[cell]
+    intensity = np.where(hit2[cell], top2[cell], 0.0).sum(axis=1) / count
+    hits = (hit2[cell].astype(np.int64) << np.arange(k, dtype=np.int64)[None, :]).sum(axis=1)
+    return cell, count, intensity, hits
+
+
+#: The most points :func:`_interval_max` gathers at once.
+INTERVAL_POINTS = 1 << 20
+
+
+def _interval_max(intensity: np.ndarray, start: np.ndarray, stop: np.ndarray, *,
+                  budget: int = INTERVAL_POINTS) -> np.ndarray:  # fmt: skip
+    """``fmax`` of ``intensity[start:stop]`` for each (nonempty) interval:
+    each distinct interval once, and their points gathered a bounded batch
+    at a time. Until Codex's fourth review of §1.5 every position's points
+    were gathered together, and N channels sharing one m/z in a scan of N
+    points within the tolerance of their one hit position gathered N²
+    (69 MB at N = 2,000, for N rows of output)."""
+    from constellation.massspec.sweep.schedule import order_by, ragged_arange
+
+    start, stop = np.asarray(start, np.int64), np.asarray(stop, np.int64)
+    if start.size == 0:
+        return np.empty(0, np.float64)
+    by = order_by(start, stop)
+    s, e = start[by], stop[by]
+    new = np.r_[True, (s[1:] != s[:-1]) | (e[1:] != e[:-1])]
+    first = np.flatnonzero(new)
+    which = np.empty(start.size, np.int64)
+    which[by] = np.cumsum(new) - 1
+    us, un = s[first], e[first] - s[first]
+    values = np.asarray(intensity, np.float64)
+    tops = np.empty(us.size, np.float64)
+    ends = np.cumsum(un)
+    i = 0
+    while i < us.size:
+        done = int(ends[i - 1]) if i else 0
+        j = max(int(np.searchsorted(ends, done + budget, side="right")), i + 1)
+        gathered = values[ragged_arange(us[i:j], un[i:j])]
+        tops[i:j] = np.fmax.reduceat(gathered, np.r_[0, np.cumsum(un[i:j])[:-1]])
+        i = j
+    return tops[which]
+
+
+def _segment_search(values: np.ndarray, start: np.ndarray, end: np.ndarray, target: np.ndarray, *,
+                    right: bool) -> np.ndarray:  # fmt: skip
+    """For each target, the first index in ``values[start:end]`` (sorted)
+    whose value is ``>= target`` (``right``: ``> target``), as
+    ``searchsorted`` would give it within that segment: a vectorised binary
+    search, one step for every target at once."""
+    lo, hi = start.astype(np.int64).copy(), end.astype(np.int64).copy()
+    last = max(values.size - 1, 0)
+    while True:
+        active = lo < hi
+        if not active.any():
+            return lo
+        mid = (lo + hi) >> 1
+        v = values[np.minimum(mid, last)] if values.size else np.zeros(mid.size)
+        go = (v <= target) if right else (v < target)
+        go &= active
+        lo = np.where(go, mid + 1, lo)
+        hi = np.where(active & ~go, mid, hi)

@@ -46,18 +46,26 @@ ToleranceUnit = Literal["ppm", "Da"]
 
 
 def tolerance_window(
-    queries: torch.Tensor, tolerance: float, unit: ToleranceUnit = "ppm"
+    queries: torch.Tensor, tolerance: float | torch.Tensor, unit: ToleranceUnit = "ppm"
 ) -> torch.Tensor:
     """Half-width of the ppm/Da tolerance window at each query value.
 
     Returns a float64 tensor shaped like ``queries``. ppm is computed at
     the query value via :func:`core.stats.units.ppm_to_da`
     (``half = tolerance * query * 1e-6``); Da is a constant ``tolerance``
-    broadcast to the query shape. The single source of the window math
-    shared by :func:`nearest_within_tolerance`,
-    :func:`bounds_within_tolerance`, and
+    broadcast to the query shape. ``tolerance`` may be a tensor that
+    broadcasts to ``queries``, one tolerance per query, in the one
+    ``unit``. The single source of the window math shared by
+    :func:`nearest_within_tolerance`, :func:`bounds_within_tolerance`, and
     :func:`massspec.peptide.match.match_mz`.
     """
+    if isinstance(tolerance, torch.Tensor):
+        tolerance = tolerance.to(torch.float64)
+        if unit == "ppm":
+            return torch.broadcast_to(ppm_to_da(tolerance, queries), queries.shape)
+        if unit == "Da":
+            return torch.broadcast_to(tolerance, queries.shape).clone()
+        raise ValueError(f"unit must be 'ppm' or 'Da', got {unit!r}")
     if unit == "ppm":
         return ppm_to_da(tolerance, queries)
     if unit == "Da":
@@ -68,7 +76,7 @@ def tolerance_window(
 def nearest_within_tolerance(
     sorted_axis: torch.Tensor,
     queries: torch.Tensor,
-    tolerance: float,
+    tolerance: float | torch.Tensor,
     unit: ToleranceUnit = "ppm",
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Nearest observed value to each query, gated by tolerance.
@@ -82,8 +90,9 @@ def nearest_within_tolerance(
     queries : torch.Tensor
         Query values, shape ``(M,)`` or ``(B, M)`` matching the axis's
         leading dim.
-    tolerance : float
-        Tolerance half-width. ppm or Da per ``unit``.
+    tolerance : float or torch.Tensor
+        Tolerance half-width. ppm or Da per ``unit``; a tensor that
+        broadcasts to ``queries`` gives each query its own.
     unit : {"ppm", "Da"}
         Interpretation of ``tolerance``.
 
@@ -134,7 +143,7 @@ def nearest_within_tolerance(
 def bounds_within_tolerance(
     sorted_axis: torch.Tensor,
     queries: torch.Tensor,
-    tolerance: float,
+    tolerance: float | torch.Tensor,
     unit: ToleranceUnit = "ppm",
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Half-open ``[lo, hi)`` slice of axis values within tolerance.

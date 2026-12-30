@@ -368,3 +368,61 @@ def test_compiling_many_targets_gives_each_its_own_channels():
                 np.testing.assert_array_equal(getattr(a, name)[sl], getattr(b, name), err_msg=f"{kind}.{name}")
             np.testing.assert_allclose(a.abundance[sl], b.abundance, rtol=1e-6)
         assert together.precursor_mz[q] == alone.precursor_mz[0]
+
+
+# ── Codex's second review of §1.5 ─────────────────────────────────────
+
+
+def test_tolerances_of_one_kind_are_given_for_every_channel_or_none():
+    """Codex's second review: one channel's tolerance given and the rest
+    null came back as no tolerances at all (the given one dropped without
+    a word); a tolerance without its unit was taken. Both are refused."""
+    plan = compile_queries(_peptide_targets(), levels=[1, 2])
+    q, c = plan.to_tables()
+
+    def with_column(t, name, values):
+        return t.set_column(t.schema.get_field_index(name), name, pa.array(values, t.schema.field(name).type))
+
+    n = c.num_rows
+    mixed = with_column(with_column(c, "tolerance", [0.7] + [None] * (n - 1)), "tolerance_unit",
+                        ["Da"] + [None] * (n - 1))  # fmt: skip
+    with pytest.raises(ValueError, match="tolerances of their own and the rest none"):
+        QueryPlan.from_tables(q, mixed)
+    unitless = with_column(c, "tolerance", [0.7] * n)
+    with pytest.raises(ValueError, match="unit"):
+        QueryPlan.from_tables(q, unitless)
+    every = with_column(with_column(c, "tolerance", [0.7] * n), "tolerance_unit", ["Da"] * n)
+    got = QueryPlan.from_tables(q, every)
+    assert got.isotopes.tolerance.tolist() == [0.7] * got.isotopes.n and got.isotopes.tolerance_unit == "Da"
+
+
+def test_an_ms1_interval_left_null_is_the_querys_own():
+    """Codex's second review: a null MS1 interval beside a set one became
+    -inf to inf (and NaN in the plan itself), so the query's MS1 was every
+    scan of the run scan-major and none precursor-major. A null is the
+    row's own interval; one bound null without the other, or NaN, is
+    refused."""
+    plan = compile_queries(_targets([dict(target_id=i, modified_sequence="PEPTIDEK", precursor_charge=2,
+                                          rt_start=5.0 * i, rt_end=5.0 * i + 10.0) for i in range(2)]),
+                           levels=[1, 2])  # fmt: skip
+    q, c = plan.to_tables()
+
+    def with_bounds(lo, hi):
+        t = q.set_column(q.schema.get_field_index("ms1_rt_lo"), "ms1_rt_lo", pa.array(lo, pa.float64()))
+        return t.set_column(t.schema.get_field_index("ms1_rt_hi"), "ms1_rt_hi", pa.array(hi, pa.float64()))
+
+    got = QueryPlan.from_tables(with_bounds([0.0, None], [12.0, None]), c)
+    lo, hi = got.rt_bounds(1)
+    assert lo.tolist() == [0.0, 5.0] and hi.tolist() == [12.0, 15.0]
+    assert got.rt_bounds(2)[0].tolist() == [0.0, 5.0]
+    with pytest.raises(ValueError, match="set together"):
+        QueryPlan.from_tables(with_bounds([0.0, None], [12.0, 3.0]), c)
+    with pytest.raises(ValueError, match="NaN"):
+        QueryPlan.from_tables(with_bounds([0.0, float("nan")], [12.0, 15.0]), c)
+    assert QueryPlan.from_tables(with_bounds([None, None], [None, None]), c).ms1_rt_lo is None
+    from dataclasses import replace
+
+    with pytest.raises(ValueError):
+        replace(plan, ms1_rt_lo=np.array([0.0, np.nan]), ms1_rt_hi=np.array([1.0, 2.0]))
+    with pytest.raises(ValueError):
+        replace(plan, ms1_rt_lo=np.array([0.0, 1.0]), ms1_rt_hi=None)

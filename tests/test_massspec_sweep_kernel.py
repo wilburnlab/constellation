@@ -263,3 +263,143 @@ def test_nearest_without_a_sort_decides_ties_and_duplicates_as_before(unit, tol)
     for name in ("row", "channel", "point", "n_points", "mz", "intensity"):
         np.testing.assert_array_equal(getattr(a, name), getattr(b, name), err_msg=name)
     assert a.n > 50
+
+
+# ── ladder-evidence §1.5: the ``any`` rule and a tolerance per channel ──
+
+
+def _brute(points, intensity, offsets, rows, channels, rule, tolerance, unit):
+    """Every cell by a loop over its scan's points: (row, channel, point,
+    n_points, mz, intensity), the tolerance one number or one per channel."""
+    tol = np.broadcast_to(np.asarray(tolerance, np.float64), channels.shape)
+    out = []
+    for j, r in enumerate(rows):
+        a, b = offsets[r], offsets[r + 1]
+        for m, q in enumerate(channels):
+            half = tol[m] * q * 1e-6 if unit == "ppm" else tol[m]
+            ks = [k for k in range(b - a) if q - half <= points[a + k] <= q + half]
+            if not ks:
+                continue
+            if rule == "any":
+                best = max(ks, key=lambda k: (intensity[a + k], -k))
+                out.append((j, m, best, len(ks), points[a + best], intensity[a + best]))
+            else:
+                out.extend((j, m, k, 1, points[a + k], intensity[a + k]) for k in ks)
+    return out
+
+
+def _all_rows(m):
+    return [(int(r), int(c), int(p), int(n), float(z), float(x)) for r, c, p, n, z, x in
+            zip(m.row, m.channel, m.point, m.n_points, m.mz, m.intensity)]  # fmt: skip
+
+
+@pytest.mark.parametrize("unit,tolerance", [("ppm", 20.0), ("Da", 0.35)])
+@pytest.mark.parametrize("seed", range(3))
+def test_any_is_the_most_intense_point_and_the_count_under_both_kernels(unit, tolerance, seed):
+    rng = np.random.default_rng(seed)
+    points, intensity, offsets, channels = _block(rng, tolerance=tolerance, unit=unit)
+    # Ties in intensity go to the lower m/z.
+    intensity = np.round(intensity, -5)
+    rows = np.array([0, 3, 4, 5, 8, 9, 13, 17, 20, 24])
+    want = _brute(points, intensity, offsets, rows, channels, "any", tolerance, unit)
+    assert any(w[3] > 1 for w in want)  # some cells hold several points
+    for kernel in (match_by_channel, match_by_point):
+        got = kernel(points, intensity, offsets, rows, channels, rule_named("any"), tolerance, unit)
+        assert _all_rows(got) == want, kernel.__name__
+    # n_points is the count ``all`` gives the cell.
+    every = match_by_channel(points, intensity, offsets, rows, channels, AllWithin(), tolerance, unit)
+    cells, counts = np.unique(np.c_[every.row, every.channel], axis=0, return_counts=True)
+    assert [(int(r), int(c), int(n)) for (r, c), n in zip(cells, counts)] == [w[:2] + (w[3],) for w in want]
+
+
+@pytest.mark.parametrize("unit", ["ppm", "Da"])
+@pytest.mark.parametrize("rule", ["nearest", "all", "sum", "any"])
+def test_a_tolerance_per_channel_is_the_same_under_both_kernels(unit, rule):
+    rng = np.random.default_rng(21)
+    points, intensity, offsets, channels = _block(rng, tolerance=20.0, unit=unit)
+    rows = np.arange(25)
+    # Some channels narrow, some wide, some at a point's exact distance.
+    tol = rng.choice([5.0, 20.0, 80.0] if unit == "ppm" else [0.01, 0.35, 1.3], channels.size)
+    a = match_by_channel(points, intensity, offsets, rows, channels, rule_named(rule), tol, unit)
+    b = match_by_point(points, intensity, offsets, rows, channels, rule_named(rule), tol, unit)
+    for f in ("row", "channel", "point", "n_points"):
+        np.testing.assert_array_equal(getattr(a, f), getattr(b, f), err_msg=f)
+    for f in ("mz", "intensity"):
+        np.testing.assert_array_equal(getattr(a, f).view(np.int64), getattr(b, f).view(np.int64))
+    # Each channel is matched as it would be alone at its own tolerance.
+    for value in np.unique(tol):
+        at = np.flatnonzero(tol == value)
+        alone = match_by_channel(points, intensity, offsets, rows, channels[at], rule_named(rule), value, unit)
+        mine = np.isin(a.channel, at)
+        np.testing.assert_array_equal(at[alone.channel], a.channel[mine])
+        np.testing.assert_array_equal(alone.row, a.row[mine])
+        np.testing.assert_array_equal(alone.intensity, a.intensity[mine])
+    if rule in ("all", "any"):
+        assert _all_rows(a) == _brute(points, intensity, offsets, rows, channels, rule, tol, unit)
+
+
+@pytest.mark.parametrize("kernel", [match_by_channel, match_by_point])
+def test_any_takes_the_most_intense_finite_point_beside_a_nan(kernel):
+    # Codex's review of §1.5: maximum.reduceat gave NaN for [1, NaN, 20], so
+    # every point was "top" and the first, 1, won.
+    points = np.array([100.0, 100.001, 100.002, 200.0, 200.001])
+    intensity = np.array([1.0, np.nan, 20.0, np.nan, np.nan])
+    offsets = np.array([0, 5])
+    channels = np.array([100.001, 200.0005])
+    got = kernel(points, intensity, offsets, np.array([0]), channels, rule_named("any"), 0.01, "Da")
+    assert _all_rows(got)[0] == (0, 0, 2, 3, 100.002, 20.0)
+    # A cell of NaNs alone takes its first point.
+    row = _all_rows(got)[1]
+    assert row[:4] == (0, 1, 3, 2) and np.isnan(row[5])
+
+
+# ── Codex's second review of §1.5 ─────────────────────────────────────
+
+
+def test_channels_of_tolerances_that_differ_are_matched_channel_driven():
+    """Codex's second review: one channel of 9 Da among 0.0001 Da ones
+    widened every point's lookup, so point-driven made every (point,
+    channel) pair a candidate: 4.5, 18.0 and 72.1 MB for 250, 500 and 1,000
+    channels, against 0.08 to 0.29 channel-driven. ``auto`` now takes the
+    channel-driven kernel when tolerances differ; the rows are the same."""
+    import tracemalloc
+
+    peak = {}
+    for n in (250, 1000):
+        mz = np.linspace(400.0, 408.0, n)
+        tol = np.full(n, 0.0001)
+        tol[0] = 9.0
+        tracemalloc.start()
+        got = match_group(mz, np.ones(n), np.array([0, n]), np.array([0]), mz, rule_named("any"), tol, "Da",
+                          max_elements=5000)  # fmt: skip
+        peak[n] = tracemalloc.get_traced_memory()[1]
+        tracemalloc.stop()
+        point = match_group(mz, np.ones(n), np.array([0, n]), np.array([0]), mz, rule_named("any"), tol, "Da",
+                            kernel="point", max_elements=5000)  # fmt: skip
+        for f in ("row", "channel", "point", "n_points"):
+            np.testing.assert_array_equal(getattr(got, f), getattr(point, f), err_msg=f)
+        assert got.n == n
+    assert peak[1000] < 2e6 and peak[1000] < 6 * peak[250], peak
+
+
+@pytest.mark.parametrize("rule", ["nearest", "all", "sum", "any"])
+@pytest.mark.parametrize("points", [[100.0, np.nan], [100.0, 100.001, np.nan], [100.0, np.nan, 100.001],
+                                    [np.nan, 100.0], [np.nan, np.nan]])
+def test_a_point_of_no_m_z_is_never_a_match_and_hides_none(rule, points):
+    """Codex's second review: a NaN m/z broke the channel-driven kernel's
+    sorted search, so [100, NaN] matched nothing channel-driven and point 0
+    point-driven, and [100, NaN, 100.001] matched 1 point against 2. A
+    point of no m/z is dropped before either kernel, keeping every other
+    point's id."""
+    mz = np.array(points)
+    intensity = np.arange(mz.size, dtype=float) + 1
+    offsets = np.array([0, mz.size])
+    a = match_by_channel(mz, intensity, offsets, np.array([0]), np.array([100.0]), rule_named(rule),
+                         np.array([20.0]), "ppm")  # fmt: skip
+    b = match_by_point(mz, intensity, offsets, np.array([0]), np.array([100.0]), rule_named(rule),
+                       np.array([20.0]), "ppm")  # fmt: skip
+    for f in ("row", "channel", "point", "n_points"):
+        np.testing.assert_array_equal(getattr(a, f), getattr(b, f), err_msg=f)
+    finite = np.flatnonzero(np.isfinite(mz) & (np.abs(mz - 100.0) <= 100.0 * 20e-6))
+    assert set(a.point[a.point >= 0].tolist()) <= set(finite.tolist())
+    assert int(a.n_points.sum()) == (finite.size if rule != "nearest" else min(finite.size, 1))
