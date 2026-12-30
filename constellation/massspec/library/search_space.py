@@ -261,8 +261,14 @@ SEARCH_SPACE_LAYOUT = 4
 #: now such a space kept the key of one that recorded it, boundaries F5),
 #: and UNIMOD:923 is chemistry, not a label (science F6).
 #:
-#: ``labels`` 3 (2026-12-29, Codex's review of §2 at 21b0705, H3 and H2,
-#: decision 125): a form whose label has no atom of its element left is
+#: ``labels`` 3 (2026-12-27, the merge of §2 with PR B): core refuses a
+#: depleted global label (``<12C>``) and two global labels of one element
+#: (``<13C><13C>``, ``<D><2H>``; §1.3's eighth Claude review, interim until
+#: the reweighting follow-up), so a labelled space made before is rebuilt,
+#: and refused if it was labelled so.
+#:
+#: ``labels`` 4 (2026-12-29, Codex's review of §2 at 21b0705, H3 and H2,
+#: decision 125; 3 on §2 alone, 4 here after PR B's 3): a form whose label has no atom of its element left is
 #: its unlabelled molecule's row (``<34S>PEPTIDEK`` is ``PEPTIDEK``,
 #: spelled without the label where any route writes it so), and a decoy
 #: is compared with the targets the same way.
@@ -290,7 +296,7 @@ SEARCH_SPACE_LAYOUT = 4
 #: ``reverse_protein`` 2 (2026-12-29, decision 126, M-2): reverse-protein
 #: decoys are refused beside initiator-Met excision and residue-loss rules,
 #: as beside declared termini; a space made so is rebuilt (and refused).
-MODE_REVISIONS: Mapping[str, int] = {"deletions": 3, "reverse_protein": 2, "residue_chemistry": 6, "labels": 3}
+MODE_REVISIONS: Mapping[str, int] = {"deletions": 3, "reverse_protein": 2, "residue_chemistry": 6, "labels": 4}
 
 #: Met-loss (UNIMOD:765): the initiator Met taken off, which
 #: initiator-Met excision also does (the fifth Claude review of §2, science F7).

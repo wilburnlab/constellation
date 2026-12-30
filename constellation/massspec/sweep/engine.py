@@ -51,9 +51,16 @@ from constellation.massspec.bundle import (
     scan_range_shards,
 )
 from constellation.massspec.sweep.claims import Claims, claims_table, find_claims
-from constellation.massspec.sweep.evidence import Evidence, EvidenceGate, count_evidence, decide
+from constellation.massspec.sweep.evidence import Evidence, EvidenceGate, count_evidence, decide, possible_channels
 from constellation.massspec.sweep.kernel import match_group
-from constellation.massspec.sweep.queries import FRAGMENTS, QueryPlan
+from constellation.massspec.sweep.queries import (
+    _EXPERIMENTAL_WARNED,
+    EXPERIMENTAL_KEY,
+    FRAGMENTS,
+    QueryPlan,
+    custom_registrations,
+    begin_experimental,
+)
 from constellation.massspec.sweep.reduce import (
     AXIS_DIGEST_KEY,
     RUN_KEY,
@@ -254,8 +261,8 @@ class SweepResult:
             files = self.parts[name]
             schema = self.schemas[name]
             self.tables[name] = (
-                pq.read_table(files[0]) if len(files) == 1
-                else pa.concat_tables([pq.read_table(f) for f in files])
+                pq.read_table(files[0], partitioning=None) if len(files) == 1
+                else pa.concat_tables([pq.read_table(f, partitioning=None) for f in files])
                 if files else schema.empty_table()
             )  # fmt: skip
         table = self.tables[name]
@@ -436,7 +443,7 @@ def _scan_metadata(bundle: Path, window: tuple[int, int] | None = None, *, sourc
     its corrected m/z (``Ledger.on_axis``)."""
     path = bundle / "scan_metadata.parquet"
     context = [c for c in _SCAN_CONTEXT if c in pq.read_schema(path).names]
-    t = pq.read_table(path, columns=["scan", "level", "rt", "isolation_lower", "isolation_upper", *context]).sort_by("scan")
+    t = pq.read_table(path, columns=["scan", "level", "rt", "isolation_lower", "isolation_upper", *context], partitioning=None).sort_by("scan")
     n = t.num_rows
 
     def opt(name):
@@ -931,9 +938,13 @@ def _map_block_parts(block: _Block, plan: QueryPlan, settings: SweepSettings, *,
                         claims.append(find_claims(level, block.scan[row], point, query, channel,
                                                   m.mz[sel], m.intensity[sel]))  # fmt: skip
             if shadowed is not None:
+                # Each channel's positions on its ion's own isotopes (neither
+                # a hit nor exposed: M7, M2, S2; the plan's one rule for every
+                # path, ``QueryPlan.own_positions_at``).
+                own = plan.own_positions_at(level, channel_at, shadowed)
                 shadows_out.append(_group_shadows(block, g.rows, channel_mz, charge_of[channel_at], channel_query,
                                                   channel_at - channels.offsets[channel_query], m, eligible,
-                                                  shadowed, level, kw, (rt_lo, rt_hi), assigned))  # fmt: skip
+                                                  shadowed, level, kw, (rt_lo, rt_hi), assigned, own))  # fmt: skip
             if want_matches and settings.claims and rule.name in WINDOW_RULES:
                 # A sum (or any) is one match per window; its claims are the window's points.
                 a = match_group(block.mz, block.intensity, block.offsets, g.rows, channel_mz,
@@ -946,9 +957,17 @@ def _map_block_parts(block: _Block, plan: QueryPlan, settings: SweepSettings, *,
                                           channel_at[a.channel[sel]] - channels.offsets[query], a.mz[sel],
                                           a.intensity[sel]))  # fmt: skip
             if gate is not None and (level > 1 or gate.min_isotopes is not None):
+                ev_at, ev_query = channel_at, channel_query
+                if level > 1:
+                    # A fragment isotope its window could not have sent is no
+                    # evidence (``evidence.possible_channels``; Codex's review of §1.3).
+                    can = possible_channels(plan, channels, channel_at, channel_query, block.lower[g.rows[0]],
+                                            block.upper[g.rows[0]])  # fmt: skip
+                    if not can.all():
+                        ev_at, ev_query = channel_at[can], channel_query[can]
                 evidence_out.append(
                     count_evidence(block.mz, block.intensity, block.offsets, g.rows, block.scan, channels,
-                                   channel_at, channel_query, eligible, tolerance, unit, gate.top_peaks,
+                                   ev_at, ev_query, eligible, tolerance, unit, gate.top_peaks,
                                    by_charge=level == 1)  # fmt: skip
                 )
             yield _MapOut(Matches.concat(matches_out), Evidence.concat(evidence_out), Claims.concat(claims),
@@ -958,7 +977,8 @@ def _map_block_parts(block: _Block, plan: QueryPlan, settings: SweepSettings, *,
 
 def _group_shadows(block, rows, channel_mz, charge, channel_query, ordinal, m, eligible, shadowed: ShadowSettings,
                    level: int, kw, bounds: tuple[np.ndarray, np.ndarray],
-                   assigned: np.ndarray | None = None) -> Shadows:  # fmt: skip
+                   assigned: np.ndarray | None = None,
+                   own: np.ndarray | None = None) -> Shadows:  # fmt: skip
     """One window group's shadows (``sweep.shadows``): of its matched cells
     (``m``, the level's matches, held to eligibility), or of every eligible
     cell, matched or not. Eligible cells are found from each query's
@@ -982,7 +1002,7 @@ def _group_shadows(block, rows, channel_mz, charge, channel_query, ordinal, m, e
             keep = np.r_[True, (cell_row[1:] != cell_row[:-1]) | (cell_channel[1:] != cell_channel[:-1])]
             cell_row, cell_channel = cell_row[keep], cell_channel[keep]
         return _shadow_rows(block, rows, channel_mz, charge, channel_query, ordinal, cell_row, cell_channel,
-                            shadowed, level, kw)  # fmt: skip
+                            shadowed, level, kw, own)  # fmt: skip
     if channel_query.size == 0 or rows.size == 0:
         return Shadows.empty()
     # The group's queries, each with its channels together.
@@ -1005,7 +1025,7 @@ def _group_shadows(block, rows, channel_mz, charge, channel_query, ordinal, m, e
             n = n_ch[q]
             out.append(_shadow_rows(block, rows, channel_mz, charge, channel_query, ordinal,
                                     np.repeat(pair_row[at:stop], n), ragged_arange(start[q], n), shadowed, level,
-                                    kw))  # fmt: skip
+                                    kw, own))  # fmt: skip
             done, at = int(ends[stop - 1]), stop
 
     fixed = np.zeros(queries.size, bool) if assigned is None else assigned[queries] >= 0
@@ -1052,7 +1072,8 @@ _SHADOW_ARRAYS = 8
 
 
 def _shadow_rows(block, rows, channel_mz, charge, channel_query, ordinal, cell_row, cell_channel,
-                 shadowed: ShadowSettings, level: int, kw) -> Shadows:  # fmt: skip
+                 shadowed: ShadowSettings, level: int, kw,
+                 own: np.ndarray | None = None) -> Shadows:  # fmt: skip
     """The shadows of the cells (``cell_row``, ``cell_channel``) that have
     any, a bounded chunk of them at a time, each cell's positions matched in
     its own scan alone (``shadows.shadow_cells``). A cell whose channel its
@@ -1063,7 +1084,9 @@ def _shadow_rows(block, rows, channel_mz, charge, channel_query, ordinal, cell_r
     (``exposed_hits``: a hit at a position not acquired, from a point within
     the tolerance of it but inside the range, is in the pilot's ``count``
     and not in a rate over ``exposed``; Codex's third review of §1.5 found
-    40 hits over 39 exposed)."""
+    40 hits over 39 exposed). A position on the cell's ion's own isotopes
+    (``own``: each channel's ``shadows.own_positions`` bit mask, from
+    ``QueryPlan.own_positions_at``) is neither (M7, M2, S2)."""
     from constellation.massspec.sweep.shadows import exposure
 
     budget = _shadow_budget(shadowed, kw)
@@ -1076,8 +1099,9 @@ def _shadow_rows(block, rows, channel_mz, charge, channel_query, ordinal, cell_r
             seen = ledger.acquired(ledger_rows[rows[cr]], channel_mz[cc])
             if not seen.all():
                 cr, cc = cr[seen], cc[seen]
+        mine = None if own is None else np.asarray(own, np.int64)[cc]
         at, count, intensity, hits = shadow_cells(block.mz, block.intensity, block.offsets, rows, channel_mz,
-                                                  charge, cr, cc, shadowed, finite=True,
+                                                  charge, cr, cc, shadowed, finite=True, own=mine,
                                                   max_elements=kw.get("max_elements"))  # fmt: skip
         if at.size == 0:
             continue
@@ -1085,7 +1109,7 @@ def _shadow_rows(block, rows, channel_mz, charge, channel_query, ordinal, cell_r
         row = rows[cr[at]]
         exposed, acquired = exposure(ledger if ledger_rows is not None else None,
                                      ledger_rows[row] if ledger_rows is not None else row, channel_mz[c], charge[c],
-                                     shadowed, mask=True)  # fmt: skip
+                                     shadowed, mask=True, own=None if mine is None else mine[at])  # fmt: skip
         out.append(Shadows(query=channel_query[c], level=np.full(at.size, level, np.int8),
                            scan=block.scan[row], channel=ordinal[c], count=count, intensity=intensity, hits=hits,
                            exposed=exposed, exposed_hits=_exposed_hits(shadowed, count, hits, acquired)))  # fmt: skip
@@ -1158,7 +1182,7 @@ def _batch(plan, queries, out: _MapOut, ledger, order, settings, shared, *, pres
         return batch
     frag = _fragment_level(plan)
     has = (
-        plan.fragments.counts()[queries] > 0
+        plan.fragments.counts(queries) > 0
         if plan.fragments is not None and frag is not None
         else np.zeros(queries.size, dtype=bool)
     )
@@ -1331,6 +1355,11 @@ def sweep(
     if not isinstance(source, pa.Table):  # either layout: a sweep matches a run's scans in time
         require_scans(read_bundle_manifest(Path(source)), source, "a sweep")
     _check_outputs(reducers, settings)
+    # A plan made or edited otherwise than by compile_queries is held to its
+    # queries' chemistry here, as writing it for the workers holds it, so a
+    # sweep in memory and one on disk take and refuse the same plans (the
+    # third Claude review of §1.3, M-1).
+    plan._verify()
     _check_gate(plan, settings)
     if layout not in LAYOUTS:
         raise ValueError(f"layout must be one of {LAYOUTS}, not {layout!r}")
@@ -1383,13 +1412,22 @@ def sweep(
                                  f"bundle no one is writing")  # fmt: skip
     joined = bundle_read is not None and any(map(joins_by_run, reducers))
     settings = replace(settings, _run=run_identity(Path(source), read=bundle_read) if joined else None)
-    if layout == "precursor_major":
-        from constellation.massspec.sweep.precursor_major import sweep_precursor_major
+    # A labelled plan takes experimental paths (PI, 2026-12-26: no labelled
+    # test data): warned once a sweep, here, and named in every output's
+    # metadata; its parts and workers do not warn again.
+    experimental, warned = begin_experimental(plan, any(lv in plan.levels for lv in (settings.shadows or {})))
+    try:
+        if layout == "precursor_major":
+            from constellation.massspec.sweep.precursor_major import sweep_precursor_major
 
-        result = sweep_precursor_major(source, plan, settings, reducers, workers, work_dir, progress, window,
-                                       spill_dir=spill_dir, read=bundle_read)  # fmt: skip
-    else:
-        result = _sweep(source, plan, settings, reducers, workers, work_dir, progress, window, spill_dir=spill_dir)
+            result = sweep_precursor_major(source, plan, settings, reducers, workers, work_dir, progress, window,
+                                           spill_dir=spill_dir, read=bundle_read)  # fmt: skip
+        else:
+            result = _sweep(source, plan, settings, reducers, workers, work_dir, progress, window,
+                            spill_dir=spill_dir)  # fmt: skip
+    finally:
+        if warned is not None:
+            _EXPERIMENTAL_WARNED.reset(warned)
     if read is not None or settings._run is not None:
         # The points read are the run named: read again, after the workers
         # (Codex's fourth review of §1.5: points replaced after the parent
@@ -1436,6 +1474,8 @@ def sweep(
         # stamp alone); a sweep of one rule is stamped as before.
         stamp[b"x.massspec.sweep.rules"] = json.dumps(
             {str(lv): settings.rule_for(lv).name for lv in sorted(set(plan.levels))}).encode()  # fmt: skip
+    if experimental:
+        stamp[EXPERIMENTAL_KEY] = json.dumps(experimental).encode()
     if settings.shadows:
         stamp[b"x.massspec.sweep.shadows"] = json.dumps(
             {str(lv): sh.describe() for lv, sh in sorted(settings.shadows.items())}).encode()  # fmt: skip
@@ -1460,7 +1500,7 @@ def _window(source, scan_range, rt_range) -> tuple[int, int] | None:
     if isinstance(source, pa.Table):
         scan, rt = source.column("scan").to_numpy(), _f64(source.column("rt"))
     else:
-        meta = pq.read_table(Path(source) / "scan_metadata.parquet", columns=["scan", "rt"])
+        meta = pq.read_table(Path(source) / "scan_metadata.parquet", columns=["scan", "rt"], partitioning=None)
         scan, rt = meta.column("scan").to_numpy(), _f64(meta.column("rt"))
     inside = scan[(rt >= t0) & (rt <= t1)]
     if inside.size == 0:
@@ -1610,7 +1650,7 @@ def _spill_estimate(bundle: Path, ledger: Ledger, held: int, window, matched_cel
     total = None
     path = bundle / "scan_metadata.parquet"
     if "peak_count" in pq.read_schema(path).names:
-        t = pq.read_table(path, columns=["scan", "peak_count"])
+        t = pq.read_table(path, columns=["scan", "peak_count"], partitioning=None)
         scan = t.column("scan").to_numpy().astype(np.int64)
         count = t.column("peak_count").to_numpy(zero_copy_only=False)
         if not np.isnan(count.astype(np.float64)).any():
@@ -1811,11 +1851,23 @@ class _OutputSpill:
 _WORKER: dict[str, object] = {}
 
 
-def _init_worker() -> None:
+def _init_worker(registrations=None) -> None:
     import torch
 
     torch.set_num_threads(1)
     _die_with_parent()
+    # The run's experimental warning is the parent's, given once.
+    import warnings
+
+    from constellation.core.warnings import ExperimentalWarning
+
+    warnings.simplefilter("ignore", ExperimentalWarning)
+    # The caller's custom modifications and losses, which a spawned process
+    # does not run (the third Claude review of §1.3, L-1).
+    if registrations is not None:
+        from constellation.massspec.sweep.queries import register_custom_chemistry
+
+        register_custom_chemistry(registrations)
 
 
 def _die_with_parent() -> None:
@@ -1863,7 +1915,7 @@ def _worker_plan(work: Path) -> QueryPlan:
 
 
 def _read_ledger(path: Path) -> Ledger:
-    t = pq.read_table(path)
+    t = pq.read_table(path, partitioning=None)
     scan = t.column("scan").to_numpy().astype(np.int64)
     ledger = Ledger(
         scan=scan,
@@ -2304,7 +2356,8 @@ def _sweep_on_disk(bundle, plan, settings, reducers, workers, work: Path, progre
         scan_range_shards(bundle, target_rows=settings.shard_rows, scan_range=window) if resume is None else [None]
     )
     pool = (
-        ProcessPoolExecutor(max_workers=workers, mp_context=get_context("spawn"), initializer=_init_worker)
+        ProcessPoolExecutor(max_workers=workers, mp_context=get_context("spawn"), initializer=_init_worker,
+                            initargs=(custom_registrations(),))  # fmt: skip
         if workers > 1
         else _Inline()
     )
@@ -2344,7 +2397,7 @@ def _on_disk_stages(executor, bundle, plan, settings, reducers, work: Path, prog
         meta, blocks, held = resume
         _map_stream(work, 0, plan, meta, blocks, settings, pending=held)
     for f in sorted((work / "scans").glob("shard-*.parquet")):
-        t = pq.read_table(f)
+        t = pq.read_table(f, partitioning=None)
         rows = ledger.rows_of(t.column("scan").to_numpy().astype(np.int64))
         ledger.n_points[rows] = t.column("n_points").to_numpy()
         found = pc.is_valid(t.column("floor")).to_numpy(zero_copy_only=False)
@@ -2353,7 +2406,7 @@ def _on_disk_stages(executor, bundle, plan, settings, reducers, work: Path, prog
     _write(ledger.table(), work / "scans.parquet")
     counts = np.zeros(plan.n_queries, dtype=np.int64)
     for f in sorted((work / "matches").glob("shard-*.parquet")):
-        q = pq.read_table(f, columns=["query"]).column("query").to_numpy()
+        q = pq.read_table(f, columns=["query"], partitioning=None).column("query").to_numpy()
         counts += np.bincount(q, minlength=plan.n_queries)
     buckets = _buckets(_reduce_weights(plan, ledger, settings, reducers, counts), settings.reduce_rows)
     paths = _run(executor, _reduce_bucket,

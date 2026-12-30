@@ -1849,6 +1849,133 @@ stale comments, fixed in the session leading the round with tests in `tests/test
 No version changes: `MzAxis` refuses curves it accepted (float16 columns, duplicated columns), which window
 totals already took as none when stored.
 
+## The fragment isotope envelope (2026-12-25, `feat/ladder-fragment-envelope`, §1.3 of the ladder-evidence plan)
+
+When a window transmits heavier precursor isotopes, their extra neutrons go to the fragment or to its
+complement, so a fragment's monoisotopic share is less than the transmitted share and some of it is
+at the fragment's M+1. The model is exact for given compositions: J_F(i) = P_F(i) · Σ_k T_k P_C(k − i),
+whose sum over i is the transmitted share S.
+
+- **`massspec.peptide.fragment_envelope`**, pure (it imports nothing of the sweep):
+  `fragment_compositions` (b and y ions' neutral natural-abundance fragment and complement, from
+  prefix peptides in one `natural_abundance_compositions` call; F + C is the precursor's natural
+  composition exactly, labels and heavy modifications included), `fragment_envelopes` (P_F and P_C to
+  the precursor envelope's length K, each row computed at a fixed width so its values are its own
+  whatever it is computed beside; the fragment's own `extent` at 1 − `tail` and the `truncated` share
+  past it), `joint_shares` (a loop over the shift k − i, never over ions). A global label on H or O
+  is refused with the reason (since the Claude review: not modelled, reason `label_refused`). Other ion types, neutral-loss ions and peptides with a bare mass delta
+  are NaN with a reason code (`REASONS`).
+- **Fragment isotope channels:** `ChannelSettings.fragment_isotopes` (default 1, today's channels).
+  With n > 1 each fragment channel the selection kept is followed by its isotopes 1..n − 1, at
+  `ISOTOPE_MASS_DIFF` / z_f apart, the same `evidence_key` (the gate counts one ion once, tested), and
+  abundance NaN. The selection (minimum m/z, precursor exclusion, acquired range, top N) is the
+  monoisotopic ion's, unchanged; an isotope channel past the scan's acquired range is not a cell, as
+  for any channel. The setting is in the settings' JSON and repr only when it is not 1, so a plan, a
+  scorer record and every key without it are the bytes they were.
+- **Every table that names a channel** (the plan's channel table, `Cells.table()`, point claims, the
+  XIC trace) writes a fragment's `isotope` when its plan makes fragment isotope channels, and null
+  otherwise, as before. No schema version moved: the column was nullable and is filled only under the
+  new setting.
+- **`QueryBatch.fragment_envelope(level=2, queries=None)`** (`sweep.fragment_envelope`): per eligible
+  pair, sorted as `transmission` sorts them, and each of the query's fragment channels, J at the
+  channel's isotope, with S per pair, `conditional()` (J / S, NaN where S = 0), `past_extent`,
+  `truncated` and the reason; `.to_dense(dense)` lays it onto a dense view's `[Q, S, C]`. It is
+  computed from the plan (each distinct sequence of the call parsed once), so no plan column was added.
+  Tested equal to the pure function, and identical in scan-major in memory, on two workers, spilled,
+  precursor-major on one and two workers, and on a plan written and read again.
+- **Consumers.** The KL scorer refuses fragment isotopes (`score_acquisition` and `KlScorer.reduce`):
+  its fragment table has no isotope column and its model is the monoisotopic ladder.
+  `spectra.annotate` and `spectra.consensus` build their own settings and cannot receive the setting.
+  The dense view carries `isotope` per channel already; overlap groups, shadows and the evidence gate
+  treat an isotope channel as any channel (its shadows are its own). `quant.chromatogram._query_ions`
+  (the retired indexed mode's) drops a fragment's isotope, and nothing calls it.
+- **Unmeasured:** what n > 1 costs a sweep (n times the fragment channels, cells and shadows), and
+  what `fragment_envelope` costs a batch on a real run.
+- **After Codex's re-review (2026-12-25; the ladder-evidence plan's §1.3 decisions 12–18):** a plan
+  records its chemistry revision (`x.massspec.sweep.chemistry`, 2) and a plan of another is refused, a
+  plan from before is read only where nothing since changes it; `read` holds a plan's files to the
+  digest `write` records (`x.massspec.sweep.plan_digest`, and `…isolation_envelope_digest` for a
+  stored envelope), and a given envelope is held to it or to the one its queries give; the channel
+  table's values are cast safely, in order, and one ion per isotope block; targets match their
+  queries' charges; a plan's checked arrays are read-only. Isotope channel masses are each
+  composition's own, bit for bit, whatever they are compiled beside. The gate holds a fragment
+  isotope channel to what its ion and complement can carry. A shadow on the ion's own isotopes is
+  neither a hit nor exposed (M7, `shadows.own_positions`), in the map, cells and the dense view; with
+  isotopes to M+3 nothing changes. The co-isolation share of a query whose envelope is not known is
+  unknown. No sweep schema version moved: no table's columns changed (the Claude review below found
+  that the shadow values had changed, and moved it).
+- **After the Claude review of §1.3 (2026-12-25; the ladder-evidence plan's §1.3 decisions
+  19–25).** For the sweep:
+  - **Shadows (decision 20; §1.5's S2 made here).** A shadow position on the ion's own isotope is
+    neither a hit nor exposed wherever the plan places that isotope (now at both ends: an MS1 plan
+    with negative `isotope_offsets` counted its own M−4) and wherever the ion has it physically
+    within the position's tolerance (above the plan's highest; below its lowest where that is
+    negative): `shadows.own_positions(isotope, bottom, top, mz, charge, settings)` with
+    `shadows.isotope_bounds(channels, at, fragment_isotopes)`, computed for the asked channels only
+    (`QueryPlan.isotope_top` and `shadows.isotope_tops` are gone). The positions excluded for a
+    monoisotopic channel are the table in "Decisions after the Claude review of §1.5" above, held by
+    a test; an ion alone with its envelope at 1000 Th 2+ read h = 11 and now 0. **A PI decision:
+    the prototype's chance count included these positions**, so its numbers need the positions
+    kept, and a ladder `feature_version` that counts shadows bumps (PR A's, on merge).
+    `count="points"` and the parity tests are unchanged. `SWEEP_SCHEMA_VERSION` 13 (values of the
+    shadow table changed, not its columns).
+  - **The gate (decisions 21, 22).** The reach rule holds wherever the reach is known, an
+    unmodelled envelope relaxing only the window test; the reach is composed for the window group's
+    queries alone and kept (`QueryPlan.fragment_reach_at`), not for the whole plan in every worker
+    (17.7 s and 2.2 GB at 400,000 queries before, 0.017 s and nothing measurable after, for a group
+    of 50). A monoisotopic channel is not judged against its complement's reach (recorded, not
+    checked).
+  - **Plans (decisions 19, 23).** A plan without a chemistry revision, or of other chemistry data
+    (`x.massspec.sweep.chemistry_data`), is recomputed (derived precursor m/z, MS1 channels, fragment
+    m/z, envelope) and refused where it differs; `targets.parquet` is bound by a digest
+    (`x.massspec.sweep.targets_digest`) that a plan of a revision must have; a plan's channels and
+    envelope carry their source; copies are frozen; `from_tables` refuses channel rows that
+    contradict their query. A read at 200,000 queries: 2.3 → 3.1–3.4 s, peak RSS unchanged. The
+    plan digest (7.1 s at 1M queries, each read) is left as it is.
+  - **`QueryBatch`**: `eligible`, `header`, `cells`, `shadows_of` and `eligible_cells_of` take the
+    batch's queries alone, ascending; `fragment_envelope` gives a globally H/O-labelled query NaN
+    with `label_refused` instead of raising for the batch, and envelopes are exactly 0 past their
+    reach.
+
+- **After the second Claude review of §1.3 (2026-12-26; the ladder-evidence plan's §1.3 decisions
+  26–30).** For the sweep:
+  - **Shadows (decision 26, the PI's bounds).** An ion's own isotopes run from its lightest form (0
+    unlabelled, whatever offsets the plan places; its labels' spans when labelled) to its reach,
+    past which a position is chance even where the plan places the isotope, and none below
+    `OWN_ISOTOPE_FLOOR` (10⁻⁶) of its apex (`ShadowSettings.own_floor`, recorded with the shadow
+    settings; YLYEIARRHPYFYAPELLYYANK 3+/4+: 20 → 10 excluded); within that, a position
+    is the ion's own where the plan places the isotope or where the isotope's own mean m/z
+    (`isotope_mass_defects`) is within its tolerance. One computation for the map, cells and dense
+    view, `QueryPlan.own_positions_at`, kept per plan for the queries asked (0.8–1.3 ms a query the
+    first time at MS2 with three fragment isotopes, 62–350 µs at MS1). The measured table above
+    holds where nothing is known of the ion. `SWEEP_SCHEMA_VERSION` 14.
+  - **Plans (decisions 27–29).** Every plan not read whole under its own digest is recompiled,
+    fragment isotope rows included; runtime modifications are in the chemistry digest; a targets
+    digest binds wherever recorded, and a plan without one refuses targets its queries cannot vouch
+    for; a part's source cannot be cleared; caller arrays are copied; impossible fragment charges
+    and abundances are refused. `XIC_TRACE_SCHEMA_VERSION` 4 (gated traces follow the reach rule).
+
+- **After the fourth Claude review of §1.3 (2026-12-26; the ladder-evidence plan's §1.3 decisions
+  35–47).** For the sweep: a labelled ion's lighter forms are floored by each labelled atom's
+  enrichment (`ShadowSettings.enrichment`, 99 atom %, `label_enrichment` per label) and convolved
+  with its natural isotopes; every label path is **experimental; needs SILAC test data** (a sweep
+  warns once with `core.warnings.ExperimentalWarning` and stamps `x.massspec.sweep.experimental`);
+  own positions are computed at an internal tail (the floor × 10⁻⁶), not `Isolation.tail`; the
+  sweep's files are read with `partitioning=None` (a `work_dir` holding `=` failed);
+  `QueryPlan.verified` is the chemistry it was given under, across pickling; `with_bounds` moves
+  RT, MS1 bounds and assigned scans and keeps it; `sweep_precursor_major` verifies.
+  `SWEEP_SCHEMA_VERSION` stays 14.
+
+- **After the fifth Claude review of §1.3 (2026-12-26; the ladder-evidence plan's §1.3 decisions
+  48–58).** For the sweep: a labelled ion's isotope below M0 is floored on the sum of its lighter
+  forms' components there, as a natural isotope is on its bin, whether the plan places it or not
+  (R10 2+ owns its M−4); a plan's RT bounds and assigned scans are copied and sealed and held to its
+  query count; `labelled` is decided from the resolved chemistry (a pipe-tagged label warns), and
+  `sweep_precursor_major` warns and marks as `sweep` does (`queries.begin_experimental`); a source's
+  inf, a loss the settings do not make and an enrichment that cannot apply are refused; heavy atoms
+  are checked in `Modification` itself; `verified` keeps its chemistry key while the registries
+  stand. `CHEMISTRY_REVISION` 3 (`[INFO:x|Mod]` is `Mod`); `SWEEP_SCHEMA_VERSION` stays 14.
+
 ## Still to do
 
 - P7: the two-pass gate is built inside a precursor-major unit (`gate_first`, above); the scan-major

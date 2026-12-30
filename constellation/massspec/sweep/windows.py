@@ -147,7 +147,7 @@ from __future__ import annotations
 import json
 import os
 import warnings
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
@@ -545,7 +545,9 @@ def with_ms1_brackets(plan, scans, *, mz_axis: str | None = None):
         latest = _range_extreme(np.fmax(prev_rt, next_rt), f, la, np.fmax)
         ms1_lo = np.where(has & ~np.isnan(earliest), np.fmin(have_lo, earliest), have_lo)
         ms1_hi = np.where(has & ~np.isnan(latest), np.fmax(have_hi, latest), have_hi)
-    return replace(plan, ms1_rt_lo=ms1_lo, ms1_rt_hi=ms1_hi)
+    # Where the queries are looked for, not their chemistry: the plan stays
+    # verified (``QueryPlan._with_where``).
+    return plan._with_where(ms1_rt_lo=ms1_lo, ms1_rt_hi=ms1_hi)
 
 
 # ── which points are counted ─────────────────────────────────────────
@@ -639,7 +641,7 @@ def window_totals(bundle, *, isolation=None, mz_axis: str | None = None, store: 
     if recompute:
         store = False
     elif stages.is_done(where, key):
-        table = pq.read_table(where / "totals.parquet")
+        table = pq.read_table(where / "totals.parquet", partitioning=None)
         meta = table.schema.metadata or {}
         return _kept(WindowTotals(table, key, source=meta[_SOURCE_KEY].decode(), mz_axis=axis_key,
                                   transmission=json.loads(meta[_TRANSMISSION_KEY]), mz_axis_digest=axis_digest,
@@ -934,7 +936,7 @@ def _kept_table(path: Path, key: str) -> pa.Table:
     token = (str(path), key)
     found = _TABLES.get(token)
     if found is None:
-        found = pq.read_table(path)
+        found = pq.read_table(path, partitioning=None)
         if (found.schema.metadata or {}).get(b"x.massspec.sweep.window_totals_key", b"").decode() != key:
             raise ValueError(f"{path} holds window totals of another key than {key}")
         _TABLES[token] = found
@@ -1128,7 +1130,9 @@ def co_isolation(batch, totals: WindowTotals, *, level: int = 2, queries: np.nda
     brackets (a plan widened by :func:`with_ms1_brackets`), matched by a
     rule that names their points (``nearest`` or ``all``), with a channel
     for every isotope of the share's set; where a bracket or an isotope is
-    missing, the query's own MS1 there is unknown. The work is the batch's
+    missing, or the query's envelope is not known (under
+    ``envelope="isotopes"``), the query's own MS1 there is unknown. Under
+    ``envelope="monoisotopic"`` the share's set is M0 alone, by design. The work is the batch's
     queries' (their channels, cells and pairs), never the whole plan's."""
     from constellation.massspec.sweep.kernel import _half
     from constellation.massspec.sweep.reduce import _find_cells
@@ -1255,6 +1259,14 @@ def co_isolation(batch, totals: WindowTotals, *, level: int = 2, queries: np.nda
     # it). Unknown, not 0.
     covered = need_mask != 0
     covered[pair[found < 0]] = False
+    # A query whose envelope is not known (selenium, whose lightest isotope is
+    # not its monoisotopic one: M0 alone, share 1, not modelled) has isotopes
+    # beside M0 that no channel can be asked for, so how much of its MS1 the
+    # window took is unknown (Codex's re-review of §1.3: purity 0.5, not
+    # partial, from M0 alone). A plan gated on M0 alone (``envelope=
+    # "monoisotopic"``) asks for M0's share by design, and is given it.
+    if plan.isolation.envelope != "monoisotopic":
+        covered &= env.modelled[q]
     req_pair = pair[found >= 0]
     req_ch = ch[found[found >= 0]]
     req_mz = iso.mz[req_ch]

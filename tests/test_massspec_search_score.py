@@ -122,6 +122,12 @@ def test_every_query_gets_rows_of_the_candidate_table_with_how_they_were_made(pl
     assert json.loads(meta[b"x.massspec.feature_set"]) == {"name": "kl-trace", "version": 1}
     assert json.loads(meta[b"x.constellation.peak_picker"])["name"] == "peak_picker"
     assert len(meta[b"x.massspec.scorer.key"]) == 32
+    # The chemistry its candidates were computed under is in the key (the
+    # Claude review of §1.3, L1: a signed formula's moved under one key).
+    from constellation.massspec.sweep.queries import CHEMISTRY_REVISION, chemistry_data_digest
+
+    record = json.loads(meta[b"x.massspec.scorer"])
+    assert record["chemistry"] == {"revision": CHEMISTRY_REVISION, "data": chemistry_data_digest()}
     chosen = t.filter(t.column("chosen"))
     # One chosen row per query, targets and decoys alike.
     assert sorted(chosen.column("target_id").to_pylist()) == sorted(targets.column("target_id").to_pylist())

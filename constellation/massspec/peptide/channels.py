@@ -26,6 +26,12 @@ Where fragment abundance comes from is the caller's choice
 classic pre-Prosit DDA scores), or a library's predicted or observed
 intensities (``massspec.library.fragment_abundance``).
 
+**Fragment isotopes** (``ChannelSettings.fragment_isotopes``, 1 by
+default): with n > 1 each fragment channel the selection keeps is followed
+by its isotopes 1..n−1 (:func:`with_fragment_isotopes`), one ion and one
+evidence key, abundance NaN: their model is the joint fragment envelope
+(``peptide.fragment_envelope``), not a share of the ladder.
+
 **Top N** keeps a group's N most abundant channels, in their own order:
 the most abundant isotopes (which for a heavy peptide need not include
 M+0), or a library's most intense fragments (EncyclopeDIA traces 10). It
@@ -36,7 +42,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field, fields, replace
 from typing import Any, Protocol
 
 import numpy as np
@@ -61,6 +67,8 @@ __all__ = [
     "Uniform",
     "isotope_channels",
     "fragment_channels",
+    "with_fragment_isotopes",
+    "check_fragment_isotopes",
     "select_top",
     "concat_channels",
 ]
@@ -73,6 +81,8 @@ FRAGMENTS = 2
 #: enough that the envelope's maximum and its neighbours are among them for
 #: peptides of up to some 10 kDa.
 _TOP_ISOTOPE_WIDTH = 16
+#: The largest MS1 isotope and precursor charge a channel stores (int8).
+_INT8_MAX = 127
 
 
 @dataclass(frozen=True)
@@ -113,6 +123,20 @@ class ChannelSettings:
     #: review of 2026-11-10, D11).
     min_fragment_mz: float | None = None
     precursor_exclusion_th: float | None = None
+    #: Isotopes of each fragment ion to look for: 1 (the default) is its
+    #: monoisotopic channel alone. With n > 1, every fragment channel the
+    #: selection keeps (``min_fragment_mz``, ``precursor_exclusion_th``,
+    #: the acquired range and ``top_fragments``, all decided on the
+    #: monoisotopic ion) is followed by channels for its isotopes 1..n−1
+    #: (ladder-evidence §1.3), which the selection does not see.
+    fragment_isotopes: int = 1
+
+    def __repr__(self) -> str:
+        # The dataclass's own, less ``fragment_isotopes`` at its default, so
+        # that a key or record made from the repr of settings without
+        # fragment isotopes is the same as before them.
+        shown = [f for f in fields(self) if f.repr and not (f.name == "fragment_isotopes" and self.fragment_isotopes == 1)]
+        return f"{type(self).__qualname__}({', '.join(f'{f.name}={getattr(self, f.name)!r}' for f in shown)})"
 
     @classmethod
     def for_scoring(cls) -> ChannelSettings:
@@ -155,6 +179,34 @@ class ChannelSettings:
                 raise ValueError(f"{name} must be a finite m/z >= 0; got {value}")
         if not self.ion_types:
             raise ValueError("ion_types must name at least one ion series")
+        # Each series once: (B, B, Y) made every b ion twice, which a plan
+        # read back takes for an expanded plan rewritten by an older reader
+        # (the Claude review of §1.3).
+        if len({IonType(t) for t in self.ion_types}) != len(self.ion_types):
+            raise ValueError(f"ion_types names a series more than once: {self.ion_types!r}")
+        check_fragment_isotopes(self.fragment_isotopes)
+        # Each loss once: ("H2O", "H2O") was compiled and verified, and a
+        # duplicate stood in for a missing loss in the count that verifies
+        # a plan's losses (Codex's review of §1.3, M1).
+        if self.neutral_losses is not None and len(set(self.neutral_losses)) != len(self.neutral_losses):
+            raise ValueError(f"neutral_losses names a loss more than once: {self.neutral_losses!r}")
+        # What MS1 channels store in int8 (their isotope and precursor
+        # charge): charge 128 was stored as −128 and offset 256 as 0, and the
+        # plan verified, since its check regenerates the same narrowed values
+        # (Codex's review of §1.3).
+        for name in ("charge_range", "fallback_charge_range"):
+            value = getattr(self, name)
+            if value is not None and int(value[1]) > _INT8_MAX:
+                raise ValueError(f"{name} must stay at or below charge {_INT8_MAX}, what a channel stores; got {value!r}")
+        if self.isotope_offsets is not None and any(not -_INT8_MAX - 1 <= int(k) <= _INT8_MAX
+                                                    for k in self.isotope_offsets):  # fmt: skip
+            raise ValueError(f"isotope_offsets must lie in {-_INT8_MAX - 1}..{_INT8_MAX}, what a channel stores; got "
+                             f"{self.isotope_offsets!r}")  # fmt: skip
+        for name in ("n_isotopes", "top_isotopes"):
+            value = getattr(self, name)
+            if value is not None and int(value) > _INT8_MAX + 1:
+                raise ValueError(f"{name} must be at most {_INT8_MAX + 1} (isotopes 0..{_INT8_MAX}, what a channel "
+                                 f"stores); got {value}")  # fmt: skip
 
     def offsets(self) -> tuple[int, ...]:
         if self.isotope_offsets is not None:
@@ -169,8 +221,11 @@ class ChannelSettings:
         return np.where(z >= 1, capped, int(self.max_fragment_charge))
 
     def to_dict(self) -> dict:
-        """The settings as plain data (JSON), for a plan written to disk."""
-        return {
+        """The settings as plain data (JSON), for a plan written to disk.
+        ``fragment_isotopes`` is there only when it is not 1, so a plan or a
+        key over settings without fragment isotopes is the same bytes as
+        before them."""
+        out = {
             "n_isotopes": int(self.n_isotopes),
             "isotope_offsets": None if self.isotope_offsets is None else [int(k) for k in self.isotope_offsets],
             "top_isotopes": self.top_isotopes,
@@ -184,6 +239,9 @@ class ChannelSettings:
             "min_fragment_mz": None if self.min_fragment_mz is None else float(self.min_fragment_mz),
             "precursor_exclusion_th": None if self.precursor_exclusion_th is None else float(self.precursor_exclusion_th),
         }
+        if int(self.fragment_isotopes) != 1:
+            out["fragment_isotopes"] = int(self.fragment_isotopes)
+        return out
 
     @classmethod
     def from_dict(cls, d: Mapping[str, Any]) -> ChannelSettings:
@@ -204,7 +262,41 @@ class ChannelSettings:
             # Absent from plans written before 2026-11-11: no such filter.
             min_fragment_mz=d.get("min_fragment_mz"),
             precursor_exclusion_th=d.get("precursor_exclusion_th"),
+            # Absent: 1 (written only when it is not). Checked as written, not
+            # coerced: int() made 2.5 into 2 and True into 1 (Codex's review).
+            fragment_isotopes=check_fragment_isotopes(d.get("fragment_isotopes", 1)),
         )
+
+
+class _Unbound:
+    """What a set of channels or an envelope records as its ``source``
+    until the first query plan it is part of stamps it: a value of its own,
+    never None, so that ``replace(part, source=None)`` is refused rather
+    than read as "not yet stamped" (the second Claude review of
+    ladder-evidence §1.3, L-3: it let another plan's targets under a
+    plan's channels and envelope again)."""
+
+    __slots__ = ()
+
+    def __repr__(self) -> str:
+        return "UNBOUND_SOURCE"
+
+    def __reduce__(self) -> str:
+        return "UNBOUND_SOURCE"
+
+
+#: A part's ``source`` before a query plan stamps it (:class:`_Unbound`).
+UNBOUND_SOURCE = _Unbound()
+
+
+def check_source(source) -> None:
+    """Refuse a part's ``source`` that is neither :data:`UNBOUND_SOURCE`
+    nor a digest array: None, which cleared a stamp."""
+    if source is UNBOUND_SOURCE:
+        return
+    if source is None or not isinstance(source, np.ndarray):
+        raise ValueError("a part's source is stamped by the query plan it is first part of and is never cleared or "
+                         "given: compile the queries again rather than replacing their targets")  # fmt: skip
 
 
 @dataclass(frozen=True)
@@ -228,8 +320,15 @@ class Channels:
     #: ladder-evidence §1.5). None: the level's, for every channel.
     tolerance: np.ndarray | None = None
     tolerance_unit: str | None = None
+    #: Per query, a digest of what its channels were computed from, set by
+    #: the first query plan they are part of (``sweep.queries.QueryPlan``),
+    #: which refuses them under other targets after; carried by
+    #: :meth:`take`, :func:`concat_channels` and ``replace``.
+    #: :data:`UNBOUND_SOURCE`: not yet part of one (None is refused).
+    source: Any = field(default=UNBOUND_SOURCE, repr=False, compare=False)
 
     def __post_init__(self) -> None:
+        check_source(self.source)
         if (self.tolerance is None) != (self.tolerance_unit is None):
             raise ValueError("a channel tolerance needs its unit, and a unit its tolerances")
         if self.tolerance is not None:
@@ -244,8 +343,14 @@ class Channels:
     def n(self) -> int:
         return int(self.mz.size)
 
-    def counts(self) -> np.ndarray:
-        return np.diff(self.offsets)
+    def counts(self, queries: np.ndarray | None = None) -> np.ndarray:
+        """Each query's count, or that of ``queries`` alone (their offsets
+        subtracted, not the whole plan's diffed and indexed: Codex's
+        re-review of §1.3 found that done for every window group)."""
+        if queries is None:
+            return np.diff(self.offsets)
+        queries = _query_numbers(queries, self.offsets.size - 1)
+        return self.offsets[queries + 1] - self.offsets[queries]
 
     def query_of(self) -> np.ndarray:
         """The query each channel belongs to."""
@@ -258,15 +363,25 @@ class Channels:
     def take(self, queries: np.ndarray) -> Channels:
         """The channels of ``queries`` (positions, in the order given), as
         queries 0, 1, ... of a new set."""
-        queries = np.asarray(queries, dtype=np.int64)
-        counts = self.counts()[queries]
+        queries = _query_numbers(queries, self.offsets.size - 1)
+        counts = self.counts(queries)
         rows = _ragged(self.offsets[queries], counts)
         return replace(
             self,
             offsets=_offsets(counts),
+            source=self.source if self.source is UNBOUND_SOURCE else self.source[queries],
             tolerance=None if self.tolerance is None else self.tolerance[rows],
             **{name: getattr(self, name)[rows] for name in _PER_CHANNEL},
         )
+
+
+def _query_numbers(queries, n: int) -> np.ndarray:
+    """``queries`` as query numbers of a set of ``n``: whole numbers in [0,
+    n). ``counts([-1])`` gave −168, the offsets' last less their first (the
+    Claude review of §1.3); before it, the last query's count."""
+    from constellation.core.validate import integral_array
+
+    return integral_array("query numbers", queries, lo=0, hi=n - 1)
 
 
 #: The per-channel arrays of :class:`Channels`.
@@ -292,8 +407,14 @@ def concat_channels(parts: Sequence[Channels]) -> Channels:
     units = {c.tolerance_unit for c in parts}
     if len(units) != 1:
         raise ValueError(f"channels with tolerances of their own and without, or in several units: {units}")
+    sources = [c.source for c in parts]
+    bound = [x is not UNBOUND_SOURCE for x in sources]
+    if any(bound) and not all(bound):
+        raise ValueError("channels stamped by a query plan joined with channels not yet stamped: compile them "
+                         "together")  # fmt: skip
     return replace(
         parts[0],
+        source=np.concatenate(sources) if all(bound) else UNBOUND_SOURCE,
         tolerance=None if parts[0].tolerance is None else np.concatenate([c.tolerance for c in parts]),
         offsets=_offsets(counts),
         loss_ids=loss_ids,
@@ -724,7 +845,7 @@ def fragment_channels(
     distinct, rank = np.unique(ion, return_inverse=True)
     first = np.searchsorted(distinct, np.arange(n, dtype=np.int64) << 24)
     evidence = (rank - first[row_query]).astype(np.int32)
-    return Channels(
+    channels = Channels(
         kind=FRAGMENTS,
         offsets=offsets,
         mz=ladder.mz[take],
@@ -738,6 +859,66 @@ def fragment_channels(
         evidence_key=evidence,
         loss_ids=ladder.loss_ids,
     )
+    defects = None
+    if settings.fragment_isotopes > 1:
+        from constellation.massspec.peptide.fragment_envelope import isotope_defects
+
+        defects = isotope_defects(peptidoforms, peptide[row_query], ion_type, position, ladder.loss[take],
+                                  settings.fragment_isotopes, vocab=vocab)  # fmt: skip
+    return with_fragment_isotopes(channels, settings.fragment_isotopes, defects=defects)
+
+
+def check_fragment_isotopes(n: Any) -> int:
+    """``n`` as a number of fragment isotopes: an integer (not a bool, not a
+    float, however whole) from 1 to 127, the int8 an isotope is stored as;
+    one rule for the settings, their JSON and :func:`with_fragment_isotopes`."""
+    if isinstance(n, (bool, np.bool_)) or not isinstance(n, (int, np.integer)) or not 1 <= int(n) <= 127:
+        raise ValueError(f"fragment_isotopes must be an integer from 1 to 127; got {n!r}")
+    return int(n)
+
+
+def with_fragment_isotopes(channels: Channels, n: int, *, defects: np.ndarray | None = None) -> Channels:
+    """``channels`` (fragments, monoisotopic) with each followed by its
+    isotopes 1..n−1 (ladder-evidence §1.3): at m/z + (i·``ISOTOPE_MASS_DIFF``
+    + ``defects[c, i]``) / z_f, where ``defects`` (``(channels.n, n)``, Da)
+    is where each isotope's bin sits off the ¹³C − ¹²C spacing
+    (``peptide.fragment_envelope.isotope_defects``, which
+    :func:`fragment_channels` gives; None: on the spacing, at which the MS1
+    isotope channels are placed), ``isotope`` i, the same ion type, position,
+    charge, loss and ``evidence_key`` (one ion is one piece of evidence,
+    whichever of its isotopes is seen), and abundance NaN (the joint
+    fragment envelope, ``peptide.fragment_envelope``, is their model, not
+    the channel's abundance). ``n == 1`` gives ``channels`` itself; ``n``
+    is checked as ``ChannelSettings.fragment_isotopes`` is (1 to 127: an
+    isotope is an int8, and 129 wrapped to -128)."""
+    n = check_fragment_isotopes(n)
+    if n == 1:
+        return channels
+    if channels.kind != FRAGMENTS or (channels.isotope != 0).any():
+        raise ValueError("fragment isotopes are added to monoisotopic fragment channels")
+    src = np.repeat(np.arange(channels.n, dtype=np.int64), n)
+    iso = np.tile(np.arange(n, dtype=np.int64), channels.n)
+    z = channels.fragment_charge[src].astype(np.float64)
+    shift = iso * ISOTOPE_MASS_DIFF
+    if defects is not None:
+        defects = np.asarray(defects, np.float64)
+        if defects.shape != (channels.n, n) or not np.isfinite(defects).all():
+            raise ValueError(f"defects must be finite, one row of {n} per channel; got {defects.shape}")
+        shift = shift + defects[src, iso]
+    mz = channels.mz[src] + shift / z
+    # The monoisotopic m/z kept as it was, bit for bit.
+    mz = np.where(iso == 0, channels.mz[src], mz)
+    abundance = np.where(iso == 0, channels.abundance[src], np.float32(np.nan)).astype(np.float32)
+    return replace(
+        channels,
+        offsets=channels.offsets * n,
+        tolerance=None if channels.tolerance is None else channels.tolerance[src],
+        isotope=iso.astype(np.int8),
+        mz=mz,
+        abundance=abundance,
+        **{name: getattr(channels, name)[src] for name in _PER_CHANNEL
+           if name not in ("isotope", "mz", "abundance")},
+    )  # fmt: skip
 
 
 def _with_model_losses(

@@ -28,6 +28,7 @@ from importlib import resources
 from pathlib import Path
 
 from constellation.core.chem.composition import Composition
+from constellation.core.chem.modifications import RegistryTable
 
 # ──────────────────────────────────────────────────────────────────────
 # NeutralLoss dataclass
@@ -73,6 +74,11 @@ class NeutralLoss:
 # ──────────────────────────────────────────────────────────────────────
 
 
+#: How many losses this process has registered, in any registry (as
+#: ``core.chem.modifications.REGISTRATIONS``).
+REGISTRATIONS = 0
+
+
 @dataclass(slots=True)
 class LossRegistry:
     """Indexable registry of `NeutralLoss` objects.
@@ -84,10 +90,19 @@ class LossRegistry:
 
     _by_id: dict[str, NeutralLoss] = field(default_factory=dict)
 
+    def __setattr__(self, name: str, value) -> None:
+        # Written by ``add`` alone (``core.chem.modifications.RegistryTable``;
+        # the seventh Claude review of §1.3, F1).
+        if name == "_by_id" and not isinstance(value, RegistryTable):
+            value = RegistryTable(value)
+        object.__setattr__(self, name, value)
+
     def add(self, loss: NeutralLoss) -> None:
+        global REGISTRATIONS
         if loss.id in self._by_id:
             raise KeyError(f"neutral-loss id already registered: {loss.id}")
-        self._by_id[loss.id] = loss
+        REGISTRATIONS += 1
+        dict.__setitem__(self._by_id, loss.id, loss)
 
     def get(self, key: str) -> NeutralLoss:
         try:

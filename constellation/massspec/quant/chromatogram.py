@@ -57,7 +57,7 @@ import pyarrow.parquet as pq
 from constellation.core.io.schemas import cast_to_schema
 from constellation.massspec.bundle import open_peaks
 from constellation.massspec.peptide.ions import IonType
-from constellation.massspec.quant.schemas import XIC_TRACE_TABLE
+from constellation.massspec.quant.schemas import XIC_TRACE_SCHEMA_VERSION, XIC_TRACE_TABLE
 
 if TYPE_CHECKING:
     from constellation.massspec.sweep import ChannelSettings
@@ -74,6 +74,7 @@ __all__ = [
     "save_xic",
     "write_xic_manifest",
     "load_xic",
+    "OutdatedXicError",
 ]
 
 _XIC_MANIFEST = "manifest.json"
@@ -338,14 +339,35 @@ def write_xic_manifest(path: Path | str, *, metadata: dict[str, Any] | None = No
     return p
 
 
+class OutdatedXicError(ValueError):
+    """An XIC trace written under another trace schema version, or with
+    none recorded: its values were computed by other code, so it is
+    extracted again rather than read."""
+
+
 def load_xic(path: Path | str) -> pa.Table:
-    """Read an XIC trace bundle written by :func:`save_xic`. Tolerates a
-    bare ``xic_trace.parquet`` and back-fills schema metadata."""
+    """Read an XIC trace bundle written by :func:`save_xic`, or a bare
+    ``xic_trace.parquet``, written under this code's
+    :data:`XIC_TRACE_SCHEMA_VERSION`.
+
+    A trace of another version, or with no version recorded, is refused
+    (:class:`OutdatedXicError`), as a bundle of another format is: it was
+    computed under other chemistry or gating (version 4 follows the
+    fragment-isotope reach), which a version stamp cannot make current.
+    Until Codex's review of §1.3 (M2) a trace without metadata was stamped
+    with the current version and read, its m/z those of the code that
+    wrote it (``A[Formula:H-2]K``'s fragment 3.02 Da off)."""
     p = Path(path)
     table_file = p / _XIC_TABLE_FILE if p.is_dir() else p
     table = pq.read_table(table_file)
-    if table.schema.metadata is None:
-        table = table.replace_schema_metadata(XIC_TRACE_TABLE.metadata)
+    meta = table.schema.metadata or {}
+    version = meta.get(b"schema_version")
+    if version != str(XIC_TRACE_SCHEMA_VERSION).encode("utf-8"):
+        found = "none recorded" if version is None else version.decode("utf-8", "replace")
+        raise OutdatedXicError(
+            f"{table_file} is an XIC trace of schema version {found}; this code reads version "
+            f"{XIC_TRACE_SCHEMA_VERSION}. Extract it again (`constellation massspec chromatogram extract`)."
+        )
     return table
 
 
@@ -408,7 +430,10 @@ def _trace_table(plan, s, scan_order, parts, acquisition_id) -> pa.Table:
         cols["channel"].append(ch)
         cols["point"].append(point)
         cols["charge"].append(channels.precursor_charge[g])
-        cols["isotope"].append(np.ma.masked_array(channels.isotope[g], mask=np.full(n, frag)))
+        # A fragment's isotope where the plan makes fragment isotope channels;
+        # null otherwise, as before them.
+        named = not frag or plan.settings.fragment_isotopes > 1
+        cols["isotope"].append(np.ma.masked_array(channels.isotope[g], mask=np.full(n, not named)))
         for name, values in (("ion_type", channels.ion_type), ("position", channels.position),
                              ("fragment_charge", channels.fragment_charge)):  # fmt: skip
             cols[name].append(np.ma.masked_array(values[g], mask=np.full(n, not frag)))

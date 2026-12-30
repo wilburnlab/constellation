@@ -21,6 +21,14 @@ m/z nearly half the time, so two of twenty fragment channels match by
 chance in most scans. That is what ``top_peaks`` and ``min_consecutive``
 are for; how they should be set is measured, not assumed.
 
+A fragment's isotope channel (``ChannelSettings.fragment_isotopes``)
+counts under its ion's evidence key, and only where it can be there
+(:func:`possible_channels`): fragment isotope i needs a precursor isotope
+k ≥ i that the scan's window transmitted, so in a window that passed M0
+alone an M+1 fragment is no evidence (Codex's review of ladder-evidence
+§1.3: eight M+1 y ions passed the gate on a window of M0 alone, where the
+fragment envelope gives them a joint share of 0). Its matches stay matches.
+
 The gate is defined on peaks, centroids, which is why it says peaks where
 the rest of the sweep says points: its evidence is a scan's most intense
 peaks. On profile points it would take the tops of a few profile peaks
@@ -38,7 +46,7 @@ from constellation.massspec.sweep.queries import Channels
 from constellation.massspec.sweep.rules import AllWithin
 from constellation.massspec.sweep.schedule import ragged_arange
 
-__all__ = ["EvidenceGate", "Evidence", "count_evidence", "decide"]
+__all__ = ["EvidenceGate", "Evidence", "count_evidence", "decide", "possible_channels"]
 
 
 @dataclass(frozen=True)
@@ -123,6 +131,84 @@ def _evidence_peaks(offsets: np.ndarray, rows: np.ndarray, intensity: np.ndarray
     keep = rank < top
     kept = flat[keep]
     return kept, np.r_[0, np.cumsum(np.bincount(row_of[keep], minlength=rows.size))].astype(np.int64)
+
+
+def possible_channels(plan, channels: Channels, channel_at: np.ndarray, channel_query: np.ndarray,
+                      lower: float, upper: float) -> np.ndarray:  # fmt: skip
+    """Which of a window group's fragment channels (``channel_at``, of
+    queries ``channel_query``) can be evidence in its window (``lower`` /
+    ``upper``, the bounds every scan of the group shares; NaN for none): a
+    monoisotopic channel always; fragment isotope i where its joint share
+    can be above 0, judged by structure, never by a computed share (which
+    the transform leaves at 10⁻¹⁸ where it is exactly 0): the fragment can
+    carry i extra neutrons (i at most its reach,
+    ``plan.fragment_reach_at``) and the window transmits (weight above 0) a
+    precursor isotope k of the query's modelled envelope with k − i in [0,
+    the complement's reach]. A channel whose composition is not known keeps
+    the window's alone (some transmitted k ≥ i). A query whose envelope is
+    not modelled (``plan.isolation_envelope.modelled``) has nothing known
+    of its window, so the window is no test there, but the fragment's
+    reach still is wherever it is known: until the Claude review of §1.3
+    (M1) such a query kept every channel, and M+20 of ions that can carry
+    19 passed again under ``Isolation(envelope="monoisotopic")``. Until Codex's re-review of §1.3 the window was the whole
+    test, so that channel and M+20 of ions that can carry 19 passed the
+    gate.
+
+    A monoisotopic channel is not judged: it is evidence in every window,
+    though by the same rule it needs a transmitted k in [0, its
+    complement's reach], which a window sending only isotopes past that
+    reach does not have (y(n−1) of G + 30 W + K at 4+, whose complement
+    b1 = G reaches 8, in a window sending M+9..M+17; the Claude review of
+    §1.3, F2). Holding M0 to it would compose every ion of every plan,
+    fragment isotopes or none, for windows that cut a precursor's lightest
+    isotopes away, where only an ion with a G, A or S complement can fall
+    out: a PI decision (``ladder-evidence.md`` §1.3), not done."""
+    from constellation.massspec.sweep.isolation import transmission
+
+    iso = channels.isotope[channel_at].astype(np.int64)
+    ok = iso <= 0
+    if ok.all():
+        return ok
+    env = plan.isolation_envelope
+    ask = np.flatnonzero(~ok)
+    qs = np.unique(channel_query[ask])
+    weight, offsets, _ = transmission(env, plan.isolation, qs, np.full(qs.size, lower), np.full(qs.size, upper))
+    k = np.diff(offsets)
+    # Transmitted isotopes counted cumulatively, query by query, so any in
+    # an interval of isotopes is a difference of two counts.
+    sent = np.zeros(weight.size + 1, np.int64)
+    np.cumsum(weight > 0, out=sent[1:])
+    at = np.searchsorted(qs, channel_query[ask])
+    i = iso[ask]
+    # Only the asked channels' ions are composed (the Claude review of
+    # §1.3, F1: the whole plan's, in each worker, was 83 % of a sweep).
+    rf, rc = plan.fragment_reach_at(channel_at[ask], channel_query[ask])
+    known = rf >= 0
+    top = k[at] - 1  # the envelope's last isotope
+    hi = np.where(known, np.minimum(i + rc, top), top)
+    lo = i
+    inside = lo <= hi
+    base = offsets[at]
+    any_sent = np.zeros(ask.size, bool)
+    any_sent[inside] = (sent[base[inside] + hi[inside] + 1] - sent[base[inside] + lo[inside]]) > 0
+    reachable = ~known | (i <= rf)
+    ok[ask] = np.where(env.modelled[channel_query[ask]], any_sent & reachable, reachable)
+    # An ion whose fragment or complement might skip an isotope below its
+    # reach (a lone bromine carries 0 or 2 extra neutrons, never 1) is held
+    # to the counts it can carry, not the run up to its reach: its M+1 was
+    # counted as evidence in a window that sent M+1 (Codex's review of
+    # §1.3, M3). Rare: an ion with a few carbons has no hole.
+    rows, supports = plan.fragment_supports_at(channel_at[ask], channel_query[ask])
+    for r, (sf, sc) in zip(rows.tolist(), supports):
+        ii = int(i[r])
+        can = ii < sf.size and bool(sf[ii])
+        if can and env.modelled[channel_query[ask][r]]:
+            base_r = int(offsets[at[r]])
+            ks = np.flatnonzero(weight[base_r:int(offsets[at[r] + 1])] > 0) - ii
+            ks = ks[(ks >= 0) & (ks < sc.size)]
+            can = bool(sc[ks].any()) if ks.size else False
+        ok[ask[r]] = can
+    return ok
 
 
 def count_evidence(

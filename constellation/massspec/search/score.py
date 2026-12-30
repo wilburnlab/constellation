@@ -112,6 +112,22 @@ def _gather_slot(t: torch.Tensor, at: torch.Tensor) -> torch.Tensor:
     return torch.gather(t, 1, view)
 
 
+def _refuse_fragment_isotopes(channels, fragments=None) -> None:
+    """Scorer v1 models the monoisotopic ladder: its library shares are
+    the monoisotopic ions', and :data:`CANDIDATE_FRAGMENT_TABLE` has no
+    isotope column, so an ion's M+1 row could not be told from its M0 row
+    (ladder-evidence §1.3). ``fragments``, the plan's channels, are read
+    too, not only the settings (Codex's review)."""
+    if fragments is not None and fragments.n and (fragments.isotope != 0).any():
+        raise ValueError("the KL scorer models monoisotopic fragment channels only (its fragment table has no "
+                         "isotope column); the plan's fragment channels name isotopes above 0")  # fmt: skip
+    if int(getattr(channels, "fragment_isotopes", 1)) > 1:
+        raise ValueError(
+            "the KL scorer models monoisotopic fragment channels only (its fragment table has no isotope "
+            f"column); got fragment_isotopes={channels.fragment_isotopes}: compile its queries with 1"
+        )
+
+
 @dataclass(frozen=True)
 class KlScorer:
     """The scorer as a sweep reducer (module docstring)."""
@@ -129,6 +145,12 @@ class KlScorer:
     zero_fills: ClassVar[bool] = True
 
     def reduce(self, batch) -> dict[str, pa.Table]:
+        # The settings alone: a plan's channels are held to its settings
+        # where it is made or read (``QueryPlan.__post_init__``) and are not
+        # writable after, so the channels are not scanned again for every
+        # reduction (Codex's re-review of §1.3: 1.84 s for a hundred over
+        # 52.6 million).
+        _refuse_fragment_isotopes(batch.plan.settings)
         candidates, fragments = [], []
         for chunk in batch.dense_chunks(self.settings.max_cells, levels=[self.level]):
             d = batch.dense(self.level, queries=chunk, dtype=torch.float64)
@@ -377,12 +399,14 @@ def score_acquisition(
     from constellation.massspec.peptide.channels import ChannelSettings
     from constellation.massspec.sweep import compile_queries
     from constellation.massspec.sweep.engine import SweepSettings, sweep
+    from constellation.massspec.sweep.queries import CHEMISTRY_REVISION, chemistry_data_digest
     from constellation.massspec.sweep.rules import Nearest
 
     from constellation.massspec.acquisition_structure import read_acquired_ranges
 
     settings = settings or ScorerSettings()
     channels = channels or ChannelSettings.for_scoring()
+    _refuse_fragment_isotopes(channels)
     rule = rule or Nearest()
     # Top-N among the ions each window acquired (review C6): a channel never
     # measured would take a library slot and give the KL nothing.
@@ -402,6 +426,10 @@ def score_acquisition(
         "isolation": plan.isolation.describe(),
         "pass": pass_,
         "role": role,
+        # The chemistry its masses, channels and envelopes were computed
+        # under (the Claude review of §1.3, L1: a signed formula's candidates
+        # changed under one key).
+        "chemistry": {"revision": CHEMISTRY_REVISION, "data": chemistry_data_digest()},
     }
     stamp = {
         b"x.massspec.feature_set": json.dumps(FEATURE_SET).encode(),

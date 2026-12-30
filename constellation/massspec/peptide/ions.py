@@ -48,6 +48,7 @@ from constellation.core.sequence.proforma import (
     ProFormaResult,
     _has_branches,
     _has_crosslinks,
+    check_global_isotopes,
     parse_isotope_label,
 )
 from constellation.core.sequence.protein import (
@@ -555,6 +556,10 @@ _AA_RESIDUES: frozenset[str] | None = None
 def _residue_masses(isotopes: tuple[str, ...]) -> dict[str, float]:
     masses = _RESIDUE_MASSES.get(isotopes)
     if masses is None:
+        # Every ladder's labelled residues come through here: the core's
+        # one refusal of a label no label path models (the eighth Claude
+        # review of §1.3, S-1, S-2 / G4).
+        check_global_isotopes(isotopes)
         assert AA.compositions is not None
         masses = _RESIDUE_MASSES[isotopes] = {
             r: c.mass + _isotope_shift_for_composition(c, isotopes)

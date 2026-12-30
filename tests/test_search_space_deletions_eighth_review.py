@@ -579,7 +579,7 @@ def test_a_labelled_space_records_that_it_is_experimental(tmp_path, rules, label
     got = library.metadata[EXPERIMENTAL_METADATA_KEY]
     assert {k: got[k] for k in ("labels", "rules")} == record
     assert got["what"] == "isotope labels" and "experimental" in got["reason"]
-    assert library.metadata["x.constellation.search_space"]["revisions"]["labels"] == 3  # 2: the tenth review; 3: decision 125
+    assert library.metadata["x.constellation.search_space"]["revisions"]["labels"] == MODE_REVISIONS["labels"] == 4  # 2: the tenth review; 3: the merge with PR B; 4: decision 125
 
 
 def test_an_unlabelled_space_records_nothing_experimental(tmp_path):

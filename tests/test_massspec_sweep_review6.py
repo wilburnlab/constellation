@@ -401,11 +401,17 @@ def test_s5_the_dense_view_acquires_no_channel_of_an_mz_that_is_not_finite(tmp_p
     in place, after the plan's checks, is acquired in no slot."""
     b = w._bundle(tmp_path, _scans([_X, _X + 5.0], [25.0, 75.0]), "nan")
     plan = _PLAN
-    plan.isotopes.mz[1] = np.nan  # in place, past the plan's own refusal
+    # Past the plan's own refusal: since §1.3 a plan's arrays are sealed
+    # read-only, so a writable copy is put in their place, and put back.
+    sealed = plan.isotopes.mz
+    mz = np.array(sealed, copy=True)
+    mz[1] = np.nan
+    object.__setattr__(plan.isotopes, "mz", mz)
     try:
         got = sweep(b, plan, SweepSettings(w._TOL), reducers=[_Acquired()]).table("acquired").to_pylist()
     finally:
-        plan.isotopes.mz[1] = _PLAN_M1
+        object.__setattr__(plan.isotopes, "mz", sealed)
+    assert float(plan.isotopes.mz[1]) == _PLAN_M1
     flags = [r["any_acquired"] for r in got if r["channel"] == 1]
     assert flags and not any(flags), got
 

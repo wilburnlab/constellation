@@ -43,7 +43,10 @@ from constellation.core.chem.elements import ELEMENT_SYMBOLS, ELEMENTS
 # ``[Formula:HN-1O2]``; ``Composition.formula`` writes ``HNO-1``). Until
 # 2026-12-25 the sign was dropped, so ``N-1`` read as one nitrogen and the
 # spec's own example was 28.006 Da heavy (the Claude review of
-# ladder-evidence §2's third fix round, science F3).
+# ladder-evidence §2's third fix round, science F3), and ``H-2`` added one
+# hydrogen, so ``A[Formula:H-2]K`` had six on b1 where three are left
+# (Codex's review of §1.3). The two branches fixed it each on their own;
+# the merge keeps one parser, which reads a signed group multiplier too.
 _TOKEN_RE = re.compile(r"([A-Z][a-z]?)(-?\d+)?")
 _FORMULA_RE = re.compile(r"(?:[A-Z][a-z]?(?:-?\d+)?)*")
 _GROUP_RE = re.compile(r"\(([^()]+)\)(-?\d+)?")
@@ -54,7 +57,8 @@ def _tokens(formula: str, whole: str) -> list[tuple[str, int]]:
     any text that is not one (a stray sign, a lower-case start, a bracket)
     rather than reading part of it."""
     if not _FORMULA_RE.fullmatch(formula):
-        raise ValueError(f"not a chemical formula: {whole!r}")
+        raise ValueError(f"cannot parse formula {whole!r}: element symbols with optional (signed) counts and "
+                         "parenthesized groups are read; isotopes in brackets are not")  # fmt: skip
     return [(sym, int(count) if count else 1) for sym, count in _TOKEN_RE.findall(formula)]
 
 
@@ -69,9 +73,12 @@ def _expand_parens(formula: str, whole: str) -> str:
         m = _GROUP_RE.search(formula)
         if m is None:
             if "(" in formula or ")" in formula:
-                raise ValueError(f"unbalanced parentheses in chemical formula: {whole!r}")
+                raise ValueError(f"cannot parse formula {whole!r}: unbalanced parentheses")
             return formula
         mult = int(m.group(2)) if m.group(2) else 1
+        # The whole group is read as a formula of its own before it is
+        # expanded (``_tokens`` refuses one that is not): ``(H-)2``,
+        # ``([13C2])2H4`` and ``(C!H)2`` had been read in part.
         expanded = "".join(f"{sym}{n * mult}" for sym, n in _tokens(m.group(1), whole))
         formula = formula[: m.start()] + expanded + formula[m.end() :]
 
@@ -80,11 +87,13 @@ def parse_formula(formula: str) -> dict[str, int]:
     """Parse a chemical formula into `{symbol: count}`.
 
     Supports element symbols (uppercase + optional lowercase), integer
-    counts, negative ones (a modification that removes atoms), and single-
-    or multi-level parenthesized groups. Empty string and whitespace are
-    tolerated; any other text that is not a formula is refused. Unknown
+    counts, negative ones (a modification that removes atoms, as ProForma's
+    ``Formula:`` writes a loss: ``H-2``), and single- or multi-level
+    parenthesized groups. Empty string and whitespace are tolerated. Unknown
     element symbols are passed through — call sites that care should
-    validate against `ELEMENTS`.
+    validate against `ELEMENTS`. Anything else (an isotope in brackets,
+    ``[13C2]``, a sign without a number, a stray bracket) raises
+    ``ValueError`` rather than being read in part.
 
     Examples:
         parse_formula("H2O")        → {"H": 2, "O": 1}
