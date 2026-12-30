@@ -362,7 +362,7 @@ def with_content_ids(library: Library, *, vocab: ModVocab = UNIMOD) -> Library:
     from the accession, the modified sequence, and the modified sequence
     plus charge; every table naming them follows (``precursors``,
     ``fragments``, ``protein_peptide``, the spans and their edges, the
-    modification rows, and ``decoy_of``). ``modified_sequence`` is
+    modification and deletion rows, and ``decoy_of``). ``modified_sequence`` is
     rewritten to its canonical key, so a reader of the tables can check
     an id against the row it sits on. The scheme is recorded in the
     metadata.
@@ -371,8 +371,11 @@ def with_content_ids(library: Library, *, vocab: ModVocab = UNIMOD) -> Library:
     (two spellings of one peptide; the same peptide and charge twice),
     since the result could not have unique ids, and when ``decoy_of``
     names a peptide the library does not hold under ids that are not
-    already content ids.
+    already content ids. A stale search space is refused (decision 124).
     """
+    from constellation.massspec.library.search_space import check_search_space_layout
+
+    check_search_space_layout(library)
     accessions = library.proteins.column("accession").to_pylist()
     protein_keys = [canonical_protein_key(a) for a in accessions]
     _require_distinct(protein_keys, "protein", accessions)
@@ -455,6 +458,11 @@ def with_content_ids(library: Library, *, vocab: ModVocab = UNIMOD) -> Library:
         modifications = _set(
             modifications, "peptide_id", _remap(modifications.column("peptide_id"), old_peptide, new_peptide)
         )
+    deletions = library.peptide_deletions
+    if deletions.num_rows:
+        # A decoy's row has no span (protein_id null), and stays null.
+        deletions = _set(deletions, "protein_id", _remap(deletions.column("protein_id"), old_protein, new_protein))
+        deletions = _set(deletions, "peptide_id", _remap(deletions.column("peptide_id"), old_peptide, new_peptide))
     return replace(
         library,
         proteins=proteins,
@@ -465,6 +473,7 @@ def with_content_ids(library: Library, *, vocab: ModVocab = UNIMOD) -> Library:
         peptide_spans=spans,
         span_peptide=span_edges,
         peptide_modifications=modifications,
+        peptide_deletions=deletions,
         metadata_extras={**library.metadata_extras, ID_SCHEME_METADATA_KEY: ID_SCHEME},
     )
 

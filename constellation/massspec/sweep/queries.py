@@ -76,6 +76,30 @@ _ENVELOPE_KEY = b"x.massspec.sweep.isolation_envelope"
 _ABUNDANCE_KEY = b"x.massspec.sweep.fragment_abundance"
 
 
+#: The columns a plan's query table and its targets share, which must
+#: agree row for row (:meth:`QueryPlan.from_tables`).
+_PLAN_TARGET_IDENTITY = ("target_id", "precursor_id", "peptide_id", "is_decoy", "decoy_set", "modified_sequence",
+                         "precursor_charge")  # fmt: skip
+
+
+def _check_plan_targets(queries: pa.Table, targets: pa.Table) -> None:
+    """Refuse targets that are not a plan's own, in its order: each identity
+    column the query table holds must equal the targets' row for row."""
+    for name in _PLAN_TARGET_IDENTITY:
+        if name not in queries.column_names or name not in targets.column_names:
+            continue
+        mine = targets.column(name).combine_chunks()
+        theirs = queries.column(name).cast(mine.type).combine_chunks()
+        if not mine.equals(theirs):
+            differ = pc.invert(pc.fill_null(pc.equal(mine, theirs), False))
+            row = pc.index(differ, True).as_py()
+            raise ValueError(
+                f"these targets are not the plan's: their {name} differs from the query table's at row {row} "
+                f"({mine[row].as_py()!r} against {theirs[row].as_py()!r}); give the targets the plan was "
+                "compiled from, in its order"
+            )
+
+
 @dataclass(frozen=True)
 class QueryPlan:
     """Compiled queries: per-query arrays (index = position in the input)
@@ -332,7 +356,17 @@ class QueryPlan:
         if targets is not None:
             if targets.num_rows != n:
                 raise ValueError(f"{targets.num_rows} targets for a plan of {n} queries")
+            # Targets of a stale search space are refused here as where they
+            # are compiled (decision 124), and they must be the plan's own,
+            # row for row: until Codex's review of §2 at 21b0705 (M3) a plan
+            # whose targets file was replaced by a stale space's was read,
+            # and targets given in another order were paired with the wrong
+            # queries.
+            from constellation.massspec.library.search_space import check_table_provenance
+
+            check_table_provenance(targets, "targets")
             targets = cast_to_schema(targets, XIC_TARGET_TABLE)
+            _check_plan_targets(queries, targets)
         else:
             targets = cast_to_schema(
                 pa.table(
@@ -653,6 +687,10 @@ def compile_queries(
     if not levels or min(levels) < 1:
         raise ValueError(f"levels must be MS levels ≥ 1; got {levels!r}")
     isolation = Isolation() if isolation is None else isolation
+    # Targets made from a stale search space are refused (decision 124).
+    from constellation.massspec.library.search_space import check_table_provenance
+
+    check_table_provenance(targets, "targets")
     t = cast_to_schema(targets, XIC_TARGET_TABLE)
     n = t.num_rows
     if rt_window is not None:

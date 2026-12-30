@@ -28,6 +28,7 @@ from typing import Any
 import numpy as np
 
 from constellation.core.sequence.proforma import parse_proforma
+from constellation.core.sequence.protein import dead_bonds, removed_residues
 from constellation.massspec.library.digest import PrecursorSpec
 from constellation.massspec.library.koina._annotation import (
     decode_annotation,
@@ -50,6 +51,11 @@ class AssemblyStats:
     n_fragments: int = 0
     n_unparseable_annotations: int = 0
     n_ladder_misses: int = 0
+    #: Predicted fragments left out because a residue loss leaves their bond
+    #: without a fragment (``[UNIMOD:765]-MPEPTIDEK``'s b1): no ion of the
+    #: molecule, so neither a typed row nor a partial-ID one (the sixth
+    #: Claude review of §2, boundaries F1).
+    n_dead_bond_fragments: int = 0
     max_abs_ppm_deviation: float = 0.0
     worst_ppm_annotation: str | None = None
     #: Loss ids the response used that the model overlay does not
@@ -64,6 +70,7 @@ class AssemblyStats:
             "n_fragments": self.n_fragments,
             "n_unparseable_annotations": self.n_unparseable_annotations,
             "n_ladder_misses": self.n_ladder_misses,
+            "n_dead_bond_fragments": self.n_dead_bond_fragments,
             "max_abs_ppm_deviation": round(self.max_abs_ppm_deviation, 4),
             "worst_ppm_annotation": self.worst_ppm_annotation,
             "undeclared_loss_ids": sorted(self.undeclared_loss_ids),
@@ -125,6 +132,9 @@ def assemble_library(
         neutral_losses=list(ms2_model.neutral_losses) or None,
     )
     ladder_by_modseq = dict(zip(order, ladders, strict=True))
+    dead_by_modseq = {
+        m: frozenset(dead_bonds(len(p.sequence), removed_residues(p))) for m, p in peptidoforms.items()
+    }
 
     seen_proteins: set[str] = set()
     seen_peptides: set[str] = set()
@@ -155,6 +165,7 @@ def assemble_library(
         )
 
         ladder = ladder_by_modseq[modseq]
+        dead = dead_by_modseq[modseq]
         seq_len = len(spec.sequence)
         keep = np.flatnonzero(intensities[i] > max(min_intensity, _PAD_SENTINEL))
         for j in keep:
@@ -169,6 +180,9 @@ def assemble_library(
                 mz_theoretical = predicted_mz
             else:
                 ion_type, position, charge, loss_id = key
+                if position in dead:
+                    stats.n_dead_bond_fragments += 1
+                    continue
                 local = ladder.get(key)
                 if local is None:
                     # In the model's grid but off our biochem-licensed

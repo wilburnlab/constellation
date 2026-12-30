@@ -261,8 +261,8 @@ def run(args: argparse.Namespace) -> int:
 
             source = Path(args.from_library).resolve()
             library = load_library(source)
-            # A search space older code made is predicted as it is, with a
-            # warning (since 2026-11-11, review of 2026-11-10, B8: silently).
+            # A search space older code made is refused (decision 124; from
+            # 2026-11-11 predicted with a warning, review of 2026-11-10, B8).
             check_search_space_layout(library)
         else:
             source = Path(args.peptides).resolve()

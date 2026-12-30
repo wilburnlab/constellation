@@ -1,0 +1,82 @@
+{
+  "format": "parquet_dir",
+  "tables": [
+    "proteins",
+    "peptides",
+    "precursors",
+    "fragments",
+    "protein_peptide",
+    "peptide_spans",
+    "span_peptide"
+  ],
+  "metadata": {
+    "x.constellation.id_scheme": "content-v1",
+    "x.constellation.search_space": {
+      "layout": 2,
+      "settings": {
+        "digestion": {
+          "protease": "Trypsin",
+          "missed_cleavages": 0,
+          "specificity": "specific",
+          "min_length": 6,
+          "max_length": 30,
+          "excise_initiator_met": true
+        },
+        "rules": [],
+        "max_variable": 2,
+        "labels": [],
+        "protein_termini": [],
+        "charges": [
+          2,
+          3,
+          4
+        ],
+        "min_mz": 0.0,
+        "max_mz": 2000.0,
+        "decoys": [
+          {
+            "method": "reverse-protein",
+            "index": 0,
+            "seed": 0
+          }
+        ],
+        "max_peptidoforms": 5000000,
+        "max_precursors": 5000000
+      },
+      "inputs": [
+        {
+          "path": "reverse.fasta",
+          "sha256": "700a884bcad7e47182af443f588db75f8c2938f8f702a9a1284892bceb59c7ee",
+          "n_records": 2
+        }
+      ],
+      "counts": {
+        "proteins": 2,
+        "decoy_proteins": 2,
+        "spans": 4,
+        "spans_noncanonical_skipped": 0,
+        "enumeration_groups": 4,
+        "peptidoforms_planned": 4,
+        "peptidoforms_enumerated": 3,
+        "peptidoforms_out_of_mz_range": 0,
+        "decoy_named_targets": 0,
+        "peptidoforms": 2,
+        "precursors": 6,
+        "decoy_peptidoforms": 1,
+        "decoy_precursors": 3,
+        "decoy_sets": [
+          {
+            "set": 0,
+            "method": "reverse-protein",
+            "seed": 0,
+            "made": 1,
+            "dropped": 0
+          }
+        ],
+        "spans_used": 4,
+        "decoy_spans": 0
+      },
+      "vocab_size": 1560
+    }
+  }
+}

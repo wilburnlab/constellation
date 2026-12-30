@@ -551,6 +551,9 @@ def _predict_onto_library(
         n_fragments=report.fragments,
         n_unparseable_annotations=fragments.unparsed,
         max_abs_ppm_deviation=report.max_reported_mz_error_ppm or 0.0,
+        # the report's count (the tenth Claude review of §2, boundaries F4:
+        # it was always 0 here, and so in the CLI's manifest)
+        n_dead_bond_fragments=report.fragments_on_dead_bonds,
     )
     return predicted.with_metadata(meta), stats
 
