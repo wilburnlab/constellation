@@ -63,6 +63,7 @@ import constellation.core.signal.modal_path
 import constellation.core.signal.phase
 import constellation.core.stats
 import constellation.core.stats.calibration
+import constellation.core.stats.fit_trace
 import constellation.core.stats.density
 import constellation.core.stats.distributions
 import constellation.core.stats.losses
@@ -182,6 +183,8 @@ import constellation.massspec.search.encyclopedia.cli_spec
 import constellation.massspec.search.novel
 import constellation.massspec.search.ladder
 import constellation.massspec.search.ladder.replay
+import constellation.massspec.search.ladder.fit_pilot
+import constellation.massspec.search.ladder.fit
 import constellation.massspec.search.encyclopedia.library_export
 import constellation.massspec.search.encyclopedia.library_search
 import constellation.massspec.search.encyclopedia.outputs

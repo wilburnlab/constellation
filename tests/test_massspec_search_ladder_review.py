@@ -656,10 +656,12 @@ def test_a_reducer_joins_by_run_exactly_when_it_needs_the_run(run):
     bundle, scans, pmz = run
     p = _random_params(np.random.default_rng(9))
     plain, fitted = _ps(p), _ps(p, run_offsets={run_identity(bundle): {"FTMS": 2.0}})
-    for cls in (LadderScorer, LadderIonReducer):
-        assert not joins_by_run(cls(LadderContext(parameters=plain)))
-        assert joins_by_run(cls(LadderContext(parameters=fitted)))
-        assert not joins_by_run(cls(LadderContext(parameters=fitted, mu_run=0.0, mu_source="given")))
+    assert not joins_by_run(LadderScorer(LadderContext(parameters=plain)))
+    assert joins_by_run(LadderScorer(LadderContext(parameters=fitted)))
+    assert not joins_by_run(LadderScorer(LadderContext(parameters=fitted, mu_run=0.0, mu_source="given")))
+    # Ion rows are a fit's, keyed by run: always (PR B's F26).
+    assert joins_by_run(LadderIonReducer(LadderContext(parameters=plain)))
+    assert joins_by_run(LadderIonReducer(LadderContext(window=20.0, supply="scan")))
     result = _sc(bundle, _targets(pmz).slice(0, 1), fitted)
     record = json.loads(result.metadata[E][b"x.massspec.ladder"])
     assert record["offset"] == {"mu_run": 2.0, "mu_source": "fitted"}
@@ -671,5 +673,5 @@ def test_a_reducer_joins_by_run_exactly_when_it_needs_the_run(run):
         joins_by_run = False
 
     plan = compile_queries(_targets(pmz).slice(0, 1), levels=[2], channels=ChannelSettings.for_ladder())
-    with pytest.raises(ValueError, match="run identity"):
+    with pytest.raises(ValueError, match="read no run identity|but the sweep read none"):
         sweep(bundle, plan, ladder_sweep_settings(), reducers=[_Blind(LadderContext(parameters=fitted))])

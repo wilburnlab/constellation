@@ -219,6 +219,17 @@ class LadderContext:
                 raise ValueError(f"the window ({self.window} ppm) is not the parameters' ({p.window_ppm} ppm)")
             if self.supply is not None and self.supply != p.g:
                 raise ValueError(f"the supply covariate ({self.supply!r}) is not the parameters' ({p.g!r})")
+            # Parameters fitted on rows of another feature definition score
+            # features they were not fitted on (F6, D53): the rule every
+            # reducer applies (``scorer.check_feature_set``), here so that
+            # ``ladder_cells`` applies it too (the Claude review of PR B after
+            # the PR A merge, F1, D55: a set fitted before D54 recorded no
+            # version and passed). A set that records a version is checked
+            # whatever its fit; the pilot's records none and is the
+            # prototype's.
+            from constellation.massspec.search.ladder.scorer import check_feature_set
+
+            check_feature_set(p)
             check_feature_version(p)
         elif self.window is None or self.supply is None:
             raise ValueError("without parameters, give the matching window (window) and the supply covariate (supply)")
@@ -251,14 +262,19 @@ class LadderContext:
 
     @property
     def needs_run(self) -> bool:
-        """Whether scoring looks the run's offset up in the parameters
-        (``ParameterSet.run_offsets``, keyed by the run's identity): a
-        production context given no ``mu_run`` whose parameters hold fitted
-        offsets. A sweep then reads the run's identity
+        """Whether scoring looks the run up in the parameters by its
+        identity: for its fitted offset (``ParameterSet.run_offsets``; a
+        production context given no ``mu_run``) or for its fold (a run the
+        parameters know, ``meta["runs"]``, is scored in its own fold only,
+        ``ParameterSet.scoring_fold``). A sweep then reads the run's identity
         (``sweep.engine.joins_by_run``), and scoring without it is refused
-        rather than read as no offset."""
-        return (self.configuration != "parity" and self.mu_run is None and self.parameters is not None
-                and bool(self.parameters.run_offsets))  # fmt: skip
+        rather than read as an unknown run: no offset, or another fold's
+        parameters that were trained on it."""
+        ps = self.parameters
+        if ps is None:
+            return False
+        offsets = self.configuration != "parity" and self.mu_run is None and bool(ps.run_offsets)
+        return offsets or bool(ps.meta.get("runs"))
 
     def describe(self) -> dict:
         """Everything but the parameters and the offset function, as plain
@@ -334,6 +350,10 @@ class LadderCells:
     cell_chance_count: np.ndarray
     cell_exposed: np.ndarray
     cell_exposed_hits: np.ndarray
+    #: The most positions the cell could expose: the 40 less those on its
+    #: ion's own isotopes where the sweep excludes them (none under parity);
+    #: -1 where ``cell_exposed`` is (D61).
+    cell_exposable: np.ndarray
     cell_class: np.ndarray
     cell_ion_number: np.ndarray
     cell_matched: np.ndarray
@@ -348,6 +368,9 @@ class LadderCells:
     cand_error: np.ndarray
     cand_intensity: np.ndarray
     cand_percentile: np.ndarray
+    # the fold the pairs were scored in (the run's own where the parameters
+    # know it; Codex's re-review of PR B, #6)
+    fold: int = ALL_FOLDS
 
 
 def _first_of_groups(group: np.ndarray, *keys: np.ndarray) -> np.ndarray:
@@ -656,9 +679,16 @@ def _ladder_cells(batch, ctx: LadderContext, *, co_isolation=None, queries: np.n
     names = np.array([mode_key(m) for m in modes] + ["*"], dtype=object)
     pair_mode = names[np.where(codes[r] >= 0, codes[r], len(modes))] if n_pairs else np.empty(0, object)
     resolved_by_name: dict = {}
+    # A run the parameters know is scored in its own fold (Codex's re-review
+    # of PR B, #6); the parameters' mode reported is the one they were
+    # fitted as (a reference mode's stand in under the scan's: #7).
+    fold = ctx.fold
     if ctx.parameters is not None:
-        resolved = {m: ctx.parameters.resolve(m, ctx.fold) for m in dict.fromkeys(pair_mode.tolist())}
-        param_mode = np.array([resolved[m][0] for m in pair_mode.tolist()], dtype=object)
+        if ctx.needs_run and scans.source is None:
+            raise ValueError("these parameters know runs by their identity (fitted offsets or folds), but the sweep "
+                             "read none: the reducer must join by run (sweep.engine.joins_by_run)")  # fmt: skip
+        fold = ctx.parameters.scoring_fold(ctx.fold, scans.source, analyzer)
+        resolved = {m: ctx.parameters.resolve(m, fold) for m in dict.fromkeys(pair_mode.tolist())}
         resolved_by_name = {name: prm for name, prm in resolved.values()}
         # One window, g and objective for every mode a pair is scored by,
         # the context's (D40): the cells' hits are tested at W, each LLR is
@@ -667,8 +697,12 @@ def _ladder_cells(batch, ctx: LadderContext, *, co_isolation=None, queries: np.n
             if (prm.window_ppm, prm.g, prm.objective) != (W, ctx.g, ctx.configuration):
                 raise ValueError(f"mode {name}'s parameters ({prm.window_ppm} ppm, g {prm.g!r}, {prm.objective}) are "
                                  f"not the set's ({W} ppm, g {ctx.g!r}, {ctx.configuration})")  # fmt: skip
+        reported = {m: str(prm.extra.get("fitted_as") or name) for m, (name, prm) in resolved.items()}
+        param_mode = np.array([reported[m] for m in pair_mode.tolist()], dtype=object)
+        dispatch = np.array([resolved[m][0] for m in pair_mode.tolist()], dtype=object)
     else:
         param_mode = np.full(n_pairs, None, dtype=object)
+        dispatch = param_mode
 
     # The supply covariate g per pair (§3.3; D3; Codex's review of PR A, M7).
     # Parity's is the prototype's log10(max(TIC·iit, 1)). Production's scan
@@ -731,10 +765,7 @@ def _ladder_cells(batch, ctx: LadderContext, *, co_isolation=None, queries: np.n
         mu_source = "parity"
     else:
         mu, mu_source = ctx.mu_run, ctx.mu_source
-        if mu is None:
-            if ctx.needs_run and scans.source is None:
-                raise ValueError("these parameters hold fitted offsets by run, but the sweep read no run identity: "
-                                 "the reducer must join by run (sweep.engine.joins_by_run)")  # fmt: skip
+        if mu is None:  # a run without an identity was refused above
             mu = None if ctx.parameters is None else ctx.parameters.offset(scans.source, analyzer)
             mu_source = "fitted" if mu is not None else "none"
         mu_pair = np.full(n_pairs, 0.0 if mu is None else float(mu))
@@ -870,6 +901,17 @@ def _ladder_cells(batch, ctx: LadderContext, *, co_isolation=None, queries: np.n
     percentile = pct_row[sel_rows]
     chance = h_row[sel_rows]
     exposed, exposed_hits = exp_row[sel_rows], exp_hits_row[sel_rows]
+    # What each cell could expose were every position acquired: the shifts
+    # less its own isotopes' (``sweep.shadows.exposure`` without a ledger),
+    # what a fit's low-exposure diagnostic is measured against (the Claude
+    # review of PR B after the PR A merge, F6 and science F3, D61).
+    from constellation.massspec.sweep.shadows import exposure as _exposure
+
+    sh2 = batch.settings.shadows_for(2)
+    own = plan.own_positions_at(2, ch, sh2) if ch.size else np.zeros(0, np.int64)
+    exposable = _exposure(None, np.zeros(ch.size, np.int64), channels.mz[ch], channels.fragment_charge[ch], sh2,
+                          own=own) if ch.size else np.zeros(0, np.int64)  # fmt: skip
+    exposable = np.where(np.asarray(exposed) < 0, -1, exposable).astype(np.int64)
 
     # Each cell's LLR, by the parameters of its pair's mode. The prototype's
     # ion rows hold intensity and percentile in float32, and it bins them so
@@ -880,7 +922,7 @@ def _ladder_cells(batch, ctx: LadderContext, *, co_isolation=None, queries: np.n
     else:
         llr_int, llr_pct = intensity, percentile
     llr = np.zeros(n_cells) if ctx.parameters is not None else np.full(n_cells, np.nan)
-    cell_param = param_mode[cell_pair] if n_cells else np.empty(0, object)
+    cell_param = dispatch[cell_pair] if n_cells else np.empty(0, object)
     # The chance rate: parity's is the pilot's h out of its 40 positions;
     # production's the hits among the positions the scan acquired (D26).
     for m in (dict.fromkeys(cell_param.tolist()) if ctx.parameters is not None else ()):
@@ -909,11 +951,11 @@ def _ladder_cells(batch, ctx: LadderContext, *, co_isolation=None, queries: np.n
         transmitted_share=tr.share, purity=purity, purity_unclipped=purity_raw, purity_partial=partial,
         purity_complete=complete, co_isolated=co_isolation is not None,
         header_match=header, header_isotope=hm.isotope, g=g, g_bin=g_bin, g_source=g_source,
-        mu_run=mu_pair, mode=pair_mode, parameter_mode=param_mode, mu_source=mu_source,
+        mu_run=mu_pair, mode=pair_mode, parameter_mode=param_mode, mu_source=mu_source, fold=fold,
         cell_pair=cell_pair, cell_channel=cc[sel_rows], cell_channel_index=ch, cell_point=s_point,
         cell_mz_observed=mz_obs[sel_rows], cell_error_raw=s_x, cell_error=s_e, cell_intensity=intensity,
         cell_percentile=percentile, cell_chance_count=chance, cell_exposed=exposed,
-        cell_exposed_hits=exposed_hits, cell_class=cls, cell_ion_number=ion_number,
+        cell_exposed_hits=exposed_hits, cell_exposable=exposable, cell_class=cls, cell_ion_number=ion_number,
         cell_matched=hit, cell_shared=shared, cell_llr=llr,
         cand_cell=group, cand_selected=sel_mask, cand_point=point, cand_mz_observed=mz_obs, cand_error_raw=x,
         cand_error=e_row, cand_intensity=inten_row, cand_percentile=pct_row,

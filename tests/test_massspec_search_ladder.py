@@ -13,6 +13,7 @@ from pathlib import Path
 
 import numpy as np
 import pyarrow as pa
+import pyarrow.parquet  # noqa: F401
 import pytest
 
 from _ladder_own import own_shifts
@@ -60,7 +61,13 @@ def _proto_llr(inten, pct, shift_hits, e, cls, gb, W, prm, *, selected=False, ex
     p = (shift_hits + 0.5) / (41 if exposed is None else np.asarray(exposed) + 1)
     rate = -np.log1p(-p) * W / 20.0
     q = np.clip(1 - np.exp(-np.asarray(prm["kappa"])[cls] * rate), 1e-4, 0.98)
-    ib = np.clip(np.searchsorted(INT_EDGES, np.log10(np.maximum(inten, 1))), 0, len(INT_EDGES))
+    # The pilot's float32 log10, correctly rounded: numpy's float32 kernel
+    # differs in its last bit between CPUs (D65), which moved a pinned
+    # intensity at an edge from bin 3 to bin 4 on some CI runners.
+    inten = np.asarray(inten)
+    li = np.log10(np.maximum(inten, 1).astype(np.float64))
+    ib = np.clip(np.searchsorted(INT_EDGES, li.astype(inten.dtype) if inten.dtype == np.float32 else li), 0,
+                 len(INT_EDGES))  # fmt: skip
     pb = np.clip(np.searchsorted(PCT_EDGES, pct, side="right") - 1, 0, 9)
     sig = np.asarray(prm["sig"])[ib]
     fR, fN = np.asarray(prm["fR"])[pb], np.asarray(prm["fN"])[pb]
@@ -784,3 +791,189 @@ def test_a_purity_g_is_the_purity_times_the_scans_supply(tmp_path):
             assert x["g_bin"] >= 6
     # A purity g needs the window totals: a scan-g parameter set never reads MS1.
     assert r.table("ladder_evidence").num_rows == 4
+
+
+def test_ion_rows_fit_and_score_end_to_end(tmp_path):
+    """Two runs of different folds, their ladders planted +4 and −3 ppm
+    off: ion rows from the sweep, the production fit over them, and the
+    fitted parameters scoring each run with its held-out offset."""
+    from constellation.massspec.search.ladder import fit as F
+    from constellation.massspec.search.ladder.scorer import ladder_ion_rows
+    from constellation.massspec.sweep.engine import run_identity
+
+    groups, i = {}, 0
+    while len(groups) < 2:
+        groups.setdefault(F.fold_of(f"pool{i}"), f"pool{i}")
+        i += 1
+    planted = (4.0, -3.0)
+    bundles, files, runs = [], [], []
+    for r, ppm in enumerate(planted):
+        scans, pmz = _run(np.random.default_rng(20 + r), planted_ppm=ppm, skip=())
+        b = _bundle(tmp_path / f"b{r}", scans, name=f"run{r}")
+        bundles.append(b)
+        files.append(ladder_ion_rows(b, _targets(pmz), tmp_path / f"ions{r}", acquisition_id=r, layout="scan_major"))
+        runs.append({"acquisition_id": r, "group": groups[r], "source": run_identity(b), "analyzer": "FTMS"})
+    ions = pa.concat_tables([pa.parquet.read_table(f) for f in files])
+    assert ions.column("chance_count").null_count == 0
+    assert set(ions.column("mode").to_pylist()) == {MODE}
+    key = {(a, q, s, t) for a, q, s, t in zip(*(ions.column(c).to_pylist() for c in
+                                                   ("acquisition_id", "query", "scan", "target_id")), strict=True)}  # fmt: skip
+    pairs = pa.Table.from_pylist([{"acquisition_id": a, "query": q, "scan": s, "target_id": t,
+                                   "role": "train" if t == 1 else "null"}
+                                  for a, q, s, t in sorted(key) if t == 2 or s == 2])  # fmt: skip
+    settings = F.FitSettings(min_train_pairs=1, min_null_cells=1, min_kappa_cells=1, min_anchors=3.0, max_iter=60)
+    fit = F.fit_ladder(files, pairs, pa.Table.from_pylist(runs), settings=settings, work_dir=tmp_path / "work")
+    ps = fit.parameters
+    for r, ppm in enumerate(planted):
+        assert ps.offset(runs[r]["source"], "FTMS") == pytest.approx(ppm, abs=0.2)
+    for r, b in enumerate(bundles):
+        _, pmz = _run(np.random.default_rng(20 + r), planted_ppm=planted[r], skip=())
+        ev = _get(score_ladder(b, _targets(pmz), ps, fold=F.fold_of(groups[r]), layout="scan_major"),
+                  "ladder_evidence").to_pylist()  # fmt: skip
+        assert {e["mu_source"] for e in ev} == {"fitted"}
+        best = {t: max(e["evidence"] for e in ev if e["target_id"] == t) for t in (1, 2)}
+        assert best[1] > best[2] + 3
+
+
+def test_ion_rows_stream_from_a_sweep_on_disk(tmp_path, monkeypatch):
+    """Codex's review of PR B, H7: on disk, ``ladder_ion_rows`` writes the
+    sweep's parts one by one and never reads its whole output into memory
+    (``SweepResult.table``); the rows and the stamp are the in-memory run's."""
+    from constellation.massspec.search.ladder.scorer import ladder_ion_rows
+    from constellation.massspec.sweep.engine import SweepResult
+
+    scans, pmz = _run(np.random.default_rng(20), planted_ppm=4.0, skip=())
+    b = _bundle(tmp_path / "b", scans, name="run0")
+    mem = pa.parquet.read_table(ladder_ion_rows(b, _targets(pmz), tmp_path / "mem", layout="scan_major"))
+
+    def whole(self, name):
+        raise AssertionError("the whole sweep output was read into memory")
+
+    monkeypatch.setattr(SweepResult, "table", whole)
+    disk = pa.parquet.read_table(ladder_ion_rows(b, _targets(pmz), tmp_path / "disk", layout="scan_major", workers=2,
+                                                 work_dir=tmp_path / "work"))  # fmt: skip
+    keys = [(c, "ascending") for c in ("acquisition_id", "query", "scan", "channel", "point_index")]
+    assert disk.sort_by(keys).equals(mem.sort_by(keys))
+    assert disk.schema.metadata[b"x.massspec.ladder.key"] == mem.schema.metadata[b"x.massspec.ladder.key"]
+
+
+# ── Codex's re-review of PR B: the scorer's side (#6, #7, #9) ─────────
+
+
+def _two_folds(rng, **meta) -> ParameterSet:
+    return ParameterSet({(MODE, 0): _random_params(rng), (MODE, 1): _random_params(rng)}, meta=meta)
+
+
+def test_a_mode_the_fit_skipped_is_refused_not_borrowed(planted):
+    # The fit skipped FTMS/hcd/28 in fold 0 and every other mode falls back
+    # to FTMS/HCD/35: the skipped pairs are not scored by the fallback.
+    bundle, scans, pmz = planted
+    rng = np.random.default_rng(40)
+    other = "FTMS/HCD/35"
+    ps = ParameterSet({(other, 0): _random_params(rng), (other, 1): _random_params(rng)}, fallbacks={"*": other},
+                      meta={"plan": {f"{MODE}|0": {"status": "skipped", "fitted_as": None, "reason": "too few"}}})  # fmt: skip
+    with pytest.raises(KeyError, match="skipped"):
+        score_ladder(bundle, _targets(pmz), ps, mu_run=0.0, fold=0, layout="scan_major")
+    ev = _get(score_ladder(bundle, _targets(pmz), ps, mu_run=0.0, fold=1, layout="scan_major"), "ladder_evidence")
+    assert set(ev.column("parameter_mode").to_pylist()) == {other}
+
+
+def test_the_parameter_mode_reported_is_the_one_fitted(planted):
+    # A reference mode's parameters stand under the scan's mode, with
+    # extra["fitted_as"] naming the mode they were fitted as.
+    bundle, scans, pmz = planted
+    rng = np.random.default_rng(41)
+    ref = LadderParameters(**{**_random_params(rng).__dict__, "extra": {"fitted_as": "FTMS/HCD/35"}})
+    ps = ParameterSet({(MODE, ALL_FOLDS): ref})
+    ev = _get(score_ladder(bundle, _targets(pmz), ps, mu_run=0.0, layout="scan_major"), "ladder_evidence")
+    assert set(ev.column("mode").to_pylist()) == {MODE}
+    assert set(ev.column("parameter_mode").to_pylist()) == {"FTMS/HCD/35"}
+
+
+def test_a_known_run_is_scored_in_its_own_fold(planted):
+    from constellation.massspec.sweep.engine import run_identity
+
+    bundle, scans, pmz = planted
+    rng = np.random.default_rng(42)
+    runs = {"7": {"source": run_identity(bundle), "analyzer": "FTMS", "fold": 1}}
+    ps = _two_folds(rng, runs=runs)
+    implied = _get(score_ladder(bundle, _targets(pmz), ps, mu_run=0.0, layout="scan_major"), "ladder_evidence")
+    given = _get(score_ladder(bundle, _targets(pmz), ps, mu_run=0.0, fold=1, layout="scan_major"), "ladder_evidence")
+    assert set(implied.column("fold").to_pylist()) == {1}
+    assert implied.column("evidence").to_pylist() == given.column("evidence").to_pylist()
+    # Fold 0's parameters were trained on this run.
+    with pytest.raises(ValueError, match="is in fold 1"):
+        score_ladder(bundle, _targets(pmz), ps, mu_run=0.0, fold=0, layout="scan_major")
+    # A run the parameters do not know needs its fold.
+    stranger = _two_folds(rng, runs={"7": {"source": "another", "analyzer": "FTMS", "fold": 1}})
+    with pytest.raises(ValueError, match="unknown to these parameters"):
+        score_ladder(bundle, _targets(pmz), stranger, mu_run=0.0, layout="scan_major")
+    assert set(_get(score_ladder(bundle, _targets(pmz), stranger, mu_run=0.0, fold=0, layout="scan_major"),
+                    "ladder_evidence").column("fold").to_pylist()) == {0}  # fmt: skip
+
+
+def test_ion_rows_are_written_part_by_part_each_with_the_full_stamp(tmp_path, monkeypatch):
+    import json
+
+    from constellation.massspec.search.ladder.scorer import ladder_ion_rows
+    from constellation.massspec.sweep.engine import SweepResult, run_identity
+
+    scans, pmz = _run(np.random.default_rng(43), planted_ppm=4.0, skip=())
+    b = _bundle(tmp_path / "b", scans, name="run0")
+    swapped = _targets(pmz)
+    swapped = swapped.set_column(0, "target_id", pa.array([2, 1], swapped.column("target_id").type))
+    other = ladder_ion_rows(b, swapped, tmp_path / "swapped", layout="scan_major")
+
+    def one_file(self, name, path, **kw):
+        raise AssertionError("a sweep on disk was consolidated into one file")
+
+    monkeypatch.setattr(SweepResult, "write", one_file)
+    out = ladder_ion_rows(b, _targets(pmz), tmp_path / "ions", layout="scan_major", workers=2,
+                          work_dir=tmp_path / "work")  # fmt: skip
+    files = sorted(out.glob("part-*.parquet"))
+    assert files
+    keys = set()
+    for f in files:
+        meta = pa.parquet.read_schema(f).metadata
+        rec = json.loads(meta[b"x.massspec.ladder"])
+        assert rec["run"] == run_identity(b) and rec["analyzer"] == "FTMS" and rec["acquisition_id"] == 0
+        assert rec["context"]["window_ppm"] == 20.0 and rec["context"]["g"] == "scan" and rec["raw_ppm"] == 30.0
+        assert rec["targets"] and rec["channels"]["ion_types"]
+        keys.add(meta[b"x.massspec.ladder.key"])
+    assert len(keys) == 1
+    # Other targets under the same queries are another extraction.
+    assert pa.parquet.read_schema(next(other.glob("part-*.parquet"))).metadata[b"x.massspec.ladder.key"] not in keys
+
+
+def test_scoring_fold_takes_a_fold_exactly():
+    """A run's fold is checked as resolve checks it (Codex's second re-review
+    of PR A, E): a float or bool fold is refused, not truncated."""
+
+    ps = _params_set(np.random.default_rng(5))
+    for bad in (0.99, True, 1.5):
+        with pytest.raises((TypeError, ValueError)):
+            ps.scoring_fold(bad, "run", "FTMS")
+
+
+def test_parameters_that_know_runs_need_the_runs_identity(planted):
+    """D47 as widened on PR B: parameters that know runs (``meta["runs"]``)
+    look each run's fold up by its identity, so a scorer with them joins by
+    run, even with ``mu_run`` given; without the identity the sweep is
+    refused, not scored as an unknown run in a fold trained on it."""
+    from constellation.massspec.search.ladder import LadderContext, LadderScorer, ladder_sweep_settings
+    from constellation.massspec.sweep import ChannelSettings, compile_queries
+    from constellation.massspec.sweep.engine import joins_by_run, run_identity, sweep
+
+    bundle, scans, pmz = planted
+    rng = np.random.default_rng(44)
+    ps = _two_folds(rng, runs={"7": {"source": run_identity(bundle), "analyzer": "FTMS", "fold": 1}})
+    ctx = LadderContext(parameters=ps, mu_run=0.0, mu_source="given")
+    assert ctx.needs_run and joins_by_run(LadderScorer(ctx))
+    assert not LadderContext(parameters=_two_folds(rng), mu_run=0.0, mu_source="given").needs_run
+
+    class _Blind(LadderScorer):
+        joins_by_run = False
+
+    plan = compile_queries(_targets(pmz), levels=[2], channels=ChannelSettings.for_ladder())
+    with pytest.raises(ValueError, match="but the sweep read none"):
+        sweep(bundle, plan, ladder_sweep_settings(), reducers=[_Blind(ctx)])

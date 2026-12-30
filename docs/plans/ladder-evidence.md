@@ -5226,6 +5226,11 @@ otherwise.
   - Without that, the merge read a fitted offset as none, giving mu_source "none" and E at offset 0.
   - Scoring that needs the run and has none is now refused in `_ladder_cells` and in `score_ladder`.
   - A score that needs neither records `"run": null`. The acquisition id names it.
+  - On merging into PR B the condition was widened: a run is also looked up by its identity for its
+    fold, because a run the parameters know (`meta["runs"]`) is scored in its own fold only
+    (`ParameterSet.scoring_fold`). Without the identity, a known run would read as unknown and could
+    be scored in a fold trained on it. `needs_run` is therefore true whenever the parameters know runs,
+    and `_ladder_cells` refuses before `scoring_fold`. Ion rows always join by run (F26).
   - Feature version 3 (D46) also covers §1.5's two purity changes from that review: the query's own
     signal counted by observed m/z (S1), and brackets chosen among the MS1 scans that acquired the
     window (S3). Version 3 has not been released, so it is not bumped again.
@@ -5437,6 +5442,683 @@ that fails on 9ba7866 (37 of its 39; the other 2 pin fields the old check alread
   tests that pin the case (`test_float32_inputs_are_binned_in_float32`,
   `test_pinned_replay_cases_at_the_edges`) failed in CI before and pass after; locally they passed
   either way, so no local test fails before. Every other transcendental in `search.ladder` is float64.
+  The tests' own copy of the pilot's score (`_proto_llr`) took the same float32 kernel and failed the
+  replay test on #140's runner; it now takes the correctly rounded value too, and PR B's pilot fit
+  (`fit_pilot`), which binned with the same kernel, now calls `intensity_bins` (2026-12-30).
+
+### 3.8 Design for the fit, PR B (2026-12-25)
+
+Written before coding, on §3.6 B as revised by §3.7 (Codex's design review). Two fits share one
+package, `massspec.search.ladder.fit`, and one trace, `core.stats.fit_trace`.
+
+**The trace (`core.stats.fit_trace`).** Generic: any iterative fit in the package can use it.
+- `FIT_TRACE_TABLE` (registered, `schema_version` 1), long form:
+  - identity: `fit` (the fit's id), `stage`, `group` (e.g. the mode and fold), `iteration`;
+  - values: `parameter`, `index`, `value`;
+  - per row, null where it does not apply: `objective`, `max_rel_change`, `residual` (a solve's
+    final Σ − target), `bracket` (its final bracket width), `pinned` (it ended at a bracket end),
+    `converged`, `stop_reason`.
+- `FitTrace`, a recorder: `record(stage, group, iteration, **arrays)`, `solve(...)` for a bisection,
+  `end(stage, group, converged, stop_reason)` and `table()`.
+- Every EM iteration writes its parameters and objective; every bisection solve its result, residual,
+  bracket and pin.
+- `trace_key(table)`, a BLAKE2b digest over the table's values in its canonical sort. The parameter
+  set's metadata names it, so the parameter set's key covers it.
+
+**Parity (`fit_pilot`).** The prototype's `pool_confident_replicate.fit`, `fit_pi`, `fit_a`,
+`fit_kappa` and `hist_density`, ported step for step over the pilot's frozen row shape (the shape
+`replay_pilot` reads, plus `label`, `s` and `fold`):
+- the chance model from the control pairs' in-window ions: κ by 60-step bisection on log κ in [−6, 6],
+  per class with ≥ 2,000 ions with +0.5 on the target, else global; f_N by `hist_density` of matched
+  control percentiles;
+- 60 EM iterations on the training pairs' matched in-window ions (λ_c, μ, σ_b clipped to
+  [0.25, 100], f_R);
+- the hierarchical π: four alternations at 24 coarse classes and 6 supply bins (+0.5 on both
+  targets), then 120 and 360 classes shrunk toward their parents with k = 100, 50 bisections on
+  [−12, 12] each;
+- the fallbacks within a training fold: fewer than 500 training pairs takes the reference mode's
+  parameters of the same fold (none: the mode is skipped, and the pairs it would score are recorded as
+  unscored); fewer than 50,000 control ions borrows κ and f_N from the reference when there is one,
+  else estimates them locally;
+- modes and folds come from the rows (frozen), not from scan metadata or hashing.
+
+Held to an oracle of the pilot's own code: the freeze script runs the pilot's `fit` on a subset of the
+local pilot rows (a few hundred training and control pairs of the two fixture runs) and stores the
+rows and the parameters it gave. The test requires the port to reproduce them to 1e-9 relative. A
+bench script (`scripts/bench-ladder-fit.py`) refits the full local DDA set and compares the result
+with protostar's `params.json` and E. That bench is not a unit test.
+
+**Production (`fit_ladder`).**
+- **Inputs.**
+  - The ion rows of a fitting sweep (`LadderIonReducer`, eligible shadows, every candidate within ±R,
+    one row per empty in-range cell), as one partitioned dataset per run.
+  - The caller's membership table: `acquisition_id`, `query`, `scan`, `role` ∈ {`train`, `null`},
+    and a canonical group key per acquisition.
+  - The ion table gains `mode` and `rt`, so a row carries everything the fit reads.
+- **Folds.** fold = xxh64(seed 0, UTF-8 of `<namespace>:<key>`) & 1. A missing or conflicting key is
+  refused. The membership, group counts and per-mode support are recorded. A fold whose opposite fold
+  has no usable training population is refused, never repaired by borrowing across folds. Parameters
+  are stored by the fold they score; `meta` records which fold they were trained on.
+- **Stage 1, offset calibration** (the raw candidate groups).
+  - Each training cell with candidates in ±R is a group of n candidates.
+  - The likelihood relative to all-background is (1 − λ_c) + (λ_c/n) Σ_j A_j/B_j, with:
+    - A_j = N(x_j − μ_run; 0, σ_b) normalized on ±R, times f_R(r_j);
+    - B_j = f_N(r_j)/(2R).
+  - Posterior weights w_j come from the summands.
+  - M-steps:
+    - λ_c = (Σw + 1)/(groups + 2);
+    - μ_run per (run, analyzer), by the precision-weighted mean;
+    - σ_b by the weighted truncated-normal MLE on ±R, a bounded scalar solve per intensity bin on its
+      sufficient statistics (Σw, Σw·d²);
+    - f_R by the weighted histogram.
+  - f_N comes from the null cells' candidates and is fixed.
+  - The residual mean is 0; each run's offset carries it.
+  - Stop: relative change ≤ 1e-6 (with a floor of 1e-9 near zero), or 200 iterations.
+  - Each accepted iteration's objective is recorded. A decrease is a warning, and an error under
+    `strict`.
+  - A point claimed by several theoretical ions of a pair is used once: groups sharing a point within
+    a scan are dropped from calibration.
+  - A run with fewer than 50 effective anchors (Σw) gets μ_run = 0, flagged.
+  - |μ_run| > R − W is an error asking for a wider R.
+  - A held-out run's μ_run is solved by an E-step with the shared parameters frozen, over that run's
+    anchors (`fit_offsets`).
+- **Stage 2, the selected-channel model.** With the offsets frozen, every training and null cell
+  selects its nearest candidate after the offset and tests |e| ≤ W (production's scoring rule).
+  - κ_c: Σ q = hits over the null cells, one h per cell, misses included. The bisection and the
+    2,000-cell rule are parity's.
+  - f_N: the null hits' percentiles.
+  - EM over the training cells:
+    - E-step: r = π A_W f_R / (π A_W f_R + (1 − π) q B_W f_N) on hits, r = 0 on misses. A_W is the
+      Gaussian normalized on ±W; B_W = 1/(2W).
+    - M-step: π_{c,g} by parity's hierarchy with r as targets, all training cells as channels;
+      σ_b by the truncated MLE on ±W; f_R by the weighted histogram.
+  - The observed log-likelihood is recorded at every iteration.
+  - Supply bins: 6 for a scan g, 12 for a purity g (§3.7 D3).
+- **Fallbacks.** Within a training fold, as in parity, with the reference mode named by the caller (no
+  default).
+- **Outputs.**
+  - a `ParameterSet` (objective `production`, μ = 0, `lam` the calibration λ_c);
+  - `run_offsets` keyed by each run's `Ledger.source` and its analyzer;
+  - `meta`: the membership digest, folds, supports, the code version and the trace key;
+  - the trace.
+
+**Streaming** (§3.7, H8).
+- A first pass projects the fit's columns from the ion rows into a working dataset under `work_dir`:
+  - int16 class, int8 bins and h, float32 x and percentile, the run index and the group boundaries;
+  - training and null rows only, sorted by (run, query, scan, channel), one file per input fragment.
+- Each EM iteration streams that working dataset fragment by fragment in a canonical (path) order and
+  accumulates sufficient statistics in float64:
+  - per class and supply bin: Σr and channels;
+  - per intensity bin: Σw, Σw·d²;
+  - per percentile bin: Σr;
+  - per run: Σw·x/σ², Σw/σ².
+- A cell's rows never straddle a fragment, since the reducer writes whole queries.
+- Memory is bounded by the largest fragment and the statistics. A merge in canonical order makes the
+  result independent of workers, layout and spill.
+
+**p0 and s.** `ladder_p0(evidence, null)` is the rate Σ n_tight / Σ n_in_range over the null pairs
+when they hold ≥ 1,000 channels; else over the off-target pairs (`header_match == 0`); else a given
+pooled rate, else an error. `ladder_s` then gives s per pair, and the training pairs are those of the
+caller's rule (the pilot: in-pool with s ≥ 4; offsets anchored on s ≥ 8).
+
+**Tests.**
+- The trace: schema, round trip, key stability, solve diagnostics.
+- Parity's fit against the pilot's own fit on the frozen subset, to 1e-9 relative.
+- κ against a hand-solved case.
+- The hierarchy's targets.
+- The fallbacks within a fold (fewer than 500 pairs, fewer than 50,000 null ions, a missing
+  reference).
+- Production on synthetic data drawn from the model, with a planted μ_run per run, σ, π and κ:
+  - recovery within sampling error;
+  - a non-decreasing objective;
+  - two candidates per cell keeping responsibilities ≤ 1;
+  - an offset past R − W refused;
+  - a weak run flagged;
+  - folds by hash, with refusals;
+  - the same parameters from one fragment, from many, and from shuffled fragment order.
+
+### 3.9 The production fit as built (2026-12-25, for the PI's review)
+
+`search.ladder.fit` implements §3.8's production half. Where it departs from §3.8, and why (revised
+after Codex's review of PR B, 2026-12-25: 9 high, 9 medium and 3 low findings, each fixed with a test
+that fails on the code before, except the statistical notes kept at the end):
+
+- **F1. μ_run's M-step is the exact truncated likelihood, not a precision-weighted mean.** The real
+  candidate's density is a Gaussian about μ_run truncated to ±R. Its normalizer moves with μ_run, so
+  the weighted mean is not the M-step. μ_run is a bounded scalar solve on the per-(fit, intensity bin)
+  sufficient statistics, so the calibration is exact ECM and its objective, Beta(2, 2) and
+  Dirichlet(2) priors included, cannot fall (tested). **No run is constrained during the ascent:** a
+  run is judged weak (Σw < `min_anchors`) once, at the end, and is then selected and scored at
+  μ_run = 0. Forcing a weak run's μ to 0 mid-fit had been no M-step, and Codex found the objective
+  falling 91 nats (H4). (Revised by F19: a fold with a weak run is then calibrated again from the
+  start with it held at 0, an ascent of its own.)
+- **F2. Offsets start at the mode of the run's own raw errors.** μ = 0 leaves an offset of several
+  ppm beyond the reach of a narrow σ. The start is a smoothed histogram mode within ±(R − W) (a grid
+  that stays valid for R − W under the kernel's width, M1). The held-out solve starts there too,
+  from the run's own rows: it had started from the joint calibration, which other runs of its fold
+  move, and Codex moved a run's held-out offset from −2 to +2 ppm by changing another run (H1).
+- **F3. The selected model is generalized EM.** π's hierarchy is a proposal, not an M-step: a
+  proposal that lowers the penalized objective (the f_R prior included) is refused for that fit, and
+  the step keeps the old π with the new σ and f_R, an exact conditional M-step (revised by F18: π
+  then takes its own conditional M-step). The objective cannot
+  fall (tested); each parameter's `extra` counts the refusals (`pi_refused`). The trace records each
+  objective with the parameters that gave it, and the final parameters are evaluated once more (M5).
+- **F4. π's hierarchy runs on (class × supply bin) counts.** It reads Σr and the channel count per
+  (class, bin), not per-channel arrays. It equals parity's `_fit_pi` on the channels the counts
+  stand for, to 1e-9 (tested). That is what makes streaming possible. **In production** a supply bin
+  or coarse class with no channels is not solved toward the bracket end (+12, π = 0.98, which had
+  scored a missing ion −3.9 nats, H6): the supply effects are centred (exposure-weighted mean 0, which
+  also fixes the a + β ambiguity), an unseen bin takes β = 0, and an unsupported coarse class the
+  pooled intercept. Solves left at a bracket end are counted (`pi_pinned`). Parity keeps the
+  prototype's arithmetic.
+- **F5. The ion table gains `mode`, not `rt`** (`LADDER_ION_TABLE` v2). Production's offset is one
+  value per run and analyzer, so the fit reads no RT.
+- **F6. `fit_offsets` gives runs the fit never saw their offsets** (protostar's 4,200 runs) by the
+  fit's own held-out solve, over the same calibration layout, so on the fit's own rows it gives the
+  fit's offsets bit for bit (tested). It resolves only the (mode, fold) its runs' training cells
+  need, refuses another fold namespace or a run moved to another group, records the new runs' folds
+  and groups, and appends to `offsets_added` (M2, M3).
+- **F7. `ladder_ion_rows(bundle, targets, out)`** is the sweep that writes a fit's rows: eligible
+  shadows, the same stamps as `score_ladder`, written part by part from a sweep on disk (it had read
+  the whole output into memory, against invariant 3, H7). The fit checks a stamp against its R, W
+  and supply covariate (M4).
+- **F8. The working set is canonical.** The fit re-partitions the training and null rows one file
+  per run, in acquisition-id order, sorted by (query, scan, channel, point), and sums in that order,
+  so any partition of the input, in any order, with the runs table in any order, gives the same
+  parameter key bit for bit (tested; Codex had changed a null hit and κ by reversing the file list,
+  H8). Rules this brings:
+  - a pair may span files; a row given twice is refused;
+  - a cell with both an empty row and candidates is refused, and so are out-of-domain values
+    (chance count outside 0–40, a negative point, a class or supply bin out of range, |x| > R); these
+    had been clipped, wrapped or read as candidates (L1);
+  - each fit runs in a directory of its own under `work_dir`, removed when it ends, and input
+    discovery skips `work_dir` (M9).
+- **F9. Every stage runs per training fold.** Calibration, selection and chance read only the runs of
+  their training fold and converge on their own, so nothing of a scored fold enters the parameters
+  that score it (H1's joint stopping test had leaked 5e-8).
+- **F10. Anchors are points.** A training candidate whose (scan, point) another training cell of the
+  run also holds (another channel or another query) leaves all those cells out of the calibration
+  (§3.2). Codex had made one centroid claimed by 100 queries into 100 anchors (H5).
+- **F11. The chance model and fallbacks are resolved before the EM.** A fit's κ and f_N are its own
+  with `min_null_cells` null cells; else the reference mode's (same training fold), as the
+  prototype borrows; else its own if it has a null hit; else none. The EM runs with the model the
+  parameters keep: it had fitted with its own κ and then been given the reference's (H2; tested by
+  rebuilding the trace's last objective through `ion_llr`). A (mode, scoring fold) without enough
+  training pairs or a chance model takes the reference's parameters as an entry of its own
+  (`extra["fitted_as"]`; `fallbacks` is no longer used by production); else it is skipped and
+  recorded. A scoring fold nothing can score is refused (H3, H9). A κ solve at a bracket end is a
+  warning (an error under `strict`).
+- **F12. Convergence is the plan's contract.** A stage converges when both the largest relative
+  parameter change and the objective's relative change are below `tolerance`; a stage that does
+  not is warned about, recorded in each parameter's `extra` and in the metadata's `warnings`, and
+  refused under `strict` (M6). The settings are checked when made.
+- **F13. Provenance.** The metadata holds the code version, the deduplicated membership's digest,
+  the ion rows' stamp keys, each run's anchors, calibration offset and weights, the skipped
+  assignments and the warnings.
+- **F14. Smaller fixes.** The pilot replay scores a skipped mode and fold 0, as the prototype does
+  (an all-skipped pilot fit is refused, documented; M8). `ladder_p0` refuses rows of several
+  acquisitions and a rate of 0 or 1 (L3). The fit trace flattens 2-D parameters, broadcasts a solve's
+  scalar diagnostics, and frames its strings in the key (L2).
+
+Revised again after Codex's re-review of the fixes (2026-12-25; the review stopped at its usage limit
+after nine high findings, each fixed here with a test that fails on the code before):
+
+- **F15. A training fold's calibration is computed in a layout of its own.** Its arrays, priors and
+  stopping test run over the fold's own modes (those with training rows in its runs), in fit order,
+  and are expanded into the output set afterwards. A mode that appeared only in the other fold had
+  widened every reduction with zeros and added constant prior terms to the stopping test; Codex moved
+  a fold-1 calibration offset by 2e-10 ppm, and so a null at the window's edge, κ and σ, by giving one
+  null scan of a fold-0 run another mode. Now bit-identical (tested with a mode that sorts first, so
+  every fit index moves). Within the fold each run's μ is solved over its own modes only.
+- **F16. A held-out offset is solved in the layout of its run's own modes.** The slots other runs in
+  the same call brought had shaped its sums: Codex's run moved by 3.6e-8 ppm beside a run of the other
+  fold, enough to flip a weak decision at a threshold between the two weights. A run's offset and
+  weight are now the same, bit for bit, alone or beside any runs, and equal the fit's own (tested).
+- **F17. Memory.** The membership is split once by acquisition (a batch slices its acquisitions' pairs:
+  0.02 ms at any size, against 0.2 ms at 18k pairs and 7.6 ms at 900k when filtered); the second pass
+  reads one run's pieces as NumPy columns and sorts them one column at a time; an EM iteration reads
+  only the hit files of fits still iterating (each run's file records the fits it holds). Codex's
+  one-run probe (32,000 rows per fragment): peak RSS 22.7 / 143 / 414 MiB at 1 / 8 / 32 fragments
+  before, 28.6 / 109 / 239 MiB now. **Deferred:** the second pass still holds one run's training and
+  null rows (about 330 bytes a row, measured by the Claude review of PR B, X3: 44 MB per 134k rows
+  added to a run, marginal; the 230 first written here was an estimate); bounding it by a batch needs an external merge with complete-cell
+  carryover and point ownership partitioned by scan. A run's fitting rows are its training and null
+  pairs' cells, so this is O(largest run), not O(dataset), unless one run is the whole job.
+  `ladder_ion_rows` still streams the sweep's parts into one file (no memory cost, but one file where
+  invariant 3 prefers parts); that is the scorer's side (below).
+- **F18 (superseded by F27). The selected model is a safeguarded generalized EM.** π's hierarchy, run on the E-step's
+  counts, is a proposal (the prototype's empirical-Bayes shrinkage, which no fixed objective has as
+  its maximum). A proposal that lowers the observed penalized objective is refused, and π then takes
+  the exact conditional M-step of its binomial Q, Σ r log π + (n − r) log(1 − π) with logit π =
+  a_c + β_g, by block coordinate ascent (every class's a given β, every bin's β given a, each a
+  monotone one-dimensional solve), from the old π: a GEM step, kept if it raises the objective. The
+  guard is on the observed objective, which is what EM theory makes monotone and what convergence is
+  judged on; it does not by itself prove Q rose, and an accepted hierarchy proposal is not claimed to
+  be a GEM step (Codex measured Q falling 9e-5 on one accepted step while the observed objective rose).
+  A fit whose step changes nothing only because the proposal was refused and the M-step did not raise
+  the objective, with a non-zero gradient in π, has **stalled**: not converged, a problem (an error
+  under `strict`). Codex's case (one class, eleven two-cell supply bins with one hit each, where the
+  prototype's +0.5 hit pseudo-count makes the proposal lower the objective at every step) had kept π at
+  its start, 0.5, and been reported converged at iteration 2; now bin 0 is at its raw fraction
+  260/478, the objective 1.834 nats higher, converged in 3 iterations (tested). Each parameter's
+  `extra` counts `pi_refused`, `pi_mstep` and says `stalled`. Consequence for the PI: where the
+  hierarchy's shrinkage would cost likelihood, production π moves toward the likelihood's; parity
+  keeps the prototype's hierarchy as it is.
+- **F19. Weak runs are refitted at μ = 0.** Judging a run weak once, at the end (F1), left its freely
+  centred offset in the widths: one training point centred on itself drove its bin's σ to the 0.25 ppm
+  floor, which moved a strong run of the other fold from +3 to +5 ppm, and an all-weak fit learned
+  nothing (π = 0.001, objective −360.95 where σ = 9.5 gives −356.76). Now weakness is judged on the free
+  calibration and frozen; if a fold has a weak run, its calibration is run again from the start with
+  its weak runs held at μ = 0, as they are then selected and scored (a fold without one is calibrated
+  once, as before). The strong run is at +3.01 ppm, the all-weak fit's objective −307.4 (tested).
+  **Open:** a σ bin estimated from a single point (σ = 8.0 from one weak point at +8 ppm) is still its
+  maximum-likelihood value; whether sparsely supported widths should be pooled is a question for the PI.
+- **F20. Explicit inputs are always read.** An explicit file inside `work_dir` had been dropped without a
+  word (one run's training pairs lost, its offset gone, not flagged weak). Each fit now marks its own
+  working directory (`.constellation-ladder-work`); a directory input gives every file below it but
+  those under a marked directory, an explicit file inside one is refused, and an input that gives no
+  file is an error (tested).
+- **F21. A run keeps its identity across `fit_offsets` calls.** A new acquisition under a (source,
+  analyzer) the parameters know, or a known acquisition under a new source or analyzer, is refused: one
+  had overwritten another run's offset. `meta["runs"]` is the live registry (each run's source, analyzer,
+  group, fold, offset, weight, weak, and whether the fit or `fit_offsets` made it); `meta["weak_runs"]`
+  follows it (a run solved again and now weak had kept its old status); `offsets_added` keeps the
+  history by acquisition with its analyzer. `fit.run_fold(parameters, source, analyzer)` gives a known
+  run's fold, for the scorer (below). The re-review's test of new runs reused the fit's acquisition ids
+  with new sources; it now uses ids of its own.
+- **F22. The plan is recorded.** `meta["plan"]` says, for every (mode, scoring fold), whether it is
+  scored by its own fit (`own`), the reference's (`reference`, with `fitted_as`), or `skipped`, and why
+  (tested). Fallback entries keep `extra["fitted_as"]`.
+- **F23. Membership is bound to targets; stamps are required.** The pairs table carries `target_id`, and
+  a pair whose ion rows are of another target is refused: reversing a target and its decoy in an
+  extraction had kept the stamp and silently trained on the decoy. Ion rows must carry a complete stamp
+  (R, W, the supply covariate and its key); rows of another origin are fitted only with
+  `unverified=True`, recorded in `meta["ion_rows"]`. A row of a training or null pair without its
+  query, target, scan, mode, channel, class or supply bin, an empty mode, or a non-integer key column
+  is refused (Codex's probes had fitted a null channel and a class of 0.9).
+- **F24. The scorer's side, done with the merge of PR A's fixes** (re-review 3, 6, 7, 9; each tested
+  against the code before the merge):
+  - A (mode, scoring fold) the plan marks `skipped` is refused by `ParameterSet.resolve` with its
+    reason, before any fallback is tried. Choice: refuse rather than leave pairs unscored, because
+    production pairs scored 0 would compete as neutral evidence, and a real run is in one mode. The
+    pilot replay keeps E = 0 for its skipped pairs, as the prototype did.
+  - `parameter_mode` reports `extra["fitted_as"]` where the parameters stand in for another mode;
+    dispatch still goes by the stored key.
+  - `ParameterSet.run_fold` / `scoring_fold` (`fit.run_fold` delegates): a run the parameters know is
+    scored in its own fold, the `fold` column says which, and a `fold=` that names the other fold is
+    refused. A run they do not know, under parameters fitted per fold, needs a fold or `fit_offsets`.
+    `score_ladder`'s stamp records the scoring fold.
+  - `ladder_ion_rows` writes into a directory, one stamped Parquet file per sweep part (no consolidated
+    file between stages). Its stamp is `score_ladder`'s: run, analyzer, acquisition, a digest of the
+    compiled targets (each query's target id and the rest of its row), channels, sweep settings,
+    output version, pass and role, under one key. Swapping a target and its decoy changes the key.
+- **F25. The fit adopts PR A's re-review: D26's chance rate and D28's folds** (merge of `0ee7d96`).
+  - The fit's chance model is production's: each cell's chance rate is (h + ½)/(n + 1), h its
+    `shadow_exposed_hits` among the n `shadow_exposed` positions its scan acquired (ion table v3), not
+    the pilot's `chance_count` of 40. Rows without the exposure (ion table before v3) are refused with
+    a hint to extract them again; a null exposure, n outside 0..40 or h > n is refused.
+  - κ's null-cell histograms and the training misses are indexed by a chance code n(n + 1)/2 + h, 861
+    codes, the rate of each from `chance_rate(h, W, n)`. The misses are kept as their two margins,
+    [fit, class, g] for π and [fit, class, code] for q (the objective reads nothing else), in place of
+    the [fit, class, g, h] array: per fit 2.5 MB each for the null histogram and the code margin, 17 kB
+    for the g margin (360 classes, 6 bins).
+  - At full exposure every code's rate is the pilot's (h + ½)/41 exactly, so the parity replay and the
+    pilot fixture are unchanged; a synthetic fit with half the positions acquired gives a lower κ for
+    the same hits (tested).
+  - Checked against Codex's second re-review of PR A, "D26 and what PR B must estimate" (its "Fit
+    requirements" 1–4):
+    - Adopted, as built before: folds by pool (xxh64 of the group) before any estimate, reference
+      modes borrowed only from the training fold, skipped folds recorded apart from missing ones; every
+      acquired null cell counted once, empty cells and misses included, its rows collapsed and checked
+      to agree (now on both exposure fields too), the nearest measured point after the run's offset
+      reselected with the stated ties, a hit within ±W; κ by moment calibration Σ q_i(κ) = Σ hits_i,
+      +½ in a class of at least `min_kappa_cells` (2,000) null cells, 60 bisections on log κ in
+      [−6, 6], the global κ for sparse classes, the reference mode's chance model below
+      `min_null_cells` (50,000); f_N refitted from the selected null hits.
+    - Added here: λ_i from `shadow_exposed_hits` and `shadow_exposed` (above); q clipped by the
+      scorer's own `Q_CLIP`; stamped ion rows of another feature set than `FEATURE_SET` (version 2,
+      D26's), or of none, refused; `meta["feature_set"]` and `meta["chance_model"]` (null cells, rate,
+      prior, κ rule, clip, thresholds, deployment gates); per parameters `extra["chance"]` from the
+      solve that made its κ: null cells and hits, the global log κ, its residual and whether it pinned,
+      the classes with a κ of their own, those pinned (a target out of reach under the clip), the null
+      cells whose q sits at either clip bound, and the null cells with exposure 0, below 20 and below
+      40. Each tested against `bff5379`.
+    - Deferred, recorded as deployment gates in `meta["chance_model"]` and not built: validating
+      low exposure (n_a < 40, and n_a = 0, where the Jeffreys ½ gives q = 1 − 2^(−κW/20)) against
+      held-out null cells, and the conditional selected-error density against production controls
+      (Codex's finding I). Codex's pilot-control comparison (D26 loss 0.15094 against the pilot's
+      0.15111 overall, 0.25731 against 0.27086 below full exposure, no cell below n = 20) supports D26
+      but cannot validate production selection or zero exposure; the alternatives it names (a
+      hierarchical prior by mode, local density and m/z; a missing-exposure stratum; q integrated over
+      the Beta posterior instead of plugged in) wait for that data. Also deferred to the scorer's side
+      (a separate fix of findings A–N): the provenance stamped on each ion-row partition, D27's
+      measured-point rule against the pilot's raw shadows, and the acquired numerator in A.
+- **F26. The fit after PR A's Claude review** (merge of `7955ae2`: D40–D47).
+  - **The frozen parameter set (D41) had silently disabled two of the fit's guards.**
+    - `ParameterSet.resolve` and `run_fold` tested `meta["plan"][…]` and `meta["runs"][…]` with
+      `isinstance(…, dict)`. A frozen set's mappings are read-only `Mapping`s, so the tests failed.
+    - So a mode the fit skipped was scored by its fallback.
+    - And a run the parameters know was read as unknown, so it could be scored in a fold trained on it.
+    - Both now test `Mapping`. The two tests that held them (Codex's re-review of PR B, #6 and #7) went
+      red on the merge, and they are the tests of this fix.
+  - **Ion rows always name their run.** Since §1.5's Claude review, a sweep reads the run's identity only
+    for a reducer that joins by run. The ion rows' stamp therefore recorded `"run": null`. A fit keys
+    every run's offset and fold by that identity, so `LadderIonReducer.joins_by_run` is always true.
+    Its cost depends on the layout (the Claude review of PR B, X6, measured): scan-major reads the bundle
+    twice for each extraction (939 MiB hashed against 0, 29 s against 30 s warm), precursor-major (the
+    default) reads it once with or without it (469 MiB either way).
+  - **A purity fit records the MS1 tolerance its rows were swept at (D44).**
+    - Purity parameter sets had all said 10 ppm, whatever their rows were swept at, so a scoring sweep
+      at 10 ppm was admitted for parameters fitted on rows of 30 ppm.
+    - `fit_ladder` now takes the tolerance every stamp records (`ladder_ion_rows` records it). For
+      unstamped rows it takes `FitSettings.ms1_tolerance`, which must agree with the stamps when both
+      are given.
+    - It refuses all of these, so an unknown tolerance never becomes the default:
+      - stamps of two tolerances;
+      - a purity stamp with none;
+      - a setting that contradicts the stamps;
+      - unstamped rows with no setting.
+    - A scan fit takes none.
+  - **`fit_offsets` checks the rows against the set it extends.** It refuses rows of another MS1
+    tolerance, or of another supply covariate, than the parameters'. Before, it checked only the window.
+  - **Unscored ion rows (a fit's) carry `parameters` null.** They carry the context's fold, never null,
+    and the feature version (ion table v4, D42). The fit reads v4. Its guard against another feature set
+    is the stamp's, as in F25.
+  - **Not done, noted:** the runs table's `source` is the caller's. A stamp's `run` could be checked
+    against it per acquisition, a check between a supplied and a derived value, which is left for the
+    fit's own review. (Done by F30.)
+  - D28: the fit stores per-fold parameters only; `scoring_fold` gives a known run its own fold, so
+    under `resolve`'s strict folds its pairs never reach pooled parameters, deployment asked for or
+    not. A run the parameters do not know, under per-fold parameters, still needs a fold or
+    `fit_offsets`. No change in behaviour, the docstring says so.
+- **F27. π is the hierarchy's fixed point; the fit makes no monotonicity claim (the Claude review of
+  PR B, S1 and S5; for the PI and Codex's sign-off).**
+  - **What F18 did.** The hierarchy is not monotone, so near its own fixed point a proposal could lower the
+    observed objective by more than 1e-12 relative and be refused. From the conditional M-step's π every
+    later proposal shrinks away from the conditional optimum and lowers the objective, so it was refused
+    for good: one refusal put a fit at the MLE, none left it at the hierarchy. On the science review's
+    generator, seeds 2 and 3, fold 0's parameters ended at the MLE (14 and 17 refusals) and fold 1's at
+    the hierarchy (0 refusals), 0.79 and 0.97 nats apart with max |Δπ| 0.018 and 0.020, both "converged"
+    with no warning. Which estimator a fit used depended on its path, and `max_iter` or `tolerance` could
+    flip it.
+  - **Considered first: a MAP prior** whose maximum is the hierarchy's shrinkage, with a monotone EM. It
+    is not clean: the prototype's hierarchy (moment-matched Beta per class, k = 100 pseudo-counts, its +½
+    pseudo-count per bin, the production fallbacks of F11) is an empirical-Bayes plug-in that no fixed
+    prior on (a, β) has as its maximum. A MAP form would be a new model with its own hyperpriors, which is
+    the PI's design question, and would break parity with the prototype's π.
+  - **Decided: the hierarchy is accepted unconditionally**, as in the prototype. Every step takes the
+    hierarchy's π on the E-step's counts with σ's and f_R's exact M-steps, so a fit ends at the
+    hierarchy's fixed point: π equal to the hierarchy of its own E-step. The refusal, the conditional
+    M-step (`_pi_mstep`, `_pi_gradient`), `stalled`, `pi_refused` and `pi_mstep` are gone.
+  - **What it does not maximize.** The observed penalized objective (the log likelihood of the training
+    cells plus the f_R prior) is still computed and traced each step, but not required to rise, and a fall
+    is no longer a problem. The hierarchy maximizes no objective; at its fixed point π sits 0.6–1.0 nats
+    of objective below the conditional MLE on the generator above. Calibration (stage 1) is unchanged:
+    exact ECM, monotone, a fall still a problem.
+  - **Recorded per parameters:** `pi_estimator` ("hierarchy") and `pi_fixed_point_gap`, the largest
+    |π − hierarchy(E-step at π)| over the (class, bin) cells with exposure.
+  - **Convergence (S5).** A fit converges when its parameters and objective stop moving. a and β are
+    logits, and their change is now absolute near 0 (relative to max(|x|, 1)): a logit of 0.002 moved by
+    the hierarchy's own solve precision (1e-9) had changed 5e-7 relative. `FitSettings` refuses a
+    `tolerance` below `MIN_TOLERANCE` = 1e-7, because σ's bounded solve ends within about √ε ≈ 1.5e-8
+    relative of its optimum. At 1e-8 a fit at its fixed point (gap 1e-10) had run 1,000 iterations
+    unconverged.
+  - **Measured** (the science probe `probe_tol.py`, run on this code as
+    `scratchpad/fixb/s1_probe.py`, seeds 2 and 3): every fit is at the hierarchy. Fold 0 of seed 2 now
+    sits 0.752 nats below the MLE (max |π − π_MLE| 0.018); fold 0 of seed 3 sits 0.620 nats below (0.016).
+    Fold 1 is unchanged: 0.794 and 0.972 nats. π agrees to 1e-4 across (tolerance, max_iter) =
+    (1e-6, 200), (1e-7, 1000) and (1e-6, 15). Every converging fit takes 28–35 iterations, its gap
+    ≤ 3.7e-9. Codex's 12-bin case (F18's test) now ends at the hierarchy, π₀ shrunk from 260/478, and
+    converges under strict.
+  - **Pilot parity is unaffected.** `fit_pilot` is the prototype's own loop, which takes the hierarchy
+    at every step.
+  - **For the PI:** whether π should become a MAP estimate with explicit hyperpriors (a monotone EM, an
+    objective that is maximized). **For Codex's sign-off:** this replaces F18, which Codex's re-review
+    asked for.
+- **F28. σ of an intensity bin without data, and σ at a bound (the Claude review of PR B, S2).**
+  - A bin with no weight (Σw < 1e-9) had kept σ's start, 3.0 ppm. It now takes the fit's pooled σ, solved
+    on every bin's statistics summed, in calibration and in the selected model (one helper,
+    `_sigma_bins`). The bin adds nothing to the objective, so no likelihood changes, only what a scorer
+    gives a cell of that bin. The bins pooled are recorded (`sigma_pooled` in `extra` and in
+    `extra["calibration"]`).
+  - A bin with data whose σ ends at a bound of [0.25, 15] ppm keeps its MLE, so the objective is still
+    the one maximized. Every σ is now a bracketed solve in the trace (`parameter` "sigma", whose `pinned`
+    column marks the bounds; before, no row recorded a σ pin). Bins pinned with data are recorded
+    (`sigma_pinned`) and warned. The warning is a note `strict` does not raise: a σ at a bound is its
+    bin's MLE, and on the science review's data and the test generator it marks bins of chance points
+    alone (real ions planted from log10 I = 4, chance from 3), not a failed fit.
+  - Pooling a pinned bin with its neighbours, or a prior on σ(I), would change the model (σ's bounds
+    are the prototype's). That is the PI's question; until then the pin is said, not hidden.
+- **F29. κ's moment equation is over cells with exposure (the Claude review of PR B, S4).** A null cell
+  of n = 0 (chance code 0) has D26's prior rate alone, p = ½, which says nothing of κ. In the equation
+  it pulled κ, and so every other cell's q, towards that prior: κ 0.92 → 0.83 → 0.59 at 0 / 5 / 20 %
+  of cells with n = 0, a chance match in a full-exposure cell credited 0.42 nats too much at 20 %.
+  The fit now drops those cells and their hits (`_Selection.hits_n0`) from the global and per-class
+  solves. Scoring still gives an n = 0 cell the prior's rate × κ. Recorded per fit: `kappa_cells`,
+  `kappa_hits` and `null_hits_exposure_0` beside `exposure_0`. The Jeffreys/Jensen bias of
+  −log(1 − (h + ½)/41) that κ absorbs (0.92 at no contamination) is noted, not changed. It belongs to
+  E's null (D39, D45) and is the PI's question.
+- **F30. The fit reads only what a sweep of the named run wrote (the Claude review of PR B, H1, S3, X1,
+  M2, M3, L4–L9, X2).**
+  - **Run identity.** Every stamp must name its run, analyzer, acquisition and fold. Per acquisition the
+    stamped (run, analyzer) must equal the runs table's (source, analyzer). The stamp's acquisition must
+    equal its rows'. One run under two acquisitions is refused, and so are two runs under one
+    acquisition (two bundles swept under `ladder_ion_rows`' default acquisition 0). One check,
+    `_check_runs`, serves `fit_ladder` and `fit_offsets`.
+    - The registry (`meta["runs"]`) therefore holds the stamped run, so `fit_offsets` (F21's
+      `_check_identity`) refuses a known run under a new acquisition or a known acquisition under a new
+      source.
+    - Each run records `identity_checked`. It is false only for an acquisition no stamped rows name:
+      unstamped rows under `unverified`, or a run with no rows.
+    - Before, a runs table of file stems lost every fitted offset at scoring (μ = 0, `mu_source`
+      "none"), and `scoring_fold` admitted the fold trained on the run (X1, end to end through two bundle
+      sweeps: −4.91 ppm fitted, 0 applied).
+  - **Rows a scorer wrote** (a stamp of a context with parameters) are refused, and so is any row whose
+    `parameters` is not null, whose `feature_version` is not the fit's, or whose `fold` is not its
+    stamp's (M2).
+  - **Parameters of another feature set** are refused by `LadderScorer`, by `LadderIonReducer` and by
+    `fit_offsets` (`scorer.check_feature_set`; a production set without the record is refused too), with
+    an "older version; fit them again" message (M3). `meta["code"]` and each `offsets_added` entry record
+    `__version__+git.<describe --always --dirty>`, or say the commit is unknown outside a checkout.
+  - **Lows.**
+    - L4: unstamped purity rows need `FitSettings.ms1_tolerance` even beside stamped rows.
+    - L5: `offsets_added` records its settings (`min_anchors` and the rest) and code.
+    - L6: `FitSettings` keeps one canonical type per value (floats through `check_number`, counts that
+      must be ints, a bool `strict`, a known supply, non-empty names), so 20 and 20.0 give one key and
+      True is not 1 ppm.
+    - L7: ids must be integer-typed, and an empty pairs table is refused with that said.
+    - L8: `fit_pilot` refuses masks that are not boolean (a NaN had become True) and folds other than 0
+      or 1 (`check_fold` admits 2..127 and −1, which the pilot's two folds skipped silently).
+    - L9: `ladder_p0` refuses null counts and a numeric mask.
+  - **X2.** Tests now hold three of F25's pieces that mutations had undone with every test green: a
+    cell's rows agreeing on their shadow exposure and hits, the fit's q equal to `model.q_prob` with its
+    clip, and `exposure_0`. The second `needs_run` refusals (`evidence.py` in the offset branch,
+    `score_ladder`) were unreachable: `_ladder_cells` refuses first, and the sweep reads the identity for
+    any reducer that joins by run, reduced or not. They are removed, and the one in `_ladder_cells` kept.
+  - **Recorded, not changed.**
+    - X5: pass 1 joins each batch to its acquisitions' whole membership, O(rows/1M × pairs) per run:
+      65 ms to 2.7 s per 1M-row batch from 0.25M to 16M pairs. That is negligible at plausible training
+      plus null sizes. A sorted merge in pass 2 (O(rows + pairs)) is the fix if both grow.
+    - X4: about 30 MB and linear time per mode at fixed rows.
+    - The science review's parity check of the prototype's driver (mode order, reference fallback, the
+      κ/f_N borrow, skipping) against `fit_pilot` gave identical parameters and E to 8.9e-15. It needs
+      protostar's source (it imports the pilot read-only from
+      `~/projects/protostar/pipelines/experiments/pilots`) and pandas, so it stays a probe and not a test:
+      `PYTHONPATH=<this checkout> python /var/tmp/claude-review/prB-science/probe_pilot_driver.py`.
+      Promoting it to a test means freezing the prototype driver's outputs as the fit's fixture already
+      freezes its `fit` (`scripts/freeze-ladder-pilot-fit-fixture.py`).
+- **Not done in PR B.**
+  - The bench against protostar's `params.json` (`scripts/bench-ladder-fit.py`) needs the full
+    local DDA set and is left for the PI's protostar run.
+  - Run identity is `sweep.engine.run_identity`, a content digest since §1.5's second review; the
+    runs table's `source` is whatever it gives.
+  - Codex's statistical notes kept as open questions for the PI: the selected-channel density is
+    uniform for chance points, while the nearest of a Poisson background is not (at t = 2 expected
+    points in ±W, 73 % fall in the inner half, not 50 %); and whether the percentile mark may be
+    modelled apart from intensity. σ's bounds are [0.25, 15] ppm (the prototype clips σ² to
+    [0.25, 100], σ in [0.5, 10]). The arithmetic is NumPy and SciPy (scalar bounded solves and
+    bincount reductions), not torch; a benchmark at §6.5's scale decides whether that changes.
+
+### 3.9a The fit on PR A after the §1.3 merge (2026-12-27)
+
+PR A (82d0876) merged in (0ec0ef0): its rows are feature version 5 (own isotopes excluded from the
+chance count in production, every position counted under parity, D50), the evidence table v4 (an
+`experimental` column, D51), channel and shadow settings held field by field (D49).
+
+- **D54. A fitted set records its feature version and carries the rows' experimental mark.**
+  - `fit_ladder` passes `feature_version=FEATURE_SET["version"]` to `ParameterSet` (PR A's D53), so
+    `LadderContext` refuses the set for rows of any other version; `meta["feature_set"]` and
+    `check_feature_set` stay as they were. One version per fit was already enforced: every stamp's
+    feature set must be the code's, and every row's `feature_version` column too (`_check_regime`),
+    so rows of version 4 are refused with "extract the rows again".
+  - `_stamps` reads each input file's experimental mark (`x.massspec.sweep.experimental`, which PR A's
+    reducers put on their outputs and part files, D52), stamped or not, in the order first named.
+    A fit of marked rows warns once (`ExperimentalWarning`, the sweep's wording), records the paths
+    in `meta["experimental"]` (inside the parameters' key) and marks the trace table. `fit_offsets`
+    adds the paths of its rows to the set's own.
+  - Not done: a scorer using a marked set does not mark its own rows. An unlabelled plan scored
+    with parameters fitted on labelled rows is, strictly, experimental too; left for the PI.
+- **Fitted numbers.** No test fixture or pinned number of PR B came from version-4 rows: the pilot
+  fixtures (`tests/data/ladder_pilot*`) are the prototype's own rows and parity parameters, and the
+  production tests fit synthetic rows made in the test. Any set fitted on version-4 rows must be
+  fitted again (it is refused). Corrected by the review below (D62): the figures first given here
+  ("mean exposure 39.9 → 34.6, present ions' chance count 2.65 → 0.81, so λ falls for present ions")
+  were PR A's simulation (`p5/present.py`), not real rows; the real-row numbers are in D62.
+
+### PR B after the PR A merge: the Claude review (2026-12-27)
+
+Two Claude reviewers read 8bd7615 against a2912b0 (boundaries; science and execution, the latter on
+two real Orbitrap DIA runs, 72292 MOCK and PR8, 1,500 EncyclopeDIA identifications each and their
+pseudo-reversed decoys). They found two Medium defects and seven Low; all are fixed here, each with a
+test in `tests/test_massspec_search_ladder_fit_merge_prA_review.py` that fails on 8bd7615.
+
+- **D55. A set fitted before D54 is refused wherever it would score** (boundaries F1, Medium).
+  `LadderContext` checked `feature_version` only when the set recorded one, and every production set
+  fitted before D54 records none, so `ladder_cells` (which takes a context and never called
+  `check_feature_set`) scored version-5 features with a version-3 fit. `LadderContext.__post_init__`
+  now applies `check_feature_set` itself. And `LADDER_PARAMETER_TABLE` is v4: a v3 table of a
+  production fit is refused on load ("fitted before fits recorded the feature version of their
+  rows"); a v3 table of any other set (the pilot's checked-in `tests/data/ladder_pilot/
+  parameters.parquet`, a hand-built set) is read as before, so the pilot fixtures need no rewrite.
+- **D56. Experimental paths in one order: sorted** (boundaries F2, science F5). The fit recorded the
+  paths in the order its input files were first named, and the list is in the key, so the same rows
+  named in another order gave another key. The union is now sorted (`sweep.queries.
+  canonical_experimental`) in the fit, in `fit_offsets`' merge of the set's and the rows' paths, and
+  in the precursor scores' mark (`_experimental_paths`). A sweep's own mark keeps the plan's order,
+  which is fixed by the plan.
+- **D57. A mark is checked** (boundaries F3). One reader (`sweep.queries.experimental_paths_of`) for
+  the fit and the scorer: a mark is a JSON list of distinct non-empty strings; anything else
+  (`"abc"`, which became three paths; `[1, null]`; `{}`; `null`, which raised a TypeError; text that
+  is not JSON) is refused with a ValueError naming the file.
+- **D58. A stamped file's mark is read from its ladder stamp too** (boundaries F4, science F4). The
+  stamp's sweep record holds the stamps the sweep put on the output, the mark among them. A stamped
+  file whose stamp and top-level mark name different paths (one of them absent included) is refused
+  ("extract the rows again").
+- **D59. Rows that record no feature version give a set that records none** (boundaries F5). The fit
+  wrote the code's version into every set, so `unverified` rows without a `feature_version` column
+  (rows of version 3 or 4 with it dropped, say) gave a set claiming version 5. Such a fit now records
+  `feature_version=None`, and `check_feature_set` refuses a production set of no version wherever it
+  scores (the context, `LadderScorer`, `LadderIonReducer`). `fit_offsets` still gives it offsets
+  (`check_feature_set(..., scoring=False)`). The test fixtures that stand for `ladder_ion_rows`' output
+  (`_stamped`, PR B's `_write`) now write the column, as the producer does.
+- **D60. Parameters fitted on labelled rows mark every score made with them** (science F2, Medium;
+  D54 had left it for the PI, and the session lead decided it). A labelled set scored an unlabelled
+  plan with no warning, a null `experimental` column on every evidence row, and no mark in the
+  metadata, so downstream FDR could not tell. Now the set's `meta["experimental"]` is added to the
+  plan's paths, after them: in every evidence row's `experimental`, in the reducers' output schemas
+  (`_output_experimental`), and in `score_ladder`'s output metadata, which the sweep had stamped with
+  the plan's paths alone. `LadderScorer` and `LadderIonReducer` warn (`ExperimentalWarning`, "these
+  parameters were fitted on labelled rows") when given a marked set, and `fit_offsets` warns for the
+  set's paths its rows do not already name.
+- **D61. Low exposure is judged against what each cell could expose** (boundaries F6, science F3).
+  Since PR A's D50 production excludes an ion's own isotopes from its shadow positions, so most cells
+  expose fewer than 40 with every position acquired: on the real Orbitrap rows 88.2 % of cells are
+  below 40 at version 5, against 1.7 % at version 3. The diagnostic `exposure_below_40` and the
+  deployment gate "n_a < 40" had stopped meaning low exposure. `LADDER_ION_TABLE` is v5 with
+  `shadow_exposable`: the shifts less the ion's own isotopes' (`sweep.shadows.exposure` with no
+  ledger; 40 under parity), null where `shadow_exposed` is. The fit checks `shadow_exposed ≤
+  shadow_exposable ≤ 40` and reports, per κ solve, `exposure_below_exposable` (null cells whose scan
+  left some of their exposable positions unacquired) and `exposable_unknown` (null cells whose rows
+  have no `shadow_exposable`, which only rows before v5 lack: the column is the diagnostic's alone, so
+  such rows are still read). `exposure_0` and `exposure_below_20` stay. The gate reads "low exposure
+  (n_a below the cell's exposable positions …; n_a = 0)". The rate itself is unchanged: it was
+  always over `shadow_exposed`.
+- **D62. The fitted numbers on real rows** (science F1, the plan's text). Measured by the science
+  reviewer on MOCK and PR8 (1.75M ion rows and 875k null cells per commit), v3 (a2912b0) against v5
+  (8bd7615):
+  - Present-hit cells: h 5.15 → 4.83, exposure 39.48 → 36.58, λ mean 0.1573 → 0.1592 (it *rises*),
+    median 0.144 → 0.134. Null cells: λ mean 0.1145 → 0.1159.
+  - Why so little moves: the shifts are ±4..23 positions, so the own isotopes excluded are M+4 and
+    above, which a real Orbitrap spectrum rarely holds; the per-position rate barely moves
+    (0.1306 → 0.1313).
+  - Fitted: run offsets, calibration λ and f_N identical; κ ×0.987 (fold 0) and ×0.988 (fold 1),
+    median 1.70 → 1.68; `a` max |Δ| 0.15 and 0.51; β max |Δ| 0.018; σ 0.009 ppm. The EM ascends and
+    converges in both; parameters are bit-identical across layout, worker count and input order; the
+    fit's cost is unchanged (24–28 s, 319 MB peak).
+  - The scorer's LLR equals an independent recomputation from the fit's own rows to 8.6e-14.
+
+Low, not changed: nothing. Versions: `LADDER_PARAMETER_TABLE` 3 → 4, `LADDER_ION_TABLE` 4 → 5; the
+feature set stays version 5 (E is unchanged).
+
+### PR B after the PR A merge: Codex's review (2026-12-28)
+
+At `e9a9e00` Codex (medium) found 3 High, 7 Medium and 4 Low, each reproduced by a probe
+(`/var/tmp/ladder-review/codex/prB-review.md`); its independent recomputation of the posterior, π's
+hierarchy, κ's moments and f_R agreed to 1e-7 and recovered planted offsets, and the frozen pilot's
+parity held. Each fix has a test in `tests/test_massspec_search_ladder_fit_codex_review.py`; all 23
+fail on `e9a9e00`.
+
+- **F31. What a fit, its offsets and its traces will take** (session lead's decisions where Codex
+  offered a choice).
+  - **H1.** A fit needs training pairs of its own whatever `min_train_pairs` says: with 0 a mode of
+    null rows alone was fitted, π its hierarchy's upper bracket (0.98). Such a mode now borrows the
+    reference mode's parameters of the same fold, as any mode short of pairs does (F22), or is skipped.
+  - **H2.** A run is *requested* when the membership names training pairs of it. A requested run
+    whose rows gave no training cell is weak, of held-out weight 0, with no offset, in `fit_offsets`
+    (its earlier offset is cleared, not kept) and in `fit_ladder` (it had been recorded with zero
+    anchors and `weak=False`). Chosen over refusing the recalibration: §3.2 scores a run without
+    anchors at μ_run = 0, which is what weak says. A run the runs table lists with no pairs and no
+    rows is absent, as before.
+  - **H3.** `ladder_ion_rows` writes into a new or empty directory and refuses any other
+    (`FileExistsError`), the convention of a bundle's output (`bundle._check_replaceable`), checked
+    before the sweep: the surplus parts of an earlier extraction had been read by a fit as its rows.
+  - **M1.** `fit_offsets` on rows without a `feature_version` column gives a set that records none (a
+    warning; `check_feature_set` refuses it where it scores), as `fit_ladder` does (D59); it had kept
+    the set's version.
+  - **M2.** The join keys (acquisition, query, scan) are checked for nulls before the membership
+    join, which had dropped such rows unseen.
+  - **M3.** A row with a measured error, intensity or percentile and no point index is refused
+    (null or NaN measures nothing; a row with a point was already required to be finite).
+  - **M4.** A class's own κ needs cells of its own whatever `min_kappa_cells` says (0 solved every
+    class, a class of none running to κ ≈ 403); a class or supply bin of π's hierarchy with no channels
+    keeps its parent's value exactly in production (with `prior_k=0` it ran to −12). With shrinkage the
+    parent's value was already the solve's to within its bisection: on the synthetic fit the 72 empty
+    classes of 360 move by at most 8.4e-15, and every other parameter and offset is bit-identical.
+  - **M5.** A class κ at a bracket end is a problem (an error under `strict`, else a warning), as the
+    global κ was (F11); `classes_pinned` still lists them.
+  - **M6** (a direct reducer's metadata drops the fitted parameters' experimental paths) is left to the
+    merge of PR A's fix of the same defect (its M4), which makes the union at the sweep boundary. After
+    that merge, `tests/test_massspec_search_ladder_fit_marks.py` holds it: fitted parameters with a path
+    of their own, a labelled plan, both layouts; `table()` and the files `_write_parts` publishes name
+    the union (2 of 2 fail on 856c253). The sweep's internal spill parts keep the reducer's own mark;
+    nothing reads them but the sweep.
+  - **M7.** `fit_pilot_mode` checks its masks as `fit_pilot` does (boolean, one per ion row or pair)
+    and both refuse overlapping training and control pairs and `n_iter < 1`.
+  - **L1.** `pi_pinned` counts each solve kept, judged where it was solved (before centring): supply
+    bins, the coarse and pooled intercepts, and the supported 120- and 360-class intercepts. A
+    per-bisection trace record of the production hierarchy is not added (`_fit_pi_weighted` has no
+    trace; the pilot's has one).
+  - **L2.** `trace_key` refuses a trace with two rows of one identity, and the selected model's final
+    σ is recorded once, as its bracketed solve (it was a parameter row too, and the digest depended
+    on row order).
+  - **L3.** The pilot's EM trace records each iteration's objective with the parameters it was
+    evaluated at (before the update), and the returned parameters with their own objective at
+    iteration `n_iter`; the prototype's 60 updates and returned parameters are unchanged.
+  - **L4.** `ladder_p0` takes integer counts with 0 ≤ `n_tight` ≤ `n_in_range` row by row.
+  - **Pair consistency** (Codex's boundary note). The cells of one (query, scan) agree on mode and
+    supply bin; a pair split across modes had counted as a training pair of the first only.
+  - **Versions:** none. The trace digests in `meta["trace"]` of new fits differ (L2, L3), so a refit
+    gives a new parameter key; tables already written are read as before.
 
 ## 4. The Counter's joint MS1+MS2 fit
 
@@ -5798,6 +6480,13 @@ Still open:
   rate, and an explicit low-exposure stratum. Which one, and whether before or after B's held-out
   checks (null and decoy E by occupancy, by range edge), is for the PI. Until then E stays a ranking
   statistic (D39).
+- **π as a MAP estimate (F27).** The fit now takes the prototype's hierarchy at every step and ends at its
+  fixed point, which maximizes no objective. A prior on (a, β) whose MAP is the shrinkage would make the
+  selected model a monotone EM with a stated objective. It would also need hyperpriors in place of k = 100
+  and would depart from the prototype's π.
+- **σ of chance-dominated bins (F28).** A bin whose weight is mostly chance points ends at the 15 ppm bound,
+  and a scorer gives its hits a flattened error density (+0.29 instead of −0.32 at 18 ppm). The options
+  are pooling with neighbours, or a prior on σ(I).
 - **The fourth Claude review's author decisions (§1.3 decisions 38–40), to confirm:** own positions
   computed at an internal tail (the floor × 10⁻⁶), whatever `Isolation.tail`; the floor on P_F over a
   modelled envelope and on J under the monoisotopic isolation; no per-window cap from the gate's

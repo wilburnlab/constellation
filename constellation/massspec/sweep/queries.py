@@ -2202,6 +2202,34 @@ _EXPERIMENTAL_WARNED: contextvars.ContextVar[bool] = contextvars.ContextVar(
 EXPERIMENTAL_KEY = b"x.massspec.sweep.experimental"
 
 
+def experimental_paths_of(value, where: str) -> list[str]:
+    """The experimental paths ``value`` names: a mark's value
+    (:data:`EXPERIMENTAL_KEY`, JSON bytes or text), or the list a fit
+    records. A list of distinct non-empty strings, or None for none;
+    anything else is refused naming ``where`` (the Claude review of PR B
+    after the PR A merge, F3, D57: ``"abc"`` was read as three paths and
+    ``null`` raised a TypeError)."""
+    if value is None:
+        return []
+    if isinstance(value, (bytes, str)):
+        try:
+            value = json.loads(value)
+        except ValueError:
+            raise ValueError(f"{where}: its experimental mark is not JSON ({str(value)[:80]!r})") from None
+        if value is None:
+            raise ValueError(f"{where}: its experimental mark is null, not a list of paths")
+    if (not isinstance(value, (list, tuple)) or not all(isinstance(p, str) and p for p in value)
+            or len(set(value)) != len(value)):  # fmt: skip
+        raise ValueError(f"{where}: an experimental mark is a list of distinct non-empty strings, not {value!r}")
+    return list(value)
+
+
+def canonical_experimental(*paths: Sequence[str]) -> list[str]:
+    """The union of experimental path lists in one order, sorted, so that
+    the same rows named in another order give one mark and one key (D56)."""
+    return sorted({p for ps in paths for p in ps})
+
+
 def warn_experimental(paths: Sequence[str], stacklevel: int = 3) -> None:
     """The experimental warning for a label path (PI, 2026-12-26)."""
     import warnings
