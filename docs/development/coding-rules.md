@@ -5,9 +5,12 @@ it prevents (the categories are defined in [review.md](review.md#categories)), t
 how it is checked. They apply to the whole package: `core`, every domain module, `viz` and the CLI.
 
 The rules are the *parameters* of our development process and are expected to change. A review that
-finds a defect a rule should have prevented strengthens that rule's check. A defect class with no rule,
-seen twice, gets a new rule. A rule that has caught nothing in a long while is a candidate for removal.
-[review.md](review.md) describes that loop; [findings-ledger.tsv](findings-ledger.tsv) is its record.
+finds a defect a rule should have prevented strengthens that rule's check. A defect class with no rule
+gets a new one when it is seen in two different changes, or once at High with an obvious general form,
+and only after checking that no existing rule can be widened to cover it. A rule that has caught
+nothing across the reviews that covered it is a candidate for removal. New and removed rules are
+approved by the PI. [review.md](review.md) describes that loop; [findings-ledger.tsv](findings-ledger.tsv)
+and [review-runs.tsv](review-runs.tsv) are its record.
 
 **Check status** says how a rule is enforced today:
 - *mechanical*: a test, lint or script fails when the rule is broken;
@@ -215,15 +218,18 @@ the fix. In one round, 16 of 48 "failing" tests failed only because the API did 
 had 5 of 42 tests that passed on the old code. A test whose numerator and denominator were swapped
 still passed all 102 tests.*
 
-- Each fix's tests are run on the parent commit. Only an assertion failure counts as evidence; a
-  missing name or keyword does not.
-- Monkeypatching the fix out (a mutation) must turn a test red.
+- Each fix's tests are run on the parent's code, with the test harness held at the change. Only an
+  assertion failure in the test body counts as evidence. A missing name or keyword, an error in a
+  fixture or teardown, an unexpected exception, a skip or an xfail does not.
+- For the main fixes, monkeypatching the fix out (a mutation) must turn a test red.
 - A layout or parallelism test asserts that the fan-out it exercises actually happened.
 - A test's oracle does not import the constants it checks.
 
-*Check:* mechanical for the first point:
+*Check:* mechanical for the first point.
 [`scripts/review/fails_before.py`](../../scripts/review/fails_before.py) classifies each new test as
-fails-before, missing-api, passes-before or fails-now. Mutation is by review.
+fails-before, missing-api, error-before, passes-before, skipped-before, not-run-before, fails-now or
+skipped-now. It never runs in the caller's checkout, and `--strict` exits non-zero unless there is
+evidence. Its own hostile cases are in `tests/test_review_fails_before.py`. Mutation is by review.
 
 ## R14. No unconditional claim without the command and counts behind it
 

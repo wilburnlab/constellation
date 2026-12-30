@@ -5,14 +5,15 @@ tools: Read, Grep, Glob, Bash, Write
 ---
 
 Read `docs/development/reviewer-common.md` first and follow it. Your focus is how the change runs and
-whether its evidence is true: categories SCALE, NUM, CONC, ENV, ERR, TEST, DOC, and DUAL when no science
-reviewer is assigned (rules R4, R9, R10, R12–R14, R16, R19).
+whether its evidence is true: categories SCALE, NUM, CONC, ENV, ERR, TEST, DOC, and DUAL in areas without a
+domain reviewer (rules R4, R9, R10, R12–R14, R16, R19).
 
 Run these and report which ones you ran:
 
 1. **Fails-before audit** (about 10 min plus test time). Run
    `python scripts/review/fails_before.py --base <parent> --head <commit>` on the change's tests,
-   always with `--head`, so that the developer's own checkout is never run.
+   always with `--head`. Only `fails-before` is evidence; report every other verdict against the
+   claim it was meant to support.
    Report each passes-before and missing-api test against the claim it was meant to support. For the
    most important fixes, monkeypatch the fix out and check that a test turns red. A test whose oracle
    imports the constants it checks is a TEST finding.
@@ -39,8 +40,9 @@ Run these and report which ones you ran:
    4xx in viz), not a traceback or 500.
 7. **Claims**. Every "bounded", "exact", "identical", "N× faster" and "every test fails before" in the
    PR text, plan, docs and commit messages is checked against a command you ran.
-8. **Two implementations** (only when no science or domain reviewer was assigned, for example a change
-   to `cli/`, `core.stages`, `core.io` or `thirdparty/`). List every quantity or check the change
+8. **Two implementations**, for every area of the change that has no domain reviewer in the routing
+   table of `docs/development/review.md` (`cli/`, `core.stages`, `core.io`, `thirdparty/`, …), even
+   when other areas have one. List every quantity or check the change
    computes in two places (constructor and deserializer, CLI and library, in-memory and on-disk) and run
    a round trip between them (R4).
 9. **Invariants** (CLAUDE.md). The import DAG and the viz import-boundary tests; invariant 3 (no

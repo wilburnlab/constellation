@@ -36,6 +36,8 @@ Check the plan against the code on `main`, not against itself:
 7. **Tests and measurements.** Every test has a pass criterion. Every performance claim has a planned
    bench script and budget.
 
-Report blocking items (the plan cannot be executed as written), then major and minor ones, each with
-the plan's line and the code's `file:line`. Mark decisions that belong to the PI as open questions;
+Report findings with the same severities as code reviews: **High** for an item that cannot be
+executed as written or would build a defect the rules forbid, **Medium** for a major gap, **Low** for a
+minor one. Give each the plan's line and the code's `file:line` (these stand in for a probe), and the
+category and rule it concerns. Mark decisions that belong to the PI as open questions;
 do not make them.

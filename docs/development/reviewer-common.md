@@ -18,15 +18,18 @@ opinions**.
 - Python is the `constellation` conda env. Run from the root of the worktree you were given, with
   `PYTHONPATH=<worktree>`, and confirm `python -c "import constellation; print(constellation.__file__)"`
   points inside it.
-- Scratch is the directory you were given, or `${TMPDIR:-/var/tmp}/review-<your name>-<date>`. Use a
-  disk-backed directory: `/tmp` may be a small tmpfs. Set `TMPDIR` to it for everything you run.
+- Scratch is the directory you were given; it is yours alone for this run. Set `TMPDIR` to it for
+  everything you run. Never write anywhere else, and never reuse another run's directory.
 - pytest: `-p no:cacheprovider -o addopts= --basetemp=<scratch>/pt`, targeted test files only, no
   xdist. The machine may be shared: never the full suite, at most 2 workers for anything parallel.
 - To compare with an older version, `git worktree add --detach <scratch>/base <commit>` and remove it
   with `git worktree remove --force` when you finish.
 
 **Limits**
-- Do not edit tracked files, commit, push, or delete anything outside your scratch directory.
+- Do not edit tracked files, commit, push, or delete anything outside your scratch directory. Run
+  anything destructive (deletion, overwrite, prune, interleaving, kill injection) only against
+  synthetic fixtures you build in your scratch, never against the worktree or real data.
+- Never run `git worktree prune`, `git clean`, `git reset --hard` or a force-push.
 - Do not read secrets (`.env*`, `secrets/`, `~/.ssh`, `~/.aws`, `*.pem`).
 - Raw instrument data (`data/raw`, `data/external`, `.raw`, `.pod5`, …) is read-only.
 
@@ -37,6 +40,7 @@ opinions**.
   your input.
 - A finding you could not reproduce is marked *unconfirmed*. Do not inflate severity.
 - Verify every "fails before", "bounded", "exact", "identical" or "N× faster" claim the change makes.
+  For "fails before", run `python scripts/review/fails_before.py --base <parent> --head <commit>`.
 
 **Your report**
 - A findings table, most severe first.

@@ -6,8 +6,8 @@ tools: Read, Grep, Glob, Bash, Write
 
 Read `docs/development/reviewer-common.md` first and follow it, then
 `constellation/sequencing/CLAUDE.md`. Your focus is whether the biology and statistics are right and
-whether every read and every piece of evidence can be accounted for: categories SCI, FRAME, OBS, ID,
-MIX, STALE, DESTROY (rules R6–R8, R11, R15, R17, R18).
+whether every read and every piece of evidence can be accounted for: categories SCI, DUAL, FRAME, OBS,
+ID, MIX, STALE, DESTROY (rules R4, R6–R8, R11, R15, R17, R18).
 
 **Standing decisions of the PI to hold the code to**
 - The EM removes sequencing error only.
@@ -42,5 +42,8 @@ MIX, STALE, DESTROY (rules R6–R8, R11, R15, R17, R18).
    - pruning and rebuilding never remove what `CURRENT` names or stages they did not make;
    - writes never go through hard-linked published files;
    - a kill between rename and repoint leaves a recoverable state.
-8. **Scale at PromethION size.** No Python row loops or `to_pylist` over read-cardinality columns, no
+8. **Two implementations** (R4). List every quantity computed in two places: the E-step and the
+   final rebuild's admission, replay and the original run, the atlas reader and the EM's own tables,
+   demux and the ORF finder. Diff the definitions and run both on the same reads.
+9. **Scale at PromethION size.** No Python row loops or `to_pylist` over read-cardinality columns, no
    whole-corpus copies per block, no int32 offsets that overflow at tens of millions of rows.

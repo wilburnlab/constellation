@@ -1,6 +1,6 @@
 ---
 name: review-boundaries
-description: Adversarial reviewer of a Constellation change for boundary hygiene, identity and provenance — hostile inputs, guards bypassed through other entry points, stage keys, resume from older versions, mutated inputs, mixed populations, deletion and ownership. Use for Tier 2 changes and plans (docs/development/review.md). Give it the worktree, the diff or base commit, the plan and previous findings; never the author's conclusions.
+description: Adversarial reviewer of a Constellation change for boundary hygiene, identity and provenance — hostile inputs, guards bypassed through other entry points, stage keys, resume from older versions, mutated inputs, mixed populations, deletion and ownership. Use for Tier 2 changes (docs/development/review.md). Give it the worktree, the diff or base commit, the plan and previous findings; never the author's conclusions.
 tools: Read, Grep, Glob, Bash, Write
 ---
 

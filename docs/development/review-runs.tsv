@@ -1,0 +1,9 @@
+run	date	change	head	round	tier	reviewers	checks_run	findings	notes
+codex-136-final	2026-12	#136	unrecorded	final	2	codex	full adversarial review	8	fifth Codex review of §1.5, after seven Claude rounds
+codex-137-final	2026-12	#137	21b0705	final	2	codex	full adversarial review	10	after Claude rounds s2–s2il
+codex-138-final	2026-12	#138	5a2cfb7	final	2	codex	full adversarial review	11	after Claude rounds f13–f13h
+codex-139-final	2026-12	#139	f50a865	final	2	codex	full adversarial review	11	after Claude rounds prA, prA-m
+codex-140-final	2026-12	#140	e9a9e00	final	2	codex	full adversarial review	14	after Claude rounds prB, prB-m
+codex-141-final	2026-12	#141	d84c3cc	final	2	codex	full adversarial review	10	after Claude rounds prC, prC2
+claude-142-r1	2026-12-30	#142	staged tree before 7634d68	1	1	claude	consistency, factual claims, code references, frontmatter, fails_before edge cases	9	one ad-hoc general-purpose agent
+codex-142-final	2026-12-30	#142	7634d68	final	1	codex	fails_before hostile cases, consistency, claims, M-step, safety	17	optional second opinion, asked for by the PI

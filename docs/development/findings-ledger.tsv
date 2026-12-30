@@ -1,567 +1,584 @@
-id	date	change	module	round	reviewer	missed_by	sev	origin	cat	rule	checked	desc
-r15.H1	2026-12	#136	massspec	2	codex		H	P	KEY	R5	none	run_identity hashes scan metadata + file sizes, not peak contents; another run's totals join
-r15.H2	2026-12	#136	massspec	2	codex		H	P	KEY	R5	none	window-total cache key from axis settings, not curve contents; same-name curve replacement reuses stale totals
-r15.H3	2026-12	#136	massspec	2	codex		H	P	DUAL	R4	none	purity numerator and denominator use different acquisition masks (internal gaps)
-r15.H4	2026-12	#136	massspec	2	codex		H	P	DUAL	R4	none	purity numerator includes whatever reporting channels were requested (M+8 changes 0.25->1.0)
-r15.H5	2026-12	#136	massspec	2	codex		H	P	SCALE	R9	none	eligible-shadow matching materialises channel x scan Cartesian product (quadratic)
-r15.H6	2026-12	#136	massspec	2	codex		H	N	UNK	R3	none	null MS1 override becomes NaN; precursor-major min/max skips whole unit's MS1 (layout-dependent purity)
-r15.M1	2026-12	#136	massspec	2	codex		M	N	DUAL	R4	none	supplied precursor m/z vs sequence-derived channel mass; coverage certified on the wrong centre, confident zero
-r15.M2	2026-12	#136	massspec	2	codex		M	N	UNK	R3	none	unusable bracket silently gives one-sided purity with partial=False
-r15.M3	2026-12	#136	massspec	2	codex		M	N	VAL	R1	none	NaN*0 poisons numerator; negative intensity gives negative purity
-r15.M4	2026-12	#136	massspec	2	codex		M	N	SCALE	R9	none	co_isolation expands whole-plan isotope channels per reduce bucket
-r15.M5	2026-12	#136	massspec	2	codex		M	N	SCALE	R9	none	one wide-tolerance channel makes point-driven matching quadratic; auto-crossover picks it
-r15.M6	2026-12	#136	massspec	2	codex		M	N	VAL	R1	none	shadow cap unbounded; int16 Parquet cast overflows on disk path only
-r15.M7	2026-12	#136	massspec	2	codex		M	N	VAL	R1	none	one null tolerance drops every override of that channel kind on from_tables
-r15.M8	2026-12	#136	massspec	2	codex		M	N	VAL	R1	none	NaN m/z: channel- and point-driven kernels disagree
-r15.M9	2026-12	#136	massspec	2	codex		M	N	GUARD	R2	none	gate/tolerance compatibility checked inside block processing; precursor-major never reaches it
-r15.M10	2026-12	#136	massspec	2	codex		M	N	GUARD	R2	none	with_ms1_brackets reads temporal metadata without require_scans
-r15.M11	2026-12	#136	massspec	2	codex		M	N	TEST	R13	none	eligible-shadow budget test vacuous (ledger point counts never populated); mutation passes
-r15.M12	2026-12	#136	massspec	2	codex		M	N	SCI	R11	none	shadow chance model ignores unobservable positions near scan edges (fixed 40-trial denominator)
-r15.L1	2026-12	#136	massspec	2	codex		L	N	KEY	R5	none	rules metadata records overrides only, not the effective default
-r15.L2	2026-12	#136	massspec	2	codex		L	N	TEST	R13	none	layout fixture yields one shard/one unit; workers never exercised
-r15.L3	2026-12	#136	massspec	2	codex		L	N	TEST	R13	none	dense shadow comparison checks counts, never intensities
-r15.L4	2026-12	#136	massspec	2	codex		L	N	TEST	R13	none	ragged test recomputes ppm itself instead of reading production property
-r15.L5	2026-12	#136	massspec	2	codex		L	N	TEST	R13	none	brute-force window oracle ignores internal scan gaps
-r15c.H7	2026-12	#136	massspec	3	codex		H	F	DUAL	R4	none	envelope=None: memory uses M0 only, deserialisation rebuilds full envelope (new layout split)
-r15c.H8	2026-12	#136	massspec	3	codex		H	F	UNK	R3	none	derive_precursor_mz=False: empty envelope gives confident purity 0, complete=True
-r15c.H9	2026-12	#136	massspec	3	codex		H	F	DUAL	R4	none	corrected m/z axis: points corrected, range bounds/centres not (MS1 too)
-r15c.H10	2026-12	#136	massspec	3	codex		H	F	DUAL	R4	none	shadow hits can exceed exposure (new denominator excludes positions numerator keeps)
-r15c.H11	2026-12	#136	massspec	3	codex		H	F	NUM	R10	none	four fixed-point inversion steps lose inclusive boundary point by 1.9e-12 Th
-r15c.H12	2026-12	#136	massspec	3	codex		H	F	STALE	R6	none	size/mtime identity cache accepts rewritten peak files
-r15c.H13	2026-12	#136	massspec	3	codex		H	F	STALE	R6	none	workers reload curve by name after digest resolution; mid-sweep replacement
-r15c.H14	2026-12	#136	massspec	3	codex		H	P	SCALE	R9	none	assigned-scan shadow expansion builds all RT-compatible pairs first (quadratic)
-r15c.M9	2026-12	#136	massspec	3	codex		M	P	VAL	R1	none	ordinary NaN RT bounds change another query's purity in precursor-major
-r15c.M10	2026-12	#136	massspec	3	codex		M	F	SCALE	R9	none	shadow map chunk 77 MB with gaps; reduce-side exposure 258 MB
-r15c.M11	2026-12	#136	massspec	3	codex		M	P	SCALE	R9	none	whole-plan transmission/assigned arrays; workers re-deserialise totals per task
-r15c.M12	2026-12	#136	massspec	3	codex		M	P	VAL	R1	none	NaN m/z with higher intensity displaces percentile and flips gate
-r15c.M13	2026-12	#136	massspec	3	codex		M	P	VAL	R1	none	complete=True with incompatible masses; duplicate isotope ordinal admitted
-r15c.M14	2026-12	#136	massspec	3	codex		M	F	SCALE	R9	none	read-only bundle rehashes every peak file once per shard
-r15c.M15	2026-12	#136	massspec	3	codex		M	F	LOGIC	none	none	nested acquired ranges invent gaps (total 25 not 100)
-r15c.M16	2026-12	#136	massspec	3	codex		M	P	SCALE	R9	none	explicit point-driven matching keeps quadratic tolerance expansion
-r15c.L17	2026-12	#136	massspec	3	codex		L	P	VAL	R1	none	NaN cap -> INT64_MIN in memory, 0 on disk
-r15c.L18	2026-12	#136	massspec	3	codex		L	F	LOGIC	none	none	with_ms1_brackets can narrow an already-widened interval
-r15c.L19	2026-12	#136	massspec	3	codex		L	N	TEST	R13	none	dense count/exposure tests accept -1 where NaN required
-r15c.L20	2026-12	#136	massspec	3	codex		L	N	DOC	R14	none	decision log overstates regression coverage; promised benchmark absent
-r15d.H15	2026-12	#136	massspec	4	codex		H	P	STALE	R6	none	writable mmap rewrite keeps every stat field; identity reuse gives stale totals
-r15d.H16	2026-12	#136	massspec	4	codex		H	F	STALE	R6	none	rewrite between hash and assembly persists wrong totals under correct stage key
-r15d.H17	2026-12	#136	massspec	4	codex		H	F	SCALE	R9	none	gathering every shadow hit materialises N^2 indices (regression vs 27f82fb)
-r15d.M17	2026-12	#136	massspec	4	codex		M	F	ENV	R12	none	relative stored-totals path: inline OK, workers FileNotFoundError/BrokenProcessPool
-r15d.M18	2026-12	#136	massspec	4	codex		M	F	LOGIC	none	none	one-sided MS1 widening misses the only bracket (regression)
-r15d.M19	2026-12	#136	massspec	4	codex		M	P	VAL	R1	none	NaN ordinary bounds + mixed-null MS1 overrides raise instead of inheriting
-r15d.M20	2026-12	#136	massspec	4	codex		M	P	DUAL	R4	none	point-count mode: exposed_hits 3 > exposed 1
-r15d.M21	2026-12	#136	massspec	4	codex		M	F	GUARD	R2	none	forced point kernel drops max_elements at its channel fallback (640k vs 4k cells)
-r15d.M22	2026-12	#136	massspec	4	codex		M	F	SCALE	R9	none	exposure np.diff over whole ledger per chunk when any gap
-r15d.M23	2026-12	#136	massspec	4	codex		M	F	VAL	R1	none	single-knot NaN curve converts 100 units to zero, complete=True
-r15d.M24	2026-12	#136	massspec	4	codex		M	F	SCALE	R9	none	cold precursor-major hashes inputs twice via two digest aliases
-r15d.L21	2026-12	#136	massspec	4	codex		L	F	NUM	R10	none	Ledger.on_axis keeps caller's float32/int dtype; corrected bound excludes point
-r15d.L22	2026-12	#136	massspec	4	codex		L	F	TEST	R13	none	benchmark can time a cache hit; reports positive-row exposure as denominator
-r15d.L23	2026-12	#136	massspec	4	codex		L	N	VAL	R1	none	fractional shadow shifts silently truncated (4.9 -> 4)
-f13.H1	2026-12	#138	massspec	1	codex		H	N	UNK	R3	none	all-unmodelled batch has zero-width envelope -> 0 instead of NaN (precursor-major differs)
-f13.H2	2026-12	#138	massspec	1	codex		H	N	SCI	R11	none	gate counts fragment isotope channels the transmitted precursor cannot produce
-f13.H3	2026-12	#138	massspec	1	codex		H	N	SCI	R11	none	Se/Fe: isotope distribution zero is lightest isotope, ladder uses monoisotopic mass (6-bin shift)
-f13.M1	2026-12	#138	massspec	1	codex		M	N	SCI	R11	none	nominal C13 spacing misses S34-dominated M+2 by 30 ppm
-f13.M2	2026-12	#138	massspec	1	codex		M	N	GUARD	R2	none	fragment_envelope lacks dense()'s _check_sized_for_cells guard
-f13.M3	2026-12	#138	massspec	1	codex		M	N	SCALE	R9	none	composition + FFT repeated per isotope x charge x query (283 s at 526k queries)
-f13.M4	2026-12	#138	massspec	1	codex		M	N	LOGIC	none	none	K taken from modelled rows only; unsupported widths dropped (shape error)
-f13.M5	2026-12	#138	massspec	1	codex		M	N	DUAL	R4	none	bare-mass fixed mods judged before placement; precursor ignores applied mass-only mod
-f13.M6	2026-12	#138	massspec	1	codex		M	N	VAL	R1	none	impossible heavy substitution clamped; fragment borrows atoms from complement
-f13.M7	2026-12	#138	massspec	1	codex		M	N	SCI	R11	none	M+4 shadow looks back at own M0 (self-contamination of background)
-f13.M8	2026-12	#138	massspec	1	codex		M	N	VAL	R1	none	plan settings vs channel isotope ids never checked; old reader nulls isotope ids
-f13.L1	2026-12	#138	massspec	1	codex		L	N	VAL	R1	none	with_fragment_isotopes(129) overflows int8; from_dict coerces 2.5 and True
-f13.L2	2026-12	#138	massspec	1	codex		L	N	ID	R7	none	from_tables checks target row count only; foreign sequence gives conditional share 1.33
-f13.L3	2026-12	#138	massspec	1	codex		L	N	GUARD	R2	none	queries= subset not validated (dense validates); escapes batch, negative index
-f13.X1	2026-12	#138	massspec	1	codex		L	N	LOGIC	none	none	signed formula H-2 parsed as +1 H (inherited)
-f13r.H4	2026-12	#138	massspec	2	codex		H	F	STALE	R6	none	saved plans: old precursor chemistry + new fragment chemistry, no revision marker
-f13r.H5	2026-12	#138	massspec	2	codex		H	F	NUM	R10	none	isotope_mass_defects batched matmul: compile chunk size changes masses and matches
-f13r.M1	2026-12	#138	massspec	2	codex		M	F	NUM	R10	none	high isotope bins run backwards / -2.9e26 Th (unstable moments)
-f13r.M2	2026-12	#138	massspec	2	codex		M	P	SCI	R11	none	gate still passes structurally impossible M+20 evidence
-f13r.M3	2026-12	#138	massspec	2	codex		M	P	VAL	R1	none	internal 18O/2H labels borrow the unit's terminal water
-f13r.M4	2026-12	#138	massspec	2	codex		M	P	ID	R7	none	charge mismatch, swapped channel rows, int64->int8 narrowing, foreign envelope accepted
-f13r.M5	2026-12	#138	massspec	2	codex		M	P	UNK	R3	none	Se refusal not propagated: unknown coverage reports purity 0.5, partial=False
-f13r.M6	2026-12	#138	massspec	2	codex		M	P	GUARD	R2	none	exported fragment_envelope_rows bypasses the guard the method gained
-f13r.M7	2026-12	#138	massspec	2	codex		M	F	SCALE	R9	none	new checks diff whole-plan offsets per group / per KL reduce
-f13r.M8	2026-12	#138	massspec	2	codex		M	F	SCALE	R9	none	compile peak RSS 784 -> 1283 MiB (118-column gathers)
-f13r.M9	2026-12	#138	massspec	2	codex		M	P	SCI	R11	none	M7 self-shadow still open
-f13r.L1	2026-12	#138	massspec	2	codex		L	P	VAL	R1	none	parenthesised formula groups bypass strict validation
-f13r.L2	2026-12	#138	massspec	2	codex		L	F	DUAL	R4	none	sweep reports no_envelope where pure API reports isotope_reference
-f13r.T1	2026-12	#138	massspec	2	codex		L	F	TEST	R13	none	'every new test fails on base' false (2 pass both)
-f13r.T2	2026-12	#138	massspec	2	codex		L	F	TEST	R13	none	moment oracle checks six bins, excludes shares < 1e-12
-s2.H1	2026-12	#137	massspec	1	codex		H	N	ID	R7	none	I/L-normalised parent but literal deleted residue in identity key; indistinguishable products compete
-s2.H2	2026-12	#137	massspec	1	codex		H	N	MIX	R8	none	reverse-protein collision keeps target attached to DECOY_A edge
-s2.H3	2026-12	#137	massspec	1	codex		H	N	ID	R7	none	deletion decoys have no protein edge; protein subset drops them
-s2.M1	2026-12	#137	massspec	1	codex		M	N	SCI	R11	none	smallest-parent rule makes margins arbitrary for multi-parent products
-s2.M2	2026-12	#137	massspec	1	codex		M	N	ID	R7	none	subsetting leaves decoys holding removed parents' explanations
-s2.M3	2026-12	#137	massspec	1	codex		M	N	SCI	R11	none	exclusion by sequence before labels/mods drops chemically distinct hypotheses
-s2.M4	2026-12	#137	massspec	1	codex		M	N	SCI	R11	none	label with no affected atoms after deletion creates false competitor
-s2.M5	2026-12	#137	massspec	1	codex		M	N	VAL	R1	none	partial-span XOR check misses single coordinates; null position TypeError
-s2.M6	2026-12	#137	massspec	1	codex		M	N	STALE	R6	none	missing sidecar silently reads as ordinary library; old reader accepts decoy-only subset
-s2.M7	2026-12	#137	massspec	1	codex		M	N	VAL	R1	none	min parent length 2 yields 1-residue product; MS2 compile aborts batch
-s2.M8	2026-12	#137	massspec	1	codex		M	N	SCALE	R9	none	budget checked after 3.1 GB of deletion rows built
-s2.L1	2026-12	#137	massspec	1	codex		L	N	KEY	R5	none	resume key lacks resolved label->protein bindings (filename-bound labels)
-s2.L2	2026-12	#137	massspec	1	codex		L	N	DUAL	R4	none	assign_ids accepts global fixed mods/lowercase that peptide_families rejects
-s2.L3	2026-12	#137	massspec	1	codex		L	N	ID	R7	none	attach_predictions overwrites source search-space metadata
-s2.L4	2026-12	#137	massspec	1	codex		L	N	VAL	R1	none	Deletions('6'), 2.8, int16 run length, decoy set 32768, NaN min_mz
-s2.L5	2026-12	#137	massspec	1	codex		L	N	TEST	R13	none	oracle calls deletions_of; divide-by-two count; 2-Met fixture; subset test 'some' decoy
-s2r.H4	2026-12	#137	massspec	2	codex		H	F	STALE	R6	none	fixes changed output but search-space layout key unchanged; resume restores old defects; v1->v2 cast
-s2r.H5	2026-12	#137	massspec	2	codex		H	P	DUAL	R4	none	label effectiveness from residues, not core labelled_compositions (Cys->Dha removes S)
-s2r.H6	2026-12	#137	massspec	2	codex		H	F	SCI	R11	none	transitive family closure joins unrelated permutations; margins population-dependent
-s2r.M9	2026-12	#137	massspec	2	codex		M	P	ID	R7	none	prediction injects missing source-owned keys (content-id scheme, search-space record)
-s2r.M10	2026-12	#137	massspec	2	codex		M	P	VAL	R1	none	contradictory provenance accepted (set move, fake parent, direct+deletion)
-s2r.M11	2026-12	#137	massspec	2	codex		M	P	SCALE	R9	none	per-group budget still builds 8,000 strings of one parent; occurrence rows unbudgeted
-s2r.M12	2026-12	#137	massspec	2	codex		M	F	ID	R7	none	.dlib sequence-level mapping adds false protein links (exposed by M3 fix)
-s2r.M13	2026-12	#137	massspec	2	codex		M	P	VAL	R1	none	DecoySet index 0.5 merges into set 0; charge 2.9; NaN budgets
-s2r.L6	2026-12	#137	massspec	2	codex		L	P	DUAL	R4	none	families reject INFO / X that assign_ids accepts
-s2r.L7	2026-12	#137	massspec	2	codex		L	N	ID	R7	none	disjoint ambiguous phospho ranges collapse to one localisation
-s2r.L8	2026-12	#137	massspec	2	codex		L	N	ID	R7	none	repeated inherited spans collapse on decoys
-s2r.L9	2026-12	#137	massspec	2	codex		L	F	SCALE	R9	none	observable_key computed 26k times with deletions disabled
-s2r.L10	2026-12	#137	massspec	2	codex		L	P	DOC	R14	none	guide promises unconditional off-mode byte equality; CLI help stale; generic exception asserts
-s2s.H7	2026-12	#137	massspec	3	codex		H	P	STALE	R6	none	legacy filename-bound label key still resumes on HEAD
-s2s.H8	2026-12	#137	massspec	3	codex		H	F	KEY	R5	none	family fingerprint omits vocabulary; certifies contradictory mappings
-s2s.M14	2026-12	#137	massspec	3	codex		M	F	MIX	R8	none	Arrow joins drop fingerprint; concat keeps first stamp over mixed slices
-s2s.M15	2026-12	#137	massspec	3	codex		M	P	VAL	R1	none	nullable protein/decoy_of/decoy_set bypass generated-space checks
-s2s.M16	2026-12	#137	massspec	3	codex		M	F	UNK	R3	none	bare mass delta contributes zero vector; label dropped despite unknown-composition policy
-s2s.M17	2026-12	#137	massspec	3	codex		M	P	DUAL	R4	none	INFO tag treated as fixed-mod override; drops 57 Da
-s2s.M18	2026-12	#137	massspec	3	codex		M	F	LOGIC	none	none	export warning misses unmapped forms; triples working memory
-s2s.M19	2026-12	#137	massspec	3	codex		M	P	VAL	R1	none	charge 128 builds then fails int8 downstream; ModRule limit 1.5/True
-s2s.L11	2026-12	#137	massspec	3	codex		L	F	TEST	R13	none	stream tests count yields; eager iter(list(...)) mutation passes
-s2s.L12	2026-12	#137	massspec	3	codex		L	P	DOC	R14	none	schema comment contradicts itself; test header claims all fail before
-s2s.L13	2026-12	#137	massspec	3	codex		L	N	DUAL	R4	none	ambiguity groups not validated with core's rules; confident edit counts
-a3.H1	2026-12	#139	massspec	1	codex		H	N	GUARD	R2	none	analyzer refusal only in offset-lookup branch; supplied offset bypasses it
-a3.H2	2026-12	#139	massspec	1	codex		H	N	DUAL	R4	none	home-made ProForma parser splits at '/', INFO annotation changes ion classes and E
-a3.H3	2026-12	#139	massspec	1	codex		H	N	DUAL	R4	none	default 6 MS1 channels below required isolation envelope; purity falls back
-a3.H4	2026-12	#139	massspec	1	codex		H	N	KEY	R5	none	stage key omits target population, acquisition, effective run offset, callable output, per_ion
-a3.H5	2026-12	#139	massspec	1	codex		H	N	ID	R7	none	precursor export groups by local query number: decoy lost, duplicate primary key
-a3.H6	2026-12	#139	massspec	1	codex		H	N	GUARD	R2	none	direct reducers skip D7 validation; null is_decoy exported as target
-a3.H7	2026-12	#139	massspec	1	codex		H	N	VAL	R1	none	raw tolerance R < W+|mu|, NaN, per-channel override silently censor matches
-a3.H8	2026-12	#139	massspec	1	codex		H	N	VAL	R1	none	sigma=0, f_null=0, kappa<0, f_real not normalised accepted; mu override misnormalised
-a3.M1	2026-12	#139	massspec	1	codex		M	N	UNK	R3	none	skipped reference fold raises; null mode silently scores zero
-a3.M2	2026-12	#139	massspec	1	codex		M	N	ENV	R12	none	lambda offset fails to pickle with 2 workers; reversed grid; duplicate tie vs pilot
-a3.M3	2026-12	#139	massspec	1	codex		M	N	VAL	R1	none	duplicate parameter rows order-dependent; bin edges ignored; int mu changes key
-a3.M4	2026-12	#139	massspec	1	codex		M	N	MIX	R8	none	combined acquisitions labelled with first schema's parameter key
-a3.M5	2026-12	#139	massspec	1	codex		M	N	ID	R7	none	ion rows omit population, pass, role, precursor identity
-a3.M6	2026-12	#139	massspec	1	codex		M	N	VAL	R1	none	shadow spacing 1e-6, H2O loss classes, 2000 Th floor accepted
-a3.M7	2026-12	#139	massspec	1	codex		M	N	UNK	R3	none	zero purity -> g=0; missing TIC labelled incomplete; crossed configs
-a3.M8	2026-12	#139	massspec	1	codex		M	N	VAL	R1	none	NaN-intensity point wins selection; zero intensity counts as tight
-a3.M9	2026-12	#139	massspec	1	codex		M	N	SCALE	R9	none	one-query chunks rescan full-plan structures
-a3.M10	2026-12	#139	massspec	1	codex		M	N	SCALE	R9	none	precursor roll-up needs whole evidence table
-a3.M11	2026-12	#139	massspec	1	codex		M	N	VAL	R1	none	max_queries=-1 returns zero rows
-a3.M12	2026-12	#139	massspec	1	codex		M	N	TEST	R13	none	oracle imports production edges; broken scan binning passes 5 tests
-a3.M13	2026-12	#139	massspec	1	codex		M	N	TEST	R13	none	layout reference reset per worker count; no spill/units/fit reducer
-a3.L1	2026-12	#139	massspec	1	codex		L	N	KEY	R5	none	effective offset not recorded; mu_run with source none changes E silently
-a3.L2	2026-12	#139	massspec	1	codex		L	N	DOC	R14	none	shared-flag statistic undefined
-a3.L3	2026-12	#139	massspec	1	codex		L	N	TEST	R13	none	frozen fixture omits boundary and fallback cases
-a3.L4	2026-12	#139	massspec	1	codex		L	N	DOC	R14	none	benchmark script absent; arithmetic description incomplete; summed alternative advertised
-a3r.1	2026-12	#139	massspec	2	codex		H	P	ID	R7	none	ion projection drops sequence/charge; two peptides give equal fit rows; acquisition 0 not 72
-a3r.2	2026-12	#139	massspec	2	codex		H	P	VAL	R1	none	parameter reader validates surviving groups only; lost mode loads; float index truncated
-a3r.3	2026-12	#139	massspec	2	codex		H	F	MIX	R8	none	D17 candidate-first lookup uses pooled fit (includes held-out fold) for held-out score
-a3r.4	2026-12	#139	massspec	2	codex		H	N	SCI	R11	none	ion tables drop shadow exposure; chance rate cannot see acquired denominator
-a3r.5	2026-12	#139	massspec	2	codex		M	F	DUAL	R4	none	D22 filters signal candidates but background counts unusable points
-a3r.6	2026-12	#139	massspec	2	codex		M	N	STALE	R6	none	frozen dataclass holds writable arrays; mutation after scoring keeps old key
-a3r.7	2026-12	#139	massspec	2	codex		M	P	GUARD	R2	none	exported ladder_cells bypasses reducers' validator
-a3r.8	2026-12	#139	massspec	2	codex		M	P	VAL	R1	none	tight_ppm NaN, MS1 tolerance NaN/-1, RT NaN pass
-a3r.9	2026-12	#139	massspec	2	codex		M	F	NUM	R10	none	double-precision R bound vs float32 residual rounding at equality
-a3r.10	2026-12	#139	massspec	2	codex		M	P	DUAL	R4	none	documented fit preset narrow; only wrapper widens -> fit and score g disagree
-a3r.11	2026-12	#139	massspec	2	codex		M	F	SCALE	R9	none	streaming roll-up re-sorts all winners per batch (quadratic)
-a3r.12	2026-12	#139	massspec	2	codex		M	P	SCALE	R9	none	per-chunk whole-column diffs over matches and shadows
-a3r.13	2026-12	#139	massspec	2	codex		M	P	VAL	R1	none	null target_id/role: memory rows with nulls, disk raises
-a3r.14	2026-12	#139	massspec	2	codex		M	F	GUARD	R2	none	new streaming reader accepts inf E and empty engine name (bypasses D16)
-a3r.15	2026-12	#139	massspec	2	codex		L	F	KEY	R5	none	stamp hashed empty; int 0 vs float 0.0 distinct keys
-a3r.16	2026-12	#139	massspec	2	codex		L	N	TEST	R13	none	oracle tie rule wrong; layout test never forces spill; offset/replay mutations survive
-a3r.17	2026-12	#139	massspec	2	codex		L	F	TEST	R13	none	benchmark RSS is per-process max; time excludes write
-a3r.18	2026-12	#139	massspec	2	codex		L	F	GUARD	R2	none	all-miss early return skips production mu guard; residues export removed
-a3s.A	2026-12	#139	massspec	3	codex		H	F	MIX	R8	none	roll-up projects away fold and feature version; pooled/old-feature score wins
-a3s.B	2026-12	#139	massspec	3	codex		H	P	STALE	R6	none	scorer snapshot dicts mutable; pickle protocol 4 restores writability
-a3s.C	2026-12	#139	massspec	3	codex		M	F	SCALE	R9	none	eligible shadows compact whole window group once per chunk
-a3s.D	2026-12	#139	massspec	3	codex		M	P	GUARD	R2	none	shared validator accepts MS1 rule 'all' for ladder purity
-a3s.E	2026-12	#139	massspec	3	codex		M	P	VAL	R1	none	fold 1.5/True/-1.1/128 and acquisition 1.7/True silently converted
-a3s.F	2026-12	#139	massspec	3	codex		M	N	DUAL	R4	none	evidence schema nullable where Search schema is not; unwritable rows
-a3s.G	2026-12	#139	massspec	3	codex		M	F	KEY	R5	none	rows digest excludes JSON description; edited window_ppm loads silently
-a3s.H	2026-12	#139	massspec	3	codex		M	F	TEST	R13	none	tests cannot tell raw from acquired shadow numerator (mutation passes 102)
-a3s.I	2026-12	#139	massspec	3	codex		M	N	SCI	R11	none	uniform nearest-null error density conflicts with Poisson occupancy
-a3s.J	2026-12	#139	massspec	3	codex		L	F	SCALE	R9	none	Table.to_batches allocates every batch before the first
-a3s.K	2026-12	#139	massspec	3	codex		L	P	KEY	R5	none	mu 0.0 vs -0.0 distinct stage keys
-a3s.L	2026-12	#139	massspec	3	codex		L	N	VAL	R1	none	rate function accepts NaN/fractional counts
-a3s.M	2026-12	#139	massspec	3	codex		L	N	NUM	R10	none	sweep m/z-endpoint boundary vs pilot ppm predicate
-a3s.N	2026-12	#139	massspec	3	codex		L	F	DOC	R14	none	plan overstates 'every finding fixed with a failing test'
-d3.H1	2026-12	plan:ladder-evidence	massspec	1	codex		H	N	DUAL	R4	none	one_analyzer and header rules exclude all 20 DDA reference runs
-d3.H2	2026-12	plan:ladder-evidence	massspec	1	codex		H	N	DUAL	R4	none	parity pair population differs from frozen XIC producer
-d3.H3	2026-12	plan:ladder-evidence	massspec	1	codex		H	N	DUAL	R4	none	cell existence not an in-range test; matches outside acquired range kept
-d3.H4	2026-12	plan:ladder-evidence	massspec	1	codex		H	N	NUM	R10	none	percentile ties and float32 binning change E by 0.72
-d3.H5	2026-12	plan:ladder-evidence	massspec	1	codex		H	N	DUAL	R4	none	hash folds, mode keys, rounding, fallback differ from reference fit
-d3.H6	2026-12	plan:ladder-evidence	massspec	1	codex		H	N	SCI	R11	none	production EM and scoring LLR describe different observations
-d3.H7	2026-12	plan:ladder-evidence	massspec	1	codex		H	N	SCI	R11	none	'exact M-step' claim false; offset estimator underspecified
-d3.H8	2026-12	plan:ladder-evidence	massspec	1	codex		H	N	SCALE	R9	none	in-memory fit violates invariant 3 (19-34 GB at 4,200 runs)
-d3.M1	2026-12	plan:ladder-evidence	massspec	1	codex		M	N	ID	R7	none	raw tight counts and off-target population discarded before needed
-d3.M2	2026-12	plan:ladder-evidence	massspec	1	codex		M	N	UNK	R3	none	sweep imputes missing injection time; parity g changes
-d3.M3	2026-12	plan:ladder-evidence	massspec	1	codex		M	N	SCI	R11	none	partial/missing purity optimistic covariate
-d3.M4	2026-12	plan:ladder-evidence	massspec	1	codex		M	N	VAL	R1	none	hash fold rule: no support/identity checks; '1' vs '01'
-d3.M5	2026-12	plan:ladder-evidence	massspec	1	codex		M	N	UNK	R3	none	h=-1 sentinel on empty cells; eligible vs matched shadows for fitting
-d3.M6	2026-12	plan:ladder-evidence	massspec	1	codex		M	N	KEY	R5	none	external offset not in key; run_identity weak; partition stamps missing
-d3.M7	2026-12	plan:ladder-evidence	massspec	1	codex		M	N	SCALE	R9	none	production MS1 sweep 613 billion cells per run
-d3.M8	2026-12	plan:ladder-evidence	massspec	1	codex		M	N	SCI	R11	none	multi-parent deletions break one-family-per-candidate
-d3.L1	2026-12	plan:ladder-evidence	massspec	1	codex		L	N	VAL	R1	none	bare m/z target gets E=0; anchor mismatch; nullable vs required keys
-d3.L2	2026-12	plan:ladder-evidence	massspec	1	codex		L	N	TEST	R13	none	trace/test spec omits diagnostics and adversarial branches
-d8.H1	2026-12	#140	massspec	1	codex		H	N	MIX	R8	none	held-out offset initialised from joint mu of the scored fold (leak)
-d8.H2	2026-12	#140	massspec	1	codex		H	N	DUAL	R4	none	EM fits with local kappa/f_N, returns borrowed ones (fit != score likelihood)
-d8.H3	2026-12	#140	massspec	1	codex		H	N	DUAL	R4	none	fallback keyed by mode not (mode, fold); resolve KeyError; offsets use discarded calibration
-d8.H4	2026-12	#140	massspec	1	codex		H	N	SCI	R11	none	weak-run constraint changes mid-ECM; objective falls 91 nats
-d8.H5	2026-12	#140	massspec	1	codex		H	N	ID	R7	none	anchor key includes query; one physical point counts as 100 anchors
-d8.H6	2026-12	#140	massspec	1	codex		H	N	UNK	R3	none	empty supply bin solves 0=0.5 -> beta at bracket, pi=0.98; unidentified intercepts
-d8.H7	2026-12	#140	massspec	1	codex		H	N	SCALE	R9	none	ladder_ion_rows calls SweepResult.table(): concat of all parts (invariant 3)
-d8.H8	2026-12	#140	massspec	1	codex		H	N	NUM	R10	none	accumulation in file order: partitioning flips a null hit, kappa, sigma
-d8.H9	2026-12	#140	massspec	1	codex		H	N	UNK	R3	none	fold without training support accepted; kappa from empty histogram = exp(-6)
-d8.M1	2026-12	#140	massspec	1	codex		M	N	LOGIC	none	none	np.convolve mode=same with longer kernel: IndexError for R=21,W=20
-d8.M2	2026-12	#140	massspec	1	codex		M	N	ID	R7	none	duplicate (source, analyzer) last-wins; None stringified; fold reassignment accepted
-d8.M3	2026-12	#140	massspec	1	codex		M	N	LOGIC	none	none	modes discovered before membership filter; unused folds resolved
-d8.M4	2026-12	#140	massspec	1	codex		M	N	KEY	R5	none	fit never reads sweep stamp; extraction key excludes run content and targets
-d8.M5	2026-12	#140	massspec	1	codex		M	N	LOGIC	none	none	trace records objective beside the next iteration's parameters
-d8.M6	2026-12	#140	massspec	1	codex		M	N	GUARD	R2	none	strict=True accepts iteration-cap termination
-d8.M7	2026-12	#140	massspec	1	codex		M	N	SCI	R11	none	hierarchy has no common objective; clipping inconsistent
-d8.M8	2026-12	#140	massspec	1	codex		M	N	UNK	R3	none	skipped parity assignments raise instead of replaying E=0
-d8.M9	2026-12	#140	massspec	1	codex		M	N	ENV	R12	none	recursive discovery reads previous fit's work dir; fixed work filenames collide
-d8.L1	2026-12	#140	massspec	1	codex		L	N	STALE	R6	none	LADDER_ION_TABLE gains mode at v1; malformed cells (-1 counts, -1 bin) accepted
-d8.L2	2026-12	#140	massspec	1	codex		L	N	KEY	R5	none	fit_trace digest without length framing ('a','bc') == ('ab','c')
-d8.L3	2026-12	#140	massspec	1	codex		L	N	MIX	R8	none	ladder_p0 pools acquisitions
-d8r.1	2026-12	#140	massspec	2	codex		H	P	MIX	R8	none	union of modes across folds shapes every reduction; other fold's rows change model
-d8r.2	2026-12	#140	massspec	2	codex		H	P	MIX	R8	none	slot union across runs in one call changes a run's offset (weak/not weak)
-d8r.3	2026-12	#140	massspec	2	codex		H	P	SCALE	R9	none	handoff still one file; projection concat per run; RSS 22->410 MiB with fragments
-d8r.4	2026-12	#140	massspec	2	codex		H	F	SCI	R11	none	GEM rejects pi proposals then declares convergence; Q check tests wrong quantity
-d8r.5	2026-12	#140	massspec	2	codex		H	F	SCI	R11	none	free weak-run offsets collapse shared sigma to 0.25
-d8r.6	2026-12	#140	massspec	2	codex		H	P	ID	R7	none	later fit_offsets overwrites another acquisition's offset; scorer accepts in-sample fold
-d8r.7	2026-12	#140	massspec	2	codex		H	P	UNK	R3	none	skipped (mode, fold) crashes scorer; fallback mislabelled in parameter_mode
-d8r.8	2026-12	#140	massspec	2	codex		H	F	ENV	R12	none	explicit inputs under work root silently excluded
-d8r.9	2026-12	#140	massspec	2	codex		H	P	KEY	R5	none	extraction stamp cannot identify target population; decoy swap trains silently
-c10.H1	2026-12	#141	massspec	1	codex		H	N	ID	R7	none	pass 2 compiles a filtered plan; query numbers renumbered
-c10.H2	2026-12	#141	massspec	1	codex		H	N	SCALE	R9	none	SweepResult.table() on pass outputs; per-ion rows for every family member
-c10.M1	2026-12	#141	massspec	1	codex		M	N	DUAL	R4	none	competition reads raw precursor_mz column, not plan's derived value
-c10.M2	2026-12	#141	massspec	1	codex		M	N	KEY	R5	none	family assignments absent from competition provenance; partitions unstamped
-c10.M3	2026-12	#141	massspec	1	codex		M	N	MIX	R8	none	duplicate pruned in both partitions inflates n_candidates
-c10.M4	2026-12	#141	massspec	1	codex		M	N	ID	R7	none	counts joined on scan only; foreign acquisition accepted
-c10.M5	2026-12	#141	massspec	1	codex		M	N	DOC	R14	none	C1 claims targets-only margin recoverable; it is not
-c10.M6	2026-12	#141	massspec	1	codex		M	N	LOGIC	none	none	parity_offset hardcoded None; parity competition impossible
-c10.M7	2026-12	#141	massspec	1	codex		M	N	VAL	R1	none	null family -> INT64_MIN; families spanning target/decoy accepted
-c10.M8	2026-12	#141	massspec	1	codex		M	N	VAL	R1	none	NaN evidence ranked 1; NaN margins
-c10.M9	2026-12	#141	massspec	1	codex		M	N	ID	R7	none	pass and role dropped from candidate rows
-c10.L1	2026-12	#141	massspec	1	codex		L	N	NUM	R10	none	null-last sentinel INT64_MAX collides with valid id; oracle imports sentinel
-c10.L2	2026-12	#141	massspec	1	codex		L	N	VAL	R1	none	empty auxiliary inputs IndexError; missing pass-2 coverage read as none eligible
-c10.L3	2026-12	#141	massspec	1	codex		L	N	NUM	R10	none	leader-ion row order differs by layout
-c10.L4	2026-12	#141	massspec	1	codex		L	N	DUAL	R4	none	second proton mass constant
-c10.T1	2026-12	#141	massspec	1	codex		L	N	TEST	R13	none	rank-21 test, oracle sentinel, 3-target localisation fixture cannot catch pruning/renumbering
-emc.F1	2026-11-14	em-clusterer	sequencing	1	unrecorded		?	N	OBS	R17	none	M-step evidence (PWM, candidates, covariance, margins) computed then discarded
-emc.F2	2026-11-14	em-clusterer	sequencing	1	unrecorded		M	N	OBS	R17	none	Per-template diagnostic record built, never serialised by _node_row
-emc.F3	2026-11-14	em-clusterer	sequencing	1	unrecorded		?	N	ID	R7	none	cluster_id = row among kept nodes; no persisted join to node/lineage
-emc.F4	2026-11-14	em-clusterer	sequencing	1	unrecorded		?	N	FRAME	R18	none	No read aligned to the emitted consensus; only to the round's template
-emc.F5	2026-11-14	em-clusterer	sequencing	1	unrecorded		M	N	OBS	R17	none	M-step exception swallowed per template; final-round reads vanish from membership/quant
-emc.F6	2026-11-14	em-clusterer	sequencing	1	unrecorded		?	N	OBS	R17	none	Runner-up not recorded; as_delta/logl_delta misdescribed as margins
-emc.F7	2026-11-14	em-clusterer	sequencing	1	unrecorded		?	N	SCI	R11	none	Covariance edges keep p-values only; p conflates depth with effect size
-emc.F8	2026-11-14	em-clusterer	sequencing	1	unrecorded		?	N	ID	R7	none	Output ids positional; no cross-run identity; protein_id hashes cluster_<row>
-emc.F9	2026-11-14	em-clusterer	sequencing	1	unrecorded		M	N	DOC	R14	none	Docs say ε is refit and knobs scheduled; default ErrorModel used every round
-emc.F10	2026-11-14	em-clusterer	sequencing	1	unrecorded		L	N	SCALE	R9	none	Read-cardinality Python dict built per template
-emc.F11	2026-11-14	em-clusterer	sequencing	1	unrecorded		L	N	DOC	R14	none	CLAUDE.md M-step text predates support-gate removal
-emc.F12	2026-11-14	em-clusterer	sequencing	1	unrecorded		M	N	STALE	R6	none	Resume globbed stale M-step shards from an earlier attempt -> duplicate templates
-emp.A1	2026-11-15	em-performance	sequencing	1	unrecorded		?	N	PERF	none	none	best_sense_orf translates per ATG; one-pass finder 9-12x
-emp.A2	2026-11-15	em-performance	sequencing	1	unrecorded		?	N	PERF	none	none	translate/find_orfs (demux) same overlapped-regex pattern on every read
-emp.A3	2026-11-15	em-performance	sequencing	1	unrecorded		?	N	PERF	none	none	align_finalist: ~7 Python passes per CIGAR (10.3 of 30.3 s)
-emp.A4	2026-11-15	em-performance	sequencing	1	unrecorded		?	N	PERF	none	none	Per-read projection np.arange; split children re-project
-emp.B	2026-11-15	em-performance	sequencing	1	unrecorded		?	N	PERF	none	none	Tier B (~10 items): recomputed event tables, per-member loops, quasi-clique sets, argmin
-emp.B14	2026-11-15	em-performance	sequencing	1	unrecorded		?	N	SCALE	R9	none	Whole corpus columns re-copied on every E-step block (~75 MB x 1,700)
-emp.B15	2026-11-15	em-performance	sequencing	1	unrecorded		?	N	SCALE	R9	none	Quadratic PAF tail rebuilt by concatenation (~8x copy over 216 GB)
-emp.B16	2026-11-15	em-performance	sequencing	1	unrecorded		?	N	SCALE	R9	none	Seeding verify materialises 14 GB of Python strings; pickles per pair
-emp.B17	2026-11-15	em-performance	sequencing	1	unrecorded		?	N	SCALE	R9	none	Final outputs: to_pylist over 9.4M read ids
-emp.C	2026-11-15	em-performance	sequencing	1	unrecorded		?	N	PERF	none	none	Tier C: window template, fewer finalists (change results; need validation)
-atl.D1	2026-12-07	atlas-review	sequencing	1	unrecorded		?	N	DESTROY	R15	none	--prune can remove every revision incl. current (missing/copied/dangling CURRENT)
-atl.D2	2026-12-07	atlas-review	sequencing	1	unrecorded		?	N	DESTROY	R15	none	build_support rmtree's caller-passed out_dir/work_dir
-atl.D3	2026-12-07	atlas-review	sequencing	1	unrecorded		?	N	DESTROY	R15	none	Atlas dir not tied to its run; another run's CURRENT repointed, then pruned
-atl.D4	2026-12-07	atlas-review	sequencing	1	unrecorded		?	N	DESTROY	R15	none	link_tree copy2 fallback / writer truncation writes through hard-linked published files
-atl.W1	2026-12-07	atlas-review	sequencing	1	unrecorded		?	N	FRAME	R18	none	Evidence fallback (global edlib) maps columns near node ends to wrong consensus columns
-atl.W2	2026-12-07	atlas-review	sequencing	1	unrecorded		?	N	ENV	R12	none	Rebuild drops samples when demux missing; relative path resolved against cwd
-atl.W3	2026-12-07	atlas-review	sequencing	1	unrecorded		?	N	STALE	R6	none	evidence_templates globs stale shards (F12's class, missed reader)
-atl.W4	2026-12-07	atlas-review	sequencing	1	unrecorded		?	N	KEY	R5	none	Support key omits corpus file identity (sample_id, quality read)
-atl.W5	2026-12-07	atlas-review	sequencing	1	unrecorded		?	N	OBS	R17	none	Verified replay stores recomputed floats; drift note dropped
-atl.R1	2026-12-07	atlas-review	sequencing	1	unrecorded		?	N	CONC	R16	none	Completion records written in place; truncated JSON blocks --resume forever
-atl.R2	2026-12-07	atlas-review	sequencing	1	unrecorded		?	N	CONC	R16	none	Kill between rename and repoint orphans a finished revision
-atl.R3	2026-12-07	atlas-review	sequencing	1	unrecorded		?	N	STALE	R6	none	Reuse from CURRENT does not check stage files exist
-atl.R4	2026-12-07	atlas-review	sequencing	1	unrecorded		?	N	ERR	R19	none	Many exceptions unmapped by CLI -> tracebacks; bgzip failures misreported
-atl.R5	2026-12-07	atlas-review	sequencing	1	unrecorded		?	N	ENV	R12	none	.work/.building never cleaned; deleted files stay mmapped
-atl.R6	2026-12-07	atlas-review	sequencing	1	unrecorded		?	N	VAL	R1	none	Block stamp checks sizes not counts; verify seed fixed; wrong round chosen
-atl.R7	2026-12-07	atlas-review	sequencing	1	unrecorded		?	N	SCALE	R9	none	int32 string offsets overflow ~55M members; whole-run tables in parent
-atl.V1	2026-12-07	atlas-review	viz	1	unrecorded		?	N	STALE	R6	none	Atlas served without checking it matches the run; Inspect shows another cluster under one id
-atl.V2	2026-12-07	atlas-review	viz	1	unrecorded		?	N	MIX	R8	none	Cluster selection/hash carries across runs
-atl.V3	2026-12-07	atlas-review	viz	1	unrecorded		?	N	ID	R7	none	Pinned revision matched by directory name, not manifest revision
-atl.V4	2026-12-07	atlas-review	viz	1	unrecorded		?	N	UNK	R3	none	EXTENT_UNJUDGED never shown: unjudged reads look admitted; legend names wrong reference
-atl.V5	2026-12-07	atlas-review	viz	1	unrecorded		?	N	MIX	R8	none	CURRENT resolved per request: pages/detail from different revisions
-atl.V6	2026-12-07	atlas-review	viz	1	unrecorded		?	N	ERR	R19	none	Store errors -> 500s; frozen capabilities; unbounded handle cache
-atl.S1	2026-12-07	atlas-review	sequencing	1	unrecorded		?	N	MIX	R8	none	open_atlas keeps CURRENT path; one handle mixes two revisions
-atl.S2	2026-12-07	atlas-review	sequencing	1	unrecorded		?	N	CONC	R16	none	Atlas.index sets _index before _ids; concurrent row() fails
-atl.S3	2026-12-07	atlas-review	sequencing	1	unrecorded		?	N	SCALE	R9	none	reads_by_id takes from multi-chunk mmap (~3 GB/lookup); str iterated by char
-atl.S4	2026-12-07	atlas-review	sequencing	1	unrecorded		?	N	VAL	R1	none	Store opened on format alone; stamped counts unchecked -> silent wrong reconstruction
-atl.S5	2026-12-07	atlas-review	sequencing	1	unrecorded		?	N	VAL	R1	none	cluster_of_row unbounded; -1 returns last cluster
-atl.S6	2026-12-07	atlas-review	sequencing	1	unrecorded		?	N	LOGIC	none	none	export_bam not lossless: case, MAPQ 0, insertion-only mapped, id:None, no digest check
-atl.s2C6	2026-12-07	atlas-review	sequencing	1	unrecorded		?	N	OBS	R17	none	Provenance per cluster not record; unmapped evidence dropped with no count
-atl.s2flags	2026-12-07	atlas-review	sequencing	1	unrecorded		?	N	DESTROY	R15	none	--no-evidence/--no-fasta publish revisions without those stages
-atl.s2keys	2026-12-07	atlas-review	sequencing	1	unrecorded		?	N	KEY	R5	none	FASTA keyed on tables key (rebuilt on unrelated bumps)
-atl.s2tests	2026-12-07	atlas-review	sequencing	1	unrecorded		?	N	TEST	R13	none	Tests that cannot fail (store's own alleles; upper-case corpus; copytree symlinks=True)
-atl.s2cov	2026-12-07	atlas-review	sequencing	1	unrecorded		?	N	TEST	R13	none	Invalidation tested for 4 of ~15 inputs; no kill/failure injection
-atl.P1	2026-12-07	plan:atlas-review	core	1	unrecorded		?	N	ARCH	none	none	Annotation export would break import DAG (revisions lived in sequencing)
-atl.P2	2026-12-07	plan:atlas-review	sequencing	1	unrecorded		?	N	DESTROY	R15	none	Revision cannot hold foreign stages; rebuild silently drops annotation, prune removes last
-atl.P3	2026-12-07	plan:atlas-review	sequencing	1	unrecorded		?	N	ID	R7	none	Absorbed nodes' parent templates not indexed; shared_reads cannot project
-atl.P4	2026-12-07	plan:atlas-review	core	1	unrecorded		?	N	DOC	R14	none	Plan names a nonexistent core.stages.stamped_build
-atl.P5	2026-12-07	plan:atlas-review	annotation	1	unrecorded		?	N	MIX	R8	none	Per-atlas not_in_scope state placed in a cross-run shared cache
-atl.P6	2026-12-07	plan:atlas-review	annotation	1	unrecorded		?	N	CONC	R16	none	Shared cache concurrency unspecified (duplicate batches)
-atl.P7	2026-12-07	plan:atlas-review	sequencing	1	unrecorded		?	N	KEY	R5	none	Demux identity checked by path, not content/join accounting
-atl.P8	2026-12-07	plan:atlas-review	annotation	1	unrecorded		?	N	ID	R7	none	Annotation key sequence not pinned (terminal *, case, null ids)
-atl.P9	2026-12-07	plan:atlas-review	sequencing	1	unrecorded		?	N	GAP	none	none	No source for organism proteome in de novo manifest
-atl.P10	2026-12-07	plan:atlas-review	annotation	1	unrecorded		?	N	PLAN	none	none	PR2 scope too large
-atl.P11	2026-12-07	plan:atlas-review	annotation	1	unrecorded		?	N	DOC	R14	none	Plan status line stale
-apl.PR1.1	2026-12	transcriptome-atlas PR1	viz	1	codex		?	N	MIX	R8	none	View tables not pinned to the summary's revision
-apl.PR1.2	2026-12	transcriptome-atlas PR1	sequencing	1	codex		?	N	NUM	R10	none	Floor judged at reduced precision (reads at exactly 0.97 flagged)
-apl.PR1.3	2026-12	transcriptome-atlas PR1	sequencing	1	codex		?	N	UNK	R3	none	Rebuilt replay's mstep_sampled assumed where round record is silent
-apl.PR1.4	2026-12	transcriptome-atlas PR1	sequencing	1	codex		?	N	SCALE	R9	none	BAM CIGARs not built in one pass per cluster
-apl.PR1.5	2026-12	transcriptome-atlas PR1	sequencing	1	codex		?	N	LOGIC	none	none	Run without compact evidence failed instead of empty evidence stage
-apl.PR1.6	2026-12	transcriptome-atlas PR1	sequencing	1	codex		?	N	STALE	R6	none	Resume discarded finished stages/aligned blocks before publication
-apl.PR1.7	2026-12	transcriptome-atlas PR1	sequencing	1	codex		?	N	KEY	R5	none	--verify ignored when up to date; store handle not keyed by every file
-apl.PR11.1	2026-12	transcriptome-atlas PR1.1	sequencing	1	codex		?	N	DESTROY	R15	none	Up-to-date build removed any .building-* dir; .work not owned
-apl.PR11.2	2026-12	transcriptome-atlas PR1.1	sequencing	1	codex		?	N	STALE	R6	none	"Up to date" ignored a re-finalization of the run
-apl.PR11.3	2026-12	transcriptome-atlas PR1.1	sequencing	1	codex		?	N	CONC	R16	none	Revision a kill left unpointed adopted unverified
-apl.PR11.4	2026-12	transcriptome-atlas PR1.1	sequencing	1	codex		?	N	STALE	R6	none	derive linked a stage the caller could still write
-apl.PR11.5	2026-12	transcriptome-atlas PR1.1	sequencing	1	codex		?	N	VAL	R1	none	Declared stage paths not checked before publishing
-apl.PR2.1	2026-12	transcriptome-atlas PR2	annotation	1	codex		?	N	CONC	R16	none	Exporter read states and rows separately; compaction between -> hit without values
-apl.PR2.2	2026-12	transcriptome-atlas PR2	annotation	1	codex		?	N	DESTROY	R15	none	databases remove: unchecked path join; any meta.toml taken as ownership
-apl.PR2.3	2026-12	transcriptome-atlas PR2	sequencing	1	codex		?	N	MIX	R8	none	Read vote counted supplementary alignments
-apl.PR2.4	2026-12	transcriptome-atlas PR2	annotation	1	codex		?	N	KEY	R5	none	Proteome index keyed by label not content
-apl.PR2.5	2026-12	transcriptome-atlas PR2	sequencing	1	codex		?	N	UNK	R3	none	--min-reads above all depths: empty all() -> null -> raise
-apl.PR2.6	2026-12	transcriptome-atlas PR2	annotation	1	codex		?	N	MIX	R8	none	Feature columns discovered from whatever the shared cache held
-apl.PR2.7	2026-12	transcriptome-atlas PR2	sequencing	1	codex		?	N	UNK	R3	none	Null read_id raised / counted as ambiguous in window join
-apl.PR30.1	2026-12	transcriptome-atlas PR3.0	annotation	1	codex		?	N	ENV	R12	none	Child ignoring SIGTERM waited on forever
-apl.PR30.2	2026-12	transcriptome-atlas PR3.0	annotation	1	codex		?	N	VAL	R1	none	Unusable tool only discovered per batch (should be unavailable up front)
-apl.PR30.3	2026-12	transcriptome-atlas PR3.0	sequencing	1	codex		?	N	MIX	R8	none	read_vote accepted features of a reference the align did not use
-apl.PR30.4	2026-12	transcriptome-atlas PR3.0	sequencing	1	codex		?	N	LOGIC	none	none	Upstream ATG in a batch with no stops raised
-apl.PR30.5	2026-12	transcriptome-atlas PR3.0	sequencing	1	codex		?	N	OBS	R17	none	read_feature_descriptors dropped the stage's report
-apl.PR30.6	2026-12	transcriptome-atlas PR3.0	annotation	1	codex		?	N	VAL	R1	none	Domain spans/lengths/ranks not validated
-apl.PR30.7	2026-12	transcriptome-atlas PR3.0	annotation	1	codex		?	N	VAL	R1	none	identity.json not a mapping not handled
-apl.PR30.8	2026-12	transcriptome-atlas PR3.0	annotation	1	codex		?	N	VAL	R1	none	Survey script ran a survey it could not complete
-apl.PR30.n	2026-12	transcriptome-atlas PR3.0	annotation	1	codex		?	N	DESTROY	R15	none	Database removal followed a link standing for <root>/<name>
-tb.R1	2026-11-29	tx-browser	viz	1	unrecorded		?	N	SCALE	R9	none	Every view is a full M-step replay with scatter-gather I/O
-tb.R2	2026-11-29	tx-browser	viz	1	unrecorded		?	N	UX	none	none	Algorithm vocabulary (node/frame/round) on the discovery path
-tb.R3	2026-11-29	tx-browser	viz	1	unrecorded		?	N	FRAME	R18	none	Identity column is to the round's template, not the consensus drawn
-tb.R4	2026-11-29	tx-browser	viz	1	unrecorded		?	N	UNK	R3	none	Reads beyond 20k cap / absorbed members have null spans
-tb.R5	2026-11-29	tx-browser	viz	1	unrecorded		?	N	SCALE	R9	none	One replay at a time, no cancellation
-tb.R6	2026-11-29	tx-browser	viz	1	unrecorded		?	N	SCALE	R9	none	Nothing persisted: index rebuilt per process, linear scans, re-sort per page
-tb.R7	2026-11-29	tx-browser	viz	1	unrecorded		?	N	GAP	none	none	History recorded and unread; split_history follows template not read flow
-tb.R8	2026-11-29	tx-browser	sequencing	1	unrecorded		?	N	SCALE	R9	none	History functions are Python row loops (116 s / 10 GB)
-tb.R9	2026-11-29	tx-browser	sequencing	1	unrecorded		?	N	GAP	none	none	Clusters have no gene/structure/homology features
-tb.R10	2026-11-29	tx-browser	sequencing	1	unrecorded		?	N	OBS	R17	none	Graph discards staggered/internal_variant relations; edges unread
-tb.R11	2026-11-29	tx-browser	sequencing	1	unrecorded		?	N	GAP	none	none	Conditions exist only in sample names
-tb.R12	2026-11-29	tx-browser	viz	1	unrecorded		L	N	GAP	none	none	No inspector, bus or selection sets
-tb.R13	2026-11-29	tx-browser	viz	1	unrecorded		L	N	PERF	none	none	Summary fetched before tables (extra round trip)
-ss.R1	2026-11-05	search-space	massspec	1	codex		H	N	SCI	R11	none	Metabolic label applied to reagent atoms (+3.0037 Da per CAM)
-ss.R2	2026-11-05	search-space	core	1	codex		H	N	SCI	R11	none	Fixed SILAC slot excludes compatible Acetyl@K
-ss.R3	2026-11-05	search-space	core	1	codex		H	N	SCI	R11	none	Pyro-carbamidomethyl double-counts fixed CAM
-ss.R4	2026-11-05	search-space	massspec	1	codex		M	N	VAL	R1	none	Bridge/crosslink mods accepted and placed as linear peptides
-ss.R5	2026-11-05	search-space	core	1	codex		H	N	SCALE	R9	none	Count and enumeration exponential (2^30) despite budgets
-ss.R6	2026-11-05	search-space	massspec	1	codex		H	N	ID	R7	none	predict --from-library loses decoy flags and provenance
-ss.R7	2026-11-05	search-space	massspec	1	codex		M	N	VAL	R1	none	Conflicting terminal fixed rules checked by string, last wins by order
-ss.R8	2026-11-05	search-space	massspec	1	codex		M	N	GUARD	R2	none	I/L collision check on peptide decoys, not protein-level decoys
-ss.R9	2026-11-05	search-space	massspec	1	codex		M	N	NUM	R10	none	Shuffle collision resolution depends on FASTA order
-ss.R10	2026-11-05	search-space	massspec	1	codex		M	N	VAL	R1	none	Unmatched mature-chain accessions silently ignored
-ss.R11	2026-11-05	search-space	massspec	1	codex		M	N	VAL	R1	none	Isotope aliases/contradictory labels not normalised (D,2H applied twice)
-ss.R12	2026-11-05	search-space	massspec	1	codex		M	N	ID	R7	none	Merged contexts keep first modification origin only (order-dependent)
-ss.G1	2026-11-05	search-space	massspec	1	codex		?	N	SCI	R11	none	Labelled envelope keeps natural C/N variance
-ps1.A1	2026-11-09	pre-scoring-1	massspec	1	unrecorded		H	N	MIX	R8	none	FAIMS CVs share one window; gate fails multi-CV runs
-ps1.C1	2026-11-09	pre-scoring-1	massspec	1	unrecorded		H	N	ID	R7	none	targets_from_search drops is_decoy, decoy_set, precursor_id, run
-ps1.B1	2026-11-09	pre-scoring-1	massspec	1	unrecorded		M	N	KEY	R5	none	search-space resume keyed on install-time __version__
-ps1.B2	2026-11-09	pre-scoring-1	massspec	1	unrecorded		M	N	ID	R7	none	Decoys reach proteins only via decoy_of; subset drops orphan decoys
-ps1.C2	2026-11-09	pre-scoring-1	massspec	1	unrecorded		M	N	VAL	R1	none	One fragmentless target aborts the compile, blaming the library
-ps1.E1	2026-11-09	pre-scoring-1	massspec	1	unrecorded		M	N	ENV	R12	none	Reused work_dir: earlier SweepResult reads later sweep's rows
-ps1.E2	2026-11-09	pre-scoring-1	massspec	1	unrecorded		M	N	UNK	R3	none	Cells outside acquired m/z range zero-filled as observed zeros
-ps1.E3	2026-11-09	pre-scoring-1	massspec	1	unrecorded		M	N	SCALE	R9	none	In-memory sweep checks memory too late; reduces whole plan at once
-ps1.D2	2026-11-09	pre-scoring-1	massspec	1	unrecorded		L	N	DUAL	R4	none	point_claims order on disk differs from in-memory; run names >9999 mis-sort
-ps1.A2	2026-11-09	pre-scoring-1	massspec	1	unrecorded		M	N	SCALE	R9	none	Layout build holds a whole peak part in memory
-ps1.A5	2026-11-09	pre-scoring-1	massspec	1	unrecorded		L	N	UNK	R3	none	Undetermined m/z-curve branch applied silently
-ps1.B3	2026-11-09	pre-scoring-1	massspec	1	unrecorded		L	N	SCI	R11	none	Fixed rule silently disables variable rule on same slot
-ps1.B4	2026-11-09	pre-scoring-1	massspec	1	unrecorded		L	N	SCI	R11	none	reverse-c-fixed moves residue 0 without its cyclization
-ps1.A3	2026-11-09	pre-scoring-1	massspec	1	unrecorded		L	N	UNK	R3	none	Unbounded MS2 scan makes every unit read every window
-ps1.A4	2026-11-09	pre-scoring-1	massspec	1	unrecorded		L	N	LOGIC	none	none	MS3 window taken from MS2->MS3 isolation; MSX keeps reaction 0
-ps1.A6	2026-11-09	pre-scoring-1	massspec	1	unrecorded		L	N	LOGIC	none	none	scan_range_shards raises on empty last part
-ps1.B5	2026-11-09	pre-scoring-1	massspec	1	unrecorded		L	N	LOGIC	none	none	:max= limit pooled across rules for one modification
-ps1.B6	2026-11-09	pre-scoring-1	massspec	1	unrecorded		L	N	MIX	R8	none	sets=2 duplicates set 0; --count books decoys as targets
-ps1.B7	2026-11-09	pre-scoring-1	massspec	1	unrecorded		L	N	KEY	R5	none	<D> and <2H> give different content ids (non-canonical)
-ps1.C3	2026-11-09	pre-scoring-1	massspec	1	unrecorded		L	N	ID	R7	none	Duplicate target_ids across runs; integration window dropped
-ps1.C4	2026-11-09	pre-scoring-1	massspec	1	unrecorded		L	N	ID	R7	none	Two rows naming one ion: last overwrites, both in denominator
-ps1.E4	2026-11-09	pre-scoring-1	massspec	1	unrecorded		L	N	DOC	R14	none	Window re-read per unit, not "at most twice" as documented
-ps1.E5	2026-11-09	pre-scoring-1	massspec	1	unrecorded		L	N	UNK	R3	none	Query without precursor m/z reads every MS2 point
-ps1.E6	2026-11-09	pre-scoring-1	massspec	1	unrecorded		L	N	PERF	none	none	Sub-second RT windows -> precursor-major 8x slower
-ps1.S1	2026-11-09	pre-scoring-1	core	1	unrecorded		L	N	UNK	R3	none	l1_normalize: masked NaN poisons row
-ps1.R1	2026-11-09	pre-scoring-1	massspec	2	codex		H	F	SCALE	R9	none	Fix regression: claims sorted as one shard undid spill bound
-ps1.R2	2026-11-09	pre-scoring-1	massspec	2	codex		H	F	SCALE	R9	none	Fix regression: MS1 read for whole unit group
-ps1.R3	2026-11-09	pre-scoring-1	core	2	codex		M	F	NUM	R10	none	Limit counted only first rule reaching a slot (order-dependent forms)
-ps1.R4	2026-11-09	pre-scoring-1	core	2	codex		M	F	SCI	R11	none	Fixed cyclization removed residue-0 mod where variable N-term replaced it
-ps1.R5	2026-11-09	pre-scoring-1	massspec	2	codex		M	F	LOGIC	none	none	m/z correction applied to levels outside the plan
-ps1.R6	2026-11-09	pre-scoring-1	massspec	2	codex		M	F	MIX	R8	none	Two decoy methods under one set index share accessions
-ps2.C5	2026-11-10	pre-scoring-2	massspec	1	unrecorded		H	N	ID	R7	none	ScribeTwo decoy PSMs have no precursor_id -> no abundances/channels
-ps2.A7	2026-11-10	pre-scoring-2	massspec	1	unrecorded		M	N	GUARD	R2	none	E2 fix bypassed via .dia import / multi-range filters (NaN range = all acquired)
-ps2.V1	2026-11-10	pre-scoring-2	massspec	1	unrecorded		M	N	DUAL	R4	none	Dense view 0+mask vs similarities NaN/negative: two "missing" conventions
-ps2.S2	2026-11-10	pre-scoring-2	core	1	unrecorded		M	N	UNK	R3	none	Similarities drop negatives as -1 sentinel; signed traces wrong
-ps2.S3	2026-11-10	pre-scoring-2	massspec	1	unrecorded		M	N	NUM	R10	none	Counter censored term clamped at 1e-30: saturates, zero gradient
-ps2.V2	2026-11-10	pre-scoring-2	massspec	1	unrecorded		M	N	PERF	none	none	np.unique duplicate check is 74% of dense build
-ps2.S4	2026-11-10	pre-scoring-2	massspec	1	unrecorded		M	N	UNK	R3	none	Missing injection times become NaN in count terms
-ps2.S5	2026-11-10	pre-scoring-2	massspec	1	unrecorded		M	N	SCI	R11	none	No detection floor; Counter assumes 1 ion
-ps2.S7	2026-11-10	pre-scoring-2	massspec	1	unrecorded		M	N	ID	R7	none	Score table lacks pass/role/decoy_set; passes collide, first row kept
-ps2.B8	2026-11-10	pre-scoring-2	massspec	1	unrecorded		L	N	STALE	R6	none	Search space doesn't record layout; pre-fix spaces pass predict silently
-ps2.C6	2026-11-10	pre-scoring-2	massspec	1	unrecorded		L	N	SCI	R11	none	Top-N chosen blind to acquired MS2 range
-ps2.C7	2026-11-10	pre-scoring-2	massspec	1	unrecorded		L	N	MIX	R8	none	One run's target source accepted against any bundle
-ps2.C8	2026-11-10	pre-scoring-2	massspec	1	unrecorded		L	N	SCI	R11	none	Envelope counts SILAC/TMT heavy atoms as natural
-ps2.E7	2026-11-10	pre-scoring-2	massspec	1	unrecorded		L	N	SCALE	R9	none	In-memory sweep holds reducer outputs whole
-ps2.E8	2026-11-10	pre-scoring-2	massspec	1	unrecorded		L	N	SCALE	R9	none	Map-side claims held per block, not run_rows
-ps2.V3	2026-11-10	pre-scoring-2	massspec	1	unrecorded		L	N	UNK	R3	none	Empty scan on no axis: gap, not zero; parent -1
-ps2.S6	2026-11-10	pre-scoring-2	core	1	unrecorded		L	N	NUM	R10	none	EMG integrate truncated at apex+4σ+3τ; gradient cut
-ps2.A8	2026-11-10	pre-scoring-2	massspec	1	unrecorded		L	N	LOGIC	none	none	Layout writer splits a scan spanning 3+ batches
-ps2.A9	2026-11-10	pre-scoring-2	massspec	2	unrecorded		L	F	LOGIC	none	none	Fix regression: summarize raises on undetermined MS1 curve
-ps2.A10	2026-11-10	pre-scoring-2	massspec	1	unrecorded		L	N	VAL	R1	none	parent_scans takes any master scan unchecked
-ps2.A11	2026-11-10	pre-scoring-2	massspec	1	unrecorded		L	N	LOGIC	none	none	MS3 records MS2's supplemental activation
-ps2.A12	2026-11-10	pre-scoring-2	massspec	1	unrecorded		L	N	LOGIC	none	none	scan_table(levels=[2]) drops MS1 before deriving parents
-ps2.A13	2026-11-10	pre-scoring-2	massspec	1	unrecorded		L	N	GUARD	R2	none	Multi-CV/MSX refusals absent from browser and .dia export
-ps2.A14	2026-11-10	pre-scoring-2	massspec	1	unrecorded		L	N	ERR	R19	none	Old .dia versions fail with raw sqlite error
-ps2.B9	2026-11-10	pre-scoring-2	massspec	1	unrecorded		L	N	KEY	R5	none	Resume key misses proteases.json, elements.json
-ps2.B10	2026-11-10	pre-scoring-2	massspec	1	unrecorded		L	N	SCI	R11	none	reverse-c-fixed moves residue 0 from other N-term mods
-ps2.B11	2026-11-10	pre-scoring-2	core	1	unrecorded		L	N	NUM	R10	none	Modification provenance rule depends on rule order
-ps2.B12	2026-11-10	pre-scoring-2	core	1	unrecorded		L	N	LOGIC	none	none	Group with mod twice keeps one in mass; case-fold merges #G1/#g1
-ps2.B13	2026-11-10	pre-scoring-2	massspec	1	unrecorded		L	N	VAL	R1	none	Other-CV-prefixed names looked up in UNIMOD
-ps2.B14	2026-11-10	pre-scoring-2	core	1	unrecorded		L	N	KEY	R5	none	Labile glycan prefix not normalised: two keys, one form
-ps2.C9	2026-11-10	pre-scoring-2	massspec	1	unrecorded		L	N	MIX	R8	none	Partly linked PSM table passes as one run
-ps2.C10	2026-11-10	pre-scoring-2	massspec	1	unrecorded		L	N	UNK	R3	none	Null library intensity -> abundance 0 (predicted absent)
-ps2.C11	2026-11-10	pre-scoring-2	massspec	1	unrecorded		L	N	OBS	R17	none	Manifest records only last chunk's abundance report
-ps2.E9	2026-11-10	pre-scoring-2	massspec	1	unrecorded		L	N	ENV	R12	none	Spill free-space estimate low; on-disk sweeps unchecked
-ps2.E10	2026-11-10	pre-scoring-2	massspec	1	unrecorded		L	N	STALE	R6	none	mz_axis='latest' re-resolved per worker; curve can change mid-sweep
-ps2.E11	2026-11-10	pre-scoring-2	massspec	1	unrecorded		L	N	ID	R7	none	point_claims.query local numbers vs global in summary
-ps2.E12	2026-11-10	pre-scoring-2	massspec	1	unrecorded		L	N	ENV	R12	none	Killed sweep leaves workers and directories
-ps2.V4	2026-11-10	pre-scoring-2	massspec	1	unrecorded		L	N	VAL	R1	none	dense(queries=) unchecked (unsorted/duplicates)
-ps2.V5	2026-11-10	pre-scoring-2	massspec	1	unrecorded		L	N	VAL	R1	none	dense(dtype=) unchecked: float16 -> inf
-ps2.V6	2026-11-10	pre-scoring-2	massspec	1	unrecorded		L	N	SCALE	R9	none	Undeclared zero_fills -> buckets sized by matches alone
-ps2.V7	2026-11-10	pre-scoring-2	massspec	1	unrecorded		L	N	SCALE	R9	none	Each dense() call re-sorts the ledger
-ps2.V8	2026-11-10	pre-scoring-2	massspec	1	unrecorded		L	N	UNK	R3	none	parent_slots -1 for four indistinguishable reasons
-ps2.S8	2026-11-10	pre-scoring-2	massspec	1	unrecorded		L	N	UNK	R3	none	Noise log_prob unmasked: NaN or sentinel propagates
-ps2.S9	2026-11-10	pre-scoring-2	core	1	unrecorded		L	N	NUM	R10	none	float32 similarities not scale-free at extremes
-ps2.S10	2026-11-10	pre-scoring-2	massspec	1	unrecorded		L	N	ID	R7	none	Dense view lacks point_index; shared points invisible
-ps2.S11	2026-11-10	pre-scoring-2	massspec	1	unrecorded		L	N	FRAME	R18	none	RT pairs/alignment don't record the library's clock
-ex12.P1-1	2026-12	plan:explore-v2§12	viz	1	unrecorded		H	N	ID	R7	none	Cluster ids positional, not identity across revisions
-ex12.P1-2	2026-12	plan:explore-v2§12	viz	1	unrecorded		H	N	STALE	R6	none	Filter-set dependency/snapshot semantics undefined
-ex12.P1-3	2026-12	plan:explore-v2§12	viz	1	unrecorded		H	N	KEY	R5	none	Cache keys omit dynamic inputs
-ex12.P1-4	2026-12	plan:explore-v2§12	viz	1	unrecorded		H	N	STALE	R6	none	Sample metadata lost or misattached on rebuild
-ex12.P1-5	2026-12	plan:explore-v2§12	viz	1	unrecorded		H	N	UNK	R3	none	Hit gate broke state filters; null semantics undefined
-ex12.P1-6	2026-12	plan:explore-v2§12	viz	1	unrecorded		H	N	SCI	R11	none	Restricting star layers changed their meaning
-ex12.P1-7	2026-12	plan:explore-v2§12	viz	1	unrecorded		H	N	CONC	R16	none	Sidecar consistency/ownership contract missing
-ex12.P2-1	2026-12	plan:explore-v2§12	viz	1	unrecorded		M	N	SCALE	R9	none	Dictionary columns vs missing PyArrow kernels
-ex12.P2-2	2026-12	plan:explore-v2§12	viz	1	unrecorded		M	N	SCALE	R9	none	Caches unbounded
-ex12.P2-3	2026-12	plan:explore-v2§12	viz	1	unrecorded		M	N	UNK	R3	none	Quantities lack missing-data and denominator rules
-ex12.P2-4	2026-12	plan:explore-v2§12	viz	1	unrecorded		M	N	COMPAT	none	none	atlas_samples public contract changed
-ex12.P2-5	2026-12	plan:explore-v2§12	viz	1	unrecorded		M	N	ID	R7	none	Catalogue conflated meanings; ids from user text
-ex12.P2-6	2026-12	plan:explore-v2§12	viz	1	unrecorded		M	N	ENV	R12	none	Unicode in HTTP header (Latin-1)
-ex12.P2-7	2026-12	plan:explore-v2§12	viz	1	unrecorded		M	N	PLAN	none	none	Set transport underspecified
-ex12.P2-8	2026-12	plan:explore-v2§12	viz	1	unrecorded		M	N	PLAN	none	none	Group-by vs paging
-ex12.P2-9	2026-12	plan:explore-v2§12	viz	1	unrecorded		M	N	LOGIC	none	none	Page caps contradicted paging
-ex12.P2-10	2026-12	plan:explore-v2§12	viz	1	unrecorded		M	N	FRAME	R18	none	Event wire not lossless (coordinates, orientation)
-ex12.P2-11	2026-12	plan:explore-v2§12	viz	1	unrecorded		M	N	VAL	R1	none	Optional atlas parts assumed present
-ex12.P2-12	2026-12	plan:explore-v2§12	viz	1	unrecorded		M	N	PLAN	none	none	Saved-view lifecycle underspecified
-ex12.P3-1	2026-12	plan:explore-v2§12	viz	1	unrecorded		L	N	VAL	R1	none	Filter lexical rules unspecified
-ex12.P3-2	2026-12	plan:explore-v2§12	viz	1	unrecorded		L	N	VAL	R1	none	No bounds on nesting
-ex12.P3-3	2026-12	plan:explore-v2§12	viz	1	unrecorded		L	N	SCI	R11	none	Directed layers' connectivity undefined
-ex12.P3-4	2026-12	plan:explore-v2§12	viz	1	unrecorded		L	N	LOGIC	none	none	Similarity order undefined
-ex12.P3-5	2026-12	plan:explore-v2§12	viz	1	unrecorded		L	N	CONC	R16	none	Bus: no state owner; stale responses
-ex12.P3-6	2026-12	plan:explore-v2§12	viz	1	unrecorded		L	N	DOC	R14	none	Atlas plan ordering statements inconsistent
-ex13.1	2026-12	explore-v2§13	viz	1	codex		H	N	CONC	R16	none	Heavy-slot deadlock
-ex13.2	2026-12	explore-v2§13	viz	1	codex		H	N	ID	R7	none	Snapshot with equal ids took another selection's provenance
-ex13.3	2026-12	explore-v2§13	viz	1	codex		M	N	DUAL	R4	none	Aggregate-ordered snapshot could not refresh (paths disagree on valid query)
-ex13.4	2026-12	explore-v2§13	viz	1	codex		M	N	DUAL	R4	none	Restored grouping scope names unrestored selection
-ex13.5	2026-12	explore-v2§13	viz	1	codex		M	N	DUAL	R4	none	Restored filter names missing grouping/column
-ex13.6	2026-12	explore-v2§13	viz	1	codex		M	N	DUAL	R4	none	Removed column kept group order -> 422
-ex13.7	2026-12	explore-v2§13	viz	1	codex		M	N	CONC	R16	none	Saved-view read vs overwrite sweeping sidecars
-ex13.8	2026-12	explore-v2§13	viz	1	codex		M	N	DUAL	R4	none	Client read layers wire as object; server sends list
-ex13.9	2026-12	explore-v2§13	viz	1	codex		L	N	ENV	R12	none	Non-ASCII FASTA name broke every faidx lookup
-ex14.1	2026-12	explore-v2§14	viz	2	codex		H	N	ID	R7	none	Metadata level id = position in TSV; meaning changes on reorder
-ex14.2	2026-12	explore-v2§14	viz	2	codex		H	N	SCALE	R9	none	Quantity matrix pinned past the memory budget
-ex14.3	2026-12	explore-v2§14	viz	2	codex		H	F	CONC	R16	none	Fix regression: deadlock fix let heavy work bypass slots
-ex14.4	2026-12	explore-v2§14	viz	2	codex		M	N	DUAL	R4	none	Canonical filter >2000 chars refused on refresh
-ex14.5	2026-12	explore-v2§14	viz	2	codex		M	N	DUAL	R4	none	Regrouping dropped a grouping the filter used
-ex14.6	2026-12	explore-v2§14	viz	2	codex		M	N	MIX	R8	none	Selection page named no revision; opened latest
-ex14.7	2026-12	explore-v2§14	viz	2	codex		M	N	KEY	R5	none	Cached page id omits its source
-ex14.8	2026-12	explore-v2§14	viz	2	codex		M	N	STALE	R6	none	Stale save after delete recreated view; generations reused
-ex14.9	2026-12	explore-v2§14	viz	2	codex		M	N	DUAL	R4	none	Client regex cleared a filter the server parser accepts
-ex14.10	2026-12	explore-v2§14	viz	2	codex		M	N	SCALE	R9	none	Page alignment outside the budget
-ci139.D65	2026-12-29	#139	massspec	final	ci	review-execution,codex	H	N	NUM	R10	none	float32 log10 differs in its last bit between CPU SIMD paths; intensity bins differ on GitHub runners
-ci140.D65b	2026-12-29	#140	massspec	final	ci		H	P	NUM	R10	none	D65 fixed in the scorer only; the fit pilot and a test prototype kept the CPU-dependent float32 log10
-cleanup.1	2026-12-30	plan:ladder-evidence	massspec	final	claude		M	N	DOC	R14	none	Committed plans cite ~46 probe and log files under /var/tmp that a scratch cleanup would delete
-cleanup.2	2026-12-30	plan:ladder-evidence	massspec	final	claude		M	N	OBS	R17	none	Five full Codex reviews (one with an empty saved output) existed only in scratch
-rr.1	2026-12-30	chore/review-rules	tooling	1	claude		M	N	TEST	R13	none	fails_before.py reported a test skipped on the parent as fails-before
-rr.2	2026-12-30	chore/review-rules	tooling	1	claude		M	N	TEST	R13	none	fails_before.py did not copy changed non-.py fixtures to the parent; FileNotFoundError read as fails-before
-rr.3	2026-12-30	chore/review-rules	tooling	1	claude		M	N	TEST	R13	none	fails_before.py missed untracked tests and helpers against the working tree; a real fail read as missing-api
-rr.4	2026-12-30	chore/review-rules	tooling	1	claude		L	N	TEST	R13	none	fails_before.py merged parent and current collection errors; one test miscounted (32 vs 31 fails-before)
-rr.5	2026-12-30	chore/review-rules	tooling	1	claude		M	N	DOC	R14	none	R1 called core.validate proposed; it exists and five modules use it
-rr.6	2026-12-30	chore/review-rules	tooling	1	claude		M	N	DOC	R14	none	88 % fix-origin share stated without its exclusion; over every later round in the ledger it is 77 %
-rr.7	2026-12-30	chore/review-rules	tooling	1	claude		M	N	PLAN	none	none	Fixes after the last round had no re-check; Tier 2 changes outside the domain table had no DUAL audit
-rr.8	2026-12-30	chore/review-rules	tooling	1	claude		L	N	DUAL	R4	none	Category lists in review.md and the agent files disagreed; ledger spec did not allow its own historical values
-rr.9	2026-12-30	chore/review-rules	tooling	1	claude		L	N	DOC	R14	none	The PR skipped its own M-step: D65, the scratch-evidence finding and the final Codex reviews were not in the ledger
-f13x.H1	2026-12	#138	massspec	final	codex	claude	H	P	STALE	R6	none	caller-owned Arrow buffer reused after verify; plan reads back verified with wrong sequence, share 2.03
-f13x.H2	2026-12	#138	core	final	codex	claude	H	P	STALE	R6	none	0-d ndarray mass_override kept by reference; mutation restamped as current chemistry, old mass read back
-f13x.H3	2026-12	#138	massspec	final	codex	claude	H	N	GUARD	R2	none	signed formula gives negative fragment m/z: compile verifies, 1 worker runs, 2 workers raise in reader
-f13x.M1	2026-12	#138	massspec	final	codex	claude	M	F	VAL	R1	none	D88 loss completeness counts per query; duplicated loss block replaces a missing one, verified=True
-f13x.M2	2026-12	#138	massspec	final	codex	claude	M	N	STALE	R6	none	XIC v4 bump unenforced: load_xic accepts v3 and stamps versionless trace v4 with m/z 3.02 Da off
-f13x.M3	2026-12	#138	massspec	final	codex	claude	M	N	SCI	R11	none	evidence gate assumes isotope support contiguous to reach; Br fragment M+1 (prob 0) counted possible
-f13x.M4	2026-12	#138	massspec	final	codex	claude	M	N	VAL	R1	none	global 13C label hides impossible C-3 removal from Gly; b1 modelled instead of composition_unknown
-f13x.M5	2026-12	#138	massspec	final	codex	claude	M	P	VAL	R1	none	query table cast before checks: assigned_scan 1.8 -> 1, source_query 2^32 -> 0, query renumbered
-f13x.L1	2026-12	#138	massspec	final	codex	claude	L	N	LOGIC	none	none	shadow spacing exactly the isotope spacing divides by zero; ownership mask 0 instead of 15
-f13x.L2	2026-12	#138	core	final	codex	claude	L	N	VAL	R1	none	negative heavy-atom counts checked per isotope, not summed per element; removes 2 O from O-1 delta
-f13x.L3	2026-12	#138	massspec	final	codex	claude	L	P	VAL	R1	none	isotope_defects casts ion position to int64 before shared validator; 1.5 and True accepted as 1
-prAx.H1	2026-12	#139	massspec	final	codex	claude	H	P	GUARD	R2	none	D44 check compares sweep MS1 tolerance only; per-channel 30 ppm override changes purity and E, same key
-prAx.H2	2026-12	#139	massspec	final	codex	claude	H	F	MIX	R8	none	one empty source without parameters column drops it from all sources; D42 mixed-parameter refusal skipped
-prAx.H3	2026-12	#139	massspec	final	codex	claude	H	P	STALE	R6	none	read-only parameter array strides reassignable; E changes under cached key, pickle gives another key
-prAx.M1	2026-12	#139	massspec	final	codex	claude	M	P	VAL	R1	none	compile-time acquired_ranges truncates ladder (18 -> 9 ions) and passes D21/D49 check; E changes
-prAx.M2	2026-12	#139	massspec	final	codex	claude	M	P	ID	R7	none	ladder_cells matches supplied CoIsolation by local query/row numbers; another sweep's purity accepted
-prAx.M3	2026-12	#139	massspec	final	codex	claude	M	N	VAL	R1	none	is_decoy NaN or 2 cast to True; duplicate score keys; fold 0.5 and feature version 1.5 accepted
-prAx.M4	2026-12	#139	massspec	final	codex	claude	M	N	ID	R7	none	sweep metadata stamp overwrites reducer's extra experimental paths in table() for evidence and ions
-prAx.M5	2026-12	#139	massspec	final	codex	claude	M	N	GUARD	R2	none	pilot replay skips feature-version check; uint64 fold wraps to -1; fractional shift_hits truncated
-prAx.L1	2026-12	#139	massspec	final	codex	claude	L	N	VAL	R1	none	public ion_llr accepts NaN intensity/percentile, cls -1 and mismatched mask lengths
-prAx.L2	2026-12	#139	massspec	final	codex	claude	L	P	GUARD	R2	none	from_dict and table reader float() before D43 check_number; window_ppm=True and string 20 accepted
-prAx.L3	2026-12	#139	massspec	final	codex	claude	L	N	NUM	R10	none	sigma 1e308 overflows Gaussian to 0; a match scores as a miss instead of the uniform limit
-prBx.H1	2026-12	#140	massspec	final	codex	claude	H	N	UNK	R3	none	min_train_pairs=0 lets a null-only mode fit; empty counts give intercept bracket 12, pi 0.98
-prBx.H2	2026-12	#140	massspec	final	codex	claude	H	N	STALE	R6	none	fit_offsets skips a requested run with no ion rows; previous offset and strong status survive
-prBx.H3	2026-12	#140	massspec	final	codex	claude	H	N	STALE	R6	none	rerun into same ion dir leaves surplus old parts; _sources reads them, stale decoy enters fit
-prBx.M1	2026-12	#140	massspec	final	codex	claude	M	P	GUARD	R2	none	fit_offsets discards versionless count; offsets from unversioned rows stamped feature version 5
-prBx.M2	2026-12	#140	massspec	final	codex	claude	M	F	VAL	R1	none	membership join drops null scan/query keys before F23 not-null check; 90 pairs silently lost
-prBx.M3	2026-12	#140	massspec	final	codex	claude	M	N	UNK	R3	none	null point_index with finite error/intensity read as empty cell; fit converges on misses
-prBx.M4	2026-12	#140	massspec	final	codex	claude	M	N	UNK	R3	none	min_kappa_cells=0 or prior_k=0 return bracket-end kappa 403 / intercept -12 as fitted
-prBx.M5	2026-12	#140	massspec	final	codex	claude	M	P	OBS	R17	none	per-class kappa at bracket end only recorded; strict mode raises for global solve only (F11)
-prBx.M6	2026-12	#140	massspec	final	codex	claude	M	P	ID	R7	none	direct reducers lose fitted params' experimental paths in sweep metadata; only score_ladder merges
-prBx.M7	2026-12	#140	massspec	final	codex	claude	M	N	GUARD	R2	none	exported fit_pilot_mode takes integer masks as indices; mu changes; n_iter=0 and overlap accepted
-prBx.L1	2026-12	#140	massspec	final	codex	claude	L	N	OBS	R17	none	pi pin mask overwritten by centred coarse intercepts; pinned supply-bin solves uncounted, no trace
-prBx.L2	2026-12	#140	massspec	final	codex	claude	L	N	KEY	R5	none	sigma recorded as parameter and solve rows with same sort identity; trace digest depends on row order
-prBx.L3	2026-12	#140	massspec	final	codex	claude	L	N	LOGIC	none	none	pilot trace records pre-M-step objective beside post-update parameters
-prBx.L4	2026-12	#140	massspec	final	codex	claude	L	N	VAL	R1	none	ladder_p0 accepts negative counts and n_tight > n_in_range when aggregate is plausible
-prCx.H1	2026-12	#141	massspec	final	codex	claude	H	P	ID	R7	none	library check covers family table only; target peptide_id or is_decoy altered, competition still runs
-prCx.H2	2026-12	#141	massspec	final	codex	claude	H	N	MIX	R8	none	pass-1 merge checks parameters/fold/version only; mixed run offsets fabricate margin, pass/role mixed
-prCx.H3	2026-12	#141	massspec	final	codex	claude	H	N	ID	R7	none	localize trusts pass-2 query numbers from another plan; wrong competitor target, negative margin
-prCx.H4	2026-12	#141	massspec	final	codex	claude	H	N	MIX	R8	none	direct reducer prunes before decoy-set check; mixed sets accepted or refused by partition size
-prCx.M1	2026-12	#141	massspec	final	codex	claude	M	P	STALE	R6	none	dataset provenance taken from first fragment; stale family partition accepted in one file order
-prCx.M2	2026-12	#141	massspec	final	codex	claude	M	P	GUARD	R2	none	exported FamilyIndex.of skips stale checks; reducers never compare scored population with index
-prCx.M3	2026-12	#141	massspec	final	codex	claude	M	N	VAL	R1	none	merge checks only upper bounds on retained partials; dropped rows lose ranks and best decoy
-prCx.M4	2026-12	#141	massspec	final	codex	claude	M	N	SCALE	R9	none	leader-ion merge opens every run at once (EMFILE at 65); 256-row floor breaks 2^18 row bound
-prCx.L1	2026-12	#141	massspec	final	codex	claude	L	N	VAL	R1	none	negative decoy-set ids on decoys dropped with the -1 target sentinel; best_decoy_set=-1 reported
-prCx.L2	2026-12	#141	massspec	final	codex	claude	L	N	TEST	R13	none	revision test accepts >=7 and refuses 6; crowded fixture claims all targets eligible, 111/120 are
-s2x.H1	2026-12	#137	massspec	final	codex	claude	H	N	DUAL	R4	none	UNIMOD:766 loss adds acetyl twice in family edits; peptides 42 Da apart share identity family
-s2x.H2	2026-12	#137	massspec	final	codex	claude	H	N	DUAL	R4	none	decoy collision key keeps ineffective 34S label; decoy is exact molecule FEDQAK of a target
-s2x.H3	2026-12	#137	massspec	final	codex	claude	H	N	DUAL	R4	none	ineffective labels dedup late; duplicate molecules and FASTA-order-dependent deletion owner
-s2x.H4	2026-12	#137	massspec	final	codex	claude	H	N	DUAL	R4	none	labelled UNIMOD:822 discards whole normalized molecule; independent Met-loss twin row kept
-s2x.H5	2026-12	#137	massspec	final	codex	claude	H	N	NUM	R10	none	decoy collision resolved in target input order; FASTA order picks surviving decoy and protein
-s2x.M1	2026-12	#137	massspec	final	codex	claude	M	N	DUAL	R4	none	D123 groups I/L twins by written sequence, not surviving molecule; twin targets get non-twin decoys
-s2x.M2	2026-12	#137	massspec	final	codex	claude	M	N	STALE	R6	none	save_library of a subset over a finished space keeps _SUCCESS; --resume accepts 1 of 18 precursors
-s2x.M3	2026-12	#137	massspec	final	codex	claude	M	N	GUARD	R2	none	QueryPlan.read/from_tables skip target provenance and order check; stale or reordered targets attach
-s2x.M4	2026-12	#137	massspec	final	codex	claude	M	N	GUARD	R2	none	quant targets, family_strings, LibraryFragments, build_requests, attach_predictions skip stale check
-s2x.M5	2026-12	#137	massspec	final	codex	claude	M	N	SCI	R11	none	reverse-protein decoys drop declared mature termini; decoy population smaller than target's
-r15e.H18	2026-12	#136	massspec	final	codex	claude	H	F	CONC	R16	none	first digest taken after RT/curve/manifest reads; directory switch gives replacement times as verified
-r15e.H19	2026-12	#136	massspec	final	codex	claude	H	N	CONC	R16	none	precursor-major build keyed only at end; peaks replaced mid-build certified, 21/22 vs 22/22
-r15e.H20	2026-12	#136	massspec	final	codex	claude	H	F	STALE	R6	none	totals computation fixed without key revision; old wrong totals and NaN-knot stage reused on HEAD
-r15e.H21	2026-12	#136	massspec	final	codex	claude	H	F	DESTROY	R15	none	cleanup by path after failed verification deletes a replacement directory moved into its name
-r15e.H22	2026-12	#136	massspec	final	codex	claude	H	F	ENV	R12	none	lexical abspath collapses link/..; reads and writes cache into a sibling bundle of another run
-r15e.M25	2026-12	#136	massspec	final	codex	claude	M	F	ENV	R12	none	single files read with hive partition inference; level=1 ancestor crashes, adds column, breaks workers
-r15e.M26	2026-12	#136	massspec	final	codex	claude	M	F	SCALE	R9	none	forced i+1 includes a whole oversized interval; 2.1M-element gather against 1M cap
-r15e.M27	2026-12	#136	massspec	final	codex	claude	M	P	VAL	R1	none	np.float32/np.int64 shadow settings pass checks, fail JSON after outputs written; dirs left behind
+id	date	change	module	run	round	reviewer	missed_by	sev	origin	cat	rule	checked	disposition	mstep	desc
+r15.H1	2026-12	#136	massspec		2	codex		H	P	KEY	R5	none	unrecorded	unrecorded	run_identity hashes scan metadata + file sizes, not peak contents; another run's totals join
+r15.H2	2026-12	#136	massspec		2	codex		H	P	KEY	R5	none	unrecorded	unrecorded	window-total cache key from axis settings, not curve contents; same-name curve replacement reuses stale totals
+r15.H3	2026-12	#136	massspec		2	codex		H	P	DUAL	R4	none	unrecorded	unrecorded	purity numerator and denominator use different acquisition masks (internal gaps)
+r15.H4	2026-12	#136	massspec		2	codex		H	P	DUAL	R4	none	unrecorded	unrecorded	purity numerator includes whatever reporting channels were requested (M+8 changes 0.25->1.0)
+r15.H5	2026-12	#136	massspec		2	codex		H	P	SCALE	R9	none	unrecorded	unrecorded	eligible-shadow matching materialises channel x scan Cartesian product (quadratic)
+r15.H6	2026-12	#136	massspec		2	codex		H	N	UNK	R3	none	unrecorded	unrecorded	null MS1 override becomes NaN; precursor-major min/max skips whole unit's MS1 (layout-dependent purity)
+r15.M1	2026-12	#136	massspec		2	codex		M	N	DUAL	R4	none	unrecorded	unrecorded	supplied precursor m/z vs sequence-derived channel mass; coverage certified on the wrong centre, confident zero
+r15.M2	2026-12	#136	massspec		2	codex		M	N	UNK	R3	none	unrecorded	unrecorded	unusable bracket silently gives one-sided purity with partial=False
+r15.M3	2026-12	#136	massspec		2	codex		M	N	VAL	R1	none	unrecorded	unrecorded	NaN*0 poisons numerator; negative intensity gives negative purity
+r15.M4	2026-12	#136	massspec		2	codex		M	N	SCALE	R9	none	unrecorded	unrecorded	co_isolation expands whole-plan isotope channels per reduce bucket
+r15.M5	2026-12	#136	massspec		2	codex		M	N	SCALE	R9	none	unrecorded	unrecorded	one wide-tolerance channel makes point-driven matching quadratic; auto-crossover picks it
+r15.M6	2026-12	#136	massspec		2	codex		M	N	VAL	R1	none	unrecorded	unrecorded	shadow cap unbounded; int16 Parquet cast overflows on disk path only
+r15.M7	2026-12	#136	massspec		2	codex		M	N	VAL	R1	none	unrecorded	unrecorded	one null tolerance drops every override of that channel kind on from_tables
+r15.M8	2026-12	#136	massspec		2	codex		M	N	VAL	R1	none	unrecorded	unrecorded	NaN m/z: channel- and point-driven kernels disagree
+r15.M9	2026-12	#136	massspec		2	codex		M	N	GUARD	R2	none	unrecorded	unrecorded	gate/tolerance compatibility checked inside block processing; precursor-major never reaches it
+r15.M10	2026-12	#136	massspec		2	codex		M	N	GUARD	R2	none	unrecorded	unrecorded	with_ms1_brackets reads temporal metadata without require_scans
+r15.M11	2026-12	#136	massspec		2	codex		M	N	TEST	R13	none	unrecorded	unrecorded	eligible-shadow budget test vacuous (ledger point counts never populated); mutation passes
+r15.M12	2026-12	#136	massspec		2	codex		M	N	SCI	R11	none	unrecorded	unrecorded	shadow chance model ignores unobservable positions near scan edges (fixed 40-trial denominator)
+r15.L1	2026-12	#136	massspec		2	codex		L	N	KEY	R5	none	unrecorded	unrecorded	rules metadata records overrides only, not the effective default
+r15.L2	2026-12	#136	massspec		2	codex		L	N	TEST	R13	none	unrecorded	unrecorded	layout fixture yields one shard/one unit; workers never exercised
+r15.L3	2026-12	#136	massspec		2	codex		L	N	TEST	R13	none	unrecorded	unrecorded	dense shadow comparison checks counts, never intensities
+r15.L4	2026-12	#136	massspec		2	codex		L	N	TEST	R13	none	unrecorded	unrecorded	ragged test recomputes ppm itself instead of reading production property
+r15.L5	2026-12	#136	massspec		2	codex		L	N	TEST	R13	none	unrecorded	unrecorded	brute-force window oracle ignores internal scan gaps
+r15c.H7	2026-12	#136	massspec		3	codex		H	F	DUAL	R4	none	unrecorded	unrecorded	envelope=None: memory uses M0 only, deserialisation rebuilds full envelope (new layout split)
+r15c.H8	2026-12	#136	massspec		3	codex		H	F	UNK	R3	none	unrecorded	unrecorded	derive_precursor_mz=False: empty envelope gives confident purity 0, complete=True
+r15c.H9	2026-12	#136	massspec		3	codex		H	F	DUAL	R4	none	unrecorded	unrecorded	corrected m/z axis: points corrected, range bounds/centres not (MS1 too)
+r15c.H10	2026-12	#136	massspec		3	codex		H	F	DUAL	R4	none	unrecorded	unrecorded	shadow hits can exceed exposure (new denominator excludes positions numerator keeps)
+r15c.H11	2026-12	#136	massspec		3	codex		H	F	NUM	R10	none	unrecorded	unrecorded	four fixed-point inversion steps lose inclusive boundary point by 1.9e-12 Th
+r15c.H12	2026-12	#136	massspec		3	codex		H	F	STALE	R6	none	unrecorded	unrecorded	size/mtime identity cache accepts rewritten peak files
+r15c.H13	2026-12	#136	massspec		3	codex		H	F	STALE	R6	none	unrecorded	unrecorded	workers reload curve by name after digest resolution; mid-sweep replacement
+r15c.H14	2026-12	#136	massspec		3	codex		H	P	SCALE	R9	none	unrecorded	unrecorded	assigned-scan shadow expansion builds all RT-compatible pairs first (quadratic)
+r15c.M9	2026-12	#136	massspec		3	codex		M	P	VAL	R1	none	unrecorded	unrecorded	ordinary NaN RT bounds change another query's purity in precursor-major
+r15c.M10	2026-12	#136	massspec		3	codex		M	F	SCALE	R9	none	unrecorded	unrecorded	shadow map chunk 77 MB with gaps; reduce-side exposure 258 MB
+r15c.M11	2026-12	#136	massspec		3	codex		M	P	SCALE	R9	none	unrecorded	unrecorded	whole-plan transmission/assigned arrays; workers re-deserialise totals per task
+r15c.M12	2026-12	#136	massspec		3	codex		M	P	VAL	R1	none	unrecorded	unrecorded	NaN m/z with higher intensity displaces percentile and flips gate
+r15c.M13	2026-12	#136	massspec		3	codex		M	P	VAL	R1	none	unrecorded	unrecorded	complete=True with incompatible masses; duplicate isotope ordinal admitted
+r15c.M14	2026-12	#136	massspec		3	codex		M	F	SCALE	R9	none	unrecorded	unrecorded	read-only bundle rehashes every peak file once per shard
+r15c.M15	2026-12	#136	massspec		3	codex		M	F	LOGIC	none	none	unrecorded	unrecorded	nested acquired ranges invent gaps (total 25 not 100)
+r15c.M16	2026-12	#136	massspec		3	codex		M	P	SCALE	R9	none	unrecorded	unrecorded	explicit point-driven matching keeps quadratic tolerance expansion
+r15c.L17	2026-12	#136	massspec		3	codex		L	P	VAL	R1	none	unrecorded	unrecorded	NaN cap -> INT64_MIN in memory, 0 on disk
+r15c.L18	2026-12	#136	massspec		3	codex		L	F	LOGIC	none	none	unrecorded	unrecorded	with_ms1_brackets can narrow an already-widened interval
+r15c.L19	2026-12	#136	massspec		3	codex		L	N	TEST	R13	none	unrecorded	unrecorded	dense count/exposure tests accept -1 where NaN required
+r15c.L20	2026-12	#136	massspec		3	codex		L	N	DOC	R14	none	unrecorded	unrecorded	decision log overstates regression coverage; promised benchmark absent
+r15d.H15	2026-12	#136	massspec		4	codex		H	P	STALE	R6	none	unrecorded	unrecorded	writable mmap rewrite keeps every stat field; identity reuse gives stale totals
+r15d.H16	2026-12	#136	massspec		4	codex		H	F	STALE	R6	none	unrecorded	unrecorded	rewrite between hash and assembly persists wrong totals under correct stage key
+r15d.H17	2026-12	#136	massspec		4	codex		H	F	SCALE	R9	none	unrecorded	unrecorded	gathering every shadow hit materialises N^2 indices (regression vs 27f82fb)
+r15d.M17	2026-12	#136	massspec		4	codex		M	F	ENV	R12	none	unrecorded	unrecorded	relative stored-totals path: inline OK, workers FileNotFoundError/BrokenProcessPool
+r15d.M18	2026-12	#136	massspec		4	codex		M	F	LOGIC	none	none	unrecorded	unrecorded	one-sided MS1 widening misses the only bracket (regression)
+r15d.M19	2026-12	#136	massspec		4	codex		M	P	VAL	R1	none	unrecorded	unrecorded	NaN ordinary bounds + mixed-null MS1 overrides raise instead of inheriting
+r15d.M20	2026-12	#136	massspec		4	codex		M	P	DUAL	R4	none	unrecorded	unrecorded	point-count mode: exposed_hits 3 > exposed 1
+r15d.M21	2026-12	#136	massspec		4	codex		M	F	GUARD	R2	none	unrecorded	unrecorded	forced point kernel drops max_elements at its channel fallback (640k vs 4k cells)
+r15d.M22	2026-12	#136	massspec		4	codex		M	F	SCALE	R9	none	unrecorded	unrecorded	exposure np.diff over whole ledger per chunk when any gap
+r15d.M23	2026-12	#136	massspec		4	codex		M	F	VAL	R1	none	unrecorded	unrecorded	single-knot NaN curve converts 100 units to zero, complete=True
+r15d.M24	2026-12	#136	massspec		4	codex		M	F	SCALE	R9	none	unrecorded	unrecorded	cold precursor-major hashes inputs twice via two digest aliases
+r15d.L21	2026-12	#136	massspec		4	codex		L	F	NUM	R10	none	unrecorded	unrecorded	Ledger.on_axis keeps caller's float32/int dtype; corrected bound excludes point
+r15d.L22	2026-12	#136	massspec		4	codex		L	F	TEST	R13	none	unrecorded	unrecorded	benchmark can time a cache hit; reports positive-row exposure as denominator
+r15d.L23	2026-12	#136	massspec		4	codex		L	N	VAL	R1	none	unrecorded	unrecorded	fractional shadow shifts silently truncated (4.9 -> 4)
+f13.H1	2026-12	#138	massspec		1	codex		H	N	UNK	R3	none	unrecorded	unrecorded	all-unmodelled batch has zero-width envelope -> 0 instead of NaN (precursor-major differs)
+f13.H2	2026-12	#138	massspec		1	codex		H	N	SCI	R11	none	unrecorded	unrecorded	gate counts fragment isotope channels the transmitted precursor cannot produce
+f13.H3	2026-12	#138	massspec		1	codex		H	N	SCI	R11	none	unrecorded	unrecorded	Se/Fe: isotope distribution zero is lightest isotope, ladder uses monoisotopic mass (6-bin shift)
+f13.M1	2026-12	#138	massspec		1	codex		M	N	SCI	R11	none	unrecorded	unrecorded	nominal C13 spacing misses S34-dominated M+2 by 30 ppm
+f13.M2	2026-12	#138	massspec		1	codex		M	N	GUARD	R2	none	unrecorded	unrecorded	fragment_envelope lacks dense()'s _check_sized_for_cells guard
+f13.M3	2026-12	#138	massspec		1	codex		M	N	SCALE	R9	none	unrecorded	unrecorded	composition + FFT repeated per isotope x charge x query (283 s at 526k queries)
+f13.M4	2026-12	#138	massspec		1	codex		M	N	LOGIC	none	none	unrecorded	unrecorded	K taken from modelled rows only; unsupported widths dropped (shape error)
+f13.M5	2026-12	#138	massspec		1	codex		M	N	DUAL	R4	none	unrecorded	unrecorded	bare-mass fixed mods judged before placement; precursor ignores applied mass-only mod
+f13.M6	2026-12	#138	massspec		1	codex		M	N	VAL	R1	none	unrecorded	unrecorded	impossible heavy substitution clamped; fragment borrows atoms from complement
+f13.M7	2026-12	#138	massspec		1	codex		M	N	SCI	R11	none	unrecorded	unrecorded	M+4 shadow looks back at own M0 (self-contamination of background)
+f13.M8	2026-12	#138	massspec		1	codex		M	N	VAL	R1	none	unrecorded	unrecorded	plan settings vs channel isotope ids never checked; old reader nulls isotope ids
+f13.L1	2026-12	#138	massspec		1	codex		L	N	VAL	R1	none	unrecorded	unrecorded	with_fragment_isotopes(129) overflows int8; from_dict coerces 2.5 and True
+f13.L2	2026-12	#138	massspec		1	codex		L	N	ID	R7	none	unrecorded	unrecorded	from_tables checks target row count only; foreign sequence gives conditional share 1.33
+f13.L3	2026-12	#138	massspec		1	codex		L	N	GUARD	R2	none	unrecorded	unrecorded	queries= subset not validated (dense validates); escapes batch, negative index
+f13.X1	2026-12	#138	massspec		1	codex		L	N	LOGIC	none	none	unrecorded	unrecorded	signed formula H-2 parsed as +1 H (inherited)
+f13r.H4	2026-12	#138	massspec		2	codex		H	F	STALE	R6	none	unrecorded	unrecorded	saved plans: old precursor chemistry + new fragment chemistry, no revision marker
+f13r.H5	2026-12	#138	massspec		2	codex		H	F	NUM	R10	none	unrecorded	unrecorded	isotope_mass_defects batched matmul: compile chunk size changes masses and matches
+f13r.M1	2026-12	#138	massspec		2	codex		M	F	NUM	R10	none	unrecorded	unrecorded	high isotope bins run backwards / -2.9e26 Th (unstable moments)
+f13r.M2	2026-12	#138	massspec		2	codex		M	P	SCI	R11	none	unrecorded	unrecorded	gate still passes structurally impossible M+20 evidence
+f13r.M3	2026-12	#138	massspec		2	codex		M	P	VAL	R1	none	unrecorded	unrecorded	internal 18O/2H labels borrow the unit's terminal water
+f13r.M4	2026-12	#138	massspec		2	codex		M	P	ID	R7	none	unrecorded	unrecorded	charge mismatch, swapped channel rows, int64->int8 narrowing, foreign envelope accepted
+f13r.M5	2026-12	#138	massspec		2	codex		M	P	UNK	R3	none	unrecorded	unrecorded	Se refusal not propagated: unknown coverage reports purity 0.5, partial=False
+f13r.M6	2026-12	#138	massspec		2	codex		M	P	GUARD	R2	none	unrecorded	unrecorded	exported fragment_envelope_rows bypasses the guard the method gained
+f13r.M7	2026-12	#138	massspec		2	codex		M	F	SCALE	R9	none	unrecorded	unrecorded	new checks diff whole-plan offsets per group / per KL reduce
+f13r.M8	2026-12	#138	massspec		2	codex		M	F	SCALE	R9	none	unrecorded	unrecorded	compile peak RSS 784 -> 1283 MiB (118-column gathers)
+f13r.M9	2026-12	#138	massspec		2	codex		M	P	SCI	R11	none	unrecorded	unrecorded	M7 self-shadow still open
+f13r.L1	2026-12	#138	massspec		2	codex		L	P	VAL	R1	none	unrecorded	unrecorded	parenthesised formula groups bypass strict validation
+f13r.L2	2026-12	#138	massspec		2	codex		L	F	DUAL	R4	none	unrecorded	unrecorded	sweep reports no_envelope where pure API reports isotope_reference
+f13r.T1	2026-12	#138	massspec		2	codex		L	F	TEST	R13	none	unrecorded	unrecorded	'every new test fails on base' false (2 pass both)
+f13r.T2	2026-12	#138	massspec		2	codex		L	F	TEST	R13	none	unrecorded	unrecorded	moment oracle checks six bins, excludes shares < 1e-12
+s2.H1	2026-12	#137	massspec		1	codex		H	N	ID	R7	none	unrecorded	unrecorded	I/L-normalised parent but literal deleted residue in identity key; indistinguishable products compete
+s2.H2	2026-12	#137	massspec		1	codex		H	N	MIX	R8	none	unrecorded	unrecorded	reverse-protein collision keeps target attached to DECOY_A edge
+s2.H3	2026-12	#137	massspec		1	codex		H	N	ID	R7	none	unrecorded	unrecorded	deletion decoys have no protein edge; protein subset drops them
+s2.M1	2026-12	#137	massspec		1	codex		M	N	SCI	R11	none	unrecorded	unrecorded	smallest-parent rule makes margins arbitrary for multi-parent products
+s2.M2	2026-12	#137	massspec		1	codex		M	N	ID	R7	none	unrecorded	unrecorded	subsetting leaves decoys holding removed parents' explanations
+s2.M3	2026-12	#137	massspec		1	codex		M	N	SCI	R11	none	unrecorded	unrecorded	exclusion by sequence before labels/mods drops chemically distinct hypotheses
+s2.M4	2026-12	#137	massspec		1	codex		M	N	SCI	R11	none	unrecorded	unrecorded	label with no affected atoms after deletion creates false competitor
+s2.M5	2026-12	#137	massspec		1	codex		M	N	VAL	R1	none	unrecorded	unrecorded	partial-span XOR check misses single coordinates; null position TypeError
+s2.M6	2026-12	#137	massspec		1	codex		M	N	STALE	R6	none	unrecorded	unrecorded	missing sidecar silently reads as ordinary library; old reader accepts decoy-only subset
+s2.M7	2026-12	#137	massspec		1	codex		M	N	VAL	R1	none	unrecorded	unrecorded	min parent length 2 yields 1-residue product; MS2 compile aborts batch
+s2.M8	2026-12	#137	massspec		1	codex		M	N	SCALE	R9	none	unrecorded	unrecorded	budget checked after 3.1 GB of deletion rows built
+s2.L1	2026-12	#137	massspec		1	codex		L	N	KEY	R5	none	unrecorded	unrecorded	resume key lacks resolved label->protein bindings (filename-bound labels)
+s2.L2	2026-12	#137	massspec		1	codex		L	N	DUAL	R4	none	unrecorded	unrecorded	assign_ids accepts global fixed mods/lowercase that peptide_families rejects
+s2.L3	2026-12	#137	massspec		1	codex		L	N	ID	R7	none	unrecorded	unrecorded	attach_predictions overwrites source search-space metadata
+s2.L4	2026-12	#137	massspec		1	codex		L	N	VAL	R1	none	unrecorded	unrecorded	Deletions('6'), 2.8, int16 run length, decoy set 32768, NaN min_mz
+s2.L5	2026-12	#137	massspec		1	codex		L	N	TEST	R13	none	unrecorded	unrecorded	oracle calls deletions_of; divide-by-two count; 2-Met fixture; subset test 'some' decoy
+s2r.H4	2026-12	#137	massspec		2	codex		H	F	STALE	R6	none	unrecorded	unrecorded	fixes changed output but search-space layout key unchanged; resume restores old defects; v1->v2 cast
+s2r.H5	2026-12	#137	massspec		2	codex		H	P	DUAL	R4	none	unrecorded	unrecorded	label effectiveness from residues, not core labelled_compositions (Cys->Dha removes S)
+s2r.H6	2026-12	#137	massspec		2	codex		H	F	SCI	R11	none	unrecorded	unrecorded	transitive family closure joins unrelated permutations; margins population-dependent
+s2r.M9	2026-12	#137	massspec		2	codex		M	P	ID	R7	none	unrecorded	unrecorded	prediction injects missing source-owned keys (content-id scheme, search-space record)
+s2r.M10	2026-12	#137	massspec		2	codex		M	P	VAL	R1	none	unrecorded	unrecorded	contradictory provenance accepted (set move, fake parent, direct+deletion)
+s2r.M11	2026-12	#137	massspec		2	codex		M	P	SCALE	R9	none	unrecorded	unrecorded	per-group budget still builds 8,000 strings of one parent; occurrence rows unbudgeted
+s2r.M12	2026-12	#137	massspec		2	codex		M	F	ID	R7	none	unrecorded	unrecorded	.dlib sequence-level mapping adds false protein links (exposed by M3 fix)
+s2r.M13	2026-12	#137	massspec		2	codex		M	P	VAL	R1	none	unrecorded	unrecorded	DecoySet index 0.5 merges into set 0; charge 2.9; NaN budgets
+s2r.L6	2026-12	#137	massspec		2	codex		L	P	DUAL	R4	none	unrecorded	unrecorded	families reject INFO / X that assign_ids accepts
+s2r.L7	2026-12	#137	massspec		2	codex		L	N	ID	R7	none	unrecorded	unrecorded	disjoint ambiguous phospho ranges collapse to one localisation
+s2r.L8	2026-12	#137	massspec		2	codex		L	N	ID	R7	none	unrecorded	unrecorded	repeated inherited spans collapse on decoys
+s2r.L9	2026-12	#137	massspec		2	codex		L	F	SCALE	R9	none	unrecorded	unrecorded	observable_key computed 26k times with deletions disabled
+s2r.L10	2026-12	#137	massspec		2	codex		L	P	DOC	R14	none	unrecorded	unrecorded	guide promises unconditional off-mode byte equality; CLI help stale; generic exception asserts
+s2s.H7	2026-12	#137	massspec		3	codex		H	P	STALE	R6	none	unrecorded	unrecorded	legacy filename-bound label key still resumes on HEAD
+s2s.H8	2026-12	#137	massspec		3	codex		H	F	KEY	R5	none	unrecorded	unrecorded	family fingerprint omits vocabulary; certifies contradictory mappings
+s2s.M14	2026-12	#137	massspec		3	codex		M	F	MIX	R8	none	unrecorded	unrecorded	Arrow joins drop fingerprint; concat keeps first stamp over mixed slices
+s2s.M15	2026-12	#137	massspec		3	codex		M	P	VAL	R1	none	unrecorded	unrecorded	nullable protein/decoy_of/decoy_set bypass generated-space checks
+s2s.M16	2026-12	#137	massspec		3	codex		M	F	UNK	R3	none	unrecorded	unrecorded	bare mass delta contributes zero vector; label dropped despite unknown-composition policy
+s2s.M17	2026-12	#137	massspec		3	codex		M	P	DUAL	R4	none	unrecorded	unrecorded	INFO tag treated as fixed-mod override; drops 57 Da
+s2s.M18	2026-12	#137	massspec		3	codex		M	F	LOGIC	none	none	unrecorded	unrecorded	export warning misses unmapped forms; triples working memory
+s2s.M19	2026-12	#137	massspec		3	codex		M	P	VAL	R1	none	unrecorded	unrecorded	charge 128 builds then fails int8 downstream; ModRule limit 1.5/True
+s2s.L11	2026-12	#137	massspec		3	codex		L	F	TEST	R13	none	unrecorded	unrecorded	stream tests count yields; eager iter(list(...)) mutation passes
+s2s.L12	2026-12	#137	massspec		3	codex		L	P	DOC	R14	none	unrecorded	unrecorded	schema comment contradicts itself; test header claims all fail before
+s2s.L13	2026-12	#137	massspec		3	codex		L	N	DUAL	R4	none	unrecorded	unrecorded	ambiguity groups not validated with core's rules; confident edit counts
+a3.H1	2026-12	#139	massspec		1	codex		H	N	GUARD	R2	none	unrecorded	unrecorded	analyzer refusal only in offset-lookup branch; supplied offset bypasses it
+a3.H2	2026-12	#139	massspec		1	codex		H	N	DUAL	R4	none	unrecorded	unrecorded	home-made ProForma parser splits at '/', INFO annotation changes ion classes and E
+a3.H3	2026-12	#139	massspec		1	codex		H	N	DUAL	R4	none	unrecorded	unrecorded	default 6 MS1 channels below required isolation envelope; purity falls back
+a3.H4	2026-12	#139	massspec		1	codex		H	N	KEY	R5	none	unrecorded	unrecorded	stage key omits target population, acquisition, effective run offset, callable output, per_ion
+a3.H5	2026-12	#139	massspec		1	codex		H	N	ID	R7	none	unrecorded	unrecorded	precursor export groups by local query number: decoy lost, duplicate primary key
+a3.H6	2026-12	#139	massspec		1	codex		H	N	GUARD	R2	none	unrecorded	unrecorded	direct reducers skip D7 validation; null is_decoy exported as target
+a3.H7	2026-12	#139	massspec		1	codex		H	N	VAL	R1	none	unrecorded	unrecorded	raw tolerance R < W+|mu|, NaN, per-channel override silently censor matches
+a3.H8	2026-12	#139	massspec		1	codex		H	N	VAL	R1	none	unrecorded	unrecorded	sigma=0, f_null=0, kappa<0, f_real not normalised accepted; mu override misnormalised
+a3.M1	2026-12	#139	massspec		1	codex		M	N	UNK	R3	none	unrecorded	unrecorded	skipped reference fold raises; null mode silently scores zero
+a3.M2	2026-12	#139	massspec		1	codex		M	N	ENV	R12	none	unrecorded	unrecorded	lambda offset fails to pickle with 2 workers; reversed grid; duplicate tie vs pilot
+a3.M3	2026-12	#139	massspec		1	codex		M	N	VAL	R1	none	unrecorded	unrecorded	duplicate parameter rows order-dependent; bin edges ignored; int mu changes key
+a3.M4	2026-12	#139	massspec		1	codex		M	N	MIX	R8	none	unrecorded	unrecorded	combined acquisitions labelled with first schema's parameter key
+a3.M5	2026-12	#139	massspec		1	codex		M	N	ID	R7	none	unrecorded	unrecorded	ion rows omit population, pass, role, precursor identity
+a3.M6	2026-12	#139	massspec		1	codex		M	N	VAL	R1	none	unrecorded	unrecorded	shadow spacing 1e-6, H2O loss classes, 2000 Th floor accepted
+a3.M7	2026-12	#139	massspec		1	codex		M	N	UNK	R3	none	unrecorded	unrecorded	zero purity -> g=0; missing TIC labelled incomplete; crossed configs
+a3.M8	2026-12	#139	massspec		1	codex		M	N	VAL	R1	none	unrecorded	unrecorded	NaN-intensity point wins selection; zero intensity counts as tight
+a3.M9	2026-12	#139	massspec		1	codex		M	N	SCALE	R9	none	unrecorded	unrecorded	one-query chunks rescan full-plan structures
+a3.M10	2026-12	#139	massspec		1	codex		M	N	SCALE	R9	none	unrecorded	unrecorded	precursor roll-up needs whole evidence table
+a3.M11	2026-12	#139	massspec		1	codex		M	N	VAL	R1	none	unrecorded	unrecorded	max_queries=-1 returns zero rows
+a3.M12	2026-12	#139	massspec		1	codex		M	N	TEST	R13	none	unrecorded	unrecorded	oracle imports production edges; broken scan binning passes 5 tests
+a3.M13	2026-12	#139	massspec		1	codex		M	N	TEST	R13	none	unrecorded	unrecorded	layout reference reset per worker count; no spill/units/fit reducer
+a3.L1	2026-12	#139	massspec		1	codex		L	N	KEY	R5	none	unrecorded	unrecorded	effective offset not recorded; mu_run with source none changes E silently
+a3.L2	2026-12	#139	massspec		1	codex		L	N	DOC	R14	none	unrecorded	unrecorded	shared-flag statistic undefined
+a3.L3	2026-12	#139	massspec		1	codex		L	N	TEST	R13	none	unrecorded	unrecorded	frozen fixture omits boundary and fallback cases
+a3.L4	2026-12	#139	massspec		1	codex		L	N	DOC	R14	none	unrecorded	unrecorded	benchmark script absent; arithmetic description incomplete; summed alternative advertised
+a3r.1	2026-12	#139	massspec		2	codex		H	P	ID	R7	none	unrecorded	unrecorded	ion projection drops sequence/charge; two peptides give equal fit rows; acquisition 0 not 72
+a3r.2	2026-12	#139	massspec		2	codex		H	P	VAL	R1	none	unrecorded	unrecorded	parameter reader validates surviving groups only; lost mode loads; float index truncated
+a3r.3	2026-12	#139	massspec		2	codex		H	F	MIX	R8	none	unrecorded	unrecorded	D17 candidate-first lookup uses pooled fit (includes held-out fold) for held-out score
+a3r.4	2026-12	#139	massspec		2	codex		H	N	SCI	R11	none	unrecorded	unrecorded	ion tables drop shadow exposure; chance rate cannot see acquired denominator
+a3r.5	2026-12	#139	massspec		2	codex		M	F	DUAL	R4	none	unrecorded	unrecorded	D22 filters signal candidates but background counts unusable points
+a3r.6	2026-12	#139	massspec		2	codex		M	N	STALE	R6	none	unrecorded	unrecorded	frozen dataclass holds writable arrays; mutation after scoring keeps old key
+a3r.7	2026-12	#139	massspec		2	codex		M	P	GUARD	R2	none	unrecorded	unrecorded	exported ladder_cells bypasses reducers' validator
+a3r.8	2026-12	#139	massspec		2	codex		M	P	VAL	R1	none	unrecorded	unrecorded	tight_ppm NaN, MS1 tolerance NaN/-1, RT NaN pass
+a3r.9	2026-12	#139	massspec		2	codex		M	F	NUM	R10	none	unrecorded	unrecorded	double-precision R bound vs float32 residual rounding at equality
+a3r.10	2026-12	#139	massspec		2	codex		M	P	DUAL	R4	none	unrecorded	unrecorded	documented fit preset narrow; only wrapper widens -> fit and score g disagree
+a3r.11	2026-12	#139	massspec		2	codex		M	F	SCALE	R9	none	unrecorded	unrecorded	streaming roll-up re-sorts all winners per batch (quadratic)
+a3r.12	2026-12	#139	massspec		2	codex		M	P	SCALE	R9	none	unrecorded	unrecorded	per-chunk whole-column diffs over matches and shadows
+a3r.13	2026-12	#139	massspec		2	codex		M	P	VAL	R1	none	unrecorded	unrecorded	null target_id/role: memory rows with nulls, disk raises
+a3r.14	2026-12	#139	massspec		2	codex		M	F	GUARD	R2	none	unrecorded	unrecorded	new streaming reader accepts inf E and empty engine name (bypasses D16)
+a3r.15	2026-12	#139	massspec		2	codex		L	F	KEY	R5	none	unrecorded	unrecorded	stamp hashed empty; int 0 vs float 0.0 distinct keys
+a3r.16	2026-12	#139	massspec		2	codex		L	N	TEST	R13	none	unrecorded	unrecorded	oracle tie rule wrong; layout test never forces spill; offset/replay mutations survive
+a3r.17	2026-12	#139	massspec		2	codex		L	F	TEST	R13	none	unrecorded	unrecorded	benchmark RSS is per-process max; time excludes write
+a3r.18	2026-12	#139	massspec		2	codex		L	F	GUARD	R2	none	unrecorded	unrecorded	all-miss early return skips production mu guard; residues export removed
+a3s.A	2026-12	#139	massspec		3	codex		H	F	MIX	R8	none	unrecorded	unrecorded	roll-up projects away fold and feature version; pooled/old-feature score wins
+a3s.B	2026-12	#139	massspec		3	codex		H	P	STALE	R6	none	unrecorded	unrecorded	scorer snapshot dicts mutable; pickle protocol 4 restores writability
+a3s.C	2026-12	#139	massspec		3	codex		M	F	SCALE	R9	none	unrecorded	unrecorded	eligible shadows compact whole window group once per chunk
+a3s.D	2026-12	#139	massspec		3	codex		M	P	GUARD	R2	none	unrecorded	unrecorded	shared validator accepts MS1 rule 'all' for ladder purity
+a3s.E	2026-12	#139	massspec		3	codex		M	P	VAL	R1	none	unrecorded	unrecorded	fold 1.5/True/-1.1/128 and acquisition 1.7/True silently converted
+a3s.F	2026-12	#139	massspec		3	codex		M	N	DUAL	R4	none	unrecorded	unrecorded	evidence schema nullable where Search schema is not; unwritable rows
+a3s.G	2026-12	#139	massspec		3	codex		M	F	KEY	R5	none	unrecorded	unrecorded	rows digest excludes JSON description; edited window_ppm loads silently
+a3s.H	2026-12	#139	massspec		3	codex		M	F	TEST	R13	none	unrecorded	unrecorded	tests cannot tell raw from acquired shadow numerator (mutation passes 102)
+a3s.I	2026-12	#139	massspec		3	codex		M	N	SCI	R11	none	unrecorded	unrecorded	uniform nearest-null error density conflicts with Poisson occupancy
+a3s.J	2026-12	#139	massspec		3	codex		L	F	SCALE	R9	none	unrecorded	unrecorded	Table.to_batches allocates every batch before the first
+a3s.K	2026-12	#139	massspec		3	codex		L	P	KEY	R5	none	unrecorded	unrecorded	mu 0.0 vs -0.0 distinct stage keys
+a3s.L	2026-12	#139	massspec		3	codex		L	N	VAL	R1	none	unrecorded	unrecorded	rate function accepts NaN/fractional counts
+a3s.M	2026-12	#139	massspec		3	codex		L	N	NUM	R10	none	unrecorded	unrecorded	sweep m/z-endpoint boundary vs pilot ppm predicate
+a3s.N	2026-12	#139	massspec		3	codex		L	F	DOC	R14	none	unrecorded	unrecorded	plan overstates 'every finding fixed with a failing test'
+d3.H1	2026-12	plan:ladder-evidence	massspec		1	codex		H	N	DUAL	R4	none	unrecorded	unrecorded	one_analyzer and header rules exclude all 20 DDA reference runs
+d3.H2	2026-12	plan:ladder-evidence	massspec		1	codex		H	N	DUAL	R4	none	unrecorded	unrecorded	parity pair population differs from frozen XIC producer
+d3.H3	2026-12	plan:ladder-evidence	massspec		1	codex		H	N	DUAL	R4	none	unrecorded	unrecorded	cell existence not an in-range test; matches outside acquired range kept
+d3.H4	2026-12	plan:ladder-evidence	massspec		1	codex		H	N	NUM	R10	none	unrecorded	unrecorded	percentile ties and float32 binning change E by 0.72
+d3.H5	2026-12	plan:ladder-evidence	massspec		1	codex		H	N	DUAL	R4	none	unrecorded	unrecorded	hash folds, mode keys, rounding, fallback differ from reference fit
+d3.H6	2026-12	plan:ladder-evidence	massspec		1	codex		H	N	SCI	R11	none	unrecorded	unrecorded	production EM and scoring LLR describe different observations
+d3.H7	2026-12	plan:ladder-evidence	massspec		1	codex		H	N	SCI	R11	none	unrecorded	unrecorded	'exact M-step' claim false; offset estimator underspecified
+d3.H8	2026-12	plan:ladder-evidence	massspec		1	codex		H	N	SCALE	R9	none	unrecorded	unrecorded	in-memory fit violates invariant 3 (19-34 GB at 4,200 runs)
+d3.M1	2026-12	plan:ladder-evidence	massspec		1	codex		M	N	ID	R7	none	unrecorded	unrecorded	raw tight counts and off-target population discarded before needed
+d3.M2	2026-12	plan:ladder-evidence	massspec		1	codex		M	N	UNK	R3	none	unrecorded	unrecorded	sweep imputes missing injection time; parity g changes
+d3.M3	2026-12	plan:ladder-evidence	massspec		1	codex		M	N	SCI	R11	none	unrecorded	unrecorded	partial/missing purity optimistic covariate
+d3.M4	2026-12	plan:ladder-evidence	massspec		1	codex		M	N	VAL	R1	none	unrecorded	unrecorded	hash fold rule: no support/identity checks; '1' vs '01'
+d3.M5	2026-12	plan:ladder-evidence	massspec		1	codex		M	N	UNK	R3	none	unrecorded	unrecorded	h=-1 sentinel on empty cells; eligible vs matched shadows for fitting
+d3.M6	2026-12	plan:ladder-evidence	massspec		1	codex		M	N	KEY	R5	none	unrecorded	unrecorded	external offset not in key; run_identity weak; partition stamps missing
+d3.M7	2026-12	plan:ladder-evidence	massspec		1	codex		M	N	SCALE	R9	none	unrecorded	unrecorded	production MS1 sweep 613 billion cells per run
+d3.M8	2026-12	plan:ladder-evidence	massspec		1	codex		M	N	SCI	R11	none	unrecorded	unrecorded	multi-parent deletions break one-family-per-candidate
+d3.L1	2026-12	plan:ladder-evidence	massspec		1	codex		L	N	VAL	R1	none	unrecorded	unrecorded	bare m/z target gets E=0; anchor mismatch; nullable vs required keys
+d3.L2	2026-12	plan:ladder-evidence	massspec		1	codex		L	N	TEST	R13	none	unrecorded	unrecorded	trace/test spec omits diagnostics and adversarial branches
+d8.H1	2026-12	#140	massspec		1	codex		H	N	MIX	R8	none	unrecorded	unrecorded	held-out offset initialised from joint mu of the scored fold (leak)
+d8.H2	2026-12	#140	massspec		1	codex		H	N	DUAL	R4	none	unrecorded	unrecorded	EM fits with local kappa/f_N, returns borrowed ones (fit != score likelihood)
+d8.H3	2026-12	#140	massspec		1	codex		H	N	DUAL	R4	none	unrecorded	unrecorded	fallback keyed by mode not (mode, fold); resolve KeyError; offsets use discarded calibration
+d8.H4	2026-12	#140	massspec		1	codex		H	N	SCI	R11	none	unrecorded	unrecorded	weak-run constraint changes mid-ECM; objective falls 91 nats
+d8.H5	2026-12	#140	massspec		1	codex		H	N	ID	R7	none	unrecorded	unrecorded	anchor key includes query; one physical point counts as 100 anchors
+d8.H6	2026-12	#140	massspec		1	codex		H	N	UNK	R3	none	unrecorded	unrecorded	empty supply bin solves 0=0.5 -> beta at bracket, pi=0.98; unidentified intercepts
+d8.H7	2026-12	#140	massspec		1	codex		H	N	SCALE	R9	none	unrecorded	unrecorded	ladder_ion_rows calls SweepResult.table(): concat of all parts (invariant 3)
+d8.H8	2026-12	#140	massspec		1	codex		H	N	NUM	R10	none	unrecorded	unrecorded	accumulation in file order: partitioning flips a null hit, kappa, sigma
+d8.H9	2026-12	#140	massspec		1	codex		H	N	UNK	R3	none	unrecorded	unrecorded	fold without training support accepted; kappa from empty histogram = exp(-6)
+d8.M1	2026-12	#140	massspec		1	codex		M	N	LOGIC	none	none	unrecorded	unrecorded	np.convolve mode=same with longer kernel: IndexError for R=21,W=20
+d8.M2	2026-12	#140	massspec		1	codex		M	N	ID	R7	none	unrecorded	unrecorded	duplicate (source, analyzer) last-wins; None stringified; fold reassignment accepted
+d8.M3	2026-12	#140	massspec		1	codex		M	N	LOGIC	none	none	unrecorded	unrecorded	modes discovered before membership filter; unused folds resolved
+d8.M4	2026-12	#140	massspec		1	codex		M	N	KEY	R5	none	unrecorded	unrecorded	fit never reads sweep stamp; extraction key excludes run content and targets
+d8.M5	2026-12	#140	massspec		1	codex		M	N	LOGIC	none	none	unrecorded	unrecorded	trace records objective beside the next iteration's parameters
+d8.M6	2026-12	#140	massspec		1	codex		M	N	GUARD	R2	none	unrecorded	unrecorded	strict=True accepts iteration-cap termination
+d8.M7	2026-12	#140	massspec		1	codex		M	N	SCI	R11	none	unrecorded	unrecorded	hierarchy has no common objective; clipping inconsistent
+d8.M8	2026-12	#140	massspec		1	codex		M	N	UNK	R3	none	unrecorded	unrecorded	skipped parity assignments raise instead of replaying E=0
+d8.M9	2026-12	#140	massspec		1	codex		M	N	ENV	R12	none	unrecorded	unrecorded	recursive discovery reads previous fit's work dir; fixed work filenames collide
+d8.L1	2026-12	#140	massspec		1	codex		L	N	STALE	R6	none	unrecorded	unrecorded	LADDER_ION_TABLE gains mode at v1; malformed cells (-1 counts, -1 bin) accepted
+d8.L2	2026-12	#140	massspec		1	codex		L	N	KEY	R5	none	unrecorded	unrecorded	fit_trace digest without length framing ('a','bc') == ('ab','c')
+d8.L3	2026-12	#140	massspec		1	codex		L	N	MIX	R8	none	unrecorded	unrecorded	ladder_p0 pools acquisitions
+d8r.1	2026-12	#140	massspec		2	codex		H	P	MIX	R8	none	unrecorded	unrecorded	union of modes across folds shapes every reduction; other fold's rows change model
+d8r.2	2026-12	#140	massspec		2	codex		H	P	MIX	R8	none	unrecorded	unrecorded	slot union across runs in one call changes a run's offset (weak/not weak)
+d8r.3	2026-12	#140	massspec		2	codex		H	P	SCALE	R9	none	unrecorded	unrecorded	handoff still one file; projection concat per run; RSS 22->410 MiB with fragments
+d8r.4	2026-12	#140	massspec		2	codex		H	F	SCI	R11	none	unrecorded	unrecorded	GEM rejects pi proposals then declares convergence; Q check tests wrong quantity
+d8r.5	2026-12	#140	massspec		2	codex		H	F	SCI	R11	none	unrecorded	unrecorded	free weak-run offsets collapse shared sigma to 0.25
+d8r.6	2026-12	#140	massspec		2	codex		H	P	ID	R7	none	unrecorded	unrecorded	later fit_offsets overwrites another acquisition's offset; scorer accepts in-sample fold
+d8r.7	2026-12	#140	massspec		2	codex		H	P	UNK	R3	none	unrecorded	unrecorded	skipped (mode, fold) crashes scorer; fallback mislabelled in parameter_mode
+d8r.8	2026-12	#140	massspec		2	codex		H	F	ENV	R12	none	unrecorded	unrecorded	explicit inputs under work root silently excluded
+d8r.9	2026-12	#140	massspec		2	codex		H	P	KEY	R5	none	unrecorded	unrecorded	extraction stamp cannot identify target population; decoy swap trains silently
+c10.H1	2026-12	#141	massspec		1	codex		H	N	ID	R7	none	unrecorded	unrecorded	pass 2 compiles a filtered plan; query numbers renumbered
+c10.H2	2026-12	#141	massspec		1	codex		H	N	SCALE	R9	none	unrecorded	unrecorded	SweepResult.table() on pass outputs; per-ion rows for every family member
+c10.M1	2026-12	#141	massspec		1	codex		M	N	DUAL	R4	none	unrecorded	unrecorded	competition reads raw precursor_mz column, not plan's derived value
+c10.M2	2026-12	#141	massspec		1	codex		M	N	KEY	R5	none	unrecorded	unrecorded	family assignments absent from competition provenance; partitions unstamped
+c10.M3	2026-12	#141	massspec		1	codex		M	N	MIX	R8	none	unrecorded	unrecorded	duplicate pruned in both partitions inflates n_candidates
+c10.M4	2026-12	#141	massspec		1	codex		M	N	ID	R7	none	unrecorded	unrecorded	counts joined on scan only; foreign acquisition accepted
+c10.M5	2026-12	#141	massspec		1	codex		M	N	DOC	R14	none	unrecorded	unrecorded	C1 claims targets-only margin recoverable; it is not
+c10.M6	2026-12	#141	massspec		1	codex		M	N	LOGIC	none	none	unrecorded	unrecorded	parity_offset hardcoded None; parity competition impossible
+c10.M7	2026-12	#141	massspec		1	codex		M	N	VAL	R1	none	unrecorded	unrecorded	null family -> INT64_MIN; families spanning target/decoy accepted
+c10.M8	2026-12	#141	massspec		1	codex		M	N	VAL	R1	none	unrecorded	unrecorded	NaN evidence ranked 1; NaN margins
+c10.M9	2026-12	#141	massspec		1	codex		M	N	ID	R7	none	unrecorded	unrecorded	pass and role dropped from candidate rows
+c10.L1	2026-12	#141	massspec		1	codex		L	N	NUM	R10	none	unrecorded	unrecorded	null-last sentinel INT64_MAX collides with valid id; oracle imports sentinel
+c10.L2	2026-12	#141	massspec		1	codex		L	N	VAL	R1	none	unrecorded	unrecorded	empty auxiliary inputs IndexError; missing pass-2 coverage read as none eligible
+c10.L3	2026-12	#141	massspec		1	codex		L	N	NUM	R10	none	unrecorded	unrecorded	leader-ion row order differs by layout
+c10.L4	2026-12	#141	massspec		1	codex		L	N	DUAL	R4	none	unrecorded	unrecorded	second proton mass constant
+c10.T1	2026-12	#141	massspec		1	codex		L	N	TEST	R13	none	unrecorded	unrecorded	rank-21 test, oracle sentinel, 3-target localisation fixture cannot catch pruning/renumbering
+emc.F1	2026-11-14	em-clusterer	sequencing		1	unrecorded		?	N	OBS	R17	none	unrecorded	unrecorded	M-step evidence (PWM, candidates, covariance, margins) computed then discarded
+emc.F2	2026-11-14	em-clusterer	sequencing		1	unrecorded		M	N	OBS	R17	none	unrecorded	unrecorded	Per-template diagnostic record built, never serialised by _node_row
+emc.F3	2026-11-14	em-clusterer	sequencing		1	unrecorded		?	N	ID	R7	none	unrecorded	unrecorded	cluster_id = row among kept nodes; no persisted join to node/lineage
+emc.F4	2026-11-14	em-clusterer	sequencing		1	unrecorded		?	N	FRAME	R18	none	unrecorded	unrecorded	No read aligned to the emitted consensus; only to the round's template
+emc.F5	2026-11-14	em-clusterer	sequencing		1	unrecorded		M	N	OBS	R17	none	unrecorded	unrecorded	M-step exception swallowed per template; final-round reads vanish from membership/quant
+emc.F6	2026-11-14	em-clusterer	sequencing		1	unrecorded		?	N	OBS	R17	none	unrecorded	unrecorded	Runner-up not recorded; as_delta/logl_delta misdescribed as margins
+emc.F7	2026-11-14	em-clusterer	sequencing		1	unrecorded		?	N	SCI	R11	none	unrecorded	unrecorded	Covariance edges keep p-values only; p conflates depth with effect size
+emc.F8	2026-11-14	em-clusterer	sequencing		1	unrecorded		?	N	ID	R7	none	unrecorded	unrecorded	Output ids positional; no cross-run identity; protein_id hashes cluster_<row>
+emc.F9	2026-11-14	em-clusterer	sequencing		1	unrecorded		M	N	DOC	R14	none	unrecorded	unrecorded	Docs say ε is refit and knobs scheduled; default ErrorModel used every round
+emc.F10	2026-11-14	em-clusterer	sequencing		1	unrecorded		L	N	SCALE	R9	none	unrecorded	unrecorded	Read-cardinality Python dict built per template
+emc.F11	2026-11-14	em-clusterer	sequencing		1	unrecorded		L	N	DOC	R14	none	unrecorded	unrecorded	CLAUDE.md M-step text predates support-gate removal
+emc.F12	2026-11-14	em-clusterer	sequencing		1	unrecorded		M	N	STALE	R6	none	unrecorded	unrecorded	Resume globbed stale M-step shards from an earlier attempt -> duplicate templates
+emp.A1	2026-11-15	em-performance	sequencing		1	unrecorded		?	N	PERF	none	none	unrecorded	unrecorded	best_sense_orf translates per ATG; one-pass finder 9-12x
+emp.A2	2026-11-15	em-performance	sequencing		1	unrecorded		?	N	PERF	none	none	unrecorded	unrecorded	translate/find_orfs (demux) same overlapped-regex pattern on every read
+emp.A3	2026-11-15	em-performance	sequencing		1	unrecorded		?	N	PERF	none	none	unrecorded	unrecorded	align_finalist: ~7 Python passes per CIGAR (10.3 of 30.3 s)
+emp.A4	2026-11-15	em-performance	sequencing		1	unrecorded		?	N	PERF	none	none	unrecorded	unrecorded	Per-read projection np.arange; split children re-project
+emp.B	2026-11-15	em-performance	sequencing		1	unrecorded		?	N	PERF	none	none	unrecorded	unrecorded	Tier B (~10 items): recomputed event tables, per-member loops, quasi-clique sets, argmin
+emp.B14	2026-11-15	em-performance	sequencing		1	unrecorded		?	N	SCALE	R9	none	unrecorded	unrecorded	Whole corpus columns re-copied on every E-step block (~75 MB x 1,700)
+emp.B15	2026-11-15	em-performance	sequencing		1	unrecorded		?	N	SCALE	R9	none	unrecorded	unrecorded	Quadratic PAF tail rebuilt by concatenation (~8x copy over 216 GB)
+emp.B16	2026-11-15	em-performance	sequencing		1	unrecorded		?	N	SCALE	R9	none	unrecorded	unrecorded	Seeding verify materialises 14 GB of Python strings; pickles per pair
+emp.B17	2026-11-15	em-performance	sequencing		1	unrecorded		?	N	SCALE	R9	none	unrecorded	unrecorded	Final outputs: to_pylist over 9.4M read ids
+emp.C	2026-11-15	em-performance	sequencing		1	unrecorded		?	N	PERF	none	none	unrecorded	unrecorded	Tier C: window template, fewer finalists (change results; need validation)
+atl.D1	2026-12-07	atlas-review	sequencing		1	unrecorded		?	N	DESTROY	R15	none	unrecorded	unrecorded	--prune can remove every revision incl. current (missing/copied/dangling CURRENT)
+atl.D2	2026-12-07	atlas-review	sequencing		1	unrecorded		?	N	DESTROY	R15	none	unrecorded	unrecorded	build_support rmtree's caller-passed out_dir/work_dir
+atl.D3	2026-12-07	atlas-review	sequencing		1	unrecorded		?	N	DESTROY	R15	none	unrecorded	unrecorded	Atlas dir not tied to its run; another run's CURRENT repointed, then pruned
+atl.D4	2026-12-07	atlas-review	sequencing		1	unrecorded		?	N	DESTROY	R15	none	unrecorded	unrecorded	link_tree copy2 fallback / writer truncation writes through hard-linked published files
+atl.W1	2026-12-07	atlas-review	sequencing		1	unrecorded		?	N	FRAME	R18	none	unrecorded	unrecorded	Evidence fallback (global edlib) maps columns near node ends to wrong consensus columns
+atl.W2	2026-12-07	atlas-review	sequencing		1	unrecorded		?	N	ENV	R12	none	unrecorded	unrecorded	Rebuild drops samples when demux missing; relative path resolved against cwd
+atl.W3	2026-12-07	atlas-review	sequencing		1	unrecorded		?	N	STALE	R6	none	unrecorded	unrecorded	evidence_templates globs stale shards (F12's class, missed reader)
+atl.W4	2026-12-07	atlas-review	sequencing		1	unrecorded		?	N	KEY	R5	none	unrecorded	unrecorded	Support key omits corpus file identity (sample_id, quality read)
+atl.W5	2026-12-07	atlas-review	sequencing		1	unrecorded		?	N	OBS	R17	none	unrecorded	unrecorded	Verified replay stores recomputed floats; drift note dropped
+atl.R1	2026-12-07	atlas-review	sequencing		1	unrecorded		?	N	CONC	R16	none	unrecorded	unrecorded	Completion records written in place; truncated JSON blocks --resume forever
+atl.R2	2026-12-07	atlas-review	sequencing		1	unrecorded		?	N	CONC	R16	none	unrecorded	unrecorded	Kill between rename and repoint orphans a finished revision
+atl.R3	2026-12-07	atlas-review	sequencing		1	unrecorded		?	N	STALE	R6	none	unrecorded	unrecorded	Reuse from CURRENT does not check stage files exist
+atl.R4	2026-12-07	atlas-review	sequencing		1	unrecorded		?	N	ERR	R19	none	unrecorded	unrecorded	Many exceptions unmapped by CLI -> tracebacks; bgzip failures misreported
+atl.R5	2026-12-07	atlas-review	sequencing		1	unrecorded		?	N	ENV	R12	none	unrecorded	unrecorded	.work/.building never cleaned; deleted files stay mmapped
+atl.R6	2026-12-07	atlas-review	sequencing		1	unrecorded		?	N	VAL	R1	none	unrecorded	unrecorded	Block stamp checks sizes not counts; verify seed fixed; wrong round chosen
+atl.R7	2026-12-07	atlas-review	sequencing		1	unrecorded		?	N	SCALE	R9	none	unrecorded	unrecorded	int32 string offsets overflow ~55M members; whole-run tables in parent
+atl.V1	2026-12-07	atlas-review	viz		1	unrecorded		?	N	STALE	R6	none	unrecorded	unrecorded	Atlas served without checking it matches the run; Inspect shows another cluster under one id
+atl.V2	2026-12-07	atlas-review	viz		1	unrecorded		?	N	MIX	R8	none	unrecorded	unrecorded	Cluster selection/hash carries across runs
+atl.V3	2026-12-07	atlas-review	viz		1	unrecorded		?	N	ID	R7	none	unrecorded	unrecorded	Pinned revision matched by directory name, not manifest revision
+atl.V4	2026-12-07	atlas-review	viz		1	unrecorded		?	N	UNK	R3	none	unrecorded	unrecorded	EXTENT_UNJUDGED never shown: unjudged reads look admitted; legend names wrong reference
+atl.V5	2026-12-07	atlas-review	viz		1	unrecorded		?	N	MIX	R8	none	unrecorded	unrecorded	CURRENT resolved per request: pages/detail from different revisions
+atl.V6	2026-12-07	atlas-review	viz		1	unrecorded		?	N	ERR	R19	none	unrecorded	unrecorded	Store errors -> 500s; frozen capabilities; unbounded handle cache
+atl.S1	2026-12-07	atlas-review	sequencing		1	unrecorded		?	N	MIX	R8	none	unrecorded	unrecorded	open_atlas keeps CURRENT path; one handle mixes two revisions
+atl.S2	2026-12-07	atlas-review	sequencing		1	unrecorded		?	N	CONC	R16	none	unrecorded	unrecorded	Atlas.index sets _index before _ids; concurrent row() fails
+atl.S3	2026-12-07	atlas-review	sequencing		1	unrecorded		?	N	SCALE	R9	none	unrecorded	unrecorded	reads_by_id takes from multi-chunk mmap (~3 GB/lookup); str iterated by char
+atl.S4	2026-12-07	atlas-review	sequencing		1	unrecorded		?	N	VAL	R1	none	unrecorded	unrecorded	Store opened on format alone; stamped counts unchecked -> silent wrong reconstruction
+atl.S5	2026-12-07	atlas-review	sequencing		1	unrecorded		?	N	VAL	R1	none	unrecorded	unrecorded	cluster_of_row unbounded; -1 returns last cluster
+atl.S6	2026-12-07	atlas-review	sequencing		1	unrecorded		?	N	LOGIC	none	none	unrecorded	unrecorded	export_bam not lossless: case, MAPQ 0, insertion-only mapped, id:None, no digest check
+atl.s2C6	2026-12-07	atlas-review	sequencing		1	unrecorded		?	N	OBS	R17	none	unrecorded	unrecorded	Provenance per cluster not record; unmapped evidence dropped with no count
+atl.s2flags	2026-12-07	atlas-review	sequencing		1	unrecorded		?	N	DESTROY	R15	none	unrecorded	unrecorded	--no-evidence/--no-fasta publish revisions without those stages
+atl.s2keys	2026-12-07	atlas-review	sequencing		1	unrecorded		?	N	KEY	R5	none	unrecorded	unrecorded	FASTA keyed on tables key (rebuilt on unrelated bumps)
+atl.s2tests	2026-12-07	atlas-review	sequencing		1	unrecorded		?	N	TEST	R13	none	unrecorded	unrecorded	Tests that cannot fail (store's own alleles; upper-case corpus; copytree symlinks=True)
+atl.s2cov	2026-12-07	atlas-review	sequencing		1	unrecorded		?	N	TEST	R13	none	unrecorded	unrecorded	Invalidation tested for 4 of ~15 inputs; no kill/failure injection
+atl.P1	2026-12-07	plan:atlas-review	core		1	unrecorded		?	N	ARCH	none	none	unrecorded	unrecorded	Annotation export would break import DAG (revisions lived in sequencing)
+atl.P2	2026-12-07	plan:atlas-review	sequencing		1	unrecorded		?	N	DESTROY	R15	none	unrecorded	unrecorded	Revision cannot hold foreign stages; rebuild silently drops annotation, prune removes last
+atl.P3	2026-12-07	plan:atlas-review	sequencing		1	unrecorded		?	N	ID	R7	none	unrecorded	unrecorded	Absorbed nodes' parent templates not indexed; shared_reads cannot project
+atl.P4	2026-12-07	plan:atlas-review	core		1	unrecorded		?	N	DOC	R14	none	unrecorded	unrecorded	Plan names a nonexistent core.stages.stamped_build
+atl.P5	2026-12-07	plan:atlas-review	annotation		1	unrecorded		?	N	MIX	R8	none	unrecorded	unrecorded	Per-atlas not_in_scope state placed in a cross-run shared cache
+atl.P6	2026-12-07	plan:atlas-review	annotation		1	unrecorded		?	N	CONC	R16	none	unrecorded	unrecorded	Shared cache concurrency unspecified (duplicate batches)
+atl.P7	2026-12-07	plan:atlas-review	sequencing		1	unrecorded		?	N	KEY	R5	none	unrecorded	unrecorded	Demux identity checked by path, not content/join accounting
+atl.P8	2026-12-07	plan:atlas-review	annotation		1	unrecorded		?	N	ID	R7	none	unrecorded	unrecorded	Annotation key sequence not pinned (terminal *, case, null ids)
+atl.P9	2026-12-07	plan:atlas-review	sequencing		1	unrecorded		?	N	GAP	none	none	unrecorded	unrecorded	No source for organism proteome in de novo manifest
+atl.P10	2026-12-07	plan:atlas-review	annotation		1	unrecorded		?	N	PLAN	none	none	unrecorded	unrecorded	PR2 scope too large
+atl.P11	2026-12-07	plan:atlas-review	annotation		1	unrecorded		?	N	DOC	R14	none	unrecorded	unrecorded	Plan status line stale
+apl.PR1.1	2026-12	transcriptome-atlas PR1	viz		1	codex		?	N	MIX	R8	none	unrecorded	unrecorded	View tables not pinned to the summary's revision
+apl.PR1.2	2026-12	transcriptome-atlas PR1	sequencing		1	codex		?	N	NUM	R10	none	unrecorded	unrecorded	Floor judged at reduced precision (reads at exactly 0.97 flagged)
+apl.PR1.3	2026-12	transcriptome-atlas PR1	sequencing		1	codex		?	N	UNK	R3	none	unrecorded	unrecorded	Rebuilt replay's mstep_sampled assumed where round record is silent
+apl.PR1.4	2026-12	transcriptome-atlas PR1	sequencing		1	codex		?	N	SCALE	R9	none	unrecorded	unrecorded	BAM CIGARs not built in one pass per cluster
+apl.PR1.5	2026-12	transcriptome-atlas PR1	sequencing		1	codex		?	N	LOGIC	none	none	unrecorded	unrecorded	Run without compact evidence failed instead of empty evidence stage
+apl.PR1.6	2026-12	transcriptome-atlas PR1	sequencing		1	codex		?	N	STALE	R6	none	unrecorded	unrecorded	Resume discarded finished stages/aligned blocks before publication
+apl.PR1.7	2026-12	transcriptome-atlas PR1	sequencing		1	codex		?	N	KEY	R5	none	unrecorded	unrecorded	--verify ignored when up to date; store handle not keyed by every file
+apl.PR11.1	2026-12	transcriptome-atlas PR1.1	sequencing		1	codex		?	N	DESTROY	R15	none	unrecorded	unrecorded	Up-to-date build removed any .building-* dir; .work not owned
+apl.PR11.2	2026-12	transcriptome-atlas PR1.1	sequencing		1	codex		?	N	STALE	R6	none	unrecorded	unrecorded	"Up to date" ignored a re-finalization of the run
+apl.PR11.3	2026-12	transcriptome-atlas PR1.1	sequencing		1	codex		?	N	CONC	R16	none	unrecorded	unrecorded	Revision a kill left unpointed adopted unverified
+apl.PR11.4	2026-12	transcriptome-atlas PR1.1	sequencing		1	codex		?	N	STALE	R6	none	unrecorded	unrecorded	derive linked a stage the caller could still write
+apl.PR11.5	2026-12	transcriptome-atlas PR1.1	sequencing		1	codex		?	N	VAL	R1	none	unrecorded	unrecorded	Declared stage paths not checked before publishing
+apl.PR2.1	2026-12	transcriptome-atlas PR2	annotation		1	codex		?	N	CONC	R16	none	unrecorded	unrecorded	Exporter read states and rows separately; compaction between -> hit without values
+apl.PR2.2	2026-12	transcriptome-atlas PR2	annotation		1	codex		?	N	DESTROY	R15	none	unrecorded	unrecorded	databases remove: unchecked path join; any meta.toml taken as ownership
+apl.PR2.3	2026-12	transcriptome-atlas PR2	sequencing		1	codex		?	N	MIX	R8	none	unrecorded	unrecorded	Read vote counted supplementary alignments
+apl.PR2.4	2026-12	transcriptome-atlas PR2	annotation		1	codex		?	N	KEY	R5	none	unrecorded	unrecorded	Proteome index keyed by label not content
+apl.PR2.5	2026-12	transcriptome-atlas PR2	sequencing		1	codex		?	N	UNK	R3	none	unrecorded	unrecorded	--min-reads above all depths: empty all() -> null -> raise
+apl.PR2.6	2026-12	transcriptome-atlas PR2	annotation		1	codex		?	N	MIX	R8	none	unrecorded	unrecorded	Feature columns discovered from whatever the shared cache held
+apl.PR2.7	2026-12	transcriptome-atlas PR2	sequencing		1	codex		?	N	UNK	R3	none	unrecorded	unrecorded	Null read_id raised / counted as ambiguous in window join
+apl.PR30.1	2026-12	transcriptome-atlas PR3.0	annotation		1	codex		?	N	ENV	R12	none	unrecorded	unrecorded	Child ignoring SIGTERM waited on forever
+apl.PR30.2	2026-12	transcriptome-atlas PR3.0	annotation		1	codex		?	N	VAL	R1	none	unrecorded	unrecorded	Unusable tool only discovered per batch (should be unavailable up front)
+apl.PR30.3	2026-12	transcriptome-atlas PR3.0	sequencing		1	codex		?	N	MIX	R8	none	unrecorded	unrecorded	read_vote accepted features of a reference the align did not use
+apl.PR30.4	2026-12	transcriptome-atlas PR3.0	sequencing		1	codex		?	N	LOGIC	none	none	unrecorded	unrecorded	Upstream ATG in a batch with no stops raised
+apl.PR30.5	2026-12	transcriptome-atlas PR3.0	sequencing		1	codex		?	N	OBS	R17	none	unrecorded	unrecorded	read_feature_descriptors dropped the stage's report
+apl.PR30.6	2026-12	transcriptome-atlas PR3.0	annotation		1	codex		?	N	VAL	R1	none	unrecorded	unrecorded	Domain spans/lengths/ranks not validated
+apl.PR30.7	2026-12	transcriptome-atlas PR3.0	annotation		1	codex		?	N	VAL	R1	none	unrecorded	unrecorded	identity.json not a mapping not handled
+apl.PR30.8	2026-12	transcriptome-atlas PR3.0	annotation		1	codex		?	N	VAL	R1	none	unrecorded	unrecorded	Survey script ran a survey it could not complete
+apl.PR30.n	2026-12	transcriptome-atlas PR3.0	annotation		1	codex		?	N	DESTROY	R15	none	unrecorded	unrecorded	Database removal followed a link standing for <root>/<name>
+tb.R1	2026-11-29	tx-browser	viz		1	unrecorded		?	N	SCALE	R9	none	unrecorded	unrecorded	Every view is a full M-step replay with scatter-gather I/O
+tb.R2	2026-11-29	tx-browser	viz		1	unrecorded		?	N	UX	none	none	unrecorded	unrecorded	Algorithm vocabulary (node/frame/round) on the discovery path
+tb.R3	2026-11-29	tx-browser	viz		1	unrecorded		?	N	FRAME	R18	none	unrecorded	unrecorded	Identity column is to the round's template, not the consensus drawn
+tb.R4	2026-11-29	tx-browser	viz		1	unrecorded		?	N	UNK	R3	none	unrecorded	unrecorded	Reads beyond 20k cap / absorbed members have null spans
+tb.R5	2026-11-29	tx-browser	viz		1	unrecorded		?	N	SCALE	R9	none	unrecorded	unrecorded	One replay at a time, no cancellation
+tb.R6	2026-11-29	tx-browser	viz		1	unrecorded		?	N	SCALE	R9	none	unrecorded	unrecorded	Nothing persisted: index rebuilt per process, linear scans, re-sort per page
+tb.R7	2026-11-29	tx-browser	viz		1	unrecorded		?	N	GAP	none	none	unrecorded	unrecorded	History recorded and unread; split_history follows template not read flow
+tb.R8	2026-11-29	tx-browser	sequencing		1	unrecorded		?	N	SCALE	R9	none	unrecorded	unrecorded	History functions are Python row loops (116 s / 10 GB)
+tb.R9	2026-11-29	tx-browser	sequencing		1	unrecorded		?	N	GAP	none	none	unrecorded	unrecorded	Clusters have no gene/structure/homology features
+tb.R10	2026-11-29	tx-browser	sequencing		1	unrecorded		?	N	OBS	R17	none	unrecorded	unrecorded	Graph discards staggered/internal_variant relations; edges unread
+tb.R11	2026-11-29	tx-browser	sequencing		1	unrecorded		?	N	GAP	none	none	unrecorded	unrecorded	Conditions exist only in sample names
+tb.R12	2026-11-29	tx-browser	viz		1	unrecorded		L	N	GAP	none	none	unrecorded	unrecorded	No inspector, bus or selection sets
+tb.R13	2026-11-29	tx-browser	viz		1	unrecorded		L	N	PERF	none	none	unrecorded	unrecorded	Summary fetched before tables (extra round trip)
+ss.R1	2026-11-05	search-space	massspec		1	codex		H	N	SCI	R11	none	unrecorded	unrecorded	Metabolic label applied to reagent atoms (+3.0037 Da per CAM)
+ss.R2	2026-11-05	search-space	core		1	codex		H	N	SCI	R11	none	unrecorded	unrecorded	Fixed SILAC slot excludes compatible Acetyl@K
+ss.R3	2026-11-05	search-space	core		1	codex		H	N	SCI	R11	none	unrecorded	unrecorded	Pyro-carbamidomethyl double-counts fixed CAM
+ss.R4	2026-11-05	search-space	massspec		1	codex		M	N	VAL	R1	none	unrecorded	unrecorded	Bridge/crosslink mods accepted and placed as linear peptides
+ss.R5	2026-11-05	search-space	core		1	codex		H	N	SCALE	R9	none	unrecorded	unrecorded	Count and enumeration exponential (2^30) despite budgets
+ss.R6	2026-11-05	search-space	massspec		1	codex		H	N	ID	R7	none	unrecorded	unrecorded	predict --from-library loses decoy flags and provenance
+ss.R7	2026-11-05	search-space	massspec		1	codex		M	N	VAL	R1	none	unrecorded	unrecorded	Conflicting terminal fixed rules checked by string, last wins by order
+ss.R8	2026-11-05	search-space	massspec		1	codex		M	N	GUARD	R2	none	unrecorded	unrecorded	I/L collision check on peptide decoys, not protein-level decoys
+ss.R9	2026-11-05	search-space	massspec		1	codex		M	N	NUM	R10	none	unrecorded	unrecorded	Shuffle collision resolution depends on FASTA order
+ss.R10	2026-11-05	search-space	massspec		1	codex		M	N	VAL	R1	none	unrecorded	unrecorded	Unmatched mature-chain accessions silently ignored
+ss.R11	2026-11-05	search-space	massspec		1	codex		M	N	VAL	R1	none	unrecorded	unrecorded	Isotope aliases/contradictory labels not normalised (D,2H applied twice)
+ss.R12	2026-11-05	search-space	massspec		1	codex		M	N	ID	R7	none	unrecorded	unrecorded	Merged contexts keep first modification origin only (order-dependent)
+ss.G1	2026-11-05	search-space	massspec		1	codex		?	N	SCI	R11	none	unrecorded	unrecorded	Labelled envelope keeps natural C/N variance
+ps1.A1	2026-11-09	pre-scoring-1	massspec		1	unrecorded		H	N	MIX	R8	none	unrecorded	unrecorded	FAIMS CVs share one window; gate fails multi-CV runs
+ps1.C1	2026-11-09	pre-scoring-1	massspec		1	unrecorded		H	N	ID	R7	none	unrecorded	unrecorded	targets_from_search drops is_decoy, decoy_set, precursor_id, run
+ps1.B1	2026-11-09	pre-scoring-1	massspec		1	unrecorded		M	N	KEY	R5	none	unrecorded	unrecorded	search-space resume keyed on install-time __version__
+ps1.B2	2026-11-09	pre-scoring-1	massspec		1	unrecorded		M	N	ID	R7	none	unrecorded	unrecorded	Decoys reach proteins only via decoy_of; subset drops orphan decoys
+ps1.C2	2026-11-09	pre-scoring-1	massspec		1	unrecorded		M	N	VAL	R1	none	unrecorded	unrecorded	One fragmentless target aborts the compile, blaming the library
+ps1.E1	2026-11-09	pre-scoring-1	massspec		1	unrecorded		M	N	ENV	R12	none	unrecorded	unrecorded	Reused work_dir: earlier SweepResult reads later sweep's rows
+ps1.E2	2026-11-09	pre-scoring-1	massspec		1	unrecorded		M	N	UNK	R3	none	unrecorded	unrecorded	Cells outside acquired m/z range zero-filled as observed zeros
+ps1.E3	2026-11-09	pre-scoring-1	massspec		1	unrecorded		M	N	SCALE	R9	none	unrecorded	unrecorded	In-memory sweep checks memory too late; reduces whole plan at once
+ps1.D2	2026-11-09	pre-scoring-1	massspec		1	unrecorded		L	N	DUAL	R4	none	unrecorded	unrecorded	point_claims order on disk differs from in-memory; run names >9999 mis-sort
+ps1.A2	2026-11-09	pre-scoring-1	massspec		1	unrecorded		M	N	SCALE	R9	none	unrecorded	unrecorded	Layout build holds a whole peak part in memory
+ps1.A5	2026-11-09	pre-scoring-1	massspec		1	unrecorded		L	N	UNK	R3	none	unrecorded	unrecorded	Undetermined m/z-curve branch applied silently
+ps1.B3	2026-11-09	pre-scoring-1	massspec		1	unrecorded		L	N	SCI	R11	none	unrecorded	unrecorded	Fixed rule silently disables variable rule on same slot
+ps1.B4	2026-11-09	pre-scoring-1	massspec		1	unrecorded		L	N	SCI	R11	none	unrecorded	unrecorded	reverse-c-fixed moves residue 0 without its cyclization
+ps1.A3	2026-11-09	pre-scoring-1	massspec		1	unrecorded		L	N	UNK	R3	none	unrecorded	unrecorded	Unbounded MS2 scan makes every unit read every window
+ps1.A4	2026-11-09	pre-scoring-1	massspec		1	unrecorded		L	N	LOGIC	none	none	unrecorded	unrecorded	MS3 window taken from MS2->MS3 isolation; MSX keeps reaction 0
+ps1.A6	2026-11-09	pre-scoring-1	massspec		1	unrecorded		L	N	LOGIC	none	none	unrecorded	unrecorded	scan_range_shards raises on empty last part
+ps1.B5	2026-11-09	pre-scoring-1	massspec		1	unrecorded		L	N	LOGIC	none	none	unrecorded	unrecorded	:max= limit pooled across rules for one modification
+ps1.B6	2026-11-09	pre-scoring-1	massspec		1	unrecorded		L	N	MIX	R8	none	unrecorded	unrecorded	sets=2 duplicates set 0; --count books decoys as targets
+ps1.B7	2026-11-09	pre-scoring-1	massspec		1	unrecorded		L	N	KEY	R5	none	unrecorded	unrecorded	<D> and <2H> give different content ids (non-canonical)
+ps1.C3	2026-11-09	pre-scoring-1	massspec		1	unrecorded		L	N	ID	R7	none	unrecorded	unrecorded	Duplicate target_ids across runs; integration window dropped
+ps1.C4	2026-11-09	pre-scoring-1	massspec		1	unrecorded		L	N	ID	R7	none	unrecorded	unrecorded	Two rows naming one ion: last overwrites, both in denominator
+ps1.E4	2026-11-09	pre-scoring-1	massspec		1	unrecorded		L	N	DOC	R14	none	unrecorded	unrecorded	Window re-read per unit, not "at most twice" as documented
+ps1.E5	2026-11-09	pre-scoring-1	massspec		1	unrecorded		L	N	UNK	R3	none	unrecorded	unrecorded	Query without precursor m/z reads every MS2 point
+ps1.E6	2026-11-09	pre-scoring-1	massspec		1	unrecorded		L	N	PERF	none	none	unrecorded	unrecorded	Sub-second RT windows -> precursor-major 8x slower
+ps1.S1	2026-11-09	pre-scoring-1	core		1	unrecorded		L	N	UNK	R3	none	unrecorded	unrecorded	l1_normalize: masked NaN poisons row
+ps1.R1	2026-11-09	pre-scoring-1	massspec		2	codex		H	F	SCALE	R9	none	unrecorded	unrecorded	Fix regression: claims sorted as one shard undid spill bound
+ps1.R2	2026-11-09	pre-scoring-1	massspec		2	codex		H	F	SCALE	R9	none	unrecorded	unrecorded	Fix regression: MS1 read for whole unit group
+ps1.R3	2026-11-09	pre-scoring-1	core		2	codex		M	F	NUM	R10	none	unrecorded	unrecorded	Limit counted only first rule reaching a slot (order-dependent forms)
+ps1.R4	2026-11-09	pre-scoring-1	core		2	codex		M	F	SCI	R11	none	unrecorded	unrecorded	Fixed cyclization removed residue-0 mod where variable N-term replaced it
+ps1.R5	2026-11-09	pre-scoring-1	massspec		2	codex		M	F	LOGIC	none	none	unrecorded	unrecorded	m/z correction applied to levels outside the plan
+ps1.R6	2026-11-09	pre-scoring-1	massspec		2	codex		M	F	MIX	R8	none	unrecorded	unrecorded	Two decoy methods under one set index share accessions
+ps2.C5	2026-11-10	pre-scoring-2	massspec		1	unrecorded		H	N	ID	R7	none	unrecorded	unrecorded	ScribeTwo decoy PSMs have no precursor_id -> no abundances/channels
+ps2.A7	2026-11-10	pre-scoring-2	massspec		1	unrecorded		M	N	GUARD	R2	none	unrecorded	unrecorded	E2 fix bypassed via .dia import / multi-range filters (NaN range = all acquired)
+ps2.V1	2026-11-10	pre-scoring-2	massspec		1	unrecorded		M	N	DUAL	R4	none	unrecorded	unrecorded	Dense view 0+mask vs similarities NaN/negative: two "missing" conventions
+ps2.S2	2026-11-10	pre-scoring-2	core		1	unrecorded		M	N	UNK	R3	none	unrecorded	unrecorded	Similarities drop negatives as -1 sentinel; signed traces wrong
+ps2.S3	2026-11-10	pre-scoring-2	massspec		1	unrecorded		M	N	NUM	R10	none	unrecorded	unrecorded	Counter censored term clamped at 1e-30: saturates, zero gradient
+ps2.V2	2026-11-10	pre-scoring-2	massspec		1	unrecorded		M	N	PERF	none	none	unrecorded	unrecorded	np.unique duplicate check is 74% of dense build
+ps2.S4	2026-11-10	pre-scoring-2	massspec		1	unrecorded		M	N	UNK	R3	none	unrecorded	unrecorded	Missing injection times become NaN in count terms
+ps2.S5	2026-11-10	pre-scoring-2	massspec		1	unrecorded		M	N	SCI	R11	none	unrecorded	unrecorded	No detection floor; Counter assumes 1 ion
+ps2.S7	2026-11-10	pre-scoring-2	massspec		1	unrecorded		M	N	ID	R7	none	unrecorded	unrecorded	Score table lacks pass/role/decoy_set; passes collide, first row kept
+ps2.B8	2026-11-10	pre-scoring-2	massspec		1	unrecorded		L	N	STALE	R6	none	unrecorded	unrecorded	Search space doesn't record layout; pre-fix spaces pass predict silently
+ps2.C6	2026-11-10	pre-scoring-2	massspec		1	unrecorded		L	N	SCI	R11	none	unrecorded	unrecorded	Top-N chosen blind to acquired MS2 range
+ps2.C7	2026-11-10	pre-scoring-2	massspec		1	unrecorded		L	N	MIX	R8	none	unrecorded	unrecorded	One run's target source accepted against any bundle
+ps2.C8	2026-11-10	pre-scoring-2	massspec		1	unrecorded		L	N	SCI	R11	none	unrecorded	unrecorded	Envelope counts SILAC/TMT heavy atoms as natural
+ps2.E7	2026-11-10	pre-scoring-2	massspec		1	unrecorded		L	N	SCALE	R9	none	unrecorded	unrecorded	In-memory sweep holds reducer outputs whole
+ps2.E8	2026-11-10	pre-scoring-2	massspec		1	unrecorded		L	N	SCALE	R9	none	unrecorded	unrecorded	Map-side claims held per block, not run_rows
+ps2.V3	2026-11-10	pre-scoring-2	massspec		1	unrecorded		L	N	UNK	R3	none	unrecorded	unrecorded	Empty scan on no axis: gap, not zero; parent -1
+ps2.S6	2026-11-10	pre-scoring-2	core		1	unrecorded		L	N	NUM	R10	none	unrecorded	unrecorded	EMG integrate truncated at apex+4σ+3τ; gradient cut
+ps2.A8	2026-11-10	pre-scoring-2	massspec		1	unrecorded		L	N	LOGIC	none	none	unrecorded	unrecorded	Layout writer splits a scan spanning 3+ batches
+ps2.A9	2026-11-10	pre-scoring-2	massspec		2	unrecorded		L	F	LOGIC	none	none	unrecorded	unrecorded	Fix regression: summarize raises on undetermined MS1 curve
+ps2.A10	2026-11-10	pre-scoring-2	massspec		1	unrecorded		L	N	VAL	R1	none	unrecorded	unrecorded	parent_scans takes any master scan unchecked
+ps2.A11	2026-11-10	pre-scoring-2	massspec		1	unrecorded		L	N	LOGIC	none	none	unrecorded	unrecorded	MS3 records MS2's supplemental activation
+ps2.A12	2026-11-10	pre-scoring-2	massspec		1	unrecorded		L	N	LOGIC	none	none	unrecorded	unrecorded	scan_table(levels=[2]) drops MS1 before deriving parents
+ps2.A13	2026-11-10	pre-scoring-2	massspec		1	unrecorded		L	N	GUARD	R2	none	unrecorded	unrecorded	Multi-CV/MSX refusals absent from browser and .dia export
+ps2.A14	2026-11-10	pre-scoring-2	massspec		1	unrecorded		L	N	ERR	R19	none	unrecorded	unrecorded	Old .dia versions fail with raw sqlite error
+ps2.B9	2026-11-10	pre-scoring-2	massspec		1	unrecorded		L	N	KEY	R5	none	unrecorded	unrecorded	Resume key misses proteases.json, elements.json
+ps2.B10	2026-11-10	pre-scoring-2	massspec		1	unrecorded		L	N	SCI	R11	none	unrecorded	unrecorded	reverse-c-fixed moves residue 0 from other N-term mods
+ps2.B11	2026-11-10	pre-scoring-2	core		1	unrecorded		L	N	NUM	R10	none	unrecorded	unrecorded	Modification provenance rule depends on rule order
+ps2.B12	2026-11-10	pre-scoring-2	core		1	unrecorded		L	N	LOGIC	none	none	unrecorded	unrecorded	Group with mod twice keeps one in mass; case-fold merges #G1/#g1
+ps2.B13	2026-11-10	pre-scoring-2	massspec		1	unrecorded		L	N	VAL	R1	none	unrecorded	unrecorded	Other-CV-prefixed names looked up in UNIMOD
+ps2.B14	2026-11-10	pre-scoring-2	core		1	unrecorded		L	N	KEY	R5	none	unrecorded	unrecorded	Labile glycan prefix not normalised: two keys, one form
+ps2.C9	2026-11-10	pre-scoring-2	massspec		1	unrecorded		L	N	MIX	R8	none	unrecorded	unrecorded	Partly linked PSM table passes as one run
+ps2.C10	2026-11-10	pre-scoring-2	massspec		1	unrecorded		L	N	UNK	R3	none	unrecorded	unrecorded	Null library intensity -> abundance 0 (predicted absent)
+ps2.C11	2026-11-10	pre-scoring-2	massspec		1	unrecorded		L	N	OBS	R17	none	unrecorded	unrecorded	Manifest records only last chunk's abundance report
+ps2.E9	2026-11-10	pre-scoring-2	massspec		1	unrecorded		L	N	ENV	R12	none	unrecorded	unrecorded	Spill free-space estimate low; on-disk sweeps unchecked
+ps2.E10	2026-11-10	pre-scoring-2	massspec		1	unrecorded		L	N	STALE	R6	none	unrecorded	unrecorded	mz_axis='latest' re-resolved per worker; curve can change mid-sweep
+ps2.E11	2026-11-10	pre-scoring-2	massspec		1	unrecorded		L	N	ID	R7	none	unrecorded	unrecorded	point_claims.query local numbers vs global in summary
+ps2.E12	2026-11-10	pre-scoring-2	massspec		1	unrecorded		L	N	ENV	R12	none	unrecorded	unrecorded	Killed sweep leaves workers and directories
+ps2.V4	2026-11-10	pre-scoring-2	massspec		1	unrecorded		L	N	VAL	R1	none	unrecorded	unrecorded	dense(queries=) unchecked (unsorted/duplicates)
+ps2.V5	2026-11-10	pre-scoring-2	massspec		1	unrecorded		L	N	VAL	R1	none	unrecorded	unrecorded	dense(dtype=) unchecked: float16 -> inf
+ps2.V6	2026-11-10	pre-scoring-2	massspec		1	unrecorded		L	N	SCALE	R9	none	unrecorded	unrecorded	Undeclared zero_fills -> buckets sized by matches alone
+ps2.V7	2026-11-10	pre-scoring-2	massspec		1	unrecorded		L	N	SCALE	R9	none	unrecorded	unrecorded	Each dense() call re-sorts the ledger
+ps2.V8	2026-11-10	pre-scoring-2	massspec		1	unrecorded		L	N	UNK	R3	none	unrecorded	unrecorded	parent_slots -1 for four indistinguishable reasons
+ps2.S8	2026-11-10	pre-scoring-2	massspec		1	unrecorded		L	N	UNK	R3	none	unrecorded	unrecorded	Noise log_prob unmasked: NaN or sentinel propagates
+ps2.S9	2026-11-10	pre-scoring-2	core		1	unrecorded		L	N	NUM	R10	none	unrecorded	unrecorded	float32 similarities not scale-free at extremes
+ps2.S10	2026-11-10	pre-scoring-2	massspec		1	unrecorded		L	N	ID	R7	none	unrecorded	unrecorded	Dense view lacks point_index; shared points invisible
+ps2.S11	2026-11-10	pre-scoring-2	massspec		1	unrecorded		L	N	FRAME	R18	none	unrecorded	unrecorded	RT pairs/alignment don't record the library's clock
+ex12.P1-1	2026-12	plan:explore-v2§12	viz		1	unrecorded		H	N	ID	R7	none	unrecorded	unrecorded	Cluster ids positional, not identity across revisions
+ex12.P1-2	2026-12	plan:explore-v2§12	viz		1	unrecorded		H	N	STALE	R6	none	unrecorded	unrecorded	Filter-set dependency/snapshot semantics undefined
+ex12.P1-3	2026-12	plan:explore-v2§12	viz		1	unrecorded		H	N	KEY	R5	none	unrecorded	unrecorded	Cache keys omit dynamic inputs
+ex12.P1-4	2026-12	plan:explore-v2§12	viz		1	unrecorded		H	N	STALE	R6	none	unrecorded	unrecorded	Sample metadata lost or misattached on rebuild
+ex12.P1-5	2026-12	plan:explore-v2§12	viz		1	unrecorded		H	N	UNK	R3	none	unrecorded	unrecorded	Hit gate broke state filters; null semantics undefined
+ex12.P1-6	2026-12	plan:explore-v2§12	viz		1	unrecorded		H	N	SCI	R11	none	unrecorded	unrecorded	Restricting star layers changed their meaning
+ex12.P1-7	2026-12	plan:explore-v2§12	viz		1	unrecorded		H	N	CONC	R16	none	unrecorded	unrecorded	Sidecar consistency/ownership contract missing
+ex12.P2-1	2026-12	plan:explore-v2§12	viz		1	unrecorded		M	N	SCALE	R9	none	unrecorded	unrecorded	Dictionary columns vs missing PyArrow kernels
+ex12.P2-2	2026-12	plan:explore-v2§12	viz		1	unrecorded		M	N	SCALE	R9	none	unrecorded	unrecorded	Caches unbounded
+ex12.P2-3	2026-12	plan:explore-v2§12	viz		1	unrecorded		M	N	UNK	R3	none	unrecorded	unrecorded	Quantities lack missing-data and denominator rules
+ex12.P2-4	2026-12	plan:explore-v2§12	viz		1	unrecorded		M	N	COMPAT	none	none	unrecorded	unrecorded	atlas_samples public contract changed
+ex12.P2-5	2026-12	plan:explore-v2§12	viz		1	unrecorded		M	N	ID	R7	none	unrecorded	unrecorded	Catalogue conflated meanings; ids from user text
+ex12.P2-6	2026-12	plan:explore-v2§12	viz		1	unrecorded		M	N	ENV	R12	none	unrecorded	unrecorded	Unicode in HTTP header (Latin-1)
+ex12.P2-7	2026-12	plan:explore-v2§12	viz		1	unrecorded		M	N	PLAN	none	none	unrecorded	unrecorded	Set transport underspecified
+ex12.P2-8	2026-12	plan:explore-v2§12	viz		1	unrecorded		M	N	PLAN	none	none	unrecorded	unrecorded	Group-by vs paging
+ex12.P2-9	2026-12	plan:explore-v2§12	viz		1	unrecorded		M	N	LOGIC	none	none	unrecorded	unrecorded	Page caps contradicted paging
+ex12.P2-10	2026-12	plan:explore-v2§12	viz		1	unrecorded		M	N	FRAME	R18	none	unrecorded	unrecorded	Event wire not lossless (coordinates, orientation)
+ex12.P2-11	2026-12	plan:explore-v2§12	viz		1	unrecorded		M	N	VAL	R1	none	unrecorded	unrecorded	Optional atlas parts assumed present
+ex12.P2-12	2026-12	plan:explore-v2§12	viz		1	unrecorded		M	N	PLAN	none	none	unrecorded	unrecorded	Saved-view lifecycle underspecified
+ex12.P3-1	2026-12	plan:explore-v2§12	viz		1	unrecorded		L	N	VAL	R1	none	unrecorded	unrecorded	Filter lexical rules unspecified
+ex12.P3-2	2026-12	plan:explore-v2§12	viz		1	unrecorded		L	N	VAL	R1	none	unrecorded	unrecorded	No bounds on nesting
+ex12.P3-3	2026-12	plan:explore-v2§12	viz		1	unrecorded		L	N	SCI	R11	none	unrecorded	unrecorded	Directed layers' connectivity undefined
+ex12.P3-4	2026-12	plan:explore-v2§12	viz		1	unrecorded		L	N	LOGIC	none	none	unrecorded	unrecorded	Similarity order undefined
+ex12.P3-5	2026-12	plan:explore-v2§12	viz		1	unrecorded		L	N	CONC	R16	none	unrecorded	unrecorded	Bus: no state owner; stale responses
+ex12.P3-6	2026-12	plan:explore-v2§12	viz		1	unrecorded		L	N	DOC	R14	none	unrecorded	unrecorded	Atlas plan ordering statements inconsistent
+ex13.1	2026-12	explore-v2§13	viz		1	codex		H	N	CONC	R16	none	unrecorded	unrecorded	Heavy-slot deadlock
+ex13.2	2026-12	explore-v2§13	viz		1	codex		H	N	ID	R7	none	unrecorded	unrecorded	Snapshot with equal ids took another selection's provenance
+ex13.3	2026-12	explore-v2§13	viz		1	codex		M	N	DUAL	R4	none	unrecorded	unrecorded	Aggregate-ordered snapshot could not refresh (paths disagree on valid query)
+ex13.4	2026-12	explore-v2§13	viz		1	codex		M	N	DUAL	R4	none	unrecorded	unrecorded	Restored grouping scope names unrestored selection
+ex13.5	2026-12	explore-v2§13	viz		1	codex		M	N	DUAL	R4	none	unrecorded	unrecorded	Restored filter names missing grouping/column
+ex13.6	2026-12	explore-v2§13	viz		1	codex		M	N	DUAL	R4	none	unrecorded	unrecorded	Removed column kept group order -> 422
+ex13.7	2026-12	explore-v2§13	viz		1	codex		M	N	CONC	R16	none	unrecorded	unrecorded	Saved-view read vs overwrite sweeping sidecars
+ex13.8	2026-12	explore-v2§13	viz		1	codex		M	N	DUAL	R4	none	unrecorded	unrecorded	Client read layers wire as object; server sends list
+ex13.9	2026-12	explore-v2§13	viz		1	codex		L	N	ENV	R12	none	unrecorded	unrecorded	Non-ASCII FASTA name broke every faidx lookup
+ex14.1	2026-12	explore-v2§14	viz		2	codex		H	N	ID	R7	none	unrecorded	unrecorded	Metadata level id = position in TSV; meaning changes on reorder
+ex14.2	2026-12	explore-v2§14	viz		2	codex		H	N	SCALE	R9	none	unrecorded	unrecorded	Quantity matrix pinned past the memory budget
+ex14.3	2026-12	explore-v2§14	viz		2	codex		H	F	CONC	R16	none	unrecorded	unrecorded	Fix regression: deadlock fix let heavy work bypass slots
+ex14.4	2026-12	explore-v2§14	viz		2	codex		M	N	DUAL	R4	none	unrecorded	unrecorded	Canonical filter >2000 chars refused on refresh
+ex14.5	2026-12	explore-v2§14	viz		2	codex		M	N	DUAL	R4	none	unrecorded	unrecorded	Regrouping dropped a grouping the filter used
+ex14.6	2026-12	explore-v2§14	viz		2	codex		M	N	MIX	R8	none	unrecorded	unrecorded	Selection page named no revision; opened latest
+ex14.7	2026-12	explore-v2§14	viz		2	codex		M	N	KEY	R5	none	unrecorded	unrecorded	Cached page id omits its source
+ex14.8	2026-12	explore-v2§14	viz		2	codex		M	N	STALE	R6	none	unrecorded	unrecorded	Stale save after delete recreated view; generations reused
+ex14.9	2026-12	explore-v2§14	viz		2	codex		M	N	DUAL	R4	none	unrecorded	unrecorded	Client regex cleared a filter the server parser accepts
+ex14.10	2026-12	explore-v2§14	viz		2	codex		M	N	SCALE	R9	none	unrecorded	unrecorded	Page alignment outside the budget
+ci139.D65	2026-12-29	#139	massspec		final	ci	review-execution,codex	H	N	NUM	R10	none	fixed	rule-widened	float32 log10 differs in its last bit between CPU SIMD paths; intensity bins differ on GitHub runners
+ci140.D65b	2026-12-29	#140	massspec		final	ci		H	P	NUM	R10	none	fixed	rule-widened	D65 fixed in the scorer only; the fit pilot and a test prototype kept the CPU-dependent float32 log10
+cleanup.1	2026-12-30	plan:ladder-evidence	massspec		final	claude		M	N	DOC	R14	none	fixed	rule-widened	Committed plans cite ~46 probe and log files under /var/tmp that a scratch cleanup would delete
+cleanup.2	2026-12-30	plan:ladder-evidence	massspec		final	claude		M	N	OBS	R17	none	fixed	rule-widened	Five full Codex reviews (one with an empty saved output) existed only in scratch
+rr.1	2026-12-30	chore/review-rules	tooling	claude-142-r1	1	claude		M	N	TEST	R13	none	fixed	check-added	fails_before.py reported a test skipped on the parent as fails-before
+rr.2	2026-12-30	chore/review-rules	tooling	claude-142-r1	1	claude		M	N	TEST	R13	none	fixed	check-added	fails_before.py did not copy changed non-.py fixtures to the parent; FileNotFoundError read as fails-before
+rr.3	2026-12-30	chore/review-rules	tooling	claude-142-r1	1	claude		M	N	TEST	R13	none	fixed	check-added	fails_before.py missed untracked tests and helpers against the working tree; a real fail read as missing-api
+rr.4	2026-12-30	chore/review-rules	tooling	claude-142-r1	1	claude		L	N	TEST	R13	none	fixed	check-added	fails_before.py merged parent and current collection errors; one test miscounted (32 vs 31 fails-before)
+rr.5	2026-12-30	chore/review-rules	tooling	claude-142-r1	1	claude		M	N	DOC	R14	none	fixed	one-off	R1 called core.validate proposed; it exists and five modules use it
+rr.6	2026-12-30	chore/review-rules	tooling	claude-142-r1	1	claude		M	N	DOC	R14	none	fixed	one-off	88 % fix-origin share stated without its exclusion; over every later round in the ledger it is 77 %
+rr.7	2026-12-30	chore/review-rules	tooling	claude-142-r1	1	claude		M	N	PLAN	none	none	fixed	process-changed	Fixes after the last round had no re-check; Tier 2 changes outside the domain table had no DUAL audit
+rr.8	2026-12-30	chore/review-rules	tooling	claude-142-r1	1	claude		L	N	DUAL	R4	none	fixed	process-changed	Category lists in review.md and the agent files disagreed; ledger spec did not allow its own historical values
+rr.9	2026-12-30	chore/review-rules	tooling	claude-142-r1	1	claude		L	N	DOC	R14	none	fixed	process-changed	The PR skipped its own M-step: D65, the scratch-evidence finding and the final Codex reviews were not in the ledger
+f13x.H1	2026-12	#138	massspec	codex-138-final	final	codex		H	P	STALE	R6	none	fixed	covered	caller-owned Arrow buffer reused after verify; plan reads back verified with wrong sequence, share 2.03
+f13x.H2	2026-12	#138	core	codex-138-final	final	codex		H	P	STALE	R6	none	fixed	covered	0-d ndarray mass_override kept by reference; mutation restamped as current chemistry, old mass read back
+f13x.H3	2026-12	#138	massspec	codex-138-final	final	codex		H	N	GUARD	R2	none	fixed	covered	signed formula gives negative fragment m/z: compile verifies, 1 worker runs, 2 workers raise in reader
+f13x.M1	2026-12	#138	massspec	codex-138-final	final	codex		M	F	VAL	R1	none	fixed	covered	D88 loss completeness counts per query; duplicated loss block replaces a missing one, verified=True
+f13x.M2	2026-12	#138	massspec	codex-138-final	final	codex		M	N	STALE	R6	none	fixed	covered	XIC v4 bump unenforced: load_xic accepts v3 and stamps versionless trace v4 with m/z 3.02 Da off
+f13x.M3	2026-12	#138	massspec	codex-138-final	final	codex		M	N	SCI	R11	none	fixed	covered	evidence gate assumes isotope support contiguous to reach; Br fragment M+1 (prob 0) counted possible
+f13x.M4	2026-12	#138	massspec	codex-138-final	final	codex		M	N	VAL	R1	none	fixed	covered	global 13C label hides impossible C-3 removal from Gly; b1 modelled instead of composition_unknown
+f13x.M5	2026-12	#138	massspec	codex-138-final	final	codex		M	P	VAL	R1	none	fixed	covered	query table cast before checks: assigned_scan 1.8 -> 1, source_query 2^32 -> 0, query renumbered
+f13x.L1	2026-12	#138	massspec	codex-138-final	final	codex		L	N	LOGIC	none	none	fixed	checklist-added	shadow spacing exactly the isotope spacing divides by zero; ownership mask 0 instead of 15
+f13x.L2	2026-12	#138	core	codex-138-final	final	codex		L	N	VAL	R1	none	fixed	covered	negative heavy-atom counts checked per isotope, not summed per element; removes 2 O from O-1 delta
+f13x.L3	2026-12	#138	massspec	codex-138-final	final	codex		L	P	VAL	R1	none	fixed	covered	isotope_defects casts ion position to int64 before shared validator; 1.5 and True accepted as 1
+prAx.H1	2026-12	#139	massspec	codex-139-final	final	codex		H	P	GUARD	R2	none	fixed	covered	D44 check compares sweep MS1 tolerance only; per-channel 30 ppm override changes purity and E, same key
+prAx.H2	2026-12	#139	massspec	codex-139-final	final	codex		H	F	MIX	R8	none	fixed	covered	one empty source without parameters column drops it from all sources; D42 mixed-parameter refusal skipped
+prAx.H3	2026-12	#139	massspec	codex-139-final	final	codex		H	P	STALE	R6	none	fixed	covered	read-only parameter array strides reassignable; E changes under cached key, pickle gives another key
+prAx.M1	2026-12	#139	massspec	codex-139-final	final	codex		M	P	VAL	R1	none	fixed	covered	compile-time acquired_ranges truncates ladder (18 -> 9 ions) and passes D21/D49 check; E changes
+prAx.M2	2026-12	#139	massspec	codex-139-final	final	codex		M	P	ID	R7	none	fixed	checklist-added	ladder_cells matches supplied CoIsolation by local query/row numbers; another sweep's purity accepted
+prAx.M3	2026-12	#139	massspec	codex-139-final	final	codex		M	N	VAL	R1	none	fixed	covered	is_decoy NaN or 2 cast to True; duplicate score keys; fold 0.5 and feature version 1.5 accepted
+prAx.M4	2026-12	#139	massspec	codex-139-final	final	codex		M	N	ID	R7	none	fixed	checklist-added	sweep metadata stamp overwrites reducer's extra experimental paths in table() for evidence and ions
+prAx.M5	2026-12	#139	massspec	codex-139-final	final	codex		M	N	GUARD	R2	none	fixed	covered	pilot replay skips feature-version check; uint64 fold wraps to -1; fractional shift_hits truncated
+prAx.L1	2026-12	#139	massspec	codex-139-final	final	codex		L	N	VAL	R1	none	fixed	covered	public ion_llr accepts NaN intensity/percentile, cls -1 and mismatched mask lengths
+prAx.L2	2026-12	#139	massspec	codex-139-final	final	codex		L	P	GUARD	R2	none	fixed	covered	from_dict and table reader float() before D43 check_number; window_ppm=True and string 20 accepted
+prAx.L3	2026-12	#139	massspec	codex-139-final	final	codex		L	N	NUM	R10	none	fixed	checklist-added	sigma 1e308 overflows Gaussian to 0; a match scores as a miss instead of the uniform limit
+prBx.H1	2026-12	#140	massspec	codex-140-final	final	codex		H	N	UNK	R3	none	fixed	covered	min_train_pairs=0 lets a null-only mode fit; empty counts give intercept bracket 12, pi 0.98
+prBx.H2	2026-12	#140	massspec	codex-140-final	final	codex		H	N	STALE	R6	none	fixed	checklist-added	fit_offsets skips a requested run with no ion rows; previous offset and strong status survive
+prBx.H3	2026-12	#140	massspec	codex-140-final	final	codex		H	N	STALE	R6	none	fixed	checklist-added	rerun into same ion dir leaves surplus old parts; _sources reads them, stale decoy enters fit
+prBx.M1	2026-12	#140	massspec	codex-140-final	final	codex		M	P	GUARD	R2	none	fixed	covered	fit_offsets discards versionless count; offsets from unversioned rows stamped feature version 5
+prBx.M2	2026-12	#140	massspec	codex-140-final	final	codex		M	F	VAL	R1	none	fixed	covered	membership join drops null scan/query keys before F23 not-null check; 90 pairs silently lost
+prBx.M3	2026-12	#140	massspec	codex-140-final	final	codex		M	N	UNK	R3	none	fixed	covered	null point_index with finite error/intensity read as empty cell; fit converges on misses
+prBx.M4	2026-12	#140	massspec	codex-140-final	final	codex		M	N	UNK	R3	none	fixed	covered	min_kappa_cells=0 or prior_k=0 return bracket-end kappa 403 / intercept -12 as fitted
+prBx.M5	2026-12	#140	massspec	codex-140-final	final	codex		M	P	OBS	R17	none	fixed	covered	per-class kappa at bracket end only recorded; strict mode raises for global solve only (F11)
+prBx.M6	2026-12	#140	massspec	codex-140-final	final	codex		M	P	ID	R7	none	fixed	checklist-added	direct reducers lose fitted params' experimental paths in sweep metadata; only score_ladder merges
+prBx.M7	2026-12	#140	massspec	codex-140-final	final	codex		M	N	GUARD	R2	none	fixed	covered	exported fit_pilot_mode takes integer masks as indices; mu changes; n_iter=0 and overlap accepted
+prBx.L1	2026-12	#140	massspec	codex-140-final	final	codex		L	N	OBS	R17	none	fixed	checklist-added	pi pin mask overwritten by centred coarse intercepts; pinned supply-bin solves uncounted, no trace
+prBx.L2	2026-12	#140	massspec	codex-140-final	final	codex		L	N	KEY	R5	none	fixed	covered	sigma recorded as parameter and solve rows with same sort identity; trace digest depends on row order
+prBx.L3	2026-12	#140	massspec	codex-140-final	final	codex		L	N	LOGIC	none	none	fixed	checklist-added	pilot trace records pre-M-step objective beside post-update parameters
+prBx.L4	2026-12	#140	massspec	codex-140-final	final	codex		L	N	VAL	R1	none	fixed	covered	ladder_p0 accepts negative counts and n_tight > n_in_range when aggregate is plausible
+prCx.H1	2026-12	#141	massspec	codex-141-final	final	codex		H	P	ID	R7	none	fixed	covered	library check covers family table only; target peptide_id or is_decoy altered, competition still runs
+prCx.H2	2026-12	#141	massspec	codex-141-final	final	codex		H	N	MIX	R8	none	fixed	covered	pass-1 merge checks parameters/fold/version only; mixed run offsets fabricate margin, pass/role mixed
+prCx.H3	2026-12	#141	massspec	codex-141-final	final	codex		H	N	ID	R7	none	fixed	checklist-added	localize trusts pass-2 query numbers from another plan; wrong competitor target, negative margin
+prCx.H4	2026-12	#141	massspec	codex-141-final	final	codex		H	N	MIX	R8	none	fixed	checklist-added	direct reducer prunes before decoy-set check; mixed sets accepted or refused by partition size
+prCx.M1	2026-12	#141	massspec	codex-141-final	final	codex		M	P	STALE	R6	none	fixed	checklist-added	dataset provenance taken from first fragment; stale family partition accepted in one file order
+prCx.M2	2026-12	#141	massspec	codex-141-final	final	codex		M	P	GUARD	R2	none	fixed	covered	exported FamilyIndex.of skips stale checks; reducers never compare scored population with index
+prCx.M3	2026-12	#141	massspec	codex-141-final	final	codex		M	N	VAL	R1	none	fixed	checklist-added	merge checks only upper bounds on retained partials; dropped rows lose ranks and best decoy
+prCx.M4	2026-12	#141	massspec	codex-141-final	final	codex		M	N	SCALE	R9	none	fixed	checklist-added	leader-ion merge opens every run at once (EMFILE at 65); 256-row floor breaks 2^18 row bound
+prCx.L1	2026-12	#141	massspec	codex-141-final	final	codex		L	N	VAL	R1	none	fixed	covered	negative decoy-set ids on decoys dropped with the -1 target sentinel; best_decoy_set=-1 reported
+prCx.L2	2026-12	#141	massspec	codex-141-final	final	codex		L	N	TEST	R13	none	fixed	covered	revision test accepts >=7 and refuses 6; crowded fixture claims all targets eligible, 111/120 are
+s2x.H1	2026-12	#137	massspec	codex-137-final	final	codex		H	N	DUAL	R4	none	fixed	covered	UNIMOD:766 loss adds acetyl twice in family edits; peptides 42 Da apart share identity family
+s2x.H2	2026-12	#137	massspec	codex-137-final	final	codex		H	N	DUAL	R4	none	fixed	covered	decoy collision key keeps ineffective 34S label; decoy is exact molecule FEDQAK of a target
+s2x.H3	2026-12	#137	massspec	codex-137-final	final	codex		H	N	DUAL	R4	none	fixed	covered	ineffective labels dedup late; duplicate molecules and FASTA-order-dependent deletion owner
+s2x.H4	2026-12	#137	massspec	codex-137-final	final	codex		H	N	DUAL	R4	none	fixed	covered	labelled UNIMOD:822 discards whole normalized molecule; independent Met-loss twin row kept
+s2x.H5	2026-12	#137	massspec	codex-137-final	final	codex		H	N	NUM	R10	none	fixed	covered	decoy collision resolved in target input order; FASTA order picks surviving decoy and protein
+s2x.M1	2026-12	#137	massspec	codex-137-final	final	codex		M	N	DUAL	R4	none	fixed	covered	D123 groups I/L twins by written sequence, not surviving molecule; twin targets get non-twin decoys
+s2x.M2	2026-12	#137	massspec	codex-137-final	final	codex		M	N	STALE	R6	none	fixed	checklist-added	save_library of a subset over a finished space keeps _SUCCESS; --resume accepts 1 of 18 precursors
+s2x.M3	2026-12	#137	massspec	codex-137-final	final	codex		M	N	GUARD	R2	none	fixed	covered	QueryPlan.read/from_tables skip target provenance and order check; stale or reordered targets attach
+s2x.M4	2026-12	#137	massspec	codex-137-final	final	codex		M	N	GUARD	R2	none	fixed	covered	quant targets, family_strings, LibraryFragments, build_requests, attach_predictions skip stale check
+s2x.M5	2026-12	#137	massspec	codex-137-final	final	codex		M	N	SCI	R11	none	fixed	covered	reverse-protein decoys drop declared mature termini; decoy population smaller than target's
+r15e.H18	2026-12	#136	massspec	codex-136-final	final	codex		H	F	CONC	R16	none	fixed	covered	first digest taken after RT/curve/manifest reads; directory switch gives replacement times as verified
+r15e.H19	2026-12	#136	massspec	codex-136-final	final	codex		H	N	CONC	R16	none	fixed	covered	precursor-major build keyed only at end; peaks replaced mid-build certified, 21/22 vs 22/22
+r15e.H20	2026-12	#136	massspec	codex-136-final	final	codex		H	F	STALE	R6	none	fixed	covered	totals computation fixed without key revision; old wrong totals and NaN-knot stage reused on HEAD
+r15e.H21	2026-12	#136	massspec	codex-136-final	final	codex		H	F	DESTROY	R15	none	fixed	covered	cleanup by path after failed verification deletes a replacement directory moved into its name
+r15e.H22	2026-12	#136	massspec	codex-136-final	final	codex		H	F	ENV	R12	none	fixed	checklist-added	lexical abspath collapses link/..; reads and writes cache into a sibling bundle of another run
+r15e.M25	2026-12	#136	massspec	codex-136-final	final	codex		M	F	ENV	R12	none	fixed	checklist-added	single files read with hive partition inference; level=1 ancestor crashes, adds column, breaks workers
+r15e.M26	2026-12	#136	massspec	codex-136-final	final	codex		M	F	SCALE	R9	none	fixed	covered	forced i+1 includes a whole oversized interval; 2.1M-element gather against 1M cap
+r15e.M27	2026-12	#136	massspec	codex-136-final	final	codex		M	P	VAL	R1	none	fixed	checklist-added	np.float32/np.int64 shadow settings pass checks, fail JSON after outputs written; dirs left behind
+codex142.H1	2026-12-30	#142	tooling	codex-142-final	final	codex		H	N	DESTROY	R15	none	fixed	check-added	Copying tests onto the parent wrote through a symlink into the caller's tracked file
+codex142.H2	2026-12-30	#142	tooling	codex-142-final	final	codex		H	N	DESTROY	R15	none	fixed	check-added	Without --head the change's tests ran inside the developer's checkout
+codex142.H3	2026-12-30	#142	tooling	codex-142-final	final	codex		H	P	TEST	R13	none	fixed	check-added	Fixture, teardown and unrelated exceptions on the parent certified as fails-before
+codex142.H4	2026-12-30	#142	tooling	codex-142-final	final	codex		H	N	TEST	R13	none	fixed	check-added	A failed, empty or unconfigured pytest run passed --strict; return codes discarded
+codex142.M1	2026-12-30	#142	tooling	codex-142-final	final	codex		M	N	ENV	R12	none	fixed	check-added	SIGTERM or a failed second worktree left helper worktrees registered
+codex142.M2	2026-12-30	#142	tooling	codex-142-final	final	codex		M	N	TEST	R13	none	fixed	check-added	Renames, deletions and spaces in test paths lost or mis-split
+codex142.M3	2026-12-30	#142	tooling	codex-142-final	final	codex		M	N	TEST	R13	none	fixed	check-added	A changed conftest or pytest.ini manufactured fails-before without a code change
+codex142.M4	2026-12-30	#142	tooling	codex-142-final	final	codex		M	N	TEST	R13	none	fixed	check-added	missing-api judged by text: a None return or an assertion message naming NameError
+codex142.M5	2026-12-30	#142	tooling	codex-142-final	final	codex		M	P	TEST	R13	none	fixed	check-added	Module-level skips read as missing-api before and fails-now after
+codex142.M6	2026-12-30	#142	tooling	codex-142-final	final	codex		M	N	TEST	R13	none	fixed	check-added	A base that is not an ancestor produced convincing false evidence
+codex142.M7	2026-12-30	#142	tooling	codex-142-final	final	codex		M	N	DESTROY	R15	none	fixed	checklist-added	Review scratch shared between runs of one branch; probes rerun unread; credentials inherited
+codex142.M8	2026-12-30	#142	tooling	codex-142-final	final	codex		M	N	OBS	R17	none	fixed	process-changed	Ledger could not measure zero-finding runs, coverage, disposition or rule retirement
+codex142.L1	2026-12-30	#142	tooling	codex-142-final	final	codex		L	P	DOC	R14	none	fixed	one-off	Shares stated without exact population; 77 % misattributed; 12-29 rows called 12-30
+codex142.L2	2026-12-30	#142	tooling	codex-142-final	final	codex		L	P	DUAL	R4	none	fixed	process-changed	Reviewer routing and category ownership disagreed between review.md, the skill and agents
+codex142.L3	2026-12-30	#142	tooling	codex-142-final	final	codex		L	N	PLAN	none	none	fixed	process-changed	Skill lacked plan verification, PREV_HEAD, a final round value and re-checks after it
+codex142.L4	2026-12-30	#142	tooling	codex-142-final	final	codex		L	N	DOC	R14	none	fixed	one-off	review-general's command not executable (no python, file not executable)
+codex142.L5	2026-12-30	#142	tooling	codex-142-final	final	codex		L	N	PLAN	none	none	fixed	process-changed	M-step had no merge-blocking rule for Highs, owners for deferrals or one promotion threshold
