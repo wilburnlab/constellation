@@ -204,7 +204,12 @@ def test_shuffles_do_not_depend_on_input_order(tmp_path: Path) -> None:
 
 
 def test_protein_reversal(fasta: Path) -> None:
-    lib = build_search_space([fasta], _settings(decoys=(DecoySet("reverse-protein"),)))
+    # without initiator-Met excision, which reverse-protein is refused
+    # beside since decision 126 (the Claude review of decision 125, M-2)
+    lib = build_search_space([fasta], _settings(
+        decoys=(DecoySet("reverse-protein"),),
+        digestion=Digestion(missed_cleavages=1, min_length=4, max_length=30, excise_initiator_met=False),
+    ))  # fmt: skip
     acc = lib.proteins.column("accession").to_pylist()
     assert acc == ["sp|P1|ONE_TEST", "sp|P2|TWO_TEST", "DECOY_sp|P1|ONE_TEST", "DECOY_sp|P2|TWO_TEST"]
     assert lib.proteins.column("is_decoy").to_pylist() == [False, False, True, True]

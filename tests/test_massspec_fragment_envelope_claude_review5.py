@@ -152,7 +152,7 @@ def test_l2_a_list_scan_becomes_the_plan_s_own_array():
 
 @pytest.mark.parametrize("seq", [
     "PEPTIDEK[Label:13C(6)15N(2)|INFO:x]", "PEPTIDEK[Label:13C(6)15N(2)|Obs:+8.0142]",
-    "PEPTIDEK[INFO:x|Label:13C(6)15N(2)]", "[Label:13C(6)15N(2)|INFO:x]-PEPTIDEK", "[Label:13C(6)15N(2)]-PEPTIDEK",
+    "PEPTIDEK[INFO:x|Label:13C(6)15N(2)]", "[Label:13C(6)15N(2)|INFO:x]-KPEPTIDE", "[Label:13C(6)15N(2)]-KPEPTIDE",
 ])  # fmt: skip
 def test_m2_a_label_spelled_with_a_pipe_tag_warns_and_is_marked(tmp_path, seq):
     """M-2: ``[Label:13C(6)15N(2)|INFO:x]`` compiled at K8's m/z and its own
@@ -170,6 +170,18 @@ def test_m2_a_label_spelled_with_a_pipe_tag_warns_and_is_marked(tmp_path, seq):
         r = sweep(bundle, plan, SweepSettings(tolerances={1: (20.0, "ppm")}), reducers=[XicTraceReducer()])
     assert len(_experimental(caught)) == 1
     assert json.loads(r.metadata["xic_trace"][EXPERIMENTAL_KEY])
+
+
+@pytest.mark.parametrize("seq", ["[Label:13C(6)15N(2)|INFO:x]-PEPTIDEK", "[Label:13C(6)15N(2)]-PEPTIDEK"])
+def test_m2_an_n_terminal_label_its_first_residue_cannot_hold_is_refused(seq):
+    """M-2's N-terminal cases on a proline since the merge of §2 with §1.3:
+    six ¹³C and two ¹⁵N are more than P1 and its N-terminus hold, which core
+    refuses (§2's science F5) where §1.3 alone warned of it and compiled it
+    at K8's m/z; on a first lysine (above) it compiles and warns."""
+    from constellation.core.sequence.protein import ImpossibleCompositionError
+
+    with pytest.raises(ImpossibleCompositionError, match="takes more"):
+        compile_queries(_targets([(seq, 2)]), levels=[1])
 
 
 @pytest.mark.parametrize("seq", ["PEPTIDEK", "PEPTIDEM[Oxidation]K", "PEPTIDEK[INFO:x]", "PEPTIDEK[INFO:x|Oxidation]",

@@ -82,8 +82,7 @@ def test_h1_a_legacy_plan_of_the_old_formula_reading_is_refused(tmp_path, tag, l
         QueryPlan.read(_as_legacy(tmp_path / "p"))
 
 
-@pytest.mark.parametrize("sequence", ["M[UNIMOD:162]K", "A[Formula:Se]K", "A[Formula:Fe]K", "AAAG[Label:18O(2)]K",
-                                      "AAAG[Label:2H(4)]K"])  # fmt: skip
+@pytest.mark.parametrize("sequence", ["M[UNIMOD:162]K", "A[Formula:Se]K", "A[Formula:Fe]K"])
 def test_h1_a_legacy_ms1_plan_of_a_composition_now_unmodelled_is_refused(tmp_path, sequence):
     """H1 (b): an MS1-only plan stores no envelope, so nothing held its
     channels to this code's chemistry: selenium, iron, ¹⁸O and ²H plans from
@@ -99,6 +98,17 @@ def test_h1_a_legacy_ms1_plan_of_a_composition_now_unmodelled_is_refused(tmp_pat
     pq.write_table(_set(c, "abundance", old.astype(np.float32)), path)
     with pytest.raises(ValueError, match="MS1 abundances"):
         QueryPlan.read(_as_legacy(tmp_path / "p"))
+
+
+@pytest.mark.parametrize("sequence", ["AAAG[Label:18O(2)]K", "AAAG[Label:2H(4)]K"])
+def test_h1_a_label_its_internal_residue_cannot_hold_is_refused_at_compile(sequence):
+    """H1 (b)'s ¹⁸O and ²H cases since the merge of §2 with §1.3: a label
+    naming more atoms than its internal glycine holds is refused in core
+    (§2's science F5), so no plan of it is written to be read again."""
+    from constellation.core.sequence.protein import ImpossibleCompositionError
+
+    with pytest.raises(ImpossibleCompositionError, match="takes more"):
+        _plan(sequence, levels=(1,))
 
 
 @pytest.mark.parametrize("sequence", ["A[formula:H-2]K", "A[Formula:H-2]K", "PEPTIDEK", "M[UNIMOD:162]K"])
