@@ -61,7 +61,13 @@ def _proto_llr(inten, pct, shift_hits, e, cls, gb, W, prm, *, selected=False, ex
     p = (shift_hits + 0.5) / (41 if exposed is None else np.asarray(exposed) + 1)
     rate = -np.log1p(-p) * W / 20.0
     q = np.clip(1 - np.exp(-np.asarray(prm["kappa"])[cls] * rate), 1e-4, 0.98)
-    ib = np.clip(np.searchsorted(INT_EDGES, np.log10(np.maximum(inten, 1))), 0, len(INT_EDGES))
+    # The pilot's float32 log10, correctly rounded: numpy's float32 kernel
+    # differs in its last bit between CPUs (D65), which moved a pinned
+    # intensity at an edge from bin 3 to bin 4 on some CI runners.
+    inten = np.asarray(inten)
+    li = np.log10(np.maximum(inten, 1).astype(np.float64))
+    ib = np.clip(np.searchsorted(INT_EDGES, li.astype(inten.dtype) if inten.dtype == np.float32 else li), 0,
+                 len(INT_EDGES))  # fmt: skip
     pb = np.clip(np.searchsorted(PCT_EDGES, pct, side="right") - 1, 0, 9)
     sig = np.asarray(prm["sig"])[ib]
     fR, fN = np.asarray(prm["fR"])[pb], np.asarray(prm["fN"])[pb]

@@ -32,6 +32,7 @@ from constellation.massspec.search.ladder.model import (
     PCT_EDGES,
     SHADOW_PPM,
     LadderParameters,
+    intensity_bins,
 )
 from constellation.massspec.search.ladder.parameters import ParameterSet
 from constellation.massspec.search.ladder.replay import PilotRows, pilot_rows
@@ -168,7 +169,7 @@ def fit_pilot_mode(
     t_ion = train_pairs[gid] & inwin
     m = t_ion & matched
     ee, cc = e[m], cls[m]
-    ib = np.clip(np.searchsorted(INT_EDGES, np.log10(np.maximum(inten[m], 1))), 0, len(INT_EDGES))
+    ib = intensity_bins(inten[m])  # the same float32 log10 on every CPU (D65)
     pb = np.clip(np.searchsorted(PCT_EDGES, pct[m], side="right") - 1, 0, 9)
     lam, mu, sg, fR = np.full(N_CLASSES, 0.5), 0.0, np.full(_NI, 3.0), np.ones(10)
     r = np.zeros(ee.size)
