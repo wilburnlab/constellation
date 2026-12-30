@@ -672,7 +672,11 @@ def sweep_precursor_major(source, plan: QueryPlan, settings, reducers: Sequence,
     # sweep around it has (the fifth Claude review of §1.3, L-1).
     from constellation.massspec.sweep.queries import _EXPERIMENTAL_WARNED, begin_experimental
 
-    experimental, warned = begin_experimental(plan, any(lv in plan.levels for lv in (settings.shadows or {})))
+    shadowed = any(lv in plan.levels and sh.exclude_own for lv, sh in (settings.shadows or {}).items())
+    experimental, warned = begin_experimental(plan, shadowed)
+    # The whole plan's paths reach every unit's batches (D63), as ``sweep``
+    # hands them on.
+    settings = replace(settings, _experimental=tuple(plan.experimental_paths(levels=plan.levels, shadows=shadowed)))
     try:
         result = _sweep_precursor_major(source, plan, settings, reducers, workers, work_dir, progress, window,
                                         spill_dir=spill_dir, read=read)  # fmt: skip
@@ -680,10 +684,14 @@ def sweep_precursor_major(source, plan: QueryPlan, settings, reducers: Sequence,
         if warned is not None:
             _EXPERIMENTAL_WARNED.reset(warned)
     if experimental:
+        from constellation.massspec.sweep.engine import _merge_experimental
         from constellation.massspec.sweep.queries import EXPERIMENTAL_KEY
 
         for name in result.schemas:
             result.metadata[name] = {**result.metadata.get(name, {}), EXPERIMENTAL_KEY: json.dumps(experimental).encode()}
+            # The reducer's own paths kept beside the sweep's (Codex's third
+            # review of PR A, M4).
+            _merge_experimental(result, name)
     return result
 
 

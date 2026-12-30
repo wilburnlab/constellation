@@ -203,6 +203,13 @@ class SweepSettings:
     #: :func:`sweep` and handed to every reader (each shard hashed the bundle
     #: again, until Codex's third review of §1.5). Not a setting.
     _run: str | None = field(default=None, repr=False, compare=False)
+    #: The experimental paths the sweep's whole plan takes
+    #: (``QueryPlan.experimental_paths``, as :func:`begin_experimental`
+    #: finds them), set once by :func:`sweep` and handed to every batch: a
+    #: reducer marks its rows by the sweep's plan, not its batch's, which
+    #: under precursor-major is a unit's (ladder-evidence D63). Not a
+    #: setting.
+    _experimental: tuple[str, ...] | None = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         from constellation.massspec.sweep.features import normalize
@@ -992,6 +999,17 @@ def _group_shadows(block, rows, channel_mz, charge, channel_query, ordinal, m, e
     first (132 MB for 2,000 such queries over one window). The (query, scan)
     pairs are built a budget of them at a time too. Each cell is matched in
     its own scan alone (:func:`_shadow_rows`)."""
+    # The group's measured points, made once for every chunk of its cells
+    # (Codex's second re-review of PR A, C: made per chunk, a growing group
+    # was compacted once per budget of cells, quadratic in its scans).
+    points = None
+
+    def group_points():
+        nonlocal points
+        if points is None:
+            points = _shadow_points(block, rows, shadowed)
+        return points
+
     if shadowed.cells == "matched":
         if m is None or m.n == 0:
             return Shadows.empty()
@@ -1002,7 +1020,7 @@ def _group_shadows(block, rows, channel_mz, charge, channel_query, ordinal, m, e
             keep = np.r_[True, (cell_row[1:] != cell_row[:-1]) | (cell_channel[1:] != cell_channel[:-1])]
             cell_row, cell_channel = cell_row[keep], cell_channel[keep]
         return _shadow_rows(block, rows, channel_mz, charge, channel_query, ordinal, cell_row, cell_channel,
-                            shadowed, level, kw, own)  # fmt: skip
+                            shadowed, level, kw, own, points=group_points())  # fmt: skip
     if channel_query.size == 0 or rows.size == 0:
         return Shadows.empty()
     # The group's queries, each with its channels together.
@@ -1025,7 +1043,7 @@ def _group_shadows(block, rows, channel_mz, charge, channel_query, ordinal, m, e
             n = n_ch[q]
             out.append(_shadow_rows(block, rows, channel_mz, charge, channel_query, ordinal,
                                     np.repeat(pair_row[at:stop], n), ragged_arange(start[q], n), shadowed, level,
-                                    kw, own))  # fmt: skip
+                                    kw, own, points=group_points()))  # fmt: skip
             done, at = int(ends[stop - 1]), stop
 
     fixed = np.zeros(queries.size, bool) if assigned is None else assigned[queries] >= 0
@@ -1071,9 +1089,22 @@ def _shadow_budget(shadowed: ShadowSettings, kw) -> int:
 _SHADOW_ARRAYS = 8
 
 
+def _shadow_points(block, rows, shadowed: ShadowSettings) -> tuple:
+    """The points a group's shadows are looked for among: its scans' points
+    (m/z, intensity, offsets, rows), under ``measured`` without those of no
+    measured intensity (``shadows.measured_points``, the rows then
+    renumbered 0.. in ``rows``' order)."""
+    from constellation.massspec.sweep.shadows import measured_points
+
+    points = (block.mz, block.intensity, block.offsets, rows)
+    if shadowed.measured:
+        points = measured_points(block.mz, block.intensity, block.offsets, rows) or points
+    return points
+
+
 def _shadow_rows(block, rows, channel_mz, charge, channel_query, ordinal, cell_row, cell_channel,
-                 shadowed: ShadowSettings, level: int, kw,
-                 own: np.ndarray | None = None) -> Shadows:  # fmt: skip
+                 shadowed: ShadowSettings, level: int, kw, own: np.ndarray | None = None, *,
+                 points: tuple | None = None) -> Shadows:  # fmt: skip
     """The shadows of the cells (``cell_row``, ``cell_channel``) that have
     any, a bounded chunk of them at a time, each cell's positions matched in
     its own scan alone (``shadows.shadow_cells``). A cell whose channel its
@@ -1086,12 +1117,16 @@ def _shadow_rows(block, rows, channel_mz, charge, channel_query, ordinal, cell_r
     and not in a rate over ``exposed``; Codex's third review of §1.5 found
     40 hits over 39 exposed). A position on the cell's ion's own isotopes
     (``own``: each channel's ``shadows.own_positions`` bit mask, from
-    ``QueryPlan.own_positions_at``) is neither (M7, M2, S2)."""
+    ``QueryPlan.own_positions_at``) is neither (M7, M2, S2). ``points`` are
+    the group's (:func:`_shadow_points`), made once by the caller for all
+    its calls."""
     from constellation.massspec.sweep.shadows import exposure
 
     budget = _shadow_budget(shadowed, kw)
     ledger = getattr(block, "ledger", None)
     ledger_rows = getattr(block, "ledger_rows", None)
+    if points is None:
+        points = _shadow_points(block, rows, shadowed)
     out = []
     for a in range(0, cell_row.size, budget):
         cr, cc = cell_row[a : a + budget], cell_channel[a : a + budget]
@@ -1100,8 +1135,8 @@ def _shadow_rows(block, rows, channel_mz, charge, channel_query, ordinal, cell_r
             if not seen.all():
                 cr, cc = cr[seen], cc[seen]
         mine = None if own is None else np.asarray(own, np.int64)[cc]
-        at, count, intensity, hits = shadow_cells(block.mz, block.intensity, block.offsets, rows, channel_mz,
-                                                  charge, cr, cc, shadowed, finite=True, own=mine,
+        at, count, intensity, hits = shadow_cells(*points, channel_mz, charge, cr, cc, shadowed, finite=True,
+                                                  measured=shadowed.measured, own=mine,
                                                   max_elements=kw.get("max_elements"))  # fmt: skip
         if at.size == 0:
             continue
@@ -1415,7 +1450,9 @@ def sweep(
     # A labelled plan takes experimental paths (PI, 2026-12-26: no labelled
     # test data): warned once a sweep, here, and named in every output's
     # metadata; its parts and workers do not warn again.
-    experimental, warned = begin_experimental(plan, any(lv in plan.levels for lv in (settings.shadows or {})))
+    shadowed = any(lv in plan.levels and sh.exclude_own for lv, sh in (settings.shadows or {}).items())
+    experimental, warned = begin_experimental(plan, shadowed)
+    settings = replace(settings, _experimental=tuple(plan.experimental_paths(levels=plan.levels, shadows=shadowed)))
     try:
         if layout == "precursor_major":
             from constellation.massspec.sweep.precursor_major import sweep_precursor_major
@@ -1482,7 +1519,33 @@ def sweep(
     if stamp:
         for name in result.schemas:
             result.metadata[name] = {**result.metadata.get(name, {}), **stamp}
+            _merge_experimental(result, name)
     return result
+
+
+def experimental_union(*raws: bytes | None) -> bytes | None:
+    """The experimental paths several marks name (``EXPERIMENTAL_KEY``
+    values, JSON lists), each once, in the order first named; None for none."""
+    paths: list[str] = []
+    for raw in raws:
+        for path in [] if raw is None else json.loads(raw):
+            if path not in paths:
+                paths.append(path)
+    return json.dumps(paths).encode() if paths else None
+
+
+def _merge_experimental(result: SweepResult, name: str) -> None:
+    """The output ``name``'s experimental mark, as the result's metadata
+    carries it to ``table`` and ``write``: the reducer's own (its output
+    schema's, which may name paths beyond the sweep's, D63) and the sweep's,
+    in that order (Codex's third review of PR A, M4: the sweep's stamp
+    replaced the reducer's, so its part files named three paths and its
+    table two)."""
+    own = (result.schemas[name].metadata or {}).get(EXPERIMENTAL_KEY)
+    stamped = result.metadata.get(name, {}).get(EXPERIMENTAL_KEY)
+    merged = experimental_union(own, stamped)
+    if merged is not None:
+        result.metadata[name] = {**result.metadata.get(name, {}), EXPERIMENTAL_KEY: merged}
 
 
 def _window(source, scan_range, rt_range) -> tuple[int, int] | None:

@@ -75,6 +75,7 @@ __all__ = [
     "shadow_cells",
     "positions",
     "exposure",
+    "measured_points",
     "isotope_bounds",
     "own_positions",
     "own_loss_positions",
@@ -146,6 +147,11 @@ class ShadowSettings:
     #: table stores a count as (a larger count was stored negative on disk
     #: and whole in memory, until Codex's second review of §1.5).
     cap: int = 40
+    #: Only a point of measured intensity (finite and above 0) is a hit:
+    #: what the ladder scorer takes as a candidate, so its chance rate is of
+    #: the event it scores (Codex's re-review of the ladder scorer, #5: 20
+    #: zero-intensity points at empty positions counted as 20 hits).
+    measured: bool = False
     #: An own isotope below this share of its ion's apex is not its own
     #: (:data:`OWN_ISOTOPE_FLOOR`, the PI's); 0 keeps every isotope to the
     #: reach.
@@ -159,6 +165,12 @@ class ShadowSettings:
     #: lighter forms.
     enrichment: float = 0.99
     label_enrichment: Any = ()
+    #: Whether a position on the ion's own isotopes is left out of its count
+    #: (:func:`own_positions`; the default). False counts every position, as
+    #: the pilot the ladder's parity configuration reproduces did (the
+    #: Claude review of PR A after the §1.3 merge, science F2: parity's
+    #: chance rate is (h + ½)/41 over all 40 positions, so h is out of 40).
+    exclude_own: bool = True
     #: The neutral losses (of :data:`OWN_LOSSES`) whose forms of a fragment
     #: ion, and their isotopes, are taken as the ion's own among its
     #: shadows (:func:`own_loss_positions`; MS2 fragment channels only).
@@ -251,6 +263,17 @@ class ShadowSettings:
             raise ValueError(f"a shadow count's cap is at most {MAX_CAP}, what the shadow table stores a count as "
                              f"(int16), and at least 1, not {cap}")  # fmt: skip
         object.__setattr__(self, "cap", int(cap))
+        if not isinstance(self.measured, (bool, np.bool_)):
+            raise ValueError(f"a shadow's measured must be True or False, not {self.measured!r}")
+        object.__setattr__(self, "measured", bool(self.measured))
+        if not isinstance(self.exclude_own, (bool, np.bool_)):
+            raise ValueError(f"a shadow's exclude_own must be True or False, not {self.exclude_own!r}")
+        object.__setattr__(self, "exclude_own", bool(self.exclude_own))
+        # A loss form is taken as the ion's own only where its own positions
+        # are left out at all (the merge of §1.3's own_losses into PR A).
+        if self.own_losses and not self.exclude_own:
+            raise ValueError("own_losses leaves loss forms out of a count as the ion's own; with exclude_own=False "
+                             "nothing is left out, so it cannot be set")  # fmt: skip
         floor = self.own_floor
         if isinstance(floor, (bool, np.bool_)) or not isinstance(floor, (int, np.integer, float, np.floating)) \
                 or not np.isfinite(floor) or not 0.0 <= float(floor) < 1.0:  # fmt: skip
@@ -267,8 +290,12 @@ class ShadowSettings:
         """The settings as plain data, for an output's metadata."""
         return {"count": self.count, "cells": self.cells, "tolerance_ppm": self.tolerance_ppm,
                 "shifts": list(self.shifts), "spacing": self.spacing, "cap": self.cap,
+                "measured": self.measured,
                 "own_floor": self.own_floor, "enrichment": self.enrichment,
                 "label_enrichment": dict(self.label_enrichment),
+                # Only when off, so the description (and every key made of
+                # it) of settings that exclude, as all did before, is as it was.
+                **({} if self.exclude_own else {"exclude_own": False}),
                 # Only when set, so the default's metadata is what it was
                 # before the option (decision 89).
                 **({"own_losses": list(self.own_losses)} if self.own_losses else {})}  # fmt: skip
@@ -577,7 +604,7 @@ def own_positions(isotope: np.ndarray, bottom: np.ndarray, top: np.ndarray, chan
         raise TypeError("own_positions takes ShadowSettings")
     isotope = np.asarray(isotope, np.int64)
     n = isotope.size
-    if settings.count == "points" or n == 0:
+    if settings.count == "points" or not settings.exclude_own or n == 0:
         return np.zeros(n, np.int64)
     bottom = np.asarray(bottom, np.int64)
     top = np.asarray(top, np.int64)
@@ -956,6 +983,7 @@ def shadow_cells(
     settings: ShadowSettings,
     *,
     finite: bool = False,
+    measured: bool = False,
     own: np.ndarray | None = None,
     **kernel,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
@@ -975,18 +1003,25 @@ def shadow_cells(
     point of non-finite m/z is never
     a hit; ``finite`` says the caller has dropped them (a sweep's blocks
     have none), so the group's points are not looked over again for each
-    call. Of ``kernel``, ``max_elements`` bounds the points gathered at once
-    for the most intense of each position (:func:`_interval_max`; the
-    Claude review of §1.5: the caller's budget did not reach it), the rest
-    not needed: the rows are the kernels'."""
+    call. Under ``settings.measured`` a point whose intensity is not finite
+    and above 0 is no hit either; ``measured`` says the caller has dropped
+    those too (:func:`measured_points`). Of ``kernel``, ``max_elements``
+    bounds the points gathered at once for the most intense of each position
+    (:func:`_interval_max`; the Claude review of §1.5: the caller's budget
+    did not reach it), the rest not needed: the rows are the kernels'."""
     from constellation.massspec.sweep.kernel import _finite_points, _half
 
     none = (np.empty(0, np.int64), np.empty(0, np.int64), np.empty(0, np.float64), np.empty(0, np.int64))
     if cell_row.size == 0:
         return none
-    compact = None if finite else _finite_points(points_mz, points_intensity, offsets, rows)
+    if settings.measured and not measured:
+        compact = measured_points(points_mz, points_intensity, offsets, rows)
+    elif not (finite or measured):
+        compact = _finite_points(points_mz, points_intensity, offsets, rows)
+    else:
+        compact = None
     if compact is not None:
-        points_mz, points_intensity, offsets, rows, _ = compact
+        points_mz, points_intensity, offsets, rows = compact[:4]
     pos = positions(channel_mz[cell_channel], channel_charge[cell_channel], settings)
     n_cells, k = pos.shape
     q = pos.ravel()
@@ -1016,6 +1051,25 @@ def shadow_cells(
     intensity = np.where(hit2[cell], top2[cell], 0.0).sum(axis=1) / count
     hits = (hit2[cell].astype(np.int64) << np.arange(k, dtype=np.int64)[None, :]).sum(axis=1)
     return cell, count, intensity, hits
+
+
+def measured_points(points_mz: np.ndarray, points_intensity: np.ndarray, offsets: np.ndarray, rows: np.ndarray):
+    """The scans ``rows`` without their points of non-finite m/z or of an
+    intensity that is not finite and above 0: (m/z, intensity, offsets,
+    rows), the rows renumbered 0.. in the order given, or None when every
+    point is kept. Kept points stay in their scan's order."""
+    from constellation.massspec.sweep.kernel import _scan_points
+
+    flat, row_of, _ = _scan_points(offsets, rows)
+    inten = points_intensity[flat]
+    with np.errstate(invalid="ignore"):
+        keep = np.isfinite(points_mz[flat]) & np.isfinite(inten) & (inten > 0)
+    if keep.all():
+        return None
+    flat, row_of = flat[keep], row_of[keep]
+    new_offsets = np.zeros(rows.size + 1, np.int64)
+    np.cumsum(np.bincount(row_of, minlength=rows.size), out=new_offsets[1:])
+    return points_mz[flat], points_intensity[flat], new_offsets, np.arange(rows.size, dtype=np.int64)
 
 
 #: The most points :func:`_interval_max` gathers at once.
