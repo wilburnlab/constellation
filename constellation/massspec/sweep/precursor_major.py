@@ -74,7 +74,7 @@ _CACHE: dict[str, Any] = {}
 _STATS: dict[str, int] = {}
 
 
-def _refuse(source, plan: QueryPlan, settings) -> PrecursorMajor:
+def _refuse(source, plan: QueryPlan, settings, read=None) -> PrecursorMajor:
     if isinstance(source, pa.Table):
         raise ValueError("a table of points has no precursor-major layout: give a bundle, or sweep scan-major")
     if settings.claims:
@@ -95,8 +95,13 @@ def _refuse(source, plan: QueryPlan, settings) -> PrecursorMajor:
             f"the point feature(s) {', '.join(whole)} rank a whole MS1 scan's points, and a precursor-major "
             "sweep reads each unit's m/z slice of them: sweep with layout='scan_major' for them at MS1"
         )
+    if settings.shadows_for(1) is not None and 1 in plan.levels:
+        raise ValueError(
+            "MS1 shadows lie up to 23 lattice steps from each channel, and a precursor-major sweep reads each "
+            "unit's MS1 points within its channels' tolerance: sweep with layout='scan_major' for them at MS1"
+        )
     bundle = Path(source)
-    layout = find_precursor_major(bundle)
+    layout = find_precursor_major(bundle, read=read)
     if layout is None:
         raise ValueError(
             f"{bundle} has no current precursor-major layout: write it with `constellation massspec "
@@ -105,12 +110,16 @@ def _refuse(source, plan: QueryPlan, settings) -> PrecursorMajor:
     return layout
 
 
-def _ledger(bundle: Path, layout: PrecursorMajor, window: tuple[int, int] | None) -> Ledger:
+def _ledger(bundle: Path, layout: PrecursorMajor, window: tuple[int, int] | None, *, source=None,
+            axis=None) -> Ledger:  # fmt: skip
     """The scan-major sweep's ledger: every scan, with the points of those
-    the sweep reads (all levels, in the range when there is one)."""
+    the sweep reads (all levels, in the range when there is one), of the run
+    ``source`` (as the sweep's parent read it; None where no reducer joins
+    by run, ``engine.joins_by_run``, and nothing is read for it), its
+    acquired ranges on ``axis``."""
     from constellation.massspec.sweep.engine import _scan_metadata
 
-    ledger = _scan_metadata(bundle, window)
+    ledger = _scan_metadata(bundle, window, source=source, axis=axis)
     counts = layout.scans()
     scan = counts.column("scan").to_numpy().astype(np.int64)
     n = counts.column("n_points").to_numpy().astype(np.int64)
@@ -305,7 +314,8 @@ def _eligible_scans(plan: QueryPlan, ledger: Ledger, level: int, window, scans_o
         if scans_of_windows is None else scans_of_windows  # fmt: skip
     if not has.any():
         return np.empty(0, np.int64)
-    t0, t1 = float(plan.rt_lo[has].min()), float(plan.rt_hi[has].max())
+    rt_lo, rt_hi = plan.rt_bounds(level)
+    t0, t1 = float(rt_lo[has].min()), float(rt_hi[has].max())
     rt = ledger.rt[rows]
     rows = rows[(rt >= t0) & (rt <= t1)]
     scan = ledger.scan[rows]
@@ -408,7 +418,10 @@ def _ms1_intervals(plan: QueryPlan, settings, axis) -> np.ndarray:
     if mz.size == 0:
         return np.empty((0, 2))
     value, unit = settings.tolerance(1)
-    half = mz * value * 1e-6 if unit == "ppm" else np.full(mz.size, float(value))
+    if channels.tolerance is not None:
+        # A channel's own tolerance (window channels, §1.5).
+        value, unit = channels.tolerance, channels.tolerance_unit
+    half = mz * value * 1e-6 if unit == "ppm" else np.broadcast_to(np.asarray(value, np.float64), mz.shape)
     shift = 0.0
     if axis is not None:
         _, ys = axis.knots(1)
@@ -543,8 +556,9 @@ def _worker_state(bundle: str, window, settings, sweep_id: str, layout: Precurso
         # since then has another key in its marker.
         if not stages.is_done(layout.root, layout.key):
             raise ValueError(f"{b}: its precursor-major layout changed during the sweep")
-        ledger = _ledger(b, layout, window)
-        _CACHE.update(sweep=sweep_id, ledger=ledger, order=ledger.order(), axis=_load_axis(b, settings))
+        axis = _load_axis(b, settings)
+        ledger = _ledger(b, layout, window, source=settings._run, axis=axis)
+        _CACHE.update(sweep=sweep_id, ledger=ledger, order=ledger.order(), axis=axis)
     return _CACHE["ledger"], _CACHE["order"], _CACHE["axis"]
 
 
@@ -626,7 +640,7 @@ def _unit_task(work: str, index: int, unit: QueryPlan, blocks: list, ledger: Led
                 _STATS["gate_first_matched"] = _STATS.get("gate_first_matched", 0) + int(passing.sum())
                 found = _MapOut.concat([_map_block(block, batch_plan, settings, evidence=False, only=passing)
                                         for block in blocks]) if passing.any() else _MapOut.concat([])  # fmt: skip
-                out = _MapOut(found.matches, ev.evidence, ev.claims)
+                out = _MapOut(found.matches, ev.evidence, ev.claims, shadows=found.shadows)
             else:
                 out = _MapOut.concat([_map_block(block, batch_plan, settings) for block in blocks])
             batch = _batch(batch_plan, queries, out, ledger, order, settings, None)
@@ -645,8 +659,10 @@ def _unit_task(work: str, index: int, unit: QueryPlan, blocks: list, ledger: Led
 
 
 def sweep_precursor_major(source, plan: QueryPlan, settings, reducers: Sequence, workers: int,
-                          work_dir, progress, window, *, spill_dir=None):  # fmt: skip
-    """The sweep, read precursor-major (module docstring)."""
+                          work_dir, progress, window, *, spill_dir=None, read=None):  # fmt: skip
+    """The sweep, read precursor-major (module docstring). ``read``: the
+    bundle's files as the parent read them for the run's identity, so the
+    layout's key is made from the same read (``precursor_major.read_bundle``)."""
     from constellation.massspec.bundle import read_bundle_manifest
     from constellation.massspec.sweep.engine import (
         SweepResult,
@@ -658,7 +674,7 @@ def sweep_precursor_major(source, plan: QueryPlan, settings, reducers: Sequence,
         own_dir,
     )
 
-    layout = _refuse(source, plan, settings)
+    layout = _refuse(source, plan, settings, read)
     bundle = Path(source)
     read_bundle_manifest(bundle)
     axis = _load_axis(bundle, settings)
@@ -666,7 +682,7 @@ def sweep_precursor_major(source, plan: QueryPlan, settings, reducers: Sequence,
     # what they read for this sweep only.
     settings = replace(settings, mz_axis=None if axis is None else axis.key)
     sweep_id = uuid.uuid4().hex
-    ledger = _ledger(bundle, layout, window)
+    ledger = _ledger(bundle, layout, window, source=settings._run, axis=axis)
     units, groups = _units_and_groups(plan, ledger, settings.unit_cells)
     tasks = _tasks(groups, workers)
     if work_dir is None:

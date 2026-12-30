@@ -410,3 +410,65 @@ def test_overlapping_channels_share_a_group(tmp_root):
         for g in np.unique(group[q, idx]):
             assert g == idx[group[q, idx] == g].min()
     assert (group[ok] != np.nonzero(ok)[1]).any()  # some channels are not alone at 5 Da
+
+
+def _connected(mz: np.ndarray, half: np.ndarray) -> np.ndarray:
+    """Brute force: channels i and j share a group when a chain of windows,
+    each overlapping the next, joins them; a group named by its lowest index."""
+    n = mz.size
+    group = np.arange(n)
+    changed = True
+    while changed:
+        changed = False
+        for i in range(n):
+            for j in range(n):
+                if abs(mz[i] - mz[j]) <= half[i] + half[j] and group[j] > group[i]:
+                    group[j] = group[i]
+                    changed = True
+    return group
+
+
+def test_overlap_groups_are_unions_of_each_channels_own_window():
+    """Codex's review of §1.5: groups compared neighbours in m/z alone, so a
+    wide window holding a far channel split from it, and the level's
+    tolerance was used for channels with their own."""
+    from constellation.massspec.sweep.dense import _overlap_groups
+
+    # Nested: A (100 ± 5) holds C (104 ± 0.1); B (101 ± 0.1) sits between them.
+    mz = np.array([[101.0, 100.0, 104.0, 120.0, np.nan]])
+    half = np.array([[0.1, 5.0, 0.1, 0.1, np.nan]])
+    ok = np.isfinite(mz)
+    got = _overlap_groups(mz, ok, (half, "Da"))
+    assert got.tolist() == [[0, 0, 0, 3, -1]]
+    # Codex's: three isotopes of a 2+ precursor 0.5017 Th apart, each with its
+    # own 0.6 Da: one group, not [0, 1, 2].
+    iso = 500.0 + np.arange(3) * 1.00335 / 2
+    assert _overlap_groups(iso[None], np.ones((1, 3), bool), (np.full((1, 3), 0.6), "Da")).tolist() == [[0, 0, 0]]
+    rng = np.random.default_rng(5)
+    for _ in range(50):
+        n = int(rng.integers(1, 12))
+        m = np.sort(rng.uniform(100, 110, n))[rng.permutation(n)]
+        h = rng.choice([0.01, 0.3, 2.0], n)
+        got = _overlap_groups(m[None], np.ones((1, n), bool), (h[None], "Da"))[0]
+        np.testing.assert_array_equal(got, _connected(m, h))
+    # One tolerance for all is the groups it always gave.
+    same = _overlap_groups(m[None], np.ones((1, n), bool), (0.3, "Da"))[0]
+    np.testing.assert_array_equal(same, _connected(m, np.full(n, 0.3)))
+
+
+def test_the_dense_view_groups_channels_by_their_own_tolerances(tmp_root):
+    from dataclasses import replace
+
+    run, bundle = _run("dia", tmp_root)
+    plan = compile_queries(_targets(run), levels=[2], rt_window=20.0)
+    frag = plan.fragments
+    tol = np.random.default_rng(3).choice([0.001, 0.5, 4.0], frag.n)
+    plan = replace(plan, fragments=replace(frag, tolerance=tol, tolerance_unit="Da"))
+    batch = _probe(bundle, plan, SweepSettings(tolerances={1: (20.0, "ppm"), 2: (20.0, "ppm")}))[0]
+    d = batch.dense(2)
+    group, ok = d.overlap_group.numpy(), d.channel_valid.numpy()
+    qs = batch.queries
+    for i, q in enumerate(qs):
+        a, z = frag.offsets[q], frag.offsets[q + 1]
+        np.testing.assert_array_equal(group[i, : z - a], _connected(frag.mz[a:z], tol[a:z]))
+    assert (group[ok] != np.nonzero(ok)[1]).any()
