@@ -50,13 +50,25 @@ def repo(tmp_path: Path) -> Path:
     return root
 
 
-def _run(repo: Path, *args: str, base: str = "HEAD~", head: str | None = "HEAD"):
+def _run(
+    repo: Path,
+    *args: str,
+    base: str = "HEAD~",
+    head: str | None = "HEAD",
+    cwd: Path | None = None,
+    env: dict[str, str] | None = None,
+):
     cmd = [sys.executable, str(SCRIPT), "--base", base]
     if head is not None:
         cmd += ["--head", head]
-    env = dict(os.environ, TMPDIR=str(repo.parent / "scratch"))
+    env = dict(os.environ, **(env or {}), TMPDIR=str(repo.parent / "scratch"))
     out = subprocess.run(
-        cmd + list(args), cwd=repo, env=env, capture_output=True, text=True, timeout=300
+        cmd + list(args),
+        cwd=cwd or repo,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=300,
     )
     verdicts = {}
     for line in out.stdout.splitlines():
@@ -193,6 +205,71 @@ def test_strict_needs_evidence(repo: Path):
     _commit(repo)
     out, v = _run(repo, "--strict")
     assert v == {"tests/test_ok.py::test_me": "fails-before"} and out.returncode == 0
+    # Where the parent failed, so a reviewer can check it is the fix's assertion.
+    assert "AssertionError at tests/test_ok.py:3" in out.stdout
+
+
+def test_a_module_broken_on_the_change_is_reported(repo: Path):
+    (repo / "app.py").write_text("new = False\n")
+    _commit(repo)
+    (repo / "tests" / "test_broken.py").write_text(
+        "from app import not_there\ndef test_b():\n    pass\n"
+    )
+    _commit(repo)
+    out, v = _run(repo, "--strict")
+    assert v == {"tests/test_broken.py": "fails-now"}, out.stdout + out.stderr
+    assert out.returncode == 1
+
+
+@pytest.mark.parametrize(
+    "old, message",
+    [
+        ("import pytest\n    pytest.exit('the old code ends the session')", "exited 2"),
+        ("import os\n    os._exit(0)", "wrote no report"),
+    ],
+    ids=["pytest-exit", "no-report"],
+)
+def test_the_parent_ending_pytest_aborts(repo: Path, old: str, message: str):
+    (repo / "app.py").write_text(f"def check():\n    {old}\n")
+    _commit(repo)
+    (repo / "app.py").write_text("def check():\n    return True\n")
+    (repo / "tests" / "test_ok.py").write_text(
+        "from app import check\ndef test_me():\n    assert check()\n"
+    )
+    _commit(repo)
+    out, _ = _run(repo)
+    assert out.returncode == 3 and message in out.stderr, out.stdout + out.stderr
+    _no_leftovers(repo)
+
+
+def test_credentials_are_not_passed_to_the_tests(repo: Path):
+    (repo / "README").write_text("x")
+    _commit(repo)
+    (repo / "tests" / "test_env.py").write_text(
+        "import os\ndef test_env():\n"
+        "    assert 'FAILS_BEFORE_PROBE_TOKEN' not in os.environ\n"
+        "    assert os.environ['FAILS_BEFORE_PROBE_PLAIN'] == '1'\n"
+    )
+    _commit(repo)
+    env = {"FAILS_BEFORE_PROBE_TOKEN": "secret", "FAILS_BEFORE_PROBE_PLAIN": "1"}
+    out, v = _run(repo, env=env)
+    assert v == {"tests/test_env.py::test_env": "passes-before"}, out.stdout
+
+
+def test_test_paths_are_relative_to_the_current_directory(repo: Path):
+    (repo / "app.py").write_text("new = False\n")
+    _commit(repo)
+    (repo / "app.py").write_text("new = True\n")
+    (repo / "tests" / "test_b.py").write_text(
+        "from app import new\ndef test_b():\n    assert new\n"
+    )
+    _commit(repo)
+    out, v = _run(repo, "test_b.py::test_b", cwd=repo / "tests")
+    assert v == {"tests/test_b.py::test_b": "fails-before"}, out.stdout + out.stderr
+    out, _ = _run(repo, "tests/test_nope.py")
+    assert out.returncode == 2 and "does not exist in the change" in out.stderr
+    out, _ = _run(repo, "--strict", base="no-such-ref")
+    assert out.returncode == 2 and "is not a commit" in out.stderr
 
 
 @pytest.mark.parametrize(
@@ -234,16 +311,44 @@ def test_the_working_tree_is_never_run_in_place(repo: Path):
 
 
 def test_a_symlink_in_the_parent_is_never_written_through(repo: Path):
-    target = repo / "tracked"
-    target.write_text("clean")
-    (repo / "tests" / "data").symlink_to(target)
+    # The parent's tests/data is a link to a tracked directory; the change makes it a real directory.
+    # Holding the harness copies the change's tests/data over the parent's: it must replace the link,
+    # never write into what it points at.
+    (repo / "shared").mkdir()
+    shared = repo / "shared" / "x"
+    shared.write_text("clean")
+    (repo / "tests" / "data").symlink_to("../shared")
     _commit(repo)
     (repo / "tests" / "data").unlink()
-    (repo / "tests" / "data").symlink_to("changed-link")
-    (repo / "tests" / "test_t.py").write_text("def test_one():\n    pass\n")
+    (repo / "tests" / "data").mkdir()
+    (repo / "tests" / "data" / "x").write_text("changed")
+    (repo / "tests" / "test_t.py").write_text(
+        "from pathlib import Path\n"
+        "def test_one():\n"
+        "    assert Path('tests/data/x').read_text() == 'changed'\n"
+        "    assert Path('shared/x').read_text() == 'clean'\n"
+    )
     _commit(repo)
-    _run(repo)
-    assert target.read_text() == "clean"
+    out, v = _run(repo)
+    assert out.returncode == 0, out.stdout + out.stderr
+    assert v == {"tests/test_t.py::test_one": "passes-before"}
+    assert shared.read_text() == "clean"
+    _no_leftovers(repo)
+
+
+@pytest.mark.parametrize("target", ["/usr", "../../outside"])
+def test_a_symlink_leaving_the_repository_aborts(repo: Path, target: str):
+    (repo / "app.py").write_text("new = False\n")
+    (repo / "vendor").symlink_to(target)
+    _commit(repo)
+    (repo / "app.py").write_text("new = True\n")
+    (repo / "tests" / "test_t.py").write_text(
+        "from app import new\ndef test_one():\n    assert new\n"
+    )
+    _commit(repo)
+    out, _ = _run(repo, "--strict")
+    assert out.returncode == 3, out.stdout + out.stderr
+    assert "cannot be extracted safely" in out.stderr and "Traceback" not in out.stderr
     _no_leftovers(repo)
 
 
@@ -292,6 +397,30 @@ def test_the_harness_is_held_at_the_change(repo: Path):
     assert set(v.values()) == {"passes-before"}, out.stdout
     assert out.returncode == 1
     assert "conftest.py" in out.stdout and "pytest.ini" in out.stdout
+
+
+@pytest.mark.parametrize(
+    "name, body",
+    [
+        ("pytest.toml", '[pytest]\npython_functions = ["test_*", "check_*"]\n'),
+        (".pytest.toml", '[pytest]\npython_functions = ["test_*", "check_*"]\n'),
+        (".pytest.ini", "[pytest]\npython_functions = test_* check_*\n"),
+    ],
+)
+def test_every_pytest_config_name_is_held(repo: Path, name: str, body: str):
+    if name.endswith(".toml") and int(pytest.__version__.split(".")[0]) < 9:
+        pytest.skip("pytest reads pytest.toml from version 9")
+    (repo / "app.py").write_text("new = False\n")
+    _commit(repo)
+    (repo / "app.py").write_text("new = True\n")
+    (repo / name).write_text(body)
+    (repo / "tests" / "test_c.py").write_text(
+        "from app import new\ndef check_new():\n    assert new\n"
+    )
+    _commit(repo)
+    out, v = _run(repo)
+    assert v == {"tests/test_c.py::check_new": "fails-before"}, out.stdout
+    assert name in out.stdout  # listed as differing from the base
 
 
 def test_an_unrelated_base_is_refused(repo: Path):

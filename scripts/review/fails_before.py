@@ -4,9 +4,10 @@
 The change's test files are run twice: on the change itself, and on the parent's code. Both trees are
 snapshots extracted from git into a private scratch directory, so the caller's checkout is never run,
 written or registered against (no git worktrees are made). The test harness is held fixed at the
-change: the whole ``tests/`` tree and the root pytest configuration (``conftest.py``, ``pytest.ini``,
-``pyproject.toml``, ``setup.cfg``, ``tox.ini``) come from the change on both sides, so the only thing
-that differs is the code under test.
+change: the whole ``tests/`` tree and the root pytest configuration (``conftest.py``, ``pytest.toml``,
+``.pytest.toml``, ``pytest.ini``, ``.pytest.ini``, ``pyproject.toml``, ``setup.cfg``, ``tox.ini``) come
+from the change on both sides, so the only thing that differs is the code under test (and anything
+else outside ``tests/``, such as data files the tests read).
 
 Each selected test gets one verdict:
 
@@ -24,7 +25,11 @@ Each selected test gets one verdict:
     fails-now         fails or errors on the change: fix that first
     skipped-now       skipped or xfailed on the change: not run, so not evidence
 
-Usage, from anywhere inside the repository:
+A fails-before line also gives where the parent failed (``at tests/test_x.py:42``, the last line of the
+test file in the traceback). Check that it is the assertion that names the fix, not one a changed
+output format or an unrelated helper tripped.
+
+Usage, from anywhere inside the repository (test paths are relative to the current directory):
 
     python scripts/review/fails_before.py --base main --head HEAD
     python scripts/review/fails_before.py --base 3c4eee2~1 --head 3c4eee2 tests/test_search_space_d126.py
@@ -37,8 +42,10 @@ of the change (``--allow-unrelated-base`` to override). Scratch goes under ``$TM
 ``/var/tmp``) and is removed afterwards unless ``--keep``.
 
 Exit status: 0 on success; 1 with ``--strict`` unless at least one test is fails-before and every
-other test is fails-before or missing-api; 2 on a usage error; 3 when pytest itself failed on either
-side (usage error, internal error, interruption, nothing selected), with its output.
+other test is fails-before or missing-api; 2 on a usage error (a bad ref, an unrelated base, a test
+path that is not in the change, no test to run); 3 when no evidence could be gathered: pytest failed
+on either side (usage error, internal error, interruption, nothing collected), a commit holds a
+symlink that leaves the repository, or the script itself failed.
 
 Environment variables whose names look like credentials (TOKEN, SECRET, PASSWORD, CREDENTIAL,
 API_KEY, ACCESS_KEY) are removed from the tests' environment. Standard library only.
@@ -57,9 +64,20 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import traceback
 from pathlib import Path, PurePosixPath
 
-HARNESS_FILES = ("conftest.py", "pytest.ini", "pyproject.toml", "setup.cfg", "tox.ini")
+# Every file pytest reads its root configuration from (pytest 9: the first four take precedence).
+HARNESS_FILES = (
+    "conftest.py",
+    "pytest.toml",
+    ".pytest.toml",
+    "pytest.ini",
+    ".pytest.ini",
+    "pyproject.toml",
+    "setup.cfg",
+    "tox.ini",
+)
 EVIDENCE = "fails-before"
 ACCEPTED_WITH_EVIDENCE = {"fails-before", "missing-api"}
 _CREDENTIAL = re.compile(r"TOKEN|SECRET|PASSWORD|CREDENTIAL|API_KEY|ACCESS_KEY", re.I)
@@ -80,6 +98,16 @@ def _exc(call):
         return None, ""
     return call.excinfo.type.__name__, str(call.excinfo.value)[:400]
 
+def _where(item, call):
+    # The last traceback line inside the test's own file: the assertion that failed.
+    if call is None or call.excinfo is None:
+        return None
+    for entry in reversed(call.excinfo.traceback):
+        if str(entry.path) == str(item.path):
+            rel = os.path.relpath(str(item.path), str(item.config.rootpath))
+            return f"{rel}:{entry.lineno + 1}"
+    return None
+
 @pytest.hookimpl(hookwrapper=True)
 def pytest_runtest_makereport(item, call):
     outcome = yield
@@ -87,6 +115,7 @@ def pytest_runtest_makereport(item, call):
     exc, msg = _exc(call)
     _REC["tests"].setdefault(rep.nodeid, {})[rep.when] = {
         "outcome": rep.outcome, "exc": exc, "msg": msg, "xfail": hasattr(rep, "wasxfail"),
+        "where": _where(item, call),
     }
 
 @pytest.hookimpl(hookwrapper=True)
@@ -123,6 +152,10 @@ class Abort(Exception):
     """A run that cannot give evidence; exit status 3."""
 
 
+class Usage(Exception):
+    """A usage error; exit status 2."""
+
+
 def _git(*args: str) -> str:
     out = subprocess.run(["git", *args], check=True, capture_output=True)
     return out.stdout.decode()
@@ -132,7 +165,7 @@ def _commit(ref: str) -> str:
     try:
         return _git("rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}").strip()
     except subprocess.CalledProcessError:
-        raise SystemExit(f"fails_before: {ref!r} is not a commit") from None
+        raise Usage(f"{ref!r} is not a commit") from None
 
 
 def _safe_relpath(path: str) -> PurePosixPath:
@@ -148,8 +181,16 @@ def _extract(commit: str, dest: Path) -> None:
     proc = subprocess.Popen(
         ["git", "archive", "--format=tar", commit], stdout=subprocess.PIPE
     )
-    with tarfile.open(fileobj=proc.stdout, mode="r|") as tar:
-        tar.extractall(dest, filter="data")
+    try:
+        with tarfile.open(fileobj=proc.stdout, mode="r|") as tar:
+            tar.extractall(dest, filter="data")
+    except tarfile.FilterError as e:
+        proc.kill()
+        proc.wait()
+        raise Abort(
+            f"commit {commit[:10]} holds a path that cannot be extracted safely "
+            f"(a symlink leaving the repository?): {e}"
+        ) from None
     if proc.wait() != 0:
         raise Abort(f"git archive {commit} failed")
 
@@ -355,7 +396,8 @@ def _before_verdict(nodeid: str, rec: dict) -> tuple[str, str]:
         return "error-before", f"setup: {setup['exc']}: {setup['msg']}"
     if call and call["outcome"] == "failed":
         if call["exc"] in ("AssertionError", "Failed"):
-            return "fails-before", f"{call['exc']}: {call['msg']}"
+            at = f" at {call['where']}" if call.get("where") else ""
+            return "fails-before", f"{call['exc']}{at}: {call['msg']}"
         if _missing_api(call["exc"], call["msg"]):
             return "missing-api", f"{call['exc']}: {call['msg']}"
         return "error-before", f"{call['exc']}: {call['msg']}"
@@ -400,36 +442,57 @@ def _parse(argv: list[str] | None) -> argparse.Namespace:
     return ap.parse_args(argv)
 
 
+def _from_repo_root(test: str, cwd: Path, repo: Path) -> str:
+    """A test path or node id given relative to ``cwd``, made relative to the repository root."""
+    path, sep, rest = test.partition("::")
+    rel = os.path.relpath(os.path.normpath(os.path.join(cwd, path)), repo)
+    if rel == ".." or rel.startswith(".." + os.sep):
+        raise Usage(f"{test} is outside the repository")
+    return Path(rel).as_posix() + sep + rest
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _parse(argv)
     try:
+        return _main(args)
+    except Usage as e:
+        print(f"fails_before: {e}", file=sys.stderr)
+        return 2
+    except Abort as e:
+        print(f"fails_before: {e}", file=sys.stderr)
+        return 3
+    except Exception:  # never let a crash read as exit 1, "--strict: no evidence"
+        traceback.print_exc()
+        print(
+            "fails_before: failed unexpectedly; no evidence gathered", file=sys.stderr
+        )
+        return 3
+
+
+def _main(args: argparse.Namespace) -> int:
+    try:
         repo = Path(_git("rev-parse", "--show-toplevel").strip())
     except subprocess.CalledProcessError:
-        print("fails_before: not inside a git repository", file=sys.stderr)
-        return 2
+        raise Usage("not inside a git repository") from None
+    cwd = Path.cwd()
+    tests = [_from_repo_root(t, cwd, repo) for t in args.tests]
     os.chdir(repo)
     base = _commit(args.base)
     head = _commit(args.head) if args.head is not None else None
     tip = head or _commit("HEAD")
     ancestor = subprocess.run(["git", "merge-base", "--is-ancestor", base, tip])
     if ancestor.returncode != 0 and not args.allow_unrelated_base:
-        print(
-            f"fails_before: {args.base} is not an ancestor of {args.head or 'HEAD'}; "
-            "compare against the change's real parent, or pass --allow-unrelated-base",
-            file=sys.stderr,
+        raise Usage(
+            f"{args.base} is not an ancestor of {args.head or 'HEAD'}; "
+            "compare against the change's real parent, or pass --allow-unrelated-base"
         )
-        return 2
 
     added, removed = _changed_tests(base, head)
-    selected = args.tests or added
+    selected = tests or added
     if not selected:
-        print(
-            "fails_before: no test file added or modified by the change",
-            file=sys.stderr,
-        )
         for p in removed:
             print(f"removed         {p}", file=sys.stderr)
-        return 2
+        raise Usage("no test file added or modified by the change")
 
     scratch = Path(
         tempfile.mkdtemp(
@@ -459,7 +522,7 @@ def main(argv: list[str] | None = None) -> int:
             path = t.split("::")[0]
             _safe_relpath(path)
             if not (now_root / path).exists():
-                raise Abort(f"{path} does not exist in the change")
+                raise Usage(f"{path} does not exist in the change")
         results = {}
         for label, root in (("now", now_root), ("before", before_root)):
             rec = _run_pytest(
@@ -479,11 +542,6 @@ def main(argv: list[str] | None = None) -> int:
                 )
             results[label] = rec
         now = results["now"]
-        if not now["selected"]:
-            raise Abort(f"no test was selected on the change:\n{now['output'][-3000:]}")
-    except Abort as e:
-        print(f"fails_before: {e}", file=sys.stderr)
-        return 3
     finally:
         for p in list(
             procs

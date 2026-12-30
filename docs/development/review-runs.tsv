@@ -7,3 +7,4 @@ codex-140-final	2026-12	#140	e9a9e00	final	2	codex	full adversarial review	14	af
 codex-141-final	2026-12	#141	d84c3cc	final	2	codex	full adversarial review	10	after Claude rounds prC, prC2
 claude-142-r1	2026-12-30	#142	staged tree before 7634d68	1	1	claude	consistency, factual claims, code references, frontmatter, fails_before edge cases	9	one ad-hoc general-purpose agent
 codex-142-final	2026-12-30	#142	7634d68	final	1	codex	fails_before hostile cases, consistency, claims, M-step, safety	17	optional second opinion, asked for by the PI
+claude-142-final	2026-12-30	#142	44c0eb2e9d22e32778822f86bb71eecc3ba7520b	final	1	review-general	neighbour attack on each fix, fails-before on the fix diff and a historical control, mutation of each fix, docs, ledgers, scale	6	final check of the fixes to codex-142-final

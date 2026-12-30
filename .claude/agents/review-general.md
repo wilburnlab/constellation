@@ -18,7 +18,9 @@ files in `.claude/agents/`), in this order, about an hour in all:
 5. **Scale.** One growth probe on the change's main loop, and a grep for `concat_tables`, `to_pylist`
    and per-chunk whole-plan work (R9).
 6. **Fails-before.** Run `python scripts/review/fails_before.py --base <parent> --head <commit>` on
-   the change's tests (R13); only `fails-before` is evidence.
+   the change's tests (R13); only `fails-before` is evidence. Check that each one's `at file:line` is
+   the assertion that names the fix, and that each refusal or guard the change adds has a test that
+   asserts its exit status or exception (remove the guard: a test must turn red).
 
 When you are the **final check** after the last fix round, review only the fix diff you are given: the
 neighbour attack on each fix (`docs/development/reviewer-common.md`) and item 6 come first.

@@ -221,15 +221,22 @@ still passed all 102 tests.*
 - Each fix's tests are run on the parent's code, with the test harness held at the change. Only an
   assertion failure in the test body counts as evidence. A missing name or keyword, an error in a
   fixture or teardown, an unexpected exception, a skip or an xfail does not.
-- For the main fixes, monkeypatching the fix out (a mutation) must turn a test red.
+- The parent fails at the assertion that names the fix: `fails_before.py` prints where (`at
+  tests/test_x.py:42`). A test that fails before only because something unrelated changed, such as
+  an output format, is not evidence for the fix.
+- For the main fixes, monkeypatching the fix out (a mutation) must turn a test red. Every refusal,
+  abort or guard has a test that only it makes fail. That test asserts the exit status, exception
+  type or message it expects, so a crash cannot pass it. (Found 2026-12-30: four guards in
+  `fails_before.py` could each be removed with every test still passing, and the symlink test passed
+  because the script crashed before reaching the code it was written for.)
 - A layout or parallelism test asserts that the fan-out it exercises actually happened.
 - A test's oracle does not import the constants it checks.
 
 *Check:* mechanical for the first point.
 [`scripts/review/fails_before.py`](../../scripts/review/fails_before.py) classifies each new test as
 fails-before, missing-api, error-before, passes-before, skipped-before, not-run-before, fails-now or
-skipped-now. It never runs in the caller's checkout, and `--strict` exits non-zero unless there is
-evidence. Its own hostile cases are in `tests/test_review_fails_before.py`. Mutation is by review.
+skipped-now, with the line where each fails-before test failed. It never runs in the caller's
+checkout, and `--strict` exits non-zero unless there is evidence. Its own hostile cases are in `tests/test_review_fails_before.py`. Mutation is by review.
 
 ## R14. No unconditional claim without the command and counts behind it
 

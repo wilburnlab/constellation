@@ -112,8 +112,9 @@ Rules for every reviewer (details in [reviewer-common.md](reviewer-common.md)):
 - **Each fix gets a test that fails before it.** Prove it with
   [`scripts/review/fails_before.py`](../../scripts/review/fails_before.py) (R13). Only an assertion
   failure in the test body counts as evidence. A test that fails only because the API is new, or
-  errors some other way, is not evidence. For the main fixes, also check that monkeypatching the fix
-  out turns a test red.
+  errors some other way, is not evidence; and the line it failed at (printed as `at file:line`) must
+  be the assertion that names the fix. For the main fixes, also check that monkeypatching the fix out
+  turns a test red, and give every refusal or guard a test that only it makes fail.
 - **Attack the fix's neighbours before anyone else does.** Most second-round findings are in the first
   round's fixes. For each fix, try the other entry points, the deserializer, the other layout, the other
   end of the interval, the empty input and a column with some nulls (R1, R2).
@@ -264,7 +265,7 @@ Claude reviewers' briefs need to improve.
 
 ## Where the evidence came from
 
-The ledger starts with 583 findings:
+The ledger starts with 589 findings:
 - 248 from Codex's reviews of the ladder-evidence stack before the Claude pass existed, analysed in
   [ladder-evidence-findings-2026-12-25.md](../reviews/ladder-evidence-findings-2026-12-25.md);
 - 64 from Codex's final reviews of the same branches, after the Claude rounds (runs `codex-136-final`
@@ -272,9 +273,10 @@ The ledger starts with 583 findings:
 - 241 from the earlier reviews in [`docs/reviews/`](../reviews/) and the review sections of the
   transcriptome-atlas and explore-v2 plans, classified on 2026-12-30;
 - 4 from 2026-12-29 and 30: the CI failures of D65, and the evidence a scratch cleanup nearly deleted;
-- 26 from the reviews of the change that introduced this process:
+- 32 from the reviews of the change that introduced this process:
   - 9 from a Claude review (`rr.*`);
-  - 17 from a Codex review (`codex142.*`).
+  - 17 from a Codex review (`codex142.*`);
+  - 6 from the final check of the fixes to Codex's review (`fc142.*`).
   
   Those reviews' fixes include the test suite for `fails_before.py`
   (`tests/test_review_fails_before.py`).

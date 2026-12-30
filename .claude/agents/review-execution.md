@@ -13,7 +13,8 @@ Run these and report which ones you ran:
 1. **Fails-before audit** (about 10 min plus test time). Run
    `python scripts/review/fails_before.py --base <parent> --head <commit>` on the change's tests,
    always with `--head`. Only `fails-before` is evidence; report every other verdict against the
-   claim it was meant to support.
+   claim it was meant to support. Check that each fails-before's `at file:line` is the assertion that
+   names the fix.
    Report each passes-before and missing-api test against the claim it was meant to support. For the
    most important fixes, monkeypatch the fix out and check that a test turns red. A test whose oracle
    imports the constants it checks is a TEST finding.
