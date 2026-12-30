@@ -225,10 +225,14 @@ still passed all 102 tests.*
   tests/test_x.py:42`). A test that fails before only because something unrelated changed, such as
   an output format, is not evidence for the fix.
 - For the main fixes, monkeypatching the fix out (a mutation) must turn a test red. Every refusal,
-  abort or guard has a test that only it makes fail. That test asserts the exit status, exception
+  abort or guard has a test that fails without it. That test asserts the exit status, exception
   type or message it expects, so a crash cannot pass it. (Found 2026-12-30: four guards in
   `fails_before.py` could each be removed with every test still passing, and the symlink test passed
   because the script crashed before reaching the code it was written for.)
+- A differential check (fails-before, a mutation, a before/after comparison) has a control run on the
+  same harness that passes. A red control means no evidence, never a positive result. (Found
+  2026-12-30: the first mutation check of `fails_before.py` ran no control, so a test that failed
+  anyway made every mutation read as caught.)
 - A layout or parallelism test asserts that the fan-out it exercises actually happened.
 - A test's oracle does not import the constants it checks.
 
@@ -236,9 +240,11 @@ still passed all 102 tests.*
 [`scripts/review/fails_before.py`](../../scripts/review/fails_before.py) classifies each new test as
 fails-before, missing-api, error-before, passes-before, skipped-before, not-run-before, fails-now or
 skipped-now, with the line where each fails-before test failed. It never runs in the caller's
-checkout, and `--strict` exits non-zero unless there is evidence. Its own hostile cases are in `tests/test_review_fails_before.py`, and
-[`scripts/review/mutate_fails_before.py`](../../scripts/review/mutate_fails_before.py) checks that each
-of its guards has a test only it fails. Mutation of other code is by review.
+checkout, and `--strict` exits non-zero unless there is evidence. Its own hostile cases are in
+`tests/test_review_fails_before.py`, and
+[`scripts/review/mutate_fails_before.py`](../../scripts/review/mutate_fails_before.py) checks, after a
+passing control run, that each of its guards has a test that fails without it. Mutation of other code
+is by review.
 
 ## R14. No unconditional claim without the command and counts behind it
 

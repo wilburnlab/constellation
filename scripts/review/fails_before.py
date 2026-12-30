@@ -179,11 +179,16 @@ def _extract(commit: str, dest: Path) -> None:
     """The commit's tree, extracted without following or creating links outside ``dest``."""
     dest.mkdir(parents=True)
     proc = subprocess.Popen(
-        ["git", "archive", "--format=tar", commit], stdout=subprocess.PIPE
+        ["git", "archive", "--format=tar", commit],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
     )
     try:
         with tarfile.open(fileobj=proc.stdout, mode="r|") as tar:
             tar.extractall(dest, filter="data")
+    except tarfile.ReadError as e:  # git archive wrote nothing, or stopped part way
+        proc.kill()
+        raise Abort(f"git archive {commit} failed (exit {proc.wait()}): {e}") from None
     except tarfile.FilterError as e:
         proc.kill()
         proc.wait()
@@ -445,7 +450,12 @@ def _parse(argv: list[str] | None) -> argparse.Namespace:
 def _from_repo_root(test: str, cwd: Path, repo: Path) -> str:
     """A test path or node id given relative to ``cwd``, made relative to the repository root."""
     path, sep, rest = test.partition("::")
-    rel = os.path.relpath(os.path.normpath(os.path.join(cwd, path)), repo)
+    # Resolve the directories (a path may reach the repository through a symlink), not the file.
+    head, name = os.path.split(os.path.normpath(os.path.join(cwd, path)))
+    full = (
+        os.path.join(os.path.realpath(head), name) if name else os.path.realpath(head)
+    )
+    rel = os.path.relpath(full, os.path.realpath(repo))
     if rel == ".." or rel.startswith(".." + os.sep):
         raise Usage(f"{test} is outside the repository")
     if rel == ".":

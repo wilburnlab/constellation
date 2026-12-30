@@ -13,7 +13,7 @@ import signal
 import subprocess
 import sys
 import time
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import pytest
 
@@ -28,6 +28,19 @@ VERDICTS = {
     "skipped-now",
 }
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "review" / "fails_before.py"
+MUTATE = SCRIPT.with_name("mutate_fails_before.py")
+
+
+def _load(path: Path, name: str):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.fixture
+def fb():
+    return _load(SCRIPT, "fails_before_under_test")
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -291,11 +304,9 @@ def test_usage_errors_exit_2(repo: Path, args: list[str], message: str):
 
 
 def test_a_crash_never_reads_as_no_evidence(
-    repo: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+    repo: Path, fb, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
 ):
-    spec = importlib.util.spec_from_file_location("fails_before_under_test", SCRIPT)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    module = fb
 
     def crash(*args, **kwargs):
         raise RuntimeError("unexpected")
@@ -517,3 +528,91 @@ def test_an_interrupt_leaves_nothing_behind(repo: Path, sig: int):
     proc.send_signal(sig)
     proc.communicate(timeout=60)
     _no_leftovers(repo)
+
+
+def test_outside_a_git_repository_exits_2(tmp_path: Path):
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    env = dict(os.environ, GIT_CEILING_DIRECTORIES=str(tmp_path), TMPDIR=str(tmp_path))
+    out = subprocess.run(
+        [sys.executable, str(SCRIPT), "--base", "HEAD"],
+        cwd=plain,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert out.returncode == 2 and "not inside a git repository" in out.stderr
+
+
+def test_a_path_through_a_symlink_to_the_repository(repo: Path):
+    (repo / "app.py").write_text("new = False\n")
+    _commit(repo)
+    (repo / "app.py").write_text("new = True\n")
+    (repo / "tests" / "test_b.py").write_text(
+        "from app import new\ndef test_b():\n    assert new\n"
+    )
+    _commit(repo)
+    link = repo.parent / "link"
+    link.symlink_to(repo)
+    out, v = _run(repo, str(link / "tests" / "test_b.py"), cwd=link)
+    assert v == {"tests/test_b.py::test_b": "fails-before"}, out.stdout + out.stderr
+
+
+def test_a_failed_archive_aborts(repo: Path, fb, monkeypatch: pytest.MonkeyPatch):
+    (repo / "README").write_text("x")
+    _commit(repo)
+    monkeypatch.chdir(repo)
+    with pytest.raises(Exception) as caught:
+        fb._extract("0" * 40, repo.parent / "scratch" / "x")
+    assert isinstance(caught.value, fb.Abort) and "git archive" in str(caught.value)
+
+
+@pytest.mark.parametrize("path", ["../x", "a/../../b", "/abs", ""])
+def test_unsafe_paths_are_refused(fb, path: str):
+    with pytest.raises(fb.Abort, match="unsafe path"):
+        fb._safe_relpath(path)
+
+
+def test_a_non_regular_file_is_never_copied(fb, tmp_path: Path):
+    fifo = tmp_path / "fifo"
+    os.mkfifo(fifo)
+    with pytest.raises(fb.Abort, match="non-regular"):
+        fb._copy_entry(fifo, tmp_path / "dst", PurePosixPath("fifo"))
+
+
+def test_every_mutation_still_applies():
+    mutate = _load(MUTATE, "mutate_under_test")
+    original = SCRIPT.read_text()
+    for name in mutate.MUTATIONS:
+        assert mutate._apply(original, name) != original, name
+
+
+@pytest.mark.parametrize(
+    "run, status",
+    [("control-fails", 3), ("crash", 3), ("all-caught", 0), ("one-missed", 1)],
+)
+def test_the_mutation_check_needs_a_passing_control(
+    monkeypatch: pytest.MonkeyPatch, run: str, status: int
+):
+    mutate = _load(MUTATE, "mutate_under_test")
+
+    def fake(name, src, scratch):
+        if run == "crash":
+            raise RuntimeError("pytest exited 4")
+        if name == "_control":
+            return (
+                name,
+                run == "control-fails",
+                "test_x" if run == "control-fails" else "",
+            )
+        return name, not (run == "one-missed" and name == "where_off"), "test_x"
+
+    monkeypatch.setattr(mutate, "_run", fake)
+    try:
+        got = mutate.main(["where_off", "crash_exits_1"])
+    except Exception as e:  # a crash must be an exit status, never an exception
+        got = repr(e)
+    assert got == status
+    assert mutate.main(["where_off", "where_off"]) == 2
+    assert mutate.main(["no_such_mutation"]) == 2

@@ -114,7 +114,7 @@ Rules for every reviewer (details in [reviewer-common.md](reviewer-common.md)):
   failure in the test body counts as evidence. A test that fails only because the API is new, or
   errors some other way, is not evidence; and the line it failed at (printed as `at file:line`) must
   be the assertion that names the fix. For the main fixes, also check that monkeypatching the fix out
-  turns a test red, and give every refusal or guard a test that only it makes fail.
+  turns a test red, and give every refusal or guard a test that fails without it.
 - **Attack the fix's neighbours before anyone else does.** Most second-round findings are in the first
   round's fixes. For each fix, try the other entry points, the deserializer, the other layout, the other
   end of the interval, the empty input and a column with some nulls (R1, R2).
@@ -265,7 +265,7 @@ Claude reviewers' briefs need to improve.
 
 ## Where the evidence came from
 
-The ledger starts with 592 findings:
+The ledger starts with 597 findings:
 - 248 from Codex's reviews of the ladder-evidence stack before the Claude pass existed, analysed in
   [ladder-evidence-findings-2026-12-25.md](../reviews/ladder-evidence-findings-2026-12-25.md);
 - 64 from Codex's final reviews of the same branches, after the Claude rounds (runs `codex-136-final`
@@ -273,10 +273,10 @@ The ledger starts with 592 findings:
 - 241 from the earlier reviews in [`docs/reviews/`](../reviews/) and the review sections of the
   transcriptome-atlas and explore-v2 plans, classified on 2026-12-30;
 - 4 from 2026-12-29 and 30: the CI failures of D65, and the evidence a scratch cleanup nearly deleted;
-- 35 from the reviews of the change that introduced this process:
+- 40 from the reviews of the change that introduced this process:
   - 9 from a Claude review (`rr.*`);
   - 17 from a Codex review (`codex142.*`);
-  - 9 from the two final checks of the fixes that followed (`fc142.*`, `fc142b.*`).
+  - 14 from the three final checks of the fixes that followed (`fc142.*`, `fc142b.*`, `fc142c.*`).
   
   Those reviews' fixes include the test suite for `fails_before.py`
   (`tests/test_review_fails_before.py`) and its mutation check (`scripts/review/mutate_fails_before.py`).

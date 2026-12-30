@@ -2,15 +2,19 @@
 """Mutation check of ``fails_before.py`` (coding rule R13): every guard has a test that only it fails.
 
 Each mutation removes one guard or fix from a copy of ``scripts/review/fails_before.py`` and runs
-``tests/test_review_fails_before.py`` against the copy. A mutation the tests do not catch is a guard
-with no test of its own. Run it after changing either file, and add a mutation for every new guard:
+``tests/test_review_fails_before.py`` against the copy. The unmutated copy runs first, as the control:
+it must pass, or nothing is evidence. A mutation the tests then do not catch is a guard with no test
+that fails without it. Run it after changing either file, and add a mutation for every new guard
+(``tests/test_review_fails_before.py`` checks in CI that every mutation still applies):
 
-    python scripts/review/mutate_fails_before.py            # all mutations, 4 at a time
-    python scripts/review/mutate_fails_before.py -j 8 crash_exits_1 where_off
+    python scripts/review/mutate_fails_before.py            # all mutations, 2 at a time
+    python scripts/review/mutate_fails_before.py crash_exits_1 where_off
 
-Exit status: 0 when every mutation is caught; 1 when one is not; 2 when a mutation no longer applies
-(its text is not found exactly once: update it with the script). Scratch goes under ``$TMPDIR`` and is
-removed. Standard library only. (From the final checks of PR #142, findings fc142.F3 and fc142b.G1.)
+Exit status: 0 when every mutation is caught; 1 when one is not; 2 on a usage error (an unknown or
+repeated name, or a mutation whose text is not found exactly once: update it with the script); 3 when
+no evidence could be gathered (the control failed, or this script did). Scratch goes under
+``$TMPDIR`` and is removed. Standard library only. (From the final checks of PR #142: fc142.F3,
+fc142b.G1, fc142c.H1-H3.)
 """
 
 from __future__ import annotations
@@ -21,6 +25,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import traceback
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -79,6 +84,18 @@ MUTATIONS: dict[str, list[tuple[str, str]]] = {
         )
     ],
     "credential_scrub_off": [("if not _CREDENTIAL.search(k)", "if True")],
+    "archive_failure_uncaught": [
+        ("    except tarfile.ReadError as e:", "    except ZeroDivisionError as e:")
+    ],
+    "safe_relpath_off": [
+        ('if p.is_absolute() or ".." in p.parts or not p.parts:', "if False:")
+    ],
+    "non_regular_copied": [
+        (
+            '        raise Abort(f"refusing to copy a non-regular file: {src}")',
+            "        pass",
+        )
+    ],
     # the harness and the snapshots
     "harness_root_files_not_held": [("for name in HARNESS_FILES:", "for name in ():")],
     "new_config_names_not_held": [
@@ -156,6 +173,22 @@ MUTATIONS: dict[str, list[tuple[str, str]]] = {
             "    if False:\n        raise Usage",
         )
     ],
+    "not_git_repo_is_abort": [
+        (
+            'raise Usage("not inside a git repository")',
+            'raise Abort("not inside a git repository")',
+        )
+    ],
+    "symlinked_repo_path_refused": [
+        (
+            "os.path.relpath(full, os.path.realpath(repo))",
+            "os.path.relpath(full, repo)",
+        ),
+        (
+            "os.path.join(os.path.realpath(head), name) if name else os.path.realpath(head)",
+            "os.path.join(head, name)",
+        ),
+    ],
     "cwd_relative_off": [
         (
             "tests = [_from_repo_root(t, cwd, repo) for t in args.tests]",
@@ -180,6 +213,9 @@ def _run(name: str, src: str, scratch: Path) -> tuple[str, bool, str]:
     (d / "scripts" / "review").mkdir(parents=True)
     (d / "tests").mkdir()
     (d / "scripts" / "review" / "fails_before.py").write_text(src)
+    shutil.copy(
+        Path(__file__).resolve(), d / "scripts" / "review"
+    )  # the suite checks it too
     shutil.copy(TESTS, d / "tests")
     env = dict(os.environ, TMPDIR=str(d))
     p = subprocess.run(
@@ -204,31 +240,60 @@ def _run(name: str, src: str, scratch: Path) -> tuple[str, bool, str]:
     failed = [
         line.split()[1].split("::")[-1]
         for line in p.stdout.splitlines()
-        if line.startswith("FAILED")
+        if line.startswith(("FAILED", "ERROR"))
     ]
+    if p.returncode not in (0, 1):  # pytest itself failed: that is no verdict
+        raise RuntimeError(
+            f"pytest exited {p.returncode} on {name}:\n{p.stdout[-2000:]}"
+        )
     return name, p.returncode == 1 and bool(failed), ", ".join(failed[:3])
 
 
+class Usage(Exception):
+    """A usage error; exit status 2."""
+
+
 def main(argv: list[str] | None = None) -> int:
+    try:
+        return _main(argv)
+    except Usage as e:
+        print(f"mutate_fails_before: {e}", file=sys.stderr)
+        return 2
+    except Exception:  # never let a crash read as exit 1, "a mutation not caught"
+        traceback.print_exc()
+        print("mutate_fails_before: failed; no evidence gathered", file=sys.stderr)
+        return 3
+
+
+def _main(argv: list[str] | None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("names", nargs="*", help="mutations to run (default: all)")
-    ap.add_argument("-j", "--jobs", type=int, default=4)
+    ap.add_argument("-j", "--jobs", type=int, default=2)
     args = ap.parse_args(argv)
     unknown = set(args.names) - set(MUTATIONS)
     if unknown:
-        print(f"unknown mutations: {', '.join(sorted(unknown))}", file=sys.stderr)
-        return 2
+        raise Usage(f"unknown mutations: {', '.join(sorted(unknown))}")
+    if len(set(args.names)) != len(args.names):
+        raise Usage("a mutation is named more than once")
     names = args.names or list(MUTATIONS)
     original = SCRIPT.read_text()
     try:
         mutants = {name: _apply(original, name) for name in names}
     except LookupError as e:
-        print(f"mutate_fails_before: {e}", file=sys.stderr)
-        return 2
+        raise Usage(str(e)) from None
     scratch = Path(
         tempfile.mkdtemp(prefix="mutate-fails-before-", dir=os.environ.get("TMPDIR"))
     )
     try:
+        # The control: the unmutated script must pass every test, or no failure is evidence.
+        _, control_failed, failed = _run("_control", original, scratch)
+        if control_failed:
+            print(
+                f"mutate_fails_before: the unmutated script fails its tests ({failed}); "
+                "no mutation can be judged",
+                file=sys.stderr,
+            )
+            return 3
         with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
             results = list(pool.map(lambda n: _run(n, mutants[n], scratch), names))
     finally:
