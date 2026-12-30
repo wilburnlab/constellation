@@ -5442,6 +5442,9 @@ that fails on 9ba7866 (37 of its 39; the other 2 pin fields the old check alread
   tests that pin the case (`test_float32_inputs_are_binned_in_float32`,
   `test_pinned_replay_cases_at_the_edges`) failed in CI before and pass after; locally they passed
   either way, so no local test fails before. Every other transcendental in `search.ladder` is float64.
+  The tests' own copy of the pilot's score (`_proto_llr`) took the same float32 kernel and failed the
+  replay test on #140's runner; it now takes the correctly rounded value too, and PR B's pilot fit
+  (`fit_pilot`), which binned with the same kernel, now calls `intensity_bins` (2026-12-30).
 
 ### 3.8 Design for the fit, PR B (2026-12-25)
 
