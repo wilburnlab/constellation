@@ -230,9 +230,12 @@ still passed all 102 tests.*
   `fails_before.py` could each be removed with every test still passing, and the symlink test passed
   because the script crashed before reaching the code it was written for.)
 - A differential check (fails-before, a mutation, a before/after comparison) has a control run on the
-  same harness that passes. A red control means no evidence, never a positive result. (Found
-  2026-12-30: the first mutation check of `fails_before.py` ran no control, so a test that failed
-  anyway made every mutation read as caught.)
+  same harness that passes, and, where it judges changes, a negative control: a change that alters no
+  behaviour must come out not caught. A red control means no evidence, never a positive result. A test
+  whose outcome depends on the text being changed (a drift or self-check test) stays out of the runs
+  being judged. (Found 2026-12-30: the first mutation check of `fails_before.py` ran no control, so a
+  test that failed anyway made every mutation read as caught; then a drift test inside the judged
+  runs did the same.)
 - A layout or parallelism test asserts that the fan-out it exercises actually happened.
 - A test's oracle does not import the constants it checks.
 
@@ -243,7 +246,8 @@ skipped-now, with the line where each fails-before test failed. It never runs in
 checkout, and `--strict` exits non-zero unless there is evidence. Its own hostile cases are in
 `tests/test_review_fails_before.py`, and
 [`scripts/review/mutate_fails_before.py`](../../scripts/review/mutate_fails_before.py) checks, after a
-passing control run, that each of its guards has a test that fails without it. Mutation of other code
+passing control run and a no-op that must not be caught, that each of its guards has a test that fails
+without it. Mutation of other code
 is by review.
 
 ## R14. No unconditional claim without the command and counts behind it

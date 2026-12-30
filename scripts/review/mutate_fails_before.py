@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""Mutation check of ``fails_before.py`` (coding rule R13): every guard has a test that only it fails.
+"""Mutation check of ``fails_before.py`` (coding rule R13): every guard has a test that fails without it.
 
 Each mutation removes one guard or fix from a copy of ``scripts/review/fails_before.py`` and runs
-``tests/test_review_fails_before.py`` against the copy. The unmutated copy runs first, as the control:
-it must pass, or nothing is evidence. A mutation the tests then do not catch is a guard with no test
-that fails without it. Run it after changing either file, and add a mutation for every new guard
-(``tests/test_review_fails_before.py`` checks in CI that every mutation still applies):
+``tests/test_review_fails_before.py`` against the copy. Two controls run first: the unmutated copy must
+pass, and a mutation that changes only a comment must not be caught; otherwise nothing is evidence. A
+mutation the tests then do not catch is a guard with no test that fails without it. Run it after
+changing either file, and add a mutation for every new guard. Tests of this script live in
+``tests/test_review_mutate_fails_before.py``, which the mutants never run (a test that reads the
+mutation texts would fail on every mutant), and check in CI that every mutation still applies:
 
     python scripts/review/mutate_fails_before.py            # all mutations, 2 at a time
     python scripts/review/mutate_fails_before.py crash_exits_1 where_off
@@ -189,6 +191,12 @@ MUTATIONS: dict[str, list[tuple[str, str]]] = {
             "os.path.join(head, name)",
         ),
     ],
+    "symlinked_root_not_root": [
+        (
+            '    if os.path.realpath(full) == os.path.realpath(repo):\n        rel = "."',
+            '    if False:\n        rel = "."',
+        )
+    ],
     "cwd_relative_off": [
         (
             "tests = [_from_repo_root(t, cwd, repo) for t in args.tests]",
@@ -198,8 +206,17 @@ MUTATIONS: dict[str, list[tuple[str, str]]] = {
 }
 
 
+# The negative control: changes no behaviour, so the tests must not catch it.
+NOOP = [
+    (
+        "# Every file pytest reads its root configuration from",
+        "# every file pytest reads its root configuration from",
+    )
+]
+
+
 def _apply(src: str, name: str) -> str:
-    for old, new in MUTATIONS[name]:
+    for old, new in NOOP if name == "_noop" else MUTATIONS[name]:
         if src.count(old) != 1:
             raise LookupError(
                 f"{name}: text found {src.count(old)} times: {old[:60]!r}"
@@ -213,9 +230,6 @@ def _run(name: str, src: str, scratch: Path) -> tuple[str, bool, str]:
     (d / "scripts" / "review").mkdir(parents=True)
     (d / "tests").mkdir()
     (d / "scripts" / "review" / "fails_before.py").write_text(src)
-    shutil.copy(
-        Path(__file__).resolve(), d / "scripts" / "review"
-    )  # the suite checks it too
     shutil.copy(TESTS, d / "tests")
     env = dict(os.environ, TMPDIR=str(d))
     p = subprocess.run(
@@ -279,6 +293,7 @@ def _main(argv: list[str] | None) -> int:
     original = SCRIPT.read_text()
     try:
         mutants = {name: _apply(original, name) for name in names}
+        noop = _apply(original, "_noop")
     except LookupError as e:
         raise Usage(str(e)) from None
     scratch = Path(
@@ -291,6 +306,13 @@ def _main(argv: list[str] | None) -> int:
             print(
                 f"mutate_fails_before: the unmutated script fails its tests ({failed}); "
                 "no mutation can be judged",
+                file=sys.stderr,
+            )
+            return 3
+        if _run("_noop", noop, scratch)[1]:
+            print(
+                "mutate_fails_before: a mutation that changes only a comment reads as caught; "
+                "the tests judge something other than the script's behaviour",
                 file=sys.stderr,
             )
             return 3

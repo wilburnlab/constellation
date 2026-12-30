@@ -456,6 +456,8 @@ def _from_repo_root(test: str, cwd: Path, repo: Path) -> str:
         os.path.join(os.path.realpath(head), name) if name else os.path.realpath(head)
     )
     rel = os.path.relpath(full, os.path.realpath(repo))
+    if os.path.realpath(full) == os.path.realpath(repo):
+        rel = "."  # the repository itself, perhaps through a symlink to it
     if rel == ".." or rel.startswith(".." + os.sep):
         raise Usage(f"{test} is outside the repository")
     if rel == ".":

@@ -28,7 +28,6 @@ VERDICTS = {
     "skipped-now",
 }
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "review" / "fails_before.py"
-MUTATE = SCRIPT.with_name("mutate_fails_before.py")
 
 
 def _load(path: Path, name: str):
@@ -581,38 +580,10 @@ def test_a_non_regular_file_is_never_copied(fb, tmp_path: Path):
         fb._copy_entry(fifo, tmp_path / "dst", PurePosixPath("fifo"))
 
 
-def test_every_mutation_still_applies():
-    mutate = _load(MUTATE, "mutate_under_test")
-    original = SCRIPT.read_text()
-    for name in mutate.MUTATIONS:
-        assert mutate._apply(original, name) != original, name
-
-
-@pytest.mark.parametrize(
-    "run, status",
-    [("control-fails", 3), ("crash", 3), ("all-caught", 0), ("one-missed", 1)],
-)
-def test_the_mutation_check_needs_a_passing_control(
-    monkeypatch: pytest.MonkeyPatch, run: str, status: int
-):
-    mutate = _load(MUTATE, "mutate_under_test")
-
-    def fake(name, src, scratch):
-        if run == "crash":
-            raise RuntimeError("pytest exited 4")
-        if name == "_control":
-            return (
-                name,
-                run == "control-fails",
-                "test_x" if run == "control-fails" else "",
-            )
-        return name, not (run == "one-missed" and name == "where_off"), "test_x"
-
-    monkeypatch.setattr(mutate, "_run", fake)
-    try:
-        got = mutate.main(["where_off", "crash_exits_1"])
-    except Exception as e:  # a crash must be an exit status, never an exception
-        got = repr(e)
-    assert got == status
-    assert mutate.main(["where_off", "where_off"]) == 2
-    assert mutate.main(["no_such_mutation"]) == 2
+def test_the_repository_through_a_symlink_is_the_root(fb, tmp_path: Path):
+    real = tmp_path / "real"
+    real.mkdir()
+    link = tmp_path / "link"
+    link.symlink_to(real)
+    with pytest.raises(fb.Usage, match="repository root"):
+        fb._from_repo_root(str(link), tmp_path, real)
