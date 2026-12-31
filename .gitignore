@@ -59,3 +59,7 @@ constellation/viz/frontend/.vite/
 constellation/viz/frontend/package-lock.json
 #constellation/viz/frontend/pnpm-lock.yaml
 constellation/viz/frontend/yarn.lock
+
+# Claude Code: agents and skills are shared; personal settings and locks are not
+.claude/settings.local.json
+.claude/*.lock
