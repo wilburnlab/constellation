@@ -56,7 +56,11 @@ def test_a_number_that_is_not_finite_is_refused(tmp_path: Path, step: str, value
 def test_a_numpy_or_torch_scalar_is_a_number(tmp_path: Path, step: str, kind) -> None:
     """The step ran, and then failed to write its log (not JSON)."""
     good = STEPS[step][2]
-    plain, got = _apply(tmp_path, step, good), _apply(tmp_path, step, kind(good))
+    plain = _apply(tmp_path, step, good)
+    try:
+        got = _apply(tmp_path, step, kind(good))
+    except TypeError as e:
+        pytest.fail(f"{step} refused a scalar it can use: {e}")
     assert torch.allclose(fid_to_complex(got), fid_to_complex(plain), rtol=1e-6)
     history = [unpack_metadata(t.schema.metadata)["x.nmr.processing_history"][-1] for t in (plain, got)]
     assert history[0]["step"] == history[1]["step"]

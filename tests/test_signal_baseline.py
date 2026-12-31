@@ -365,7 +365,10 @@ def test_fitted_baselines_run_on_the_device_of_their_trace(name: str) -> None:
     y, _ = _curved(n=1024)
     ok = torch.ones(1, 1024, dtype=torch.bool)
     stage = make_stage("baseline", name)
-    out = stage(y[None].cuda(), ok.cuda())
+    try:
+        out = stage(y[None].cuda(), ok.cuda())
+    except RuntimeError as e:
+        pytest.fail(f"tensors on two devices: {e}")
     assert out.device.type == "cuda"
     assert torch.allclose(out.cpu(), stage(y[None], ok), atol=1e-8)
     assert torch.equal(baseline_anchors(y.cuda()).cpu(), baseline_anchors(y))

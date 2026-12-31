@@ -79,4 +79,8 @@ def test_find_peak_in_window_on_a_cuda_trace() -> None:
     axis = torch.linspace(0.0, 100.0, 1001, dtype=torch.float64)
     trace = torch.exp(-((axis - 40.03) ** 2) / 2.0)
     args = {"expected_position": 40.0, "search_half_width": 5.0}
-    assert find_peak_in_window(trace.cuda(), axis.cuda(), **args) == pytest.approx(find_peak_in_window(trace, axis, **args))
+    try:
+        found = find_peak_in_window(trace.cuda(), axis.cuda(), **args)
+    except RuntimeError as e:
+        pytest.fail(f"tensors on two devices: {e}")
+    assert found == pytest.approx(find_peak_in_window(trace, axis, **args))
