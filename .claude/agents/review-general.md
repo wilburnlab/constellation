@@ -20,7 +20,8 @@ files in `.claude/agents/`), in this order, about an hour in all:
 6. **Fails-before.** Run `python scripts/review/fails_before.py --base <parent> --head <commit>` on
    the change's tests (R13); only `fails-before` is evidence. Check that each one's `at file:line` is
    the assertion that names the fix, and that each refusal or guard the change adds has a test that
-   asserts its exit status or exception (remove the guard: a test must turn red).
+   asserts its exit status or exception (remove the guard: a test must turn red). Put each fixed defect
+   back too: an `.all()` over an empty result passes.
 7. **Numerical defaults**, where the change has any. Run each estimator and fit on input that is mostly
    signal (60 to 95 % of the row, several seeds), on a short record resampled 16 times, and on a steep
    background, and measure what is kept. Repeat it over the range of points *measured* (a record 8 times

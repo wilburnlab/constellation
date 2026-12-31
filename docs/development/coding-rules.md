@@ -72,6 +72,12 @@ where the noise estimate was 0 or NaN, and arPLS could stop at `max_iter` withou
 - A guard is written so that an unknown value fails it: `if not snr >= min_snr: refuse`, never
   `if snr < min_snr: refuse`, which NaN passes. It is not skipped because its threshold or scale is 0,
   NaN or null.
+- A scale that could not be seen (a robust noise of 0, where most of a row is one value) is handled once,
+  in the accessor that returns it, so that every user gets the same answer. It may neither pass everything
+  nor refuse everything. (Found 2026-12-31: dividing by it made round-off a peak; refusing it, the first
+  fix, lost every peak of a trace that is mostly zeros; and a third user of it had neither fix.) The
+  accessor also states the least number of values the estimate needs. Below it the scale is unknown, not
+  0: the median deviation of two values is 0 whatever they are, and a floor under it made a score of 1e12.
 - An iterative fit that stops at its limit before it has settled says so, by a status or a warning.
 - Integer columns use Arrow nulls, never in-band sentinels such as `INT64_MAX` or `-1`. The project's
   `-1.0` "not observed" sentinel in older float fields is the exception, and is not extended.
@@ -187,6 +193,8 @@ between CPU SIMD paths, so GitHub runners binned intensities differently (D65).*
 - One boundary predicate per comparison.
 - Inputs are cast at the boundary, and a float32 transcendental that decides a discrete outcome is
   computed in float64 and rounded.
+- CPU and CUDA agree to round-off, so a discrete outcome may differ between them only where the data tie
+  to round-off. A docstring says where, and a test bounds how often.
 
 *Check:* proposed. A permutation fixture: shuffled rows, reversed files, chunk size 1 versus `None`,
 workers 1 versus 2, all giving byte-identical output digests. Existing layout-parity tests (scan-major
@@ -208,6 +216,10 @@ fix was tried only on the input last reported.*
 - A noise or scale estimate, and a background fit, is tried on constant input, a quiet stretch, a
   gradient, a straight-line stretch, and input that is mostly signal (60 to 95 % of the row, several
   seeds). What is measured is the signal kept, not only the residual.
+- A detector is tried on the same backgrounds with noise on them, straight and curved, looking at the
+  row's ends, and on rows about as short as its window. Both errors are counted: peaks found where there
+  are none, and real ones lost. (Found 2026-12-31: a fix that ended the false peaks of a slope lost the
+  real ones of short rows, and gave one near an end a second peak at the end itself.)
 
 *Check:* review. `core.signal`'s noise estimate has such tests
 ([`tests/test_core_signal_noise.py`](../../tests/test_core_signal_noise.py)). Proposed: the same inputs as a
@@ -252,6 +264,13 @@ still passed all 102 tests.*
   runs did the same.)
 - A layout or parallelism test asserts that the fan-out it exercises actually happened.
 - A test's oracle does not import the constants it checks.
+- An `.all()` over a result whose length the code decides follows an assertion of that length: it is true
+  of an empty one. (Found 2026-12-31: the test of a fix for lost peaks passed with every peak lost.)
+- A regression test's tolerance is smaller than the defect it guards, and it is seen to fail on the commit
+  that had the defect, not only on the parent. (Found 2026-12-31: a test of second peaks near an end
+  allowed them within 12 samples, where they were.)
+- A test that claims every X lists X from the registry or the package, and names its exemptions with a
+  reason that is itself checked.
 - A strict expected failure on a measured quantity stands beside a passing case of the same measure, or a
   broken measure passes as the expected failure. (Found 2026-12-31, #127.)
 
@@ -273,6 +292,11 @@ is by review.
 
 - "Bounded", "exact", "identical", "every test fails before" and "N× faster" carry the command that
   showed it and the counts.
+- A claim of speed times repeated calls after a warm-up, both versions alternately. (Found 2026-12-31:
+  "130 times faster" was CUDA's first call.)
+- A property a document states of a method ("removes a slope") is tested over the range the sentence
+  covers (length, scale, sign, offset, every registered member of a kind), or the sentence names what it
+  was measured on. (Found 2026-12-31, twice running: one length, then written as a rule.)
 - A decision log's table is generated from R13's output.
 - Evidence that a committed document cites lives in the repo (a test, a script under `scripts/`, a
   review under `docs/reviews/`), or is reproducible by a command written in the document. It never
@@ -426,6 +450,9 @@ error, and raised for a whole batch because one row was singular.*
 - What the solve cannot determine (too few observations, a rank deficiency) is counted before the
   solve and returned as undefined; whether LAPACK happens to notice depends on round-off.
 - One bad row is undefined alone. It does not raise for its batch.
+- An overflow is never read as convergence, at the start, after a step or at the end. (Found 2026-12-31:
+  an infinite norm was a zero gradient.) A scale no data has (1e-160) is a documented limit, not a special
+  case: three rounds of guards for it each refused a fit that was right.
 
 *Check:* review. A solver's tests hold an exact case at the extremes of its conditioning (a straight line
 through the widest gap, the stiffest setting) and a batch with one undefined row. Proposed: a shared
