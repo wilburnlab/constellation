@@ -52,13 +52,15 @@ them:** ``arpls`` kept 20 to 93 % there and ``"whittaker"`` 18 to 104 %,
 mostly without a warning. Do not integrate a crowd that weak after an
 automatic baseline.
 
-**Crowds of lines wider than about 30 Hz need a wider window.** Baseline
-samples are looked for in one 60 Hz wide (on sweeps under 6 kHz a hundredth
-of the sweep, and at least 20 Hz), and the tops of a crowd of weak lines nearly
-that wide pass for baseline. Of 500 lines of 60 Hz, ten times the noise, ``arpls`` kept
-22 to 70 % and ``"whittaker"`` 1 to 52 %, the latter **without a warning**;
-with ``window=`` (in samples, odd) and ``min_width=`` (a third of it) set for
-120 Hz both kept 83 to 88 %.
+**Weak crowds of broad lines need a wider window.** Baseline samples are
+looked for in a window 60 Hz wide (on sweeps under 3 kHz a fiftieth of the
+sweep, and at least 20 Hz), and where it is under three line widths the tops
+of a weak crowd can pass for baseline. Of 500 to 1,000 lines of 40 or 60 Hz,
+ten times the noise, ``arpls`` kept 13 to 89 % of the area and
+``"whittaker"`` 1 to 88 %, the latter mostly **without a warning**. With
+``window=`` (in samples, odd) three line widths wide they kept 73 to 90 % and
+84 to 93 % (20 spectra of each kind). The same holds for lines of 10 to 20 Hz
+on a sweep of 1 to 2 kHz.
 
 ``"polynomial"`` is refused where its baseline samples do
 not hold it across the sweep.
@@ -114,9 +116,10 @@ DEFAULT_CYCLES = 8.0
 #: crowded lines passed for baseline), and at least this many measured points
 #: (enough to tell the spread of noise by).
 _ANCHOR_HZ, _ANCHOR_POINTS = 60.0, 32
-#: On a sweep narrower than 6 kHz that width is this share of it, down to the
-#: other in Hz: a roll spreads a window that is several percent of the sweep.
-_ANCHOR_SHARE, _ANCHOR_LEAST_HZ = 0.01, 20.0
+#: On a sweep narrower than 3 kHz that width is this share of it, down to the
+#: other in Hz: a roll spreads a window that is several percent of the sweep,
+#: and at 1 % the tops of a crowd of 20 Hz lines passed for baseline.
+_ANCHOR_SHARE, _ANCHOR_LEAST_HZ = 0.02, 20.0
 #: The spread that window may have, in noise sigmas.
 _ANCHOR_K = 1.5
 #: Parameters that count samples, of the stages that have no default here.
@@ -213,7 +216,7 @@ def subtract_baseline(table: pa.Table, stage="arpls", *, cycles: float | None = 
             warnings.warn(
                 f"the {stage.name} baseline misses the parts of this spectrum that look like plain noise. It bends "
                 "faster than the curve can follow (give more cycles=), or lines crowd most of the sweep and it runs "
-                'through them (try stage="whittaker"; for lines wider than 30 Hz with a wider window=), or the ripple '
+                'through them (try stage="whittaker"; with a window= at least three lines wide), or the ripple '
                 "of an FID cut off before it decayed is taken for noise.",
                 stacklevel=2,
             )

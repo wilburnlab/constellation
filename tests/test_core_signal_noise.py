@@ -123,6 +123,17 @@ def test_a_stretch_drawn_as_a_straight_line_is_no_noise(correlation: float, shar
     assert float(sigma.min()) > 0.7 and float(sigma.max()) < 1.2
 
 
+@pytest.mark.parametrize("tall", [1e6, 1e8])
+def test_a_drawn_stretch_is_left_out_beside_a_value_that_dwarfs_the_noise(tall: float) -> None:
+    """Float32's share of so tall a value took all the noise for round-off, which switched the rule off."""
+    y = _noise(correlation=8.0)
+    y[:, 700:710] += tall
+    a, b = N // 2, N // 2 + N // 10
+    y[:, a:b] = y[:, a : a + 1] + (y[:, b : b + 1] - y[:, a : a + 1]) * torch.linspace(0.0, 1.0, b - a, dtype=F64)
+    sigma = segment_sd(y)
+    assert float(sigma.min()) > 0.7 and float(sigma.max()) < 1.2
+
+
 @pytest.mark.parametrize("length, drawn", [(7, 0), (8, 8), (40, 40)])
 @pytest.mark.parametrize("slope", [0.0, 0.37])
 def test_a_run_of_eight_on_one_line_is_drawn_with_both_its_ends(length: int, drawn: int, slope: float) -> None:

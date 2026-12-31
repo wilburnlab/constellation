@@ -318,6 +318,38 @@ def test_a_miss_is_seen_in_one_row_of_two_and_under_a_tall_point(tmp_path: Path)
     assert baseline._misses_baseline(spectrum, y) is True
 
 
+@pytest.mark.parametrize("sweep, hz", [(1000.0, 20.0), (1500.0, 30.0), (2500.0, 50.0), (3000.0, 60.0), (10000.0, 60.0)])
+def test_the_anchor_window_follows_a_narrow_sweep(tmp_path: Path, sweep: float, hz: float) -> None:
+    t = np.arange(16384) / sweep
+    table = fourier.fft(read_synthetic(tmp_path, n_complex=16384, real=np.exp(-t), imag=0.0 * t, DTYPA=2, SW_h=sweep).primary)
+    assert (2 * baseline._anchor_half_window(table) + 1) * sweep / 16384 == pytest.approx(hz, abs=2 * sweep / 16384)
+
+
+def test_a_crowd_on_a_narrow_sweep_keeps_its_area(tmp_path: Path) -> None:
+    """At a hundredth of the sweep the window was one line wide: -13 to 80 % kept, unwarned."""
+    n, sw = 4096, 3000.0
+    t = np.arange(n) / sw
+    for seed in range(6):
+        rng = np.random.default_rng(seed)
+        fid = np.zeros(n, dtype=complex)
+        for hz, height in zip(rng.uniform(-900.0, 1200.0, 357), rng.exponential(1.0, 357), strict=True):
+            fid += height * np.exp(2j * np.pi * hz * t - np.pi * 20.0 * t)
+        fid += sw / (np.pi * 20.0) / 10.0 / np.sqrt(n) * (rng.standard_normal(n) + 1j * rng.standard_normal(n))
+        spectrum = fourier.fft(read_synthetic(tmp_path, n_complex=n, real=fid.real, imag=fid.imag, DTYPA=2, SW_h=sw).primary)
+        kept = float(fid_to_complex(baseline.subtract_baseline(spectrum, "whittaker")).real.sum() / fid_to_complex(spectrum).real.sum())
+        assert 0.8 < kept < 1.05, (seed, kept)
+
+
+@pytest.mark.parametrize("stage, least", [("arpls", 0.7), ("whittaker", 0.82)])
+def test_a_window_three_lines_wide_keeps_a_crowd_of_broad_ones(tmp_path: Path, stage: str, least: float) -> None:
+    window = 2 * round(3 * 60.0 * 4096 / 8400.0 / 2) + 1
+    for seed in range(6):
+        spectrum = _crowded(tmp_path, seed, lines=500, width=60.0, snr=10.0)
+        before = float(fid_to_complex(spectrum).real.sum())
+        kept = float(fid_to_complex(baseline.subtract_baseline(spectrum, stage, window=window)).real.sum()) / before
+        assert least < kept < 1.05, (seed, kept)
+
+
 @pytest.mark.parametrize("stage", ["arpls", "whittaker", "polynomial"])
 def test_a_tall_line_does_not_hide_a_miss(tmp_path: Path, stage: str) -> None:
     """The check allowed 1e-3 of the tallest point: 100 sigma beside a solvent line of 1e5."""
