@@ -25,7 +25,7 @@ files in `.claude/agents/`), in this order, about an hour in all:
    signal (60 to 95 % of the row, several seeds), on a short record resampled 16 times, and on a steep
    background, and measure what is kept. Repeat it over the range of points *measured* (a record 8 times
    as long, not only a longer zero-fill), and on both sides of the crossover of any default that is the
-   larger or smaller of two terms. An iterative fit that stops at its limit says so.
+   larger or smaller of two terms, and for features as wide as the default itself. An iterative fit that stops at its limit says so.
 
 When you are the **final check** after the last fix round, review only the fix diff you are given: the
 neighbour attack on each fix (`docs/development/reviewer-common.md`) and item 6 come first.

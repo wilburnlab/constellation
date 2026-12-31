@@ -350,6 +350,21 @@ def test_the_warnings_read_the_noise_of_a_short_zero_filled_fid(tmp_path: Path, 
         assert judge(table, (y - y.mean()) / y.std()), seed
 
 
+def test_both_warnings_judge_the_noise_over_measured_points(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """66 samples of an FID zero-filled 16 times are 4 measured points, and read its noise low."""
+    from constellation.core.signal import noise
+
+    table, seen, real = _spectrum(tmp_path, [], n=1024, zero_fill=16, noise=0.02), [], noise.segment_sd
+
+    def judged(y, *, min_samples, **given):
+        seen.append(min_samples)
+        return real(y, min_samples=min_samples, **given)
+
+    monkeypatch.setattr(noise, "segment_sd", judged)
+    baseline.subtract_baseline(table, "arpls")
+    assert seen.count(66 * 16) == 2 and min(seen) >= 64 * 16  # the two warnings, and the anchors' own
+
+
 def test_a_polynomial_its_anchors_do_not_hold_is_refused(tmp_path: Path) -> None:
     """Carried to the sweep's ends it took 600 times the spectrum's area."""
     with pytest.raises(ValueError, match="undefined"):
