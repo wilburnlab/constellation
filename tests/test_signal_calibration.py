@@ -54,3 +54,29 @@ def test_find_peak_in_window_raises_on_empty_window() -> None:
         find_peak_in_window(
             trace, axis, expected_position=500.0, search_half_width=10.0
         )
+
+
+def test_find_peak_in_window_refuses_the_flank_of_a_line_outside_it() -> None:
+    """The window's edge came back as the peak."""
+    axis = torch.linspace(0.0, 1000.0, 1001, dtype=torch.float64)
+    trace = torch.exp(-((axis - 500.0) ** 2) / (2.0 * 20.0**2))
+    with pytest.raises(ValueError, match="local maximum"):
+        find_peak_in_window(trace, axis, expected_position=440.0, search_half_width=30.0)
+    # An apex on the window's last sample is a peak, and is refined past it.
+    found = find_peak_in_window(trace, axis, expected_position=470.0, search_half_width=30.0)
+    assert found == pytest.approx(500.0, abs=1e-6)
+
+
+@pytest.mark.parametrize("trace", [torch.zeros(101), torch.arange(101.0), torch.arange(101.0).flip(0)])
+def test_find_peak_in_window_refuses_a_trace_without_a_peak(trace: torch.Tensor) -> None:
+    axis = torch.arange(101, dtype=torch.float64)
+    with pytest.raises(ValueError, match="local maximum"):
+        find_peak_in_window(trace.double(), axis, expected_position=50.0, search_half_width=60.0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
+def test_find_peak_in_window_on_a_cuda_trace() -> None:
+    axis = torch.linspace(0.0, 100.0, 1001, dtype=torch.float64)
+    trace = torch.exp(-((axis - 40.03) ** 2) / 2.0)
+    args = {"expected_position": 40.0, "search_half_width": 5.0}
+    assert find_peak_in_window(trace.cuda(), axis.cuda(), **args) == pytest.approx(find_peak_in_window(trace, axis, **args))

@@ -8,14 +8,17 @@ The filters (`rolling_quantile`, `opening`, `snip`) are covered in
 
 from __future__ import annotations
 
+import json
+
+import numpy as np
 import pytest
 import torch
 
 from constellation.core.signal.baseline import (
-    _dtd_bands,
     arpls,
     baseline_anchors,
     polynomial,
+    snip,
     whittaker,
 )
 from constellation.core.signal.peaks import BASELINES, make_stage
@@ -57,17 +60,44 @@ def _dense_arpls(y: torch.Tensor, lam: float, tol: float = 1e-3, max_iter: int =
     return z
 
 
-# ── the penalty ───────────────────────────────────────────────────────
+# ── the penalized solve ───────────────────────────────────────────────
 
 
-@pytest.mark.parametrize("n", [3, 4, 5, 6, 11])
-def test_dtd_bands_equal_the_dense_product(n: int) -> None:
-    # Until the review, n = 3 gave a main diagonal of [1, 5, 1] for [1, 4, 1].
+@pytest.mark.parametrize("n", [3, 4, 5, 6, 11, 40])
+@pytest.mark.parametrize("lam", [0.5, 1e4])
+def test_whittaker_equals_the_dense_normal_equations(n: int, lam: float) -> None:
+    g = torch.Generator().manual_seed(n)
+    y, w = torch.randn(n, dtype=F64, generator=g), torch.rand(n, dtype=F64, generator=g)
+    w[n // 2] = 0.0
     d2 = torch.diff(torch.eye(n, dtype=F64), 2, dim=0)
-    dense = d2.T @ d2
-    bands = _dtd_bands(n)
-    for k in range(3):
-        assert torch.allclose(bands[k, : n - k], torch.diagonal(dense, -k))
+    dense = torch.linalg.solve(torch.diag(w) + lam * d2.T @ d2, w * y)
+    assert torch.allclose(whittaker(y, lam, weights=w), dense, atol=1e-9)
+
+
+@pytest.mark.parametrize("lam", [1e5, 1e9, 1e13])
+@pytest.mark.parametrize("held", [(0, 100), (30000, 30100)])
+def test_whittaker_returns_a_straight_baseline_across_any_gap(lam: float, held: tuple[int, int]) -> None:
+    """A straight line costs no penalty, so it is the exact answer. The
+    normal equations this replaced returned 59,829 for 873, or raised."""
+    n = 65536
+    y = 5.0 + 0.01 * torch.arange(n, dtype=F64)
+    w = torch.zeros(n, dtype=F64)
+    w[held[0] : held[1]] = 1.0
+    w[-50:] = 1.0
+    assert float((whittaker(y, lam, weights=w) - y).abs().max()) < 1e-4
+    w[-50:] = 0.0  # held at one place only: the line goes on
+    assert float((whittaker(y, lam, weights=w) - y).abs().max()) < 1e-4
+
+
+def test_one_undefined_row_leaves_the_others_of_its_batch() -> None:
+    rows = torch.stack([_curved(n=4096)[0], torch.full((4096,), 7.0, dtype=F64), torch.arange(4096, dtype=F64)])
+    w = torch.ones_like(rows)
+    w[1] = 0.0
+    w[2, 40:] = 0.0
+    base = whittaker(rows, 1e12, weights=w)
+    assert torch.isnan(base[1]).all()
+    assert torch.allclose(base[0], whittaker(rows[0], 1e12))
+    assert torch.allclose(base[2], rows[2], atol=1e-6)
 
 
 # ── whittaker ─────────────────────────────────────────────────────────
@@ -102,6 +132,17 @@ def test_whittaker_needs_two_weighted_samples_and_three_in_all(at: int, lam: flo
     w[at] = 1.0
     assert torch.isnan(whittaker(torch.ones(200, dtype=F64), lam, weights=w)).all()
     assert torch.isnan(whittaker(torch.ones(2, dtype=F64))).all()
+
+
+def test_the_whittaker_stage_keeps_near_the_noise_in_a_wide_gap() -> None:
+    """At a fixed lam of 1e5 the curve swung 24 to 116 sigma across gaps of
+    this width; the stage's default follows the gap."""
+    g = torch.Generator().manual_seed(4)
+    x = torch.arange(65536, dtype=F64)
+    y = torch.randn(4, 65536, dtype=F64, generator=g)
+    y[:, 16384:49152] += (2000.0 * (1 + 0.2 * torch.sin(x / 4.0)))[16384:49152]
+    base = make_stage("baseline", "whittaker")(y, torch.ones_like(y, dtype=torch.bool))
+    assert float(base[:, 20000:45000].abs().max()) < 5.0
 
 
 # ── polynomial ────────────────────────────────────────────────────────
@@ -176,6 +217,57 @@ def test_arpls_of_too_short_a_row_is_nan_not_an_error() -> None:
     assert torch.isfinite(out).all()
 
 
+def test_arpls_makes_at_least_one_reweighted_fit() -> None:
+    y, _ = _curved(n=300)
+    for bad in (0, 1):
+        with pytest.raises(ValueError, match="max_iter"):
+            arpls(y, 1e4, max_iter=bad)
+
+
+# ── parameters ────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("fit", [
+    lambda y: polynomial(y, 2.5),
+    lambda y: polynomial(y, -1),
+    lambda y: whittaker(y, float("nan")),
+    lambda y: whittaker(y, float("inf")),
+    lambda y: whittaker(y, 0.0),
+    lambda y: arpls(y, -1.0),
+    lambda y: arpls(y, tol=float("nan")),
+    lambda y: arpls(y, max_iter=2.5),
+    lambda y: whittaker(y, weights=torch.full_like(y, float("nan"))),
+    lambda y: polynomial(y, weights=torch.full_like(y, float("inf"))),
+    lambda y: baseline_anchors(y, k=float("nan")),
+    lambda y: baseline_anchors(y, window=33.5),
+    lambda y: baseline_anchors(y, min_width=0),
+    lambda y: whittaker(torch.complex(y, y)),
+    lambda y: arpls(torch.complex(y, y)),
+    lambda y: polynomial(torch.complex(y, y)),
+    lambda y: baseline_anchors(torch.complex(y, y)),
+])  # fmt: skip
+def test_a_fit_refuses_parameters_it_cannot_use(fit) -> None:
+    with pytest.raises((TypeError, ValueError)):
+        fit(_curved(n=300)[0])
+
+
+@pytest.mark.parametrize("name, bad", [
+    ("arpls", {"lam": float("nan")}), ("arpls", {"max_iter": 1}), ("arpls", {"tol": -1.0}),
+    ("whittaker", {"lam": 0.0}), ("whittaker", {"window": 32}), ("whittaker", {"k": 0.0}),
+    ("polynomial", {"degree": 2.5}), ("polynomial", {"min_width": 0}),
+])  # fmt: skip
+def test_a_stage_refuses_its_parameters_when_it_is_made(name: str, bad: dict) -> None:
+    with pytest.raises((TypeError, ValueError)):
+        make_stage("baseline", name, **bad)
+
+
+def test_numpy_parameters_give_the_same_stage() -> None:
+    a = make_stage("baseline", "arpls", lam=np.float64(1e6), max_iter=np.int64(20))
+    b = make_stage("baseline", "arpls", lam=1000000, max_iter=20)
+    assert a.identity() == b.identity()
+    json.dumps(a.identity())
+
+
 # ── baseline_anchors ──────────────────────────────────────────────────
 
 
@@ -187,6 +279,27 @@ def test_anchors_find_a_baseline_far_from_zero() -> None:
     anchors = baseline_anchors(y)
     assert float(anchors.float().mean()) > 0.9
     assert not bool(anchors[1985:2016].any())
+
+
+@pytest.mark.parametrize("smooth", [1, 4, 16])
+def test_anchors_find_noise_whose_neighbours_are_correlated(smooth: int) -> None:
+    """Line broadening and zero-filling correlate neighbouring samples. A
+    sigma from their differences is then far too small, and about a tenth of
+    a spectrum of noise was called baseline."""
+    g = torch.Generator().manual_seed(5)
+    kernel = torch.exp(-0.5 * (torch.arange(-64, 65, dtype=F64) / smooth) ** 2).reshape(1, 1, -1)
+    noise = torch.nn.functional.conv1d(torch.randn(1, 1, 16512, dtype=F64, generator=g), kernel).squeeze()
+    noise = noise / noise.std()
+    assert float(baseline_anchors(noise, window=129).double().mean()) > 0.9
+    y = noise + _peaks(noise.numel(), (8000,), height=100.0, sigma=20.0)
+    anchors = baseline_anchors(y, window=129)
+    assert float(anchors.double().mean()) > 0.85 and not bool(anchors[7950:8051].any())
+
+
+def test_anchors_of_a_trace_without_noise() -> None:
+    y = 3.0 + _peaks(2000, (1000,), sigma=5.0)
+    anchors = baseline_anchors(y)
+    assert bool(anchors[:900].all()) and not bool(anchors[985:1016].any())
 
 
 def test_anchors_drop_runs_shorter_than_min_width() -> None:
@@ -211,6 +324,8 @@ def test_anchors_are_false_where_invalid() -> None:
 
 @pytest.mark.parametrize("name", ["arpls", "whittaker", "polynomial"])
 def test_fitted_baselines_are_registered_stages(name: str) -> None:
+    from constellation.core.signal.baseline import stiffness_for_gaps
+
     assert name in BASELINES
     stage = make_stage("baseline", name)
     g = torch.Generator().manual_seed(3)
@@ -223,8 +338,34 @@ def test_fitted_baselines_are_registered_stages(name: str) -> None:
         direct = arpls(rows, stage.lam, tol=stage.tol, max_iter=stage.max_iter)
     else:
         anchors = baseline_anchors(rows, window=stage.window, k=stage.k, min_width=stage.min_width)
-        direct = (whittaker(rows, stage.lam, weights=anchors) if name == "whittaker"
+        direct = (whittaker(rows, stiffness_for_gaps(anchors), weights=anchors) if name == "whittaker"
                   else polynomial(rows, stage.degree, weights=anchors))  # fmt: skip
     assert torch.equal(base, direct)
     assert torch.allclose(base[1], base[0] + 3.0, atol=1e-6)
     assert make_stage("baseline", name, **stage.identity()["parameters"]) == stage
+
+
+# ── snip ──────────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("level", [-50.0, -1.0, 0.0, 200.0])
+def test_snip_finds_a_baseline_at_any_level(level: float) -> None:
+    """Negative values were clamped to 0 by the transform: on a baseline of
+    -50 the result was 0, or the trace itself."""
+    y = level + _peaks(400, (200,), height=30.0, sigma=5.0)
+    assert float((snip(y, 30) - level).abs().max()) < 0.5
+
+
+# ── devices ───────────────────────────────────────────────────────────
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
+@pytest.mark.parametrize("name", ["arpls", "whittaker", "polynomial"])
+def test_fitted_baselines_run_on_the_device_of_their_trace(name: str) -> None:
+    y, _ = _curved(n=1024)
+    ok = torch.ones(1, 1024, dtype=torch.bool)
+    stage = make_stage("baseline", name)
+    out = stage(y[None].cuda(), ok.cuda())
+    assert out.device.type == "cuda"
+    assert torch.allclose(out.cpu(), stage(y[None], ok), atol=1e-8)
+    assert torch.equal(baseline_anchors(y.cuda()).cpu(), baseline_anchors(y))

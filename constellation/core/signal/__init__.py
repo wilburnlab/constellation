@@ -33,11 +33,13 @@ from constellation.core.signal.baseline import (
     opening,
     rolling_quantile,
     snip,
+    stiffness_for_gaps,
+    stiffness_for_period,
     whittaker,
 )
 from constellation.core.signal.consensus import collapse
 from constellation.core.signal.interpolate import Bracket, bracket, interp_rows
-from constellation.core.signal.noise import diff_mad, residual_mad, rolling_mad
+from constellation.core.signal.noise import diff_mad, residual_mad, rolling_mad, segment_sd
 from constellation.core.signal.smooth import gaussian, moving_average, savitzky_golay
 from constellation.core.signal.alignment import (
     GlobalPathOptions,
@@ -86,12 +88,15 @@ __all__ = [
     "arpls",
     "whittaker",
     "baseline_anchors",
+    "stiffness_for_gaps",
+    "stiffness_for_period",
     "find_peak_in_window",
     "apply_polynomial_phase",
     "apodize",
     "sine_bell",
     "tukey",
     "diff_mad",
+    "segment_sd",
     "residual_mad",
     "rolling_mad",
     "collapse",

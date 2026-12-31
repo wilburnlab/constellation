@@ -128,3 +128,20 @@ def test_apodize_preserves_trace_shape() -> None:
     window = sine_bell(n)
     out = apodize(trace, window)
     assert out.shape == trace.shape
+
+
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64, torch.uint8])
+def test_apodize_of_an_integer_trace_keeps_the_window(dtype: torch.dtype) -> None:
+    """The window took the trace's dtype, so an integer trace got one of 0s and 1s."""
+    trace = torch.full((64,), 100, dtype=dtype)
+    window = sine_bell(64)
+    out = apodize(trace, window)
+    assert out.is_floating_point()
+    assert torch.allclose(out.to(torch.float64), 100.0 * window, atol=1e-4)
+
+
+def test_apodize_refuses_a_window_that_is_not_finite() -> None:
+    window = torch.ones(8, dtype=torch.float64)
+    window[3] = float("nan")
+    with pytest.raises(ValueError, match="finite"):
+        apodize(torch.ones(8, dtype=torch.float64), window)

@@ -26,6 +26,8 @@ from collections.abc import Sequence
 
 import torch
 
+from constellation.core.validate import finite, integral
+
 
 def apply_polynomial_phase(
     spectrum: torch.Tensor,
@@ -66,7 +68,7 @@ def apply_polynomial_phase(
     Raises
     ------
     ValueError
-        If `coefficients` is empty, or `spectrum` is not complex (a real
+        If `coefficients` is empty or not finite, or `spectrum` is not complex (a real
         tensor cannot hold the rotated signal: a 90° phase would leave
         only cos(90°)·y ≈ 0).
     """
@@ -76,12 +78,11 @@ def apply_polynomial_phase(
         raise ValueError(f"apply_polynomial_phase needs a complex spectrum, not {spectrum.dtype}")
 
     n = int(spectrum.shape[-1])
-    if pivot is None:
-        pivot = n // 2
+    pivot = n // 2 if pivot is None else integral("pivot", pivot)
 
     f64 = torch.float64
     dev = spectrum.device
-    coeffs = torch.as_tensor(coefficients, dtype=f64).to(dev)
+    coeffs = torch.tensor([finite("a phase coefficient", c) for c in coefficients], dtype=f64, device=dev)
 
     k = torch.arange(n, dtype=f64, device=dev)
     u = (k - pivot) / n  # pivot-centred normalised index

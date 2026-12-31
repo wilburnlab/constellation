@@ -430,3 +430,22 @@ def test_a_batch_with_no_samples_or_no_rows_has_no_peaks() -> None:
     for shape in ((3, 0), (0, 12), (2, 4, 0)):
         p = picker(torch.zeros(shape, dtype=torch.float64))
         assert p.valid.shape == (*shape[:-1], 0) and p.apex_x.shape == (*shape[:-1], 0)
+
+
+def test_a_row_whose_baseline_is_undefined_has_no_areas() -> None:
+    """A baseline of NaN (no anchors to fit) was read as 0, so the whole
+    background went into the area of each peak."""
+    x = torch.arange(400, dtype=torch.float64)
+    line = 50.0 * torch.exp(-((x - 200.0) ** 2) / 50.0)
+    noise = 0.05 * torch.randn(400, dtype=torch.float64, generator=torch.Generator().manual_seed(0))
+    # The second row is all signal: no run of quiet samples in it.
+    busy = 1000.0 + line + 300.0 * torch.sin(x / 2.0)
+    picker = PeakPicker(detect=LocalMaxima(), baseline=make_stage("baseline", "polynomial", k=0.05, min_width=300))
+    quiet = PeakPicker(detect=LocalMaxima(), baseline=make_stage("baseline", "polynomial", degree=1))
+    undefined = picker(torch.stack([busy, 1000.0 + line + noise]))
+    assert bool(undefined.valid.any())
+    assert torch.isnan(undefined.area).all() and torch.isnan(undefined.snr).all()
+    assert bool((undefined.left[undefined.valid] == -1).all())
+    fitted = quiet((1000.0 + line + noise)[None])
+    best = int(torch.argmax(torch.nan_to_num(fitted.height, nan=-1.0)))
+    assert float(fitted.area[0, best]) == pytest.approx(float(line.sum()), rel=0.05)

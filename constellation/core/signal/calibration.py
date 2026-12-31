@@ -25,21 +25,28 @@ def find_peak_in_window(
     *,
     refine: bool = True,
 ) -> float:
-    """The axis position of the tallest point of ``trace [N]`` with
-    ``|axis − expected_position| ≤ search_half_width``.
+    """The axis position of the peak of ``trace [N]`` whose apex is the
+    tallest point with ``|axis − expected_position| ≤ search_half_width``.
 
     With ``refine`` (default) it is the vertex of the parabola through that
-    sample and its two neighbours, kept within half a sample of it; at the
-    window's edge, or where the three are not concave, the sample's own
-    position. ``axis`` may be ascending or descending. Raises
-    ``ValueError`` when the window holds no finite sample."""
+    sample and its two neighbours, kept within half a sample of it; else the
+    sample's own position. ``axis`` may be ascending or descending. Raises
+    ``ValueError`` when the window holds no finite sample, and when its
+    tallest one is not the top of a peak: the trace goes on rising past the
+    window's edge (the flank of a line outside it), ends there, or is flat.
+    The edge itself used to be returned, a calibration to nothing."""
     from constellation.core.signal.peaks._types import Trace
     from constellation.core.signal.peaks.refine import Parabolic
+    from constellation.core.validate import finite
 
+    if trace.is_complex():
+        raise TypeError("a peak is found in a real trace; pass the real part or the magnitude")
     trace = trace.to(torch.float64)
     axis = axis.to(torch.float64)
     if trace.shape != axis.shape or trace.dim() != 1:
         raise ValueError(f"trace and axis must be 1-D of one length, got {tuple(trace.shape)} and {tuple(axis.shape)}")
+    expected_position = finite("expected_position", expected_position)
+    search_half_width = finite("search_half_width", search_half_width, above=0)
     lo, hi = expected_position - search_half_width, expected_position + search_half_width
     inside = (axis >= lo) & (axis <= hi) & torch.isfinite(trace)
     if not bool(inside.any()):
@@ -47,14 +54,25 @@ def find_peak_in_window(
             f"Search window [{lo:.6g}, {hi:.6g}] contains no finite trace points; "
             f"the axis spans [{float(axis.min()):.6g}, {float(axis.max()):.6g}]."
         )
-    idx = torch.nonzero(inside).squeeze(-1)
-    order = torch.argsort(axis[idx])
-    x, y = axis[idx][order], trace[idx][order]
-    apex = int(torch.argmax(y))
+    # Every finite sample, by position: the apex is judged and refined with
+    # its neighbours in the trace, inside the window or not.
+    idx = torch.nonzero(torch.isfinite(trace)).squeeze(-1)
+    idx = idx[torch.argsort(axis[idx])]
+    x, y = axis[idx], trace[idx]
+    apex = int(torch.argmax(torch.where(inside[idx], y, torch.full_like(y, float("-inf")))))
+    top, last = float(y[apex]), y.numel() - 1
+    left = float(y[apex - 1]) if apex > 0 else float("inf")
+    right = float(y[apex + 1]) if apex < last else float("inf")
+    if left > top or right > top or (left == top and right == top):
+        raise ValueError(
+            f"no peak in the window [{lo:.6g}, {hi:.6g}]: its tallest point, at {float(x[apex]):.6g}, is not a local "
+            "maximum (the trace is flat there, ends there, or rises to a line outside the window). "
+            "Check the expected position and the phase, or change the window."
+        )
     if not refine:
         return float(x[apex])
-    window = Trace(y=y.unsqueeze(0), x=x.unsqueeze(0), valid=torch.ones(1, y.numel(), dtype=torch.bool),
-                   count=torch.tensor([y.numel()]))  # fmt: skip
-    a = torch.tensor([[apex]])
-    vertex, _ = Parabolic()(window, a, a, a, window.valid)
+    ok = torch.ones(1, y.numel(), dtype=torch.bool, device=y.device)
+    window = Trace(y=y.unsqueeze(0), x=x.unsqueeze(0), valid=ok, count=torch.tensor([y.numel()], device=y.device))
+    a = torch.tensor([[apex]], device=y.device)
+    vertex, _ = Parabolic()(window, a, a, a, torch.ones_like(a, dtype=torch.bool))
     return float(vertex[0, 0])

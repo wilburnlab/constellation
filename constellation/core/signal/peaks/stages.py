@@ -29,6 +29,7 @@ import torch
 from constellation.core.signal import baseline as _baseline
 from constellation.core.signal import noise as _noise
 from constellation.core.signal import smooth as _smooth
+from constellation.core.validate import finite, integral
 
 __all__ = [
     "Stage",
@@ -73,6 +74,21 @@ class Stage:
 
     def identity(self) -> dict[str, Any]:
         return {"kind": self.kind, "name": self.name, "version": self.version, "parameters": self.parameters()}
+
+    def _set(self, **values: Any) -> None:
+        """Checked values in place of the ones given (``__post_init__`` of a
+        frozen dataclass), so equal parameters make equal keys: ``lam=100000``
+        and ``lam=1e5``."""
+        for name, value in values.items():
+            object.__setattr__(self, name, value)
+
+
+def _anchor_parameters(stage: Any) -> dict[str, Any]:
+    """The checked ``baseline_anchors`` parameters of a stage."""
+    window = integral("window", stage.window, lo=3)
+    if window % 2 == 0:
+        raise ValueError(f"window must be odd and at least 3, not {window}")
+    return {"window": window, "k": finite("k", stage.k, above=0), "min_width": integral("min_width", stage.min_width, lo=1)}
 
 
 SMOOTHERS: dict[str, type] = {}
@@ -207,12 +223,14 @@ class Opening(Stage):
 @register
 @dataclass(frozen=True)
 class Snip(Stage):
-    """SNIP clipping, ``iterations`` half-widths."""
+    """SNIP clipping, ``iterations`` half-widths. Version 2 (2026-12-31)
+    raises a row with negative values above 0 before the transform."""
 
     iterations: int = 20
     transform: bool = True
     kind: ClassVar[str] = "baseline"
     name: ClassVar[str] = "snip"
+    version: ClassVar[int] = 2
 
     def __call__(self, y: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
         return _baseline.snip(y, self.iterations, valid=valid, transform=self.transform)
@@ -222,13 +240,18 @@ class Snip(Stage):
 @dataclass(frozen=True)
 class ArPLS(Stage):
     """Asymmetrically reweighted penalized least squares (Baek et al. 2015),
-    stiffness ``lam``."""
+    stiffness ``lam`` by sample (``baseline.stiffness_for_period`` for one
+    set from the axis); for positive peaks only."""
 
     lam: float = 1e5
     tol: float = 1e-3
     max_iter: int = 50
     kind: ClassVar[str] = "baseline"
     name: ClassVar[str] = "arpls"
+
+    def __post_init__(self) -> None:
+        self._set(lam=finite("lam", self.lam, above=0), tol=finite("tol", self.tol, lo=0),
+                  max_iter=integral("max_iter", self.max_iter, lo=2))  # fmt: skip
 
     def __call__(self, y: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
         return _baseline.arpls(y, self.lam, valid=valid, tol=self.tol, max_iter=self.max_iter)
@@ -237,19 +260,25 @@ class ArPLS(Stage):
 @register
 @dataclass(frozen=True)
 class WhittakerBaseline(Stage):
-    """The Whittaker smoother, stiffness ``lam``, through the samples
-    ``baseline_anchors`` finds (``window``, ``k``, ``min_width``)."""
+    """The Whittaker smoother through the samples ``baseline_anchors`` finds
+    (``window``, ``k``, ``min_width``), stiffness ``lam``; by default stiff
+    enough for each row's widest gap between them
+    (``baseline.stiffness_for_gaps``)."""
 
-    lam: float = 1e5
+    lam: float | None = None
     window: int = 33
-    k: float = 3.0
+    k: float = 2.0
     min_width: int = 10
     kind: ClassVar[str] = "baseline"
     name: ClassVar[str] = "whittaker"
 
+    def __post_init__(self) -> None:
+        self._set(lam=None if self.lam is None else finite("lam", self.lam, above=0), **_anchor_parameters(self))
+
     def __call__(self, y: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
         anchors = _baseline.baseline_anchors(y, valid=valid, window=self.window, k=self.k, min_width=self.min_width)
-        return _baseline.whittaker(y, self.lam, valid=valid, weights=anchors)
+        lam = _baseline.stiffness_for_gaps(anchors) if self.lam is None else self.lam
+        return _baseline.whittaker(y, lam, valid=valid, weights=anchors)
 
 
 @register
@@ -260,10 +289,13 @@ class PolynomialBaseline(Stage):
 
     degree: int = 4
     window: int = 33
-    k: float = 3.0
+    k: float = 2.0
     min_width: int = 10
     kind: ClassVar[str] = "baseline"
     name: ClassVar[str] = "polynomial"
+
+    def __post_init__(self) -> None:
+        self._set(degree=integral("degree", self.degree, lo=0), **_anchor_parameters(self))
 
     def __call__(self, y: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
         anchors = _baseline.baseline_anchors(y, valid=valid, window=self.window, k=self.k, min_width=self.min_width)

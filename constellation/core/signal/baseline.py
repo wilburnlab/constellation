@@ -32,10 +32,15 @@ Fits, through samples weighted as baseline:
 - :func:`baseline_anchors`: the samples that look like baseline, as weights
   for the first two (Golotvin and Williams 2000).
 
-The penalized solves are pentadiagonal and symmetric positive definite;
-torch has no banded solver, so each row is solved by LAPACK's banded
-Cholesky (``scipy.linalg.solveh_banded``, the CPU fallback named in
-``docs/plans/peak-detection.md``), O(N) a row and a reweighting step.
+The penalized fits are banded least squares, solved row by row by LAPACK's
+banded LU (``scipy.linalg.solve_banded``; torch has no banded solver) in the
+form ``_penalized_solve`` describes, O(N) a row and a reweighting step.
+
+**Stiffness.** ``lam`` weighs second differences between samples, so what it
+means depends on the sampling: the curve bends over about ``lam ** 0.25``
+samples, and a fit to the same trace interpolated to twice the points needs
+16 times the ``lam``. :func:`stiffness_for_period` gives the ``lam`` of a
+shortest period in samples; a caller that knows its axis should use it.
 
 References:
     Baek, S.-J., Park, A., Ahn, Y.-J., & Choo, J. (2015). Baseline
@@ -50,8 +55,12 @@ References:
 
 from __future__ import annotations
 
+import math
+
 import torch
 import torch.nn.functional as F
+
+from constellation.core.validate import finite, integral
 
 __all__ = [
     "rolling_quantile",
@@ -61,6 +70,8 @@ __all__ = [
     "whittaker",
     "arpls",
     "baseline_anchors",
+    "stiffness_for_period",
+    "stiffness_for_gaps",
 ]
 
 
@@ -127,14 +138,18 @@ def snip(
     ``log(log(sqrt(y + 1) + 1) + 1)`` and the result is transformed back,
     which keeps it from cutting into peaks of very different heights. A
     sample whose neighbours at ``±k`` are not both valid keeps its value at
-    that pass. ``y`` must be non-negative with ``transform``."""
+    that pass. The transform needs non-negative values, so a row with
+    negative ones is raised by its minimum first and the baseline lowered by
+    it again (until 2026-12-31 they were clamped to 0, and a trace on a
+    baseline of -50 got a baseline of 0)."""
     if iterations < 1:
         raise ValueError(f"iterations must be at least 1, not {iterations}")
     shape = tuple(y.shape)
     ok = _ok(y, valid).reshape(-1, shape[-1])
     b = y.to(torch.float64).reshape(-1, shape[-1])
     if transform:
-        b = torch.log(torch.log(torch.sqrt(b.clamp(min=0) + 1) + 1) + 1)
+        lowest = torch.where(ok, b, torch.zeros_like(b)).amin(-1, keepdim=True).clamp(max=0)
+        b = torch.log(torch.log(torch.sqrt((b - lowest).clamp(min=0) + 1) + 1) + 1)
     b = torch.where(ok, b, torch.zeros_like(b))
     n = shape[-1]
     order = range(iterations, 0, -1) if decreasing else range(1, iterations + 1)
@@ -148,7 +163,7 @@ def snip(
         both = ok & left_ok & right_ok
         b = torch.where(both, torch.minimum(b, 0.5 * (left + right)), b)
     if transform:
-        b = (torch.exp(torch.exp(b) - 1) - 1) ** 2 - 1
+        b = (torch.exp(torch.exp(b) - 1) - 1) ** 2 - 1 + lowest
     out = torch.where(ok, b, torch.full_like(b, float("nan"))).reshape(shape)
     return out.to(y.dtype if y.is_floating_point() else torch.float64)
 
@@ -156,15 +171,23 @@ def snip(
 # ── Fits: polynomial, Whittaker, arPLS ────────────────────────────────
 
 
+def _require_real(y: torch.Tensor) -> None:
+    if y.is_complex():
+        raise TypeError("a baseline is fitted to a real trace; pass the real part")
+
+
 def _weights(y: torch.Tensor, valid: torch.Tensor | None, weights: torch.Tensor | None) -> tuple[torch.Tensor, torch.Tensor]:
-    """``(ok, w)``: validity and float64 weights, zero where a sample is invalid."""
+    """``(ok, w)``: validity and float64 weights, zero where a sample is
+    invalid. Refuses complex values, and weights that are negative or not
+    finite (at an invalid sample too)."""
+    _require_real(y)
     ok = _ok(y, valid)
     if weights is None:
         w = torch.ones(y.shape, dtype=torch.float64, device=y.device)
     else:
         w = weights.to(dtype=torch.float64, device=y.device).expand(y.shape)
-    if bool((w < 0).any()):
-        raise ValueError("weights must be non-negative")
+    if not bool((torch.isfinite(w) & (w >= 0)).all()):
+        raise ValueError("weights must be finite and non-negative")
     return ok, torch.where(ok, w, torch.zeros_like(w))
 
 
@@ -189,11 +212,12 @@ def polynomial(
     is invalid and for a row with no more weighted samples than
     coefficients. (Not exported at ``core.signal``'s top, where the name
     would read as something other than a baseline.)"""
-    if degree < 0:
-        raise ValueError(f"degree must be non-negative, not {degree}")
+    degree = integral("degree", degree, lo=0)
     shape = tuple(y.shape)
     n = shape[-1]
     ok, w = _weights(y, valid, weights)
+    if y.numel() == 0:
+        return _as_output(w, ok, y)
     yy = torch.where(ok, y.to(torch.float64), torch.zeros_like(w)).reshape(-1, n)
     w = w.reshape(-1, n)
     u = torch.linspace(-1.0, 1.0, n, dtype=torch.float64, device=y.device)
@@ -206,67 +230,143 @@ def polynomial(
     return _as_output(base.reshape(shape), ok, y)
 
 
-def _dtd_bands(n: int) -> torch.Tensor:
-    """``DᵀD`` for the ``(n-2) × n`` second-difference operator ``D``, in
-    LAPACK's lower banded storage: ``bands[k, j] = (DᵀD)[j + k, j]``,
-    ``k = 0, 1, 2`` (``n ≥ 3``). Row ``j`` of ``D`` holds ``(1, -2, 1)``
-    at columns ``j .. j + 2``, so each pair of its entries adds their
-    product to one band."""
-    d = (1.0, -2.0, 1.0)
-    m = n - 2
-    bands = torch.zeros(3, n, dtype=torch.float64)
-    for a in range(3):
-        for b in range(a, 3):
-            bands[b - a, a : a + m] += d[a] * d[b]
-    return bands
+#: A weight under this share of its row's largest is no weight: the solve
+#: could not tell it from round-off.
+_NEGLIGIBLE = 1e-14
 
 
-def _penalized_solve(lam_bands: torch.Tensor, w: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
-    """``z [N]`` solving ``(diag(w) + λ DᵀD) z = w·y`` for one row on the CPU.
+def _penalized_solve(lam: float, w: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    """``z [N]`` minimizing ``Σ wᵢ (yᵢ − zᵢ)² + lam Σ (Δ²zᵢ)²`` for one row on
+    the CPU (float64), NaN with under two (non-negligible) weights.
 
-    Torch has no banded solver, so this is the one crossing to numpy, for
-    LAPACK's banded Cholesky (``scipy.linalg.solveh_banded``). The caller
-    makes sure at least two samples are weighted, which makes the system
-    positive definite."""
-    from scipy.linalg import solveh_banded
+    The normal equations ``(W + lam DᵀD) z = W y`` are the textbook form, but
+    their condition number grows as the fourth power of a gap without
+    weights: at 64k points a banded Cholesky of them returned 59,829 for
+    873, or raised. So, in order:
 
-    ab = lam_bands.clone()
-    ab[0] += w
-    z = solveh_banded(ab.numpy(), (w * y).numpy(), lower=True, check_finite=False)
-    return torch.from_numpy(z)
+    1. A straight line costs no penalty, so the weighted least-squares line
+       is subtracted first and added back: a straight baseline comes back
+       to round-off, whatever ``lam`` and the gaps.
+    2. Outside the first and last weighted samples nothing holds the curve
+       but the penalty, and the minimum is a straight continuation. Only the
+       span between them is solved.
+    3. The span is solved in the augmented form, ``W z + s Dᵀu = W y``,
+       ``s D z − u = 0`` with ``s = √lam``, by a banded LU with pivoting.
+       Its error follows the condition number of the least-squares problem,
+       not its square.
+
+    Torch has no banded solver, so this is the one crossing to numpy."""
+    import numpy as np
+    from scipy.linalg import LinAlgError, solve_banded
+
+    wt, yt = w.numpy(), y.numpy()
+    out = np.full(yt.shape, np.nan)
+    top = float(wt.max(initial=0.0))
+    held = np.flatnonzero(wt > _NEGLIGIBLE * top) if top > 0 else np.empty(0, dtype=np.int64)
+    if held.size < 2:
+        return torch.from_numpy(out)
+    a, b = int(held[0]), int(held[-1]) + 1
+    n = b - a
+    ww, s = wt[a:b] / top, math.sqrt(lam / top)
+    t = np.linspace(-1.0, 1.0, n)
+    total = ww.sum()
+    t0, y0 = (ww @ t) / total, (ww @ yt[a:b]) / total
+    slope = (ww * (t - t0)) @ (yt[a:b] - y0) / ((ww * (t - t0)) @ (t - t0))
+    line = y0 + slope * (t - t0)
+    z = line
+    if n >= 3 and math.isfinite(s):
+        # z_j is unknown 2j and u_j, which couples z_j, z_{j+1} and z_{j+2},
+        # is 2j + 3: three bands each side. Slots 1 and 2n + 1.. are idle.
+        ab = np.zeros((7, 2 * n))
+        rhs = np.zeros(2 * n)
+        ab[3, 0::2] = ww
+        ab[3, 1::2] = -1.0
+        rhs[0::2] = ww * (yt[a:b] - line)
+        j = 2 * np.arange(n - 2)
+        for shift, c in ((0, 1.0), (2, -2.0), (4, 1.0)):
+            iz, iu = j + shift, j + 3
+            ab[3 + iu - iz, iz] += s * c
+            ab[3 + iz - iu, iu] += s * c
+        try:
+            z = line + solve_banded((3, 3), ab, rhs, overwrite_ab=True, overwrite_b=True, check_finite=False)[0::2]
+        except LinAlgError:  # undefined for this row, not an error for its batch
+            return torch.from_numpy(out)
+    out[a:b] = z
+    out[:a] = z[0] + (z[0] - z[1]) * np.arange(a, 0, -1)
+    out[b:] = z[-1] + (z[-1] - z[-2]) * np.arange(1, yt.size - b + 1)
+    return torch.from_numpy(out)
+
+
+def stiffness_for_period(period: float) -> float:
+    """The ``lam`` that keeps half the amplitude of a sinusoid of ``period``
+    samples: slower ones pass into the curve, faster ones stay out. The
+    Whittaker smoother's gain is ``1 / (1 + lam (2 sin(π/period))⁴)``, with
+    ``2 sin(π/period) ≈ 2π/period`` for a period of many samples."""
+    return (finite("period", period, above=0) / (2.0 * math.pi)) ** 4
+
+
+def stiffness_for_gaps(weights: torch.Tensor, floor: float = 1e5) -> torch.Tensor:
+    """``[...]``: per row, a ``lam`` stiff enough for the row's widest run
+    without weights between weighted samples, and at least ``floor``.
+
+    Across a gap the curve is held only by its value and slope at the two
+    ends. A curve that bends over ``L = lam ** 0.25`` samples has a slope
+    uncertain by about ``σ / L^1.5``, which a gap of ``g`` samples turns into
+    ``≈ 0.18 g σ / L^1.5`` at its middle; ``L = (0.35 g)^(2/3)`` keeps that
+    near half the noise."""
+    floor = finite("floor", floor, above=0)
+    shape = tuple(weights.shape)
+    if weights.numel() == 0:
+        return torch.full(shape[:-1], floor, dtype=torch.float64, device=weights.device)
+    held = weights.reshape(-1, shape[-1]) > 0
+    n = shape[-1]
+    idx = torch.arange(n, device=weights.device).expand(held.shape)
+    # The weighted sample before each one (-1 for none): the distance to it.
+    before = torch.cummax(torch.where(held, idx, torch.full_like(idx, -1)), dim=-1).values
+    before = F.pad(before, (1, 0), value=-1)[:, :-1]
+    gap = torch.where(held & (before >= 0), idx - before - 1, torch.zeros_like(idx)).amax(-1)
+    lam = (0.35 * gap.to(torch.float64)) ** (8.0 / 3.0)
+    return lam.clamp(min=floor).reshape(shape[:-1])
 
 
 def whittaker(
     y: torch.Tensor,
-    lam: float = 1e5,
+    lam: float | torch.Tensor = 1e5,
     *,
     valid: torch.Tensor | None = None,
     weights: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """``[..., N]``: each row's Whittaker smoother (Eilers 2003), the ``z``
-    minimizing ``Σ wᵢ (yᵢ − zᵢ)² + lam · Σ (Δ²zᵢ)²`` by sample index.
+    minimizing ``Σ wᵢ (yᵢ − zᵢ)² + lam · Σ (Δ²zᵢ)²`` by sample index
+    (``lam`` one value, or one per row ``[...]``).
 
     ``weights`` (default 1) are zero where a sample is invalid; with a
     ``baseline_anchors`` mask as weights this is a region-based baseline,
     ``z`` running through the regions' gaps as a discrete natural cubic
     spline and averaging the noise inside them (a larger ``lam``, a
-    stiffer curve). NaN where a sample is invalid, and for a row of under
-    three samples or under two weighted ones (where a straight line through
-    them is not determined). Solved on the CPU (``_penalized_solve``) and
-    returned on ``y``'s device."""
-    if not lam > 0:
-        raise ValueError(f"lam must be positive, not {lam}")
+    stiffer curve). In a wide gap a soft curve carries the noise at its
+    edges far: at 64k points the default swings by 24 to 113 σ across gaps
+    of 16k to 48k samples, where :func:`stiffness_for_gaps` keeps it near
+    the noise. NaN where a sample is invalid, and for a row of under three
+    samples or under two weighted ones (a weight under 1e-14 of its row's
+    largest counts as none), where a straight line through them is not
+    determined. Solved on the CPU (``_penalized_solve``) and returned on
+    ``y``'s device."""
     shape = tuple(y.shape)
     n = shape[-1]
     ok, w = _weights(y, valid, weights)
+    if isinstance(lam, torch.Tensor) and lam.ndim:
+        lams = [finite("lam", v, above=0) for v in lam.expand(shape[:-1]).reshape(-1).tolist()]
+    else:
+        lams = [finite("lam", lam, above=0)] * max(1, math.prod(shape[:-1]))
+    if y.numel() == 0:
+        return _as_output(w, ok, y)
     yy = torch.where(ok, y.to(torch.float64), torch.zeros_like(w)).reshape(-1, n).cpu()
     ww = w.reshape(-1, n).cpu()
     out = torch.full(yy.shape, float("nan"), dtype=torch.float64)
     if n >= 3:
-        lam_bands = lam * _dtd_bands(n)
         for r in range(out.shape[0]):
-            if int((ww[r] > 0).sum()) >= 2:
-                out[r] = _penalized_solve(lam_bands, ww[r], yy[r])
+            out[r] = _penalized_solve(lams[r], ww[r], yy[r])
     return _as_output(out.reshape(shape), ok, y)
 
 
@@ -293,34 +393,43 @@ def arpls(
     The first fit, with every weight 1, is never the answer: in a sparse
     spectrum the first reweighting changes few weights, and a loose ``tol``
     used to stop there, returning a smooth of the whole spectrum that
-    absorbed most of each peak. At least one reweighted fit is made, and
-    ``tol`` defaults to 1e-3 (pybaselines' default; 0.05, this function's
+    absorbed most of each peak. At least one reweighted fit is made (so
+    ``max_iter`` is at least 2), and ``tol`` defaults to 1e-3 (pybaselines' default; 0.05, this function's
     first default, stopped early on sparse NMR spectra).
 
     ``lam`` sets the stiffness: the curve bends over about ``lam ** 0.25``
-    samples, so it should be several times a line's width there. Too soft
-    a curve rides up the Lorentzian tails of a tall line; for NMR spectra of
-    4–64k points ``lam`` of 1e5–1e10 is typical. NaN where a sample is
+    samples (18 at the default), which should be many times a line's width.
+    Too soft a curve rides up the tails of a line and takes its area: at the
+    default, 28 % of a line 67 samples wide.
+    :func:`stiffness_for_period` sets it from the axis.
+
+    Peaks are taken to be positive. A line below the baseline counts as
+    baseline: a soft curve follows it down and removes it, a stiff one is
+    pulled toward it. For a trace with lines of both signs use
+    :func:`whittaker` through :func:`baseline_anchors`. NaN where a sample is
     invalid, and for a row of under three valid samples. Solved on the CPU
     and returned on ``y``'s device."""
-    if not lam > 0:
-        raise ValueError(f"lam must be positive, not {lam}")
+    lam = finite("lam", lam, above=0)
+    tol = finite("tol", tol, lo=0)
+    max_iter = integral("max_iter", max_iter, lo=2)
+    _require_real(y)
     shape = tuple(y.shape)
     n = shape[-1]
     ok = _ok(y, valid)
+    if y.numel() == 0:
+        return _as_output(y.to(torch.float64), ok, y)
     yy = torch.where(ok, y.to(torch.float64), torch.zeros(shape, dtype=torch.float64, device=y.device))
     yy = yy.reshape(-1, n).cpu()
     oks = ok.reshape(-1, n).cpu()
     out = torch.full(yy.shape, float("nan"), dtype=torch.float64)
     if n >= 3:
-        lam_bands = lam * _dtd_bands(n)
         for r in range(out.shape[0]):
             yr, okr = yy[r], oks[r]
             if int(okr.sum()) < 3:
                 continue
             w = okr.to(torch.float64)
             for it in range(max_iter):
-                z = _penalized_solve(lam_bands, w, yr)
+                z = _penalized_solve(lam, w, yr)
                 d = yr - z
                 neg = d[okr & (d < 0)]
                 if neg.numel() < 2:
@@ -334,7 +443,7 @@ def arpls(
                 w = w_new
                 if it >= 1 and change < tol:
                     break
-                if int((w > 0).sum()) < 2:
+                if int((w > _NEGLIGIBLE * w.max()).sum()) < 2:
                     break
             out[r] = z
     return _as_output(out.reshape(shape), ok, y)
@@ -345,7 +454,7 @@ def baseline_anchors(
     *,
     valid: torch.Tensor | None = None,
     window: int = 33,
-    k: float = 3.0,
+    k: float = 2.0,
     min_width: int = 10,
     max_elements: int = 1 << 26,
 ) -> torch.Tensor:
@@ -353,23 +462,38 @@ def baseline_anchors(
     for :func:`polynomial` or :func:`whittaker`.
 
     A sample is baseline where the standard deviation of the valid samples
-    in its window of ``window`` (odd) samples is under ``k`` times the
-    row's noise sigma (``noise.diff_mad``, from first differences, so blind
-    to the baseline's level and slow roll), in runs of at least
-    ``min_width`` samples (Golotvin and Williams 2000). A peak narrower than
-    the window, and the flanks of a wider one, spread their windows; a flat
-    or slowly curving baseline at any offset does not. The top of a peak
-    much wider than the window can pass, so the window should be about a
-    peak's width. False where a sample is invalid."""
-    from constellation.core.signal.noise import diff_mad
+    in its window of ``window`` (odd) samples is at most ``k`` times the
+    row's noise sigma, in runs of at least ``min_width`` samples (Golotvin
+    and Williams 2000). A peak of either sign narrower than the window, and
+    the flanks of a wider one, spread their windows; a flat or slowly
+    curving baseline at any offset does not. The top of a peak much wider
+    than the window can pass, so the window should be about a peak's width.
+    False where a sample is invalid.
 
-    if window < 3 or window % 2 == 0:
+    Sigma is ``noise.segment_sd`` over segments of at least two windows: a
+    standard deviation of samples together, as the window's is. (Until
+    2026-12-31 it was ``diff_mad``, which takes neighbouring samples to be
+    independent. Line broadening and zero-filling correlate them, and at
+    1 Hz and twice the points a tenth of a spectrum of pure noise was
+    called baseline.)"""
+    from constellation.core.signal.noise import segment_sd
+
+    window = integral("window", window, lo=3)
+    if window % 2 == 0:
         raise ValueError(f"window must be odd and at least 3, not {window}")
+    k = finite("k", k, above=0)
+    min_width = integral("min_width", min_width, lo=1)
+    _require_real(y)
     shape = tuple(y.shape)
     n = shape[-1]
     ok = _ok(y, valid)
-    v = torch.where(ok, y.to(torch.float64), torch.full(shape, float("nan"), dtype=torch.float64)).reshape(-1, n)
-    sigma = diff_mad(y, valid=ok).reshape(-1, 1).to(torch.float64)
+    if y.numel() == 0:
+        return ok
+    f64, dev = torch.float64, y.device
+    v = torch.where(ok, y.to(f64), torch.full(shape, float("nan"), dtype=f64, device=dev)).reshape(-1, n)
+    sigma = segment_sd(v, min_samples=2 * window).unsqueeze(-1)
+    # A trace without noise has a sigma of 0 and flat windows of round-off.
+    limit = k * sigma + 1e-12 * torch.nan_to_num(v).abs().amax(-1, keepdim=True)
     h = window // 2
     padded = F.pad(v, (h, h), value=float("nan"))
     spread = torch.empty_like(v)
@@ -381,8 +505,9 @@ def baseline_anchors(
         mean = torch.nansum(win, -1) / count.clamp(min=1)
         var = torch.nansum((win - mean.unsqueeze(-1)) ** 2, -1) / (count - 1).clamp(min=1)
         spread[a : a + rows] = torch.where(count >= 3, var.sqrt(), torch.full_like(var, float("inf")))
-    cand = ok.reshape(-1, n) & (spread < k * sigma)
+    cand = ok.reshape(-1, n) & (spread <= limit)
     prev = F.pad(cand, (1, 0), value=False)[:, :-1]
     run = torch.cumsum((cand & ~prev).to(torch.int64), dim=-1) * cand  # 1.. per row, 0 outside
-    length = torch.zeros(cand.shape[0], n + 1, dtype=torch.int64).scatter_add_(1, run, cand.to(torch.int64))
+    length = torch.zeros(cand.shape[0], n + 1, dtype=torch.int64, device=dev)
+    length = length.scatter_add_(1, run, cand.to(torch.int64))
     return (cand & (torch.gather(length, 1, run) >= min_width)).reshape(shape)
