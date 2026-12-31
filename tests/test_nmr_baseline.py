@@ -80,7 +80,7 @@ def _area(table, hz: float, width: float) -> float:
 @pytest.mark.parametrize("zero_fill", [1, 2, 4])
 @pytest.mark.parametrize("width, least", [(3.0, 0.99), (10.0, 0.98), (20.0, 0.96)])
 def test_the_default_baseline_keeps_a_lines_area(tmp_path: Path, width: float, least: float, zero_fill: int) -> None:
-    """At a fixed lam per sample a 20 Hz line kept 0.725 of its area, and 0.621 after a zero-fill."""
+    """At a fixed lam per sample a 20 Hz line kept under 0.8 of its area, and less after a zero-fill."""
     spectrum = _spectrum(tmp_path, [(700.0, width, 1.0)], zero_fill=zero_fill)
     kept = _area(baseline.subtract_baseline(spectrum), 700.0, width) / _area(spectrum, 700.0, width)
     assert least < kept < 1.01
@@ -132,3 +132,58 @@ def test_cycles_sets_lam_from_the_sweep_and_only_where_there_is_one(tmp_path: Pa
                        (ArPLS(), {"cycles": 4})):  # fmt: skip
         with pytest.raises(ValueError):
             baseline.subtract_baseline(spectrum, stage, **bad)
+
+
+@pytest.mark.parametrize("stage", ["whittaker", "polynomial"])
+@pytest.mark.parametrize("width", [20.0, 50.0])
+def test_a_fit_through_anchors_keeps_the_same_area_after_a_zero_fill(tmp_path: Path, stage: str, width: float) -> None:
+    """The anchors' window was 33 samples at any zero-fill, so a line's flanks
+    turned into anchors as it was drawn with more points: whittaker kept 0.81
+    of a 50 Hz line, and 0.56 after a zero-fill to eight times the length."""
+    kept = []
+    for zero_fill in (1, 4, 8):
+        spectrum = _spectrum(tmp_path, [(700.0, width, 1.0)], zero_fill=zero_fill)
+        kept.append(_area(baseline.subtract_baseline(spectrum, stage), 700.0, width) / _area(spectrum, 700.0, width))
+    assert max(kept) - min(kept) < 0.01 and min(kept) > (0.9 if width == 20.0 else 0.78)
+
+
+@pytest.mark.parametrize("stage, by_sample", [("snip", {"iterations": 200}), ("opening", {"window": 401}),
+                                              ("rolling_quantile", {"window": 401})])  # fmt: skip
+def test_a_stage_that_counts_samples_is_not_run_on_a_default(tmp_path: Path, stage: str, by_sample: dict) -> None:
+    """Their defaults took 14 to 98 % of a 10 Hz line as the zero-fill grew, without a word."""
+    spectrum = _spectrum(tmp_path, [(700.0, 3.0, 1.0)], n=2048)
+    with pytest.raises(ValueError, match="counts samples"):
+        baseline.subtract_baseline(spectrum, stage)
+    baseline.subtract_baseline(spectrum, stage, **by_sample)
+
+
+@pytest.mark.parametrize("stage", ["whittaker", "polynomial"])
+def test_a_blanked_region_does_not_take_the_baseline(tmp_path: Path, stage: str) -> None:
+    """The offset under every line was left in: areas 1.7 times too large."""
+    clean = _spectrum(tmp_path, [(700.0, 3.0, 1.0)], noise=0.02)
+    data = fid_to_complex(clean) + 30.0
+    data[:1600] = 0.0  # 1000 Hz
+    out = baseline.subtract_baseline(replace_fid_data(clean, data), stage)
+    assert _area(out, 700.0, 3.0) / _area(clean, 700.0, 3.0) == pytest.approx(1.0, abs=0.2 if stage == "polynomial" else 0.03)
+
+
+@pytest.mark.parametrize("cycles", [1e-80, 1025, 1e9])
+def test_cycles_outside_the_spectrum_are_refused(tmp_path: Path, cycles: float) -> None:
+    spectrum = _spectrum(tmp_path, [(700.0, 3.0, 1.0)], n=2048)
+    try:
+        baseline.subtract_baseline(spectrum, cycles=cycles)
+    except ValueError:
+        return
+    except OverflowError as e:
+        pytest.fail(f"not a refusal: {e}")
+    pytest.fail("accepted")
+
+
+def test_the_arpls_warning_sees_a_modest_negative_line_and_no_false_one(tmp_path: Path) -> None:
+    """25 sigma under the baseline warns; a clean spectrum, with or without noise, does not."""
+    with pytest.warns(UserWarning, match="both signs"):
+        baseline.subtract_baseline(_spectrum(tmp_path, [(700.0, 3.0, 1.0), (-900.0, 3.0, -0.3)], noise=0.02))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        for noise in (0.0, 0.02):
+            baseline.subtract_baseline(_spectrum(tmp_path, [(700.0, 3.0, 1.0), (-900.0, 5.0, 0.3)], noise=noise))

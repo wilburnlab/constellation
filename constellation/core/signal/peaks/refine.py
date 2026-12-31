@@ -101,6 +101,7 @@ class ShapeFit(Stage):
 
     form: str = "gaussian"
     max_iter: int = 50
+    bounds: ClassVar = {"max_iter": {"lo": 1}}
     kind: ClassVar[str] = "refine"
     name: ClassVar[str] = "shape_fit"
     version: ClassVar[int] = 2  # 2026-11-11: scale-free damping and stopping in the fit

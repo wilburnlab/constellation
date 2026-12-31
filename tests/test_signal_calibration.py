@@ -84,3 +84,32 @@ def test_find_peak_in_window_on_a_cuda_trace() -> None:
     except RuntimeError as e:
         pytest.fail(f"tensors on two devices: {e}")
     assert found == pytest.approx(find_peak_in_window(trace, axis, **args))
+
+
+@pytest.mark.parametrize("trace, window, top", [
+    ([0, 0, 0, 0, 1, 1, 1, 1, 1, 1], (6, 5), None),  # a step up to a level
+    ([0, 0, 1, 1, 1, 1, 5, 9, 5, 0], (3, 2), None),  # a shelf on the way up to a line
+    ([0, 0, 1, 3, 3, 3, 1, 0, 0, 0], (4, 3), 4.0),  # a clipped line
+    ([0, 0, 1, 3, 3, 1, 0, 0, 0, 0], (4, 3), 3.5),
+    ([0, 0, 1, 3, 3, 3, 3, 3, 1, 0], (3, 1), None),  # a flat top that leaves the window
+])  # fmt: skip
+def test_a_flat_top_is_a_peak_only_where_it_falls_away_on_both_sides(trace, window, top) -> None:
+    """Only one sample each side was looked at, so the first of a level's
+    samples was a peak from the left and none from the right."""
+    y = torch.tensor(trace, dtype=torch.float64)
+    x = torch.arange(y.numel(), dtype=torch.float64)
+    at, reach = window
+    for values, axis in ((y, x), (y.flip(0), -x.flip(0)), (y.flip(0), x.flip(0))):
+        center = at if float(axis.max()) > 0 else -at
+        if top is None:
+            with pytest.raises(ValueError, match="no peak"):
+                find_peak_in_window(values, axis, center, reach)
+        else:
+            assert abs(find_peak_in_window(values, axis, center, reach)) == pytest.approx(top)
+
+
+def test_find_peak_in_window_refuses_a_complex_trace() -> None:
+    y = torch.zeros(9, dtype=torch.complex128)
+    y[4] = 1.0
+    with pytest.raises(TypeError, match="real"):
+        find_peak_in_window(y, torch.arange(9.0), 4.0, 3.0)

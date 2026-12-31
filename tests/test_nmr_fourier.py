@@ -130,7 +130,7 @@ def test_fft_logs_step(tmp_path: Path) -> None:
     history = unpack_metadata(out.schema.metadata).get("x.nmr.processing_history", [])
     assert len(history) == 1
     assert history[0]["step"] == "fourier.fft"
-    assert history[0]["params"] == {"apply_first_point": True}
+    assert history[0]["params"] == {"apply_first_point": True, "check_filter": True}
 
 
 def test_ifft_logs_step(tmp_path: Path) -> None:

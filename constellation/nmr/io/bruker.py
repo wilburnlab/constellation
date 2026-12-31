@@ -305,8 +305,9 @@ def _source_digest(acqus: bytes, fid: bytes) -> str:
 
 def _acqus_value(raw_acqus: dict[str, Any], key: str, root: Path, check, **bounds) -> Any:
     """``acqus[key]`` through ``check`` (``core.validate``), any refusal a
-    ``ValueError`` naming the parameter and the experiment. Nothing the
-    decoding depends on has a default: a missing DTYPA read as int32 turned
+    ``ValueError`` naming the parameter and the experiment (for every number
+    kept, needed to decode or not). Nothing the decoding depends on has a
+    default: a missing DTYPA read as int32 turned
     float64 samples into noise."""
     if key not in raw_acqus:
         raise ValueError(f"acqus has no {key}, which reading the FID needs. Experiment: {root}")
@@ -516,23 +517,23 @@ def _build_nmr_metadata(
         "x.nmr.aq_mod": _whole(raw_acqus, "AQ_mod", root),
     }
     if "GRPDLY" in raw_acqus:
-        out["x.nmr.grpdly"] = float(raw_acqus["GRPDLY"])
+        out["x.nmr.grpdly"] = _number(raw_acqus, "GRPDLY", root)
     # The digital filter's settings: whether one was applied (DIGMOD 0 is
     # analogue), its decimation and firmware version, from which data of
     # DSPFVS < 20 (GRPDLY = -1) take their group delay.
     for key, name in (("DIGMOD", "x.nmr.digmod"), ("DECIM", "x.nmr.decim"), ("DSPFVS", "x.nmr.dspfvs")):
         if key in raw_acqus:
-            out[name] = float(raw_acqus[key])
+            out[name] = _number(raw_acqus, key, root)
     if "NUC1" in raw_acqus:
         out["x.nmr.nucleus"] = str(raw_acqus["NUC1"])
     if "NS" in raw_acqus:
         out["x.nmr.ns"] = _whole(raw_acqus, "NS", root)
     if "RG" in raw_acqus:
-        out["x.nmr.rg"] = float(raw_acqus["RG"])
+        out["x.nmr.rg"] = _number(raw_acqus, "RG", root)
     if "PULPROG" in raw_acqus:
         out["x.nmr.pulprog"] = str(raw_acqus["PULPROG"])
     if "TE" in raw_acqus:
-        out["x.nmr.temp_k"] = float(raw_acqus["TE"])
+        out["x.nmr.temp_k"] = _number(raw_acqus, "TE", root)
     if "SOLVENT" in raw_acqus:
         out["x.nmr.solvent"] = str(raw_acqus["SOLVENT"])
     return out

@@ -18,9 +18,9 @@ import torch
 
 from constellation.core.io.bundle import DirBundle
 from constellation.core.io.readers import ReadResult
-from constellation.core.io.schemas import unpack_metadata
+from constellation.core.io.schemas import pack_metadata, unpack_metadata, with_metadata
 from constellation.nmr.io.bruker import BrukerReader
-from constellation.nmr.io.schemas import NMR_FID_TABLE, fid_to_complex
+from constellation.nmr.io.schemas import NMR_FID_TABLE, acquisition_value, fid_to_complex, log_step, require_domain
 from _nmr_fixtures import DEFAULT_ACQUS, write_acqus, write_fid_binary, write_synthetic_bruker_1d
 
 
@@ -343,6 +343,15 @@ def test_a_parameter_that_cannot_be_right_is_refused_by_name(tmp_path: Path, key
         BrukerReader().read(tmp_path)
 
 
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), "abc"])
+@pytest.mark.parametrize("key", ["GRPDLY", "DIGMOD", "DECIM", "DSPFVS", "RG", "TE", "NS", "SW_h", "SFO1", "BF1", "O1"])
+def test_every_number_kept_is_a_number(tmp_path: Path, key: str, value) -> None:
+    write_synthetic_bruker_1d(tmp_path, n_complex=64)
+    write_acqus(tmp_path / "acqus", {**DEFAULT_ACQUS, "TD": 128, key: value})
+    with pytest.raises(ValueError, match=f"acqus {key}.*Experiment"):
+        BrukerReader().read(tmp_path)
+
+
 def test_a_number_with_an_underscore_is_text(tmp_path: Path) -> None:
     write_synthetic_bruker_1d(tmp_path, n_complex=64)
     text = (tmp_path / "acqus").read_text(encoding="latin-1").replace("##$SW_h= 10000.000000", "##$SW_h= 10_000")
@@ -390,3 +399,57 @@ def test_rows_of_two_runs_do_not_make_an_fid(tmp_path: Path) -> None:
     meta = [unpack_metadata(t.schema.metadata) for t in (a, b)]
     assert [m["x.nmr.run_id"] for m in meta] == ["set/1", "set/2"]
     assert meta[0]["x.nmr.source_sha256"] != meta[1]["x.nmr.source_sha256"]
+
+
+def test_a_table_with_missing_samples_or_a_broken_record_is_refused(tmp_path: Path) -> None:
+    write_synthetic_bruker_1d(tmp_path, n_complex=4)
+    table = BrukerReader().read(tmp_path).primary
+    meta = unpack_metadata(table.schema.metadata)
+    holed = table.set_column(table.schema.get_field_index("fid"), table.schema.field("fid"),
+                             pa.array([[1.0, None, 3.0, 4.0], [1.0, 2.0, 3.0, 4.0]], pa.list_(pa.float64())))  # fmt: skip
+    with pytest.raises(ValueError, match="missing"):
+        fid_to_complex(holed)
+    for key, bad, step in (("x.nmr.shape", [4.5], fid_to_complex), ("x.nmr.source_sha256", "0" * 64, fid_to_complex),
+                           ("x.nmr.processing_history", "em", lambda t: log_step(t, "a.step"))):  # fmt: skip
+        with pytest.raises((TypeError, ValueError), match="x.nmr|metadata"):
+            step(table.replace_schema_metadata(pack_metadata(meta | {key: bad})))
+
+
+def test_the_digest_covers_both_files_whole(tmp_path: Path) -> None:
+    write_synthetic_bruker_1d(tmp_path, n_complex=64)
+
+    def digest() -> str:
+        return unpack_metadata(BrukerReader().read(tmp_path).primary.schema.metadata)["x.nmr.source_sha256"]
+
+    seen = [digest()]
+    data = bytearray((tmp_path / "fid").read_bytes())
+    data[300] ^= 1
+    (tmp_path / "fid").write_bytes(data)
+    seen.append(digest())
+    write_acqus(tmp_path / "acqus", {**DEFAULT_ACQUS, "TD": 128, "TE": 310.0})
+    seen.append(digest())
+    assert len(set(seen)) == 3
+
+
+def test_a_bundle_names_its_run_by_its_resolved_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    one, _ = _two_runs(tmp_path)
+    monkeypatch.chdir(one)
+    assert BrukerReader().read(DirBundle(Path("."), primary="fid")).run_metadata["run_id"] == "set/1"
+
+
+@pytest.mark.parametrize("state", ["freq", [], None, ["Time"], [1]])
+def test_a_domain_that_is_not_one_is_refused(tmp_path: Path, state) -> None:
+    """The string "freq" was read letter by letter, and its last is neither word."""
+    write_synthetic_bruker_1d(tmp_path, n_complex=4)
+    table = with_metadata(BrukerReader().read(tmp_path).primary, {"x.nmr.axis_domain": state})
+    for domain in ("time", "freq"):
+        with pytest.raises(ValueError, match="is a list"):
+            require_domain(table, domain, "a step")
+
+
+@pytest.mark.parametrize("bad", [0.0, -10000.0, "wide"])
+def test_a_recorded_sweep_that_cannot_be_right_is_refused(tmp_path: Path, bad) -> None:
+    write_synthetic_bruker_1d(tmp_path, n_complex=4)
+    table = with_metadata(BrukerReader().read(tmp_path).primary, {"x.nmr.sw_hz": bad})
+    with pytest.raises(ValueError, match="sw_hz"):
+        acquisition_value(table, "x.nmr.sw_hz")

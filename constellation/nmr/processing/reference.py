@@ -139,7 +139,7 @@ def ppm_map(table: pa.Table) -> LinearMap:
             "Call `set_ppm_scale` first, or stamp the keys manually."
         )
     ref_hz = finite("x.nmr.ref_hz", meta["x.nmr.ref_hz"])
-    ref_ppm = finite("x.nmr.ref_ppm", meta["x.nmr.ref_ppm"])
+    ref_ppm = finite("x.nmr.ref_ppm", meta["x.nmr.ref_ppm"], above=-1e6)
     zero_mhz = (acquisition_value(table, "x.nmr.sfo1_mhz") + ref_hz * 1e-6) / (1.0 + ref_ppm * 1e-6)
     hz = hz_axis(table)
     return LinearMap(1.0 / zero_mhz, ref_ppm - ref_hz / zero_mhz, domain=(float(hz[0]), float(hz[-1])))
@@ -159,10 +159,10 @@ def ppm_axis(table: pa.Table) -> torch.Tensor:
 def _snr_at(spectrum: torch.Tensor, axis: torch.Tensor, position: float, reach: float) -> float | None:
     """The height at ``position`` above the median of its surroundings
     (``reach`` Hz each side, at least 256 samples), over the spectrum's
-    noise; None for a spectrum without noise."""
+    noise; None where that noise cannot be measured (a sigma of 0, or none)."""
     at = int(torch.argmin((axis - position).abs()))
     around = max(256, int(reach / float(axis[1] - axis[0])))
-    level = float(spectrum[max(0, at - around) : at + around + 1].median())
+    level = float(spectrum[max(0, at - around) : at + around + 1].nanmedian())
     sigma = float(segment_sd(spectrum))
     return (float(spectrum[at]) - level) / sigma if sigma > 0 else None
 
@@ -231,8 +231,11 @@ def set_ppm_scale(
     min_snr : float
         The least height of the reference line above its surroundings, in
         units of the spectrum's noise (``core.signal.segment_sd``). The
-        tallest of a few hundred noise samples passes 5 about once in
-        10,000 windows. 0 accepts any local maximum.
+        tallest of a few hundred noise samples passes 5 in
+        1 of 5,000 to 40,000 windows (more, the more the noise is
+        correlated: 5 Hz of broadening gives the first). A
+        spectrum whose noise cannot be measured (most of it constant) is
+        refused. 0 accepts any local maximum.
 
     Returns
     -------
@@ -246,20 +249,20 @@ def set_ppm_scale(
     ------
     ValueError
         If the table is not a spectrum; if ``compound`` is not in
-        :data:`SOLVENT_PPM`, or the nucleus is not ¹H, and no ``ref_ppm``
-        is supplied; if the search window is outside the Hz axis; or if
+        :data:`SOLVENT_PPM`, or the nucleus is not ¹H or not recorded, and
+        no ``ref_ppm`` is supplied; if the search window is outside the Hz axis; or if
         there is no line in it (the tallest point is not a local maximum,
-        or is under ``min_snr``).
+        or is not known to be at least ``min_snr``).
     """
     expected_hz = finite("expected_hz", expected_hz)
     search_half_width_hz = finite("search_half_width_hz", search_half_width_hz, above=0)
-    ref_ppm = None if ref_ppm is None else finite("ref_ppm", ref_ppm)
+    ref_ppm = None if ref_ppm is None else finite("ref_ppm", ref_ppm, above=-1e6)  # -1e6 ppm is a frequency of 0
     min_snr = finite("min_snr", min_snr, lo=0)
     require_domain(table, "freq", "reference.set_ppm_scale")
     nucleus = unpack_metadata(table.schema.metadata).get("x.nmr.nucleus")
-    if ref_ppm is None and nucleus not in (None, "1H"):
+    if ref_ppm is None and nucleus != "1H":
         raise ValueError(
-            f"SOLVENT_PPM holds ¹H shifts; this spectrum's nucleus is {nucleus!r}. "
+            f"SOLVENT_PPM holds ¹H shifts; this spectrum's nucleus is {nucleus or 'not recorded'}. "
             "Pass the reference's shift for that nucleus as `ref_ppm=`."
         )
     if ref_ppm is None:
@@ -281,7 +284,12 @@ def set_ppm_scale(
         search_half_width=search_half_width_hz,
     )
     snr = _snr_at(spectrum, axis, ref_hz, search_half_width_hz)
-    if snr is not None and snr < min_snr:
+    if min_snr > 0 and snr is None:
+        raise ValueError(
+            f"this spectrum's noise cannot be measured (most of it is constant), so whether the tallest point, at "
+            f"{ref_hz:.6g} Hz, is a {compound} line is not known; min_snr=0 accepts it as it is"
+        )
+    if min_snr > 0 and not snr >= min_snr:
         raise ValueError(
             f"no {compound} line within {search_half_width_hz:g} Hz of {expected_hz:g} Hz: the tallest point, at "
             f"{ref_hz:.6g} Hz, stands {snr:.1f} times the noise above its surroundings (min_snr = {min_snr:g})"

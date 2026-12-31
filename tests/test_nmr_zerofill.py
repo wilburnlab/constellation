@@ -49,10 +49,21 @@ def test_to_size_preserves_other_metadata(tmp_path: Path) -> None:
     assert meta_out["x.nmr.axis_domain"] == ["time"]
 
 
-def test_to_size_same_as_current_returns_input(tmp_path: Path) -> None:
+def test_to_size_same_as_current_is_a_logged_noop(tmp_path: Path) -> None:
     result = read_synthetic(tmp_path, n_complex=128, DTYPA=2)
     out = zerofill.to_size(result.primary, target_size=128)
-    assert out is result.primary  # exact identity — no work done
+    assert torch.equal(fid_to_complex(out), fid_to_complex(result.primary))
+    meta = unpack_metadata(out.schema.metadata)
+    assert meta["x.nmr.processing_history"][-1] == {
+        "step": "zerofill.to_size", "params": {"target_size": 128, "no_op": True}}  # fmt: skip
+    assert "x.nmr.points_acquired" not in meta
+
+
+def test_the_points_measured_are_kept_through_every_zero_fill(tmp_path: Path) -> None:
+    fid = read_synthetic(tmp_path, n_complex=100, DTYPA=2).primary
+    twice = zerofill.double(zerofill.to_next_power_of_two(fid))
+    meta = unpack_metadata(twice.schema.metadata)
+    assert meta["x.nmr.shape"] == [256] and meta.get("x.nmr.points_acquired") == 100
 
 
 def test_to_size_smaller_raises(tmp_path: Path) -> None:
@@ -77,8 +88,7 @@ def test_to_next_power_of_two(tmp_path: Path) -> None:
 def test_to_next_power_of_two_already_power(tmp_path: Path) -> None:
     result = read_synthetic(tmp_path, n_complex=128, DTYPA=2)
     out = zerofill.to_next_power_of_two(result.primary)
-    # 128 is already a power of two — returned as-is.
-    assert out is result.primary
+    assert torch.equal(fid_to_complex(out), fid_to_complex(result.primary))
 
 
 def test_logs_step(tmp_path: Path) -> None:
@@ -87,7 +97,7 @@ def test_logs_step(tmp_path: Path) -> None:
     history = unpack_metadata(out.schema.metadata).get("x.nmr.processing_history", [])
     assert len(history) == 1
     assert history[0]["step"] == "zerofill.to_size"
-    assert history[0]["params"] == {"target_size": 512}
+    assert history[0]["params"] == {"target_size": 512, "no_op": False}
 
 
 def test_zerofill_refuses_a_spectrum(tmp_path: Path) -> None:

@@ -10,13 +10,14 @@ filter's sub-sample group delay.
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 
 import numpy as np
 import pytest
 import torch
 
-from constellation.core.io.schemas import unpack_metadata
+from constellation.core.io.schemas import pack_metadata, unpack_metadata
 from constellation.nmr.io.schemas import fid_to_complex
 from constellation.nmr.processing import digital_filter, fourier
 from _nmr_fixtures import read_synthetic
@@ -156,11 +157,33 @@ def test_integer_grpdly_keeps_t0_sample(tmp_path: Path) -> None:
     assert torch.all(fid_out[180:] == 0.0)
 
 
-def test_negative_grpdly_without_a_recorded_filter_is_noop(tmp_path: Path) -> None:
-    """GRPDLY = -1 with no DECIM / DIGMOD: nothing says a filter was applied."""
-    result = read_synthetic(tmp_path, n_complex=128, DTYPA=2, GRPDLY=-1)
-    out = digital_filter.remove_digital_filter(result.primary)
-    assert torch.equal(fid_to_complex(out), fid_to_complex(result.primary))
+@pytest.mark.parametrize("recorded", [
+    {"grpdly": -1.0}, {"grpdly": -1.0, "dspfvs": 12.0}, {"dspfvs": 12.0}, {"grpdly": 0.0, "dspfvs": 12.0},
+    {"grpdly": -1.0, "digmod": math.nan, "dspfvs": 12.0}, {"grpdly": math.nan, "dspfvs": 21.0},
+    {"grpdly": math.nan}, {"digmod": "digital"}, {"decim": 16.0}, {"grpdly": 0.0, "decim": "x"},
+])  # fmt: skip
+def test_a_filter_that_cannot_be_ruled_out_is_refused(tmp_path: Path, recorded: dict) -> None:
+    """GRPDLY = -1 is what DSPFVS < 20 firmware writes for filtered data, so
+    it is no evidence that there was no filter; nor is an unreadable value."""
+    table = read_synthetic(tmp_path, n_complex=128, DTYPA=2).primary
+    meta = {k: v for k, v in unpack_metadata(table.schema.metadata).items() if k != "x.nmr.grpdly"}
+    table = table.replace_schema_metadata(pack_metadata(meta | {f"x.nmr.{k}": v for k, v in recorded.items()}))
+    with pytest.raises(ValueError, match="group delay"):
+        digital_filter.remove_digital_filter(table)
+    with pytest.raises(ValueError, match="group delay"):
+        fourier.fft(table)
+    said = digital_filter.remove_digital_filter(table, grpdly=0)  # the caller knows
+    assert torch.equal(fid_to_complex(said), fid_to_complex(table))
+    fourier.fft(said)
+
+
+@pytest.mark.parametrize("recorded", [{}, {"grpdly": 0.0}, {"grpdly": -1.0, "decim": 1.0}, {"grpdly": 70.0, "digmod": 0.0}])
+def test_data_known_to_be_unfiltered_pass(tmp_path: Path, recorded: dict) -> None:
+    table = read_synthetic(tmp_path, n_complex=128, DTYPA=2).primary
+    meta = {k: v for k, v in unpack_metadata(table.schema.metadata).items() if k != "x.nmr.grpdly"}
+    table = table.replace_schema_metadata(pack_metadata(meta | {f"x.nmr.{k}": v for k, v in recorded.items()}))
+    out = digital_filter.remove_digital_filter(table)
+    assert torch.equal(fid_to_complex(out), fid_to_complex(table))
 
 
 def test_analogue_data_is_noop(tmp_path: Path) -> None:
@@ -285,3 +308,13 @@ def test_a_second_different_delay_is_refused(tmp_path: Path) -> None:
     assert torch.equal(fid_to_complex(again), fid_to_complex(once))
     with pytest.raises(ValueError, match="already"):
         digital_filter.remove_digital_filter(once, grpdly=60)
+
+
+def test_what_is_said_of_the_filter_can_be_taken_back(tmp_path: Path) -> None:
+    fid = read_synthetic(tmp_path, n_complex=128, DTYPA=2).primary
+    noop = unpack_metadata(digital_filter.remove_digital_filter(fid).schema.metadata)
+    assert "x.nmr.digital_filter_absent" not in noop  # only the caller says so
+    said = digital_filter.remove_digital_filter(fid, grpdly=0)
+    assert unpack_metadata(said.schema.metadata)["x.nmr.digital_filter_absent"] is True
+    meta = unpack_metadata(digital_filter.remove_digital_filter(said, grpdly=5).schema.metadata)
+    assert meta["x.nmr.digital_filter_removed"] is True and meta["x.nmr.digital_filter_absent"] is False

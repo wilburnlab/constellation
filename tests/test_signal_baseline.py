@@ -78,7 +78,7 @@ def test_whittaker_equals_the_dense_normal_equations(n: int, lam: float) -> None
 @pytest.mark.parametrize("held", [(0, 100), (30000, 30100)])
 def test_whittaker_returns_a_straight_baseline_across_any_gap(lam: float, held: tuple[int, int]) -> None:
     """A straight line costs no penalty, so it is the exact answer. The
-    normal equations this replaced returned 59,829 for 873, or raised."""
+    normal equations this replaced were off by hundreds, or raised."""
     n = 65536
     y = 5.0 + 0.01 * torch.arange(n, dtype=F64)
     w = torch.zeros(n, dtype=F64)
@@ -268,6 +268,19 @@ def test_numpy_parameters_give_the_same_stage() -> None:
     json.dumps(a.identity())
 
 
+@pytest.mark.parametrize("fit", [polynomial, whittaker, arpls])
+def test_a_row_is_fitted_alone_as_in_a_batch(fit) -> None:
+    y = torch.stack([_curved(n=700, seed=s)[0] * 10.0**s for s in range(5)])
+    assert torch.equal(fit(y), torch.stack([fit(row) for row in y]))
+
+
+@pytest.mark.parametrize("fit", [arpls, whittaker, lambda y, lam: whittaker(y, 1.0, weights=torch.full_like(y, 1.0 / lam))])
+def test_a_stiffness_lost_to_round_off_is_refused(fit) -> None:
+    """At 1e-20 the curve across a gap was half wrong."""
+    with pytest.raises(ValueError, match="lam"):
+        fit(_curved(n=300)[0], 1e-20)
+
+
 # ── baseline_anchors ──────────────────────────────────────────────────
 
 
@@ -372,3 +385,45 @@ def test_fitted_baselines_run_on_the_device_of_their_trace(name: str) -> None:
     assert out.device.type == "cuda"
     assert torch.allclose(out.cpu(), stage(y[None], ok), atol=1e-8)
     assert torch.equal(baseline_anchors(y.cuda()).cpu(), baseline_anchors(y))
+
+
+# ── the solve ─────────────────────────────────────────────────────────
+
+
+def test_a_small_weight_still_counts_and_a_negligible_one_does_not() -> None:
+    y, _ = _curved(n=40)
+    w = torch.ones(40, dtype=F64)
+    w[10:30] = 1e-5
+    d2 = torch.diff(torch.eye(40, dtype=F64), n=2, dim=0)
+    dense = torch.linalg.solve(torch.diag(w) + 1e-3 * d2.T @ d2, w * y)
+    assert torch.allclose(whittaker(y, 1e-3, weights=w), dense, atol=1e-9)
+    lone = torch.full((40,), 1e-20, dtype=F64)
+    lone[7] = 1.0
+    assert torch.isnan(whittaker(y, 1.0, weights=lone)).all()
+
+
+def test_a_row_that_cannot_be_solved_does_not_stop_its_batch(monkeypatch: pytest.MonkeyPatch) -> None:
+    import scipy.linalg
+
+    y = torch.stack([_curved(n=50, seed=s)[0] for s in range(3)])
+    want, solve, calls = whittaker(y, 10.0), scipy.linalg.solve_banded, []
+
+    def second_fails(*args, **kwargs):
+        calls.append(1)
+        if len(calls) == 2:
+            raise scipy.linalg.LinAlgError("singular matrix")
+        return solve(*args, **kwargs)
+
+    monkeypatch.setattr(scipy.linalg, "solve_banded", second_fails)
+    got = whittaker(y, 10.0)
+    assert torch.isnan(got[1]).all() and torch.equal(got[[0, 2]], want[[0, 2]])
+
+
+def test_anchors_of_a_flat_trace_whose_mean_rounds() -> None:
+    y = 0.1 + _peaks(2000, (1000,), sigma=5.0)
+    assert bool(baseline_anchors(y)[:900].all())
+
+
+def test_stage_versions() -> None:
+    """Raised with what the stages compute: a result names the version that made it."""
+    assert [make_stage("baseline", n).version for n in ("snip", "whittaker", "polynomial")] == [2, 2, 2]

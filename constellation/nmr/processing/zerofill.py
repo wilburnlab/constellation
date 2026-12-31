@@ -26,6 +26,7 @@ from __future__ import annotations
 import pyarrow as pa
 import torch
 
+from constellation.core.io.schemas import unpack_metadata, with_metadata
 from constellation.core.validate import integral
 from constellation.nmr.io.schemas import fid_shape, fid_to_complex, log_step, replace_fid_data, require_domain
 from constellation.nmr.processing.digital_filter import require_filter_removed
@@ -35,8 +36,8 @@ def to_size(table: pa.Table, target_size: int) -> pa.Table:
     """Zero-fill the direct dimension to exactly ``target_size`` complex points.
 
     Pads the FID with complex zeros to reach ``target_size``. If the
-    current size is already ``target_size``, returns the original
-    table unchanged. Raises if ``target_size`` is smaller than the
+    current size is already ``target_size`` the data are unchanged and the
+    step is logged as a no-op. Raises if ``target_size`` is smaller than the
     current size (zero-fill is one-way; use a separate truncation
     helper if that's what you want).
 
@@ -51,7 +52,9 @@ def to_size(table: pa.Table, target_size: int) -> pa.Table:
     -------
     pa.Table
         ``NMR_FID_TABLE`` with the FID extended to ``target_size``;
-        ``x.nmr.shape`` updated; other metadata preserved.
+        ``x.nmr.shape`` updated, and ``x.nmr.points_acquired`` stamped with
+        the length before the first zero-fill, by which a later step tells
+        measured points from filled ones; other metadata preserved.
 
     Raises
     ------
@@ -69,7 +72,7 @@ def to_size(table: pa.Table, target_size: int) -> pa.Table:
             f"size ({current}); zero-fill is one-way"
         )
     if target_size == current:
-        return table
+        return log_step(table, "zerofill.to_size", target_size=target_size, no_op=True)
 
     # Pad along the last (direct) dimension. torch.nn.functional.pad takes
     # (pad_left, pad_right, ...) starting from the *last* dim, so a 1D pad
@@ -77,7 +80,9 @@ def to_size(table: pa.Table, target_size: int) -> pa.Table:
     n_extra = target_size - current
     padded = torch.nn.functional.pad(fid, (0, n_extra))
     out = replace_fid_data(table, padded)
-    return log_step(out, "zerofill.to_size", target_size=target_size)
+    if "x.nmr.points_acquired" not in unpack_metadata(table.schema.metadata):
+        out = with_metadata(out, {"x.nmr.points_acquired": current})
+    return log_step(out, "zerofill.to_size", target_size=target_size, no_op=False)
 
 
 def double(table: pa.Table) -> pa.Table:
@@ -105,7 +110,7 @@ def to_next_power_of_two(table: pa.Table) -> pa.Table:
     Common default in NMR processing — FFT is fastest at power-of-two
     lengths, and the next-power-of-two pad is usually within 2× of the
     raw size (so doesn't blow up storage). If the current size is
-    already a power of two, returns the original table unchanged.
+    already a power of two, the data are unchanged (:func:`to_size`).
 
     Parameters
     ----------

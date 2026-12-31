@@ -145,3 +145,8 @@ def test_apodize_refuses_a_window_that_is_not_finite() -> None:
     window[3] = float("nan")
     with pytest.raises(ValueError, match="finite"):
         apodize(torch.ones(8, dtype=torch.float64), window)
+
+
+def test_apodize_real_trace_with_a_complex_window_is_complex() -> None:
+    window = torch.exp(1j * torch.linspace(0, 3, 8, dtype=torch.float64))
+    assert torch.equal(apodize(torch.ones(8, dtype=torch.float64), window), window)

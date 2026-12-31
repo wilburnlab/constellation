@@ -45,12 +45,14 @@ from constellation.core.signal.peaks.boundaries import Valley
 from constellation.core.signal.peaks.measures import measure
 from constellation.core.signal.peaks.refine import NoRefine, x_at
 from constellation.core.signal.peaks.stages import Stage, stage_from_identity
+from constellation.core.validate import integral
 
 __all__ = ["PeakPicker"]
 
 #: Bump when what a picker computes around its stages changes. 2
 #: (2026-11-11): a boundary trace's holes, the detector's baseline, and a
-#: last sample's x beside padding.
+#: last sample's x beside padding. (2026-12-31's handling of an undefined
+#: baseline needed no bump: no baseline stage released before then could give one.)
 PICKER_VERSION = 2
 
 
@@ -67,6 +69,10 @@ class PeakPicker:
     refine: Stage = NoRefine()
     max_peaks: int = 8
     recenter: int = 2
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "max_peaks", integral("max_peaks", self.max_peaks, lo=1))
+        object.__setattr__(self, "recenter", integral("recenter", self.recenter, lo=0))
 
     def _stages(self) -> dict[str, Stage | None]:
         return {"smooth": self.smooth, "baseline": self.baseline, "noise": self.noise, "detect": self.detect,

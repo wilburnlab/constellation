@@ -16,9 +16,9 @@ import numpy as np
 import pytest
 import torch
 
-from constellation.core.io.schemas import unpack_metadata
+from constellation.core.io.schemas import pack_metadata, unpack_metadata
 from constellation.nmr.io.bruker import BrukerReader
-from constellation.nmr.io.schemas import fid_to_complex
+from constellation.nmr.io.schemas import fid_to_complex, replace_fid_data
 from constellation.nmr.processing import fourier, reference
 from _nmr_fixtures import write_synthetic_bruker_1d
 
@@ -418,3 +418,70 @@ def test_an_absent_reference_is_refused(tmp_path: Path) -> None:
     for hz in range(-4000, 4001, 500):
         with pytest.raises(ValueError, match="noise|local maximum"):
             reference.set_ppm_scale(noise, "TMS", expected_hz=float(hz))
+
+
+def _noise_spectrum(tmp_path: Path, n: int = 8192, seed: int = 0):
+    rng = np.random.default_rng(seed)
+    write_synthetic_bruker_1d(tmp_path, n_complex=n, real=rng.standard_normal(n), imag=rng.standard_normal(n), DTYPA=2)
+    return fourier.fft(BrukerReader().read(tmp_path).primary)
+
+
+@pytest.mark.parametrize("change", ["blanked", "one NaN", "quiet edges", "mostly blank"])
+def test_an_absent_reference_is_refused_whatever_else_is_odd(tmp_path: Path, change: str) -> None:
+    """A noise of 0 or NaN skipped the check: with 400 points blanked, 87 of
+    91 windows of noise were stamped as TMS."""
+    noise = _noise_spectrum(tmp_path)
+    data = fid_to_complex(noise)
+    if change == "blanked":
+        data[6000:6400] = 0.0
+    elif change == "one NaN":
+        data[2100] = complex("nan")
+    elif change == "quiet edges":
+        data[:400] *= 0.1
+        data[-400:] *= 0.1
+    else:
+        data[3000:] = 0.0
+    table = replace_fid_data(noise, data)
+    for hz in range(-4200, -1500, 300):
+        with pytest.raises(ValueError, match="noise|local maximum"):
+            reference.set_ppm_scale(table, "TMS", expected_hz=float(hz))
+
+
+def test_a_spectrum_whose_noise_cannot_be_measured_is_accepted_only_when_told(tmp_path: Path) -> None:
+    noise = _noise_spectrum(tmp_path)
+    data = torch.zeros_like(fid_to_complex(noise))
+    data[2047:2050] = torch.tensor([1.0, 3.0, 1.0], dtype=data.dtype)
+    table = replace_fid_data(noise, data)
+    hz = float(reference.hz_axis(table)[2048])
+    with pytest.raises(ValueError, match="cannot be measured"):
+        reference.set_ppm_scale(table, "TMS", expected_hz=hz)
+    meta = unpack_metadata(reference.set_ppm_scale(table, "TMS", expected_hz=hz, min_snr=0).schema.metadata)
+    assert meta["x.nmr.ref_hz"] == pytest.approx(hz) and meta["x.nmr.ref_snr"] is None
+
+
+def test_an_unrecorded_nucleus_needs_its_shift_given(tmp_path: Path) -> None:
+    spectrum = _spectrum_with_lorentzian_peak(tmp_path, peak_hz=-2400.0)
+    meta = {k: v for k, v in unpack_metadata(spectrum.schema.metadata).items() if k != "x.nmr.nucleus"}
+    spectrum = spectrum.replace_schema_metadata(pack_metadata(meta))
+    with pytest.raises(ValueError, match="nucleus"):
+        reference.set_ppm_scale(spectrum, "CDCl3", expected_hz=-2400.0)
+    reference.set_ppm_scale(spectrum, "CDCl3", expected_hz=-2400.0, ref_ppm=77.16)
+
+
+@pytest.mark.parametrize("ref_ppm", [-1e6, -2e6])
+def test_a_shift_that_no_frequency_has_is_refused(tmp_path: Path, ref_ppm: float) -> None:
+    spectrum = _spectrum_with_lorentzian_peak(tmp_path, peak_hz=-2400.0)
+    with pytest.raises(ValueError, match="ref_ppm"):
+        reference.set_ppm_scale(spectrum, "TMS", expected_hz=-2400.0, ref_ppm=ref_ppm)
+
+
+def test_the_scale_is_exact_for_a_reference_far_from_zero_ppm(tmp_path: Path) -> None:
+    """The frequency of 0 ppm is the reference's over 1 + its shift: left out,
+    a 13C scale set by CDCl3 is 0.015 ppm off at 200 ppm from it."""
+    out = reference.set_ppm_scale(_spectrum_with_lorentzian_peak(tmp_path, peak_hz=-2400.0), "CDCl3",
+                                  expected_hz=-2400.0, ref_ppm=77.16)  # fmt: skip
+    ref_hz = unpack_metadata(out.schema.metadata)["x.nmr.ref_hz"]
+    zero = (_DEFAULT_SFO1_MHZ * 1e6 + ref_hz) / (1 + 77.16e-6)
+    hz = reference.hz_axis(out)
+    want = (_DEFAULT_SFO1_MHZ * 1e6 + hz - zero) / zero * 1e6
+    assert float((reference.ppm_axis(out) - want).abs().max()) < 1e-6

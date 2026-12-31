@@ -23,11 +23,15 @@ def finite(name: str, value, *, lo: float | None = None, above: float | None = N
     """``value`` as a Python float: a finite real number (numpy's and
     torch's scalars included), never a bool or a string, at least ``lo``,
     greater than ``above`` and at most ``hi`` where given. A plain float is
-    returned so that a parameter can always be logged as JSON."""
+    returned so that a parameter can always be logged as JSON, and -0.0 as
+    0.0, so that equal numbers make equal keys."""
     value = _scalar(value)
     if isinstance(value, (bool, np.bool_)) or not isinstance(value, numbers.Real):
         raise TypeError(f"{name} is a number, not {value!r}")
-    out = float(value)
+    try:
+        out = float(value) + 0.0
+    except OverflowError:
+        raise ValueError(f"{name} is too large for a float") from None
     if not np.isfinite(out):
         raise ValueError(f"{name} must be finite; got {out}")
     if lo is not None and out < lo:

@@ -8,10 +8,10 @@ equal) gets ``floor``.
 - :func:`diff_mad`: from the first differences (``/√2``): blind to a
   slowly varying baseline, so it needs none (Donoho and Johnstone's
   finest-scale estimate in its simplest form).
-- :func:`segment_sd`: the smallest standard deviation among a row's
-  segments (Golotvin and Williams 2000): for noise correlated from sample to
-  sample (an apodized or zero-filled NMR spectrum, a smoothed trace), whose
-  first differences are far smaller than its sigma.
+- :func:`segment_sd`: from the standard deviations of a row's segments
+  (after Golotvin and Williams 2000), those that agree: for noise correlated
+  from sample to sample (an apodized or zero-filled NMR spectrum, a smoothed
+  trace), whose first differences are far smaller than its sigma.
 - :func:`residual_mad`: from the residual to a baseline.
 - :func:`rolling_mad`: a local noise level, the residual's MAD over a
   window, for a trace whose noise changes along it.
@@ -52,31 +52,74 @@ def diff_mad(y: torch.Tensor, *, valid: torch.Tensor | None = None, floor: float
     return torch.where(torch.isnan(sigma), sigma, sigma.clamp(min=floor))
 
 
+#: Equal consecutive samples from this many on are not measured noise.
+_CONSTANT_RUN = 8
+#: Segments agree when their standard deviations are within this factor.
+_AGREE = 1.6
+#: Quieter segments are passed over for a group that holds this share of a
+#: row's segments and this many times the number of quieter ones.
+_GROUP_SHARE, _GROUP_RATIO = 0.35, 2.5
+
+
+def _constant_runs(v: torch.Tensor) -> torch.Tensor:
+    """``[R, N]`` bool: samples in a run of ``_CONSTANT_RUN`` or more equal
+    values, for ``v`` with each row's values first and NaN after them."""
+    starts = torch.ones_like(v, dtype=torch.bool)
+    starts[:, 1:] = v[:, 1:] != v[:, :-1]  # NaN differs from NaN
+    run = torch.cumsum(starts.to(torch.int64), dim=-1) - 1
+    length = torch.zeros_like(run).scatter_add_(1, run, torch.ones_like(run))
+    return torch.gather(length, 1, run) >= _CONSTANT_RUN
+
+
 def segment_sd(
-    y: torch.Tensor, *, valid: torch.Tensor | None = None, segments: int = 32, min_samples: int = 66
+    y: torch.Tensor, *, valid: torch.Tensor | None = None, segments: int = 48, min_samples: int = 66
 ) -> torch.Tensor:
-    """``[...]``: each row's sigma as the smallest standard deviation of its
+    """``[...]``: each row's sigma from the standard deviations of its
     segments, each about its own straight line (so a baseline's slope does
     not count as noise).
 
     A row's valid samples are cut into up to ``segments`` equal segments of
-    at least ``min_samples``; one of them free of peaks is enough. Unlike
-    :func:`diff_mad` it does not assume independent samples: with 1 Hz of
-    line broadening and a zero-fill to twice the length, ``diff_mad`` reads
-    a spectrum's noise at 0.1 to 0.3 of its sigma. The smallest of 32 is a
-    little low (0.75 to 0.95 of sigma on such noise). A row too short for
-    four segments has no spare one to choose and gets ``diff_mad``."""
+    at least ``min_samples``. A segment with a peak in it reads high, so
+    sigma comes from the quietest segments that agree: the median of those
+    within a factor of 1.6 of the quietest one. Where the quietest are a few
+    odd ones (a stretch the digital filter rolls off, a quiet end) the next
+    level up is taken instead, if at least 0.35 of all segments agree on it
+    and they are 2.5 times as many as the quieter ones. Runs of 8 or more
+    equal samples (dead time, a blanked solvent) hold no noise and are left
+    out, unless they are most of the row: a trace without noise has a sigma
+    of 0. (The smallest of all segments, this function's first form, took
+    any such stretch for the noise of the whole row.)
+
+    Unlike :func:`diff_mad` it does not assume independent samples: with
+    1 Hz of line broadening and a zero-fill to twice the length, ``diff_mad``
+    reads a spectrum's noise at 0.1 to 0.3 of its sigma, and this at 0.9 to
+    1.0 (about 0.9 for noise correlated over 20 samples).
+
+    It is one number a row. Noise that changes along the row (counting
+    noise over a sloping background) gets the level of its quieter part;
+    a spectrum both crowded and quiet over a tenth of its width can get the
+    quiet part's. For those use :func:`rolling_mad`. A row too short for
+    four segments has too few to compare and gets ``diff_mad``; one without
+    two samples gets NaN."""
     from constellation.core.signal._rows import compact
     from constellation.core.validate import integral
 
     segments = integral("segments", segments, lo=4)
     min_samples = integral("min_samples", min_samples, lo=4)
     shape = tuple(y.shape)
+    if y.numel() == 0:
+        return torch.full(shape[:-1], float("nan"), dtype=torch.float64, device=y.device)
     ok = _ok(y, valid).reshape(-1, shape[-1])
-    c = compact(ok)
-    v = c.gather(y.reshape(-1, shape[-1]).to(torch.float64), fill=float("nan"))
+    values = y.reshape(-1, shape[-1]).to(torch.float64)
+    v = compact(ok).gather(values, fill=float("nan"))
+    present = ~torch.isnan(v)
+    constant = present & _constant_runs(v)
+    constant &= (2 * constant.sum(-1) <= present.sum(-1)).unsqueeze(-1)
+    if bool(constant.any()):
+        present = present & ~constant
+        v = compact(present).gather(v, fill=float("nan"))
     sigma = diff_mad(v)
-    count = ok.sum(-1)
+    count = present.sum(-1)
     for n in torch.unique(count).tolist():
         k = min(segments, n // min_samples)
         if k < 4:
@@ -87,7 +130,16 @@ def segment_sd(
         t = torch.linspace(-1.0, 1.0, m, dtype=torch.float64, device=y.device)
         seg = seg - seg.mean(-1, keepdim=True)
         seg = seg - (seg * t).sum(-1, keepdim=True) / (t * t).sum() * t
-        sigma[rows] = ((seg * seg).sum(-1) / (m - 2)).sqrt().min(-1).values
+        sd = torch.sort(((seg * seg).sum(-1) / (m - 2)).sqrt(), dim=-1).values  # [r, k]
+        quieter = torch.arange(k, device=y.device).expand(sd.shape)
+        agree = torch.searchsorted(sd, _AGREE * sd, right=True) - quieter
+        group = (agree >= _GROUP_SHARE * k) & (agree >= _GROUP_RATIO * quieter)
+        group[:, 0] = True  # the quietest, when no other level has the numbers
+        # The largest group; the quieter of two as large.
+        size = torch.where(group, agree * (k + 1) - quieter, torch.full_like(agree, -k - 1))
+        first = size.argmax(-1, keepdim=True)
+        middle = first + (torch.gather(agree, -1, first) - 1) // 2
+        sigma[rows] = torch.gather(sd, -1, middle).squeeze(-1)
     return sigma.reshape(shape[:-1])
 
 

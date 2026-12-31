@@ -64,7 +64,7 @@ from constellation.core.io.schemas import (
     unpack_metadata,
     with_metadata,
 )
-from constellation.core.validate import finite
+from constellation.core.validate import finite, integral
 
 
 NMR_FID_TABLE: pa.Schema = ragged_trace_1d(
@@ -115,7 +115,10 @@ def fid_to_complex(table: pa.Table) -> torch.Tensor:
     ValueError
         If the table is malformed (wrong row count, missing components,
         missing shape metadata, or array length doesn't match shape),
-        or its two rows come from different acquisitions.
+        holds a missing sample, or its two rows come from different
+        acquisitions. Two rows of one acquisition taken from different
+        processing steps are not told apart: ``source_sha256`` names the
+        files, not the steps since.
     """
     if table.num_rows != 2:
         raise ValueError(
@@ -134,6 +137,11 @@ def fid_to_complex(table: pa.Table) -> torch.Tensor:
         sources = set(table.column("source_sha256").to_pylist())
         if len(sources) != 1:
             raise ValueError(f"the real and imaginary rows are from different acquisitions (source_sha256 {sources})")
+        stamped = unpack_metadata(table.schema.metadata).get("x.nmr.source_sha256")
+        if stamped is not None and sources != {stamped}:
+            raise ValueError(f"the rows are from acquisition {sources}, the table's metadata from {stamped!r}")
+    if any(chunk.flatten().null_count for chunk in table.column("fid").chunks):
+        raise ValueError("this FID has missing (null) samples")
 
     shape = tuple(fid_shape(table))
 
@@ -232,7 +240,7 @@ def fid_shape(table: pa.Table) -> list[int]:
     meta = unpack_metadata(table.schema.metadata)
     if "x.nmr.shape" not in meta:
         raise ValueError("NMR_FID_TABLE is missing required 'x.nmr.shape' metadata key")
-    return [int(n) for n in meta["x.nmr.shape"]]
+    return [integral("x.nmr.shape", n, lo=0) for n in meta["x.nmr.shape"]]
 
 
 def acquisition_value(table: pa.Table, key: str) -> float:
@@ -306,9 +314,8 @@ def log_step(table: pa.Table, step_name: str, **params: Any) -> pa.Table:
     existing = unpack_metadata(table.schema.metadata)
     history = existing.get("x.nmr.processing_history", [])
     if not isinstance(history, list):
-        # Defensive: if upstream corruption produced a non-list value,
-        # start a fresh history rather than failing here.
-        history = []
+        # Not replaced by a fresh one: that would drop what the table records.
+        raise ValueError(f"x.nmr.processing_history is a list of steps, not {history!r}")
     history.append({"step": step_name, "params": dict(params)})
     return with_metadata(table, {"x.nmr.processing_history": history})
 

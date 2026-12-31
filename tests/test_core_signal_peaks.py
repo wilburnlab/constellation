@@ -3,6 +3,9 @@ held to scipy where scipy has them, and the picker that composes them."""
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+from typing import ClassVar
+
 import numpy as np
 import pytest
 import torch
@@ -26,6 +29,7 @@ from constellation.core.signal.peaks import (
     WalkOut,
     make_stage,
 )
+from constellation.core.signal.peaks.stages import Stage
 
 
 def _trace(y: np.ndarray, count: np.ndarray) -> Trace:
@@ -449,3 +453,43 @@ def test_a_row_whose_baseline_is_undefined_has_no_areas() -> None:
     fitted = quiet((1000.0 + line + noise)[None])
     best = int(torch.argmax(torch.nan_to_num(fitted.height, nan=-1.0)))
     assert float(fitted.area[0, best]) == pytest.approx(float(line.sum()), rel=0.05)
+
+
+@pytest.mark.parametrize("detect", [LocalMaxima(min_snr=20.0), MatchedFilter(widths=(4.0,), threshold=5.0), RobustZ(k=20.0)])
+def test_no_peak_stands_a_known_height_above_an_undefined_baseline(detect) -> None:
+    """``min_snr`` was judged above 0, so on a background of 1000 every
+    ripple of the noise passed; ``RobustZ`` found nothing."""
+    x = torch.arange(400, dtype=torch.float64)
+    noise = torch.randn(400, dtype=torch.float64, generator=torch.Generator().manual_seed(0))
+    y = 1000.0 + 60.0 * torch.exp(-((x - 200.0) ** 2) / 50.0) + noise
+    undefined = make_stage("baseline", "polynomial", k=1e-6, min_width=300)
+    assert torch.isnan(undefined(y[None], torch.ones(1, 400, dtype=torch.bool))).all()
+    for baseline, found in ((undefined, 0), (make_stage("baseline", "polynomial", degree=1), 1)):
+        peaks = PeakPicker(detect=detect, baseline=baseline, noise=DiffMad())(y[None])
+        assert int(peaks.valid.sum()) == found
+
+
+@dataclass(frozen=True)
+class _UndefinedWhereHigh(Stage):
+    """A baseline of 0, undefined for a row that stands above 500."""
+
+    kind: ClassVar[str] = "baseline"
+    name: ClassVar[str] = "undefined_where_high"
+
+    def __call__(self, y, valid):
+        high = torch.nanmean(y, -1, keepdim=True) > 500.0
+        return torch.where(valid & ~high, 0.0, float("nan")).to(torch.float64)
+
+
+def test_an_undefined_baseline_of_either_trace_leaves_no_measure_above_it() -> None:
+    x = torch.arange(400, dtype=torch.float64)
+    line = 60.0 * torch.exp(-((x - 200.0) ** 2) / 50.0)
+    line = line + 0.05 * torch.randn(400, dtype=torch.float64, generator=torch.Generator().manual_seed(0))
+    picker = PeakPicker(detect=LocalMaxima(prominence=20.0), noise=DiffMad(), baseline=_UndefinedWhereHigh())
+    good = picker(line, boundary_trace=line)
+    assert int(good.valid.sum()) == 1 and bool(torch.isfinite(good.snr[good.valid]).all())
+    for y, boundary in ((1000.0 + line, None), (line, 1000.0 + line)):
+        peaks = picker(y, boundary_trace=boundary)
+        assert int(peaks.valid.sum()) == 1
+        for measure in (peaks.snr, peaks.area, peaks.width):
+            assert torch.isnan(measure).all()

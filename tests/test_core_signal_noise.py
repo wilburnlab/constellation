@@ -1,0 +1,163 @@
+"""``segment_sd``: one sigma for a row, whatever part of it is odd."""
+
+from __future__ import annotations
+
+import pytest
+import torch
+
+from constellation.core.signal import baseline_anchors, rolling_quantile, segment_sd, whittaker
+from constellation.core.signal.baseline import stiffness_for_gaps
+from constellation.core.signal.peaks import make_stage
+
+F64 = torch.float64
+N = 16384
+
+
+def _noise(rows: int = 8, *, correlation: float = 0.0, seed: int = 0) -> torch.Tensor:
+    g = torch.Generator().manual_seed(seed)
+    y = torch.randn(rows, 1, N + 256, dtype=F64, generator=g)
+    if correlation:
+        u = torch.arange(-128, 129, dtype=F64) / correlation
+        y = torch.nn.functional.conv1d(y, torch.exp(-0.5 * u * u).reshape(1, 1, -1))
+    y = y.squeeze(1)[:, :N]
+    return y / y.std()
+
+
+def _with_lines(y: torch.Tensor, lines: int, seed: int = 1) -> torch.Tensor:
+    g = torch.Generator().manual_seed(seed)
+    x = torch.arange(N, dtype=F64)
+    y = y.clone()
+    for row in y:
+        for center, width, height in torch.rand(lines, 3, dtype=F64, generator=g).tolist():
+            w = 2.0 + 6.0 * width
+            row += 10.0 ** (1.0 + 2.0 * height) / (1.0 + ((x - center * N) / w) ** 2)
+    return y
+
+
+def _zero(y, part):
+    y[:, part] = 0.0
+
+
+def _quieter(y, part, by):
+    y[:, part] *= by
+
+
+@pytest.mark.parametrize("correlation", [0.0, 3.0])
+@pytest.mark.parametrize("change", [
+    None,
+    lambda y: _zero(y, slice(0, 1024)),  # dead time
+    lambda y: _zero(y, slice(6000, 7000)),  # a blanked solvent
+    lambda y: _quieter(y, slice(-1024, None), 0.3),
+    lambda y: _quieter(y, slice(0, 800), 0.1),
+    lambda y: (_quieter(y, slice(0, 800), 0.1), _quieter(y, slice(-800, None), 0.1)),
+])  # fmt: skip
+def test_an_odd_stretch_does_not_set_the_rows_sigma(change, correlation: float) -> None:
+    """The smallest segment did: 1,000 blanked points made it 0."""
+    y = _noise(correlation=correlation)
+    if change is not None:
+        change(y)
+    sigma = segment_sd(y)
+    assert float(sigma.min()) > 0.85 and float(sigma.max()) < 1.15
+
+
+@pytest.mark.parametrize("lines", [30, 60, 120])
+def test_lines_in_most_segments_leave_the_noise(lines: int) -> None:
+    sigma = segment_sd(_with_lines(_noise(), lines))
+    assert float(sigma.min()) > 0.85 and float(sigma.max()) < 1.2
+
+
+def test_lines_and_quiet_edges_together() -> None:
+    y = _with_lines(_noise(), 30)
+    for part in (slice(0, 500), slice(-500, None)):
+        noise = _noise()[:, part]
+        y[:, part] -= 0.9 * noise
+    assert float(segment_sd(y).min()) > 0.85
+
+
+def test_a_trace_without_noise_has_none_and_an_empty_one_is_unknown() -> None:
+    x = torch.arange(N, dtype=F64)
+    assert float(segment_sd(5.0 + 40.0 * torch.exp(-0.5 * ((x - 900.0) / 8.0) ** 2))) == 0.0
+    for shape in ((0,), (2, 0), (0, 5)):
+        try:
+            got = segment_sd(torch.zeros(shape, dtype=F64))
+        except RuntimeError as e:
+            pytest.fail(f"{shape}: {e}")
+        assert got.shape == shape[:-1] and torch.isnan(got).all()
+
+
+def test_a_row_reads_the_same_alone_and_in_a_batch() -> None:
+    y = _noise(4)
+    y[1, :3000] = 0.0
+    y[2, 5000:5200] = float("nan")
+    assert torch.equal(segment_sd(y), torch.stack([segment_sd(row) for row in y]))
+
+
+# ── what it is for ────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("name", ["whittaker", "polynomial"])
+@pytest.mark.parametrize("quiet", [slice(0, 1024), slice(-1024, None)])
+def test_a_quiet_stretch_does_not_take_the_baseline(name: str, quiet: slice) -> None:
+    """Every other sample stopped being an anchor, and the baseline was
+    carried over the whole row from the quiet stretch: 40 to 26,000 sigma off."""
+    x = torch.linspace(-1.0, 1.0, N, dtype=F64)
+    curve = 30.0 + 10.0 * x - 6.0 * x * x
+    noise = _noise(3)
+    noise[:, quiet] *= 0.3
+    base = make_stage("baseline", name)(curve + noise, torch.ones_like(noise, dtype=torch.bool))
+    assert float((base - curve).abs().max()) < 1.5
+
+
+def test_a_run_without_weights_at_an_end_is_a_gap_too() -> None:
+    """Outside the last anchors the curve goes straight on, and at the
+    default stiffness swung by 100 sigma over a quarter of the row."""
+    y = _noise(6)
+    for part in (slice(0, 4096), slice(-4096, None)):
+        w = torch.ones_like(y)
+        w[:, part] = 0.0
+        z = whittaker(y, stiffness_for_gaps(w), weights=w)
+        assert float(z.abs().max()) < 4.0
+    inner = torch.ones(N, dtype=F64)
+    inner[4000:8000] = 0.0
+    assert float(stiffness_for_gaps(inner)) == pytest.approx((0.35 * 4000) ** (8 / 3))
+
+
+@pytest.mark.parametrize("bad", [float("nan"), -1.0, float("inf")])
+def test_gaps_are_not_read_from_impossible_weights(bad: float) -> None:
+    with pytest.raises(ValueError, match="weights"):
+        stiffness_for_gaps(torch.full((2, 50), bad, dtype=F64))
+
+
+def test_anchors_cover_a_spectrum_with_a_blanked_stretch() -> None:
+    y = _noise(2)
+    y[:, 3000:4100] = 0.0
+    assert float(baseline_anchors(y).double().mean()) > 0.9
+
+
+def test_a_slope_is_not_noise() -> None:
+    y = _noise(4)
+    steep = y + 0.2 * torch.arange(N, dtype=F64)  # 70 sigma across a segment
+    assert torch.allclose(segment_sd(steep), segment_sd(y), rtol=1e-6)
+
+
+def test_anchors_leave_out_noise_much_above_the_rows() -> None:
+    y = _noise(4)
+    y[:, 8000:9000] *= 2.7
+    assert float(baseline_anchors(y)[:, 8020:8980].double().mean()) < 0.05
+
+
+def test_the_anchors_of_a_long_row_are_the_same_in_pieces() -> None:
+    y = _noise(2)
+    whole = baseline_anchors(y, window=129)
+    assert torch.equal(baseline_anchors(y, window=129, max_elements=1 << 14), whole)
+    assert torch.equal(rolling_quantile(y[:, :3000], 51, max_elements=1000), rolling_quantile(y[:, :3000], 51))
+
+
+def test_a_window_is_unfolded_in_pieces_of_a_bounded_size() -> None:
+    """One long row was unfolded whole, whatever ``max_elements`` said."""
+    from constellation.core.signal.baseline import _windows
+
+    v = torch.arange(5000.0, dtype=F64).reshape(1, -1)
+    pieces = list(_windows(v, 101, 10_100))
+    assert max(w.shape[0] * w.shape[1] * w.shape[2] for _, w in pieces) <= 10_100
+    assert torch.equal(torch.cat([w[..., 50] for _, w in pieces], dim=-1), v)

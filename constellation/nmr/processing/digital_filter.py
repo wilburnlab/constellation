@@ -30,16 +30,17 @@ Where the delay comes from:
 - ``grpdly=``, when given: that value, 0 meaning that no filter was applied
   (recorded as ``x.nmr.digital_filter_absent``, so the later steps know).
 - ``GRPDLY > 0`` (DSPFVS ≥ 20 firmware): that value.
-- ``GRPDLY`` of 0 or -1, missing or not a number, with a digital filter
-  recorded (``DIGMOD`` not 0, or without it ``DECIM`` > 1):
-  firmware older than DSPFVS 20, whose delay is read from a table indexed
-  by ``DSPFVS`` and ``DECIM``. That table is not implemented here, so such
-  data are refused rather than passed on with the filter in place; give
-  the delay as ``grpdly=``.
 - ``DIGMOD = 0`` (analogue acquisition): no filter, whatever ``GRPDLY``
-  holds; likewise a recorded ``DECIM`` of 1 or a non-Bruker table without
-  these keys.
+  holds; likewise a recorded ``DECIM`` of 1, a ``GRPDLY`` of 0 with none of
+  the other keys, or a non-Bruker table without any of them.
   Nothing to remove; the call is a logged no-op.
+- Anything else, any of the four keys recorded but none saying that there
+  was no filter (``GRPDLY`` of -1, or 0 beside a ``DSPFVS``, or a value that
+  is not a number): the delay is not known. Firmware older than DSPFVS 20
+  writes ``GRPDLY = -1`` and takes the delay from a table indexed by
+  ``DSPFVS`` and ``DECIM``, which is not implemented here, so such data are
+  refused rather than passed on with the filter in place; give the delay as
+  ``grpdly=``.
 
 The time-domain steps (apodization, zero-fill, ``fourier.fft``) refuse an
 FID whose filter delay is still in place (:func:`require_filter_removed`),
@@ -67,29 +68,36 @@ def _filter_state(meta: dict, grpdly: float | None = None) -> tuple[bool, float 
     """``(applies, delay)``: whether a digital filter's delay is in the FID,
     and the delay in points (None where one applies but is not recorded).
 
-    The one rule every step uses: an explicit ``grpdly`` is taken as given,
-    now or in an earlier ``remove_digital_filter(grpdly=0)``; otherwise
-    ``DIGMOD = 0`` (analogue) means no filter, whatever ``GRPDLY`` says;
-    otherwise a finite ``GRPDLY > 0`` is the delay; otherwise ``DECIM = 1``
-    means no filter; otherwise any other ``DIGMOD``, or ``DECIM > 1``, means
-    a filter whose delay is not recorded (DSPFVS < 20 firmware)."""
+    The one rule every step uses. No filter takes positive evidence: an
+    explicit ``grpdly`` of 0, now or in an earlier
+    ``remove_digital_filter(grpdly=0)``; ``DIGMOD = 0`` (analogue), whatever
+    ``GRPDLY`` says; ``DECIM = 1`` without a delay; a ``GRPDLY`` of 0 alone;
+    or none of the keys, a table that is not Bruker's. A finite
+    ``GRPDLY > 0`` is the delay. Anything else recorded is a filter whose
+    delay is not known (DSPFVS < 20 firmware writes ``GRPDLY = -1``)."""
     if grpdly is not None:
         return (grpdly > 0.0), (float(grpdly) if grpdly > 0.0 else None)
     if meta.get("x.nmr.digital_filter_absent") is True:
         return False, None
+    recorded = {key for key in ("digmod", "grpdly", "decim", "dspfvs") if f"x.nmr.{key}" in meta}
     digmod, delay, decim = (_number(meta.get(f"x.nmr.{key}")) for key in ("digmod", "grpdly", "decim"))
     if digmod == 0.0:
         return False, None
     if delay is not None and delay > 0.0:
         return True, delay
-    if decim == 1.0:
+    if decim == 1.0 or not recorded or (recorded == {"grpdly"} and delay == 0.0):
         return False, None
-    return (digmod is not None or (decim is not None and decim > 1.0)), None
+    return True, None
 
 
 def _number(value) -> float | None:
-    """A recorded number, None where it is missing or not finite (unknown)."""
-    return None if value is None or not math.isfinite(float(value)) else float(value)
+    """A recorded number, None where it is missing, not a number or not
+    finite (unknown)."""
+    try:
+        out = float(value)
+    except (TypeError, ValueError):
+        return None
+    return out if math.isfinite(out) else None
 
 
 def remove_digital_filter(table: pa.Table, *, grpdly: float | None = None) -> pa.Table:
@@ -114,8 +122,8 @@ def remove_digital_filter(table: pa.Table, *, grpdly: float | None = None) -> pa
     ------
     ValueError
         If the table is not in the time domain; if ``grpdly`` is negative or
-        not finite; if a digital filter is recorded but its delay is not
-        (and ``grpdly`` is not given); if another delay than ``grpdly`` has
+        not finite; if a digital filter is recorded, or cannot be ruled out,
+        and its delay is not (and ``grpdly`` is not given); if another delay than ``grpdly`` has
         been removed already; or if the delay is at least the FID's length.
     """
     grpdly = None if grpdly is None else finite("grpdly", grpdly, lo=0)
@@ -125,10 +133,11 @@ def remove_digital_filter(table: pa.Table, *, grpdly: float | None = None) -> pa
     recorded = _number(meta.get("x.nmr.grpdly")) if grpdly is None else grpdly
 
     done = bool(meta.get("x.nmr.digital_filter_removed", False))
-    if done and grpdly is not None and grpdly != meta.get("x.nmr.grpdly_removed"):
+    removed = meta.get("x.nmr.grpdly_removed")
+    if done and grpdly is not None and grpdly != removed:
+        what = "a digital-filter delay that is not recorded" if removed is None else f"a digital-filter delay of {removed} points"
         raise ValueError(
-            f"a digital-filter delay of {meta.get('x.nmr.grpdly_removed')} points has been removed from this FID "
-            f"already; to remove {grpdly} instead, start from the FID as it was read"
+            f"{what} has been removed from this FID already; to remove {grpdly}, start from the FID as it was read"
         )
     if done or not applies:
         if grpdly == 0.0 and not done:
@@ -136,8 +145,8 @@ def remove_digital_filter(table: pa.Table, *, grpdly: float | None = None) -> pa
         return log_step(table, "digital_filter.remove_digital_filter", grpdly=recorded, n_discarded=0, no_op=True)
     if delay is None:
         raise ValueError(
-            f"A digital filter is recorded (DECIM = {meta.get('x.nmr.decim')}, DSPFVS = "
-            f"{meta.get('x.nmr.dspfvs')}) but its group delay is not (GRPDLY = "
+            f"A digital filter is recorded (DIGMOD = {meta.get('x.nmr.digmod')}, DECIM = {meta.get('x.nmr.decim')}, "
+            f"DSPFVS = {meta.get('x.nmr.dspfvs')}), or cannot be ruled out, but its group delay is not (GRPDLY = "
             f"{meta.get('x.nmr.grpdly')}): firmware before DSPFVS 20 takes it from a table "
             "this module does not implement. Pass the delay in points as grpdly= (0 if no filter was applied)."
         )
@@ -160,7 +169,10 @@ def remove_digital_filter(table: pa.Table, *, grpdly: float | None = None) -> pa
     new_fid = torch.cat([fid[..., whole : whole + n - n_discarded], pad], dim=-1)
 
     out = replace_fid_data(table, new_fid)
-    out = with_metadata(out, {"x.nmr.digital_filter_removed": True, "x.nmr.grpdly_removed": delay})
+    state = {"x.nmr.digital_filter_removed": True, "x.nmr.grpdly_removed": delay}
+    if "x.nmr.digital_filter_absent" in meta:  # said of this FID before, and now taken back
+        state["x.nmr.digital_filter_absent"] = False
+    out = with_metadata(out, state)
     return log_step(out, "digital_filter.remove_digital_filter", grpdly=delay, n_discarded=n_discarded, no_op=False)
 
 

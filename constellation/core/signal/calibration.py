@@ -33,8 +33,10 @@ def find_peak_in_window(
     sample's own position. ``axis`` may be ascending or descending. Raises
     ``ValueError`` when the window holds no finite sample, and when its
     tallest one is not the top of a peak: the trace goes on rising past the
-    window's edge (the flank of a line outside it), ends there, or is flat.
-    The edge itself used to be returned, a calibration to nothing."""
+    window's edge (the flank of a line outside it), ends there, or is flat
+    out to the window's edge or up to a rise. The edge itself used to be
+    returned, a calibration to nothing. A peak with a flat top (a clipped
+    line) is read at the top's middle."""
     from constellation.core.signal.peaks._types import Trace
     from constellation.core.signal.peaks.refine import Parabolic
     from constellation.core.validate import finite
@@ -61,16 +63,25 @@ def find_peak_in_window(
     x, y = axis[idx], trace[idx]
     apex = int(torch.argmax(torch.where(inside[idx], y, torch.full_like(y, float("-inf")))))
     top, last = float(y[apex]), y.numel() - 1
-    left = float(y[apex - 1]) if apex > 0 else float("inf")
-    right = float(y[apex + 1]) if apex < last else float("inf")
-    if left > top or right > top or (left == top and right == top):
+    # The samples level with it, whichever of them argmax gave: a peak's top
+    # falls away on both sides, and lies wholly inside the window.
+    first = end = apex
+    while first > 0 and float(y[first - 1]) == top:
+        first -= 1
+    while end < last and float(y[end + 1]) == top:
+        end += 1
+    peak = first > 0 and end < last and float(y[first - 1]) < top and float(y[end + 1]) < top
+    if not peak or not bool(inside[idx][first] & inside[idx][end]):
         raise ValueError(
             f"no peak in the window [{lo:.6g}, {hi:.6g}]: its tallest point, at {float(x[apex]):.6g}, is not a local "
             "maximum (the trace is flat there, ends there, or rises to a line outside the window). "
             "Check the expected position and the phase, or change the window."
         )
+    apex = (first + end) // 2
     if not refine:
         return float(x[apex])
+    if end - first >= 2:  # flat over three samples or more: no vertex to find
+        return 0.5 * (float(x[first]) + float(x[end]))
     ok = torch.ones(1, y.numel(), dtype=torch.bool, device=y.device)
     window = Trace(y=y.unsqueeze(0), x=x.unsqueeze(0), valid=ok, count=torch.tensor([y.numel()], device=y.device))
     a = torch.tensor([[apex]], device=y.device)

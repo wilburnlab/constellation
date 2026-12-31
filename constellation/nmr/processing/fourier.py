@@ -84,7 +84,7 @@ def fft(table: pa.Table, apply_first_point: bool | None = None, *, check_filter:
     axis_domain[-1] = "freq"
     out = with_metadata(replace_fid_data(table, spectrum),
                         {"x.nmr.axis_domain": axis_domain, "x.nmr.first_point_scale": scale})  # fmt: skip
-    return log_step(out, "fourier.fft", apply_first_point=apply_first_point)
+    return log_step(out, "fourier.fft", apply_first_point=apply_first_point, check_filter=check_filter)
 
 
 def ifft(table: pa.Table, apply_first_point: bool | None = None) -> pa.Table:
