@@ -323,9 +323,11 @@ class MatchedFilter(Stage):
     orthogonal to a line over them too, as a whole one is already, so a slope
     gives none either; a window left with under a hundredth of its template
     has no response. The noise is at least the row's round-off
-    (``Trace.over_round_off``). Two slopes still answer: one with samples
-    missing, since a gap closed up is a step, and one with no noise that was
-    held in float32, whose rounding is then all the noise there is.
+    (``Trace.over_round_off``). A slope still answers where it is not
+    straight: across missing samples (a gap closed up is a step), at the ends
+    of a row a moving average or a Gaussian smoothed (its cut windows bend a
+    line), and, with no noise, in the rounding of values held in float32. A
+    baseline stage takes the first two off.
 
     Version 3 (2026-12-31): cut windows and the noise's floor. Before it, a
     slope of 10 sigma a sample gave a peak at the row's end scored 100, and a

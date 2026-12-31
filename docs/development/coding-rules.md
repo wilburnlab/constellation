@@ -384,8 +384,8 @@ merged a month earlier with every test passing. The change that fixed those said
 *Check:* mechanical for `core.signal`, on any machine:
 [`tests/test_core_signal_devices.py`](../../tests/test_core_signal_devices.py) calls each function with
 CPU inputs while PyTorch's default device is `meta`, so a tensor made without a device cannot meet one.
-It lists the public functions from the package, so one that is not called fails unless it is exempt by
-name, and takes every registered peak-picker stage. On a machine with a GPU, which CI is not, the CUDA
+It lists the public functions from the package, `peaks` included, so one that is not called fails unless it
+is exempt by name, and takes every registered peak-picker stage. On a machine with a GPU, which CI is not, the CUDA
 results are compared with the CPU ones too. A new module that computes on tensors adds its functions to such a test. Elsewhere by review.
 
 ## R21. A default holds when the sampling changes

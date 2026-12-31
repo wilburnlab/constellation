@@ -11,6 +11,7 @@ import pytest
 import torch
 from scipy.signal import find_peaks, peak_prominences, peak_widths
 
+from constellation.core.signal.noise import MAD_TO_SIGMA
 from constellation.core.signal.peaks import (
     DETECTORS,
     DetectorBounds,
@@ -568,6 +569,33 @@ def test_a_matched_filter_does_not_answer_a_slope(widths, template, dtype) -> No
         assert not picker(_levels(60) * _T + _levels(60).flip(0)).valid.any()
     noise = torch.randn((200, 300), dtype=torch.float64, generator=torch.Generator().manual_seed(5))
     assert not picker((noise + 10 * _T).to(dtype)).valid.any()
+
+
+@pytest.mark.parametrize("sigma", [1.0, 2.0, 5.0])
+@pytest.mark.parametrize("template", ["gaussian", "ricker"])
+def test_a_matched_filters_score_is_that_of_a_projection(sigma, template) -> None:
+    """Against a loop: at each sample, the template over the samples held,
+    less its fit by a line, at unit norm. Every sample must answer, those at
+    the ends included."""
+    y = np.random.default_rng(7).normal(size=80) + 0.3 * np.arange(80)
+    h = int(np.ceil(4 * sigma))
+    u = np.arange(-h, h + 1) / sigma
+    k = np.exp(-0.5 * u**2) * (1 if template == "gaussian" else 1 - u**2)
+    r = np.empty(80)
+    for i in range(80):
+        held = (np.arange(-h, h + 1) + i >= 0) & (np.arange(-h, h + 1) + i < 80)
+        basis = np.stack([np.ones(held.sum()), u[held]], 1)
+        t = k[held] - basis @ np.linalg.lstsq(basis, k[held], rcond=None)[0]
+        r[i] = t / np.linalg.norm(t) @ y[np.arange(-h, h + 1)[held] + i]
+    # torch's median is the lower of two middle values.
+    med = np.sort(r)[39]
+    z = (r - med) / (np.sort(np.abs(r - med))[39] * MAD_TO_SIGMA)
+    top = [i for i in range(80) if (i == 0 or z[i] > z[i - 1]) and (i == 79 or z[i] >= z[i + 1])]
+    detect = MatchedFilter(widths=(sigma,), template=template, threshold=-1e9, distance=1.0)
+    found = PeakPicker(detect=detect, max_peaks=80)(torch.tensor(y)[None])
+    scores = dict(zip(found.apex[found.valid].tolist(), found.score[found.valid].tolist(), strict=True))
+    assert sorted(scores) == top
+    np.testing.assert_allclose([scores[i] for i in top], z[top], rtol=1e-9, atol=1e-9)
 
 
 @pytest.mark.parametrize("at", [2, 5, 150, 297])

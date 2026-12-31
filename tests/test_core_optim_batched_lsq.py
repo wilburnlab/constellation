@@ -196,9 +196,10 @@ def test_residuals_that_underflow_are_no_fit() -> None:
 
 
 def test_a_row_whose_every_step_is_refused_keeps_its_answer() -> None:
-    """With no tolerance the damping grows out of range at the minimum."""
-    x = torch.tensor([1.0, 2.0, 4.0], dtype=torch.float64)
-    fit = batched_least_squares(lambda p, rows: p - x, torch.zeros((1, 1), dtype=torch.float64),
-                                xtol=0.0, ftol=0.0, gtol=0.0, max_iter=400)  # fmt: skip
-    assert fit.status[0] != NOT_FINITE and fit.covariance.isfinite().all()
-    assert float(fit.params[0]) == pytest.approx(7 / 3)
+    """The start is the best of what is defined, and with no step tolerance
+    the damping grows out of range: that is no overflow of the residuals."""
+    fit = batched_least_squares(
+        lambda p, rows: torch.where(p <= 0, p - 1.0, float("nan")) * torch.ones(6, dtype=torch.float64),
+        torch.zeros((1, 1), dtype=torch.float64), xtol=0.0)  # fmt: skip
+    assert fit.converged.all() and fit.params.tolist() == [[0.0]]
+    assert float(fit.covariance) == pytest.approx(0.2)

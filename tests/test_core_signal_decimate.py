@@ -73,7 +73,9 @@ def test_an_array_follows_the_tensor_beside_it() -> None:
         assert got.device.type == "cuda" and torch.equal(got.cpu(), want)
 
 
+@pytest.mark.filterwarnings("error")
 def test_a_read_only_array_is_taken() -> None:
+    """Not wrapped as it is: torch warns that writing to it is undefined."""
     x = np.arange(500.0)
     x.flags.writeable = False
     assert decimate_trace(x, x, n_bins=20).numel() > 0

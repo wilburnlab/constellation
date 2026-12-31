@@ -22,7 +22,7 @@ def as_float64(values, *, beside=None) -> torch.Tensor:
     """``values`` as float64: a tensor on its own device (``as_tensor`` would
     move it to the default one), anything else on that of the tensor
     ``beside`` it, if there is one. A read-only array (what Arrow hands out)
-    is copied, since torch will not wrap one."""
+    is copied: torch warns of wrapping one."""
     if isinstance(values, torch.Tensor):
         return values.to(torch.float64)
     if isinstance(values, np.ndarray):
