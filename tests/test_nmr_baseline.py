@@ -318,7 +318,7 @@ def test_a_miss_is_seen_in_one_row_of_two_and_under_a_tall_point(tmp_path: Path)
     assert baseline._misses_baseline(spectrum, y) is True
 
 
-@pytest.mark.parametrize("sweep, hz", [(1000.0, 20.0), (1500.0, 30.0), (2500.0, 50.0), (3000.0, 60.0), (10000.0, 60.0)])
+@pytest.mark.parametrize("sweep, hz", [(500.0, 20.0), (1000.0, 20.0), (1500.0, 30.0), (2500.0, 50.0), (3000.0, 60.0), (10000.0, 60.0)])
 def test_the_anchor_window_follows_a_narrow_sweep(tmp_path: Path, sweep: float, hz: float) -> None:
     t = np.arange(16384) / sweep
     table = fourier.fft(read_synthetic(tmp_path, n_complex=16384, real=np.exp(-t), imag=0.0 * t, DTYPA=2, SW_h=sweep).primary)

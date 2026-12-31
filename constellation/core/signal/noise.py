@@ -63,9 +63,9 @@ _AGREE = 1.6
 _GROUP_RATIO, _SAME_ROUGHNESS = 2.5, 0.75
 #: A bend under this share of the row's largest value is round-off: 8 times
 #: float32's precision, whatever the dtype, for values often come through a
-#: float32 array before the one that holds them; and 8 times float64's, for a
-#: row whose largest value is so far over its noise that the first share
-#: takes the noise itself for round-off.
+#: float32 array before the one that holds them. In a row whose largest value
+#: is so far over its noise that this takes the noise itself for round-off
+#: (most of the row), a tenth of it, and so on down to 8 times float64's.
 _ROUND_OFF, _ROUND_OFF_FINE = 1e-6, 2e-15
 
 
@@ -124,8 +124,7 @@ def segment_sd(
     level of its emptiest ones, and lines broadened to several times their
     own width are nearly as rough as the noise. A quiet stretch whose noise
     is much rougher than the row's (white, beside noise that a zero-fill
-    correlates) passes for its only clean one, and so does a straight line
-    drawn in float32 beside a value over 1e5 times such noise. A row too short for
+    correlates) passes for its only clean one. A row too short for
     four segments has too few to compare and gets ``diff_mad``; one without
     two samples gets NaN."""
     from constellation.core.signal._rows import compact
@@ -140,11 +139,13 @@ def segment_sd(
     values = y.reshape(-1, shape[-1]).to(torch.float64)
     v = compact(ok).gather(values, fill=float("nan"))
     present = ~torch.isnan(v)
-    drawn = present & _drawn_runs(v)
-    most = (2 * drawn.sum(-1) > present.sum(-1)).unsqueeze(-1)
-    if bool(most.any()):
-        drawn = torch.where(most, present & _drawn_runs(v, _ROUND_OFF_FINE), drawn)
-        drawn &= (2 * drawn.sum(-1) <= present.sum(-1)).unsqueeze(-1)
+    drawn, share = present & _drawn_runs(v), _ROUND_OFF
+    while bool((most := (2 * drawn.sum(-1) > present.sum(-1)).unsqueeze(-1)).any()):
+        if share <= _ROUND_OFF_FINE:  # no noise at all: nothing is left out
+            drawn &= ~most
+            break
+        share = max(share / 10.0, _ROUND_OFF_FINE)
+        drawn = torch.where(most, present & _drawn_runs(v, share), drawn)
     if bool(drawn.any()):
         present = present & ~drawn
         v = compact(present).gather(v, fill=float("nan"))

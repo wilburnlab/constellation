@@ -55,12 +55,14 @@ automatic baseline.
 **Weak crowds of broad lines need a wider window.** Baseline samples are
 looked for in a window 60 Hz wide (on sweeps under 3 kHz a fiftieth of the
 sweep, and at least 20 Hz), and where it is under three line widths the tops
-of a weak crowd can pass for baseline. Of 500 to 1,000 lines of 40 or 60 Hz,
-ten times the noise, ``arpls`` kept 13 to 89 % of the area and
-``"whittaker"`` 1 to 88 %, the latter mostly **without a warning**. With
-``window=`` (in samples, odd) three line widths wide they kept 73 to 90 % and
-84 to 93 % (20 spectra of each kind). The same holds for lines of 10 to 20 Hz
-on a sweep of 1 to 2 kHz.
+of a weak crowd can pass for baseline. Of 500 to 1,000 lines of 40 or 60 Hz
+on a sweep of 8.4 kHz, ten times the noise, ``arpls`` kept as little as 6 %
+of the area on some spectra and ``"whittaker"`` nothing, the latter mostly
+**without a warning**. With ``window=`` (in samples, odd) three line widths
+wide they kept 73 to 90 % and 84 to 93 % (20 spectra of each kind). On a sweep
+of 1 to 2 kHz such crowds are not kept well by either: of lines of 10 to
+20 Hz, ``arpls`` keeps 43 to 82 % and ``"whittaker"`` 70 to 92 % at best, with
+a window of 60 Hz.
 
 ``"polynomial"`` is refused where its baseline samples do
 not hold it across the sweep.

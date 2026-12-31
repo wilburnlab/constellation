@@ -123,15 +123,45 @@ def test_a_stretch_drawn_as_a_straight_line_is_no_noise(correlation: float, shar
     assert float(sigma.min()) > 0.7 and float(sigma.max()) < 1.2
 
 
+def _drawn_over(y: torch.Tensor, share: float = 0.1) -> torch.Tensor:
+    a, b = N // 2, N // 2 + round(share * N)
+    y = y.clone()
+    y[:, a:b] = y[:, a : a + 1] + (y[:, b : b + 1] - y[:, a : a + 1]) * torch.linspace(0.0, 1.0, b - a, dtype=F64)
+    return y
+
+
+@pytest.mark.parametrize("bend", [0.0, 1e-4])
 @pytest.mark.parametrize("tall", [1e6, 1e8])
-def test_a_drawn_stretch_is_left_out_beside_a_value_that_dwarfs_the_noise(tall: float) -> None:
-    """Float32's share of so tall a value took all the noise for round-off, which switched the rule off."""
+def test_a_drawn_stretch_is_left_out_beside_a_value_that_dwarfs_the_noise(tall: float, bend: float) -> None:
+    """Float32's share of so tall a value took all the noise for round-off,
+    which switched the rule off; and a line that a baseline was subtracted
+    from is bent by more than float64's."""
     y = _noise(correlation=8.0)
     y[:, 700:710] += tall
-    a, b = N // 2, N // 2 + N // 10
-    y[:, a:b] = y[:, a : a + 1] + (y[:, b : b + 1] - y[:, a : a + 1]) * torch.linspace(0.0, 1.0, b - a, dtype=F64)
+    y = _drawn_over(y)
+    y[:, N // 2 : N // 2 + N // 10 : 2] += bend  # of a noise of 1
     sigma = segment_sd(y)
     assert float(sigma.min()) > 0.7 and float(sigma.max()) < 1.2
+
+
+@pytest.mark.parametrize("bend, left_out", [(2e-7, True), (3e-6, False)])
+def test_the_round_off_share_lies_between_float32_and_a_real_bend(bend: float, left_out: bool) -> None:
+    y = torch.zeros(1, 200, dtype=F64)
+    y[:, 0] = 1.0
+    y[:, 50:150:2] = bend
+    got = _drawn_runs(y)[0, 60:140]
+    assert bool(got.all()) if left_out else not bool(got.any())
+
+
+def test_each_row_is_judged_by_its_own_share() -> None:
+    """A row drawn over in float32 beside one whose tall value needs a finer share."""
+    first = _drawn_over(_noise(rows=1, correlation=8.0) + 5.0).to(torch.float32).to(F64)
+    second = _noise(rows=1, correlation=8.0, seed=1)
+    second[:, 700:710] += 1e8
+    second = _drawn_over(second)
+    together = segment_sd(torch.cat([first, second]))
+    assert torch.equal(together, torch.cat([segment_sd(first), segment_sd(second)]))
+    assert float(together.min()) > 0.7
 
 
 @pytest.mark.parametrize("length, drawn", [(7, 0), (8, 8), (40, 40)])

@@ -46,7 +46,8 @@ Your categories are SCI, NUM, UNK and DUAL (rules R3, R4, R10, R11, R21, R22).
    the same function that counts samples.
 7. **Statistics as used.** Check that:
    - a scale or noise estimate that sets a threshold survives a constant stretch, a straight-line
-     stretch (also one held in less precision than its container, and beside a value 1e6 times the noise), a quiet stretch and noise that changes along the row, and an estimate of 0 or NaN is unknown, never a pass;
+     stretch (also one held in less precision than its container, beside a value 1e6 times the noise, and
+     after a baseline was subtracted from it), a quiet stretch and noise that changes along the row, and an estimate of 0 or NaN is unknown, never a pass;
    - every noise estimate and background fit holds on input that is mostly signal (60 to 95 % of the
      row, several seeds) and on a steep background: measure the signal kept, not only the residual;
    - an iterative fit that stops at its limit says so, and is tried from more than one start;
