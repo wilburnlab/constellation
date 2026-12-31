@@ -110,7 +110,7 @@ def test_crowded_lines_and_quiet_ends_together() -> None:
 
 
 @pytest.mark.parametrize("correlation", [0.0, 3.0, 8.0])
-@pytest.mark.parametrize("share", [0.05, 0.1, 0.15])
+@pytest.mark.parametrize("share", [0.02, 0.05, 0.1, 0.15])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 def test_a_stretch_drawn_as_a_straight_line_is_no_noise(correlation: float, share: float, dtype: torch.dtype) -> None:
     """A solvent interpolated over left round-off for the quietest level, and
@@ -122,7 +122,7 @@ def test_a_stretch_drawn_as_a_straight_line_is_no_noise(correlation: float, shar
     assert float(sigma.min()) > 0.7 and float(sigma.max()) < 1.2
 
 
-@pytest.mark.parametrize("dtype, tall", [(torch.float32, 1e5), (torch.float32, 1e6), (torch.float64, 1e12)])
+@pytest.mark.parametrize("dtype, tall", [(torch.float32, 1e2), (torch.float32, 1e3), (torch.float32, 1e6), (torch.float64, 1e12)])
 @pytest.mark.parametrize("correlation", [0.0, 8.0])
 def test_smooth_noise_far_under_a_tall_line_is_not_round_off(correlation: float, dtype: torch.dtype, tall: float) -> None:
     y = _noise(correlation=correlation)

@@ -13,7 +13,7 @@ import torch
 from constellation.core.io.schemas import unpack_metadata
 from constellation.core.signal.baseline import baseline_anchors
 from constellation.core.signal.peaks import ArPLS
-from constellation.nmr.io.schemas import fid_to_complex, replace_fid_data
+from constellation.nmr.io.schemas import fid_to_complex, noise_segment, replace_fid_data
 from constellation.nmr.processing import baseline, fourier, zerofill
 from _nmr_fixtures import read_synthetic
 
@@ -291,7 +291,7 @@ def test_a_miss_is_judged_against_the_noise(tmp_path: Path, off: float, misses: 
     assert baseline._misses_baseline(spectrum, ((noise - noise.mean()) / noise.std() + off)[None]) is misses
 
 
-@pytest.mark.parametrize("stage", ["arpls", "whittaker"])
+@pytest.mark.parametrize("stage", ["arpls", "whittaker", "polynomial"])
 def test_a_tall_line_does_not_hide_a_miss(tmp_path: Path, stage: str) -> None:
     """The check allowed 1e-3 of the tallest point: 100 sigma beside a solvent line of 1e5."""
     spectrum = _spectrum(tmp_path, [(700.0, 3.0, 1.0), (0.0, 2.0, 500.0)], n=8192, noise=0.02)
@@ -314,7 +314,7 @@ def test_a_residual_with_nothing_plain_in_it_is_a_miss(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("judge", [
     lambda table, y: baseline._misses_baseline(table, (y + 1.25)[None]),
-    lambda table, y: baseline._samples_below((9.0 * (y < y.min() + 1e-9) * -1.0 + y)[None], 66) >= 1,
+    lambda table, y: baseline._samples_below((9.0 * (y < y.min() + 1e-9) * -1.0 + y)[None], noise_segment(table)) >= 1,
 ])  # fmt: skip
 def test_the_warnings_read_the_noise_of_a_short_zero_filled_fid(tmp_path: Path, judge) -> None:
     for seed in range(8):
