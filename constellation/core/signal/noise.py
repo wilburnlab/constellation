@@ -52,24 +52,37 @@ def diff_mad(y: torch.Tensor, *, valid: torch.Tensor | None = None, floor: float
     return torch.where(torch.isnan(sigma), sigma, sigma.clamp(min=floor))
 
 
-#: Equal consecutive samples from this many on are not measured noise.
-_CONSTANT_RUN = 8
+#: Consecutive samples on one straight line, from this many on, are not
+#: measured noise.
+_DRAWN_RUN = 8
 #: Segments agree when their standard deviations are within this factor.
 _AGREE = 1.6
 #: Quieter segments are passed over for a level that holds this many times
 #: their number, and whose neighbouring samples differ, for its standard
 #: deviation, by at least this share of what the quietest segments' do.
 _GROUP_RATIO, _SAME_ROUGHNESS = 2.5, 0.75
+#: A bend under this many times the input's precision, of the row's largest
+#: value, is round-off.
+_ROUND_OFF = 8.0
 
 
-def _constant_runs(v: torch.Tensor) -> torch.Tensor:
-    """``[R, N]`` bool: samples in a run of ``_CONSTANT_RUN`` or more equal
-    values, for ``v`` with each row's values first and NaN after them."""
-    starts = torch.ones_like(v, dtype=torch.bool)
-    starts[:, 1:] = v[:, 1:] != v[:, :-1]  # NaN differs from NaN
-    run = torch.cumsum(starts.to(torch.int64), dim=-1) - 1
-    length = torch.zeros_like(run).scatter_add_(1, run, torch.ones_like(run))
-    return torch.gather(length, 1, run) >= _CONSTANT_RUN
+def _drawn_runs(v: torch.Tensor, eps: float) -> torch.Tensor:
+    """``[R, N]`` bool: samples in a run of ``_DRAWN_RUN`` or more on one
+    straight line (equal values among them), to round-off, for ``v`` with
+    each row's values first and NaN after them, given at a precision ``eps``."""
+    out = torch.zeros_like(v, dtype=torch.bool)
+    if v.shape[-1] < _DRAWN_RUN:
+        return out
+    top = torch.nan_to_num(v).abs().amax(-1, keepdim=True)
+    straight = torch.zeros_like(out)  # by a sample's own two neighbours; NaN is not
+    straight[:, 1:-1] = (v[:, 2:] - 2.0 * v[:, 1:-1] + v[:, :-2]).abs() <= _ROUND_OFF * eps * top
+    run = torch.cumsum(~straight, dim=-1) - 1
+    length = torch.zeros_like(run).scatter_add_(1, run, straight.to(run.dtype))
+    inner = straight & (torch.gather(length, 1, run) >= _DRAWN_RUN - 2)
+    out |= inner
+    out[:, :-1] |= inner[:, 1:]
+    out[:, 1:] |= inner[:, :-1]
+    return out
 
 
 def segment_sd(
@@ -91,10 +104,11 @@ def segment_sd(
     differences over its standard deviation (0.85 to 1.1 of the quietest
     segments' for the same noise at another level, under 0.65 for lines at
     up to a matched broadening) tells them apart. Runs of 8 or more
-    equal samples (dead time, a blanked solvent) hold no noise and are left
-    out, unless they are most of the row: a trace without noise has a sigma
-    of 0. (The smallest of all segments, this function's first form, took
-    any such stretch for the noise of the whole row.)
+    samples that are equal (dead time, a blanked solvent) or on one straight
+    line (a solvent interpolated over) hold no noise and are left out, unless
+    they are most of the row: a trace without noise has a sigma of 0. (The
+    smallest of all segments, this function's first form, took any such
+    stretch for the noise of the whole row.)
 
     Unlike :func:`diff_mad` it does not assume independent samples: with
     1 Hz of line broadening and a zero-fill to twice the length, ``diff_mad``
@@ -105,7 +119,9 @@ def segment_sd(
     noise over a sloping background) gets the level of its quieter part:
     use :func:`rolling_mad`. A row without a segment free of lines gets the
     level of its emptiest ones, and lines broadened to several times their
-    own width are nearly as rough as the noise. A row too short for
+    own width are nearly as rough as the noise. A quiet stretch whose noise
+    is much rougher than the row's (white, beside noise that a zero-fill
+    correlates) passes for its only clean one. A row too short for
     four segments has too few to compare and gets ``diff_mad``; one without
     two samples gets NaN."""
     from constellation.core.signal._rows import compact
@@ -120,10 +136,10 @@ def segment_sd(
     values = y.reshape(-1, shape[-1]).to(torch.float64)
     v = compact(ok).gather(values, fill=float("nan"))
     present = ~torch.isnan(v)
-    constant = present & _constant_runs(v)
-    constant &= (2 * constant.sum(-1) <= present.sum(-1)).unsqueeze(-1)
-    if bool(constant.any()):
-        present = present & ~constant
+    drawn = present & _drawn_runs(v, torch.finfo(y.dtype if y.is_floating_point() else torch.float64).eps)
+    drawn &= (2 * drawn.sum(-1) <= present.sum(-1)).unsqueeze(-1)
+    if bool(drawn.any()):
+        present = present & ~drawn
         v = compact(present).gather(v, fill=float("nan"))
     sigma = diff_mad(v)
     count = present.sum(-1)

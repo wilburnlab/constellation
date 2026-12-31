@@ -526,7 +526,7 @@ def test_a_short_fids_noise_is_not_read_low_after_a_long_zero_fill(tmp_path: Pat
 
 
 def test_a_reference_beside_crowded_lines_is_accepted(tmp_path: Path) -> None:
-    """The crowd's own level was taken for the noise, and a line 40 times the noise refused."""
+    """The crowd's level is not the noise that a line in the clear is held to."""
     rng = np.random.default_rng(1)
     n, sw = 8192, 7200.0
     t = np.arange(n) / sw

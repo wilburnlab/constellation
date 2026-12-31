@@ -455,7 +455,8 @@ def arpls(
     clean synthetic spectra. ``start`` (``[..., N]``, finite and
     non-negative) gives the first fit's weights instead, and a
     :func:`baseline_anchors` mask kept 72 to 97 % of such spectra. A row
-    with under three samples of it starts from 1.
+    with under three samples of it (that are not negligible beside its largest)
+    starts from 1.
 
     ``lam`` sets the stiffness: the curve bends over about ``lam ** 0.25``
     samples (18 at the default), which should be many times a line's width.
@@ -489,7 +490,7 @@ def arpls(
             yr, okr = yy[r], oks[r]
             if int(okr.sum()) < 3:
                 continue
-            w = first[r] if int((first[r] > 0).sum()) >= 3 else okr.to(torch.float64)
+            w = first[r] if int((first[r] > _NEGLIGIBLE * first[r].max()).sum()) >= 3 else okr.to(torch.float64)
             z = moved = torch.zeros_like(yr)
             for it in range(max_iter):
                 previous = z
@@ -540,8 +541,8 @@ def baseline_anchors(
     and Williams 2000). A peak of either sign narrower than the window, and
     the flanks of a wider one, spread their windows; a flat or slowly
     curving baseline at any offset does not; one that climbs by several
-    sigmas within a window does (take a first curve off, as the ``arpls`` and
-    ``whittaker`` stages do). A ``k`` of 1.5 keeps more weak crowded lines
+    sigmas within a window does (take a first curve off, as the ``arpls``
+    stage does, and the ``whittaker`` stage given a ``lam``). A ``k`` of 1.5 keeps more weak crowded lines
     out, and more of a slope with them. The top of a peak much wider
     than the window can pass, so the window should be about a peak's width.
     False where a sample is invalid.

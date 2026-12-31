@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import warnings
 from pathlib import Path
 
@@ -10,6 +11,7 @@ import pytest
 import torch
 
 from constellation.core.io.schemas import unpack_metadata
+from constellation.core.signal.baseline import baseline_anchors
 from constellation.core.signal.peaks import ArPLS
 from constellation.nmr.io.schemas import fid_to_complex, replace_fid_data
 from constellation.nmr.processing import baseline, fourier, zerofill
@@ -191,8 +193,8 @@ def test_the_arpls_warning_sees_a_modest_negative_line_and_no_false_one(tmp_path
             baseline.subtract_baseline(_spectrum(tmp_path, [(700.0, 3.0, 1.0), (-900.0, 5.0, 0.3)], noise=noise))
 
 
-@pytest.mark.parametrize("n, zero_fill, window", [(2048, 1, 33), (2048, 4, 129), (65536, 1, 133)])
-def test_the_anchor_window_covers_32_measured_points_and_20_hz(tmp_path: Path, n: int, zero_fill: int, window: int) -> None:
+@pytest.mark.parametrize("n, zero_fill, window", [(2048, 1, 33), (2048, 4, 129), (65536, 1, 395)])
+def test_the_anchor_window_covers_32_measured_points_and_60_hz(tmp_path: Path, n: int, zero_fill: int, window: int) -> None:
     out = baseline.subtract_baseline(_spectrum(tmp_path, [(700.0, 3.0, 1.0)], n=n, zero_fill=zero_fill), "polynomial")
     step = unpack_metadata(out.schema.metadata)["x.nmr.processing_history"][-1]
     used = step["params"]["stage"]["parameters"]
@@ -207,9 +209,9 @@ def test_round_off_under_a_spectrum_without_noise_is_not_a_line() -> None:
     assert baseline._samples_below(residual) == 1
 
 
-def _crowded(tmp_path: Path, seed: int, *, lines: int = 1500, width: float = 15.0, snr: float = 30.0, sw: float = 8400.0):
+def _crowded(tmp_path: Path, seed: int, *, lines: int = 1500, width: float = 15.0, snr: float = 30.0, sw: float = 8400.0, n: int = 4096):
     """Lines of ``width`` Hz over 6 kHz of a sweep ``sw`` wide, their mean height ``snr`` times the noise."""
-    n, rng = 4096, np.random.default_rng(seed)
+    rng = np.random.default_rng(seed)
     t = np.arange(n) / sw
     fid = np.zeros(n, dtype=complex)
     for hz, height in zip(rng.uniform(-2600.0, 3400.0, lines), rng.exponential(1.0, lines), strict=True):
@@ -221,14 +223,19 @@ def _crowded(tmp_path: Path, seed: int, *, lines: int = 1500, width: float = 15.
 
 
 @pytest.mark.parametrize("stage", ["arpls", "whittaker"])
-@pytest.mark.parametrize("sw, lines, width, snr", [(9600.0, 1500, 15.0, 30.0), (9600.0, 2000, 20.0, 10.0),
-                                                   (8400.0, 1000, 15.0, 10.0), (8400.0, 1500, 15.0, 30.0),
-                                                   (7200.0, 1500, 15.0, 30.0)])  # fmt: skip
-def test_a_crowded_spectrum_keeps_its_area(tmp_path: Path, stage: str, sw: float, lines: int, width: float, snr: float) -> None:
+@pytest.mark.parametrize("sw, lines, width, snr, n", [
+    (9600.0, 1500, 15.0, 30.0, 4096), (9600.0, 2000, 20.0, 10.0, 4096), (8400.0, 1000, 15.0, 10.0, 4096),
+    (8400.0, 1500, 15.0, 30.0, 4096), (7200.0, 1500, 15.0, 30.0, 4096), (8400.0, 1500, 15.0, 10.0, 8192),
+    (8400.0, 1500, 15.0, 10.0, 16384), (8400.0, 1000, 20.0, 30.0, 16384), (8400.0, 1500, 15.0, 10.0, 32768),
+])  # fmt: skip
+def test_a_crowded_spectrum_keeps_its_area(
+    tmp_path: Path, stage: str, sw: float, lines: int, width: float, snr: float, n: int
+) -> None:
     """arPLS from equal weights settled halfway up the lines, or stopped on
-    the way down: 9 to 45 % of the area was kept, some of it silently."""
+    the way down: 9 to 45 % of the area was kept, some of it silently. And
+    from 2 s of acquisition the anchors' window was no wider than a line."""
     for seed in range(3):
-        spectrum = _crowded(tmp_path, seed, lines=lines, width=width, snr=snr, sw=sw)
+        spectrum = _crowded(tmp_path, seed, lines=lines, width=width, snr=snr, sw=sw, n=n)
         before = float(fid_to_complex(spectrum).real.sum())
         kept = float(fid_to_complex(baseline.subtract_baseline(spectrum, stage)).real.sum()) / before
         assert (0.65 if stage == "arpls" else 0.8) < kept < 1.05, seed
@@ -282,6 +289,38 @@ def test_a_miss_is_judged_against_the_noise(tmp_path: Path, off: float, misses: 
     spectrum = _spectrum(tmp_path, [], n=8192, noise=0.02)
     noise = fid_to_complex(spectrum).real
     assert baseline._misses_baseline(spectrum, ((noise - noise.mean()) / noise.std() + off)[None]) is misses
+
+
+@pytest.mark.parametrize("stage", ["arpls", "whittaker"])
+def test_a_tall_line_does_not_hide_a_miss(tmp_path: Path, stage: str) -> None:
+    """The check allowed 1e-3 of the tallest point: 100 sigma beside a solvent line of 1e5."""
+    spectrum = _spectrum(tmp_path, [(700.0, 3.0, 1.0), (0.0, 2.0, 500.0)], n=8192, noise=0.02)
+    with pytest.warns(UserWarning, match="misses"):
+        baseline.subtract_baseline(_roll(spectrum, 1800.0, 3.0), stage)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        baseline.subtract_baseline(spectrum, stage)
+
+
+def test_a_residual_with_nothing_plain_in_it_is_a_miss(tmp_path: Path) -> None:
+    """A median of no samples is NaN, which compared as no miss."""
+    rolled = _roll(_spectrum(tmp_path, [(700.0, 3.0, 1.0)], n=8192, noise=0.02), 5400.0, 5.0)
+    with pytest.warns(UserWarning, match="misses"):
+        out = baseline.subtract_baseline(rolled, "whittaker")
+    half = baseline._anchor_half_window(rolled)
+    plain = baseline_anchors(fid_to_complex(out).real[None], window=2 * half + 1, k=1.5, min_width=math.ceil(half * 0.625))
+    assert not bool(plain.any())  # or this tests nothing
+
+
+@pytest.mark.parametrize("judge", [
+    lambda table, y: baseline._misses_baseline(table, (y + 1.25)[None]),
+    lambda table, y: baseline._samples_below((9.0 * (y < y.min() + 1e-9) * -1.0 + y)[None], 66) >= 1,
+])  # fmt: skip
+def test_the_warnings_read_the_noise_of_a_short_zero_filled_fid(tmp_path: Path, judge) -> None:
+    for seed in range(8):
+        table = _spectrum(tmp_path, [], n=256, zero_fill=16, noise=0.02, seed=seed)
+        y = fid_to_complex(table).real
+        assert judge(table, (y - y.mean()) / y.std()), seed
 
 
 def test_a_polynomial_its_anchors_do_not_hold_is_refused(tmp_path: Path) -> None:

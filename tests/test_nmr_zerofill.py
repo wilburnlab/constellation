@@ -7,8 +7,8 @@ from pathlib import Path
 import pytest
 import torch
 
-from constellation.core.io.schemas import unpack_metadata
-from constellation.nmr.io.schemas import fid_to_complex
+from constellation.core.io.schemas import pack_metadata, unpack_metadata
+from constellation.nmr.io.schemas import fid_to_complex, points_acquired
 from constellation.nmr.processing import zerofill
 from _nmr_fixtures import read_synthetic
 
@@ -64,6 +64,12 @@ def test_the_points_measured_are_kept_through_every_zero_fill(tmp_path: Path) ->
     twice = zerofill.double(zerofill.to_next_power_of_two(fid))
     meta = unpack_metadata(twice.schema.metadata)
     assert meta["x.nmr.shape"] == [256] and meta.get("x.nmr.points_acquired") == 100
+
+
+def test_no_more_points_were_measured_than_there_are(tmp_path: Path) -> None:
+    table = read_synthetic(tmp_path, n_complex=128, DTYPA=2).primary
+    meta = unpack_metadata(table.schema.metadata) | {"x.nmr.points_acquired": 512}
+    assert points_acquired(table.replace_schema_metadata(pack_metadata(meta))) == 128
 
 
 def test_to_size_smaller_raises(tmp_path: Path) -> None:

@@ -109,6 +109,28 @@ def test_crowded_lines_and_quiet_ends_together() -> None:
     assert float(sigma.min()) > 0.8 and float(sigma.max()) < 1.3
 
 
+@pytest.mark.parametrize("correlation", [0.0, 3.0, 8.0])
+@pytest.mark.parametrize("share", [0.05, 0.1, 0.15])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_a_stretch_drawn_as_a_straight_line_is_no_noise(correlation: float, share: float, dtype: torch.dtype) -> None:
+    """A solvent interpolated over left round-off for the quietest level, and
+    a zero-filled row's own noise was too smooth beside it to be noise."""
+    y = _noise(correlation=correlation) + 5.0
+    a, b = N // 2, N // 2 + round(share * N)
+    y[:, a:b] = y[:, a : a + 1] + (y[:, b : b + 1] - y[:, a : a + 1]) * torch.linspace(0.0, 1.0, b - a, dtype=F64)
+    sigma = segment_sd(y.to(dtype))
+    assert float(sigma.min()) > 0.7 and float(sigma.max()) < 1.2
+
+
+@pytest.mark.parametrize("dtype, tall", [(torch.float32, 1e5), (torch.float32, 1e6), (torch.float64, 1e12)])
+@pytest.mark.parametrize("correlation", [0.0, 8.0])
+def test_smooth_noise_far_under_a_tall_line_is_not_round_off(correlation: float, dtype: torch.dtype, tall: float) -> None:
+    y = _noise(correlation=correlation)
+    y[:, 700:710] += tall
+    plain = segment_sd(_noise(correlation=correlation))
+    assert bool(((segment_sd(y.to(dtype)) / plain - 1.0).abs() < 0.2).all())
+
+
 def test_quiet_ends_of_a_sixth_are_passed_over_and_a_quiet_third_is_not() -> None:
     """Few quiet segments are odd ones; many are the noise's lower level."""
     y = _noise()

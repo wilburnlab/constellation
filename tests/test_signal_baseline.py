@@ -165,6 +165,9 @@ def test_polynomial_is_undefined_where_its_samples_do_not_hold_it() -> None:
     weights[100:700] = 1.0
     base = polynomial(torch.stack([y, y]), 4, weights=torch.stack([weights, torch.ones(n, dtype=F64)]))
     held = ~torch.isnan(base[0])
+    u = torch.linspace(-1.0, 1.0, n, dtype=F64).unsqueeze(-1) ** torch.arange(5)
+    spread = (torch.linalg.pinv(weights.unsqueeze(-1) * u).T @ u.T).square().sum(0)
+    assert torch.equal(held, spread <= 1.0)  # its variance, over a sample's
     assert bool(held[100:700].all()) and not bool(held[1200:].any())
     assert float(base[0][held].abs().max()) < 0.4  # a sigma of 0.1, held to one sample's
     assert not bool(torch.isnan(base[1]).any())
@@ -225,6 +228,10 @@ def test_arpls_ignores_invalid_samples_and_marks_them_nan() -> None:
     assert torch.isfinite(base[valid]).all()
     clean = arpls(y, 1e5, valid=valid)
     assert torch.allclose(base[valid], clean[valid])
+
+
+def test_a_polynomial_of_fewer_samples_than_coefficients_is_nan_not_an_error() -> None:
+    assert bool(torch.isnan(polynomial(torch.arange(3.0), degree=4)).all())
 
 
 def test_arpls_of_too_short_a_row_is_nan_not_an_error() -> None:
@@ -478,6 +485,14 @@ def test_arpls_from_anchors_settles_under_a_crowd() -> None:
 def test_arpls_refuses_impossible_starting_weights(bad: float) -> None:
     with pytest.raises(ValueError, match="weights"):
         arpls(torch.randn(100, dtype=F64), start=torch.full((100,), bad, dtype=F64))
+
+
+@pytest.mark.parametrize("small", [0.0, 1e-20])
+def test_arpls_does_not_start_from_under_three_samples(small: float) -> None:
+    y = _peaks(500, (200,)) + 0.1 * torch.randn(500, dtype=F64, generator=torch.Generator().manual_seed(0))
+    start = torch.zeros(500, dtype=F64)
+    start[10], start[11], start[12] = 1.0, small, small
+    assert torch.equal(arpls(y, start=start), arpls(y))
 
 
 def test_a_steep_baseline_does_not_hide_its_samples() -> None:

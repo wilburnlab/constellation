@@ -17,28 +17,48 @@ follows rolls of up to ``cycles = 8`` periods across the sweep width
 (half their amplitude at 8, 94 % at 4). That is the shape of the usual
 cause: an error in the FID's sample ``j`` is a sinusoid of ``j`` periods
 across the sweep, and it is the first few samples that the receiver and
-the pulse corrupt. Zero-filling adds points and leaves the periods alone. On
-a 10 kHz sweep it keeps 99 % of the area of a line 10 Hz wide and 97 % of
-one 20 Hz wide, however far the FID was zero-filled (a stiffness fixed by
-sample loses more with each fill). Broader lines need fewer ``cycles``.
-The window in which ``whittaker`` and ``polynomial`` look for baseline
-samples is set the same way, from the sweep and the points measured.
+the pulse corrupt. Zero-filling adds points and leaves the periods alone.
+The window in which the fits look for baseline samples is set the same way,
+from the sweep and the points measured.
+
+**What a line loses.** A curve that follows a baseline follows some of a
+broad line too, and more of it the nearer the line is to the noise. On a
+10 kHz sweep, zero-filled or not, a line on its own keeps, within ten widths
+of it (the least and the most of 12 spectra each; ``--single`` below):
+
+======  ==============  ============  ============  ============
+Width   Stage           20x noise     100x noise    1000x noise
+======  ==============  ============  ============  ============
+10 Hz   ``arpls``       98 to 106 %   98 to 99 %    99 %
+10 Hz   ``whittaker``   94 to 100 %   98 %          99 %
+20 Hz   ``arpls``       93 to 98 %    96 %          98 %
+20 Hz   ``whittaker``   90 to 95 %    94 to 95 %    97 %
+40 Hz   ``arpls``       86 to 88 %    91 to 92 %    97 %
+40 Hz   ``whittaker``   80 to 84 %    87 to 89 %    93 to 94 %
+======  ==============  ============  ============  ============
+
+Broader lines need fewer ``cycles``.
 
 **Crowded spectra.** On synthetic protein-like spectra (300 to 3,000 lines
-of 10 to 20 Hz over 10 of 11 to 16 ppm, 10 to 30 times the noise) ``arpls``
-keeps 72 to 97 % of the area and ``"whittaker"`` 84 to 97 %. Part of what is
-lost is the overlap of the lines' tails, which no sample shows apart from a
-baseline. ``arpls`` starts from the samples that look like baseline: from
-every sample alike, as published, it kept as little as 9 %. Lines only about
-three times the noise are taken for noise in part: ``arpls`` then keeps 32 to
-84 %, ``"whittaker"`` 57 to 95 %, and the warning sees only the worst of it.
-Prefer ``"whittaker"`` for a crowded spectrum. ``"polynomial"`` is refused where its
-baseline samples do not hold it across the sweep.
+of 10 to 20 Hz over 10 of 12.5 to 16 ppm at 600 MHz, acquired for 0.25 to
+4 s; ``scripts/bench-nmr-baseline.py``, 225 spectra at each noise level),
+``arpls`` keeps 70 to 97 % of the area and ``"whittaker"`` 76 to 98 % when
+the lines are on average 10 or 30 times the noise. Part of what is lost is
+the overlap of the lines' tails, which no sample shows apart from a baseline.
+``arpls`` starts from the samples that look like baseline: from every sample
+alike, as published, it kept as little as 9 %. **Lines only about three times
+the noise are taken for noise in part, and either stage can lose most of
+them:** ``arpls`` kept 20 to 93 % there and ``"whittaker"`` 18 to 104 %,
+mostly without a warning. Do not integrate a crowd that weak after an
+automatic baseline. ``"polynomial"`` is refused where its baseline samples do
+not hold it across the sweep.
 
 **A roll too quick for the curve** (100 times the noise at 3 cycles across
 the sweep, with the default ``cycles``) makes ``arpls`` run away: it ends as
 a straight line far below the spectrum. A fitted baseline that misses the
-samples that look like plain noise is warned of; give more ``cycles``.
+samples that look like plain noise is warned of; give more ``cycles``. (In a
+simulated spectrum without noise any distance is over the noise, so a good
+baseline can be warned of too.)
 
 **Lines of both signs.** ``arpls`` takes everything below its curve for
 baseline. In a spectrum with negative lines (DEPT, APT, NOE differences) it
@@ -47,9 +67,8 @@ loses part of their area and of the positive ones' too, so
 how many samples they cover. It cannot see them all: one so broad that the
 curve follows it down (hundreds of Hz), or under 1e-3 of the tallest line,
 passes without a warning. ``"whittaker"`` treats both signs alike. It
-takes more of a broad line's tails than ``arpls`` does, though (it keeps
-93 % of a 20 Hz line), being fitted to every sample that is not visibly on
-a line.
+takes more of a broad line's tails than ``arpls`` does, though (the table
+above), being fitted to every sample that is not visibly on a line.
 
 The imaginary part is left as it is: a baseline is fitted to the
 absorption spectrum after phasing, and the dispersion part no longer
@@ -80,10 +99,11 @@ from constellation.nmr.io.schemas import (
 #: Periods across the sweep width that the default stiffness half keeps.
 DEFAULT_CYCLES = 8.0
 #: The window ``baseline_anchors`` judges the noise in, for the stages that
-#: are fitted through its samples: at least this wide, in Hz (about a broad
-#: line), and at least this many measured points (enough to tell the
-#: spread of noise by).
-_ANCHOR_HZ, _ANCHOR_POINTS = 20.0, 32
+#: are fitted through its samples: at least this wide, in Hz (a few broad
+#: lines: at one line's width, 20 Hz, the stretches between the tops of
+#: crowded lines passed for baseline), and at least this many measured points
+#: (enough to tell the spread of noise by).
+_ANCHOR_HZ, _ANCHOR_POINTS = 60.0, 32
 #: The spread that window may have, in noise sigmas.
 _ANCHOR_K = 1.5
 #: Parameters that count samples, of the stages that have no default here.
@@ -93,6 +113,8 @@ _BELOW_SIGMA = 8.0
 #: How far from a baseline the samples that look like noise may lie, by
 #: their median, in noise sigmas (0.67 where it runs through them).
 _MISS_SIGMA = 1.0
+#: Beside no noise at all, the share of the tallest point that is no miss.
+_FLOOR = 1e-8
 #: The stages that run through the noise. The others follow its lower edge or
 #: a quantile, and lie off its middle by design.
 _FITS = ("arpls", "whittaker", "polynomial")
@@ -202,15 +224,16 @@ def _anchor_half_window(table: pa.Table) -> int:
 def _misses_baseline(table: pa.Table, residual: torch.Tensor) -> bool:
     """Whether a baseline misses a row's plain noise: the samples of
     ``residual [R, N]`` that look like baseline lie, by their median, further
-    from it than ``_MISS_SIGMA`` (0.67 where it runs through them)."""
+    from it than ``_MISS_SIGMA`` (0.67 where it runs through them), or there
+    are none to say."""
     from constellation.core.signal.baseline import baseline_anchors
     from constellation.core.signal.noise import segment_sd
 
     half = _anchor_half_window(table)
     plain = baseline_anchors(residual, window=2 * half + 1, k=_ANCHOR_K, min_width=max(1, math.ceil(half * 0.625)))
     off = torch.nanmedian(torch.where(plain, residual.abs(), torch.full_like(residual, float("nan"))), dim=-1).values
-    limit = _MISS_SIGMA * segment_sd(residual, min_samples=noise_segment(table)) + 1e-3 * residual.abs().amax(-1)
-    return bool((off > limit).any())
+    limit = _MISS_SIGMA * segment_sd(residual, min_samples=noise_segment(table)) + _FLOOR * residual.abs().amax(-1)
+    return not bool((off <= limit).all())
 
 
 def _samples_below(residual: torch.Tensor, min_samples: int = 66) -> int:
