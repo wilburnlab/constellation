@@ -276,7 +276,7 @@ def test_ppm_axis_reference_compound_lands_at_zero(tmp_path: Path) -> None:
                           reference.hz_axis(referenced))  # fmt: skip
 
 
-def test_ppm_axis_slope_matches_one_over_sfo1(tmp_path: Path) -> None:
+def test_ppm_axis_slope_is_one_over_the_reference_frequency(tmp_path: Path) -> None:
     """Per-bin ppm spacing should equal Hz spacing divided by sfo1_mhz."""
     n = 1024
     sw_hz = 10000.0
@@ -290,9 +290,9 @@ def test_ppm_axis_slope_matches_one_over_sfo1(tmp_path: Path) -> None:
 
     diffs_hz = torch.diff(reference.hz_axis(referenced))
     diffs_ppm = torch.diff(reference.ppm_axis(referenced))
-    # ppm spacing = Hz spacing / sfo1_mhz (linear calibration with scale=sfo1).
-    expected = diffs_hz / sfo1_mhz
-    assert torch.allclose(diffs_ppm, expected, atol=1e-12)
+    # TMS is at 0 ppm, 2400 Hz under the carrier: the scale's MHz is its frequency.
+    expected = diffs_hz / (sfo1_mhz - 2400.0e-6)
+    assert torch.allclose(diffs_ppm, expected, atol=1e-9)
 
 
 def test_multi_peak_ppm_offset_matches_expected(tmp_path: Path) -> None:
@@ -378,3 +378,43 @@ def test_set_ppm_scale_refuses_proton_shifts_for_another_nucleus(tmp_path: Path)
         reference.set_ppm_scale(spectrum, compound="CDCl3", expected_hz=peak_hz)
     out = reference.set_ppm_scale(spectrum, compound="CDCl3", expected_hz=peak_hz, ref_ppm=77.16)
     assert unpack_metadata(out.schema.metadata)["x.nmr.ref_ppm"] == 77.16
+
+
+def test_a_shift_far_from_the_carrier_is_exact(tmp_path: Path) -> None:
+    """13C at 150.9 MHz, carrier at 100 ppm: dividing by the carrier's
+    frequency instead of the reference's put 200 ppm at 199.980."""
+    zero_mhz, sw = 150.9, 40000.0
+    sfo1 = zero_mhz * (1 + 100e-6)
+    line = zero_mhz * (1 + 200e-6)
+    ref_hz, line_hz = (zero_mhz - sfo1) * 1e6, (line - sfo1) * 1e6
+    spectrum = _spectrum_with_two_lorentzian_peaks(tmp_path, peak1_hz=ref_hz, peak2_hz=line_hz, amp2=1.0,
+                                                   n_complex=16384, sw_hz=sw, sfo1_mhz=sfo1)  # fmt: skip
+    out = reference.set_ppm_scale(spectrum, "TMS", expected_hz=ref_hz, ref_ppm=0.0)
+    y = fid_to_complex(out).real
+    ppm = reference.ppm_axis(out)
+    near = torch.where((ppm - 200.0).abs() < 1.0, y, torch.zeros_like(y))
+    assert float(ppm[int(torch.argmax(near))]) == pytest.approx(200.0, abs=0.012)  # a sample is 0.016 ppm
+
+
+def test_a_scale_of_a_line_away_from_zero_ppm_is_the_same(tmp_path: Path) -> None:
+    """The same spectrum referenced by its 0 ppm line or by one at 7.26 ppm."""
+    zero_mhz = 600.0
+    hz = [(zero_mhz * (1 + d * 1e-6) - _DEFAULT_SFO1_MHZ) * 1e6 for d in (0.0, 7.26)]
+    spectrum = _spectrum_with_two_lorentzian_peaks(tmp_path, peak1_hz=hz[0], peak2_hz=hz[1], amp2=1.0, n_complex=8192)
+    axes = [reference.ppm_axis(reference.set_ppm_scale(spectrum, name, expected_hz=h))
+            for name, h in zip(("TMS", "CDCl3"), hz, strict=True)]  # fmt: skip
+    assert float((axes[0] - axes[1]).abs().max()) < 5e-4
+
+
+def test_an_absent_reference_is_refused(tmp_path: Path) -> None:
+    """With no line in the window, its edge or a noise spike was stamped as the reference."""
+    flank = _spectrum_with_lorentzian_peak(tmp_path, peak_hz=-2300.0)
+    with pytest.raises(ValueError, match="local maximum"):
+        reference.set_ppm_scale(flank, "TMS", expected_hz=-2400.0)
+    rng = np.random.default_rng(0)
+    write_synthetic_bruker_1d(tmp_path, n_complex=8192, real=rng.standard_normal(8192),
+                              imag=rng.standard_normal(8192), DTYPA=2)  # fmt: skip
+    noise = fourier.fft(BrukerReader().read(tmp_path).primary)
+    for hz in range(-4000, 4001, 500):
+        with pytest.raises(ValueError, match="noise|local maximum"):
+            reference.set_ppm_scale(noise, "TMS", expected_hz=float(hz))

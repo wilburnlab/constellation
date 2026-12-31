@@ -64,6 +64,7 @@ from constellation.core.io.schemas import (
     unpack_metadata,
     with_metadata,
 )
+from constellation.core.validate import finite
 
 
 NMR_FID_TABLE: pa.Schema = ragged_trace_1d(
@@ -72,8 +73,14 @@ NMR_FID_TABLE: pa.Schema = ragged_trace_1d(
     x_name=None,  # t implicit; derive from dwell_s = 1 / x.nmr.sw_hz
     extra_columns=(
         ("component", pa.string()),  # "real" or "imag"
+        # SHA-256 of the acquisition's files: which run each row is from.
+        ("source_sha256", pa.string()),
     ),
 )
+
+# Null for a table built from data that no file holds.
+_source = NMR_FID_TABLE.get_field_index("source_sha256")
+NMR_FID_TABLE = NMR_FID_TABLE.set(_source, NMR_FID_TABLE.field(_source).with_nullable(True))
 
 # Tag with a concrete schema name so doctor / cast_to_schema consumers
 # can distinguish an NMR FID from a generic ragged 1D blob.
@@ -107,7 +114,8 @@ def fid_to_complex(table: pa.Table) -> torch.Tensor:
     ------
     ValueError
         If the table is malformed (wrong row count, missing components,
-        missing shape metadata, or array length doesn't match shape).
+        missing shape metadata, or array length doesn't match shape),
+        or its two rows come from different acquisitions.
     """
     if table.num_rows != 2:
         raise ValueError(
@@ -121,6 +129,11 @@ def fid_to_complex(table: pa.Table) -> torch.Tensor:
             f"NMR_FID_TABLE rows must have components {{'real', 'imag'}}; "
             f"got {sorted(components)}"
         )
+
+    if "source_sha256" in table.column_names:
+        sources = set(table.column("source_sha256").to_pylist())
+        if len(sources) != 1:
+            raise ValueError(f"the real and imaginary rows are from different acquisitions (source_sha256 {sources})")
 
     shape = tuple(fid_shape(table))
 
@@ -196,7 +209,8 @@ def replace_fid_data(table: pa.Table, new_data: torch.Tensor) -> pa.Table:
 def fid_table(data: torch.Tensor, metadata: dict[str, Any]) -> pa.Table:
     """An ``NMR_FID_TABLE`` holding complex ``data`` (any shape, flattened
     row-major) with ``metadata`` (``x.nmr.*`` keys; ``x.nmr.shape`` is set
-    from ``data``) and the schema-name marker. The values cross to Arrow
+    from ``data``, and ``x.nmr.source_sha256`` goes on each row too) and the
+    schema-name marker. The values cross to Arrow
     through one numpy buffer, not Python lists."""
     data = data.detach().to(torch.complex128).cpu().contiguous()
     flat = data.reshape(-1)
@@ -205,7 +219,9 @@ def fid_table(data: torch.Tensor, metadata: dict[str, Any]) -> pa.Table:
     offsets = pa.array(np.array([0, n, 2 * n], dtype=np.int32))
     fid_lists = pa.ListArray.from_arrays(offsets, values)
     components = pa.array(["real", "imag"], type=pa.string())
-    out = pa.Table.from_arrays([components, fid_lists], schema=NMR_FID_TABLE)
+    source = pa.array([metadata.get("x.nmr.source_sha256")] * 2, type=pa.string())
+    columns = {"component": components, "source_sha256": source, "fid": fid_lists}
+    out = pa.Table.from_arrays([columns[name] for name in NMR_FID_TABLE.names], schema=NMR_FID_TABLE)
     meta = {**unpack_metadata(NMR_FID_TABLE.metadata), **metadata, "x.nmr.shape": list(data.shape)}
     return out.replace_schema_metadata(pack_metadata(meta))
 
@@ -219,13 +235,30 @@ def fid_shape(table: pa.Table) -> list[int]:
     return [int(n) for n in meta["x.nmr.shape"]]
 
 
+def acquisition_value(table: pa.Table, key: str) -> float:
+    """The positive number recorded at ``key`` (``x.nmr.sw_hz``,
+    ``x.nmr.sfo1_mhz``): the one way a step reads a frequency it divides
+    by. A ``ValueError`` names the key where it is missing, not finite, or
+    not positive."""
+    meta = unpack_metadata(table.schema.metadata)
+    if key not in meta:
+        raise ValueError(f"this NMR table records no {key!r}")
+    try:
+        return finite(key, meta[key], above=0)
+    except TypeError as e:
+        raise ValueError(str(e)) from e
+
+
 def require_domain(table: pa.Table, domain: str, operation: str) -> None:
     """Refuse ``operation`` unless the direct dimension is in ``domain``
     (``"time"`` or ``"freq"``, ``x.nmr.axis_domain[-1]``). A table with no
     recorded state is taken to be a time-domain FID, as the reader writes
-    one."""
+    one; a state that is not a list of the two words is refused, not read
+    as one of them."""
     state = unpack_metadata(table.schema.metadata).get("x.nmr.axis_domain", ["time"])
-    current = state[-1] if isinstance(state, list) and state else "time"
+    if not isinstance(state, list) or not state or any(s not in ("time", "freq") for s in state):
+        raise ValueError(f"{operation}: x.nmr.axis_domain is a list of 'time' and 'freq', not {state!r}")
+    current = state[-1]
     if current != domain:
         raise ValueError(
             f"{operation} works on the {domain} domain; this table's direct "
@@ -261,7 +294,8 @@ def log_step(table: pa.Table, step_name: str, **params: Any) -> pa.Table:
     **params : Any
         Keyword arguments describing the step's parameters. Values
         must be JSON-serializable (float / int / str / bool / None /
-        list / dict of same).
+        list / dict of same); a step checks its numbers with
+        ``core.validate`` first, which returns plain Python ones.
 
     Returns
     -------
@@ -281,6 +315,7 @@ def log_step(table: pa.Table, step_name: str, **params: Any) -> pa.Table:
 
 __all__ = [
     "NMR_FID_TABLE",
+    "acquisition_value",
     "fid_shape",
     "fid_table",
     "fid_to_complex",

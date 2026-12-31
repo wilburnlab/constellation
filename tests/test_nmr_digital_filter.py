@@ -10,7 +10,6 @@ filter's sub-sample group delay.
 
 from __future__ import annotations
 
-import math
 from pathlib import Path
 
 import numpy as np
@@ -28,11 +27,11 @@ from _nmr_fixtures import read_synthetic
 # ──────────────────────────────────────────────────────────────────────
 
 
-def test_truncates_ceil_grpdly_samples(tmp_path: Path) -> None:
-    """The first ceil(GRPDLY) samples become zeros at the tail."""
+def test_a_whole_delay_moves_the_samples_unchanged(tmp_path: Path) -> None:
+    """The first GRPDLY samples become zeros at the tail."""
     n = 256
-    grpdly = 67.98
-    n_discarded = math.ceil(grpdly)  # 68
+    grpdly = 68.0
+    n_discarded = 68
     # Distinct non-zero values so the shift is visible at each index.
     real = np.arange(1, n + 1, dtype=np.float64)
     imag = np.arange(1, n + 1, dtype=np.float64) * 0.5
@@ -176,7 +175,7 @@ def test_filtered_data_without_a_recorded_delay_is_refused(tmp_path: Path) -> No
     result = read_synthetic(tmp_path, n_complex=256, DTYPA=2, GRPDLY=-1, DIGMOD=1, DECIM=32, DSPFVS=12)
     with pytest.raises(ValueError, match="grpdly="):
         digital_filter.remove_digital_filter(result.primary)
-    out = digital_filter.remove_digital_filter(result.primary, grpdly=71.625)
+    out = digital_filter.remove_digital_filter(result.primary, grpdly=72)
     assert torch.equal(fid_to_complex(out)[:-72], fid_to_complex(result.primary)[72:])
     assert unpack_metadata(out.schema.metadata)["x.nmr.digital_filter_removed"] is True
 
@@ -226,3 +225,63 @@ def test_filtered_fid_keeps_the_trapezoid_baseline_through_fft(tmp_path: Path) -
     base = (np.abs(f) < 4000) & (np.abs(f - 1200) > 300) & (np.abs(f + 2500) > 300)
     got = fid_to_complex(spectrum).real.numpy()[base].mean()
     assert abs(got - ideal_spectrum.real[base].mean()) < 0.1
+
+
+@pytest.mark.parametrize("delay", [20.0, 20.0625, 20.25, 20.5, 20.75, 20.9375])
+def test_a_fractional_delay_leaves_no_baseline_and_no_phase(tmp_path: Path, delay: float) -> None:
+    """The fraction was left in the FID: up to 360 degrees of ph1, and for a
+    delay just above a whole number a baseline offset of -0.55 x(0)."""
+    ss = pytest.importorskip("scipy.signal")
+    sw, decim, n = 10000.0, 16, 4096
+    fine = round(delay * decim)  # the delay in oversampled points
+    taps = ss.firwin(2 * fine + 1, 0.45 * sw, fs=sw * decim)
+    peaks = [(1200.0, 0.5, 1.0), (-2500.0, 0.3, 0.7)]
+
+    def fid(t):
+        return sum(a * np.exp(2j * np.pi * f * t - t / t2) for f, t2, a in peaks)
+
+    oversampled = fid(np.arange((n + 60) * decim) / (sw * decim))
+    recorded = ss.fftconvolve(oversampled, taps)[: oversampled.size][::decim][:n]
+    result = read_synthetic(tmp_path, n_complex=n, real=recorded.real, imag=recorded.imag, DTYPA=2,
+                            SW_h=sw, GRPDLY=delay, DIGMOD=1, DECIM=decim, DSPFVS=20)  # fmt: skip
+    got = fid_to_complex(fourier.fft(digital_filter.remove_digital_filter(result.primary))).numpy()
+
+    ideal = fid(np.arange(n) / sw)
+    ideal[0] *= 0.5
+    ideal = np.fft.fftshift(np.fft.fft(ideal))
+    f = (np.arange(n) - n // 2) * sw / n
+    base = (np.abs(f) < 4000) & (np.abs(f - 1200) > 300) & (np.abs(f + 2500) > 300)
+    assert abs((got.real - ideal.real)[base].mean()) < 0.1  # as for a whole delay; x(0) is 1.7
+    for hz, _, _ in peaks:
+        at = int(np.argmin(np.abs(f - hz)))
+        assert abs(np.angle(got[at] / ideal[at])) < 0.02
+
+
+def test_an_explicit_delay_of_zero_holds_for_the_later_steps(tmp_path: Path) -> None:
+    """grpdly=0 was a no-op that the next step did not know of, so the
+    spectrum could not be made at all."""
+    fid = read_synthetic(tmp_path, n_complex=128, DTYPA=2, GRPDLY=-1, DIGMOD=1, DECIM=32, DSPFVS=12).primary
+    out = digital_filter.remove_digital_filter(fid, grpdly=0)
+    assert torch.equal(fid_to_complex(out), fid_to_complex(fid))
+    assert not digital_filter.digital_filter_pending(out)
+    fourier.fft(out)
+
+
+@pytest.mark.parametrize("grpdly", [-1, 0])
+def test_a_filter_recorded_by_digmod_alone_is_refused(tmp_path: Path, grpdly: int) -> None:
+    """No DECIM and no delay: DIGMOD = 1 still says that a filter ran."""
+    fid = read_synthetic(tmp_path, n_complex=128, DTYPA=2, GRPDLY=grpdly, DIGMOD=1).primary
+    assert digital_filter.digital_filter_pending(fid)
+    with pytest.raises(ValueError, match="grpdly="):
+        digital_filter.remove_digital_filter(fid)
+    with pytest.raises(ValueError, match="remove_digital_filter"):
+        fourier.fft(fid)
+
+
+def test_a_second_different_delay_is_refused(tmp_path: Path) -> None:
+    fid = read_synthetic(tmp_path, n_complex=256, DTYPA=2, GRPDLY=76).primary
+    once = digital_filter.remove_digital_filter(fid)
+    again = digital_filter.remove_digital_filter(once, grpdly=76)
+    assert torch.equal(fid_to_complex(again), fid_to_complex(once))
+    with pytest.raises(ValueError, match="already"):
+        digital_filter.remove_digital_filter(once, grpdly=60)

@@ -46,6 +46,9 @@ dimension (``acqus``):
     DSPFVS      Digital-filter firmware version.
     DTYPA       FID encoding: 0 = int32, 2 = float64.
     BYTORDA     Byte order: 0 = little-endian, 1 = big-endian.
+    AQ_mod      How the receiver was sampled: 0 = qf (one real channel),
+                1 = qsim and 3 = DQD (complex pairs), 2 = qseq (the two
+                channels in turn). 0 and 2 are refused.
     NS          Number of scans.
     RG          Receiver gain.
     PULPROG     Pulse program name.
@@ -65,6 +68,7 @@ its keep here.
 
 from __future__ import annotations
 
+import hashlib
 import re
 from pathlib import Path
 from typing import Any, ClassVar
@@ -74,6 +78,7 @@ import torch
 
 from constellation.core.io.bundle import Bundle
 from constellation.core.io.readers import RawReader, ReadResult
+from constellation.core.validate import finite, integral
 from constellation.nmr.io.schemas import fid_table
 
 
@@ -82,6 +87,12 @@ _DTYPE_BY_DTYPA: dict[int, tuple[torch.dtype, int]] = {
     0: (torch.int32, 4),    # int32
     2: (torch.float64, 8),  # float64
 }
+
+# AQ_mod code → its name in TopSpin. Only simultaneous sampling of both
+# channels makes consecutive values the (real, imag) pairs this reader
+# takes them for. nmrglue reads 0 and 2 as real data likewise.
+_AQ_MOD: dict[int, str] = {0: "qf", 1: "qsim", 2: "qseq", 3: "DQD"}
+_COMPLEX_AQ_MOD = (1, 3)
 
 # BYTORDA code → numpy byte-order specifier (used when the file's order
 # disagrees with the host order and the numpy boundary is required).
@@ -106,9 +117,10 @@ class BrukerReader(RawReader):
     (component = 'real' / 'imag'), each holding the full FID as a flat
     float64 list in row-major order. The dimensional shape lives in
     schema metadata under ``x.nmr.shape``. NMR-specific parameters
-    populate ``x.nmr.*`` keys; run-level identifiers
-    (``run_id``, ``device``, ``instrument_id``) land in
-    ``ReadResult.run_metadata``.
+    populate ``x.nmr.*`` keys, with the acquisition's identity:
+    ``x.nmr.run_id`` and ``x.nmr.source_sha256`` (of the files read, on each
+    row too). Run-level identifiers (``run_id``, ``device``,
+    ``instrument_id``) land in ``ReadResult.run_metadata``.
     """
 
     # The class IS a RawReader subclass for shape parity with other
@@ -154,7 +166,10 @@ class BrukerReader(RawReader):
             If ``ser`` is present (2D+ experiment); see the project plan
             for the 2D port roadmap.
         ValueError
-            If unrecognised DTYPA / BYTORDA codes appear in ``acqus``.
+            If ``acqus`` lacks a parameter the decoding needs (TD, DTYPA,
+            BYTORDA, AQ_mod, SW_h, SFO1, BF1, O1) or holds one that cannot
+            be right; if the receiver was not sampled in complex pairs; or
+            if ``fid`` does not hold the TD samples ``acqus`` says.
         """
         files = _discover_bruker_files(source)
         root = files["__root__"]
@@ -174,7 +189,7 @@ class BrukerReader(RawReader):
                 f"Bruker experiment at {root} contains neither 'fid' nor 'ser'"
             )
 
-        return _decode_1d(files["fid"], raw_acqus=raw_acqus, root=root)
+        return _decode_1d(files["fid"], acqus_bytes=files["acqus"], raw_acqus=raw_acqus, root=root)
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -210,13 +225,14 @@ def _discover_bruker_files(source: Path | Bundle | str) -> dict[str, bytes | Pat
             raise FileNotFoundError(
                 f"acqus not found in Bruker bundle at {source.path}"
             )
-        out: dict[str, bytes | Path] = {"__root__": Path(source.path)}
+        out: dict[str, bytes | Path] = {"__root__": Path(source.path).resolve()}
         for name in _KNOWN_MEMBERS:
             if name in members:
                 out[name] = None if name == "ser" else source.open(name)
         return out
 
-    root = Path(source)
+    # Resolved once, so that a run is named the same however it was typed.
+    root = Path(source).resolve()
     if not root.is_dir():
         raise NotADirectoryError(
             f"Bruker experiment must be a directory; got {root}"
@@ -239,37 +255,73 @@ def _discover_bruker_files(source: Path | Bundle | str) -> dict[str, bytes | Pat
 
 
 def _decode_1d(
-    fid_bytes: bytes, *, raw_acqus: dict[str, Any], root: Path
+    fid_bytes: bytes, *, acqus_bytes: bytes, raw_acqus: dict[str, Any], root: Path
 ) -> ReadResult:
     """1D-specific assembly: bytes + raw acqus → ReadResult.
 
     Wraps the dimension-agnostic ``_decode_fid`` byte-deinterleave with
     1D shape inference (``[TD // 2]``) and 1D metadata stamping.
     """
-    td = int(raw_acqus["TD"])
+    td = _whole(raw_acqus, "TD", root)
     if td <= 0 or td % 2:
         raise ValueError(
             f"acqus TD = {td}: a 1D FID holds interleaved (real, imag) pairs, "
             f"so TD must be a positive even count. Experiment: {root}"
         )
-    dtypa = int(raw_acqus.get("DTYPA", 0))
-    bytorda = int(raw_acqus.get("BYTORDA", 0))
+    aq_mod = _whole(raw_acqus, "AQ_mod", root)
+    if aq_mod not in _COMPLEX_AQ_MOD:
+        raise ValueError(
+            f"acqus AQ_mod = {aq_mod} ({_AQ_MOD.get(aq_mod, 'unknown')}): only simultaneous quadrature (1 = qsim, "
+            f"3 = DQD) stores (real, imag) pairs, and the others are not implemented. Experiment: {root}"
+        )
+    dtypa, bytorda = _whole(raw_acqus, "DTYPA", root), _whole(raw_acqus, "BYTORDA", root)
 
     real, imag = _decode_fid(fid_bytes, td=td, dtypa=dtypa, bytorda=bytorda)
     n_complex = int(real.shape[-1])
 
-    nmr_meta = _build_nmr_metadata(
-        raw_acqus, shape=[n_complex], dimensionality=1
-    )
+    nmr_meta = _build_nmr_metadata(raw_acqus, shape=[n_complex], dimensionality=1, root=root)
+    run_id = _derive_run_id(root)
+    nmr_meta |= {"x.nmr.run_id": run_id, "x.nmr.source_sha256": _source_digest(acqus_bytes, fid_bytes)}
     primary = fid_table(torch.complex(real, imag), nmr_meta)
 
     run_metadata: dict[str, Any] = {
-        "run_id": _derive_run_id(root),
+        "run_id": run_id,
         "device": "Bruker",
         "instrument_id": str(raw_acqus.get("INSTRUM", "")) or None,
         "raw_acqus": raw_acqus,
     }
     return ReadResult(primary=primary, companions={}, run_metadata=run_metadata)
+
+
+def _source_digest(acqus: bytes, fid: bytes) -> str:
+    """SHA-256 of an acquisition's two files, each preceded by its name and
+    length (so no other pair of files has the same digest)."""
+    h = hashlib.sha256()
+    for name, data in (("acqus", acqus), ("fid", fid)):
+        h.update(f"{name} {len(data)}\n".encode())
+        h.update(data)
+    return h.hexdigest()
+
+
+def _acqus_value(raw_acqus: dict[str, Any], key: str, root: Path, check, **bounds) -> Any:
+    """``acqus[key]`` through ``check`` (``core.validate``), any refusal a
+    ``ValueError`` naming the parameter and the experiment. Nothing the
+    decoding depends on has a default: a missing DTYPA read as int32 turned
+    float64 samples into noise."""
+    if key not in raw_acqus:
+        raise ValueError(f"acqus has no {key}, which reading the FID needs. Experiment: {root}")
+    try:
+        return check(f"acqus {key}", raw_acqus[key], **bounds)
+    except (TypeError, ValueError) as e:
+        raise ValueError(f"{e}. Experiment: {root}") from e
+
+
+def _whole(raw_acqus: dict[str, Any], key: str, root: Path) -> int:
+    return _acqus_value(raw_acqus, key, root, integral)
+
+
+def _number(raw_acqus: dict[str, Any], key: str, root: Path, **bounds) -> float:
+    return _acqus_value(raw_acqus, key, root, finite, **bounds)
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -309,6 +361,8 @@ def _parse_acqus_value(s: str) -> Any:
         return s[1:-1]
     if s.startswith("("):
         return s  # array header, returned as-is
+    if "_" in s:
+        return s  # text: Python would read 1_0 as 10
     try:
         return int(s)
     except ValueError:
@@ -357,6 +411,14 @@ def _decode_fid(
             f"FID/SER binary is shorter than TD={td} requires: "
             f"{len(data)} bytes vs {expected_bytes} expected"
         )
+    # Bruker pads files to blocks of 1024 bytes in places; anything more, or
+    # other than zeros, is data that TD does not describe.
+    extra = data[expected_bytes:]
+    if len(extra) >= 1024 or any(extra):
+        raise ValueError(
+            f"FID/SER binary holds {len(data)} bytes where TD={td} describes {expected_bytes}: "
+            "TD, DTYPA or the file is not this experiment's"
+        )
 
     if bytorda == 0:
         # Little-endian native (Bruker AVANCE III default; matches Intel / ARM).
@@ -394,6 +456,7 @@ def _build_nmr_metadata(
     *,
     shape: list[int],
     dimensionality: int,
+    root: Path,
 ) -> dict[str, Any]:
     """Build the ``x.nmr.*`` schema-metadata dict from parsed direct-dim acqus.
 
@@ -402,6 +465,9 @@ def _build_nmr_metadata(
     ``x.nmr.acquisition_mode_t1``) for each indirect dimension when 2D+
     readers land.
 
+        x.nmr.run_id                <dataset>/<expno> (stamped by the caller).
+        x.nmr.source_sha256         SHA-256 of the files read (the caller).
+        x.nmr.aq_mod                How the receiver was sampled (1 / 3).
         x.nmr.shape                 [N] (1D); [N_t1, N_t2] (2D); etc.
         x.nmr.dimensionality        Integer count of dimensions.
         x.nmr.axis_domain           Per-axis FT state, ordered to match
@@ -441,12 +507,13 @@ def _build_nmr_metadata(
         # state (e.g. t2 FT'd, t1 not yet) that a single global flag
         # can't represent.
         "x.nmr.axis_domain": ["time"] * dimensionality,
-        "x.nmr.sw_hz": float(raw_acqus["SW_h"]),
-        "x.nmr.sfo1_mhz": float(raw_acqus["SFO1"]),
-        "x.nmr.bf1_mhz": float(raw_acqus["BF1"]),
-        "x.nmr.o1_hz": float(raw_acqus["O1"]),
-        "x.nmr.dtypa": int(raw_acqus.get("DTYPA", 0)),
-        "x.nmr.bytorda": int(raw_acqus.get("BYTORDA", 0)),
+        "x.nmr.sw_hz": _number(raw_acqus, "SW_h", root, above=0),
+        "x.nmr.sfo1_mhz": _number(raw_acqus, "SFO1", root, above=0),
+        "x.nmr.bf1_mhz": _number(raw_acqus, "BF1", root, above=0),
+        "x.nmr.o1_hz": _number(raw_acqus, "O1", root),
+        "x.nmr.dtypa": _whole(raw_acqus, "DTYPA", root),
+        "x.nmr.bytorda": _whole(raw_acqus, "BYTORDA", root),
+        "x.nmr.aq_mod": _whole(raw_acqus, "AQ_mod", root),
     }
     if "GRPDLY" in raw_acqus:
         out["x.nmr.grpdly"] = float(raw_acqus["GRPDLY"])
@@ -459,7 +526,7 @@ def _build_nmr_metadata(
     if "NUC1" in raw_acqus:
         out["x.nmr.nucleus"] = str(raw_acqus["NUC1"])
     if "NS" in raw_acqus:
-        out["x.nmr.ns"] = int(raw_acqus["NS"])
+        out["x.nmr.ns"] = _whole(raw_acqus, "NS", root)
     if "RG" in raw_acqus:
         out["x.nmr.rg"] = float(raw_acqus["RG"])
     if "PULPROG" in raw_acqus:
@@ -476,7 +543,8 @@ def _derive_run_id(root: Path) -> str:
 
     Bruker convention is ``<dataset_name>/<expno>/``. Combine into
     ``<dataset>/<expno>`` so the identifier survives moves of the
-    absolute path.
+    absolute path. ``root`` is resolved (``_discover_bruker_files``): from
+    inside the experiment it used to be ``""`` or ``"1"`` for every run.
     """
     if root.parent.name:
         return f"{root.parent.name}/{root.name}"

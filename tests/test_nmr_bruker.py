@@ -151,6 +151,7 @@ def test_metadata_skips_optional_keys_when_absent(tmp_path: Path) -> None:
         "O1": 2500.0,
         "DTYPA": 0,
         "BYTORDA": 0,
+        "AQ_mod": 1,
     }
     write_acqus(tmp_path / "acqus", minimal_params)
     real = np.zeros(256, dtype=np.float64)
@@ -262,7 +263,8 @@ def test_fid_to_complex_rejects_malformed_row_count() -> None:
     fid_lists = pa.array(
         [[0.0], [0.0], [0.0]], type=pa.list_(pa.float64())
     )
-    table = pa.Table.from_arrays([components, fid_lists], schema=NMR_FID_TABLE)
+    source = pa.nulls(3, pa.string())
+    table = pa.Table.from_arrays([components, source, fid_lists], schema=NMR_FID_TABLE)
     with pytest.raises(ValueError, match="exactly 2 rows"):
         fid_to_complex(table)
 
@@ -272,7 +274,8 @@ def test_fid_to_complex_rejects_missing_shape_metadata() -> None:
     fid_lists = pa.array(
         [[0.0, 1.0], [2.0, 3.0]], type=pa.list_(pa.float64())
     )
-    table = pa.Table.from_arrays([components, fid_lists], schema=NMR_FID_TABLE)
+    source = pa.nulls(2, pa.string())
+    table = pa.Table.from_arrays([components, source, fid_lists], schema=NMR_FID_TABLE)
     # NMR_FID_TABLE already carries schema_name metadata but not x.nmr.shape.
     with pytest.raises(ValueError, match="x.nmr.shape"):
         fid_to_complex(table)
@@ -295,3 +298,95 @@ def test_ser_is_refused_without_being_read(tmp_path: Path) -> None:
     (tmp_path / "ser").mkdir()
     with pytest.raises(NotImplementedError):
         BrukerReader().read(tmp_path)
+
+
+# ──────────────────────────────────────────────────────────────────────
+# Files the reader must refuse, and the identity it gives a run
+# ──────────────────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("aq_mod", [0, 2, 7])
+def test_data_not_sampled_in_complex_pairs_are_refused(tmp_path: Path, aq_mod: int) -> None:
+    """qf (0) is one real channel and qseq (2) samples the channels in turn;
+    both were read as (real, imag) pairs."""
+    write_synthetic_bruker_1d(tmp_path, n_complex=64, AQ_mod=aq_mod)
+    with pytest.raises(ValueError, match="AQ_mod"):
+        BrukerReader().read(tmp_path)
+
+
+@pytest.mark.parametrize("aq_mod", [1, 3])
+def test_simultaneous_quadrature_is_read_and_recorded(tmp_path: Path, aq_mod: int) -> None:
+    real, imag = write_synthetic_bruker_1d(tmp_path, n_complex=64, AQ_mod=aq_mod)
+    table = BrukerReader().read(tmp_path).primary
+    assert np.array_equal(fid_to_complex(table).numpy(), real + 1j * imag)
+    assert unpack_metadata(table.schema.metadata)["x.nmr.aq_mod"] == aq_mod
+
+
+@pytest.mark.parametrize("key", ["TD", "DTYPA", "BYTORDA", "AQ_mod", "SW_h", "SFO1", "BF1", "O1"])
+def test_a_missing_parameter_is_refused_by_name(tmp_path: Path, key: str) -> None:
+    """DTYPA fell back to int32, so float64 samples without it came out as noise."""
+    write_synthetic_bruker_1d(tmp_path, n_complex=64)
+    write_acqus(tmp_path / "acqus", {k: v for k, v in {**DEFAULT_ACQUS, "TD": 128}.items() if k != key})
+    with pytest.raises(ValueError, match=key):
+        BrukerReader().read(tmp_path)
+
+
+@pytest.mark.parametrize("key, value", [
+    ("TD", 127.5), ("DTYPA", 0.5), ("DTYPA", 1), ("BYTORDA", 0.5),
+    ("SW_h", 0.0), ("SW_h", -10000.0), ("SW_h", float("nan")), ("SW_h", float("inf")),
+    ("SFO1", 0.0), ("SFO1", float("nan")), ("BF1", -600.0), ("O1", float("inf")), ("NS", 1.5),
+])  # fmt: skip
+def test_a_parameter_that_cannot_be_right_is_refused_by_name(tmp_path: Path, key: str, value: float) -> None:
+    write_synthetic_bruker_1d(tmp_path, n_complex=64)
+    write_acqus(tmp_path / "acqus", {**DEFAULT_ACQUS, "TD": 128, key: value})
+    with pytest.raises(ValueError, match=key):
+        BrukerReader().read(tmp_path)
+
+
+def test_a_number_with_an_underscore_is_text(tmp_path: Path) -> None:
+    write_synthetic_bruker_1d(tmp_path, n_complex=64)
+    text = (tmp_path / "acqus").read_text(encoding="latin-1").replace("##$SW_h= 10000.000000", "##$SW_h= 10_000")
+    (tmp_path / "acqus").write_text(text, encoding="latin-1")
+    with pytest.raises(ValueError, match="SW_h"):
+        BrukerReader().read(tmp_path)
+
+
+def test_a_fid_longer_than_td_is_refused_unless_it_is_padding(tmp_path: Path) -> None:
+    """The rest of the file was cut off without a word."""
+    write_synthetic_bruker_1d(tmp_path, n_complex=64)
+    whole = (tmp_path / "fid").read_bytes()
+    want = fid_to_complex(BrukerReader().read(tmp_path).primary)
+    (tmp_path / "fid").write_bytes(whole + bytes(512))
+    assert torch.equal(fid_to_complex(BrukerReader().read(tmp_path).primary), want)
+    for extra in (whole, bytes(1024), bytes(511) + b"\x01"):
+        (tmp_path / "fid").write_bytes(whole + extra)
+        with pytest.raises(ValueError, match="TD"):
+            BrukerReader().read(tmp_path)
+
+
+def _two_runs(tmp_path: Path) -> list[Path]:
+    dirs = [tmp_path / "set" / "1", tmp_path / "set" / "2"]
+    for i, d in enumerate(dirs):
+        d.mkdir(parents=True)
+        write_synthetic_bruker_1d(d, n_complex=64, real=np.arange(64.0) + i)
+    return dirs
+
+
+def test_a_run_has_one_id_however_its_path_is_typed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    one, _ = _two_runs(tmp_path)
+    want = BrukerReader().read(one)
+    monkeypatch.chdir(one)
+    for typed in (Path("."), Path("../1"), Path("../../set/1")):
+        got = BrukerReader().read(typed)
+        assert got.run_metadata["run_id"] == want.run_metadata["run_id"] == "set/1"
+        assert got.primary.equals(want.primary, check_metadata=True)
+
+
+def test_rows_of_two_runs_do_not_make_an_fid(tmp_path: Path) -> None:
+    a, b = (BrukerReader().read(d).primary for d in _two_runs(tmp_path))
+    mixed = pa.concat_tables([a.slice(0, 1), b.replace_schema_metadata(a.schema.metadata).slice(1, 1)])
+    with pytest.raises(ValueError, match="source|acquisition"):
+        fid_to_complex(mixed)
+    meta = [unpack_metadata(t.schema.metadata) for t in (a, b)]
+    assert [m["x.nmr.run_id"] for m in meta] == ["set/1", "set/2"]
+    assert meta[0]["x.nmr.source_sha256"] != meta[1]["x.nmr.source_sha256"]

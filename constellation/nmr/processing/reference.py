@@ -4,9 +4,11 @@ After Fourier transform, an NMR spectrum lives on a Hz axis: each
 spectral bin maps to a frequency offset from the carrier (the
 transmitter centre, at index ``N // 2`` after fftshift). To compare
 spectra across instruments at different field strengths, the
-convention is to normalise by the carrier Larmor frequency and express
-positions in **parts per million**:
-``ppm = (Hz_signal − Hz_ref) / sfo1_mhz + ppm_ref``. The reference
+convention is to express positions in **parts per million** of the
+frequency ν₀ at which the scale is 0 (IUPAC's δ = (ν − ν₀) / ν₀):
+``ppm = (Hz_signal − Hz_ref) / ν₀[MHz] + ppm_ref``. ν₀ follows from the
+reference line, not from the carrier: dividing by ``SFO1`` instead (as
+until 2026-12-31) put a ¹³C line at 200 ppm at 199.980. The reference
 compound — TMS, DSS, a residual solvent peak — has a known ppm value
 (0.00 for TMS / DSS by IUPAC convention; 7.26 for CDCl₃; etc.).
 
@@ -34,8 +36,10 @@ import torch
 
 from constellation.core.io.schemas import unpack_metadata, with_metadata
 from constellation.core.signal.calibration import find_peak_in_window
+from constellation.core.signal.noise import segment_sd
 from constellation.core.stats.monotone import LinearMap
-from constellation.nmr.io.schemas import fid_shape, fid_to_complex, log_step, require_domain
+from constellation.core.validate import finite
+from constellation.nmr.io.schemas import acquisition_value, fid_shape, fid_to_complex, log_step, require_domain
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -107,17 +111,18 @@ def hz_axis(table: pa.Table) -> torch.Tensor:
     formula is well-defined regardless, and domain-state validation
     belongs at the calling layer.
     """
-    meta = unpack_metadata(table.schema.metadata)
     n = fid_shape(table)[-1]
-    sw_hz = float(meta["x.nmr.sw_hz"])
+    sw_hz = acquisition_value(table, "x.nmr.sw_hz")
     k = torch.arange(n, dtype=torch.float64)
     return (k - n // 2) * sw_hz / n
 
 
 def ppm_map(table: pa.Table) -> LinearMap:
     """The Hz → ppm map stamped by :func:`set_ppm_scale`:
-    ``ppm = (Hz − x.nmr.ref_hz) / x.nmr.sfo1_mhz + x.nmr.ref_ppm``, a
-    ``LinearMap`` whose ``inverse`` takes ppm back to Hz.
+    ``ppm = (Hz − x.nmr.ref_hz) / ν₀ + x.nmr.ref_ppm``, a ``LinearMap``
+    whose ``inverse`` takes ppm back to Hz. ``ν₀`` is the frequency of
+    0 ppm in MHz: the reference line's, ``x.nmr.sfo1_mhz + ref_hz / 10⁶``,
+    over ``1 + ref_ppm / 10⁶``.
 
     Raises
     ------
@@ -133,11 +138,11 @@ def ppm_map(table: pa.Table) -> LinearMap:
             "('x.nmr.ref_hz' and 'x.nmr.ref_ppm' not stamped). "
             "Call `set_ppm_scale` first, or stamp the keys manually."
         )
-    sfo1_mhz = float(meta["x.nmr.sfo1_mhz"])
-    ref_hz = float(meta["x.nmr.ref_hz"])
-    ref_ppm = float(meta["x.nmr.ref_ppm"])
+    ref_hz = finite("x.nmr.ref_hz", meta["x.nmr.ref_hz"])
+    ref_ppm = finite("x.nmr.ref_ppm", meta["x.nmr.ref_ppm"])
+    zero_mhz = (acquisition_value(table, "x.nmr.sfo1_mhz") + ref_hz * 1e-6) / (1.0 + ref_ppm * 1e-6)
     hz = hz_axis(table)
-    return LinearMap(1.0 / sfo1_mhz, ref_ppm - ref_hz / sfo1_mhz, domain=(float(hz[0]), float(hz[-1])))
+    return LinearMap(1.0 / zero_mhz, ref_ppm - ref_hz / zero_mhz, domain=(float(hz[0]), float(hz[-1])))
 
 
 def ppm_axis(table: pa.Table) -> torch.Tensor:
@@ -151,6 +156,17 @@ def ppm_axis(table: pa.Table) -> torch.Tensor:
 # ──────────────────────────────────────────────────────────────────────
 
 
+def _snr_at(spectrum: torch.Tensor, axis: torch.Tensor, position: float, reach: float) -> float | None:
+    """The height at ``position`` above the median of its surroundings
+    (``reach`` Hz each side, at least 256 samples), over the spectrum's
+    noise; None for a spectrum without noise."""
+    at = int(torch.argmin((axis - position).abs()))
+    around = max(256, int(reach / float(axis[1] - axis[0])))
+    level = float(spectrum[max(0, at - around) : at + around + 1].median())
+    sigma = float(segment_sd(spectrum))
+    return (float(spectrum[at]) - level) / sigma if sigma > 0 else None
+
+
 def set_ppm_scale(
     table: pa.Table,
     compound: str,
@@ -158,6 +174,7 @@ def set_ppm_scale(
     *,
     search_half_width_hz: float = 50.0,
     ref_ppm: float | None = None,
+    min_snr: float = 5.0,
 ) -> pa.Table:
     """Locate a reference compound peak and stamp ppm calibration metadata.
 
@@ -174,6 +191,10 @@ def set_ppm_scale(
            tallest point within the window centred on ``expected_hz``,
            refined between samples. The spectrum should be phased: an
            unphased line's tallest real point can sit off its centre.
+           It must be the top of a line, and stand ``min_snr`` above the
+           noise: with the reference absent, the flank of a neighbour or
+           a noise spike is tallest, and calibrating to it moves every
+           shift.
         4. Stamp ``x.nmr.ref_hz``, ``x.nmr.ref_ppm``, and
            ``x.nmr.reference_compound`` into the table metadata. The
            ppm axis is then reconstructed on demand by
@@ -207,12 +228,17 @@ def set_ppm_scale(
         not in :data:`SOLVENT_PPM`; useful for temperature-corrected
         water referencing (D₂O at 37 °C ≈ 4.65 ppm vs 4.79 ambient)
         or otherwise non-default references.
+    min_snr : float
+        The least height of the reference line above its surroundings, in
+        units of the spectrum's noise (``core.signal.segment_sd``). The
+        tallest of a few hundred noise samples passes 5 about once in
+        10,000 windows. 0 accepts any local maximum.
 
     Returns
     -------
     pa.Table
         Same data; updated metadata
-        (``x.nmr.ref_hz``, ``x.nmr.ref_ppm``,
+        (``x.nmr.ref_hz``, ``x.nmr.ref_ppm``, ``x.nmr.ref_snr``,
         ``x.nmr.reference_compound``); processing history extended
         with one ``"reference.set_ppm_scale"`` entry.
 
@@ -221,8 +247,14 @@ def set_ppm_scale(
     ValueError
         If the table is not a spectrum; if ``compound`` is not in
         :data:`SOLVENT_PPM`, or the nucleus is not ¹H, and no ``ref_ppm``
-        is supplied; or if the search window is outside the Hz axis.
+        is supplied; if the search window is outside the Hz axis; or if
+        there is no line in it (the tallest point is not a local maximum,
+        or is under ``min_snr``).
     """
+    expected_hz = finite("expected_hz", expected_hz)
+    search_half_width_hz = finite("search_half_width_hz", search_half_width_hz, above=0)
+    ref_ppm = None if ref_ppm is None else finite("ref_ppm", ref_ppm)
+    min_snr = finite("min_snr", min_snr, lo=0)
     require_domain(table, "freq", "reference.set_ppm_scale")
     nucleus = unpack_metadata(table.schema.metadata).get("x.nmr.nucleus")
     if ref_ppm is None and nucleus not in (None, "1H"):
@@ -241,16 +273,24 @@ def set_ppm_scale(
 
     spectrum = fid_to_complex(table).real  # absorption mode
     axis = hz_axis(table)
+    acquisition_value(table, "x.nmr.sfo1_mhz")  # the scale needs it: refuse before stamping one
     ref_hz = find_peak_in_window(
         spectrum,
         axis,
         expected_position=expected_hz,
         search_half_width=search_half_width_hz,
     )
+    snr = _snr_at(spectrum, axis, ref_hz, search_half_width_hz)
+    if snr is not None and snr < min_snr:
+        raise ValueError(
+            f"no {compound} line within {search_half_width_hz:g} Hz of {expected_hz:g} Hz: the tallest point, at "
+            f"{ref_hz:.6g} Hz, stands {snr:.1f} times the noise above its surroundings (min_snr = {min_snr:g})"
+        )
 
     out = with_metadata(table, {
         "x.nmr.ref_hz": ref_hz,
         "x.nmr.ref_ppm": float(ref_ppm),
+        "x.nmr.ref_snr": snr,
         "x.nmr.reference_compound": compound,
     })
     return log_step(
@@ -261,6 +301,8 @@ def set_ppm_scale(
         search_half_width_hz=search_half_width_hz,
         ref_ppm=float(ref_ppm),
         ref_hz=ref_hz,
+        min_snr=min_snr,
+        ref_snr=snr,
     )
 
 

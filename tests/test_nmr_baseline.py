@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import warnings
 from pathlib import Path
 
 import numpy as np
@@ -11,7 +12,7 @@ import torch
 from constellation.core.io.schemas import unpack_metadata
 from constellation.core.signal.peaks import ArPLS
 from constellation.nmr.io.schemas import fid_to_complex, replace_fid_data
-from constellation.nmr.processing import baseline, fourier
+from constellation.nmr.processing import baseline, fourier, zerofill
 from _nmr_fixtures import read_synthetic
 
 
@@ -37,6 +38,7 @@ def test_subtract_baseline_removes_a_rolling_baseline(tmp_path: Path) -> None:
     assert torch.equal(out.imag, clean.imag)
 
 
+@pytest.mark.filterwarnings("ignore::UserWarning")  # a truncated FID
 def test_subtract_baseline_logs_the_stage_identity(tmp_path: Path) -> None:
     rolled, _, _ = _spectrum_on_a_rolling_baseline(tmp_path, n=512)
     stage = ArPLS(lam=1e6)
@@ -55,3 +57,78 @@ def test_subtract_baseline_refuses_an_fid_and_a_non_baseline_stage(tmp_path: Pat
         baseline.subtract_baseline(spectrum, "no_such_baseline")
     with pytest.raises(ValueError, match="by name"):
         baseline.subtract_baseline(spectrum, ArPLS(), lam=1.0)
+
+
+def _spectrum(tmp_path: Path, lines: list[tuple[float, float, float]], *, n: int = 16384, zero_fill: int = 1,
+              noise: float = 0.002, seed: int = 0, corrupt: tuple = ()):  # fmt: skip
+    """A spectrum over 10 kHz of ``(Hz, FWHM, amplitude)`` lines."""
+    t, rng = np.arange(n) / 10000.0, np.random.default_rng(seed)
+    fid = noise * (rng.standard_normal(n) + 1j * rng.standard_normal(n))
+    for hz, width, amplitude in lines:
+        fid += amplitude * np.exp(2j * np.pi * hz * t - np.pi * width * t)
+    fid[: len(corrupt)] += np.asarray(corrupt)
+    table = read_synthetic(tmp_path, n_complex=n, real=fid.real, imag=fid.imag, DTYPA=2, SW_h=10000.0).primary
+    return fourier.fft(zerofill.to_size(table, n * zero_fill) if zero_fill > 1 else table)
+
+
+def _area(table, hz: float, width: float) -> float:
+    y = fid_to_complex(table).real
+    f = (torch.arange(y.numel()) - y.numel() // 2) * 10000.0 / y.numel()
+    return float(y[(f - hz).abs() < 20 * width].sum()) / y.numel()
+
+
+@pytest.mark.parametrize("zero_fill", [1, 2, 4])
+@pytest.mark.parametrize("width, least", [(3.0, 0.99), (10.0, 0.98), (20.0, 0.96)])
+def test_the_default_baseline_keeps_a_lines_area(tmp_path: Path, width: float, least: float, zero_fill: int) -> None:
+    """At a fixed lam per sample a 20 Hz line kept 0.725 of its area, and 0.621 after a zero-fill."""
+    spectrum = _spectrum(tmp_path, [(700.0, width, 1.0)], zero_fill=zero_fill)
+    kept = _area(baseline.subtract_baseline(spectrum), 700.0, width) / _area(spectrum, 700.0, width)
+    assert least < kept < 1.01
+
+
+def test_the_default_baseline_removes_the_roll_of_corrupted_first_samples(tmp_path: Path) -> None:
+    lines = [(700.0, 3.0, 1.0), (-1500.0, 2.0, 0.5)]
+    clean = fid_to_complex(_spectrum(tmp_path, lines)).real
+    rolled = _spectrum(tmp_path, lines, corrupt=(4.0, -3.0, 2.0j, 1.0))
+    assert float((fid_to_complex(rolled).real - clean).abs().median()) > 1.0
+    out = fid_to_complex(baseline.subtract_baseline(rolled)).real
+    far = slice(500, -500)
+    assert float((out - clean)[far].abs().median()) < 0.15
+
+
+BOTH_SIGNS = [(-2000.0, 3.0, 1.0), (-500.0, 3.0, -1.0), (900.0, 3.0, 1.0), (2500.0, 3.0, -1.0)]
+
+
+@pytest.mark.filterwarnings("ignore::UserWarning")
+def test_the_default_baseline_does_not_delete_negative_lines(tmp_path: Path) -> None:
+    """A negative line of -1588 came out at -5. Some of its area is still
+    lost (the step warns, and the next test has the stage that keeps it)."""
+    spectrum = _spectrum(tmp_path, BOTH_SIGNS)
+    out = baseline.subtract_baseline(spectrum)
+    for hz, width, _ in BOTH_SIGNS:
+        assert _area(out, hz, width) / _area(spectrum, hz, width) > 0.75
+
+
+def test_lines_of_both_signs_warn_under_arpls_and_keep_their_area_under_whittaker(tmp_path: Path) -> None:
+    spectrum = _spectrum(tmp_path, BOTH_SIGNS)
+    with pytest.warns(UserWarning, match="both signs"):
+        out = baseline.subtract_baseline(spectrum)
+    assert unpack_metadata(out.schema.metadata)["x.nmr.processing_history"][-1]["params"]["samples_below"] > 0
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        out = baseline.subtract_baseline(spectrum, "whittaker")
+        for hz, width, _ in BOTH_SIGNS:
+            assert _area(out, hz, width) / _area(spectrum, hz, width) == pytest.approx(1.0, abs=0.02)
+        baseline.subtract_baseline(_spectrum(tmp_path, [(700.0, 3.0, 1.0)], noise=0.02))
+
+
+@pytest.mark.filterwarnings("ignore::UserWarning")
+def test_cycles_sets_lam_from_the_sweep_and_only_where_there_is_one(tmp_path: Path) -> None:
+    spectrum = _spectrum(tmp_path, [(700.0, 3.0, 1.0)], n=2048)
+    out = baseline.subtract_baseline(spectrum, "arpls", cycles=4)
+    lam = unpack_metadata(out.schema.metadata)["x.nmr.processing_history"][-1]["params"]["stage"]["parameters"]["lam"]
+    assert lam == pytest.approx((2048 / 4 / (2 * np.pi)) ** 4)
+    for stage, bad in (("polynomial", {"cycles": 4}), ("arpls", {"cycles": 4, "lam": 1e6}), ("arpls", {"cycles": 0}),
+                       (ArPLS(), {"cycles": 4})):  # fmt: skip
+        with pytest.raises(ValueError):
+            baseline.subtract_baseline(spectrum, stage, **bad)

@@ -33,10 +33,11 @@ import math
 import pyarrow as pa
 import torch
 
-from constellation.core.io.schemas import unpack_metadata
 from constellation.core.signal.windows import apodize as _apodize
 from constellation.core.signal.windows import sine_bell as _sine_bell_window
+from constellation.core.validate import finite, integral
 from constellation.nmr.io.schemas import (
+    acquisition_value,
     fid_shape,
     fid_to_complex,
     log_step,
@@ -54,8 +55,7 @@ def _time_axis_seconds(table: pa.Table) -> torch.Tensor:
     sweep width.
     """
     n_direct = fid_shape(table)[-1]
-    sw_hz = float(unpack_metadata(table.schema.metadata)["x.nmr.sw_hz"])
-    dwell_s = 1.0 / sw_hz
+    dwell_s = 1.0 / acquisition_value(table, "x.nmr.sw_hz")
     return torch.arange(n_direct, dtype=torch.float64) * dwell_s
 
 
@@ -86,6 +86,7 @@ def em(table: pa.Table, lb: float) -> pa.Table:
     pa.Table
         Apodized FID, same schema and metadata (shape unchanged).
     """
+    lb = finite("lb", lb)
     require_domain(table, "time", "apodization.em")
     require_filter_removed(table, "apodization.em")
     t = _time_axis_seconds(table)
@@ -138,8 +139,7 @@ def gaussian(table: pa.Table, lb: float, gb: float) -> pa.Table:
     ValueError
         If ``gb <= 0``.
     """
-    if gb <= 0.0:
-        raise ValueError(f"`gb` must be positive (got {gb}).")
+    lb, gb = finite("lb", lb), finite("`gb`", gb, above=0)
     require_domain(table, "time", "apodization.gaussian")
     require_filter_removed(table, "apodization.gaussian")
     t = _time_axis_seconds(table)
@@ -189,6 +189,7 @@ def sine_bell(
     pa.Table
         Apodized FID, same schema and metadata.
     """
+    off, end, power = finite("off", off), finite("end", end), integral("power", power, lo=0)
     require_domain(table, "time", "apodization.sine_bell")
     require_filter_removed(table, "apodization.sine_bell")
     n_direct = fid_shape(table)[-1]

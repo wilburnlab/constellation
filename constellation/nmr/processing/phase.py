@@ -25,6 +25,7 @@ import math
 import pyarrow as pa
 
 from constellation.core.signal.phase_correction import apply_polynomial_phase
+from constellation.core.validate import finite, integral
 from constellation.nmr.io.schemas import fid_to_complex, log_step, replace_fid_data
 
 
@@ -44,10 +45,8 @@ def phase_correct(
         - ``ph0``: constant phase added to every point. Source: receiver
           phase offset between excitation and acquisition.
         - ``ph1``: linear phase ramp across the spectrum. Source: the
-          time between excitation and the first sample (dead time, and
-          what is left of the digital filter's delay after
-          :func:`digital_filter.remove_digital_filter`), the probe's
-          frequency response.
+          time between excitation and the first sample (dead time), the
+          probe's frequency response.
         - ``pivot``: the spectral index at which only ``ph0`` contributes
           (the linear term is zero there). Defaults to ``N // 2``, the
           centre of an fftshifted spectrum — i.e., the carrier frequency.
@@ -85,6 +84,8 @@ def phase_correct(
     ValueError
         If ``unit`` is not ``'deg'`` or ``'rad'``.
     """
+    ph0, ph1 = finite("ph0", ph0), finite("ph1", ph1)
+    pivot = None if pivot is None else integral("pivot", pivot)
     if unit == "deg":
         ph0_rad = math.radians(ph0)
         ph1_rad = math.radians(ph1)

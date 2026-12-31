@@ -27,6 +27,7 @@ DEFAULT_ACQUS: dict[str, Any] = {
     "GRPDLY": 0.0,
     "DTYPA": 0,
     "BYTORDA": 0,
+    "AQ_mod": 3,
     "NS": 16,
     "RG": 256.0,
     "PULPROG": "zg30",

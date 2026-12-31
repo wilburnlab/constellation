@@ -26,6 +26,7 @@ from __future__ import annotations
 import pyarrow as pa
 import torch
 
+from constellation.core.validate import integral
 from constellation.nmr.io.schemas import fid_shape, fid_to_complex, log_step, replace_fid_data, require_domain
 from constellation.nmr.processing.digital_filter import require_filter_removed
 
@@ -57,6 +58,7 @@ def to_size(table: pa.Table, target_size: int) -> pa.Table:
     ValueError
         If ``target_size`` is smaller than the current direct-dimension size.
     """
+    target_size = integral("target_size", target_size, lo=1)
     require_domain(table, "time", "zerofill")
     require_filter_removed(table, "zerofill")
     fid = fid_to_complex(table)
