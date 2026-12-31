@@ -693,3 +693,75 @@ r127l.L2	2026-12-31	#127	nmr	claude-127-final7	final	review-general		L	F	DOC	R14
 r127l.L3	2026-12-31	#127	nmr	claude-127-final7	final	review-general		L	F	TEST	R13	review	fixed	rule-widened	The real-spectrum area test had only expected failures, so a broken measure passed: polynomial is now its passing case
 r127l.L4	2026-12-31	#127	nmr	claude-127-final7	final	review-general		L	F	DOC	R14	review	fixed	covered	The kept areas depend on where the empty stretches are drawn, which was not said (medians move by up to 7 points)
 r127l.L5	2026-12-31	#127	nmr	claude-127-final7	final	review-general		L	F	DOC	R14	review	fixed	covered	Three statements went past their evidence: stages not tried, a test cited for the ppm axis, 37 others for one of 37
+sigdev.M1	2026-12-31	#146	core	claude-sigdev-r1	1	review-execution,review-boundaries,review-science-numerics		M	N	ENV	R20	mech	fixed	check-widened	PhaseFold, monotone_path, greedy_walk and the alignment failed on CUDA while the rule and test claimed every function; the test now lists them from the package
+sigdev.M2	2026-12-31	#146	core	claude-sigdev-r1	1	review-boundaries,review-execution,review-science-numerics		M	N	UNK	R3	review	fixed	rule-widened	RobustZ and MatchedFilter divided by a noise of 0 or round-off, which differs between CPU and CUDA
+sigdev.M3	2026-12-31	#146	core	claude-sigdev-r1	1	review-execution,review-science-numerics	review-boundaries	M	N	NUM	R22	review	fixed	rule-widened	A row whose normal matrix overflows failed its batch on the CPU and read as converged on CUDA
+sigdev.M4	2026-12-31	#146	core	claude-sigdev-r1	1	review-boundaries	review-science-numerics	M	N	NUM	R22	review	fixed	covered	A covariance was given, even negative, where the normal matrix is singular but for round-off
+sigdev.M5	2026-12-31	#146	core	claude-sigdev-r1	1	review-science-numerics	review-execution	M	N	NUM	R10	review	accepted:author	rule-widened	Ion counts that tie once smoothed bound their peaks differently on CUDA (up to 26 of 2,000 rows); a last-bit change of the CPU input moves more; documented and bounded by a test
+sigdev.L1	2026-12-31	#146	core	claude-sigdev-r1	1	review-boundaries,review-execution,review-science-numerics		L	N	ENV	R20	mech	fixed	check-widened	fit_peaks' empty covariance was float32
+sigdev.L2	2026-12-31	#146	core	claude-sigdev-r1	1	review-execution,review-science-numerics	review-boundaries	L	N	VAL	R1	review	fixed	covered	decimate_trace refused an array beside a CUDA tensor, and its docstring's recipe failed on CUDA
+sigdev.L3	2026-12-31	#146	core	claude-sigdev-r1	1	review-execution,review-boundaries		L	N	DOC	R20	review	fixed	covered	Nothing said that the tensors of one call must be on one device
+sigdev.L4	2026-12-31	#146	core	claude-sigdev-r1	1	review-execution,review-boundaries		L	N	TEST	R13	review	fixed	covered	The solver's branch for no parameters had no test
+sigdev.L5	2026-12-31	#146	core	claude-sigdev-r1	1	review-execution,review-boundaries		L	N	TEST	R13	review	fixed	covered	Moving the caller's kernel was tested only with a GPU
+sigdev.L6	2026-12-31	#146	core	claude-sigdev-r1	1	review-execution		L	N	DOC	R14	review	fixed	covered	R20's example said the smoothers still crash
+sigdev.L7	2026-12-31	#146	core	claude-sigdev-r1	1	review-science-numerics		L	N	NUM	R22	review	fixed	covered	Savitzky-Golay above degree 8 is silently wrong where a window is cut
+sigdevb.M1	2026-12-31	#146	core	claude-sigdev-r2	2	review-boundaries,review-science-numerics		M	F	UNK	R3	review	fixed	rule-widened	Refusing a noise of 0 lost every peak of a row that is mostly zeros
+sigdevb.M2	2026-12-31	#146	core	claude-sigdev-r2	2	review-boundaries,review-science-numerics,review-execution		M	P	UNK	R3	review	fixed	rule-widened	The third user of the noise (LocalMaxima.min_snr, snr) still let 0 pass everything
+sigdevb.M3	2026-12-31	#146	core	claude-sigdev-r2	2	review-science-numerics		M	N	SCI	R11	review	accepted:author	rule-widened	MatchedFilter answers a slope at a row's ends (predates the change); corrected, then put back as main has it after three findings in the correction; documented
+sigdevb.L1	2026-12-31	#146	core	claude-sigdev-r2	2	review-boundaries,review-science-numerics		L	P	NUM	R22	review	fixed	rule-widened	A cost infinite only at the start read as converged; so did residuals that underflow (now a documented limit)
+sigdevb.L2	2026-12-31	#146	core	claude-sigdev-r2	2	review-science-numerics		L	F	NUM	R22	review	fixed	covered	A row whose damping grew out of range was refused where it had converged
+sigdevb.L3	2026-12-31	#146	core	claude-sigdev-r2	2	review-boundaries,review-execution		L	F	TEST	R13	review	fixed	rule-widened	The device test exempted a function as taking no tensor, which it does, and left out peaks'
+sigdevb.L4	2026-12-31	#146	core	claude-sigdev-r2	2	review-boundaries,review-execution		L	P	VAL	R1	review	fixed	covered	An array beside a CUDA tensor, or a numpy mask, was refused in PhaseFold and the alignment
+sigdevb.L5	2026-12-31	#146	core	claude-sigdev-r2	2	review-boundaries,review-execution,review-science-numerics		L	F	DOC	R14	review	fixed	rule-widened	Docstrings: a speed-up that was a warm-up, an accuracy, a status
+sigdevb.L6	2026-12-31	#146	core	claude-sigdev-r2	2	review-execution		L	F	TEST	R13	review	fixed	covered	A warning's threshold and the noise floor's lower margin were untested
+sigdevc.M1	2026-12-31	#146	core	claude-sigdev-final1	final	review-general		M	F	NUM	R22	review	fixed	rule-widened	One parameter without effect refused its whole row
+sigdevc.M2	2026-12-31	#146	core	claude-sigdev-final1	final	review-general		M	F	TEST	R13	review	fixed	rule-widened	The test of a fix for lost peaks was true of an empty result
+sigdevc.M3	2026-12-31	#146	core	claude-sigdev-final1	final	review-general		M	F	SCI	R11	review	fixed	rule-widened	Taking a line out of cut windows lost the peaks of short rows
+sigdevc.L1	2026-12-31	#146	core	claude-sigdev-final1	final	review-general		L	F	ENV	R20	review	fixed	covered	Under a CUDA default device a list and an array went to different devices
+sigdevc.L2	2026-12-31	#146	core	claude-sigdev-final1	final	review-general		L	F	VAL	R2	review	fixed	covered	The noise floor raised on a trace of no samples
+sigdevc.L3	2026-12-31	#146	core	claude-sigdev-final1	final	review-general		L	F	TEST	R13	review	fixed	covered	Three constants could change with every test passing
+sigdevc.L4	2026-12-31	#146	core	claude-sigdev-final1	final	review-general		L	F	TEST	R13	mech	accepted:author	one-off	Two tests fail before by the crash that is the defect
+sigdevd.M1	2026-12-31	#146	core	claude-sigdev-final2	final	review-general		M	F	DOC	R14	review	fixed	rule-widened	A docstring sent users to a baseline stage for slopes, true of 2 of 6 stages
+sigdevd.L1	2026-12-31	#146	core	claude-sigdev-final2	final	review-general		L	F	NUM	R22	review	fixed	rule-widened	An exact start whose residuals underflow was refused
+sigdevd.L2	2026-12-31	#146	core	claude-sigdev-final2	final	review-general		L	P	TEST	R13	review	fixed	covered	Two constants could still change with every test passing
+sigdevd.L3	2026-12-31	#146	core	claude-sigdev-final2	final	review-general		L	F	DOC	R14	review	fixed	covered	The plan stated without condition what now held only without a baseline
+sigdevd.L4	2026-12-31	#146	core	claude-sigdev-final2	final	review-general		L	P	VAL	R2	review	fixed	covered	Two detectors raised on a trace of no samples
+sigdeve.M1	2026-12-31	#146	core	claude-sigdev-final3	final	review-general,codex		M	P	DOC	R14	review	fixed	rule-widened	SNIP's default transform does not take a slope off in rows over 300 samples; it was measured at one length
+sigdeve.L1	2026-12-31	#146	core	claude-sigdev-final3	final	review-general		L	F	UNK	R3	review	fixed	covered	A guard against a NaN measure was written so that NaN passed
+sigdeve.L2	2026-12-31	#146	core	claude-sigdev-final3	final	review-general		L	P	NUM	R22	review	fixed	rule-widened	An exact start with a fixed parameter was still refused
+sigdeve.L3	2026-12-31	#146	core	claude-sigdev-final3	final	review-general		L	F	TEST	R13	review	fixed	covered	A constant was unpinned, and one of three cases did not reach the fix
+sigdeve.L4	2026-12-31	#146	core	claude-sigdev-final3	final	review-general		L	F	DUAL	R4	review	fixed	covered	An empty trace's candidates lacked the detector's extras
+sigdevf.F1	2026-12-31	#146	core	codex-sigdev-final	final	codex	review-general	H	F	SCI	R11	review	fixed	rule-widened	With the line taken out of cut windows, a peak near an end gave a second one at the empty end, which could take its place
+sigdevf.F2	2026-12-31	#146	core	codex-sigdev-final	final	codex	review-general	M	F	SCI	R11	review	fixed	covered	A window of two samples skipped the line and scored round-off
+sigdevf.F3	2026-12-31	#146	core	codex-sigdev-final	final	codex	review-general	M	F	VAL	R1	review	fixed	covered	decimate_trace no longer took numeric strings or nullable Arrow arrays
+sigdevf.F4	2026-12-31	#146	core	codex-sigdev-final	final	codex	review-general	M	N	UNK	R3	review	fixed	covered	ShapeFit dropped whether a fit converged
+sigdevf.F5	2026-12-31	#146	core	codex-sigdev-final	final	codex	review-general	M	N	VAL	R1	review	fixed	covered	PhaseFold.add changed two sums before it refused a weight's dtype
+sigdevf.F6	2026-12-31	#146	core	codex-sigdev-final	final	codex	review-general	M	N	NUM	R22	review	fixed	covered	Savitzky-Golay missed its own samples by 3.8 where a window holds few
+sigdevf.F7	2026-12-31	#146	core	codex-sigdev-final	final	codex	review-general	L	N	NUM	R22	review	fixed	rule-widened	Residuals of 1e-156 stop a fit early (rated Medium by its finder; no data has the scale); a documented limit
+sigdevf.F8	2026-12-31	#146	core	codex-sigdev-final	final	codex	review-general	M	N	GUARD	R2	review	fixed	covered	A row converged at its start skipped the overflow check
+sigdevf.F9	2026-12-31	#146	core	codex-sigdev-final	final	codex	review-general	M	N	STALE	R6	review	fixed	covered	An identity without a version was read as today's
+sigdevf.F10	2026-12-31	#146	core	codex-sigdev-final	final	codex	review-general	M	N	SCI	R11	review	fixed	covered	theil_sen could draw only pairs of a point with itself and answer a slope of 1
+sigdevf.F11	2026-12-31	#146	core	codex-sigdev-final	final	codex	review-general	M	N	GUARD	R2	review	fixed	covered	The alignment checked its settings only when it had many pairs
+sigdevf.F12	2026-12-31	#146	core	codex-sigdev-final	final	codex	review-general	M	N	UNK	R3	review	fixed	covered	monotone_path answered where no path is possible
+sigdevf.F13	2026-12-31	#146	core	codex-sigdev-final	final	codex	review-general	M	N	VAL	R2	review	fixed	covered	Smoothers and consensus raised on empty dimensions
+sigdevf.F14	2026-12-31	#146	core	codex-sigdev-final	final	codex	review-general	M	N	VAL	R1	review	fixed	covered	PhaseFold's last partial bin took points past its end
+sigdevf.F15	2026-12-31	#146	core	codex-sigdev-final	final	codex	review-general	M	N	GUARD	R2	review	fixed	covered	The solver moved a fixed parameter into its bounds
+sigdevf.F17	2026-12-31	#146	core	codex-sigdev-final	final	codex	review-general	L	F	DOC	R14	review	fixed	rule-widened	Claims on curves and constant rows went past what was measured
+sigdevf.F18	2026-12-31	#146	core	codex-sigdev-final	final	codex	review-general	L	N	TEST	R13	mech	fixed	check-widened	The device test took NaN for 0 and did not compare numbers
+sigdevf.F19	2026-12-31	#146	core	codex-sigdev-final	final	codex	review-general	L	F	TEST	R13	review	fixed	covered	A test's oracle took its constant from the code
+sigdevf.F20	2026-12-31	#146	core	codex-sigdev-final	final	codex	review-general	L	F	TEST	R13	review	fixed	covered	An approximate comparison of 1e-150 was true of 0
+sigdevf.F21	2026-12-31	#146	core	codex-sigdev-final	final	codex	review-general	L	N	SCALE	R9	review	followup:#146	covered	The alignment's second pass enumerates moves no two rows allow: 25 s for 24 exact pairs
+sigdevf.F22	2026-12-31	#146	core	codex-sigdev-final	final	codex	review-general	L	N	DOC	R14	review	fixed	covered	The bounds of wrapped and of decimate_trace's count
+sigdevg.M1	2026-12-31	#146	core	claude-sigdev-final4	final	review-general		M	P	UNK	R3	review	fixed	rule-widened	Two valid samples of noise always gave a matched-filter peak, scored 1e12 by the noise floor
+sigdevg.L1	2026-12-31	#146	core	claude-sigdev-final4	final	review-general		L	F	TEST	R13	review	fixed	rule-widened	The near-end test allowed second peaks where the defect put them
+sigdevg.M2	2026-12-31	#146	core	claude-sigdev-final4	final	review-general		M	N	NUM	R22	review	fixed	covered	Savitzky-Golay of a high degree is silently wrong over whole windows too
+sigdevg.M3	2026-12-31	#146	core	claude-sigdev-final4	final	review-general		M	P	NUM	R22	review	fixed	covered	A constant row smoothed by a high degree had peaks
+sigdevg.L2	2026-12-31	#146	core	claude-sigdev-final4	final	review-general		L	P	GUARD	R2	review	fixed	covered	A batch of no samples has none of the refiner's extras, which nothing said
+sigdevg.L3	2026-12-31	#146	core	claude-sigdev-final4	final	review-general		L	P	GUARD	R2	review	fixed	covered	The alignment's options and the band's coverage were checked unevenly
+sigdevg.L4	2026-12-31	#146	core	claude-sigdev-final4	final	review-general		L	P	VAL	R1	review	fixed	covered	collapse skipped its checks on empty input, one of them untested
+sigdevg.L5	2026-12-31	#146	core	claude-sigdev-final4	final	review-general		L	N	VAL	R1	review	fixed	covered	PhaseFold took a period, blocks or weights that make its answer meaningless
+sigdevh.L1	2026-12-31	#146	core	claude-sigdev-final5	final	review-general		L	P	UNK	R3	review	followup:#146	rule-widened	diff_mad, residual_mad and rolling_mad still give a noise of 0 from two values (rolling_mad also in windows of 3 to 7), so round-off scores are possible with them
+sigdevh.L2	2026-12-31	#146	core	claude-sigdev-final5	final	review-general		L	F	SCALE	R9	review	followup:#146	covered	Refitting near-singular Savitzky-Golay windows costs up to 4 times the CPU time and is slower on CUDA than on the CPU
+sigdevh.L3	2026-12-31	#146	core	claude-sigdev-final5	final	review-general		L	P	VAL	R1	review	followup:#146	covered	collapse on empty input still skips the checks of a fractional k and of the weights' shape
+sigdevh.L4	2026-12-31	#146	core	claude-sigdev-final5	final	review-general		L	N	TEST	R13	review	fixed	covered	No test held PhaseFold's refusal of n_blocks below 1
+sigdevh.L5	2026-12-31	#146	core	claude-sigdev-final5	final	review-general		L	F	DOC	R14	review	fixed	covered	Two comments gave the wrong degree and the wrong windows for the smoother's refit
