@@ -309,3 +309,9 @@ def test_a_phase_window_takes_a_mask_of_either_kind() -> None:
     fold.add(_X, _ONES, 1)
     mask = torch.arange(32) == 1
     assert fold.window(0.0, 400.0, blocks=mask.numpy()) == fold.window(0.0, 400.0, blocks=mask)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
+def test_a_list_and_an_array_meet_under_a_cuda_default() -> None:
+    with torch.device("cuda"):
+        assert theil_sen([0.0, 1.0, 2.0], (2 * _X[:3] + 5).numpy()) == pytest.approx((2.0, 5.0))

@@ -319,15 +319,19 @@ class MatchedFilter(Stage):
     At each sample the template is made zero-mean over the samples its
     window actually holds (a row's edge or a missing sample truncates it),
     ``Σ k·w·y − (Σ k·w)(Σ w·y)/Σ w``, and scaled by its energy over them, so
-    a constant gives no response anywhere. Where the window is cut it is made
-    orthogonal to a line over them too, as a whole one is already, so a slope
-    gives none either; a window left with under a hundredth of its template
-    has no response. The noise is at least the row's round-off
-    (``Trace.over_round_off``). A slope still answers where it is not
-    straight: across missing samples (a gap closed up is a step), at the ends
-    of a row a moving average or a Gaussian smoothed (its cut windows bend a
-    line), and, with no noise, in the rounding of values held in float32. A
-    baseline stage takes the first two off.
+    a constant gives no response anywhere. The noise is at least the row's
+    round-off (``Trace.over_round_off``).
+
+    Without a baseline stage, a cut window's template is made orthogonal to a
+    line too, as a whole one is already, so that a slope or a curved
+    background gives no peak at a row's ends. Half a peak there is much like a
+    slope, so this has a price: a peak within a sigma or two of an end scores
+    about a third of what it did, and in a row under twice the template's
+    window (17 samples for a sigma of 2) peaks are lost. A baseline stage
+    takes the slope off instead, and then nothing is lost. A slope still
+    answers across missing samples (a gap closed up is a step), at the ends of
+    a row a moving average or a Gaussian smoothed (its cut windows bend a
+    line), and, with no noise, in the rounding of values held in float32.
 
     Version 3 (2026-12-31): cut windows and the noise's floor. Before it, a
     slope of 10 sigma a sample gave a peak at the row's end scored 100, and a
@@ -369,9 +373,10 @@ class MatchedFilter(Stage):
             n_safe = count.clamp(min=1.0)
             r = corr(v, k) - k_sum * corr(v, torch.ones_like(k)) / n_safe
             energy = corr(w, k * k) - k_sum * k_sum / n_safe
-            # A cut window's template, less its line over the samples held.
+            # With no baseline, a cut window's template less its line over
+            # the samples held.
             u = torch.arange(-h, h + 1, dtype=torch.float64, device=y.device)
-            cut = count < k.numel()
+            cut = (count < k.numel()) & (trace.baseline is None)
             mean_u = corr(w, u) / n_safe
             spread = corr(w, u * u) - n_safe * mean_u**2
             sloped = cut & (spread > 0.5)  # 0.5 for two samples side by side

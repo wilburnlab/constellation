@@ -62,6 +62,8 @@ class Trace:
         round-off through as a peak, and refused it loses the peaks; over
         round-off a real one stands out at 1e10 or so. That says only that
         the row's noise was not seen: a noise stage's ``floor=`` gives it."""
+        if not self.y.shape[-1]:
+            return sigma.to(torch.float64)
         size = torch.nan_to_num(self.y.abs(), nan=0.0, posinf=0.0).amax(-1, keepdim=True)
         if self.baseline is not None:
             base = torch.nan_to_num(self.baseline.abs(), nan=0.0, posinf=0.0).amax(-1, keepdim=True)

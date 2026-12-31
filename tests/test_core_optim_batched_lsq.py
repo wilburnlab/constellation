@@ -203,3 +203,31 @@ def test_a_row_whose_every_step_is_refused_keeps_its_answer() -> None:
         torch.zeros((1, 1), dtype=torch.float64), xtol=0.0)  # fmt: skip
     assert fit.converged.all() and fit.params.tolist() == [[0.0]]
     assert float(fit.covariance) == pytest.approx(0.2)
+
+
+@pytest.mark.parametrize("far", [15, 25, 27, 27.5, 30, 38, 45])
+def test_a_parameter_of_no_effect_does_not_refuse_its_row(far: float) -> None:
+    """A second component so far out that the squares of its derivatives
+    underflow: the first is fitted all the same."""
+    x = torch.arange(40, dtype=torch.float64)
+    bump = lambda p: p[:, :1] * torch.exp(-0.5 * ((x - p[:, 1:2]) / p[:, 2:3]) ** 2)  # noqa: E731
+    y = bump(torch.tensor([[100.0, 20.0, 3.0]]))
+    start = torch.tensor([[80.0, 19.0, 2.5, 50.0, 39 + 2.0 * far, 2.0]], dtype=torch.float64)
+    fit = batched_least_squares(lambda p, rows: bump(p[:, :3]) + bump(p[:, 3:]) - y, start)
+    assert fit.converged.all() and fit.params[0, :3].tolist() == pytest.approx([100, 20, 3], rel=1e-3)
+
+
+def test_residuals_lost_at_the_start_are_no_fit_and_after_it_an_exact_one() -> None:
+    y = torch.tensor([[1e-165, 2e-165, 4e-165], [0.0, 0.0, 0.0]], dtype=torch.float64)
+    start = torch.tensor([[0.0], [1.0]], dtype=torch.float64)
+    fit = batched_least_squares(lambda p, rows: p - y[rows], start, xtol=0.0, ftol=0.0)
+    assert fit.status[0] == NOT_FINITE and fit.converged[1] and abs(float(fit.params[1])) < 1e-150
+
+
+def test_derivatives_that_all_underflow_are_no_fit() -> None:
+    """A parameter in units of 1e170, alone and beside one of ordinary size."""
+    y = torch.tensor([1.0, 2.0, 4.0], dtype=torch.float64)
+    lost = batched_least_squares(lambda p, rows: 1e-170 * p - y, torch.zeros((1, 1), dtype=torch.float64))
+    assert lost.status[0] == NOT_FINITE
+    beside = batched_least_squares(lambda p, rows: 1e-170 * p[:, :1] + p[:, 1:] - y, torch.zeros((1, 2), dtype=torch.float64))
+    assert beside.converged.all() and float(beside.params[0, 1]) == pytest.approx(7 / 3)

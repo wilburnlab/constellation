@@ -555,7 +555,8 @@ def test_a_peak_stands_out_of_a_row_whose_noise_is_not_seen(detect, row) -> None
          "zeros": torch.where((_T - 150).abs() < 15, peak + torch.randn(peak.shape, dtype=torch.float64, generator=g), 0.0)}[row]  # fmt: skip
     noise = make_stage("noise", "diff_mad") if detect.name == "local_maxima" else None  # min_snr needs one
     found = PeakPicker(detect=detect, noise=noise, max_peaks=1)(y)
-    assert found.valid.all() and ((found.apex - 150).abs() <= 3).all() and found.score.isfinite().all()
+    assert found.valid.shape == (50, 1) and found.valid.all()
+    assert ((found.apex - 150).abs() <= 3).all() and found.score.isfinite().all()
 
 
 @pytest.mark.parametrize("widths", [(2.0,), (2.0, 4.0), (8.0,)])
@@ -566,7 +567,9 @@ def test_a_matched_filter_does_not_answer_a_slope(widths, template, dtype) -> No
     gave a peak there, noise or none."""
     picker = PeakPicker(detect=MatchedFilter(widths=widths, template=template, threshold=10.0))
     if dtype == torch.float64:  # in float32 the lines' own rounding is noise
-        assert not picker(_levels(60) * _T + _levels(60).flip(0)).valid.any()
+        lines = _levels(300) * _T + _levels(300).flip(0)
+        assert not picker(lines).valid.any()
+        assert not replace(picker, detect=replace(picker.detect, threshold=3.0))(lines).valid.any()
     noise = torch.randn((200, 300), dtype=torch.float64, generator=torch.Generator().manual_seed(5))
     assert not picker((noise + 10 * _T).to(dtype)).valid.any()
 
@@ -603,7 +606,36 @@ def test_a_matched_filter_finds_a_peak_by_a_rows_end_on_a_slope(at: int) -> None
     noise = torch.randn((50, 300), dtype=torch.float64, generator=torch.Generator().manual_seed(6))
     y = noise + 0.5 * _T + 60 * torch.exp(-0.5 * ((_T - at) / 2) ** 2)
     found = PeakPicker(detect=MatchedFilter(threshold=6.0), max_peaks=1)(y)
-    assert found.valid.all() and ((found.apex - at).abs() <= 2).all()
+    assert found.valid.shape == (50, 1) and found.valid.all() and ((found.apex - at).abs() <= 2).all()
+
+
+_SHORT = [("ricker", 20, 0), ("ricker", 20, 19), ("ricker", 60, 0), ("gaussian", 24, 1), ("gaussian", 60, 59)]
+
+
+@pytest.mark.parametrize("template, n, at", _SHORT)
+def test_above_a_baseline_a_short_row_keeps_its_peaks(template, n, at) -> None:
+    """The line is taken out of a cut window only where no baseline stage took
+    it off: it takes half a peak at a row's end, or a short row's, with it."""
+    noise = torch.randn((200, n), dtype=torch.float64, generator=torch.Generator().manual_seed(8))
+    y = noise + 30 * torch.exp(-0.5 * ((_T[:n] - at) / 2) ** 2)
+    trace = replace(_trace(y.numpy(), np.full(200, n)), baseline=torch.zeros_like(y))
+    found = MatchedFilter(template=template, threshold=5.0)(trace)
+    near = found.valid & ((found.apex - at).abs() <= 2)
+    assert near.any(-1).double().mean() > 0.98
+
+
+@pytest.mark.parametrize("template", ["gaussian", "ricker"])
+def test_a_matched_filter_without_a_baseline_does_not_answer_a_curve(template) -> None:
+    noise = torch.randn((200, 300), dtype=torch.float64, generator=torch.Generator().manual_seed(9))
+    decay = 200 * torch.exp(-_T / 75)
+    picker = PeakPicker(detect=MatchedFilter(template=template, threshold=6.0))
+    assert not picker(torch.cat([noise + decay, noise + decay.flip(0)])).valid.any()
+
+
+def test_a_trace_of_no_samples_has_no_peaks() -> None:
+    empty = replace(_trace(np.zeros((2, 0)), np.zeros(2, dtype=np.int64)), noise=torch.ones(2, dtype=torch.float64))
+    for detect in (LocalMaxima(min_snr=3.0), RobustZ()):  # a PeakPicker answers before any detector
+        assert detect(empty).valid.shape == (2, 0)
 
 
 @pytest.mark.parametrize("baseline", [("snip", {"iterations": 20, "transform": False}), ("polynomial", {})])
