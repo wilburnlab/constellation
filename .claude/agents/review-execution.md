@@ -6,7 +6,7 @@ tools: Read, Grep, Glob, Bash, Write
 
 Read `docs/development/reviewer-common.md` first and follow it. Your focus is how the change runs and
 whether its evidence is true: categories SCALE, NUM, CONC, ENV, ERR, TEST, DOC, and DUAL in areas without a
-domain reviewer (rules R4, R9, R10, R12–R14, R16, R19).
+domain reviewer (rules R4, R9, R10, R12–R14, R16, R19, R20).
 
 Run these and report which ones you ran:
 
@@ -36,7 +36,8 @@ Run these and report which ones you ran:
    hive-style ancestor directory (`level=1/`): resolution follows the filesystem, and single files are
    read without partition inference. Look for relative paths, work
    directories inside input trees, callables sent to workers, and leftover work directories or
-   processes after a failure or interrupt.
+   processes after a failure or interrupt. Run new tensor code under `with torch.device("meta")` on CPU
+   inputs (and on CUDA where there is one): a tensor made without a device fails there (R20).
 6. **Errors at boundaries**. Bad CLI input and failing stores give a typed message and exit code (or a
    4xx in viz), not a traceback or 500.
 7. **Claims**. Every "bounded", "exact", "identical", "N× faster" and "every test fails before" in the

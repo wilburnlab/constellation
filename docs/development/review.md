@@ -282,4 +282,5 @@ The ledger starts with 603 findings:
   (`tests/test_review_fails_before.py`) and its mutation check (`scripts/review/mutate_fails_before.py`).
 
 The first corpus gave R1–R14; the second added R15–R19, and showed defect classes (deletion,
-concurrency, lost evidence, frames, unmapped errors) that the ladder corpus had not shown.
+concurrency, lost evidence, frames, unmapped errors) that the ladder corpus had not shown. R20–R22 came
+from the review of the NMR port (#127).

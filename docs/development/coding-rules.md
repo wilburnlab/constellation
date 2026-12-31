@@ -40,8 +40,8 @@ only, giving −32,536. A fold of `True`, `1.5` or `−1.1` silently became 1, 1
   The same hole survived three rounds when each fix rejected only the value in the last report.
 
 *Check:* partly mechanical. [`core.validate`](../../constellation/core/validate.py) exists, with
-`integral(name, value, *, lo, hi)`, `integral_array` and `probability_array`, and the ladder code uses
-it. Proposed: extend it (`finite`, `nonempty`, bounds from an Arrow storage type) and use it in every
+`integral(name, value, *, lo, hi)`, `finite`, `integral_array` and `probability_array`, and the ladder and
+NMR code use it. Proposed: extend it (`nonempty`, bounds from an Arrow storage type) and use it in every
 module, plus a `hostile_values` pytest fixture (NaN, ±inf, −0.0, None, True, 2.5, −1, 0,
 dtype max + 1, an empty table, a column with some nulls) fed to every field of every public settings
 class and every column of every `from_tables`; each must raise or round-trip exactly.
@@ -347,3 +347,59 @@ became HTTP 500s. An old `.dia` version failed with a raw sqlite error.*
 - A version mismatch says which versions are involved.
 
 *Check:* review.
+
+---
+
+The three rules below came from the review of the NMR port (#127, 2026-12-30), and the PI approved them
+there.
+
+## R20. A tensor is made on its input's device
+
+*Prevents ENV. Evidence: 2 changes. Example: `baseline_anchors`, two baseline stages and
+`find_peak_in_window` crashed on a CUDA trace (#127), and so do all three smoothers and `PeakPicker`,
+merged a month earlier with every test passing.*
+
+- `torch.arange`, `full`, `zeros`, `tensor`, `eye`, `linspace` and the like take `device=` from an input
+  whenever their result meets one. A `_like` constructor does it by itself.
+- A step that must run on the CPU (LAPACK through scipy, numpy) moves its inputs there explicitly, says
+  so in its docstring, and returns its result on the input's device.
+
+*Check:* mechanical for `core.signal`, on any machine:
+[`tests/test_core_signal_devices.py`](../../tests/test_core_signal_devices.py) calls each function with
+CPU inputs while PyTorch's default device is `meta`, so a tensor made without a device cannot meet one.
+The four functions that still fail are strict expected failures there. A new module that computes on tensors adds its functions to such a test. Elsewhere by review.
+
+## R21. A default holds when the sampling changes
+
+*Prevents SCI. Evidence: 5 findings in one change, 3 High. Example: a baseline stiffness of 1e5 per sample
+took a fifth of a 20 Hz NMR line's area, and more once the FID was zero-filled. The fix set the stiffness
+from the sweep and left the same stage's window in samples, so the next round found it again. A noise
+sigma from neighbouring differences, which takes samples to be independent, read 0.1 to 0.3 of the truth
+after line broadening and zero-filling.*
+
+- A default window, stiffness, width or tolerance is given in the axis's unit (Hz, s, m/z, a share of the
+  sweep), or derived from the data. A generic function that can only count samples says so, and its
+  domain wrapper does the conversion, for every parameter that counts samples, or requires it.
+- An estimator states what it assumes of neighbouring samples (independent, evenly spaced) and is not
+  used after a step that breaks it (zero-filling, smoothing, interpolation).
+
+*Check:* review. Proposed: a resampling fixture. The same signal at 1, 2 and 4 times the points, through
+every default, gives the same answer within a stated tolerance
+(`test_the_default_baseline_keeps_a_lines_area` and
+`test_a_fit_through_anchors_keeps_the_same_area_after_a_zero_fill` are the first instances).
+
+## R22. A linear solve says when its answer is unreliable
+
+*Prevents NUM (the solver half of UNK, R3). Evidence: 1 class found by three reviewers in #127. Example: a
+banded Cholesky of a smoother's normal equations was off by hundreds on a straight line, without an
+error, and raised for a whole batch because one row was singular.*
+
+- Solve a least-squares problem as one (QR, `lstsq`, an augmented system), not through its normal
+  equations, whose condition number is the square.
+- What the solve cannot determine (too few observations, a rank deficiency) is counted before the
+  solve and returned as undefined; whether LAPACK happens to notice depends on round-off.
+- One bad row is undefined alone. It does not raise for its batch.
+
+*Check:* review. A solver's tests hold an exact case at the extremes of its conditioning (a straight line
+through the widest gap, the stiffest setting) and a batch with one undefined row. Proposed: a shared
+`(value, status)` wrapper with R3's.

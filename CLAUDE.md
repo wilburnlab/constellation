@@ -122,7 +122,7 @@ ruff check .                    # lint
 
 ## Reviews and coding rules
 
-Code is written to the [coding rules](docs/development/coding-rules.md) (R1–R19, each from defects that
+Code is written to the [coding rules](docs/development/coding-rules.md) (R1–R22, each from defects that
 reviews found). A change is reviewed adversarially by its tier before human review
 ([docs/development/review.md](docs/development/review.md)): fresh Claude reviewer agents
 (`.claude/agents/review-*.md`), every finding reproduced by a script, each fix's test proven to fail

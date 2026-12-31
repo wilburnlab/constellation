@@ -16,14 +16,16 @@ Run these in order of yield, and report which ones you ran:
 2. **Hostile inputs at every new or changed public boundary** (20 min). For every field of a settings
    or spec class, every column a `from_tables` or reader accepts, and every CLI flag, try:
    - NaN, ±inf, −0.0, None, `True`, 2.5, −1, 0, the storage dtype's max + 1;
-   - an empty table, a column with some nulls, duplicated keys, unsorted input.
+   - an empty table, a column with some nulls, duplicated keys, unsorted input;
+   - perfect input: no noise, all values equal (a scale estimate of 0 must not refuse everything).
    Also try numpy scalars (`np.float32`, `np.int64`), 0-d arrays and numeric strings: each behaves as
    the Python scalar would or is refused, before any work starts or any directory is made.
    Each must raise a typed error or round-trip exactly; a silent cast, clamp or default is a finding.
 3. **Entry-point matrix** (15 min). For each guard or refusal the change adds or relies on, list every
    public callable (`__all__`, CLI verbs, reducers, methods) that reaches the guarded computation, and
    check that each refuses the same bad input. Look at early returns on empty input that skip the
-   guard, and fallbacks that drop a budget.
+   guard, and fallbacks that drop a budget. Make what the guard measures unknown (0, NaN, null): it
+   must refuse, not skip. Where the guarded thing is one of a registry, run every member.
 4. **Keys** (15 min). Changing each input to a `core.stages` key, cache key or content id changes the
    key exactly when the output changes. No-op changes (row order, −0.0 versus 0.0, 1 versus 1.0,
    default spelled out or omitted) do not. Digests are length-framed and include content, not paths,
