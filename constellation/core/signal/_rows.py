@@ -12,9 +12,25 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+import numpy as np
 import torch
 
-__all__ = ["Compacted", "compact", "expand", "valid_neighbours"]
+__all__ = ["as_float64", "Compacted", "compact", "expand", "valid_neighbours"]
+
+
+def as_float64(values, *, beside=None) -> torch.Tensor:
+    """``values`` as float64: a tensor on its own device (``as_tensor`` would
+    move it to the default one), anything else on that of the tensor
+    ``beside`` it, if there is one. A read-only array (what Arrow hands out)
+    is copied, since torch will not wrap one."""
+    if isinstance(values, torch.Tensor):
+        return values.to(torch.float64)
+    if isinstance(values, np.ndarray):
+        array = np.asarray(values, dtype=np.float64)
+        out = torch.from_numpy(array if array.flags.writeable else array.copy())
+    else:
+        out = torch.as_tensor(values, dtype=torch.float64)
+    return out.to(beside.device) if isinstance(beside, torch.Tensor) else out
 
 
 @dataclass(frozen=True)

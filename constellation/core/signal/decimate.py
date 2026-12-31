@@ -15,17 +15,9 @@ column of its table (scan numbers, m/z, labels) for the points it keeps:
 
 from __future__ import annotations
 
-import numpy as np
 import torch
 
-
-def _float64(values) -> torch.Tensor:
-    """``values`` as a float64 tensor. A read-only array (what Arrow hands
-    out) is copied, since torch will not wrap one."""
-    if isinstance(values, torch.Tensor):
-        return values.to(torch.float64)
-    array = np.asarray(values, dtype=np.float64)
-    return torch.from_numpy(array if array.flags.writeable else array.copy())
+from constellation.core.signal._rows import as_float64
 
 
 def decimate_trace(
@@ -44,8 +36,7 @@ def decimate_trace(
     the edges. When the range holds no more than ``4 * n_bins`` points they
     are all kept. Returns sorted int64 indices into ``x``, on its device.
     """
-    device = next((t.device for t in (x, y) if isinstance(t, torch.Tensor)), "cpu")
-    x, y = (_float64(t) if isinstance(t, torch.Tensor) else _float64(t).to(device) for t in (x, y))
+    x, y = as_float64(x, beside=y), as_float64(y, beside=x)
     if x.shape != y.shape or x.ndim != 1:
         raise ValueError("x and y must be 1D and of the same length")
     if n_bins < 1:

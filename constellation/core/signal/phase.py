@@ -25,12 +25,14 @@ from dataclasses import dataclass
 
 import torch
 
+from constellation.core.signal._rows import as_float64
+
 __all__ = ["PhaseFold", "WindowPhase", "wrapped"]
 
 
 def wrapped(angle: torch.Tensor | float) -> torch.Tensor:
     """An angle in radians, in ``(-pi, pi]``."""
-    value = torch.as_tensor(angle, dtype=torch.float64)
+    value = as_float64(angle)
     return torch.atan2(torch.sin(value), torch.cos(value))
 
 
@@ -118,7 +120,7 @@ class PhaseFold:
         ``blocks`` (a boolean mask) restricts the window to some of the data.
         """
         a, b = self._span(lo, hi)
-        mask = torch.ones_like(self._re[:, 0], dtype=torch.bool) if blocks is None else blocks.cpu()
+        mask = torch.ones_like(self._re[:, 0], dtype=torch.bool) if blocks is None else torch.as_tensor(blocks, device="cpu")
         re = self._re[:, a:b].sum(1) * mask
         im = self._im[:, a:b].sum(1) * mask
         weight = self._weight[:, a:b].sum(1) * mask

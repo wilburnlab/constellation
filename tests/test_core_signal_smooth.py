@@ -131,8 +131,9 @@ def test_range_table_searches_are_the_brute_force_ones() -> None:
 def test_a_degree_too_high_for_a_cut_window_is_warned_of() -> None:
     """Degree 12 over 1,001 samples was wrong by 0.3 at the ends, silently."""
     y = torch.randn(1200, dtype=torch.float64, generator=torch.Generator().manual_seed(0))
-    with pytest.warns(UserWarning, match="degree of 12"):
-        savitzky_golay(y, 1001, 12)
+    for degree in (9, 12):
+        with pytest.warns(UserWarning, match=f"degree of {degree}"):
+            savitzky_golay(y, 1001, degree)
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         savitzky_golay(y, 1001, 8)

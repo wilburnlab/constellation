@@ -17,6 +17,14 @@ import torch
 __all__ = ["Trace", "Candidates", "Peaks"]
 
 
+#: The least noise a row can have, as a share of its (or its baseline's)
+#: largest value. Under it is round-off: float64 leaves up to 1.2e-15 in a
+#: matched filter's response to a straight line and 1e-13 in a baseline
+#: (2026-12-31), and no instrument measures twelve digits. Values rounded to
+#: float32 before they came here carry 6e-8, which counts as noise.
+ROUND_OFF = 1e-12
+
+
 @dataclass(frozen=True)
 class Trace:
     """Rows of a batch, compacted (module docstring): values ``y`` (after
@@ -46,13 +54,28 @@ class Trace:
         read as 0 until 2026-12-31."""
         return torch.zeros_like(self.y) if self.baseline is None else self.baseline
 
+    def over_round_off(self, sigma: torch.Tensor) -> torch.Tensor:
+        """``sigma`` (``[B, 1]`` or ``[B, N]``), at least the row's round-off
+        (``ROUND_OFF``): the one noise everything here divides by or compares
+        with. A robust noise is 0 where most of a row is one value (a
+        chromatogram of zeros but for its peaks). Taken as it is it lets
+        round-off through as a peak, and refused it loses the peaks; over
+        round-off a real one stands out at 1e10 or so. That says only that
+        the row's noise was not seen: a noise stage's ``floor=`` gives it."""
+        size = torch.nan_to_num(self.y.abs(), nan=0.0, posinf=0.0).amax(-1, keepdim=True)
+        if self.baseline is not None:
+            base = torch.nan_to_num(self.baseline.abs(), nan=0.0, posinf=0.0).amax(-1, keepdim=True)
+            size = torch.maximum(size, base)
+        return torch.maximum(sigma.to(torch.float64), ROUND_OFF * size)
+
     def noise_at(self, index: torch.Tensor) -> torch.Tensor:
-        """The noise sigma at compacted positions ``index [B, M]`` (NaN where none)."""
+        """The noise sigma at compacted positions ``index [B, M]``, over
+        round-off (NaN where none)."""
         if self.noise is None:
             return torch.full(index.shape, float("nan"), dtype=torch.float64, device=index.device)
         if self.noise.dim() == 1:
-            return self.noise.unsqueeze(-1).expand(index.shape).to(torch.float64)
-        return torch.gather(self.noise.to(torch.float64), -1, index.clamp(min=0))
+            return self.over_round_off(self.noise.unsqueeze(-1)).expand(index.shape)
+        return torch.gather(self.over_round_off(self.noise), -1, index.clamp(min=0))
 
 
 @dataclass(frozen=True)

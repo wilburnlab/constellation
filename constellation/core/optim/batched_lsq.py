@@ -61,9 +61,10 @@ RUNNING, F_TOL, X_TOL, G_TOL, MAX_ITER, NOT_FINITE = 0, 1, 2, 3, -1, -2
 class LeastSquaresResult:
     """Per row: the parameters, ``cost = ½ Σ r²``, whether it converged and
     by which test (``status``: 1 cost change, 2 step, 3 gradient, -1 out of
-    iterations, -2 a residual or Jacobian not finite at the start, the
-    parameters then as started and the cost and covariance NaN), its
-    iterations, and the covariance of the parameters,
+    iterations, -2 not finite: a residual or Jacobian at the start, the
+    parameters then as started and the cost NaN, or a cost or normal matrix
+    out of float64's range, the parameters then the last ones accepted; the
+    covariance is NaN), its iterations, and the covariance of the parameters,
     ``(JᵀJ)⁻¹ · 2·cost / (n − p)`` over its free parameters (NaN where
     singular or without degrees of freedom)."""
 
@@ -97,14 +98,15 @@ def _gradient_cosine(j: torch.Tensor, r: torch.Tensor) -> torch.Tensor:
     """``[b]``: the largest ``|J_iᵀ r| / (‖J_i‖ ‖r‖)`` over the columns,
     MINPACK's scale-free gradient test (0 for an exact fit, and a column
     the residuals do not depend on is left out). Infinite where the norms
-    overflow: that says nothing about the gradient."""
+    overflow or underflow: that says nothing about the gradient."""
     g = (j.transpose(-1, -2) @ r.unsqueeze(-1)).squeeze(-1)
     col = torch.linalg.vector_norm(j, dim=-2)
     rn = torch.linalg.vector_norm(r, dim=-1).unsqueeze(-1)
     scale = col * rn
     cos = torch.where(scale > 0, g.abs() / torch.where(scale > 0, scale, torch.ones_like(scale)),
                       torch.zeros_like(g))  # fmt: skip
-    cos = torch.where(torch.isfinite(scale), cos, torch.full_like(cos, float("inf")))
+    lost = (scale == 0) & (j != 0).any(-2) & (r != 0).any(-1, keepdim=True)  # squares that underflow
+    cos = torch.where(torch.isfinite(scale) & ~lost, cos, torch.full_like(cos, float("inf")))
     return cos.amax(-1) if cos.shape[-1] else torch.zeros(r.shape[0], dtype=r.dtype, device=r.device)
 
 
@@ -115,7 +117,7 @@ def _full_rank(a: torch.Tensor, n_obs: torch.Tensor) -> torch.Tensor:
     parameters' units scaled out, exactly collinear columns left a smallest
     eigenvalue of up to 4.5 eps for 200 residuals and 19 for 5,000 (CPU and
     CUDA, 2 to 8 parameters, 2026-12-31). The eigenvalues are found on the
-    CPU, 130 times faster than on CUDA for 50,000 matrices of 3."""
+    CPU, which is no slower for matrices this small."""
     if not a.shape[-1]:
         return torch.ones(a.shape[0], dtype=torch.bool, device=a.device)
     diag = torch.diagonal(a, dim1=-2, dim2=-1)
@@ -158,8 +160,9 @@ def batched_least_squares(
     whose damped normal matrix has no Cholesky factor is solved by ``lstsq``,
     because CUDA's assumes full rank, and the covariances' rank is found.
 
-    A row whose normal matrix or cost overflows (residuals over about 1e154)
-    stops as ``NOT_FINITE``, and the others go on. A covariance is NaN where
+    A row whose normal matrix or cost is out of float64's range (residuals
+    or their derivatives over about 1e154 or under 1e-162) stops as
+    ``NOT_FINITE``, and the others go on. A covariance is NaN where
     the residuals do not determine every free parameter, to round-off."""
     params = params0.detach().to(torch.float64).clone()
     b, p = params.shape
@@ -228,17 +231,21 @@ def batched_least_squares(
         diag = torch.where(diag > 0, diag, torch.ones_like(diag))
         lhs = a + mu[active].view(-1, 1, 1) * torch.diag_embed(diag)
         lhs = lhs + torch.diag_embed((~fr[active]).to(torch.float64))
-        # A row that overflows has no step to take, and stops alone: one inf
-        # would fail lstsq for the batch.
-        fits = torch.isfinite(lhs).flatten(-2).all(-1) & torch.isfinite(g).all(-1)
+        # A row whose normal matrix is out of range has no step to take, and
+        # stops alone. A damping that grew out of range (nu says it was
+        # raised) is a step of 0.
+        held = torch.isfinite(lhs).flatten(-2).all(-1)
+        lost = ((torch.diagonal(a, dim1=-2, dim2=-1) == 0) & (jj != 0).any(-2)).any(-1)
+        fits = torch.isfinite(a).flatten(-2).all(-1) & torch.isfinite(g).all(-1) & (held | (nu[active] > 2)) & ~lost
         if not fits.all():
             status[active[~fits]] = NOT_FINITE
-            active, q, a, g, lhs = active[fits], q[fits], a[fits], g[fits], lhs[fits]
+            active, q, a, g, lhs, held = active[fits], q[fits], a[fits], g[fits], lhs[fits], held[fits]
             if active.numel() == 0:
                 break
         chol, info = torch.linalg.cholesky_ex(lhs)
         step = torch.cholesky_solve(-g.unsqueeze(-1), chol).squeeze(-1)
-        bad = info != 0
+        step = torch.where(held.unsqueeze(-1), step, torch.zeros_like(step))
+        bad = (info != 0) & held  # one inf would fail lstsq for the batch
         if bad.any():
             solved = torch.linalg.lstsq(lhs[bad].cpu(), -g[bad].unsqueeze(-1).cpu()).solution.squeeze(-1)
             step[bad] = solved.to(dev)
@@ -271,7 +278,7 @@ def batched_least_squares(
             shrink = torch.clamp(1.0 - (2.0 * rho[cand] - 1.0) ** 3, min=1.0 / 3.0)
             mu[rows] = mu[rows] * shrink
             nu[rows] = 2.0
-            small_f = (old - cost[rows]) <= ftol * old.clamp(min=1e-300)
+            small_f = torch.isfinite(old) & ((old - cost[rows]) <= ftol * old.clamp(min=1e-300))
             small_x = small_step(taken[cand], params[rows])
             small_g = _gradient_cosine(j2, r2) <= gtol
             st = torch.zeros(rows.numel(), dtype=torch.int64, device=dev)

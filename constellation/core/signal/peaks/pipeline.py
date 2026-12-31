@@ -53,7 +53,7 @@ __all__ = ["PeakPicker"]
 #: (2026-11-11): a boundary trace's holes, the detector's baseline, and a
 #: last sample's x beside padding. (2026-12-31's handling of an undefined
 #: baseline needed no bump: no baseline stage released before then could give one.)
-PICKER_VERSION = 2
+PICKER_VERSION = 3  # 2026-12-31: snr over a noise of at least round-off
 
 
 @dataclass(frozen=True)
@@ -61,7 +61,7 @@ class PeakPicker:
     """A peak picker of interchangeable stages (module docstring). Only
     ``detect`` is required; ``max_peaks`` keeps the best by score. Its key
     does not name the device: where samples tie exactly after smoothing, an
-    extent can depend on it (``core.signal``'s docstring)."""
+    apex or extent can depend on it (``core.signal``'s docstring)."""
 
     detect: Stage
     smooth: Stage | None = None

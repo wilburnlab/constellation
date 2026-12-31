@@ -85,8 +85,8 @@ def savitzky_golay(
 
     It solves normal equations, which lose the high degrees where a window is
     cut (a row's ends, a hole): over 1,001 samples of unit noise a degree of 8
-    is good to 1e-6 there, 10 to 0.003, and 12 is wrong by 0.3. A degree over
-    8 is warned of."""
+    is good to 2e-5 there, 10 to 0.003, and 12 is wrong by more than the
+    noise. A degree over 8 is warned of."""
     if window < 1 or window % 2 == 0:
         raise ValueError(f"window must be odd and positive, not {window}")
     if not 0 <= degree < window:

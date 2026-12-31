@@ -23,6 +23,7 @@ from constellation.core.signal.peaks import (
     ResidualMad,
     RobustZ,
     RollingQuantile,
+    SMOOTHERS,
     SavitzkyGolay,
     Trace,
     Valley,
@@ -516,17 +517,71 @@ def test_no_noise_is_unknown_on_the_device_asked_from() -> None:
 _T = torch.arange(300, dtype=torch.float64)
 
 
-@pytest.mark.parametrize("detect", [MatchedFilter(), MatchedFilter(widths=(2.0, 4.0)), RobustZ()], ids=["mf", "mf2", "rz"])
-@pytest.mark.parametrize("baseline", [None, "snip", "polynomial"])
-def test_a_row_whose_noise_is_round_off_scores_nothing(detect, baseline) -> None:
-    """The noise estimate was 0 or round-off and divided by: straight lines
-    gave peaks scored up to 1e300. (SNIP without its log transform, which
-    leaves a real excess over a line.)"""
-    g = torch.Generator().manual_seed(1)
-    slope, offset = (10 ** (6 * torch.rand((50, 1), dtype=torch.float64, generator=g) - 3) for _ in range(2))
-    rows = torch.cat([slope * _T + offset, offset.expand(50, 300)])
-    stage = None if baseline is None else make_stage("baseline", baseline, **({"iterations": 20, "transform": False} if baseline == "snip" else {}))
-    assert not PeakPicker(detect=detect, baseline=stage)(rows).valid.any()
+_EVERY = [LocalMaxima(min_snr=3.0), MatchedFilter(), MatchedFilter(widths=(2.0, 4.0)), RobustZ()]
+_NAMES = ["lm", "mf", "mf2", "rz"]
+
+
+def test_every_detector_is_held_to_no_noise() -> None:
+    assert {d.name for d in _EVERY} == set(DETECTORS)
+
+
+def _levels(n: int) -> torch.Tensor:
+    return 10 ** (6 * torch.rand((n, 1), dtype=torch.float64, generator=torch.Generator().manual_seed(1)) - 3)
+
+
+@pytest.mark.parametrize("detect", _EVERY, ids=_NAMES)
+@pytest.mark.parametrize("noise", ["diff_mad", "residual_mad", "rolling_mad"])
+@pytest.mark.parametrize("smooth", [None, *sorted(SMOOTHERS)])
+def test_round_off_is_no_peak(detect, noise, smooth) -> None:
+    """Constant rows, smoothed: a noise of 0 or round-off was divided by or
+    compared with, so round-off passed as peaks of any height."""
+    rows = _levels(60).expand(60, 300)
+    # min_snr is of the height above the baseline: with none, above 0.
+    baseline = make_stage("baseline", "rolling_quantile") if detect.name == "local_maxima" else None
+    smooth = None if smooth is None else make_stage("smooth", smooth)
+    picker = PeakPicker(detect=detect, noise=make_stage("noise", noise), smooth=smooth, baseline=baseline)
+    assert not picker(rows).valid.any()
+
+
+@pytest.mark.parametrize("detect", _EVERY, ids=_NAMES)
+@pytest.mark.parametrize("row", ["counts", "zeros", "noiseless", "offset"])
+def test_a_peak_stands_out_of_a_row_whose_noise_is_not_seen(detect, row) -> None:
+    """Most of the row is one value, so its MAD is 0 or next to it. Refusing
+    such a noise lost every one of these peaks."""
+    g = torch.Generator().manual_seed(3)
+    peak = 1000 * torch.exp(-0.5 * ((_T - 150) / 4) ** 2).expand(50, 300)
+    y = {"counts": torch.poisson(peak + 0.05, generator=g), "noiseless": peak, "offset": peak + 100,
+         "zeros": torch.where((_T - 150).abs() < 15, peak + torch.randn(peak.shape, dtype=torch.float64, generator=g), 0.0)}[row]  # fmt: skip
+    noise = make_stage("noise", "diff_mad") if detect.name == "local_maxima" else None  # min_snr needs one
+    found = PeakPicker(detect=detect, noise=noise, max_peaks=1)(y)
+    assert found.valid.all() and ((found.apex - 150).abs() <= 3).all() and found.score.isfinite().all()
+
+
+@pytest.mark.parametrize("widths", [(2.0,), (2.0, 4.0), (8.0,)])
+@pytest.mark.parametrize("template", ["gaussian", "ricker"])
+@pytest.mark.parametrize("dtype", [torch.float64, torch.float32])
+def test_a_matched_filter_does_not_answer_a_slope(widths, template, dtype) -> None:
+    """A template cut by the row's end was not orthogonal to a line: a slope
+    gave a peak there, noise or none."""
+    picker = PeakPicker(detect=MatchedFilter(widths=widths, template=template, threshold=10.0))
+    if dtype == torch.float64:  # in float32 the lines' own rounding is noise
+        assert not picker(_levels(60) * _T + _levels(60).flip(0)).valid.any()
+    noise = torch.randn((200, 300), dtype=torch.float64, generator=torch.Generator().manual_seed(5))
+    assert not picker((noise + 10 * _T).to(dtype)).valid.any()
+
+
+@pytest.mark.parametrize("at", [2, 5, 150, 297])
+def test_a_matched_filter_finds_a_peak_by_a_rows_end_on_a_slope(at: int) -> None:
+    noise = torch.randn((50, 300), dtype=torch.float64, generator=torch.Generator().manual_seed(6))
+    y = noise + 0.5 * _T + 60 * torch.exp(-0.5 * ((_T - at) / 2) ** 2)
+    found = PeakPicker(detect=MatchedFilter(threshold=6.0), max_peaks=1)(y)
+    assert found.valid.all() and ((found.apex - at).abs() <= 2).all()
+
+
+@pytest.mark.parametrize("baseline", [("snip", {"iterations": 20, "transform": False}), ("polynomial", {})])
+def test_robust_z_above_a_fitted_baseline_does_not_answer_a_line(baseline) -> None:
+    lines = _levels(60) * _T + _levels(60).flip(0)
+    assert not PeakPicker(detect=RobustZ(), baseline=make_stage("baseline", baseline[0], **baseline[1]))(lines).valid.any()
 
 
 @pytest.mark.parametrize("detect", [MatchedFilter(threshold=6.0), RobustZ(k=6.0)], ids=lambda d: d.name)
@@ -539,15 +594,11 @@ def test_a_weak_noise_is_still_noise(detect, scale: float) -> None:
     assert found.valid.all() and abs(int(found.apex) - 150) <= 1 and 1e6 < float(found.score) < 1e12
 
 
-def test_robust_z_takes_a_noise_stage_where_most_of_a_row_is_one_value() -> None:
-    """A MAD of 0 is no noise; one estimated elsewhere is."""
-    y = torch.where(_T < 200, 0.0, torch.randn(300, dtype=torch.float64, generator=torch.Generator().manual_seed(3)))
-    y = y + 50 * torch.exp(-0.5 * ((_T - 250) / 3) ** 2) * (_T > 200)
-    assert not PeakPicker(detect=RobustZ())(y[None]).valid.any()
-    trace = Trace(y=y[None], x=_T[None], valid=torch.ones((1, 300), dtype=torch.bool), count=torch.tensor([300]),
-                  baseline=torch.zeros((1, 300), dtype=torch.float64), noise=torch.ones(1, dtype=torch.float64), raw=y[None])  # fmt: skip
-    found = RobustZ(k=6.0)(trace)
-    assert found.apex[found.valid].tolist() == [250]
+def test_a_noise_stages_floor_is_the_noise_where_none_is_seen() -> None:
+    y = torch.where((_T - 150).abs() < 15, 50 * torch.exp(-0.5 * ((_T - 150) / 4) ** 2), 0.0)[None]
+    for detect in (LocalMaxima(min_snr=3.0), RobustZ()):
+        found = PeakPicker(detect=detect, noise=make_stage("noise", "diff_mad", floor=2.0), max_peaks=1)(y)
+        assert found.apex.tolist() == [[150]] and found.snr.item() == pytest.approx(25.0, rel=0.01)
 
 
 def test_a_noise_within_the_baselines_round_off_is_none() -> None:

@@ -61,6 +61,7 @@ from typing import Literal, Mapping
 import torch
 
 from constellation.core.optim import LBFGSOptimizer
+from constellation.core.signal._rows import as_float64
 from constellation.core.signal.modal_path import greedy_walk, monotone_path
 from constellation.core.stats.density import (
     Deposit,
@@ -209,7 +210,7 @@ class MonotoneAlignment:
         return self.curve.domain
 
     def _at(self, evaluate: Callable[[torch.Tensor], torch.Tensor], points: torch.Tensor) -> torch.Tensor:
-        points = _f64(points)
+        points = as_float64(points)
         with torch.device("cpu"):
             return evaluate(points.cpu()).to(points.device)
 
@@ -226,7 +227,7 @@ class MonotoneAlignment:
 
     def residuals(self, x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
         """``y − f(x)``."""
-        return _f64(y) - self.forward(x)
+        return as_float64(y, beside=x) - self.forward(as_float64(x, beside=y))
 
     def within_band(self, x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
         r = self.residuals(x, y)
@@ -247,7 +248,7 @@ def quantile_band(residuals: torch.Tensor, coverage: float = 0.95) -> tuple[floa
     ``floor((n−1)·t)`` to the value at ``ceil((n−1)·(1−t))``. No finite
     residuals give an unbounded band.
     """
-    r = _f64(residuals).reshape(-1)
+    r = as_float64(residuals).reshape(-1)
     r = torch.sort(r[torch.isfinite(r)]).values
     n = r.numel()
     if n == 0:
@@ -270,7 +271,7 @@ def theil_sen(
     median is taken over that many pairs drawn at random (``seed``), so
     memory stays bounded.
     """
-    x, y = _f64(x).reshape(-1), _f64(y).reshape(-1)
+    x, y = as_float64(x, beside=y).reshape(-1), as_float64(y, beside=x).reshape(-1)
     n = x.numel()
     if n == 0:
         raise ValueError("theil_sen needs at least one point")
@@ -736,8 +737,8 @@ def fit_monotone_alignment(
     CPU wherever the pairs are, and gives the same map; the alignment
     answers points on any device.
     """
-    x, y = _f64(x).cpu(), _f64(y).cpu()
-    weights = None if weights is None else _f64(weights).cpu()
+    x, y = as_float64(x).cpu(), as_float64(y).cpu()
+    weights = None if weights is None else as_float64(weights).cpu()
     with torch.device("cpu"):
         return _fit_alignment(x, y, weights, method, curve, refine, extrapolation, coverage, options, refine_options)
 
@@ -797,7 +798,7 @@ def _fit_alignment(x, y, weights, method, curve, refine, extrapolation, coverage
             frame = _frame(x, y, w, gopts.bandwidth_scale)
             _, vc = frame.uv(x, y)
             with torch.no_grad():
-                _, vf = frame.uv(x, _f64(base.forward(x)))
+                _, vf = frame.uv(x, as_float64(base.forward(x)))
             r = vc - vf
             near = r.abs() < 3.0 * frame.sigma
             sigma_across = _wmad(r[near], w[near]) if int(near.sum()) >= 3 else frame.sigma
@@ -806,18 +807,12 @@ def _fit_alignment(x, y, weights, method, curve, refine, extrapolation, coverage
         diagnostics = {**diagnostics, "refine": refine}
 
     with torch.no_grad():
-        residual = y - _f64(base.forward(x))
+        residual = y - as_float64(base.forward(x))
         band = quantile_band(residual, coverage)
         if support is None:
             support = (residual >= band[0]) & (residual <= band[1])
         tailed = TailedCurve.build(base, policy, x_support=x[support], w_support=w[support])
     return MonotoneAlignment(tailed, method, band, int(x.numel()), diagnostics)
-
-
-def _f64(v) -> torch.Tensor:
-    """``v`` as float64, a tensor on its own device (``as_tensor`` would move
-    it to the default one)."""
-    return v.to(torch.float64) if isinstance(v, torch.Tensor) else torch.as_tensor(v, dtype=torch.float64)
 
 
 def _bins_for(curve: MonotoneCurve, x, y, w) -> int:

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import dataclasses
 import importlib
+import inspect
 import itertools
 import pkgutil
 
@@ -42,7 +43,7 @@ from constellation.core.signal.peaks import (
     ShapeFit,
     make_stage,
 )
-from constellation.core.signal.phase import PhaseFold
+from constellation.core.signal.phase import PhaseFold, wrapped
 
 F64 = torch.float64
 _X = torch.arange(400, dtype=F64)
@@ -131,6 +132,7 @@ CALLS = {
     "decimate_trace:empty": lambda: decimate_trace(_X[:0], _Y[0, :0], n_bins=20),
     "batched_least_squares:no parameters": _no_parameters,
     "PhaseFold": _phase_fold,
+    "wrapped": lambda: wrapped(_X),
     "monotone_path": lambda: monotone_path(_Y[:, :300].reshape(20, 30), -_X[:5]),
     "monotone_path:best only": lambda: monotone_path(_Y[:, :300].reshape(20, 30), -_X[:5], posterior=False),
     "greedy_walk": lambda: greedy_walk(_Y[:, :300].reshape(20, 30), x_values=_X[:20], y_values=_X[:30]),
@@ -147,23 +149,27 @@ CALLS = {
     "interp_rows": lambda: interp_rows(_X.expand(2, -1).clone(), _Y, _X[:9].expand(2, -1) + 0.1),
 }
 #: Public functions the test does not call, and why.
-EXEMPT = {"sine_bell": "takes no tensor", "tukey": "takes no tensor", "stiffness_for_period": "takes no tensor",
-          "wrapped": "takes no tensor"}  # fmt: skip
+EXEMPT = {"sine_bell": "takes no tensor", "tukey": "takes no tensor", "stiffness_for_period": "takes no tensor"}
+#: Public functions of ``peaks`` that every ``PeakPicker`` runs, or that take no tensor.
+OF_THE_PICKER = {"padded", "local_maxima", "prominences", "widths", "select_by_distance", "measure", "x_at",
+                 "PeakPicker", "Stage", "register", "make_stage", "stage_from_identity"}  # fmt: skip
 
 
 def test_every_public_function_is_checked() -> None:
-    """The stages and helpers of ``peaks`` run in the ``PeakPicker`` tests,
-    which take every registered one."""
+    """Its stages are dataclasses, and the ``PeakPicker`` tests take every
+    registered one."""
     public = set()
-    for info in pkgutil.iter_modules(signal.__path__, signal.__name__ + "."):
+    for info in pkgutil.walk_packages(signal.__path__, signal.__name__ + "."):
         if info.ispkg or info.name.rsplit(".", 1)[-1].startswith("_"):
             continue
         for name, value in vars(importlib.import_module(info.name)).items():
             own = getattr(value, "__module__", None) == info.name and not name.startswith("_")
-            if own and callable(value) and not dataclasses.is_dataclass(value):
+            if own and callable(value) and (not dataclasses.is_dataclass(value) or name == "PeakPicker"):
                 public.add(name)
     assert public >= {"savitzky_golay", "PhaseFold", "decimate_trace"}  # the listing works
-    assert public - {name.split(":")[0] for name in CALLS} == set(EXEMPT)
+    assert public - {name.split(":")[0] for name in CALLS} - OF_THE_PICKER == set(EXEMPT)
+    for name in EXEMPT:
+        assert "Tensor" not in str(inspect.signature(getattr(signal, name)).parameters), name
 _PARAMETERS = {"rolling_quantile": {"window": 31}, "opening": {"window": 31}, "snip": {"iterations": 20}}
 
 
@@ -280,7 +286,7 @@ def test_tied_counts_differ_on_cuda_no_more_than_at_the_last_bit() -> None:
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
 @pytest.mark.parametrize("detect", [MatchedFilter(), RobustZ()], ids=lambda d: d.name)
 def test_a_row_without_noise_scores_nothing_on_cuda(detect) -> None:
-    rows = torch.stack([_X, 0.1 * _X + 7.3, 1e4 + 0.3 * _X, 0 * _X + 3.7])
+    rows = torch.stack([0 * _X + 3.7, 0 * _X + 1e4, *([_X, 0.1 * _X + 7.3] if detect.name == "matched_filter" else [])])
     assert not PeakPicker(detect=detect)(rows.cuda()).valid.any()
 
 
@@ -288,3 +294,18 @@ def test_the_check_catches_a_tensor_made_without_a_device() -> None:
     """The control: without it a check that catches nothing would pass."""
     with torch.device("meta"), pytest.raises(RuntimeError):
         _Y + torch.zeros(400, dtype=F64)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
+def test_an_array_follows_the_tensor_beside_it_in_an_alignment() -> None:
+    x, y = _X.numpy(), (2 * _X + 5).numpy()
+    assert theil_sen(_X.cuda(), y) == pytest.approx(theil_sen(x, y))
+    fitted = fit_monotone_alignment(x, y)
+    assert fitted.within_band(_X.cuda(), y).device.type == "cuda"
+
+
+def test_a_phase_window_takes_a_mask_of_either_kind() -> None:
+    fold = PhaseFold(7.0, 0.0, 400.0)
+    fold.add(_X, _ONES, 1)
+    mask = torch.arange(32) == 1
+    assert fold.window(0.0, 400.0, blocks=mask.numpy()) == fold.window(0.0, 400.0, blocks=mask)

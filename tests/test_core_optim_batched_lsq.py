@@ -179,3 +179,26 @@ def test_a_covariance_the_data_do_not_determine_is_nan(last, n: int) -> None:
 def test_a_fit_without_parameters_is_its_own_cost() -> None:
     fit = batched_least_squares(lambda p, rows: torch.ones((len(rows), 4), dtype=torch.float64), torch.zeros((3, 0)))
     assert fit.params.shape == (3, 0) and torch.equal(fit.cost, torch.full((3,), 2.0, dtype=torch.float64))
+
+
+@pytest.mark.parametrize("far", [1e153, 1e154, 1e155])
+def test_a_first_cost_out_of_range_is_not_a_converged_one(far: float) -> None:
+    """``inf <= ftol * inf``: one step was taken for the whole fit."""
+    fit = _constant_fit(lambda p: p - far)
+    assert not fit.converged[1] or float(fit.params[1]) == pytest.approx(far, rel=1e-9)
+    assert fit.converged[1] or far >= 1e154
+
+
+def test_residuals_that_underflow_are_no_fit() -> None:
+    fit = _line_fit([1.0, 1e-165, 1e-140])
+    assert fit.status[1] == NOT_FINITE and fit.converged[[0, 2]].all()
+    torch.testing.assert_close(fit.params[2], fit.params[0])
+
+
+def test_a_row_whose_every_step_is_refused_keeps_its_answer() -> None:
+    """With no tolerance the damping grows out of range at the minimum."""
+    x = torch.tensor([1.0, 2.0, 4.0], dtype=torch.float64)
+    fit = batched_least_squares(lambda p, rows: p - x, torch.zeros((1, 1), dtype=torch.float64),
+                                xtol=0.0, ftol=0.0, gtol=0.0, max_iter=400)  # fmt: skip
+    assert fit.status[0] != NOT_FINITE and fit.covariance.isfinite().all()
+    assert float(fit.params[0]) == pytest.approx(7 / 3)
