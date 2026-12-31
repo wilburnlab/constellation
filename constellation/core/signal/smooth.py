@@ -42,7 +42,7 @@ def normalized_convolution(
     centred): a weighted average that ignores invalid samples. NaN where a
     sample is invalid or its window holds no weight."""
     v, w, shape = _rows(y, valid)
-    k = kernel.to(torch.float64).reshape(1, 1, -1)
+    k = kernel.to(dtype=torch.float64, device=y.device).reshape(1, 1, -1)
     h = k.shape[-1] // 2
     num = F.conv1d(v * w, k, padding=h)
     den = F.conv1d(w, k, padding=h)
@@ -55,7 +55,7 @@ def moving_average(y: torch.Tensor, window: int, *, valid: torch.Tensor | None =
     """The mean of the valid samples within ``window`` (odd) samples."""
     if window < 1 or window % 2 == 0:
         raise ValueError(f"window must be odd and positive, not {window}")
-    return normalized_convolution(y, torch.ones(window, dtype=torch.float64), valid=valid)
+    return normalized_convolution(y, torch.ones(window, dtype=torch.float64, device=y.device), valid=valid)
 
 
 def gaussian(y: torch.Tensor, sigma: float, *, valid: torch.Tensor | None = None, truncate: float = 4.0) -> torch.Tensor:
@@ -64,7 +64,7 @@ def gaussian(y: torch.Tensor, sigma: float, *, valid: torch.Tensor | None = None
     if sigma <= 0:
         raise ValueError(f"sigma must be positive, not {sigma}")
     h = max(int(math.ceil(truncate * sigma)), 1)
-    u = torch.arange(-h, h + 1, dtype=torch.float64)
+    u = torch.arange(-h, h + 1, dtype=torch.float64, device=y.device)
     return normalized_convolution(y, torch.exp(-0.5 * (u / sigma) ** 2), valid=valid)
 
 
@@ -90,7 +90,7 @@ def savitzky_golay(
     v, w, shape = _rows(y, valid)
     h = window // 2
     p = degree + 1
-    u = torch.arange(-h, h + 1, dtype=torch.float64)
+    u = torch.arange(-h, h + 1, dtype=torch.float64, device=y.device)
     # Moments of the weights, Σ w u^m (m < 2p - 1), and of the weighted
     # values, Σ w y u^j (j < p), for every window at once.
     powers_w = torch.stack([u**m for m in range(2 * p - 1)]).unsqueeze(1)
@@ -103,7 +103,7 @@ def savitzky_golay(
     b = rhs.permute(0, 2, 1).reshape(-1, p, 1)
     count = moments[:, 0, :].reshape(-1)
     enough = count >= p
-    eye = torch.eye(p, dtype=torch.float64)
+    eye = torch.eye(p, dtype=torch.float64, device=y.device)
     solution, info = torch.linalg.solve_ex(torch.where(enough[:, None, None], a, eye.expand_as(a)), b)
     solved = enough & (info == 0)
     coef = solution[:, derivative, 0] * math.factorial(derivative)

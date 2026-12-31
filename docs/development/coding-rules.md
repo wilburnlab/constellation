@@ -383,7 +383,8 @@ merged a month earlier with every test passing.*
 *Check:* mechanical for `core.signal`, on any machine:
 [`tests/test_core_signal_devices.py`](../../tests/test_core_signal_devices.py) calls each function with
 CPU inputs while PyTorch's default device is `meta`, so a tensor made without a device cannot meet one.
-The four functions that still fail are strict expected failures there. A new module that computes on tensors adds its functions to such a test. Elsewhere by review.
+Every registered peak-picker stage runs there too, and on a machine with a GPU the CUDA results are compared
+with the CPU ones. A new module that computes on tensors adds its functions to such a test. Elsewhere by review.
 
 ## R21. A default holds when the sampling changes
 

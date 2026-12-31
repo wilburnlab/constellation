@@ -42,7 +42,7 @@ def decimate_trace(
     ``x_range``, the columns span that range and the points outside it are
     dropped, except the nearest one on each side, so a line still runs to
     the edges. When the range holds no more than ``4 * n_bins`` points they
-    are all kept. Returns sorted int64 indices into ``x``.
+    are all kept. Returns sorted int64 indices into ``x``, on its device.
     """
     x, y = _float64(x), _float64(y)
     if x.shape != y.shape or x.ndim != 1:
@@ -52,17 +52,19 @@ def decimate_trace(
     if x.numel() > 1 and bool((torch.diff(x) < 0).any()):
         raise ValueError("x must be sorted ascending")
     if x.numel() == 0:
-        return torch.empty(0, dtype=torch.int64)
+        return torch.empty(0, dtype=torch.int64, device=x.device)
 
     lo, hi = (float(x[0]), float(x[-1])) if x_range is None else map(float, x_range)
     if not hi > lo:
         hi = lo + 1.0
-    bounds = torch.tensor([lo, hi], dtype=torch.float64)
+    bounds = torch.tensor([lo, hi], dtype=torch.float64, device=x.device)
     start = int(torch.searchsorted(x, bounds[:1], side="left"))
     stop = int(torch.searchsorted(x, bounds[1:], side="right"))
-    edges = torch.tensor([i for i in (start - 1, stop) if 0 <= i < x.numel()], dtype=torch.int64)
+    edges = torch.tensor(
+        [i for i in (start - 1, stop) if 0 <= i < x.numel()], dtype=torch.int64, device=x.device
+    )
 
-    inside = torch.arange(start, stop, dtype=torch.int64)
+    inside = torch.arange(start, stop, dtype=torch.int64, device=x.device)
     if inside.numel() <= 4 * n_bins:
         return torch.unique(torch.cat([inside, edges]))
 

@@ -54,16 +54,18 @@ def fit_peaks(
     b, n = y.shape
     m = left.shape[-1]
     p = len(shape.parameters)
-    nan = torch.full((b, m), float("nan"), dtype=torch.float64)
+    dev = y.device
+    nan = torch.full((b, m), float("nan"), dtype=torch.float64, device=dev)
     if m == 0 or not peak_valid.any():
-        return PeakFit(form, torch.full((b, m, p), float("nan"), dtype=torch.float64), nan, nan, nan,
-                       torch.zeros((b, m), dtype=torch.bool), torch.full((b, m, p, p), float("nan")))  # fmt: skip
+        return PeakFit(form, torch.full((b, m, p), float("nan"), dtype=torch.float64, device=dev), nan, nan, nan,
+                       torch.zeros((b, m), dtype=torch.bool, device=dev),
+                       torch.full((b, m, p, p), float("nan"), device=dev))  # fmt: skip
     lo, hi = left.clamp(min=0), right.clamp(min=0)
     span = int((hi - lo).clamp(min=0).max()) + 1
-    offsets = torch.arange(span)
+    offsets = torch.arange(span, device=dev)
     at = (lo.unsqueeze(-1) + offsets).clamp(max=n - 1)  # [B, M, L]
     inside = (lo.unsqueeze(-1) + offsets) <= hi.unsqueeze(-1)
-    rows = torch.arange(b).view(b, 1, 1).expand_as(at)
+    rows = torch.arange(b, device=dev).view(b, 1, 1).expand_as(at)
     xw = x.to(torch.float64)[rows, at]
     yw = y.to(torch.float64)[rows, at]
     ok = inside & valid[rows, at] & torch.isfinite(yw) & peak_valid.unsqueeze(-1)

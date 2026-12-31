@@ -122,11 +122,11 @@ class PeakPicker:
     ) -> Peaks:
         lead, n = tuple(y.shape[:-1]), y.shape[-1]
         if n == 0 or y.numel() == 0:
-            return _no_peaks(lead)
+            return _no_peaks(lead, y.device)
         y2 = y.reshape(-1, n).to(torch.float64)
         ok = torch.isfinite(y2) if valid is None else (valid.reshape(-1, n).bool() & torch.isfinite(y2))
         if x is None:
-            x2 = torch.arange(n, dtype=torch.float64).expand_as(y2)
+            x2 = torch.arange(n, dtype=torch.float64, device=y.device).expand_as(y2)
         else:
             x2 = torch.broadcast_to(x.to(torch.float64), y.shape).reshape(-1, n)
         c = compact(ok)
@@ -174,7 +174,7 @@ class PeakPicker:
         def shaped(t):
             return t.reshape(*lead, m, *t.shape[2:])
 
-        nan = torch.full(apex.shape, float("nan"), dtype=torch.float64)
+        nan = torch.full(apex.shape, float("nan"), dtype=torch.float64, device=apex.device)
         return Peaks(
             valid=shaped(cand.valid),
             apex=back(apex),
@@ -200,7 +200,7 @@ class PeakPicker:
         )
 
 
-def _no_peaks(lead: tuple[int, ...]) -> Peaks:
+def _no_peaks(lead: tuple[int, ...], device: torch.device) -> Peaks:
     """``Peaks [..., 0]``: what a batch with no samples (or no rows) has."""
     from dataclasses import fields
 
@@ -208,13 +208,13 @@ def _no_peaks(lead: tuple[int, ...]) -> Peaks:
     out = {}
     for f in fields(Peaks):
         if f.name == "valid":
-            out[f.name] = torch.zeros(shape, dtype=torch.bool)
+            out[f.name] = torch.zeros(shape, dtype=torch.bool, device=device)
         elif f.name in ("apex", "boundary_apex", "left", "right", "left_base", "right_base"):
-            out[f.name] = torch.zeros(shape, dtype=torch.int64)
+            out[f.name] = torch.zeros(shape, dtype=torch.int64, device=device)
         elif f.name in ("extras", "components", "form"):
             continue
         else:
-            out[f.name] = torch.zeros(shape, dtype=torch.float64)
+            out[f.name] = torch.zeros(shape, dtype=torch.float64, device=device)
     return Peaks(**out)
 
 

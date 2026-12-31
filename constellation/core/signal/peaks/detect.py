@@ -96,8 +96,8 @@ def local_maxima(y: torch.Tensor, count: torch.Tensor) -> tuple[torch.Tensor, to
     # last moving step <= i-1); the step out of it to the right is k = i.
     left_k = torch.cat([torch.full((b, 1), -1, device=y.device, dtype=torch.long), last_k], dim=-1)  # [B, N]
     right_k = torch.cat([first_k, torch.full((b, 1), big, device=y.device, dtype=torch.long)], dim=-1)
-    rises = torch.gather(torch.cat([sign, torch.zeros((b, 1), dtype=sign.dtype)], -1), -1, left_k.clamp(min=0)) > 0
-    falls = torch.gather(torch.cat([sign, torch.zeros((b, 1), dtype=sign.dtype)], -1), -1, right_k.clamp(max=n - 2)) < 0
+    rises = torch.gather(torch.cat([sign, torch.zeros((b, 1), dtype=sign.dtype, device=y.device)], -1), -1, left_k.clamp(min=0)) > 0
+    falls = torch.gather(torch.cat([sign, torch.zeros((b, 1), dtype=sign.dtype, device=y.device)], -1), -1, right_k.clamp(max=n - 2)) < 0
     ok = (left_k >= 0) & (right_k < n - 1) & rises & falls & inside
     ok &= right_k < count.unsqueeze(-1) - 1
     start = left_k + 1
@@ -287,9 +287,9 @@ class LocalMaxima(Stage):
                                   "right_ip": right_ip})  # fmt: skip
 
 
-def _template(kind: str, sigma: float, truncate: float = 4.0) -> torch.Tensor:
+def _template(kind: str, sigma: float, truncate: float = 4.0, *, device: torch.device | None = None) -> torch.Tensor:
     h = max(int(math.ceil(truncate * sigma)), 1)
-    u = torch.arange(-h, h + 1, dtype=torch.float64) / sigma
+    u = torch.arange(-h, h + 1, dtype=torch.float64, device=device) / sigma
     # Zero mean whole and unit norm; MatchedFilter makes it zero-mean again
     # over the samples each window holds.
     if kind == "gaussian":
@@ -342,10 +342,10 @@ class MatchedFilter(Stage):
         # out first makes a constant row exactly zero, with no rounding.
         v = v - torch.nanmedian(v, dim=-1, keepdim=True).values
         v = torch.where(valid, v, torch.zeros_like(v)).reshape(b, 1, n)
-        best = torch.full((b, n), float("-inf"), dtype=torch.float64)
-        sigma_at = torch.zeros((b, n), dtype=torch.float64)
+        best = torch.full((b, n), float("-inf"), dtype=torch.float64, device=y.device)
+        sigma_at = torch.zeros((b, n), dtype=torch.float64, device=y.device)
         for sigma in self.widths:
-            k = _template(self.template, float(sigma))
+            k = _template(self.template, float(sigma), device=y.device)
             h = k.numel() // 2
 
             def corr(signal, kernel):
@@ -429,20 +429,20 @@ class RobustZ(Stage):
         run = torch.cumsum(start.to(torch.int64), dim=-1) * above  # 1.. per row, 0 outside
         n_runs = int(run.max()) if run.numel() else 0
         if n_runs == 0:
-            e = torch.empty((b, 0), dtype=torch.int64)
+            e = torch.empty((b, 0), dtype=torch.int64, device=y.device)
             return Candidates(apex=e, score=e.to(torch.float64), valid=e.to(torch.bool), left=e, right=e,
                               baseline=own_base, noise=own_noise)  # fmt: skip
-        key = (torch.arange(b).unsqueeze(-1) * (n_runs + 1) + run).reshape(-1)
+        key = (torch.arange(b, device=y.device).unsqueeze(-1) * (n_runs + 1) + run).reshape(-1)
         size = b * (n_runs + 1)
         zf = torch.where(above, z, torch.full_like(z, float("-inf"))).reshape(-1)
-        idx = torch.arange(n).expand(b, n).reshape(-1)
-        top = torch.full((size,), float("-inf"), dtype=torch.float64).scatter_reduce(0, key, zf, "amax")
+        idx = torch.arange(n, device=y.device).expand(b, n).reshape(-1)
+        top = torch.full((size,), float("-inf"), dtype=torch.float64, device=y.device).scatter_reduce(0, key, zf, "amax")
         at_top = (zf == top[key]) & above.reshape(-1)
-        apex = torch.full((size,), n, dtype=torch.int64).scatter_reduce(
+        apex = torch.full((size,), n, dtype=torch.int64, device=y.device).scatter_reduce(
             0, key, torch.where(at_top, idx, torch.full_like(idx, n)), "amin")  # fmt: skip
-        first = torch.full((size,), n, dtype=torch.int64).scatter_reduce(
+        first = torch.full((size,), n, dtype=torch.int64, device=y.device).scatter_reduce(
             0, key, torch.where(above.reshape(-1), idx, torch.full_like(idx, n)), "amin")  # fmt: skip
-        last = torch.full((size,), -1, dtype=torch.int64).scatter_reduce(
+        last = torch.full((size,), -1, dtype=torch.int64, device=y.device).scatter_reduce(
             0, key, torch.where(above.reshape(-1), idx, torch.full_like(idx, -1)), "amax")  # fmt: skip
         shape = (b, n_runs + 1)
         top, apex, first, last = (t.reshape(shape)[:, 1:] for t in (top, apex, first, last))

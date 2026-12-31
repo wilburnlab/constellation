@@ -50,7 +50,7 @@ def collapse(
         ok = ok & torch.isfinite(scale).unsqueeze(-1)
     count = ok.sum(dim=-2)
     none = count == 0
-    nan = torch.full(count.shape, float("nan"), dtype=torch.float64)
+    nan = torch.full(count.shape, float("nan"), dtype=torch.float64, device=y.device)
     if method in ("sum", "mean"):
         w = torch.ones_like(v) if weights is None else weights.to(torch.float64).unsqueeze(-1).expand_as(v)
         w = torch.where(ok, w, torch.zeros_like(w))

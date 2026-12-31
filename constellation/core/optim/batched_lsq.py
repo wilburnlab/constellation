@@ -81,7 +81,7 @@ def _jacobian(residual: Residual, params: torch.Tensor, rows: torch.Tensor) -> t
     from torch.func import jvp, vmap
 
     p = params.shape[-1]
-    tangents = torch.eye(p, dtype=params.dtype).unsqueeze(1).expand(p, *params.shape)
+    tangents = torch.eye(p, dtype=params.dtype, device=params.device).unsqueeze(1).expand(p, *params.shape)
 
     def one(t):
         return jvp(lambda q: residual(q, rows), (params,), (t,))
@@ -100,7 +100,7 @@ def _gradient_cosine(j: torch.Tensor, r: torch.Tensor) -> torch.Tensor:
     scale = col * rn
     cos = torch.where(scale > 0, g.abs() / torch.where(scale > 0, scale, torch.ones_like(scale)),
                       torch.zeros_like(g))  # fmt: skip
-    return cos.amax(-1) if cos.shape[-1] else torch.zeros(r.shape[0], dtype=r.dtype)
+    return cos.amax(-1) if cos.shape[-1] else torch.zeros(r.shape[0], dtype=r.dtype, device=r.device)
 
 
 def batched_least_squares(
@@ -128,9 +128,14 @@ def batched_least_squares(
     ``JᵀJ + μ·diag(JᵀJ)``, dimensionless (Nielsen's update after). A row
     stops when every free parameter's step is within ``xtol·(|p| + xtol)``,
     when the cost falls by no more than ``ftol`` of itself, or when the
-    gradient's cosine with the residuals is within ``gtol``."""
+    gradient's cosine with the residuals is within ``gtol``.
+
+    Everything runs on ``params0``'s device but one step: a row whose
+    damped normal matrix has no Cholesky factor is solved by ``lstsq`` on
+    the CPU, because CUDA's assumes full rank."""
     params = params0.detach().to(torch.float64).clone()
     b, p = params.shape
+    dev = params.device
     lo = None if lower is None else torch.broadcast_to(lower.to(torch.float64), params.shape)
     hi = None if upper is None else torch.broadcast_to(upper.to(torch.float64), params.shape)
     fr = torch.ones_like(params, dtype=torch.bool) if free is None else free.bool().expand_as(params)
@@ -167,15 +172,16 @@ def batched_least_squares(
         """Every parameter's step within ``xtol`` of it (fixed ones take none)."""
         return (taken.abs() <= xtol * (q.abs() + xtol)).all(-1)
 
-    params = clamp(params, torch.arange(b))
-    r, j, finite = evaluate(params, torch.arange(b), True)
-    cost = torch.where(finite, 0.5 * (r * r).sum(-1), torch.full((b,), float("nan"), dtype=torch.float64))
-    mu = torch.full((b,), float(damping), dtype=torch.float64)
-    nu = torch.full((b,), 2.0, dtype=torch.float64)
-    status = torch.where(finite, torch.full((b,), RUNNING), torch.full((b,), NOT_FINITE))
-    n_iter = torch.zeros(b, dtype=torch.int64)
+    every = torch.arange(b, device=dev)
+    params = clamp(params, every)
+    r, j, finite = evaluate(params, every, True)
+    cost = torch.where(finite, 0.5 * (r * r).sum(-1), torch.full((b,), float("nan"), dtype=torch.float64, device=dev))
+    mu = torch.full((b,), float(damping), dtype=torch.float64, device=dev)
+    nu = torch.full((b,), 2.0, dtype=torch.float64, device=dev)
+    status = torch.where(finite, torch.full((b,), RUNNING, device=dev), torch.full((b,), NOT_FINITE, device=dev))
+    n_iter = torch.zeros(b, dtype=torch.int64, device=dev)
     status = torch.where(finite & (_gradient_cosine(j, r) <= gtol), torch.full_like(status, G_TOL), status)
-    eye = torch.eye(p, dtype=torch.float64)
+    eye = torch.eye(p, dtype=torch.float64, device=dev)
     jac_cache = j
     r_cache = r
     for _ in range(max_iter):
@@ -198,7 +204,8 @@ def batched_least_squares(
         step = torch.cholesky_solve(-g.unsqueeze(-1), chol).squeeze(-1)
         bad = info != 0
         if bad.any():
-            step[bad] = torch.linalg.lstsq(lhs[bad], -g[bad].unsqueeze(-1)).solution.squeeze(-1)
+            solved = torch.linalg.lstsq(lhs[bad].cpu(), -g[bad].unsqueeze(-1).cpu()).solution.squeeze(-1)
+            step[bad] = solved.to(dev)
         # A step that overflowed (μ beyond float range after many refusals)
         # is no step: the row then stops where it stands.
         step = torch.where(fr[active] & torch.isfinite(step), step, torch.zeros_like(step))
@@ -232,7 +239,7 @@ def batched_least_squares(
             small_f = (old - cost[rows]) <= ftol * old.clamp(min=1e-300)
             small_x = small_step(taken[cand], params[rows])
             small_g = _gradient_cosine(j2, r2) <= gtol
-            st = torch.zeros(rows.numel(), dtype=torch.int64)
+            st = torch.zeros(rows.numel(), dtype=torch.int64, device=dev)
             st = torch.where(small_g, torch.full_like(st, G_TOL), st)
             st = torch.where(small_x, torch.full_like(st, X_TOL), st)
             st = torch.where(small_f, torch.full_like(st, F_TOL), st)
