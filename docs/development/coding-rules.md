@@ -371,9 +371,10 @@ there.
 
 ## R20. A tensor is made on its input's device
 
-*Prevents ENV. Evidence: 2 changes. Example: `baseline_anchors`, two baseline stages and
-`find_peak_in_window` crashed on a CUDA trace (#127), and so do all three smoothers and `PeakPicker`,
-merged a month earlier with every test passing.*
+*Prevents ENV. Evidence: 3 changes. Example: `baseline_anchors`, two baseline stages and
+`find_peak_in_window` crashed on a CUDA trace (#127), as did all three smoothers and `PeakPicker`,
+merged a month earlier with every test passing. The change that fixed those said it checked every
+`core.signal` function while three it did not list still crashed.*
 
 - `torch.arange`, `full`, `zeros`, `tensor`, `eye`, `linspace` and the like take `device=` from an input
   whenever their result meets one. A `_like` constructor does it by itself.
@@ -383,8 +384,9 @@ merged a month earlier with every test passing.*
 *Check:* mechanical for `core.signal`, on any machine:
 [`tests/test_core_signal_devices.py`](../../tests/test_core_signal_devices.py) calls each function with
 CPU inputs while PyTorch's default device is `meta`, so a tensor made without a device cannot meet one.
-Every registered peak-picker stage runs there too, and on a machine with a GPU the CUDA results are compared
-with the CPU ones. A new module that computes on tensors adds its functions to such a test. Elsewhere by review.
+It lists the public functions from the package, so one that is not called fails unless it is exempt by
+name, and takes every registered peak-picker stage. On a machine with a GPU, which CI is not, the CUDA
+results are compared with the CPU ones too. A new module that computes on tensors adds its functions to such a test. Elsewhere by review.
 
 ## R21. A default holds when the sampling changes
 

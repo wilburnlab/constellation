@@ -287,6 +287,25 @@ class LocalMaxima(Stage):
                                   "right_ip": right_ip})  # fmt: skip
 
 
+#: A noise under this share of its row's largest value is round-off, not
+#: noise: float64 arithmetic leaves up to 1.2e-15 of it in the matched
+#: filter's response to a straight line (2026-12-31), and no instrument
+#: measures twelve digits. A trace rounded to float32 before it came here
+#: carries 6e-8 of it, which is noise to these functions.
+_NO_NOISE = 1e-12
+
+
+def _real_noise(sigma: torch.Tensor, trace: Trace) -> torch.Tensor:
+    """Whether ``sigma`` (``[B, 1]`` or ``[B, N]``) is a noise to divide by:
+    over the round-off of the values and the baseline it was estimated from.
+    Where it is not, the noise is unknown and nothing can be scored by it."""
+    size = torch.nan_to_num(trace.y.abs(), nan=0.0, posinf=0.0).amax(-1, keepdim=True)
+    if trace.baseline is not None:
+        base = torch.nan_to_num(trace.baseline.abs(), nan=0.0, posinf=0.0).amax(-1, keepdim=True)
+        size = torch.maximum(size, base)
+    return sigma > _NO_NOISE * size
+
+
 def _template(kind: str, sigma: float, truncate: float = 4.0, *, device: torch.device | None = None) -> torch.Tensor:
     h = max(int(math.ceil(truncate * sigma)), 1)
     u = torch.arange(-h, h + 1, dtype=torch.float64, device=device) / sigma
@@ -318,7 +337,8 @@ class MatchedFilter(Stage):
     window actually holds (a row's edge or a missing sample truncates it),
     ``Σ k·w·y − (Σ k·w)(Σ w·y)/Σ w``, and scaled by its energy over them, so
     a constant gives no response anywhere. A row with no noise (a response
-    MAD of 0) scores nothing. Until 2026-11-11 the template was zero-mean
+    MAD of 0, or of round-off, as a straight line has) scores nothing;
+    version 3 (2026-12-31) added the round-off. Until 2026-11-11 the template was zero-mean
     only whole, so a truncated one answered a constant, and a MAD of 0 was
     divided by 1e-300: an all-ones row gave two peaks scored 1e300."""
 
@@ -329,7 +349,7 @@ class MatchedFilter(Stage):
     bounds: ClassVar = {"widths": {"above": 0}, "template": {"choices": ("gaussian", "ricker")}, "distance": {"above": 0}}
     kind: ClassVar[str] = "detect"
     name: ClassVar[str] = "matched_filter"
-    version: ClassVar[int] = 2
+    version: ClassVar[int] = 3
 
     def __call__(self, trace: Trace) -> Candidates:
         base = trace.baseline_or_zero()
@@ -362,7 +382,7 @@ class MatchedFilter(Stage):
                             torch.full_like(r, float("nan")))  # fmt: skip
             med = torch.nanmedian(r, dim=-1, keepdim=True).values
             mad = torch.nanmedian((r - med).abs(), dim=-1, keepdim=True).values * MAD_TO_SIGMA
-            noisy = mad > 0
+            noisy = _real_noise(mad, trace)
             z = (r - med) / torch.where(noisy, mad, torch.ones_like(mad))
             z = torch.where(usable & noisy, z, torch.full_like(z, float("-inf")))
             better = z > best
@@ -397,7 +417,13 @@ class RobustZ(Stage):
     A baseline or noise it estimated itself is handed back on the
     candidates, so that the picker measures the peaks above the baseline
     they were detected on (until 2026-11-11 the measures took a baseline of
-    0, and an offset of 100 took a peak's width from 7 to 147)."""
+    0, and an offset of 100 took a peak's width from 7 to 147).
+
+    A sample whose noise is 0, or round-off, scores nothing: a row that is
+    mostly one value (a chromatogram of zeros but for its peaks) has a MAD of
+    0, and needs a noise stage that sees the rest. Version 2 (2026-12-31);
+    before it, the 0 was taken as 1e-300, and whatever such a row held was a
+    peak scored up to 1e300."""
 
     k: float = 3.0
     k_low: float = 1.0
@@ -406,6 +432,7 @@ class RobustZ(Stage):
     bounds: ClassVar = {"min_length": {"lo": 1}, "window": {"lo": 1}}
     kind: ClassVar[str] = "detect"
     name: ClassVar[str] = "robust_z"
+    version: ClassVar[int] = 2
 
     def __call__(self, trace: Trace) -> Candidates:
         y, valid = trace.y, trace.valid
@@ -422,7 +449,9 @@ class RobustZ(Stage):
             med = torch.nanmedian(resid, dim=-1, keepdim=True).values
             sigma = torch.nanmedian((resid - med).abs(), dim=-1, keepdim=True).values * MAD_TO_SIGMA
             own_noise = sigma.squeeze(-1)
-        z = torch.where(valid, resid / sigma.clamp(min=1e-300), torch.full_like(resid, float("-inf")))
+        noisy = _real_noise(sigma, trace)
+        z = resid / torch.where(noisy, sigma, torch.ones_like(sigma))
+        z = torch.where(valid & noisy, z, torch.full_like(resid, float("-inf")))
         above = valid & (z > self.k_low)
         prev = F.pad(above, (1, 0), value=False)[:, :-1]
         start = above & ~prev

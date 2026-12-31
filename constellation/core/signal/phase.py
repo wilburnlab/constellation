@@ -51,7 +51,9 @@ class WindowPhase:
 
 
 class PhaseFold:
-    """The coefficient at one period, by bin of the axis and block of the data."""
+    """The coefficient at one period, by bin of the axis and block of the data.
+
+    The sums are kept on the CPU, wherever the points added are."""
 
     def __init__(
         self,
@@ -70,9 +72,9 @@ class PhaseFold:
         self.n_bins = int(math.ceil((hi - lo) / bin_width))
         self.n_blocks = int(n_blocks)
         shape = (self.n_blocks, self.n_bins)
-        self._re = torch.zeros(shape, dtype=torch.float64)
-        self._im = torch.zeros(shape, dtype=torch.float64)
-        self._weight = torch.zeros(shape, dtype=torch.float64)
+        self._re = torch.zeros(shape, dtype=torch.float64, device="cpu")
+        self._im = torch.zeros(shape, dtype=torch.float64, device="cpu")
+        self._weight = torch.zeros(shape, dtype=torch.float64, device="cpu")
 
     def add(self, x: torch.Tensor, weights: torch.Tensor, block: int = 0) -> None:
         """Add points at ``x`` with ``weights`` to ``block``."""
@@ -81,9 +83,9 @@ class PhaseFold:
         bins, x, weights = bins[keep], x[keep], weights[keep]
         angle = 2.0 * math.pi * x / self.period
         block %= self.n_blocks
-        self._re[block].index_add_(0, bins, weights * torch.cos(angle))
-        self._im[block].index_add_(0, bins, weights * torch.sin(angle))
-        self._weight[block].index_add_(0, bins, weights)
+        re, im = weights * torch.cos(angle), weights * torch.sin(angle)
+        for total, part in ((self._re, re), (self._im, im), (self._weight, weights)):
+            total[block].index_add_(0, bins.cpu(), part.cpu())
 
     def _span(self, lo: float, hi: float) -> tuple[int, int]:
         a = max(int(math.floor((lo - self.lo) / self.bin_width)), 0)
@@ -116,14 +118,14 @@ class PhaseFold:
         ``blocks`` (a boolean mask) restricts the window to some of the data.
         """
         a, b = self._span(lo, hi)
-        mask = torch.ones(self.n_blocks, dtype=torch.bool) if blocks is None else blocks
+        mask = torch.ones_like(self._re[:, 0], dtype=torch.bool) if blocks is None else blocks.cpu()
         re = self._re[:, a:b].sum(1) * mask
         im = self._im[:, a:b].sum(1) * mask
         weight = self._weight[:, a:b].sum(1) * mask
         total = torch.complex(re.sum(), im.sum())
-        turn = torch.tensor(1.0 + 0.0j, dtype=torch.complex128)
+        turn = torch.tensor(1.0 + 0.0j, dtype=torch.complex128, device="cpu")
         if reference is not None and reference != 0:
-            turn = torch.conj(torch.tensor(reference, dtype=torch.complex128))
+            turn = torch.conj(torch.tensor(reference, dtype=torch.complex128, device="cpu"))
             turn = turn / torch.abs(turn)
         phase = torch.angle(total * turn)
         filled = weight > 0

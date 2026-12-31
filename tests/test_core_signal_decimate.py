@@ -62,3 +62,12 @@ def test_empty_and_invalid_input() -> None:
         decimate_trace(np.arange(3.0), np.arange(2.0), n_bins=10)
     with pytest.raises(ValueError, match="n_bins"):
         decimate_trace(np.arange(3.0), np.arange(3.0), n_bins=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
+def test_an_array_follows_the_tensor_beside_it() -> None:
+    x, y = np.arange(500.0), np.sin(np.arange(500.0))
+    want = decimate_trace(x, y, n_bins=20)
+    for a, b in ((torch.tensor(x).cuda(), y), (x, torch.tensor(y).cuda())):
+        got = decimate_trace(a, b, n_bins=20)
+        assert got.device.type == "cuda" and torch.equal(got.cpu(), want)

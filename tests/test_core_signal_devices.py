@@ -3,21 +3,29 @@
 PyTorch's default device is ``meta``, so a tensor made without a device is on
 ``meta`` and cannot meet them. Most operations then raise; ``conv1d`` returns
 garbage instead, so the values are compared too. A CUDA trace fails at the
-same places."""
+same places. The public functions are listed from the package, so one left out
+of ``CALLS`` fails unless ``EXEMPT`` says why."""
 
 from __future__ import annotations
 
 import dataclasses
+import importlib
 import itertools
+import pkgutil
 
 import pytest
 import torch
 
+from constellation.core import signal
 from constellation.core.optim.batched_lsq import LeastSquaresResult, batched_least_squares
 from constellation.core.signal import baseline, noise, phase_correction, smooth, windows
+from constellation.core.signal.alignment import fit_monotone_alignment, quantile_band, theil_sen
 from constellation.core.signal.calibration import find_peak_in_window
 from constellation.core.signal.consensus import collapse
 from constellation.core.signal.decimate import decimate_trace
+from constellation.core.signal.interpolate import bracket, interp_rows
+from constellation.core.signal.matching import bounds_within_tolerance, nearest_within_tolerance, tolerance_window
+from constellation.core.signal.modal_path import greedy_walk, monotone_path
 from constellation.core.signal.peak_fit import PeakFit, fit_peaks
 from constellation.core.signal.peaks import (
     BASELINES,
@@ -27,12 +35,14 @@ from constellation.core.signal.peaks import (
     REFINERS,
     SMOOTHERS,
     LocalMaxima,
+    MatchedFilter,
     PeakPicker,
     Peaks,
     RobustZ,
     ShapeFit,
     make_stage,
 )
+from constellation.core.signal.phase import PhaseFold
 
 F64 = torch.float64
 _X = torch.arange(400, dtype=F64)
@@ -49,6 +59,28 @@ def _collinear_fit() -> LeastSquaresResult:
     return batched_least_squares(lambda p, rows: p.sum(-1, keepdim=True) - _ONES, start, damping=1e-20)
 
 
+def _no_parameters() -> LeastSquaresResult:
+    return batched_least_squares(lambda p, rows: _Y[rows], torch.zeros((2, 0), dtype=F64, device=_Y.device))
+
+
+def _phase_fold() -> torch.Tensor:
+    fold = PhaseFold(7.0, 0.0, 400.0)
+    fold.add(_X, _ONES, 0)
+    fold.add(_X, 2 * _ONES, 1)
+    out = fold.window(10.0, 300.0, reference=1j, blocks=_ONES[:32] > 0)
+    return _X.new_tensor([out.phase, out.se, out.coherence, out.weight, *fold.occupied()])
+
+
+def _alignment(**options) -> torch.Tensor:
+    """A fitted map's every answer, at points on the inputs' device."""
+    x, noise = _X.cpu(), _Y[1].cpu()
+    y = (2 * x + 5 + 10 * torch.sin(x / 60) + noise * (noise < 1)).to(_X.device)  # the same bits on both
+    a = fit_monotone_alignment(_X, y, _ONES, **options)
+    points = 1.2 * _X - 40
+    return torch.stack([f(points).to(F64) for f in (a.forward, a.inverse, a.derivative, a.is_extrapolated, a.is_clamped)]
+                       + [a.residuals(_X, y), a.within_band(_X, y).to(F64)])  # fmt: skip
+
+
 def _fit_peaks(found: bool) -> PeakFit:
     left, right = torch.full((2, 1), 185, device=_Y.device), torch.full((2, 1), 215, device=_Y.device)
     x = torch.arange(400, dtype=F64, device=_Y.device).expand_as(_Y)
@@ -60,12 +92,13 @@ def _tensors(result: object) -> dict[str, torch.Tensor]:
     if isinstance(result, torch.Tensor):
         return {"": result}
     if isinstance(result, tuple):
-        return {str(i): v for i, v in enumerate(result)}
+        return {k: v for i, t in enumerate(result) for k, v in {f"{i}{n}": v for n, v in _tensors(t).items()}.items()}
     out = {f.name: getattr(result, f.name) for f in dataclasses.fields(result)} if dataclasses.is_dataclass(result) else {}
     out |= {f"extras.{k}": v for k, v in out.get("extras", {}).items()}
     return {k: v for k, v in out.items() if isinstance(v, torch.Tensor)}
 
 
+#: ``function`` or ``function:case``.
 CALLS = {
     "rolling_quantile": lambda: baseline.rolling_quantile(_Y, 31),
     "opening": lambda: baseline.opening(_Y, 31),
@@ -80,7 +113,7 @@ CALLS = {
     "residual_mad": lambda: noise.residual_mad(_Y, 0 * _Y),
     "rolling_mad": lambda: noise.rolling_mad(_Y, 31),
     "apodize": lambda: windows.apodize(_Y, _ONES),
-    "phase": lambda: phase_correction.apply_polynomial_phase(torch.complex(_Y, _Y), [0.1, 0.2]),
+    "apply_polynomial_phase": lambda: phase_correction.apply_polynomial_phase(torch.complex(_Y, _Y), [0.1, 0.2]),
     "find_peak_in_window": lambda: find_peak_in_window(_Y[0], _X, 200.0, 20.0),
     "moving_average": lambda: smooth.moving_average(_Y, 5),
     "gaussian": lambda: smooth.gaussian(_Y, 3.0),
@@ -88,15 +121,49 @@ CALLS = {
     "normalized_convolution": lambda: smooth.normalized_convolution(_Y, _KERNEL),
     "batched_least_squares": _collinear_fit,
     "fit_peaks": lambda: _fit_peaks(True),
-    "fit_peaks_none": lambda: _fit_peaks(False),
+    "fit_peaks:none": lambda: _fit_peaks(False),
     "PeakPicker": lambda: PeakPicker(detect=LocalMaxima())(_Y),
     # Some samples have no valid trace, so each method's NaN or 0 is reached.
-    **{f"collapse_{m}": lambda m=m: collapse(_Y, valid=_Y > 0, method=m, k=2, scale=2 * _ONES[:2], weights=_ONES[:2])
+    **{f"collapse:{m}": lambda m=m: collapse(_Y, valid=_Y > 0, method=m, k=2, scale=2 * _ONES[:2], weights=_ONES[:2])
        for m in ("sum", "mean", "median", "quantile", "kth_largest")},
     "decimate_trace": lambda: decimate_trace(_X, _Y[0], n_bins=20, x_range=(50.0, 350.0)),
-    "decimate_trace_keeps_all": lambda: decimate_trace(_X, _Y[0], n_bins=200, x_range=(50.0, 350.0)),
-    "decimate_trace_empty": lambda: decimate_trace(_X[:0], _Y[0, :0], n_bins=20),
+    "decimate_trace:keeps all": lambda: decimate_trace(_X, _Y[0], n_bins=200, x_range=(50.0, 350.0)),
+    "decimate_trace:empty": lambda: decimate_trace(_X[:0], _Y[0, :0], n_bins=20),
+    "batched_least_squares:no parameters": _no_parameters,
+    "PhaseFold": _phase_fold,
+    "monotone_path": lambda: monotone_path(_Y[:, :300].reshape(20, 30), -_X[:5]),
+    "monotone_path:best only": lambda: monotone_path(_Y[:, :300].reshape(20, 30), -_X[:5], posterior=False),
+    "greedy_walk": lambda: greedy_walk(_Y[:, :300].reshape(20, 30), x_values=_X[:20], y_values=_X[:30]),
+    "fit_monotone_alignment": _alignment,
+    "fit_monotone_alignment:density": lambda: _alignment(refine="density"),
+    "fit_monotone_alignment:greedy": lambda: _alignment(method="greedy"),
+    "theil_sen": lambda: _X.new_tensor(theil_sen(_X, _Y[0])),
+    "theil_sen:drawn": lambda: _X.new_tensor(theil_sen(_X, _Y[0], max_pairs=1000)),
+    "quantile_band": lambda: _X.new_tensor(quantile_band(_Y[0])),
+    "tolerance_window": lambda: tolerance_window(_X, 20.0),
+    "nearest_within_tolerance": lambda: nearest_within_tolerance(_X, _X[:50] + 0.01, 0.1, "Da"),
+    "bounds_within_tolerance": lambda: bounds_within_tolerance(_X, _X[:50] + 0.01, 0.1, "Da"),
+    "bracket": lambda: bracket(_X.expand(2, -1).clone(), _X[:9].expand(2, -1) + 0.1),
+    "interp_rows": lambda: interp_rows(_X.expand(2, -1).clone(), _Y, _X[:9].expand(2, -1) + 0.1),
 }
+#: Public functions the test does not call, and why.
+EXEMPT = {"sine_bell": "takes no tensor", "tukey": "takes no tensor", "stiffness_for_period": "takes no tensor",
+          "wrapped": "takes no tensor"}  # fmt: skip
+
+
+def test_every_public_function_is_checked() -> None:
+    """The stages and helpers of ``peaks`` run in the ``PeakPicker`` tests,
+    which take every registered one."""
+    public = set()
+    for info in pkgutil.iter_modules(signal.__path__, signal.__name__ + "."):
+        if info.ispkg or info.name.rsplit(".", 1)[-1].startswith("_"):
+            continue
+        for name, value in vars(importlib.import_module(info.name)).items():
+            own = getattr(value, "__module__", None) == info.name and not name.startswith("_")
+            if own and callable(value) and not dataclasses.is_dataclass(value):
+                public.add(name)
+    assert public >= {"savitzky_golay", "PhaseFold", "decimate_trace"}  # the listing works
+    assert public - {name.split(":")[0] for name in CALLS} == set(EXEMPT)
 _PARAMETERS = {"rolling_quantile": {"window": 31}, "opening": {"window": 31}, "snip": {"iterations": 20}}
 
 
@@ -158,6 +225,15 @@ def test_an_emg_fit_makes_its_tensors_on_its_inputs_device() -> None:
     assert _check_picker(PeakPicker(detect=RobustZ(), refine=ShapeFit(form="emg", max_iter=5), max_peaks=1)).components.isfinite().any()
 
 
+def test_a_kernel_is_moved_to_the_trace(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Without a GPU: a ``meta`` trace, whose ``conv1d`` takes any kernel, so
+    the devices are compared where they meet."""
+    conv1d, met = smooth.F.conv1d, []
+    monkeypatch.setattr(smooth.F, "conv1d", lambda a, k, **o: (met.append((a.device, k.device)), conv1d(a, k, **o))[1])
+    smooth.normalized_convolution(_Y.to("meta"), _KERNEL)
+    assert met and all(a == b for a, b in met)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
 @pytest.mark.parametrize("name", CALLS)
 def test_a_function_gives_the_same_on_cuda(name: str, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -180,6 +256,32 @@ def test_a_picker_gives_the_same_on_cuda(detect: str, refine: str) -> None:
         for name, value in want.items():
             assert got[name].device.type == "cuda", name
             torch.testing.assert_close(got[name].cpu(), value, rtol=1e-6, atol=1e-7, equal_nan=True, msg=name)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
+def test_tied_counts_differ_on_cuda_no_more_than_at_the_last_bit() -> None:
+    """Equal counts tie once smoothed, and round-off bounds the peak. The
+    extents may then depend on the device, but on few rows, and on fewer than
+    a last-bit change of the input moves on the CPU."""
+    g = torch.Generator().manual_seed(5)
+    y = torch.poisson((300 * _ONES).expand(1000, -1)[:, :300] * torch.exp(-0.5 * ((_X[:300] - 150) / 5) ** 2) + 5, generator=g)
+    picker = PeakPicker(detect=LocalMaxima(), smooth=make_stage("smooth", "savitzky_golay"), max_peaks=1)
+    want, got = picker(y), picker(y.cuda())
+    last_bit = picker(y * (1 + 2.3e-16 * torch.sign(torch.randn(y.shape, dtype=F64, generator=g))))
+    assert torch.equal(got.apex.cpu(), want.apex)
+
+    def moved(other: Peaks) -> int:
+        return int(((want.left != other.left.cpu()) | (want.right != other.right.cpu())).sum())
+
+    assert 0 < moved(last_bit) < 100
+    assert moved(got) <= moved(last_bit)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
+@pytest.mark.parametrize("detect", [MatchedFilter(), RobustZ()], ids=lambda d: d.name)
+def test_a_row_without_noise_scores_nothing_on_cuda(detect) -> None:
+    rows = torch.stack([_X, 0.1 * _X + 7.3, 1e4 + 0.3 * _X, 0 * _X + 3.7])
+    assert not PeakPicker(detect=detect)(rows.cuda()).valid.any()
 
 
 def test_the_check_catches_a_tensor_made_without_a_device() -> None:

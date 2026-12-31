@@ -59,7 +59,7 @@ def fit_peaks(
     if m == 0 or not peak_valid.any():
         return PeakFit(form, torch.full((b, m, p), float("nan"), dtype=torch.float64, device=dev), nan, nan, nan,
                        torch.zeros((b, m), dtype=torch.bool, device=dev),
-                       torch.full((b, m, p, p), float("nan"), device=dev))  # fmt: skip
+                       torch.full((b, m, p, p), float("nan"), dtype=torch.float64, device=dev))  # fmt: skip
     lo, hi = left.clamp(min=0), right.clamp(min=0)
     span = int((hi - lo).clamp(min=0).max()) + 1
     offsets = torch.arange(span, device=dev)

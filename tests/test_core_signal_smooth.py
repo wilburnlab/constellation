@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import warnings
+
 import numpy as np
 import pytest
 import torch
@@ -124,3 +126,13 @@ def test_range_table_searches_are_the_brute_force_ones() -> None:
                     seg = yn[r, p : q + 1]
                     v, i = t.argmin(full(p), full(q), prefer="right")
                     assert float(v[r, 0]) == seg.min() and int(i[r, 0]) == p + int(np.flatnonzero(seg == seg.min())[-1])
+
+
+def test_a_degree_too_high_for_a_cut_window_is_warned_of() -> None:
+    """Degree 12 over 1,001 samples was wrong by 0.3 at the ends, silently."""
+    y = torch.randn(1200, dtype=torch.float64, generator=torch.Generator().manual_seed(0))
+    with pytest.warns(UserWarning, match="degree of 12"):
+        savitzky_golay(y, 1001, 12)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        savitzky_golay(y, 1001, 8)

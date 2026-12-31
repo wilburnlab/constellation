@@ -3,7 +3,7 @@ held to scipy where scipy has them, and the picker that composes them."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import ClassVar
 
 import numpy as np
@@ -499,7 +499,8 @@ def test_the_matched_filter_answers_beside_samples_without_a_baseline() -> None:
     x = torch.arange(200, dtype=torch.float64)
     base = torch.zeros(1, 200, dtype=torch.float64)
     base[0, 108:112] = float("nan")
-    trace = Trace(y=60.0 * torch.exp(-((x - 100.0) ** 2) / 8.0)[None], x=x[None], count=torch.tensor([200]),
+    noise = 0.5 * torch.randn(200, dtype=torch.float64, generator=torch.Generator().manual_seed(0))
+    trace = Trace(y=(60.0 * torch.exp(-((x - 100.0) ** 2) / 8.0) + noise)[None], x=x[None], count=torch.tensor([200]),
                   valid=torch.ones(1, 200, dtype=torch.bool), baseline=base)  # fmt: skip
     found = MatchedFilter(threshold=5.0)(trace)
     assert 100 in found.apex[found.valid].tolist()
@@ -510,3 +511,49 @@ def test_no_noise_is_unknown_on_the_device_asked_from() -> None:
     y = torch.zeros(1, 4, dtype=torch.float64, device="cuda")
     trace = Trace(y=y, x=y, valid=torch.ones_like(y, dtype=torch.bool), count=torch.tensor([4], device="cuda"))
     assert trace.noise_at(torch.tensor([[0]], device="cuda")).device.type == "cuda"
+
+
+_T = torch.arange(300, dtype=torch.float64)
+
+
+@pytest.mark.parametrize("detect", [MatchedFilter(), MatchedFilter(widths=(2.0, 4.0)), RobustZ()], ids=["mf", "mf2", "rz"])
+@pytest.mark.parametrize("baseline", [None, "snip", "polynomial"])
+def test_a_row_whose_noise_is_round_off_scores_nothing(detect, baseline) -> None:
+    """The noise estimate was 0 or round-off and divided by: straight lines
+    gave peaks scored up to 1e300. (SNIP without its log transform, which
+    leaves a real excess over a line.)"""
+    g = torch.Generator().manual_seed(1)
+    slope, offset = (10 ** (6 * torch.rand((50, 1), dtype=torch.float64, generator=g) - 3) for _ in range(2))
+    rows = torch.cat([slope * _T + offset, offset.expand(50, 300)])
+    stage = None if baseline is None else make_stage("baseline", baseline, **({"iterations": 20, "transform": False} if baseline == "snip" else {}))
+    assert not PeakPicker(detect=detect, baseline=stage)(rows).valid.any()
+
+
+@pytest.mark.parametrize("detect", [MatchedFilter(threshold=6.0), RobustZ(k=6.0)], ids=lambda d: d.name)
+@pytest.mark.parametrize("scale", [1e-9, 1.0, 1e9])
+def test_a_weak_noise_is_still_noise(detect, scale: float) -> None:
+    """A noise 1e-9 of the peak over it, at any scale, scores that peak."""
+    noise = torch.randn(300, dtype=torch.float64, generator=torch.Generator().manual_seed(2))
+    y = scale * (1e9 * torch.exp(-0.5 * ((_T - 150) / 4) ** 2) + noise)
+    found = PeakPicker(detect=detect, max_peaks=1)(y[None])
+    assert found.valid.all() and abs(int(found.apex) - 150) <= 1 and 1e6 < float(found.score) < 1e12
+
+
+def test_robust_z_takes_a_noise_stage_where_most_of_a_row_is_one_value() -> None:
+    """A MAD of 0 is no noise; one estimated elsewhere is."""
+    y = torch.where(_T < 200, 0.0, torch.randn(300, dtype=torch.float64, generator=torch.Generator().manual_seed(3)))
+    y = y + 50 * torch.exp(-0.5 * ((_T - 250) / 3) ** 2) * (_T > 200)
+    assert not PeakPicker(detect=RobustZ())(y[None]).valid.any()
+    trace = Trace(y=y[None], x=_T[None], valid=torch.ones((1, 300), dtype=torch.bool), count=torch.tensor([300]),
+                  baseline=torch.zeros((1, 300), dtype=torch.float64), noise=torch.ones(1, dtype=torch.float64), raw=y[None])  # fmt: skip
+    found = RobustZ(k=6.0)(trace)
+    assert found.apex[found.valid].tolist() == [250]
+
+
+def test_a_noise_within_the_baselines_round_off_is_none() -> None:
+    """The baseline, not the trace, can be what sets the round-off."""
+    ripple = 1e-10 * torch.randn(300, dtype=torch.float64, generator=torch.Generator().manual_seed(4))
+    trace = Trace(y=torch.zeros((1, 300), dtype=torch.float64), x=_T[None], valid=torch.ones((1, 300), dtype=torch.bool),
+                  count=torch.tensor([300]), baseline=(1e6 + ripple)[None])  # fmt: skip
+    assert not MatchedFilter(threshold=2.0)(trace).valid.any()
+    assert MatchedFilter(threshold=2.0)(replace(trace, baseline=(1e-3 + ripple)[None])).valid.any()

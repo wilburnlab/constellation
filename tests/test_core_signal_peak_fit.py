@@ -55,3 +55,10 @@ def test_padding_peaks_get_no_fit() -> None:
                     torch.tensor([[True, False]]))  # fmt: skip
     assert fit.converged.tolist() == [[True, False]]
     assert fit.apex[0, 0].item() == pytest.approx(20.0, abs=1e-6) and torch.isnan(fit.apex[0, 1])
+
+
+def test_a_fit_of_no_peak_has_the_dtype_of_a_fit() -> None:
+    y = torch.exp(-0.5 * ((torch.arange(40.0, dtype=torch.float64) - 20) / 3) ** 2)[None]
+    x, ok, one = torch.arange(40.0, dtype=torch.float64)[None], torch.ones((1, 40), dtype=torch.bool), torch.ones((1, 1), dtype=torch.bool)
+    none, some = (fit_peaks(x, y, ok, 10 * one, 30 * one, found) for found in (~one, one))
+    assert none.covariance.dtype == some.covariance.dtype == torch.float64

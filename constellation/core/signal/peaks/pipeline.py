@@ -59,7 +59,9 @@ PICKER_VERSION = 2
 @dataclass(frozen=True)
 class PeakPicker:
     """A peak picker of interchangeable stages (module docstring). Only
-    ``detect`` is required; ``max_peaks`` keeps the best by score."""
+    ``detect`` is required; ``max_peaks`` keeps the best by score. Its key
+    does not name the device: where samples tie exactly after smoothing, an
+    extent can depend on it (``core.signal``'s docstring)."""
 
     detect: Stage
     smooth: Stage | None = None

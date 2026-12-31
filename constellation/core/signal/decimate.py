@@ -10,7 +10,7 @@ to at most ``4 n``.
 
 The function returns *indices* rather than values so a caller keeps every
 column of its table (scan numbers, m/z, labels) for the points it keeps:
-``table.take(decimate_trace(x, y, n_bins=width).numpy())``.
+``table.take(decimate_trace(x, y, n_bins=width).cpu().numpy())``.
 """
 
 from __future__ import annotations
@@ -44,7 +44,8 @@ def decimate_trace(
     the edges. When the range holds no more than ``4 * n_bins`` points they
     are all kept. Returns sorted int64 indices into ``x``, on its device.
     """
-    x, y = _float64(x), _float64(y)
+    device = next((t.device for t in (x, y) if isinstance(t, torch.Tensor)), "cpu")
+    x, y = (_float64(t) if isinstance(t, torch.Tensor) else _float64(t).to(device) for t in (x, y))
     if x.shape != y.shape or x.ndim != 1:
         raise ValueError("x and y must be 1D and of the same length")
     if n_bins < 1:
