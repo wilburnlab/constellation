@@ -40,11 +40,12 @@ Your categories are SCI, NUM, UNK and DUAL (rules R3, R4, R10, R11, R21, R22).
 6. **Defaults under resampling** (R21). Run every default on the same signal at 1, 2 and 4 times the
    points, after smoothing, and across a long gap. The answer may not move, and an estimator that
    assumes independent samples may not be fed correlated ones. Include a short record resampled 16
-   times. Where a fix rescales one parameter,
-   check every other one of the same function that counts samples.
+   times, and records measured 8 times as long. A default that is the larger or smaller of two terms is
+   tried on both sides of their crossover. Where a fix rescales one parameter, check every other one of
+   the same function that counts samples.
 7. **Statistics as used.** Check that:
-   - a scale or noise estimate that sets a threshold survives a constant stretch, a quiet stretch and
-     noise that changes along the row, and an estimate of 0 or NaN is unknown, never a pass;
+   - a scale or noise estimate that sets a threshold survives a constant stretch, a straight-line
+     stretch, a quiet stretch and noise that changes along the row, and an estimate of 0 or NaN is unknown, never a pass;
    - every noise estimate and background fit holds on input that is mostly signal (60 to 95 % of the
      row, several seeds) and on a steep background: measure the signal kept, not only the residual;
    - an iterative fit that stops at its limit says so, and is tried from more than one start;
