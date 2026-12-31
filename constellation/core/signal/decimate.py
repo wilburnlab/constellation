@@ -6,7 +6,7 @@ lowest and the highest (M4; Jugel et al., *M4: A Visualization-Oriented
 Time Series Data Aggregation*, PVLDB 7(10), 2014). The first and last
 carry the line into and out of the column, and the extremes give its
 vertical extent, so nothing visible is lost while the point count drops
-to at most ``4 n``.
+to at most ``4 n`` (and one more on each side, where a range is given).
 
 The function returns *indices* rather than values so a caller keeps every
 column of its table (scan numbers, m/z, labels) for the points it keeps:

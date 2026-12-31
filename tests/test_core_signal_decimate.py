@@ -79,3 +79,12 @@ def test_a_read_only_array_is_taken() -> None:
     x = np.arange(500.0)
     x.flags.writeable = False
     assert decimate_trace(x, x, n_bins=20).numel() > 0
+
+
+def test_what_numpy_takes_is_taken() -> None:
+    import pyarrow as pa
+
+    y = [float(v) for v in range(500)]
+    want = decimate_trace(torch.arange(500.0), torch.tensor(y), n_bins=20)
+    for given in ([str(v) for v in y], pa.array(y), np.array(y[::-1])[::-1], np.arange(500)):
+        assert torch.equal(decimate_trace(y, given, n_bins=20), want)

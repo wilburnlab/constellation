@@ -1,8 +1,9 @@
 """Refiners: a peak's apex position finer than its sample, or a fitted shape.
 
 A refiner takes the detection trace and the peaks' apexes and extents
-(compacted positions) and gives each apex's position in x, and optionally
-fitted shape parameters:
+(compacted positions) and gives each apex's position in x, fitted shape
+parameters or None, and optionally a dict of further measures for the peaks'
+``extras``:
 
 - :class:`NoRefine`: the apex sample's x.
 - :class:`Parabolic`: the vertex of the parabola through the apex and its
@@ -97,18 +98,20 @@ class Parabolic(Stage):
 class ShapeFit(Stage):
     """A peak shape (``form``: a name in ``core.stats.peaks.PEAK_FORMS``)
     fitted to each peak's extent of the trace above its baseline; the apex
-    is the fitted shape's, its parameters the peaks' ``components``."""
+    is the fitted shape's, its parameters the peaks' ``components``, and
+    ``extras['fit_converged']`` says whether the fit did: one stopped by
+    ``max_iter`` or by an overflow is where it stood."""
 
     form: str = "gaussian"
     max_iter: int = 50
     bounds: ClassVar = {"max_iter": {"lo": 1}}
     kind: ClassVar[str] = "refine"
     name: ClassVar[str] = "shape_fit"
-    version: ClassVar[int] = 2  # 2026-11-11: scale-free damping and stopping in the fit
+    version: ClassVar[int] = 3  # 2026-12-31: says which fits converged. 2: scale-free damping and stopping
 
     def __call__(self, trace: Trace, apex, left, right, valid):
         from constellation.core.signal.peak_fit import fit_peaks
 
         fit = fit_peaks(trace.x, trace.y - trace.baseline_or_zero(), trace.valid, left, right, valid,
                         form=self.form, max_iter=self.max_iter)  # fmt: skip
-        return fit.apex, fit.params
+        return fit.apex, fit.params, {"fit_converged": fit.converged}

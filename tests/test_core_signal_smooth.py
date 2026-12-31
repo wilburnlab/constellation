@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import warnings
-
 import numpy as np
 import pytest
 import torch
@@ -14,6 +12,7 @@ from constellation.core.signal._rows import RangeTable, compact, expand
 from constellation.core.signal.baseline import opening, rolling_quantile, snip
 from constellation.core.signal.consensus import collapse
 from constellation.core.signal.noise import diff_mad, residual_mad, rolling_mad
+from constellation.core.signal.peaks import MatchedFilter, PeakPicker, make_stage
 from constellation.core.signal.smooth import gaussian, moving_average, savitzky_golay
 
 
@@ -128,12 +127,51 @@ def test_range_table_searches_are_the_brute_force_ones() -> None:
                     assert float(v[r, 0]) == seg.min() and int(i[r, 0]) == p + int(np.flatnonzero(seg == seg.min())[-1])
 
 
-def test_a_degree_too_high_for_a_cut_window_is_warned_of() -> None:
-    """Degree 12 over 1,001 samples was wrong by 0.3 at the ends, silently."""
-    y = torch.randn(1200, dtype=torch.float64, generator=torch.Generator().manual_seed(0))
-    for degree in (9, 12):
-        with pytest.warns(UserWarning, match=f"degree of {degree}"):
-            savitzky_golay(y, 1001, degree)
-    with warnings.catch_warnings():
-        warnings.simplefilter("error")
-        savitzky_golay(y, 1001, 8)
+@pytest.mark.parametrize("degree", [4, 8, 12])
+def test_a_polynomial_goes_through_as_many_samples_as_it_has_terms(degree: int) -> None:
+    """However few of the window's they are: 5 of 1,001 were missed by more
+    than their range at a degree of 4."""
+    g = torch.Generator().manual_seed(2)
+    y, valid = torch.zeros((4, 1001), dtype=torch.float64), torch.zeros((4, 1001), dtype=torch.bool)
+    for row in range(4):
+        at = torch.sort(torch.randperm(500, generator=g)[: degree + 1] + 250 * (row % 3)).values
+        valid[row, at] = True
+        y[row, at] = (torch.arange(degree + 1) % 2).to(torch.float64)
+    got = savitzky_golay(y, 1001, degree, valid=valid)
+    assert torch.equal(got.isfinite(), valid) and float((got - y)[valid].abs().max()) < 1e-6
+
+
+@pytest.mark.parametrize("derivative", [0, 1, 2])
+def test_a_cut_window_of_a_high_degree_is_a_legendre_fit(derivative: int) -> None:
+    """Against numpy, over a basis that is well conditioned."""
+    y = np.random.default_rng(3).normal(size=1100)
+    got = savitzky_golay(torch.tensor(y), 1001, 12, derivative=derivative).numpy()
+    for i in (0, 3, 40, 1099):
+        held = np.arange(max(0, i - 500), min(1100, i + 501))
+        fit = np.polynomial.Legendre.fit(held, y[held], 12)
+        want = fit.deriv(derivative)(i) if derivative else fit(i)
+        assert got[i] == pytest.approx(want, rel=1e-6, abs=1e-9)
+
+
+def test_a_constant_row_smoothed_by_a_high_degree_has_no_peaks() -> None:
+    y = torch.full((1, 300), 3.7, dtype=torch.float64)
+    picker = PeakPicker(detect=MatchedFilter(), smooth=make_stage("smooth", "savitzky_golay", window=51, degree=8))
+    assert not picker(y).valid.any()
+
+
+def test_nothing_is_smoothed_to_nothing() -> None:
+    for shape in ((2, 0), (0, 5)):
+        y = torch.zeros(shape, dtype=torch.float32)
+        for got in (moving_average(y, 3), gaussian(y, 1.0), savitzky_golay(y, 5, 2)):
+            assert got.shape == shape and got.dtype == torch.float32
+
+
+@pytest.mark.parametrize("shape", [(2, 3, 0), (2, 0, 3), (0, 3, 4)])
+def test_a_consensus_of_nothing(shape: tuple[int, int, int]) -> None:
+    y = torch.zeros(shape, dtype=torch.float64)
+    for method in ("sum", "mean", "median", "quantile", "kth_largest"):
+        got, count = collapse(y, method=method)
+        assert got.shape == count.shape == (shape[0], shape[2]) and not count.any()
+        assert (got == 0).all() if method == "kth_largest" else got.isnan().all()
+    with pytest.raises(ValueError, match="method must be"):
+        collapse(y, method="most")

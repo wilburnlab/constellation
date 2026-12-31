@@ -20,16 +20,16 @@ __all__ = ["as_float64", "Compacted", "compact", "expand", "valid_neighbours"]
 
 def as_float64(values, *, beside=None) -> torch.Tensor:
     """``values`` as float64: a tensor on its own device (``as_tensor`` would
-    move it to the default one), anything else on that of the tensor
-    ``beside`` it, or on the CPU. A read-only array (what Arrow hands out)
-    is copied: torch warns of wrapping one."""
+    move it to the default one), anything else numpy takes as an array on
+    that of the tensor ``beside`` it, or on the CPU. An array torch cannot
+    share is copied: a read-only one (what Arrow hands out), or a reversed
+    one."""
     if isinstance(values, torch.Tensor):
         return values.to(torch.float64)
-    if isinstance(values, np.ndarray):
-        array = np.asarray(values, dtype=np.float64)
-        out = torch.from_numpy(array if array.flags.writeable else array.copy())
-    else:
-        out = torch.as_tensor(values, dtype=torch.float64, device="cpu")
+    array = np.asarray(values, dtype=np.float64)
+    if not array.flags.writeable or any(step < 0 for step in array.strides):
+        array = np.array(array, order="C")
+    out = torch.from_numpy(array)
     return out.to(beside.device) if isinstance(beside, torch.Tensor) else out
 
 

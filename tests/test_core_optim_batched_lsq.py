@@ -189,12 +189,6 @@ def test_a_first_cost_out_of_range_is_not_a_converged_one(far: float) -> None:
     assert fit.converged[1] or far >= 1e154
 
 
-def test_residuals_that_underflow_are_no_fit() -> None:
-    fit = _line_fit([1.0, 1e-165, 1e-140])
-    assert fit.status[1] == NOT_FINITE and fit.converged[[0, 2]].all()
-    torch.testing.assert_close(fit.params[2], fit.params[0])
-
-
 def test_a_row_whose_every_step_is_refused_keeps_its_answer() -> None:
     """The start is the best of what is defined, and with no step tolerance
     the damping grows out of range: that is no overflow of the residuals."""
@@ -217,30 +211,27 @@ def test_a_parameter_of_no_effect_does_not_refuse_its_row(far: float) -> None:
     assert fit.converged.all() and fit.params[0, :3].tolist() == pytest.approx([100, 20, 3], rel=1e-3)
 
 
-def test_residuals_lost_at_the_start_are_no_fit_and_after_it_an_exact_one() -> None:
-    y = torch.tensor([[1e-165, 2e-165, 4e-165], [0.0, 0.0, 0.0]], dtype=torch.float64)
-    start = torch.tensor([[0.0], [1.0]], dtype=torch.float64)
-    fit = batched_least_squares(lambda p, rows: p - y[rows], start, xtol=0.0, ftol=0.0)
-    assert fit.status[0] == NOT_FINITE and fit.converged[1] and abs(float(fit.params[1])) < 1e-150
-
-
-def test_derivatives_that_all_underflow_are_no_fit() -> None:
-    """A parameter in units of 1e170, alone and beside one of ordinary size."""
-    y = torch.tensor([1.0, 2.0, 4.0], dtype=torch.float64)
-    lost = batched_least_squares(lambda p, rows: 1e-170 * p - y, torch.zeros((1, 1), dtype=torch.float64))
-    assert lost.status[0] == NOT_FINITE
-    beside = batched_least_squares(lambda p, rows: 1e-170 * p[:, :1] + p[:, 1:] - y, torch.zeros((1, 2), dtype=torch.float64))
-    assert beside.converged.all() and float(beside.params[0, 1]) == pytest.approx(7 / 3)
-
-
-@pytest.mark.parametrize("height, sigma", [(100.0, 1.0), (100.0, 0.03), (1e-150, 1.0)])
-def test_an_exact_start_is_a_fit_though_its_residuals_underflow(height: float, sigma: float) -> None:
-    """The data are 0 where the model's tails are 1e-169, or a digit off."""
-    x = torch.arange(40, dtype=torch.float64)
+@pytest.mark.parametrize("free", [[True, True, True], [False, True, True], [False, False, False]])
+@pytest.mark.parametrize("sigma", [0.03, 2.0])
+def test_an_exact_start_is_a_fit(sigma: float, free: list[bool]) -> None:
+    """Though the model's tails, where the data are 0, are 1e-169."""
+    x = torch.arange(100, dtype=torch.float64)
     bump = lambda p: p[:, :1] * torch.exp(-0.5 * ((x - p[:, 1:2]) / p[:, 2:3]) ** 2)  # noqa: E731
-    start = torch.tensor([[height, 10.0, sigma]], dtype=torch.float64)
-    y = bump(start) * (1 + 2**-52)
-    y = torch.where(y < 1e-160, 0.0, y) if height > 1 else y
-    y = torch.where(y > 1, bump(start), y)
-    fit = batched_least_squares(lambda p, rows: bump(p) - y, start)
-    assert fit.converged.all() and fit.params[0].tolist() == pytest.approx([height, 10.0, sigma], rel=1e-9)
+    start = torch.tensor([[100.0, 10.0, sigma]], dtype=torch.float64)
+    y = torch.where(bump(start) < 1e-160, 0.0, bump(start))
+    fit = batched_least_squares(lambda p, rows: bump(p) - y, start, free=torch.tensor([free]))
+    assert fit.converged.all() and fit.params.tolist() == start.tolist()
+
+
+@pytest.mark.parametrize("copies", [1, 2])
+def test_an_exact_fit_whose_normal_matrix_overflows_is_refused(copies: int) -> None:
+    fit = batched_least_squares(lambda p, rows: 1e160 * (p - 1.0).expand(-1, copies), torch.ones((1, 1), dtype=torch.float64))
+    assert fit.status[0] == NOT_FINITE and not fit.converged[0]
+
+
+def test_a_fixed_parameter_outside_its_bounds_stays() -> None:
+    start = torch.tensor([[0.0, 0.0]], dtype=torch.float64)
+    y = torch.tensor([1.0, 2.0, 3.0], dtype=torch.float64)
+    fit = batched_least_squares(lambda p, rows: p.sum(-1, keepdim=True) - y, start, lower=torch.tensor([-9.0, 4.0]),
+                                free=torch.tensor([[True, False]]))  # fmt: skip
+    assert float(fit.params[0, 1]) == 0.0 and float(fit.params[0, 0]) == pytest.approx(2.0)

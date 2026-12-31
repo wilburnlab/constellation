@@ -99,6 +99,17 @@ def _tensors(result: object) -> dict[str, torch.Tensor]:
     return {k: v for k, v in out.items() if isinstance(v, torch.Tensor)}
 
 
+def _same(a: torch.Tensor, b: torch.Tensor) -> bool:
+    """Every value the same, NaN where the other is."""
+    return a.shape == b.shape and a.dtype == b.dtype and torch.allclose(a, b, rtol=0, atol=0, equal_nan=True)
+
+
+def _numbers(result: object) -> list[str]:
+    """The numbers among a result's fields, as text (NaN is its own)."""
+    fields = vars(result).items() if dataclasses.is_dataclass(result) else ()
+    return [f"{k}={v!r}" for k, v in fields if isinstance(v, (int, float, complex))]
+
+
 #: ``function`` or ``function:case``.
 CALLS = {
     "rolling_quantile": lambda: baseline.rolling_quantile(_Y, 31),
@@ -180,7 +191,8 @@ def test_a_function_makes_its_tensors_on_its_inputs_device(name: str) -> None:
         got = CALLS[name]()
     for field, value in _tensors(want).items():
         assert _tensors(got)[field].device.type == "cpu", field
-        assert torch.equal(torch.nan_to_num(_tensors(got)[field]), torch.nan_to_num(value)), field
+        assert _same(_tensors(got)[field], value), field
+    assert _numbers(got) == _numbers(want)
 
 
 @pytest.mark.parametrize("name", sorted(BASELINES))
@@ -198,7 +210,7 @@ def _check_picker(picker: PeakPicker, y: torch.Tensor = _Y, **traces: torch.Tens
     assert got.keys() == _tensors(want).keys()
     for name, value in _tensors(want).items():
         assert got[name].device.type == "cpu", name
-        assert torch.equal(torch.nan_to_num(got[name]), torch.nan_to_num(value)), name
+        assert _same(got[name], value), name
     return want
 
 
@@ -286,7 +298,7 @@ def test_tied_counts_differ_on_cuda_no_more_than_at_the_last_bit() -> None:
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
 @pytest.mark.parametrize("detect", [MatchedFilter(), RobustZ()], ids=lambda d: d.name)
 def test_a_row_without_noise_scores_nothing_on_cuda(detect) -> None:
-    rows = torch.stack([0 * _X + 3.7, 0 * _X + 1e4, *([_X, 0.1 * _X + 7.3] if detect.name == "matched_filter" else [])])
+    rows = torch.stack([0 * _X + 3.7, 0 * _X + 1e4])
     assert not PeakPicker(detect=detect)(rows.cuda()).valid.any()
 
 

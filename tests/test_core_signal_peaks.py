@@ -3,6 +3,7 @@ held to scipy where scipy has them, and the picker that composes them."""
 
 from __future__ import annotations
 
+import itertools
 from dataclasses import dataclass, replace
 from typing import ClassVar
 
@@ -11,7 +12,6 @@ import pytest
 import torch
 from scipy.signal import find_peaks, peak_prominences, peak_widths
 
-from constellation.core.signal.noise import MAD_TO_SIGMA
 from constellation.core.signal.peaks import (
     BASELINES,
     DETECTORS,
@@ -27,6 +27,7 @@ from constellation.core.signal.peaks import (
     RollingQuantile,
     SMOOTHERS,
     SavitzkyGolay,
+    ShapeFit,
     Trace,
     Valley,
     WalkOut,
@@ -560,27 +561,11 @@ def test_a_peak_stands_out_of_a_row_whose_noise_is_not_seen(detect, row) -> None
     assert ((found.apex - 150).abs() <= 3).all() and found.score.isfinite().all()
 
 
-@pytest.mark.parametrize("widths", [(2.0,), (2.0, 4.0), (8.0,)])
-@pytest.mark.parametrize("template", ["gaussian", "ricker"])
-@pytest.mark.parametrize("dtype", [torch.float64, torch.float32])
-def test_a_matched_filter_does_not_answer_a_slope(widths, template, dtype) -> None:
-    """A template cut by the row's end was not orthogonal to a line: a slope
-    gave a peak there, noise or none."""
-    picker = PeakPicker(detect=MatchedFilter(widths=widths, template=template, threshold=10.0))
-    if dtype == torch.float64:  # in float32 the lines' own rounding is noise
-        lines = _levels(300) * _T + _levels(300).flip(0)
-        assert not picker(lines).valid.any()
-        assert not replace(picker, detect=replace(picker.detect, threshold=3.0))(lines).valid.any()
-    noise = torch.randn((200, 300), dtype=torch.float64, generator=torch.Generator().manual_seed(5))
-    assert not picker((noise + 10 * _T).to(dtype)).valid.any()
-
-
 @pytest.mark.parametrize("sigma", [1.0, 2.0, 5.0])
 @pytest.mark.parametrize("template", ["gaussian", "ricker"])
-def test_a_matched_filters_score_is_that_of_a_projection(sigma, template) -> None:
-    """Against a loop: at each sample, the template over the samples held,
-    less its fit by a line, at unit norm. Every sample must answer, those at
-    the ends included."""
+def test_a_matched_filters_score_is_that_of_a_loop(sigma, template) -> None:
+    """At each sample, the template over the samples held, less its mean, at
+    unit norm. Every sample must answer, those at the ends included."""
     y = np.random.default_rng(7).normal(size=80) + 0.3 * np.arange(80)
     h = int(np.ceil(4 * sigma))
     u = np.arange(-h, h + 1) / sigma
@@ -588,12 +573,11 @@ def test_a_matched_filters_score_is_that_of_a_projection(sigma, template) -> Non
     r = np.empty(80)
     for i in range(80):
         held = (np.arange(-h, h + 1) + i >= 0) & (np.arange(-h, h + 1) + i < 80)
-        basis = np.stack([np.ones(held.sum()), u[held]], 1)
-        t = k[held] - basis @ np.linalg.lstsq(basis, k[held], rcond=None)[0]
+        t = k[held] - k[held].mean()
         r[i] = t / np.linalg.norm(t) @ y[np.arange(-h, h + 1)[held] + i]
     # torch's median is the lower of two middle values.
     med = np.sort(r)[39]
-    z = (r - med) / (np.sort(np.abs(r - med))[39] * MAD_TO_SIGMA)
+    z = (r - med) / (np.sort(np.abs(r - med))[39] * 1.4826)
     top = [i for i in range(80) if (i == 0 or z[i] > z[i - 1]) and (i == 79 or z[i] >= z[i + 1])]
     detect = MatchedFilter(widths=(sigma,), template=template, threshold=-1e9, distance=1.0)
     found = PeakPicker(detect=detect, max_peaks=80)(torch.tensor(y)[None])
@@ -602,68 +586,53 @@ def test_a_matched_filters_score_is_that_of_a_projection(sigma, template) -> Non
     np.testing.assert_allclose([scores[i] for i in top], z[top], rtol=1e-9, atol=1e-9)
 
 
-@pytest.mark.parametrize("at", [2, 5, 150, 297])
-def test_a_matched_filter_finds_a_peak_by_a_rows_end_on_a_slope(at: int) -> None:
-    noise = torch.randn((50, 300), dtype=torch.float64, generator=torch.Generator().manual_seed(6))
-    y = noise + 0.5 * _T + 60 * torch.exp(-0.5 * ((_T - at) / 2) ** 2)
-    found = PeakPicker(detect=MatchedFilter(threshold=6.0), max_peaks=1)(y)
-    assert found.valid.shape == (50, 1) and found.valid.all() and ((found.apex - at).abs() <= 2).all()
-
-
-_SHORT = [("ricker", 20, 0), ("ricker", 20, 19), ("ricker", 60, 0), ("gaussian", 24, 1), ("gaussian", 60, 59)]
-
-
-@pytest.mark.parametrize("template, n, at", _SHORT)
-def test_above_a_baseline_a_short_row_keeps_its_peaks(template, n, at) -> None:
-    """The line is taken out of a cut window only where no baseline stage took
-    it off: it takes half a peak at a row's end, or a short row's, with it."""
-    noise = torch.randn((200, n), dtype=torch.float64, generator=torch.Generator().manual_seed(8))
-    y = noise + 30 * torch.exp(-0.5 * ((_T[:n] - at) / 2) ** 2)
-    trace = replace(_trace(y.numpy(), np.full(200, n)), baseline=torch.zeros_like(y))
-    found = MatchedFilter(template=template, threshold=5.0)(trace)
-    near = found.valid & ((found.apex - at).abs() <= 2)
-    assert near.any(-1).double().mean() > 0.98
-
-
 @pytest.mark.parametrize("template", ["gaussian", "ricker"])
-def test_a_matched_filter_without_a_baseline_does_not_answer_a_curve(template) -> None:
-    noise = torch.randn((200, 300), dtype=torch.float64, generator=torch.Generator().manual_seed(9))
-    decay = 200 * torch.exp(-_T / 75)
-    picker = PeakPicker(detect=MatchedFilter(template=template, threshold=6.0))
-    assert not picker(torch.cat([noise + decay, noise + decay.flip(0)])).valid.any()
+@pytest.mark.parametrize("at", [0, 1, 3, 5, 8, 12, 291, 299])
+def test_a_peak_near_a_rows_end_is_one_peak(template: str, at: int) -> None:
+    """And not a second one at the empty end, which could take its place."""
+    noise = torch.randn((100, 300), dtype=torch.float64, generator=torch.Generator().manual_seed(11))
+    peak = 60 * torch.exp(-0.5 * ((_T - at) / 2) ** 2)
+    found = PeakPicker(detect=MatchedFilter(template=template, threshold=6.0))(torch.cat([noise + peak, peak[None]]))
+    assert ((found.apex[:, 0] - at).abs() <= 1).all()
+    assert not (found.valid & ((found.apex - at).abs() > 12)).any()
+
+
+#: The baseline stages that take a straight slope off up to a row's ends, and
+#: those that do not at every length.
+_TAKES_OFF = [("polynomial", {}, True), ("arpls", {}, True), ("whittaker", {}, True), ("snip", {"transform": False}, True),
+              ("snip", {}, False), ("rolling_quantile", {}, False), ("opening", {}, False)]  # fmt: skip
+
+
+@pytest.mark.parametrize(("name", "options", "clean"), _TAKES_OFF, ids=lambda v: str(v))
+def test_which_baselines_take_a_slope_off_as_the_docstring_says(name: str, options: dict, clean: bool) -> None:
+    """Over lengths, slopes of both signs and offsets."""
+    assert {n for n, _, _ in _TAKES_OFF} == set(BASELINES)
+    picker = PeakPicker(detect=MatchedFilter(threshold=6.0), baseline=make_stage("baseline", name, **options))
+    worst = 0.0
+    for n in (60, 300, 2000):
+        t = torch.arange(n, dtype=torch.float64)
+        noise = torch.randn((20, n), dtype=torch.float64, generator=torch.Generator().manual_seed(n))
+        for slope, offset in itertools.product((1.0, 10.0, 100.0), (0.0, 1e4)):
+            y = torch.cat([noise + offset + slope * t, noise + offset + slope * t.flip(0)])
+            worst = max(worst, float(picker(y).valid.any(-1).double().mean()))
+    assert worst < 0.05 if clean else worst > 0.9
+
+
+def test_a_shape_fit_says_which_fits_converged() -> None:
+    noise = torch.randn((20, 300), dtype=torch.float64, generator=torch.Generator().manual_seed(12))
+    y = noise + 60 * torch.exp(-0.5 * ((_T - 150.3) / 4) ** 2)
+    for steps, share in ((50, 1.0), (1, 0.0)):
+        found = PeakPicker(detect=LocalMaxima(prominence=30.0), refine=ShapeFit(max_iter=steps), max_peaks=1)(y)
+        assert found.valid.shape == (20, 1) and found.extras["fit_converged"].double().mean() == share
 
 
 def test_a_trace_of_no_samples_has_no_peaks() -> None:
     empty = replace(_trace(np.zeros((2, 0)), np.zeros(2, dtype=np.int64)), noise=torch.ones(2, dtype=torch.float64))
     for detect in _EVERY:
         assert detect(empty).valid.shape == (2, 0)
-        assert detect(replace(empty, noise=None)).valid.shape == (2, 0)
-
-
-#: Which baseline stages take a (straight, curved) background off up to a row's ends.
-_TAKES_OFF = {"snip": (True, True), "polynomial": (True, True), "arpls": (True, False), "whittaker": (True, False),
-              "rolling_quantile": (False, False), "opening": (False, False)}  # fmt: skip
-
-
-@pytest.mark.filterwarnings("ignore:arPLS stopped")
-@pytest.mark.parametrize("name", sorted(BASELINES))
-def test_which_baselines_take_a_slope_off_as_the_docstring_says(name: str) -> None:
-    noise = torch.randn((60, 300), dtype=torch.float64, generator=torch.Generator().manual_seed(9))
-    decay = 200 * torch.exp(-_T / 75)
-    for backgrounds, clean in zip(((_T, 10 * _T), (decay, decay.flip(0))), _TAKES_OFF[name], strict=True):
-        for background in backgrounds:
-            picker = PeakPicker(detect=MatchedFilter(threshold=6.0), baseline=make_stage("baseline", name))
-            share = float(picker(noise + background).valid.any(-1).double().mean())
-            assert share < 0.05 if clean else share > 0.95
-
-
-def test_a_window_left_with_almost_none_of_its_template_does_not_answer() -> None:
-    """Under a hundredth: a row of 9 samples under a sigma of 8 keeps 0.4 %
-    of it; one of 6 under a sigma of 2 keeps 2 % at its ends."""
-    y = torch.randn((200, 9), dtype=torch.float64, generator=torch.Generator().manual_seed(10))
-    assert not PeakPicker(detect=MatchedFilter(widths=(8.0,), threshold=-1e9))(y).valid.any()
-    found = PeakPicker(detect=MatchedFilter(threshold=-1e9))(y[:, :6])
-    assert (found.apex[found.valid] == 0).any()
+        none = detect(replace(empty, noise=None))
+        assert none.valid.shape == (2, 0)
+        assert none.extras.keys() == detect(_trace(np.arange(5.0)[None], np.array([5]))).extras.keys()
 
 
 def test_a_picker_of_the_version_before_is_refused() -> None:
@@ -673,10 +642,13 @@ def test_a_picker_of_the_version_before_is_refused() -> None:
         PeakPicker.from_identity({**identity, "version": 2})
 
 
-@pytest.mark.parametrize("baseline", [("snip", {"iterations": 20, "transform": False}), ("polynomial", {})])
-def test_robust_z_above_a_fitted_baseline_does_not_answer_a_line(baseline) -> None:
-    lines = _levels(60) * _T + _levels(60).flip(0)
-    assert not PeakPicker(detect=RobustZ(), baseline=make_stage("baseline", baseline[0], **baseline[1]))(lines).valid.any()
+def test_an_identity_that_names_no_version_is_refused() -> None:
+    identity = PeakPicker(detect=LocalMaxima()).identity()
+    detect = {k: v for k, v in identity["stages"]["detect"].items() if k != "version"}
+    for unversioned in ({k: v for k, v in identity.items() if k != "version"},
+                        {**identity, "stages": {**identity["stages"], "detect": detect}}):  # fmt: skip
+        with pytest.raises(ValueError, match="version None|the None named"):
+            PeakPicker.from_identity(unversioned)
 
 
 @pytest.mark.parametrize("detect", [MatchedFilter(threshold=6.0), RobustZ(k=6.0)], ids=lambda d: d.name)

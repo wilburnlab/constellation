@@ -285,6 +285,11 @@ def theil_sen(
         j = torch.randint(0, n, (max_pairs,), generator=g, device="cpu").to(x.device)
     dx = x[j] - x[i]
     keep = dx != 0
+    if not bool(keep.any()):  # no draw had two x: the pairs next to each other in x
+        order = torch.argsort(x, stable=True)
+        i, j = order[:-1], order[1:]
+        dx = x[j] - x[i]
+        keep = dx != 0
     if bool(keep.any()):
         slope = float(torch.median((y[j] - y[i])[keep] / dx[keep]))
     else:
@@ -748,6 +753,14 @@ def _fit_alignment(x, y, weights, method, curve, refine, extrapolation, coverage
     x, y = x.reshape(-1), y.reshape(-1)
     if x.numel() != y.numel():
         raise ValueError("x and y must have the same length")
+    if weights is not None and weights.numel() != x.numel():
+        raise ValueError("weights must have one value per pair")
+    if curve not in (None, "linear", "rational_quadratic"):
+        raise ValueError(f"curve must be 'linear' or 'rational_quadratic', got {curve!r}")
+    if refine not in (None, "auto", "density", "modal"):
+        raise ValueError(f"refine must be 'auto', 'density', 'modal' or None, got {refine!r}")
+    if not 0 < coverage <= 1:
+        raise ValueError(f"coverage must be in (0, 1], got {coverage}")
     w = (
         torch.ones_like(x)
         if weights is None

@@ -97,8 +97,8 @@ class PeakPicker:
 
     @classmethod
     def from_identity(cls, identity: dict[str, Any]) -> PeakPicker:
-        if identity.get("version", PICKER_VERSION) != PICKER_VERSION:
-            raise ValueError(f"a peak picker of version {identity['version']}; this one is {PICKER_VERSION}")
+        if identity.get("version") != PICKER_VERSION:
+            raise ValueError(f"a peak picker of version {identity.get('version')}; this one is {PICKER_VERSION}")
         stages = {kind: None if s is None else stage_from_identity(s) for kind, s in identity["stages"].items()}
         return cls(**stages, max_peaks=identity["max_peaks"], recenter=identity["recenter"])
 
@@ -168,7 +168,7 @@ class PeakPicker:
         left = torch.where(bounded, left, -1)
         right = torch.where(bounded, right, -1)
         measures = measure(det, bnd, apex, boundary_apex, left, right, cand.valid)
-        apex_x, components = self.refine(det, apex.clamp(min=0), left.clamp(min=0), right.clamp(min=0), bounded)
+        apex_x, components, *more = self.refine(det, apex.clamp(min=0), left.clamp(min=0), right.clamp(min=0), bounded)
 
         def back(i):  # compacted → the caller's positions
             return torch.where(cand.valid, c.position(i), torch.full_like(i, -1)).reshape(*lead, m)
@@ -196,7 +196,7 @@ class PeakPicker:
             area=shaped(measures["area"]),
             asymmetry=shaped(measures["asymmetry"]),
             jaggedness=shaped(measures["jaggedness"]),
-            extras={k: shaped(v) for k, v in cand.extras.items()},
+            extras={k: shaped(v) for k, v in {**cand.extras, **(more[0] if more else {})}.items()},
             components=None if components is None else shaped(components),
             form=None if components is None else getattr(self.refine, "form", None),
         )

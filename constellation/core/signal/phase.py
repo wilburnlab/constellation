@@ -31,7 +31,7 @@ __all__ = ["PhaseFold", "WindowPhase", "wrapped"]
 
 
 def wrapped(angle: torch.Tensor | float) -> torch.Tensor:
-    """An angle in radians, in ``(-pi, pi]``."""
+    """An angle in radians, in ``[-pi, pi]``."""
     value = as_float64(angle)
     return torch.atan2(torch.sin(value), torch.cos(value))
 
@@ -69,7 +69,7 @@ class PhaseFold:
         if period <= 0 or bin_width <= 0 or hi <= lo or n_blocks < 1:
             raise ValueError("a fold needs a positive period and bin width, and hi above lo")
         self.period = float(period)
-        self.lo = float(lo)
+        self.lo, self.hi = float(lo), float(hi)
         self.bin_width = float(bin_width)
         self.n_bins = int(math.ceil((hi - lo) / bin_width))
         self.n_blocks = int(n_blocks)
@@ -79,9 +79,13 @@ class PhaseFold:
         self._weight = torch.zeros(shape, dtype=torch.float64, device="cpu")
 
     def add(self, x: torch.Tensor, weights: torch.Tensor, block: int = 0) -> None:
-        """Add points at ``x`` with ``weights`` to ``block``."""
+        """Add points at ``x`` with ``weights`` to ``block``, those outside
+        ``[lo, hi)`` left out."""
+        x, weights = as_float64(x, beside=weights), as_float64(weights, beside=x)
+        if x.shape != weights.shape:
+            raise ValueError(f"x and weights must have the same shape, not {tuple(x.shape)} and {tuple(weights.shape)}")
         bins = torch.floor((x - self.lo) / self.bin_width).long()
-        keep = (bins >= 0) & (bins < self.n_bins)
+        keep = (bins >= 0) & (bins < self.n_bins) & (x < self.hi)
         bins, x, weights = bins[keep], x[keep], weights[keep]
         angle = 2.0 * math.pi * x / self.period
         block %= self.n_blocks
@@ -103,7 +107,7 @@ class PhaseFold:
         return self.lo + first * self.bin_width, self.lo + (last + 1) * self.bin_width
 
     def coefficient(self, lo: float, hi: float) -> complex:
-        """The summed coefficient of ``[lo, hi)``."""
+        """The summed coefficient of the bins ``[lo, hi)`` touches."""
         a, b = self._span(lo, hi)
         return complex(self._re[:, a:b].sum().item(), self._im[:, a:b].sum().item())
 
@@ -115,7 +119,8 @@ class PhaseFold:
         reference: complex | None = None,
         blocks: torch.Tensor | None = None,
     ) -> WindowPhase:
-        """The phase of ``[lo, hi)``, against ``reference`` when one is given.
+        """The phase of the bins ``[lo, hi)`` touches, against ``reference``
+        when one is given.
 
         ``blocks`` (a boolean mask) restricts the window to some of the data.
         """

@@ -94,25 +94,18 @@ def _jacobian(residual: Residual, params: torch.Tensor, rows: torch.Tensor) -> t
     return r, cols.permute(1, 2, 0)
 
 
-def _underflows(j: torch.Tensor) -> torch.Tensor:
-    """``[b]``: whether the squares of every column of a row's Jacobian that
-    is not 0 are lost under float64's range. One lost column beside others is
-    a parameter with no effect, as a column of 0."""
-    return (j != 0).flatten(-2).any(-1) & ~((j * j).sum(-2) > 0).any(-1)
-
-
 def _gradient_cosine(j: torch.Tensor, r: torch.Tensor) -> torch.Tensor:
     """``[b]``: the largest ``|J_iᵀ r| / (‖J_i‖ ‖r‖)`` over the columns,
     MINPACK's scale-free gradient test (0 for an exact fit, and a column
     the residuals do not depend on is left out). Infinite where the norms
-    overflow or underflow: that says nothing about the gradient."""
+    overflow: that says nothing about the gradient."""
     g = (j.transpose(-1, -2) @ r.unsqueeze(-1)).squeeze(-1)
     col = torch.linalg.vector_norm(j, dim=-2)
     rn = torch.linalg.vector_norm(r, dim=-1).unsqueeze(-1)
     scale = col * rn
     cos = torch.where(scale > 0, g.abs() / torch.where(scale > 0, scale, torch.ones_like(scale)),
                       torch.zeros_like(g))  # fmt: skip
-    cos = torch.where(torch.isfinite(scale) & ~_underflows(j).unsqueeze(-1), cos, torch.full_like(cos, float("inf")))
+    cos = torch.where(torch.isfinite(scale), cos, torch.full_like(cos, float("inf")))
     return cos.amax(-1) if cos.shape[-1] else torch.zeros(r.shape[0], dtype=r.dtype, device=r.device)
 
 
@@ -166,10 +159,11 @@ def batched_least_squares(
     whose damped normal matrix has no Cholesky factor is solved by ``lstsq``,
     because CUDA's assumes full rank, and the covariances' rank is found.
 
-    A row whose normal matrix or cost is out of float64's range (residuals
-    or their derivatives over about 1e154, or all under 1e-162) stops as
-    ``NOT_FINITE``, and the others go on. A covariance is NaN where
-    the residuals do not determine every free parameter, to round-off."""
+    A row whose normal matrix or cost overflows (residuals or their
+    derivatives over about 1e154) stops as ``NOT_FINITE``, and the others go
+    on. At the other end, residuals under about 1e-150 read as an exact fit,
+    their squares lost: scale such data first. A covariance is NaN where the
+    residuals do not determine every free parameter, to round-off."""
     params = params0.detach().to(torch.float64).clone()
     b, p = params.shape
     dev = params.device
@@ -177,12 +171,15 @@ def batched_least_squares(
     hi = None if upper is None else torch.broadcast_to(upper.to(torch.float64), params.shape)
     fr = torch.ones_like(params, dtype=torch.bool) if free is None else free.bool().expand_as(params)
 
+    given = params
+
     def clamp(q, rows):
+        """``q`` within the bounds; a fixed parameter stays as given."""
         if lo is not None:
             q = torch.maximum(q, lo[rows])
         if hi is not None:
             q = torch.minimum(q, hi[rows])
-        return q
+        return torch.where(fr[rows], q, given[rows])
 
     def evaluate(q, rows, with_jacobian):
         """``(r, J, finite)``: the residuals that count (the others 0), the
@@ -218,13 +215,6 @@ def batched_least_squares(
     status = torch.where(finite, torch.full((b,), RUNNING, device=dev), torch.full((b,), NOT_FINITE, device=dev))
     n_iter = torch.zeros(b, dtype=torch.int64, device=dev)
     status = torch.where(finite & (_gradient_cosine(j, r) <= gtol), torch.full_like(status, G_TOL), status)
-    # Residuals whose squares are lost are an exact fit if they are nothing
-    # beside what the parameters contribute, as they are after a step; at a
-    # start of 0 they say nothing.
-    size = (j.abs() * params.abs().unsqueeze(-2)).flatten(-2)
-    size = size.amax(-1) if size.shape[-1] else torch.zeros_like(cost)
-    lost = (cost == 0) & ((r.abs() > 1e-12 * size.unsqueeze(-1)) & (r != 0)).any(-1)
-    status = torch.where(lost, torch.full_like(status, NOT_FINITE), status)
     eye = torch.eye(p, dtype=torch.float64, device=dev)
     jac_cache = j
     r_cache = r
@@ -249,7 +239,6 @@ def batched_least_squares(
         # raised) is a step of 0.
         held = torch.isfinite(lhs).flatten(-2).all(-1)
         fits = torch.isfinite(a).flatten(-2).all(-1) & torch.isfinite(g).all(-1) & (held | (nu[active] > 2))
-        fits &= ~_underflows(jj)
         if not fits.all():
             status[active[~fits]] = NOT_FINITE
             active, q, a, g, lhs, held = active[fits], q[fits], a[fits], g[fits], lhs[fits], held[fits]
@@ -312,6 +301,8 @@ def batched_least_squares(
     # Covariance at the solution, over the free parameters.
     j = jac_cache
     a = j.transpose(-1, -2) @ j
+    out_of_range = ~torch.isfinite(a).flatten(-2).all(-1)
+    status = torch.where(out_of_range, torch.full_like(status, NOT_FINITE), status)
     a = a + eye * (~fr).to(torch.float64).unsqueeze(-1)
     n_obs = (torch.ones_like(r_cache) if mask is None else mask.to(torch.float64)).sum(-1)
     dof = n_obs - fr.sum(-1)

@@ -143,7 +143,8 @@ def monotone_path(
 
     ``step_logp`` has ``2P + 1`` entries, the log-prior of moving by
     ``k = −P … P`` rows from one column to the next (``-inf`` forbids a
-    move). The path may start and end on any row. Cost is
+    move); ``ValueError`` where no path is possible. The path may start and
+    end on any row. Cost is
     ``O(n_columns · n_rows · (2P + 1))``; memory one float64 grid for the
     forward pass.
     """
@@ -168,6 +169,8 @@ def monotone_path(
         val, arg = (windows(best) + into).max(-1)
         back[c] = (p - arg).to(torch.int16)
         best = score[c] + val
+    if not float(best.max()) > float("-inf"):
+        raise ValueError("no path: every one takes a forbidden move or a row scored -inf (or NaN)")
     path = torch.empty(n_cols, dtype=torch.long, device=dev)
     path[-1] = int(torch.argmax(best))
     for c in range(n_cols - 1, 0, -1):
