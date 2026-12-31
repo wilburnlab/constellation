@@ -154,7 +154,9 @@ def test_a_stage_that_counts_samples_is_not_run_on_a_default(tmp_path: Path, sta
     spectrum = _spectrum(tmp_path, [(700.0, 3.0, 1.0)], n=2048)
     with pytest.raises(ValueError, match="counts samples"):
         baseline.subtract_baseline(spectrum, stage)
-    baseline.subtract_baseline(spectrum, stage, **by_sample)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")  # it follows the noise's lower edge, which is no miss
+        baseline.subtract_baseline(spectrum, stage, **by_sample)
 
 
 @pytest.mark.parametrize("stage", ["whittaker", "polynomial"])
@@ -205,7 +207,7 @@ def test_round_off_under_a_spectrum_without_noise_is_not_a_line() -> None:
     assert baseline._samples_below(residual) == 1
 
 
-def _crowded(tmp_path: Path, seed: int, *, lines: int = 1500, width: float = 15.0, snr: float = 30.0, sw: float = 8400.0, roll: float = 0.0):
+def _crowded(tmp_path: Path, seed: int, *, lines: int = 1500, width: float = 15.0, snr: float = 30.0, sw: float = 8400.0):
     """Lines of ``width`` Hz over 6 kHz of a sweep ``sw`` wide, their mean height ``snr`` times the noise."""
     n, rng = 4096, np.random.default_rng(seed)
     t = np.arange(n) / sw
@@ -230,6 +232,16 @@ def test_a_crowded_spectrum_keeps_its_area(tmp_path: Path, stage: str, sw: float
         before = float(fid_to_complex(spectrum).real.sum())
         kept = float(fid_to_complex(baseline.subtract_baseline(spectrum, stage)).real.sum()) / before
         assert (0.65 if stage == "arpls" else 0.8) < kept < 1.05, seed
+
+
+def test_weak_crowded_lines_are_kept_out_of_the_anchors(tmp_path: Path) -> None:
+    """At a spread of twice the noise, lines three times the noise were fitted as baseline."""
+    kept = []
+    for seed in range(4):
+        spectrum = _crowded(tmp_path, seed, snr=3.0)
+        out = baseline.subtract_baseline(spectrum, "whittaker")
+        kept.append(float(fid_to_complex(out).real.sum()) / float(fid_to_complex(spectrum).real.sum()))
+    assert sum(kept) / 4 > 0.8, kept
 
 
 @pytest.mark.parametrize("n", [128, 256])
@@ -263,6 +275,13 @@ def test_a_baseline_that_misses_the_noise_is_warned_of(tmp_path: Path) -> None:
         for table, cycles in ((rolled, 30), (_roll(spectrum, 180.0, 1.0), None), (spectrum, None)):
             out = baseline.subtract_baseline(table, cycles=cycles)
             assert unpack_metadata(out.schema.metadata)["x.nmr.processing_history"][-1]["params"]["misses_baseline"] is False
+
+
+@pytest.mark.parametrize("off, misses", [(0.0, False), (1.5, True), (-1.5, True)])
+def test_a_miss_is_judged_against_the_noise(tmp_path: Path, off: float, misses: bool) -> None:
+    spectrum = _spectrum(tmp_path, [], n=8192, noise=0.02)
+    noise = fid_to_complex(spectrum).real
+    assert baseline._misses_baseline(spectrum, ((noise - noise.mean()) / noise.std() + off)[None]) is misses
 
 
 def test_a_polynomial_its_anchors_do_not_hold_is_refused(tmp_path: Path) -> None:

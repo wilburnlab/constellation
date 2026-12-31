@@ -109,6 +109,17 @@ def test_crowded_lines_and_quiet_ends_together() -> None:
     assert float(sigma.min()) > 0.8 and float(sigma.max()) < 1.3
 
 
+def test_quiet_ends_of_a_sixth_are_passed_over_and_a_quiet_third_is_not() -> None:
+    """Few quiet segments are odd ones; many are the noise's lower level."""
+    y = _noise()
+    y[:, :1400] *= 0.3
+    y[:, -1400:] *= 0.3
+    assert 0.85 < float(segment_sd(y).min()) and float(segment_sd(y).max()) < 1.15
+    y = _noise()
+    y[:, : N // 3] *= 0.3
+    assert float(segment_sd(y).max()) < 0.4
+
+
 def test_a_trace_without_noise_has_none_and_an_empty_one_is_unknown() -> None:
     x = torch.arange(N, dtype=F64)
     assert float(segment_sd(5.0 + 40.0 * torch.exp(-0.5 * ((x - 900.0) / 8.0) ** 2))) == 0.0

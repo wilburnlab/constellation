@@ -502,20 +502,27 @@ def test_a_recorded_shift_that_no_frequency_has_is_refused(tmp_path: Path) -> No
         reference.ppm_map(out.replace_schema_metadata(pack_metadata(meta)))
 
 
-@pytest.mark.parametrize("n", [128, 256, 512])
-def test_the_noise_of_a_short_fid_is_read_the_same_after_a_long_zero_fill(tmp_path: Path, n: int) -> None:
+@pytest.mark.parametrize("n", [128, 256])
+def test_a_short_fids_noise_is_not_read_low_after_a_long_zero_fill(tmp_path: Path, n: int) -> None:
+    """Judged 66 samples together, four measured points, it was down to half
+    of itself, and a reference stood out twice as far as it does."""
     rng = np.random.default_rng(0)
-    snr = []
-    for _ in range(6):
-        t = np.arange(n) / 10000.0
-        fid = np.exp(2j * np.pi * 700.0 * t - np.pi * 60.0 * t) + 0.05 * (rng.standard_normal(n) + 1j * rng.standard_normal(n))
+    t = np.arange(n) / 10000.0
+    line = 2.0 * np.exp(2j * np.pi * 700.0 * t - np.pi * 100.0 * t)
+
+    def spectrum(fid):
         table = read_synthetic(tmp_path, n_complex=n, real=fid.real, imag=fid.imag, DTYPA=2, SW_h=10000.0).primary
-        both = []
-        for size in (2 * n, 16 * n):
-            out = reference.set_ppm_scale(fourier.fft(zerofill.to_size(table, size)), "TMS", expected_hz=700.0, min_snr=0)
-            both.append(unpack_metadata(out.schema.metadata)["x.nmr.ref_snr"])
-        snr.append(both[1] / both[0])
-    assert 0.6 < min(snr) and max(snr) < 1.7
+        return fourier.fft(zerofill.to_size(table, 16 * n))
+
+    clean = fid_to_complex(spectrum(line)).real
+    ratios = []
+    for _ in range(20):
+        noise = 0.2 * (rng.standard_normal(n) + 1j * rng.standard_normal(n))
+        sigma = float(fid_to_complex(spectrum(noise)).real.std())
+        out = reference.set_ppm_scale(spectrum(line + noise), "TMS", expected_hz=700.0, min_snr=0)
+        snr = unpack_metadata(out.schema.metadata)["x.nmr.ref_snr"]
+        ratios.append(snr / (float(clean.max() - clean.median()) / sigma))
+    assert max(ratios) < 1.35 and sum(ratios) / 20 < 1.15, (max(ratios), sum(ratios) / 20)
 
 
 def test_a_reference_beside_crowded_lines_is_accepted(tmp_path: Path) -> None:

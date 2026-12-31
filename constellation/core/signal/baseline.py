@@ -454,10 +454,8 @@ def arpls(
     still on its way down when it stops: 10 to 45 % of the area was kept, on
     clean synthetic spectra. ``start`` (``[..., N]``, finite and
     non-negative) gives the first fit's weights instead, and a
-    :func:`baseline_anchors` mask kept 72 to 97 % of such spectra. That
-    fit is at least as stiff as the gaps in ``start`` ask
-    (:func:`stiffness_for_gaps`); a row with under three samples of it
-    starts from 1.
+    :func:`baseline_anchors` mask kept 72 to 97 % of such spectra. A row
+    with under three samples of it starts from 1.
 
     ``lam`` sets the stiffness: the curve bends over about ``lam ** 0.25``
     samples (18 at the default), which should be many times a line's width.
@@ -480,7 +478,6 @@ def arpls(
     ok, first = _weights(y, valid, start)
     if y.numel() == 0:
         return _as_output(y.to(torch.float64), ok, y)
-    stiff = stiffness_for_gaps(first).reshape(-1).cpu()
     first = first.reshape(-1, n).cpu()
     unsettled = 0
     yy = torch.where(ok, y.to(torch.float64), torch.zeros(shape, dtype=torch.float64, device=y.device))
@@ -492,13 +489,11 @@ def arpls(
             yr, okr = yy[r], oks[r]
             if int(okr.sum()) < 3:
                 continue
-            w, held = okr.to(torch.float64), start is not None and int((first[r] > 0).sum()) >= 3
-            if held:
-                w = first[r]
+            w = first[r] if int((first[r] > 0).sum()) >= 3 else okr.to(torch.float64)
             z = moved = torch.zeros_like(yr)
             for it in range(max_iter):
                 previous = z
-                z = _penalized_solve(max(lam, float(stiff[r])) if held and it == 0 else lam, w, yr)
+                z = _penalized_solve(lam, w, yr)
                 d = yr - z
                 moved = (z - previous).abs().max()
                 neg = d[okr & (d < 0)]
