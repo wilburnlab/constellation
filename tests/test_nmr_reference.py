@@ -459,6 +459,14 @@ def test_a_spectrum_whose_noise_cannot_be_measured_is_accepted_only_when_told(tm
     assert meta["x.nmr.ref_hz"] == pytest.approx(hz) and meta["x.nmr.ref_snr"] is None
 
 
+def test_a_missing_sample_beside_the_reference_leaves_it_found(tmp_path: Path) -> None:
+    spectrum = _spectrum_with_lorentzian_peak(tmp_path, peak_hz=-2400.0)
+    data = fid_to_complex(spectrum)
+    data[int(torch.argmax(data.real)) + 60] = complex("nan")
+    out = reference.set_ppm_scale(replace_fid_data(spectrum, data), "TMS", expected_hz=-2400.0)
+    assert unpack_metadata(out.schema.metadata)["x.nmr.ref_hz"] == pytest.approx(-2400.0, abs=1.0)
+
+
 def test_an_unrecorded_nucleus_needs_its_shift_given(tmp_path: Path) -> None:
     spectrum = _spectrum_with_lorentzian_peak(tmp_path, peak_hz=-2400.0)
     meta = {k: v for k, v in unpack_metadata(spectrum.schema.metadata).items() if k != "x.nmr.nucleus"}

@@ -422,6 +422,10 @@ def test_a_row_that_cannot_be_solved_does_not_stop_its_batch(monkeypatch: pytest
 def test_anchors_of_a_flat_trace_whose_mean_rounds() -> None:
     y = 0.1 + _peaks(2000, (1000,), sigma=5.0)
     assert bool(baseline_anchors(y)[:900].all())
+    for value in (0.1, 1.0 / 3.0, 1e6 / 3.0):  # the sigma is 0, or round-off as the windows' spread is
+        for window in (7, 31, 33):
+            flat = torch.full((4096,), value, dtype=F64)
+            assert bool(baseline_anchors(flat, window=window).all())
 
 
 def test_stage_versions() -> None:

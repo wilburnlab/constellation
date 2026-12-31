@@ -187,3 +187,18 @@ def test_the_arpls_warning_sees_a_modest_negative_line_and_no_false_one(tmp_path
         warnings.simplefilter("error")
         for noise in (0.0, 0.02):
             baseline.subtract_baseline(_spectrum(tmp_path, [(700.0, 3.0, 1.0), (-900.0, 5.0, 0.3)], noise=noise))
+
+
+@pytest.mark.parametrize("n, zero_fill, window", [(2048, 1, 33), (2048, 4, 129), (65536, 1, 133)])
+def test_the_anchor_window_covers_32_measured_points_and_20_hz(tmp_path: Path, n: int, zero_fill: int, window: int) -> None:
+    out = baseline.subtract_baseline(_spectrum(tmp_path, [(700.0, 3.0, 1.0)], n=n, zero_fill=zero_fill), "polynomial")
+    step = unpack_metadata(out.schema.metadata)["x.nmr.processing_history"][-1]
+    assert step["params"]["stage"]["parameters"]["window"] == window
+
+
+def test_round_off_under_a_spectrum_without_noise_is_not_a_line() -> None:
+    residual = torch.zeros(1, 4096, dtype=torch.float64)
+    residual[0, 2000:2010], residual[0, 500] = 100.0, -0.05
+    assert baseline._samples_below(residual) == 0
+    residual[0, 500] = -0.5
+    assert baseline._samples_below(residual) == 1

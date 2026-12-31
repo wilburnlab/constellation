@@ -493,3 +493,13 @@ def test_an_undefined_baseline_of_either_trace_leaves_no_measure_above_it() -> N
         assert int(peaks.valid.sum()) == 1
         for measure in (peaks.snr, peaks.area, peaks.width):
             assert torch.isnan(measure).all()
+
+
+def test_the_matched_filter_answers_beside_samples_without_a_baseline() -> None:
+    x = torch.arange(200, dtype=torch.float64)
+    base = torch.zeros(1, 200, dtype=torch.float64)
+    base[0, 108:112] = float("nan")
+    trace = Trace(y=60.0 * torch.exp(-((x - 100.0) ** 2) / 8.0)[None], x=x[None], count=torch.tensor([200]),
+                  valid=torch.ones(1, 200, dtype=torch.bool), baseline=base)  # fmt: skip
+    found = MatchedFilter(threshold=5.0)(trace)
+    assert 100 in found.apex[found.valid].tolist()

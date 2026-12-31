@@ -192,6 +192,13 @@ def test_analogue_data_is_noop(tmp_path: Path) -> None:
     assert unpack_metadata(out.schema.metadata)["x.nmr.processing_history"][-1]["params"]["no_op"]
 
 
+def test_a_delay_that_is_not_a_number_is_logged_as_unknown(tmp_path: Path) -> None:
+    table = read_synthetic(tmp_path, n_complex=128, DTYPA=2, DIGMOD=0).primary
+    meta = unpack_metadata(table.schema.metadata) | {"x.nmr.grpdly": "nan"}
+    out = digital_filter.remove_digital_filter(table.replace_schema_metadata(pack_metadata(meta)))
+    assert unpack_metadata(out.schema.metadata)["x.nmr.processing_history"][-1]["params"]["grpdly"] is None
+
+
 def test_filtered_data_without_a_recorded_delay_is_refused(tmp_path: Path) -> None:
     """DSPFVS < 20 firmware writes GRPDLY = -1 though a filter was applied;
     passing such an FID on with the filter in place was the defect."""
