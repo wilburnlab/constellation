@@ -210,3 +210,11 @@ def test_a_wrong_setting_is_refused_however_few_the_pairs(n: int, wrong: dict) -
     x = torch.arange(n, dtype=torch.float64)
     with pytest.raises(ValueError):
         fit_monotone_alignment(x, 2 * x, **wrong)
+
+
+def test_a_band_and_its_options_are_checked() -> None:
+    with pytest.raises(ValueError, match="coverage"):
+        quantile_band(torch.arange(9.0), 2.0)
+    for n in (3, 100):
+        with pytest.raises(TypeError, match="RefineOptions"):
+            fit_monotone_alignment(torch.arange(float(n)), torch.arange(float(n)), refine_options="bad")

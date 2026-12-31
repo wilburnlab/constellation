@@ -438,6 +438,7 @@ def test_a_batch_with_no_samples_or_no_rows_has_no_peaks() -> None:
     for shape in ((3, 0), (0, 12), (2, 4, 0)):
         p = picker(torch.zeros(shape, dtype=torch.float64))
         assert p.valid.shape == (*shape[:-1], 0) and p.apex_x.shape == (*shape[:-1], 0)
+        assert p.extras == {} and p.components is None and p.form is None
 
 
 def test_a_row_whose_baseline_is_undefined_has_no_areas() -> None:
@@ -593,8 +594,19 @@ def test_a_peak_near_a_rows_end_is_one_peak(template: str, at: int) -> None:
     noise = torch.randn((100, 300), dtype=torch.float64, generator=torch.Generator().manual_seed(11))
     peak = 60 * torch.exp(-0.5 * ((_T - at) / 2) ** 2)
     found = PeakPicker(detect=MatchedFilter(template=template, threshold=6.0))(torch.cat([noise + peak, peak[None]]))
-    assert ((found.apex[:, 0] - at).abs() <= 1).all()
-    assert not (found.valid & ((found.apex - at).abs() > 12)).any()
+    assert ((found.apex[:, 0] - at).abs() <= 1).all() and (found.valid.sum(-1) == 1).all()
+
+
+@pytest.mark.parametrize("detect", [MatchedFilter(), MatchedFilter(widths=(1.0, 4.0)), MatchedFilter(template="ricker"), RobustZ(),
+                                    RobustZ(min_length=1)], ids=["mf", "mf2", "ricker", "rz", "rz1"])  # fmt: skip
+@pytest.mark.parametrize("held", [1, 2])
+def test_one_or_two_samples_have_no_noise_to_go_by(detect, held: int) -> None:
+    """The median deviation of two values is 0, which is not a noise of 0."""
+    g = torch.Generator().manual_seed(13)
+    y = torch.randn((300, 300), dtype=torch.float64, generator=g)
+    apart = torch.zeros_like(y, dtype=torch.bool).scatter_(1, torch.rand(y.shape, generator=g).argsort(-1)[:, :held], True)
+    assert not PeakPicker(detect=detect)(y, valid=apart).valid.any()
+    assert not PeakPicker(detect=detect)(y[:, :held]).valid.any()
 
 
 #: The baseline stages that take a straight slope off up to a row's ends, and

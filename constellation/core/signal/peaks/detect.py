@@ -328,7 +328,10 @@ class MatchedFilter(Stage):
     ``Σ k·w·y − (Σ k·w)(Σ w·y)/Σ w``, and scaled by its energy over them, so
     a constant gives no response anywhere. The noise is at least the row's
     round-off (``Trace.over_round_off``; version 3, 2026-12-31: a row whose
-    response had a MAD of 0 scored nothing until then). Until 2026-11-11 the
+    response had a MAD of 0 scored nothing until then). A row with fewer than
+    three responses has no noise to go by and scores nothing, and one with
+    under ten or so has a poor estimate, so its scores can be large by chance.
+    Until 2026-11-11 the
     template was zero-mean only whole, so a truncated one answered a
     constant, and a MAD of 0 was divided by 1e-300: an all-ones row gave two
     peaks scored 1e300.
@@ -384,7 +387,9 @@ class MatchedFilter(Stage):
                             torch.full_like(r, float("nan")))  # fmt: skip
             med = torch.nanmedian(r, dim=-1, keepdim=True).values
             mad = torch.nanmedian((r - med).abs(), dim=-1, keepdim=True).values * MAD_TO_SIGMA
-            sigma_r = trace.over_round_off(mad)
+            # The median deviation of one or two responses is 0 whatever they are.
+            known = usable.sum(-1, keepdim=True) > 2
+            sigma_r = trace.over_round_off(torch.where(known, mad, torch.nan))
             noisy = sigma_r > 0
             z = (r - med) / torch.where(noisy, sigma_r, torch.ones_like(sigma_r))
             z = torch.where(usable & noisy, z, torch.full_like(z, float("-inf")))
@@ -454,6 +459,8 @@ class RobustZ(Stage):
         else:
             med = torch.nanmedian(resid, dim=-1, keepdim=True).values
             sigma = torch.nanmedian((resid - med).abs(), dim=-1, keepdim=True).values * MAD_TO_SIGMA
+            # One or two samples have a median deviation of 0 whatever they are.
+            sigma = torch.where(valid.sum(-1, keepdim=True) > 2, sigma, torch.nan)
             own_noise = sigma.squeeze(-1)
         z = resid / trace.over_round_off(sigma).clamp(min=1e-300)
         z = torch.where(valid, z, torch.full_like(resid, float("-inf")))

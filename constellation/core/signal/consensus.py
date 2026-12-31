@@ -55,6 +55,8 @@ def collapse(
         raise ValueError(f"method must be one of sum, mean, median, quantile, kth_largest; not {method!r}")
     if method == "kth_largest" and k < 1:
         raise ValueError(f"k must be at least 1, not {k}")
+    if method == "quantile" and not 0 <= q <= 1:
+        raise ValueError(f"q must be in [0, 1], not {q}")
     if not v.shape[-2] or not count.numel():  # no traces, or no samples
         return (torch.zeros_like(nan) if method == "kth_largest" else nan), count
     if method in ("sum", "mean"):

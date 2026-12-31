@@ -75,46 +75,56 @@ def gaussian(y: torch.Tensor, sigma: float, *, valid: torch.Tensor | None = None
     return normalized_convolution(y, torch.exp(-0.5 * (u / sigma) ** 2), valid=valid)
 
 
-def _poor(a: torch.Tensor, cut: torch.Tensor) -> torch.Tensor:
-    """Which windows of ``cut`` have a normal matrix ``a`` too near singular:
-    the index of each whose smallest squared pivot, its diagonal scaled to 1,
-    is under 1e-7 (an error of about 1e-9 of the values)."""
-    at = torch.nonzero(cut).squeeze(-1)
-    if not at.numel():
-        return at
-    a = a[at]
+def _poor(a: torch.Tensor) -> torch.Tensor:
+    """``[W]``: which normal matrices ``a [W, P, P]`` are too near singular:
+    their smallest squared pivot, the diagonal scaled to 1, under 1e-4 (the
+    solve is then good to about 1e-12 of the values)."""
     root = torch.diagonal(a, dim1=-2, dim2=-1).clamp(min=1e-300).sqrt()
     chol, info = torch.linalg.cholesky_ex(a / root.unsqueeze(-1) / root.unsqueeze(-2))
     pivot = torch.diagonal(chol, dim1=-2, dim2=-1).square().amin(-1)
-    return at[(info != 0) | ~(pivot >= 1e-7)]
+    return (info != 0) | ~(pivot >= 1e-4)
+
+
+def _legendre(t: torch.Tensor, p: int, derivative: int = 0) -> torch.Tensor:
+    """``[..., p]``: the ``derivative``-th derivatives at ``t`` of the first
+    ``p`` Legendre polynomials, by their recurrences."""
+    order = [torch.ones_like(t), t][:p]
+    for m in range(1, p - 1):
+        order.append(((2 * m + 1) * t * order[m] - m * order[m - 1]) / (m + 1))
+    for _ in range(derivative):  # P'(m+1) = P'(m-1) + (2m+1) P(m)
+        up = [torch.zeros_like(t), order[0]][:p]
+        for m in range(1, p - 1):
+            up.append(up[m - 1] + (2 * m + 1) * order[m])
+        order = up
+    return torch.stack(order, -1)
+
+
+def _filters(held: torch.Tensor, p: int, derivative: int) -> torch.Tensor:
+    """The weights ``[W, 2h+1]`` that give :func:`savitzky_golay`'s value from
+    the samples ``held [W, 2h+1]`` of each window: by QR, in Legendre
+    polynomials over the span of those samples."""
+    h = held.shape[-1] // 2
+    u = torch.arange(-h, h + 1, dtype=torch.float64, device=held.device).expand(held.shape)
+    lo = torch.where(held, u, torch.inf).amin(-1, keepdim=True)
+    hi = torch.where(held, u, -torch.inf).amax(-1, keepdim=True)
+    half, mid = (0.5 * (hi - lo)).clamp(min=0.5), 0.5 * (hi + lo)
+    design = torch.where(held.unsqueeze(-1), _legendre((u - mid) / half, p), 0.0)
+    q, r = torch.linalg.qr(design)
+    at = _legendre(-mid / half, p, derivative) / half.unsqueeze(-1) ** derivative  # [W, 1, p]
+    return (torch.linalg.solve_triangular(r.mT, at.mT, upper=False).mT @ q.mT).squeeze(-2)
 
 
 def _refitted(values: torch.Tensor, w: torch.Tensor, at: torch.Tensor, h: int, p: int, derivative: int) -> torch.Tensor:
     """:func:`savitzky_golay`'s value at the samples ``at`` (flat over
-    ``[B, 1, N]``), by an SVD of each window's own design, its offsets scaled
-    to the span of its samples. On the CPU: CUDA's ``lstsq`` has no SVD."""
+    ``[B, 1, N]``), whose windows are cut."""
     n = w.shape[-1]
-    offsets = torch.arange(-h, h + 1, device="cpu")
-    powers = torch.arange(p, dtype=torch.float64, device="cpu")
-    values, w, at = values.reshape(-1, n).cpu(), w.reshape(-1, n).cpu(), at.cpu()
+    values, w = values.reshape(-1, n), w.reshape(-1, n)
+    offsets = torch.arange(-h, h + 1, device=w.device)
     out = []
     for some in at.split(max(1, 4_000_000 // ((2 * h + 1) * p))):
-        i = (some % n).unsqueeze(-1) + offsets
-        row, inside = (some // n).unsqueeze(-1), (i >= 0) & (i < n)
-        i = i.clamp(0, n - 1)
-        held = inside & (w[row, i] > 0)
-        u = offsets.to(torch.float64).expand_as(i)
-        lo = torch.where(held, u, torch.inf).amin(-1, keepdim=True)
-        hi = torch.where(held, u, -torch.inf).amax(-1, keepdim=True)
-        half = (0.5 * (hi - lo)).clamp(min=0.5)
-        mid = 0.5 * (hi + lo)
-        design = torch.where(held.unsqueeze(-1), ((u - mid) / half).unsqueeze(-1) ** powers, 0.0)
-        y = torch.where(held, values[row, i], 0.0)
-        coef = torch.linalg.lstsq(design, y.unsqueeze(-1), driver="gelsd").solution.squeeze(-1)
-        # The derivative of t^m at the sample itself, t = -mid / half.
-        fall = torch.tensor([math.perm(m, derivative) for m in range(p)], dtype=torch.float64, device="cpu")
-        term = fall * (-mid / half) ** (powers - derivative).clamp(min=0)
-        out.append((coef * term).sum(-1) / half.squeeze(-1) ** derivative)
+        i, row = (some % n).unsqueeze(-1) + offsets, (some // n).unsqueeze(-1)
+        held = (i >= 0) & (i < n) & (w[row, i.clamp(0, n - 1)] > 0)
+        out.append((_filters(held, p, derivative) * torch.where(held, values[row, i.clamp(0, n - 1)], 0.0)).sum(-1))
     return torch.cat(out)
 
 
@@ -132,12 +142,13 @@ def savitzky_golay(
     too few samples for the polynomial, the value is their mean (and a
     derivative NaN); NaN where the sample itself is invalid.
 
-    It solves normal equations in the offsets, which lose the high degrees
-    where a window is cut (a row's ends, holes). A cut window whose smallest
-    pivot squared, its columns at unit norm, is under 1e-7 is solved again as
-    a least-squares problem over the span of its own samples (2026-12-31;
-    until then a degree of 4 through 5 of 1,001 samples was wrong by more
-    than their range, and one of 12 at a row's ends by more than the noise)."""
+    It solves normal equations in the offsets, which lose the high degrees,
+    first where a window is cut (a row's ends, holes). Windows whose normal
+    matrix is too near singular (:func:`_poor`: a degree of 6 or more at a
+    row's ends, of 10 or so anywhere) are fitted in Legendre polynomials by QR
+    (2026-12-31; until then a degree of 4 through 5 of 1,001 samples was
+    wrong by more than their range, and one of 12 at a row's ends by more
+    than the noise)."""
     if window < 1 or window % 2 == 0:
         raise ValueError(f"window must be odd and positive, not {window}")
     if not 0 <= degree < window:
@@ -170,9 +181,16 @@ def savitzky_golay(
                        torch.full_like(count, float("nan")))  # fmt: skip
     fallback = mean if derivative == 0 else torch.full_like(mean, float("nan"))
     out = torch.where(solved, coef, fallback)
-    poor = _poor(a, enough & (count < window) & (w.reshape(-1) > 0))
-    if poor.numel():
-        out[poor] = _refitted(v * w, w, poor, h, p, derivative).to(out.device)
+    # Every whole window has the same matrix, and so the same weights.
+    whole = count == window
+    if whole.any() and bool(_poor(a[whole.int().argmax()].unsqueeze(0))):
+        weights = _filters(torch.ones((1, window), dtype=torch.bool, device=y.device), p, derivative)
+        out = torch.where(whole, F.conv1d(v * w, weights.unsqueeze(0), padding=h).reshape(-1), out)
+    cut = torch.nonzero(enough & ~whole & (w.reshape(-1) > 0)).squeeze(-1)
+    if cut.numel():
+        cut = cut[_poor(a[cut])]
+    if cut.numel():
+        out[cut] = _refitted(v * w, w, cut, h, p, derivative)
     out = out.reshape(n_rows, n)
     out = torch.where(w[:, 0, :] > 0, out, torch.full_like(out, float("nan")))
     return out.reshape(shape).to(y.dtype if y.is_floating_point() else torch.float64)

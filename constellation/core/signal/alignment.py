@@ -240,6 +240,11 @@ class MonotoneAlignment:
         return self._at(self.curve.is_clamped, x)
 
 
+def _check_coverage(coverage: float) -> None:
+    if not 0 < coverage <= 1:
+        raise ValueError(f"coverage must be in (0, 1], got {coverage}")
+
+
 def quantile_band(residuals: torch.Tensor, coverage: float = 0.95) -> tuple[float, float]:
     """The middle ``coverage`` of the finite residuals.
 
@@ -248,6 +253,7 @@ def quantile_band(residuals: torch.Tensor, coverage: float = 0.95) -> tuple[floa
     ``floor((n−1)·t)`` to the value at ``ceil((n−1)·(1−t))``. No finite
     residuals give an unbounded band.
     """
+    _check_coverage(coverage)
     r = as_float64(residuals).reshape(-1)
     r = torch.sort(r[torch.isfinite(r)]).values
     n = r.numel()
@@ -759,8 +765,9 @@ def _fit_alignment(x, y, weights, method, curve, refine, extrapolation, coverage
         raise ValueError(f"curve must be 'linear' or 'rational_quadratic', got {curve!r}")
     if refine not in (None, "auto", "density", "modal"):
         raise ValueError(f"refine must be 'auto', 'density', 'modal' or None, got {refine!r}")
-    if not 0 < coverage <= 1:
-        raise ValueError(f"coverage must be in (0, 1], got {coverage}")
+    _check_coverage(coverage)
+    if refine_options is not None and not isinstance(refine_options, RefineOptions):
+        raise TypeError("refine_options must be a RefineOptions")
     w = (
         torch.ones_like(x)
         if weights is None

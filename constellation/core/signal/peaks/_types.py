@@ -138,7 +138,8 @@ class Peaks:
       ``jaggedness``: the share of direction changes of the boundary trace
       inside the extent.
     - ``extras``: detector-specific measures; ``components``: fitted shape
-      parameters ``[..., M, P]`` of ``form`` (a refiner's), else None.
+      parameters ``[..., M, P]`` of ``form`` (a refiner's), else None. A
+      batch with no samples runs no stage, so it has none of the three.
     """
 
     valid: torch.Tensor

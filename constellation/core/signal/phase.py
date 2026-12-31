@@ -66,8 +66,10 @@ class PhaseFold:
         bin_width: float = 1.0,
         n_blocks: int = 32,
     ) -> None:
-        if period <= 0 or bin_width <= 0 or hi <= lo or n_blocks < 1:
-            raise ValueError("a fold needs a positive period and bin width, and hi above lo")
+        if not (0 < period < math.inf and 0 < bin_width < math.inf and -math.inf < lo < hi < math.inf):
+            raise ValueError("a fold needs a finite positive period and bin width, and a finite hi above lo")
+        if n_blocks < 1 or n_blocks != int(n_blocks):
+            raise ValueError(f"n_blocks must be a positive whole number, not {n_blocks}")
         self.period = float(period)
         self.lo, self.hi = float(lo), float(hi)
         self.bin_width = float(bin_width)
@@ -84,6 +86,8 @@ class PhaseFold:
         x, weights = as_float64(x, beside=weights), as_float64(weights, beside=x)
         if x.shape != weights.shape:
             raise ValueError(f"x and weights must have the same shape, not {tuple(x.shape)} and {tuple(weights.shape)}")
+        if not bool(torch.isfinite(weights).all()):
+            raise ValueError("a weight is not finite")
         bins = torch.floor((x - self.lo) / self.bin_width).long()
         keep = (bins >= 0) & (bins < self.n_bins) & (x < self.hi)
         bins, x, weights = bins[keep], x[keep], weights[keep]
