@@ -450,15 +450,22 @@ def _parse(argv: list[str] | None) -> argparse.Namespace:
 def _from_repo_root(test: str, cwd: Path, repo: Path) -> str:
     """A test path or node id given relative to ``cwd``, made relative to the repository root."""
     path, sep, rest = test.partition("::")
-    # Resolve the directories (a path may reach the repository through a symlink), not the file.
+    real_repo = os.path.realpath(repo)
+
+    def inside(p: str) -> str | None:
+        r = os.path.relpath(p, real_repo)
+        return None if r == ".." or r.startswith(".." + os.sep) else r
+
+    # Resolve the directories (a path may reach the repository through a symlink), not the file, so
+    # a test file that is itself a link keeps its own name.
     head, name = os.path.split(os.path.normpath(os.path.join(cwd, path)))
     full = (
         os.path.join(os.path.realpath(head), name) if name else os.path.realpath(head)
     )
-    rel = os.path.relpath(full, os.path.realpath(repo))
-    if os.path.realpath(full) == os.path.realpath(repo):
-        rel = "."  # the repository itself, perhaps through a symlink to it
-    if rel == ".." or rel.startswith(".." + os.sep):
+    rel = inside(full)
+    if rel is None:  # the last component may itself be a link into the repository
+        rel = inside(os.path.realpath(full))
+    if rel is None:
         raise Usage(f"{test} is outside the repository")
     if rel == ".":
         raise Usage(f"{test} is the repository root; name test files or directories")

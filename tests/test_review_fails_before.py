@@ -587,3 +587,39 @@ def test_the_repository_through_a_symlink_is_the_root(fb, tmp_path: Path):
     link.symlink_to(real)
     with pytest.raises(fb.Usage, match="repository root"):
         fb._from_repo_root(str(link), tmp_path, real)
+
+
+@pytest.mark.parametrize("target", ["tests", "tests/test_a.py", ""])
+def test_a_link_from_outside_into_the_repository(fb, tmp_path: Path, target: str):
+    repo = tmp_path / "repo"
+    (repo / "tests").mkdir(parents=True)
+    (repo / "tests" / "test_a.py").write_text("")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    link = outside / "link"
+    link.symlink_to(repo / target if target else repo)
+
+    def resolve(test: str) -> str:
+        try:
+            return fb._from_repo_root(test, outside, repo)
+        except fb.Usage as e:
+            return f"Usage: {e}"
+
+    if target:
+        assert resolve(f"{link}::test_x") == f"{target}::test_x"
+    else:
+        assert resolve(str(link)).endswith(
+            "is the repository root; name test files or directories"
+        )
+    assert resolve(str(tmp_path)).endswith("is outside the repository")
+
+
+def test_a_test_file_that_is_a_link_keeps_its_name(fb, tmp_path: Path):
+    # Reached through a symlinked directory, a test file that is itself a link is named as given.
+    repo = tmp_path / "repo"
+    (repo / "tests").mkdir(parents=True)
+    (repo / "tests" / "test_a.py").write_text("")
+    (repo / "tests" / "test_alias.py").symlink_to("test_a.py")
+    via = tmp_path / "via"
+    via.symlink_to(repo)
+    assert fb._from_repo_root("tests/test_alias.py", via, repo) == "tests/test_alias.py"

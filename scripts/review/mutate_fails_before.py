@@ -3,7 +3,9 @@
 
 Each mutation removes one guard or fix from a copy of ``scripts/review/fails_before.py`` and runs
 ``tests/test_review_fails_before.py`` against the copy. Two controls run first: the unmutated copy must
-pass, and a mutation that changes only a comment must not be caught; otherwise nothing is evidence. A
+pass, and a registered mutation that changes only a comment must not be caught (a test that reads the
+mutation table or the script's text, rather than its behaviour, fails on it); otherwise nothing is
+evidence. A
 mutation the tests then do not catch is a guard with no test that fails without it. Run it after
 changing either file, and add a mutation for every new guard. Tests of this script live in
 ``tests/test_review_mutate_fails_before.py``, which the mutants never run (a test that reads the
@@ -34,6 +36,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts" / "review" / "fails_before.py"
 TESTS = ROOT / "tests" / "test_review_fails_before.py"
+
+NOOP = "_noop"
 
 # name -> [(text in fails_before.py, replacement)], each text found exactly once.
 MUTATIONS: dict[str, list[tuple[str, str]]] = {
@@ -165,8 +169,8 @@ MUTATIONS: dict[str, list[tuple[str, str]]] = {
     ],
     "outside_repo_not_refused": [
         (
-            '    if rel == ".." or rel.startswith(".." + os.sep):\n        raise Usage',
-            "    if False:\n        raise Usage",
+            '    if rel is None:\n        raise Usage(f"{test} is outside the repository")',
+            '    if False:\n        raise Usage(f"{test} is outside the repository")',
         )
     ],
     "root_not_refused": [
@@ -181,20 +185,16 @@ MUTATIONS: dict[str, list[tuple[str, str]]] = {
             'raise Abort("not inside a git repository")',
         )
     ],
-    "symlinked_repo_path_refused": [
-        (
-            "os.path.relpath(full, os.path.realpath(repo))",
-            "os.path.relpath(full, repo)",
-        ),
+    "directories_not_resolved": [
         (
             "os.path.join(os.path.realpath(head), name) if name else os.path.realpath(head)",
             "os.path.join(head, name)",
         ),
     ],
-    "symlinked_root_not_root": [
+    "last_link_not_resolved": [
         (
-            '    if os.path.realpath(full) == os.path.realpath(repo):\n        rel = "."',
-            '    if False:\n        rel = "."',
+            "    if rel is None:  # the last component may itself be a link into the repository",
+            "    if False:",
         )
     ],
     "cwd_relative_off": [
@@ -203,20 +203,22 @@ MUTATIONS: dict[str, list[tuple[str, str]]] = {
             "tests = list(args.tests)",
         )
     ],
+    # The negative control: changes no behaviour, so the tests must not catch it. It is registered
+    # here like any mutation, so a judged test that reads this table or the script's text (the
+    # mechanism of fc142d.I1) fails on it, and the run is refused. Never run as a mutation.
+    NOOP: [
+        (
+            "# Every file pytest reads its root configuration from",
+            "# every file pytest reads its root configuration from",
+        )
+    ],
 }
 
 
-# The negative control: changes no behaviour, so the tests must not catch it.
-NOOP = [
-    (
-        "# Every file pytest reads its root configuration from",
-        "# every file pytest reads its root configuration from",
-    )
-]
-
-
 def _apply(src: str, name: str) -> str:
-    for old, new in NOOP if name == "_noop" else MUTATIONS[name]:
+    if name not in MUTATIONS:
+        raise LookupError(f"unknown mutation {name!r}")
+    for old, new in MUTATIONS[name]:
         if src.count(old) != 1:
             raise LookupError(
                 f"{name}: text found {src.count(old)} times: {old[:60]!r}"
@@ -284,16 +286,15 @@ def _main(argv: list[str] | None) -> int:
     ap.add_argument("names", nargs="*", help="mutations to run (default: all)")
     ap.add_argument("-j", "--jobs", type=int, default=2)
     args = ap.parse_args(argv)
-    unknown = set(args.names) - set(MUTATIONS)
-    if unknown:
-        raise Usage(f"unknown mutations: {', '.join(sorted(unknown))}")
+    if NOOP in args.names:
+        raise Usage(f"{NOOP} is the negative control, not a mutation")
     if len(set(args.names)) != len(args.names):
         raise Usage("a mutation is named more than once")
-    names = args.names or list(MUTATIONS)
+    names = args.names or [n for n in MUTATIONS if n != NOOP]
     original = SCRIPT.read_text()
     try:
         mutants = {name: _apply(original, name) for name in names}
-        noop = _apply(original, "_noop")
+        noop = _apply(original, NOOP)
     except LookupError as e:
         raise Usage(str(e)) from None
     scratch = Path(
@@ -309,7 +310,7 @@ def _main(argv: list[str] | None) -> int:
                 file=sys.stderr,
             )
             return 3
-        if _run("_noop", noop, scratch)[1]:
+        if _run(NOOP, noop, scratch)[1]:
             print(
                 "mutate_fails_before: a mutation that changes only a comment reads as caught; "
                 "the tests judge something other than the script's behaviour",

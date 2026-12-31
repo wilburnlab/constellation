@@ -7,7 +7,9 @@ the mutation texts would fail on every mutant and make every mutation read as ca
 from __future__ import annotations
 
 import importlib.util
+import os
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -95,4 +97,63 @@ def test_a_mutation_that_no_longer_applies_exits_2(monkeypatch: pytest.MonkeyPat
 
 def test_the_noop_still_applies():
     mutate = _load()
-    assert mutate._apply(SCRIPT.read_text(), "_noop") != SCRIPT.read_text()
+    assert mutate._apply(SCRIPT.read_text(), mutate.NOOP) != SCRIPT.read_text()
+
+
+def test_the_judged_tests_never_read_the_script_or_the_mutations():
+    # A judged test that reads the text being mutated fails on every mutant (fc142d.I1). The no-op
+    # catches tests that read the mutation table; this catches one that greps the script itself.
+    judged = (ROOT / "tests" / "test_review_fails_before.py").read_text()
+    for marker in (
+        "mutate_fails_before",
+        "MUTATIONS",
+        "SCRIPT.read_text",
+        "SCRIPT.open",
+    ):
+        assert marker not in judged, marker
+
+
+def test_the_negative_control_is_never_run_as_a_mutation():
+    mutate = _load()
+    assert mutate.main([mutate.NOOP]) == 2
+
+
+def test_the_negative_control_refuses_fc142d_i1(tmp_path: Path):
+    # Re-create I1 in a scratch copy: the mutation script copied into each mutant, and a judged test
+    # that reads the mutation table. The no-op must make the run refuse itself (exit 3), not report
+    # every mutation as caught.
+    review = tmp_path / "scripts" / "review"
+    review.mkdir(parents=True)
+    (tmp_path / "tests").mkdir()
+    (review / "fails_before.py").write_text(SCRIPT.read_text())
+    copy_line = '    shutil.copy(TESTS, d / "tests")\n'
+    text = MUTATE.read_text()
+    assert text.count(copy_line) == 1
+    text = text.replace(
+        copy_line,
+        copy_line
+        + '    shutil.copy(Path(__file__).resolve(), d / "scripts" / "review")\n',
+    )
+    (review / "mutate_fails_before.py").write_text(text)
+    (tmp_path / "tests" / "test_review_fails_before.py").write_text(
+        "import importlib.util\nfrom pathlib import Path\n"
+        "ROOT = Path(__file__).resolve().parents[1]\n"
+        "def test_drift():\n"
+        "    p = ROOT / 'scripts' / 'review' / 'mutate_fails_before.py'\n"
+        "    spec = importlib.util.spec_from_file_location('m', p)\n"
+        "    m = importlib.util.module_from_spec(spec)\n"
+        "    spec.loader.exec_module(m)\n"
+        "    src = (ROOT / 'scripts' / 'review' / 'fails_before.py').read_text()\n"
+        "    for name in m.MUTATIONS:\n"
+        "        m._apply(src, name)\n"
+    )
+    out = subprocess.run(
+        [sys.executable, str(review / "mutate_fails_before.py"), "where_off"],
+        cwd=tmp_path,
+        env=dict(os.environ, TMPDIR=str(tmp_path)),
+        capture_output=True,
+        text=True,
+        timeout=600,
+    )
+    assert out.returncode == 3, out.stdout + out.stderr
+    assert "changes only a comment reads as caught" in out.stderr
