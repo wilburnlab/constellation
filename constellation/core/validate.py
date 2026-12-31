@@ -1,5 +1,5 @@
-"""Boundary checks shared by every public entry point: whole numbers and
-probabilities, refused rather than cast. A cast truncates (``int(2.7)`` is 2)
+"""Boundary checks shared by every public entry point: whole numbers, finite
+numbers and probabilities, refused rather than cast. A cast truncates (``int(2.7)`` is 2)
 and treats ``True`` as 1, so an impossible input became a plausible one
 (the Claude review of ladder-evidence §1.3: ``isotope_mass_defects`` read
 10.7 atoms as 10 and ``n_peaks=True`` as one peak, where its sibling
@@ -11,12 +11,42 @@ import numbers
 
 import numpy as np
 
-__all__ = ["integral", "integral_array", "probability_array"]
+__all__ = ["finite", "integral", "integral_array", "probability_array"]
+
+
+def _scalar(value):
+    """A 0-d numpy array or torch tensor as the Python scalar it holds."""
+    return value.item() if getattr(value, "ndim", None) == 0 and hasattr(value, "item") else value
+
+
+def finite(name: str, value, *, lo: float | None = None, above: float | None = None, hi: float | None = None) -> float:
+    """``value`` as a Python float: a finite real number (numpy's and
+    torch's scalars included), never a bool or a string, at least ``lo``,
+    greater than ``above`` and at most ``hi`` where given. A plain float is
+    returned so that a parameter can always be logged as JSON, and -0.0 as
+    0.0, so that equal numbers make equal keys."""
+    value = _scalar(value)
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, numbers.Real):
+        raise TypeError(f"{name} is a number, not {value!r}")
+    try:
+        out = float(value) + 0.0
+    except OverflowError:
+        raise ValueError(f"{name} is too large for a float") from None
+    if not np.isfinite(out):
+        raise ValueError(f"{name} must be finite; got {out}")
+    if lo is not None and out < lo:
+        raise ValueError(f"{name} must be at least {lo}; got {out}")
+    if above is not None and not out > above:
+        raise ValueError(f"{name} must be {'positive' if above == 0 else f'greater than {above}'}; got {out}")
+    if hi is not None and out > hi:
+        raise ValueError(f"{name} must be at most {hi}; got {out}")
+    return out
 
 
 def integral(name: str, value, *, lo: int | None = None, hi: int | None = None) -> int:
     """``value`` as an int: a whole number (an int, or a float equal to
     one), never a bool, within [``lo``, ``hi``] where given."""
+    value = _scalar(value)
     if isinstance(value, (bool, np.bool_)):
         raise TypeError(f"{name} is a whole number, not a bool ({value!r})")
     if isinstance(value, numbers.Integral):

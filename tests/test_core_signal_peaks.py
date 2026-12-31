@@ -3,6 +3,9 @@ held to scipy where scipy has them, and the picker that composes them."""
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+from typing import ClassVar
+
 import numpy as np
 import pytest
 import torch
@@ -26,6 +29,7 @@ from constellation.core.signal.peaks import (
     WalkOut,
     make_stage,
 )
+from constellation.core.signal.peaks.stages import Stage
 
 
 def _trace(y: np.ndarray, count: np.ndarray) -> Trace:
@@ -367,7 +371,7 @@ def test_distance_suppression_of_25000_candidates_in_a_row_stays_small() -> None
     from pathlib import Path
 
     code = (
-        "import resource, torch\n"
+        "import resource, sys, torch\n"
         "from constellation.core.signal.peaks.detect import select_by_distance\n"
         "m = 25000\n"
         "pos = (torch.arange(m) * 2 + 1).unsqueeze(0)\n"
@@ -375,7 +379,9 @@ def test_distance_suppression_of_25000_candidates_in_a_row_stays_small() -> None
         "before = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss\n"
         "keep = select_by_distance(pos, prio, torch.ones(1, m, dtype=torch.bool), 4)\n"
         "after = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss\n"
-        "print(int(keep.sum()), (after - before) // 1024)\n"
+        # ru_maxrss is KiB on Linux but bytes on macOS
+        "scale = 1024 * 1024 if sys.platform == 'darwin' else 1024\n"
+        "print(int(keep.sum()), (after - before) // scale)\n"
     )
     out = subprocess.run([sys.executable, "-c", code], cwd=Path(__file__).resolve().parents[1], capture_output=True,
                          text=True, timeout=300, check=True)  # fmt: skip
@@ -428,3 +434,79 @@ def test_a_batch_with_no_samples_or_no_rows_has_no_peaks() -> None:
     for shape in ((3, 0), (0, 12), (2, 4, 0)):
         p = picker(torch.zeros(shape, dtype=torch.float64))
         assert p.valid.shape == (*shape[:-1], 0) and p.apex_x.shape == (*shape[:-1], 0)
+
+
+def test_a_row_whose_baseline_is_undefined_has_no_areas() -> None:
+    """A baseline of NaN (no anchors to fit) was read as 0, so the whole
+    background went into the area of each peak."""
+    x = torch.arange(400, dtype=torch.float64)
+    line = 50.0 * torch.exp(-((x - 200.0) ** 2) / 50.0)
+    noise = 0.05 * torch.randn(400, dtype=torch.float64, generator=torch.Generator().manual_seed(0))
+    # The second row is all signal: no run of quiet samples in it.
+    busy = 1000.0 + line + 300.0 * torch.sin(x / 2.0)
+    picker = PeakPicker(detect=LocalMaxima(), baseline=make_stage("baseline", "polynomial", k=0.05, min_width=300))
+    quiet = PeakPicker(detect=LocalMaxima(), baseline=make_stage("baseline", "polynomial", degree=1))
+    undefined = picker(torch.stack([busy, 1000.0 + line + noise]))
+    assert bool(undefined.valid.any())
+    assert torch.isnan(undefined.area).all() and torch.isnan(undefined.snr).all()
+    assert bool((undefined.left[undefined.valid] == -1).all())
+    fitted = quiet((1000.0 + line + noise)[None])
+    best = int(torch.argmax(torch.nan_to_num(fitted.height, nan=-1.0)))
+    assert float(fitted.area[0, best]) == pytest.approx(float(line.sum()), rel=0.05)
+
+
+@pytest.mark.parametrize("detect", [LocalMaxima(min_snr=20.0), MatchedFilter(widths=(4.0,), threshold=5.0), RobustZ(k=20.0)])
+def test_no_peak_stands_a_known_height_above_an_undefined_baseline(detect) -> None:
+    """``min_snr`` was judged above 0, so on a background of 1000 every
+    ripple of the noise passed; ``RobustZ`` found nothing."""
+    x = torch.arange(400, dtype=torch.float64)
+    noise = torch.randn(400, dtype=torch.float64, generator=torch.Generator().manual_seed(0))
+    y = 1000.0 + 60.0 * torch.exp(-((x - 200.0) ** 2) / 50.0) + noise
+    undefined = make_stage("baseline", "polynomial", k=1e-6, min_width=300)
+    assert torch.isnan(undefined(y[None], torch.ones(1, 400, dtype=torch.bool))).all()
+    for baseline, found in ((undefined, 0), (make_stage("baseline", "polynomial", degree=1), 1)):
+        peaks = PeakPicker(detect=detect, baseline=baseline, noise=DiffMad())(y[None])
+        assert int(peaks.valid.sum()) == found
+
+
+@dataclass(frozen=True)
+class _UndefinedWhereHigh(Stage):
+    """A baseline of 0, undefined for a row that stands above 500."""
+
+    kind: ClassVar[str] = "baseline"
+    name: ClassVar[str] = "undefined_where_high"
+
+    def __call__(self, y, valid):
+        high = torch.nanmean(y, -1, keepdim=True) > 500.0
+        return torch.where(valid & ~high, 0.0, float("nan")).to(torch.float64)
+
+
+def test_an_undefined_baseline_of_either_trace_leaves_no_measure_above_it() -> None:
+    x = torch.arange(400, dtype=torch.float64)
+    line = 60.0 * torch.exp(-((x - 200.0) ** 2) / 50.0)
+    line = line + 0.05 * torch.randn(400, dtype=torch.float64, generator=torch.Generator().manual_seed(0))
+    picker = PeakPicker(detect=LocalMaxima(prominence=20.0), noise=DiffMad(), baseline=_UndefinedWhereHigh())
+    good = picker(line, boundary_trace=line)
+    assert int(good.valid.sum()) == 1 and bool(torch.isfinite(good.snr[good.valid]).all())
+    for y, boundary in ((1000.0 + line, None), (line, 1000.0 + line)):
+        peaks = picker(y, boundary_trace=boundary)
+        assert int(peaks.valid.sum()) == 1
+        for measure in (peaks.snr, peaks.area, peaks.width):
+            assert torch.isnan(measure).all()
+
+
+def test_the_matched_filter_answers_beside_samples_without_a_baseline() -> None:
+    x = torch.arange(200, dtype=torch.float64)
+    base = torch.zeros(1, 200, dtype=torch.float64)
+    base[0, 108:112] = float("nan")
+    trace = Trace(y=60.0 * torch.exp(-((x - 100.0) ** 2) / 8.0)[None], x=x[None], count=torch.tensor([200]),
+                  valid=torch.ones(1, 200, dtype=torch.bool), baseline=base)  # fmt: skip
+    found = MatchedFilter(threshold=5.0)(trace)
+    assert 100 in found.apex[found.valid].tolist()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_no_noise_is_unknown_on_the_device_asked_from() -> None:
+    y = torch.zeros(1, 4, dtype=torch.float64, device="cuda")
+    trace = Trace(y=y, x=y, valid=torch.ones_like(y, dtype=torch.bool), count=torch.tensor([4], device="cuda"))
+    assert trace.noise_at(torch.tensor([[0]], device="cuda")).device.type == "cuda"

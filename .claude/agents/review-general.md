@@ -21,6 +21,11 @@ files in `.claude/agents/`), in this order, about an hour in all:
    the change's tests (R13); only `fails-before` is evidence. Check that each one's `at file:line` is
    the assertion that names the fix, and that each refusal or guard the change adds has a test that
    asserts its exit status or exception (remove the guard: a test must turn red).
+7. **Numerical defaults**, where the change has any. Run each estimator and fit on input that is mostly
+   signal (60 to 95 % of the row, several seeds), on a short record resampled 16 times, and on a steep
+   background, and measure what is kept. Repeat it over the range of points *measured* (a record 8 times
+   as long, not only a longer zero-fill), and on both sides of the crossover of any default that is the
+   larger or smaller of two terms, and for features as wide as the default itself. An iterative fit that stops at its limit says so.
 
 When you are the **final check** after the last fix round, review only the fix diff you are given: the
 neighbour attack on each fix (`docs/development/reviewer-common.md`) and item 6 come first.

@@ -40,12 +40,16 @@ class Trace:
         return tuple(self.y.shape)  # type: ignore[return-value]
 
     def baseline_or_zero(self) -> torch.Tensor:
-        return torch.zeros_like(self.y) if self.baseline is None else torch.nan_to_num(self.baseline, nan=0.0)
+        """The baseline, 0 for a trace no stage gave one. Where a stage did
+        and could not say (a fit through too few samples) it stays NaN, so
+        that a height above it is unknown and fails every minimum; it was
+        read as 0 until 2026-12-31."""
+        return torch.zeros_like(self.y) if self.baseline is None else self.baseline
 
     def noise_at(self, index: torch.Tensor) -> torch.Tensor:
         """The noise sigma at compacted positions ``index [B, M]`` (NaN where none)."""
         if self.noise is None:
-            return torch.full(index.shape, float("nan"), dtype=torch.float64)
+            return torch.full(index.shape, float("nan"), dtype=torch.float64, device=index.device)
         if self.noise.dim() == 1:
             return self.noise.unsqueeze(-1).expand(index.shape).to(torch.float64)
         return torch.gather(self.noise.to(torch.float64), -1, index.clamp(min=0))

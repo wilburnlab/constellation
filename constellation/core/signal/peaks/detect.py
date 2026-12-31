@@ -246,6 +246,7 @@ class LocalMaxima(Stage):
     rel_height: float = 0.5
     plateau_size: int | tuple | None = None
     min_snr: float | None = None
+    bounds: ClassVar = {"distance": {"lo": 1}, "wlen": {"lo": 2}, "rel_height": {"lo": 0}, "plateau_size": {"lo": 0}}
     kind: ClassVar[str] = "detect"
     name: ClassVar[str] = "local_maxima"
     version: ClassVar[int] = 2  # 2026-11-11: widths at rel_height 0 as scipy's
@@ -267,11 +268,10 @@ class LocalMaxima(Stage):
             right_n = torch.gather(y, -1, (p + 1).clamp(max=y.shape[-1] - 1))
             valid &= _pass(h - left_n, self.threshold) & _pass(h - right_n, self.threshold)
         if self.min_snr is not None:
+            # NaN where the baseline is undefined, which passes no minimum.
             base = torch.gather(trace.baseline_or_zero(), -1, p)
             valid &= (h - base) >= self.min_snr * trace.noise_at(p)
         if self.distance is not None:
-            if self.distance < 1:
-                raise ValueError("distance must be at least 1 sample")
             valid &= select_by_distance(pos, h, valid, math.ceil(self.distance))
         table = RangeTable.build(y, count)
         prom, lb, rb = prominences(table, y, pos, self.wlen)
@@ -326,15 +326,18 @@ class MatchedFilter(Stage):
     template: str = "gaussian"
     threshold: float = 3.0
     distance: float | None = None
+    bounds: ClassVar = {"widths": {"above": 0}, "template": {"choices": ("gaussian", "ricker")}, "distance": {"above": 0}}
     kind: ClassVar[str] = "detect"
     name: ClassVar[str] = "matched_filter"
     version: ClassVar[int] = 2
 
     def __call__(self, trace: Trace) -> Candidates:
-        y, valid = trace.y, trace.valid
+        base = trace.baseline_or_zero()
+        # A sample whose baseline is undefined has no height to answer with.
+        y, valid = trace.y, trace.valid & ~torch.isnan(base)
         b, n = y.shape
         w = valid.to(torch.float64).reshape(b, 1, n)
-        v = torch.where(valid, y - trace.baseline_or_zero(), torch.full_like(y, float("nan"))).to(torch.float64)
+        v = torch.where(valid, y - base, torch.full_like(y, float("nan"))).to(torch.float64)
         # The response is unchanged by an offset; taking the row's median
         # out first makes a constant row exactly zero, with no rounding.
         v = v - torch.nanmedian(v, dim=-1, keepdim=True).values
@@ -400,6 +403,7 @@ class RobustZ(Stage):
     k_low: float = 1.0
     min_length: int = 2
     window: int = 51
+    bounds: ClassVar = {"min_length": {"lo": 1}, "window": {"lo": 1}}
     kind: ClassVar[str] = "detect"
     name: ClassVar[str] = "robust_z"
 

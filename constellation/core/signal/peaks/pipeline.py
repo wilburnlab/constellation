@@ -45,12 +45,14 @@ from constellation.core.signal.peaks.boundaries import Valley
 from constellation.core.signal.peaks.measures import measure
 from constellation.core.signal.peaks.refine import NoRefine, x_at
 from constellation.core.signal.peaks.stages import Stage, stage_from_identity
+from constellation.core.validate import integral
 
 __all__ = ["PeakPicker"]
 
 #: Bump when what a picker computes around its stages changes. 2
 #: (2026-11-11): a boundary trace's holes, the detector's baseline, and a
-#: last sample's x beside padding.
+#: last sample's x beside padding. (2026-12-31's handling of an undefined
+#: baseline needed no bump: no baseline stage released before then could give one.)
 PICKER_VERSION = 2
 
 
@@ -67,6 +69,10 @@ class PeakPicker:
     refine: Stage = NoRefine()
     max_peaks: int = 8
     recenter: int = 2
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "max_peaks", integral("max_peaks", self.max_peaks, lo=1))
+        object.__setattr__(self, "recenter", integral("recenter", self.recenter, lo=0))
 
     def _stages(self) -> dict[str, Stage | None]:
         return {"smooth": self.smooth, "baseline": self.baseline, "noise": self.noise, "detect": self.detect,
@@ -151,7 +157,10 @@ class PeakPicker:
             cand = cand.take(order)
         apex = torch.where(cand.valid, cand.apex, -1)
         boundary_apex = apex if boundary_trace is None else _recenter(bnd, apex, self.recenter)
-        # The rules bound only the peaks they have an apex for.
+        # The rules bound only the peaks they have an apex for, on a row
+        # whose baseline is defined.
+        undefined = _undefined_baseline(det) | _undefined_baseline(bnd)
+        boundary_apex = torch.where(undefined, torch.full_like(boundary_apex, -1), boundary_apex)
         bounded = cand.valid & (boundary_apex >= 0)
         left, right = self.boundaries(bnd, replace(cand, valid=bounded), boundary_apex.clamp(min=0))
         left = torch.where(bounded, left, -1)
@@ -179,7 +188,7 @@ class PeakPicker:
             right_base=back(measures["right_base"]),
             height=shaped(measures["height"]),
             prominence=shaped(measures["prominence"]),
-            snr=shaped(measures["snr"]),
+            snr=shaped(torch.where(undefined, nan, measures["snr"])),
             score=shaped(torch.where(cand.valid, cand.score, nan)),
             width=shaped(measures["width"]),
             area=shaped(measures["area"]),
@@ -207,6 +216,17 @@ def _no_peaks(lead: tuple[int, ...]) -> Peaks:
         else:
             out[f.name] = torch.zeros(shape, dtype=torch.float64)
     return Peaks(**out)
+
+
+def _undefined_baseline(trace: Trace) -> torch.Tensor:
+    """``[B, 1]``: rows whose baseline stage gave no value at a valid sample
+    (a fit through too few baseline samples). Read as a baseline of 0, as it
+    was until 2026-12-31, it put the whole background into the peaks' areas;
+    such a row's peaks have an apex and a height, and no measure taken above
+    a baseline."""
+    if trace.baseline is None:
+        return torch.zeros(trace.y.shape[0], 1, dtype=torch.bool, device=trace.y.device)
+    return (trace.valid & torch.isnan(trace.baseline)).any(-1, keepdim=True)
 
 
 def _recenter(trace: Trace, apex: torch.Tensor, reach: int) -> torch.Tensor:

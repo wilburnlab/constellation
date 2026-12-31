@@ -101,6 +101,7 @@ class Fraction(Stage):
     Gaussian's bounds went from [42, 58] to [43, 100]."""
 
     fraction: float = 0.05
+    bounds: ClassVar = {"fraction": {"lo": 0, "hi": 1}}
     kind: ClassVar[str] = "boundaries"
     name: ClassVar[str] = "fraction"
     version: ClassVar[int] = 2
@@ -128,6 +129,7 @@ class WalkOut(Stage):
     half: float = 0.5
     rise: int = 2
     max_extent: int = 1 << 16
+    bounds: ClassVar = {"stop": {"lo": 0}, "half": {"lo": 0}, "rise": {"lo": 0}, "max_extent": {"lo": 1}}
     kind: ClassVar[str] = "boundaries"
     name: ClassVar[str] = "walk_out"
     version: ClassVar[int] = 2  # 2026-11-11: a boundary trace's holes
