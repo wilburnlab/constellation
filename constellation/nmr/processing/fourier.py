@@ -5,9 +5,10 @@ frequency offset ``(k − N//2) · sw_hz / N`` from the carrier, ascending
 (``reference.hz_axis``). That is the reverse of the order TopSpin displays
 and nmrglue's unit conversion indexes (index 0 the highest ppm), which
 matters when a first-order phase is copied from those programs
-(``phase.phase_correct``). Whether Bruker's quadrature sense puts a
-positive offset at higher ppm has not yet been checked against TopSpin on
-real data (``docs/plans/nmrwelder-port.md``).
+(``phase.phase_correct``). A positive offset is a higher ppm: on 37 real
+Bruker spectra ``(O1 + offset) / SF`` gives TopSpin's own ppm axis, TopSpin's
+point ``i`` being index ``(N − i) mod N`` here
+(``tests/test_nmr_real_spectrum.py`` holds one of them).
 
 **The first-point correction.** The DFT is the rectangle rule for the
 integral ``∫ x(t) exp(−2πift) dt``; the trapezoid rule gives the end

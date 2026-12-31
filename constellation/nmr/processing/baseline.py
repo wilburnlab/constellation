@@ -1,14 +1,35 @@
 """Baseline correction of an NMR spectrum, by any registered baseline stage.
 
 The methods are ``core.signal.baseline``'s, through the peak-detection
-stage registry (``core.signal.peaks.BASELINES``): ``arpls`` (the default;
-no baseline regions needed), ``whittaker`` and ``polynomial`` (through the
+stage registry (``core.signal.peaks.BASELINES``): ``arpls`` (no baseline
+regions needed), ``whittaker`` and ``polynomial`` (through the
 samples ``baseline_anchors`` finds), ``rolling_quantile``, ``opening``,
 ``snip`` (which count samples, so their ``window`` or ``iterations`` must
 be given), or any stage registered later. :func:`subtract_baseline` fits
 the chosen stage to the absorption-mode (real) spectrum, subtracts it from
 the real part, and records the stage's ``identity()`` in the processing
 history, so a baseline step is as reproducible as the steps before it.
+
+**None is a default, because none can be trusted on a protein.** On 37 real
+proton spectra of proteins in water (500 MHz, 0.13 s acquired), the amide
+region (6.2 to 10.2 ppm) kept this much of its area, measured against a
+straight line between the empty stretches beside it:
+
+==============  ======  ============  ==================
+Stage           Median  Range         Warned or refused
+==============  ======  ============  ==================
+``arpls``       1 %     0 to 34 %     37 of 37
+``whittaker``   22 %    -47 to 95 %   0 of 37
+``polynomial``  37 %    1 to 101 %    4 of 37 (refused)
+==============  ======  ============  ==================
+
+``cycles`` of 1 to 4 (``arpls``) or 2 and 4 (``whittaker``), and for
+``whittaker`` windows of 120 and 240 Hz, did not mend it. The lines overlap
+into an envelope so smooth that ``baseline_anchors`` takes much of it (a
+median of 42 % of the amide samples) for baseline. **Compare the corrected
+spectrum with the uncorrected one before using any area from it**; a method
+that holds on such spectra is issue #145. The figures below are from
+simulated spectra, whose separate or random lines are kinder.
 
 **Stiffness.** The penalized fits (``arpls``, ``whittaker``) take a stiffness
 ``lam`` by sample, whose effect changes with every zero-fill, so a stage
@@ -138,7 +159,7 @@ _FLOOR = 1e-8
 _FITS = ("arpls", "whittaker", "polynomial")
 
 
-def subtract_baseline(table: pa.Table, stage="arpls", *, cycles: float | None = None, **parameters) -> pa.Table:
+def subtract_baseline(table: pa.Table, stage, *, cycles: float | None = None, **parameters) -> pa.Table:
     """The spectrum less a baseline of its real part.
 
     Parameters
@@ -148,6 +169,8 @@ def subtract_baseline(table: pa.Table, stage="arpls", *, cycles: float | None = 
     stage : str or Stage
         A ``core.signal.peaks.BASELINES`` stage, or its name, made with
         ``parameters`` (e.g. ``subtract_baseline(t, "arpls", lam=1e6)``).
+        There is no default: none of them keeps the area of a real protein
+        spectrum (module docstring).
     cycles : float, optional
         For a stage named that takes ``lam``: how many periods across the
         sweep width the curve follows at half amplitude (default 8; module
@@ -218,7 +241,7 @@ def subtract_baseline(table: pa.Table, stage="arpls", *, cycles: float | None = 
             warnings.warn(
                 f"the {stage.name} baseline misses the parts of this spectrum that look like plain noise. It bends "
                 "faster than the curve can follow (give more cycles=), or lines crowd most of the sweep and it runs "
-                'through them (try stage="whittaker"; with a window= at least three lines wide), or the ripple '
+                "through them (no stage is safe there: compare with the uncorrected spectrum), or the ripple "
                 "of an FID cut off before it decayed is taken for noise.",
                 stacklevel=2,
             )

@@ -56,6 +56,10 @@ def phase_correct(
     and nmrglue index from the high-ppm end and pivot elsewhere (nmrglue's
     ``ps`` at index 0), so a ``ph1`` copied from them needs its sign and
     pivot translated; values are not interchangeable as they stand.
+    TopSpin's spectrum is the complex conjugate of the one here, so its
+    zero-order phase changes sign: ``ph0 = -PHC0`` (checked on 37 real
+    spectra). All of them had ``PHC1 = 0``, so how ``PHC1`` translates is
+    still unchecked.
 
     Parameters
     ----------

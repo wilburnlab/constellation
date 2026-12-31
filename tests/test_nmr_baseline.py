@@ -53,7 +53,7 @@ def test_subtract_baseline_logs_the_stage_identity(tmp_path: Path) -> None:
 def test_subtract_baseline_refuses_an_fid_and_a_non_baseline_stage(tmp_path: Path) -> None:
     fid = read_synthetic(tmp_path, n_complex=128, DTYPA=2).primary
     with pytest.raises(ValueError, match="freq domain"):
-        baseline.subtract_baseline(fid)
+        baseline.subtract_baseline(fid, "arpls")
     spectrum = fourier.fft(fid)
     with pytest.raises(KeyError):
         baseline.subtract_baseline(spectrum, "no_such_baseline")
@@ -81,19 +81,19 @@ def _area(table, hz: float, width: float) -> float:
 
 @pytest.mark.parametrize("zero_fill", [1, 2, 4])
 @pytest.mark.parametrize("width, least", [(3.0, 0.99), (10.0, 0.98), (20.0, 0.96)])
-def test_the_default_baseline_keeps_a_lines_area(tmp_path: Path, width: float, least: float, zero_fill: int) -> None:
+def test_arpls_keeps_a_lines_area(tmp_path: Path, width: float, least: float, zero_fill: int) -> None:
     """At a fixed lam per sample a 20 Hz line kept under 0.8 of its area, and less after a zero-fill."""
     spectrum = _spectrum(tmp_path, [(700.0, width, 1.0)], zero_fill=zero_fill)
-    kept = _area(baseline.subtract_baseline(spectrum), 700.0, width) / _area(spectrum, 700.0, width)
+    kept = _area(baseline.subtract_baseline(spectrum, "arpls"), 700.0, width) / _area(spectrum, 700.0, width)
     assert least < kept < 1.01
 
 
-def test_the_default_baseline_removes_the_roll_of_corrupted_first_samples(tmp_path: Path) -> None:
+def test_arpls_removes_the_roll_of_corrupted_first_samples(tmp_path: Path) -> None:
     lines = [(700.0, 3.0, 1.0), (-1500.0, 2.0, 0.5)]
     clean = fid_to_complex(_spectrum(tmp_path, lines)).real
     rolled = _spectrum(tmp_path, lines, corrupt=(4.0, -3.0, 2.0j, 1.0))
     assert float((fid_to_complex(rolled).real - clean).abs().median()) > 1.0
-    out = fid_to_complex(baseline.subtract_baseline(rolled)).real
+    out = fid_to_complex(baseline.subtract_baseline(rolled, "arpls")).real
     far = slice(500, -500)
     assert float((out - clean)[far].abs().median()) < 0.15
 
@@ -102,11 +102,11 @@ BOTH_SIGNS = [(-2000.0, 3.0, 1.0), (-500.0, 3.0, -1.0), (900.0, 3.0, 1.0), (2500
 
 
 @pytest.mark.filterwarnings("ignore::UserWarning")
-def test_the_default_baseline_does_not_delete_negative_lines(tmp_path: Path) -> None:
+def test_arpls_does_not_delete_negative_lines(tmp_path: Path) -> None:
     """A negative line of -1588 came out at -5. Some of its area is still
     lost (the step warns, and the next test has the stage that keeps it)."""
     spectrum = _spectrum(tmp_path, BOTH_SIGNS)
-    out = baseline.subtract_baseline(spectrum)
+    out = baseline.subtract_baseline(spectrum, "arpls")
     for hz, width, _ in BOTH_SIGNS:
         assert _area(out, hz, width) / _area(spectrum, hz, width) > 0.75
 
@@ -114,14 +114,14 @@ def test_the_default_baseline_does_not_delete_negative_lines(tmp_path: Path) -> 
 def test_lines_of_both_signs_warn_under_arpls_and_keep_their_area_under_whittaker(tmp_path: Path) -> None:
     spectrum = _spectrum(tmp_path, BOTH_SIGNS)
     with pytest.warns(UserWarning, match="both signs"):
-        out = baseline.subtract_baseline(spectrum)
+        out = baseline.subtract_baseline(spectrum, "arpls")
     assert unpack_metadata(out.schema.metadata)["x.nmr.processing_history"][-1]["params"]["samples_below"] > 0
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         out = baseline.subtract_baseline(spectrum, "whittaker")
         for hz, width, _ in BOTH_SIGNS:
             assert _area(out, hz, width) / _area(spectrum, hz, width) == pytest.approx(1.0, abs=0.02)
-        baseline.subtract_baseline(_spectrum(tmp_path, [(700.0, 3.0, 1.0)], noise=0.02))
+        baseline.subtract_baseline(_spectrum(tmp_path, [(700.0, 3.0, 1.0)], noise=0.02), "arpls")
 
 
 @pytest.mark.filterwarnings("ignore::UserWarning")
@@ -175,7 +175,7 @@ def test_a_blanked_region_does_not_take_the_baseline(tmp_path: Path, stage: str)
 def test_cycles_outside_the_spectrum_are_refused(tmp_path: Path, cycles: float) -> None:
     spectrum = _spectrum(tmp_path, [(700.0, 3.0, 1.0)], n=2048)
     try:
-        baseline.subtract_baseline(spectrum, cycles=cycles)
+        baseline.subtract_baseline(spectrum, "arpls", cycles=cycles)
     except ValueError:
         return
     except OverflowError as e:
@@ -186,11 +186,11 @@ def test_cycles_outside_the_spectrum_are_refused(tmp_path: Path, cycles: float) 
 def test_the_arpls_warning_sees_a_modest_negative_line_and_no_false_one(tmp_path: Path) -> None:
     """25 sigma under the baseline warns; a clean spectrum, with or without noise, does not."""
     with pytest.warns(UserWarning, match="both signs"):
-        baseline.subtract_baseline(_spectrum(tmp_path, [(700.0, 3.0, 1.0), (-900.0, 3.0, -0.3)], noise=0.02))
+        baseline.subtract_baseline(_spectrum(tmp_path, [(700.0, 3.0, 1.0), (-900.0, 3.0, -0.3)], noise=0.02), "arpls")
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         for noise in (0.0, 0.02):
-            baseline.subtract_baseline(_spectrum(tmp_path, [(700.0, 3.0, 1.0), (-900.0, 5.0, 0.3)], noise=noise))
+            baseline.subtract_baseline(_spectrum(tmp_path, [(700.0, 3.0, 1.0), (-900.0, 5.0, 0.3)], noise=noise), "arpls")
 
 
 @pytest.mark.parametrize("n, zero_fill, window", [(2048, 1, 33), (2048, 4, 129), (65536, 1, 395)])
@@ -293,12 +293,12 @@ def test_a_baseline_that_misses_the_noise_is_warned_of(tmp_path: Path) -> None:
     spectrum = _spectrum(tmp_path, [(700.0, 3.0, 1.0)], n=8192, noise=0.02)
     rolled = _roll(spectrum, 180.0, 3.0)
     with pytest.warns(UserWarning, match="misses"):
-        out = baseline.subtract_baseline(rolled)
+        out = baseline.subtract_baseline(rolled, "arpls")
     assert unpack_metadata(out.schema.metadata)["x.nmr.processing_history"][-1]["params"]["misses_baseline"] is True
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         for table, cycles in ((rolled, 30), (_roll(spectrum, 180.0, 1.0), None), (spectrum, None)):
-            out = baseline.subtract_baseline(table, cycles=cycles)
+            out = baseline.subtract_baseline(table, "arpls", cycles=cycles)
             assert unpack_metadata(out.schema.metadata)["x.nmr.processing_history"][-1]["params"]["misses_baseline"] is False
 
 

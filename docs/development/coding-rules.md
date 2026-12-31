@@ -385,12 +385,13 @@ The four functions that still fail are strict expected failures there. A new mod
 
 ## R21. A default holds when the sampling changes
 
-*Prevents SCI. Evidence: 11 findings in one change, 4 High. Example: a baseline stiffness of 1e5 per sample
+*Prevents SCI. Evidence: 12 findings in one change, 5 High. Example: a baseline stiffness of 1e5 per sample
 took a fifth of a 20 Hz NMR line's area, and more once the FID was zero-filled. The fix set the stiffness
 from the sweep and left the same stage's window in samples, so the next round found it again. A noise
 sigma from neighbouring differences, which takes samples to be independent, read 0.1 to 0.3 of the truth
 after line broadening and zero-filling. Widened 2026-12-31: the window, by then in Hz, still failed on long
-acquisitions, on narrow sweeps and on lines as wide as itself, each found by a later check.*
+acquisitions, on narrow sweeps and on lines as wide as itself, each found by a later check. Tuned on simulated
+spectra through eight reviews, the default then kept 1 % of the amide area of real protein spectra (median of 37).*
 
 - A default window, stiffness, width or tolerance is given in the axis's unit (Hz, s, m/z, a share of the
   sweep), or derived from the data. A generic function that can only count samples says so, and its
@@ -398,12 +399,14 @@ acquisitions, on narrow sweeps and on lines as wide as itself, each found by a l
 - A default is tried over the whole range it is meant for: record lengths as *measured* (not only
   zero-filled), axis widths, and feature widths up to its own. One that is the larger or smaller of two
   terms is tried on both sides of the crossover. Where it fails, the docstring says so.
+- A default that decides a result is tried on real data of the kind it is meant for before it is a default.
+  Until then the argument is required, and the docstring says what it has been tried on.
 - An estimator states what it assumes of neighbouring samples (independent, evenly spaced) and is not
   used after a step that breaks it (zero-filling, smoothing, interpolation).
 
 *Check:* review. Proposed: a resampling fixture. The same signal at 1, 2 and 4 times the points, through
 every default, gives the same answer within a stated tolerance
-(`test_the_default_baseline_keeps_a_lines_area` and
+(`test_arpls_keeps_a_lines_area` and
 `test_a_fit_through_anchors_keeps_the_same_area_after_a_zero_fill` are the first instances).
 [`scripts/bench-nmr-baseline.py`](../../scripts/bench-nmr-baseline.py) runs the NMR baseline's defaults over acquisition lengths, sweep widths and line widths.
 
