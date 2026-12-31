@@ -1,0 +1,349 @@
+# Coding rules
+
+These rules come from defects that reviews found, not from taste. Each one names the root-cause category
+it prevents (the categories are defined in [review.md](review.md#categories)), the evidence for it, and
+how it is checked. They apply to the whole package: `core`, every domain module, `viz` and the CLI.
+
+The rules are the *parameters* of our development process and are expected to change. A review that
+finds a defect a rule should have prevented strengthens that rule's check. A defect class with no rule
+gets a new one when it is seen in two different changes, or once at High with an obvious general form,
+and only after checking that no existing rule can be widened to cover it. A rule that has caught
+nothing across the reviews that covered it is a candidate for removal. New and removed rules are
+approved by the PI. [review.md](review.md) describes that loop; [findings-ledger.tsv](findings-ledger.tsv)
+and [review-runs.tsv](review-runs.tsv) are its record.
+
+**Check status** says how a rule is enforced today:
+- *mechanical*: a test, lint or script fails when the rule is broken;
+- *review*: a reviewer's checklist item, until a mechanical check exists;
+- *proposed*: a mechanical check is sketched but not built.
+
+The goal is that every rule ends up mechanical.
+
+Evidence counts are from the first ledger: 248 findings in Codex's reviews of the ladder-evidence stack,
+2026-12 ([analysis](../reviews/ladder-evidence-findings-2026-12-25.md)). Rules first written for one
+module are stated here in the general form.
+
+---
+
+## R1. Validate once, in a shared helper, before any cast, clamp or allocation
+
+*Prevents VAL (and the boundary half of UNK, R3). Evidence: 39 findings. Example: a cap of 33,000 cast to int16 on the disk path
+only, giving −32,536. A fold of `True`, `1.5` or `−1.1` silently became 1, 1 and "pooled".*
+
+- Every `__post_init__`, `from_dict` / `from_tables` / deserializer and CLI parser validates its
+  inputs, and refuses bad ones, before it casts or clamps them.
+- Integers reject `bool` and non-integral floats, and their bounds come from the storage type they will
+  be written as.
+- Floats say whether NaN and ±inf are allowed. A nullable column is filled row by row from its
+  documented default, or refused; never filled from the first row's value.
+- A fix for a validation finding validates the *class* of input, not the reproduced value.
+  The same hole survived three rounds when each fix rejected only the value in the last report.
+
+*Check:* partly mechanical. [`core.validate`](../../constellation/core/validate.py) exists, with
+`integral(name, value, *, lo, hi)`, `integral_array` and `probability_array`, and the ladder code uses
+it. Proposed: extend it (`finite`, `nonempty`, bounds from an Arrow storage type) and use it in every
+module, plus a `hostile_values` pytest fixture (NaN, ±inf, −0.0, None, True, 2.5, −1, 0,
+dtype max + 1, an empty table, a column with some nulls) fed to every field of every public settings
+class and every column of every `from_tables`; each must raise or round-trip exactly.
+
+## R2. A guard lives in the lowest exported function whose invariant it protects
+
+*Prevents GUARD. Evidence: 13. Example: a memory guard added to a method while the exported function
+that does the work still bypassed it, and the same for a validator that lived only in the reducers.*
+
+- Methods, reducers, wrappers and CLI handlers call the guarded function; the guard is never only in
+  the caller.
+- No early return comes before validation: an empty input must not skip a refusal.
+- A budget (memory, rows, time) is passed through every fallback path.
+
+*Check:* review. Proposed: an entry-point matrix. For each guard's error message, every public
+callable that reaches the guarded computation raises on the same bad input.
+
+## R3. Unknown is explicit
+
+*Prevents UNK. Evidence: 14, 6 High. Example: an empty histogram fitted to κ = exp(−6), the solver's
+lower bracket. No precursor anchor gave purity 0 with `complete=True`. NaN evidence ranked first.*
+
+- A quantity that cannot be measured is null with a reason, never 0, NaN or a sentinel standing in
+  for a value.
+- A solver whose target is unreachable reports `unsupported`; it never returns its bracket end.
+- Integer columns use Arrow nulls, never in-band sentinels such as `INT64_MAX` or `-1`. The project's
+  `-1.0` "not observed" sentinel in older float fields is the exception, and is not extended.
+
+*Check:* proposed. A lint for `nan_to_num`, `fill_null`/`fillna` on inputs, and new integer
+sentinels. A shared bracket-solver wrapper returning `(value, status)`.
+
+## R4. One definition, one function
+
+*Prevents DUAL. Evidence: 27 findings, 14 of them High; the largest source of Highs. Example: a ratio's
+numerator and denominator used different masks. A constructor and a deserializer built different
+objects. An EM fitted with one chance model and returned another. A home-made ProForma parser was used
+instead of `parse_proforma`.*
+
+- A quantity used in two places (fit and score, numerator and denominator, constructor and
+  deserializer, in-memory and on-disk path, wrapper and direct call) comes from one shared function.
+- A ratio's two sides take the same mask object.
+- Shared vocabularies have one parser each: ProForma through `core.sequence.proforma`, masses and
+  constants from `core.chem`, FASTA through `core.io.fasta`.
+
+*Check:* proposed. A round-trip test for every plan, settings and library class:
+`from_tables(x.to_tables())` equals `x` and a fresh build, field by field. A "fit reproduces score"
+test on every path, including fallbacks. A lint for float literals that match `core.chem` constants.
+
+## R5. A stage key is the digest of one canonical spec, and the computation reads only that spec
+
+*Prevents KEY. Evidence: 15. Example: a key that omitted the target set and the effective offset. A
+`run_identity` built from file sizes, not contents. `0` and `0.0`, and `0.0` and `−0.0`, giving
+different keys. `("a","bc")` and `("ab","c")` colliding because the digest had no length framing.*
+
+- `core.stages` keys are built from one spec object whose canonical form sorts, length-frames, maps
+  −0.0 to 0.0, unifies int and float, and spells out defaults.
+- Data enters a key by content digest, never by path, size or mtime.
+- A fingerprint digests the whole mapping it certifies.
+
+*Check:* proposed. A key-sensitivity fixture: perturbing each input changes the key exactly when the
+output changes, and no-op perturbations (row order, −0.0, int versus float) do not. An attribute-access
+spy asserting that every setting read during the computation is in the key.
+
+## R6. Changing what a stage writes bumps its version in the same commit, and reuse is refused on a mismatch
+
+*Prevents STALE. Evidence: 11, 8 High. Example: fixes changed a search space's output but not its
+layout version, so `--resume` restored the old defects. A size/mtime cache was defeated by an mmap
+rewrite. Arrays behind a cached key became writable again after a pickle round trip. In sequencing: a
+resume that read stale M-step shards, and a demux directory from before a fix that would have been
+re-stamped as current.*
+
+- Resume compares key *and* version.
+- Readers check the stored schema version before casting.
+- A required new feature writes a marker that old readers reject.
+- Mutable inputs are hashed once per operation, in the parent process. Workers get the digest, or an
+  immutable snapshot that stays immutable after unpickling.
+
+*Check:* proposed. A golden file of `{stage: (version, output digest)}` on a fixed fixture; the test
+fails when a digest changes and its version does not. A resume test that builds at the merge base
+(`git worktree add`) and resumes with HEAD.
+
+## R7. A table crossing a stage boundary carries its producer's identity columns
+
+*Prevents ID. Evidence: 20, 7 High. Example: pass 2 renumbered queries. A decoy was lost because rows
+were grouped by a local query number. One physical point counted as 100 anchors because its key
+included the query.*
+
+- Identity columns travel with the rows: content ids, acquisition or sample, global query or target
+  id, pass, role, decoy set, fold, feature version, parameter key, and the physical key of an
+  observation (for example `(run, level, scan, point_index)` or `(read_id, …)`).
+- Filters preserve global ids (`take`, not renumbering).
+- Joins use the schema's full declared key.
+- Equivalence keys are built from parsed, normalised forms.
+
+*Check:* proposed. Schemas declare their identity columns and key; a test asserts that every producer
+emits them non-null. A `checked_join(left, right, key=Schema.KEY)` that refuses partial keys and a
+non-unique right side.
+
+## R8. A combining step groups by every population dimension, or refuses to mix them
+
+*Prevents MIX. Evidence: 10, 6 High. Example: one fold's data changed another fold's parameters, and an
+older feature version won a held-out score. `concat_tables` kept only the first table's fingerprint. A
+duplicate pruned in both partitions inflated the counts.*
+
+- Folds, acquisitions, samples, modes, feature versions and partitions are grouped by, or a mixture is
+  refused.
+- Partition disjointness is verified before anything is pruned or counted.
+
+*Check:* proposed. A population-invariance helper: add another fold's, sample's or partition's rows,
+and the first group's output must stay bit-identical.
+
+## R9. Bound the work
+
+*Prevents SCALE. Evidence: 28. Example: `pa.concat_tables` and whole-result materialisation between
+stages (invariant 3). Cartesian products built before filtering. `np.diff` over the whole plan inside a
+per-chunk loop. A fix that took a gather from 7.9 to 69 MB.*
+
+- Package code never calls `concat_tables`, `to_pylist` or a whole-result `.table()` on stage data,
+  except in terminal, human-facing exports.
+- Per-chunk code touches only that chunk's rows.
+- An expansion is budgeted on its size before it is filtered.
+- A fix states its memory and time effect, measured.
+
+*Check:* proposed. A grep lint with an allow-list. An `assert_scales(f, sizes, metric)` helper that
+fails when doubling N grows peak memory or a visit counter by more than about 2.5×. A "fixed batch,
+growing plan" test for each per-batch hook.
+
+## R10. Results do not depend on order, chunking, worker count or CPU
+
+*Prevents NUM. Evidence: 10. Example: a batched matmul made masses depend on the compile chunk size, by
+up to 20 Th. File order flipped a fitted parameter. numpy's float32 `log10` differs in its last bit
+between CPU SIMD paths, so GitHub runners binned intensities differently (D65).*
+
+- Sort by the logical key before accumulating floats.
+- No batched linear algebra for values that are compared across runs.
+- One boundary predicate per comparison.
+- Inputs are cast at the boundary, and a float32 transcendental that decides a discrete outcome is
+  computed in float64 and rounded.
+
+*Check:* proposed. A permutation fixture: shuffled rows, reversed files, chunk size 1 versus `None`,
+workers 1 versus 2, all giving byte-identical output digests. Existing layout-parity tests (scan-major
+versus precursor-major) already do part of this for the sweep.
+
+## R11. Every new model quantity has a written definition and an independent oracle
+
+*Prevents SCI. Evidence: 21, 9 High. Example: physically impossible isotope evidence passing a gate.
+Selenium's isotope zero at the wrong mass. An EM that did not ascend on weak support. A transitive
+family closure that merged molecules 42 Da apart.*
+
+- The definition is written in the plan or docstring before the code.
+- The oracle imports nothing from production code and covers a degenerate case.
+- Physical possibility is checked before something counts as evidence.
+- An EM or other iterative fit is checked for ascent on adversarial support: empty bins, one
+  observation, all-null groups.
+
+*Check:* review. Proposed: oracle tests under `tests/oracles/` that a lint keeps free of production
+imports beyond the public API under test.
+
+## R12. Make the environment safe
+
+*Prevents ENV. Evidence: 4. Example: a relative path that broke only in worker processes. A work
+directory inside the input tree.*
+
+- Paths are made absolute when created.
+- Each operation gets a unique work directory, which input discovery excludes.
+- Callables are never sent to worker processes.
+
+*Check:* proposed. A fixture that runs disk tests with two workers after a `chdir`.
+
+## R13. "Fails before" is proven by a script, not asserted
+
+*Prevents TEST. Evidence: 19. Every audit qualified an author's claim that each new test failed before
+the fix. In one round, 16 of 48 "failing" tests failed only because the API did not exist yet. Another
+had 5 of 42 tests that passed on the old code. A test whose numerator and denominator were swapped
+still passed all 102 tests.*
+
+- Each fix's tests are run on the parent's code, with the test harness held at the change. Only an
+  assertion failure in the test body counts as evidence. A missing name or keyword, an error in a
+  fixture or teardown, an unexpected exception, a skip or an xfail does not.
+- The parent fails at the assertion that names the fix: `fails_before.py` prints where (`at
+  tests/test_x.py:42`). A test that fails before only because something unrelated changed, such as
+  an output format, is not evidence for the fix.
+- For the main fixes, monkeypatching the fix out (a mutation) must turn a test red. Every refusal,
+  abort or guard has a test that fails without it. That test asserts the exit status, exception
+  type or message it expects, so a crash cannot pass it. (Found 2026-12-30: four guards in
+  `fails_before.py` could each be removed with every test still passing, and the symlink test passed
+  because the script crashed before reaching the code it was written for.)
+- A differential check (fails-before, a mutation, a before/after comparison) has a control run on the
+  same harness that passes, and, where it judges changes, a negative control: a change that alters no
+  behaviour must come out not caught. A red control means no evidence, never a positive result. A test
+  whose outcome depends on the text being changed (a drift or self-check test) stays out of the runs
+  being judged. (Found 2026-12-30: the first mutation check of `fails_before.py` ran no control, so a
+  test that failed anyway made every mutation read as caught; then a drift test inside the judged
+  runs did the same.)
+- A layout or parallelism test asserts that the fan-out it exercises actually happened.
+- A test's oracle does not import the constants it checks.
+
+*Check:* mechanical for the first point.
+[`scripts/review/fails_before.py`](../../scripts/review/fails_before.py) classifies each new test as
+fails-before, missing-api, error-before, passes-before, skipped-before, not-run-before, fails-now or
+skipped-now, with the line where each fails-before test failed. It never runs in the caller's
+checkout, and `--strict` exits non-zero unless there is evidence. Its own hostile cases are in
+`tests/test_review_fails_before.py`, and
+[`scripts/review/mutate_fails_before.py`](../../scripts/review/mutate_fails_before.py) checks, after a
+passing control run and a no-op that must not be caught, that each of its guards has a test that fails
+without it. Mutation of other code
+is by review.
+
+## R14. No unconditional claim without the command and counts behind it
+
+*Prevents DOC. Evidence: 7. Example: "every finding has a failing test", "byte-identical in off mode",
+"the margin is recoverable", none of which held.*
+
+- "Bounded", "exact", "identical", "every test fails before" and "N× faster" carry the command that
+  showed it and the counts.
+- A decision log's table is generated from R13's output.
+- Evidence that a committed document cites lives in the repo (a test, a script under `scripts/`, a
+  review under `docs/reviews/`), or is reproducible by a command written in the document. It never
+  lives only at a scratch path. (Found 2026-12-30: the ladder plans cited about 46 probe and log
+  files under `/var/tmp`, which a cleanup would have deleted.)
+
+*Check:* review. Proposed: a lint that refuses `/tmp/` and `/var/tmp/` paths in `docs/plans/` and
+`docs/development/` (historical reviews under `docs/reviews/` keep the paths they were written with).
+
+---
+
+The five rules below came from classifying 241 findings of earlier reviews of sequencing, viz,
+annotation and mass-spec code (2026-11 → 12). None of these defect classes appeared in the mass-spec
+corpus behind R1–R14. They are why these rules cover the whole package.
+
+## R15. Delete or overwrite only what the operation made and recorded as its own
+
+*Prevents DESTROY. Evidence: 9, all in sequencing publication and annotation databases. Example:
+`--prune` could remove every atlas revision including the current one. A builder `rmtree`'d a
+caller-passed directory. A fallback copy wrote through hard-linked published files. `databases remove`
+took any `meta.toml` as proof of ownership and followed a link out of its root.*
+
+- An operation that deletes checks an ownership marker it wrote itself, resolves the path and checks
+  that it lies inside its own root, and never deletes a caller-passed path, a link target, or what
+  `CURRENT` names.
+- Writes go to a new path and are renamed into place; never write through a path that may be a hard
+  link to published data.
+- A rebuild carries forward stages it does not own, rather than dropping them.
+- This is the package-level form of the workstation's data-safety rule: code must be as careful with
+  a user's data as a person is.
+
+*Check:* review. Proposed: a fixture that runs every `--prune` / `remove` / rebuild path against a
+directory holding foreign files, symlinks out of the root and hard links, and asserts that none of them
+changes.
+
+## R16. Publication is atomic, and concurrency is tested
+
+*Prevents CONC. Evidence: 11, in sequencing, viz and annotation. Example: completion records written in
+place, so a truncated JSON blocked `--resume` forever. A kill between rename and repoint orphaned a
+finished revision. A lazy attribute set before its companion failed concurrent readers. A deadlock in
+heavy-work slots, whose fix then let work bypass the slots.*
+
+- Records and stages are written to a temporary path and renamed.
+- A completion marker is written last.
+- At every step a kill leaves either the old state or the new one, and a restart recognises both.
+- Shared caches state their locking.
+- A fix to a lock or slot is tested for both deadlock and bypass.
+
+*Check:* proposed. A kill-injection helper that interrupts a publish at each step and asserts the
+store opens as either old or new. A threaded test for every budgeted slot (`core.locks`, viz heavy
+slots).
+
+## R17. Evidence and failures are kept, counted and reconciled
+
+*Prevents OBS. Evidence: 9, mostly the sequencing EM. Example: M-step evidence computed and then
+discarded. A per-template exception swallowed, so its reads vanished from membership and quantities. A
+stage's report dropped by the reader.*
+
+- What a decision was based on is persisted wherever a reader will need to audit it.
+- A per-item failure is recorded with its reason and counted, never swallowed.
+- Each stage reconciles its counts: items in equals items out plus items refused, by reason.
+
+*Check:* proposed. Conservation assertions at the end of each stage (`n_in == n_out + Σ refused`),
+tested on a fixture where some items fail.
+
+## R18. A value's frame, clock and unit travel with it
+
+*Prevents FRAME. Evidence: 5, plus the unit seams the ladder plan review found. Example: a read's
+identity reported against the round's template while the consensus was drawn. Evidence columns mapped
+to wrong consensus columns near node ends. A library's RT taken without its clock. Injection time in
+milliseconds in one table and seconds in the next.*
+
+- A column names its frame or unit (template or consensus coordinates; model or run RT; ms or s; ppm
+  or Da) in its name or schema metadata.
+- A conversion happens once, at a named boundary, never implicitly by the reader.
+
+*Check:* review. Proposed: schema metadata for frame and unit on every coordinate and time column, and
+a test that each producer stamps it.
+
+## R19. Errors are typed at boundaries
+
+*Prevents ERR. Evidence: 3. Example: unmapped exceptions reached the CLI as tracebacks. Store errors
+became HTTP 500s. An old `.dia` version failed with a raw sqlite error.*
+
+- A refused input is a typed exception with a message that names the input and what to do.
+- The CLI maps known exceptions to a message and a non-zero exit code; the viz server maps them to 4xx
+  responses.
+- A version mismatch says which versions are involved.
+
+*Check:* review.

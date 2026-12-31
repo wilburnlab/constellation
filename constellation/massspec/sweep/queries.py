@@ -1343,6 +1343,14 @@ class QueryPlan:
         revision must have, so files of different plans are not read as one;
         tables given here may have been edited, and are checked for what
         they hold, not for where they came from."""
+        # Targets of a stale search space are refused here as where they are
+        # compiled (decision 124), before anything else is judged: until
+        # Codex's review of §2 at 21b0705 (M3) a plan whose targets file was
+        # replaced by a stale space's was read.
+        if targets is not None:
+            from constellation.massspec.library.search_space import check_table_provenance
+
+            check_table_provenance(targets, "targets")
         meta = channels.schema.metadata or {}
         revision = meta.get(_CHEMISTRY_KEY)
         if revision is not None and revision.decode() != str(CHEMISTRY_REVISION):
@@ -1416,15 +1424,6 @@ class QueryPlan:
         if targets is not None:
             if targets.num_rows != n:
                 raise ValueError(f"{targets.num_rows} targets for a plan of {n} queries")
-            # Targets of a stale search space are refused here as where they
-            # are compiled (decision 124), and they must be the plan's own,
-            # row for row: until Codex's review of §2 at 21b0705 (M3) a plan
-            # whose targets file was replaced by a stale space's was read,
-            # and targets given in another order were paired with the wrong
-            # queries.
-            from constellation.massspec.library.search_space import check_table_provenance
-
-            check_table_provenance(targets, "targets")
             targets = cast_to_schema(targets, XIC_TARGET_TABLE)
             _check_targets(targets, queries)
         else:
@@ -2200,6 +2199,34 @@ _EXPERIMENTAL_WARNED: contextvars.ContextVar[bool] = contextvars.ContextVar(
 #: Every sweep output's metadata key naming the experimental paths its sweep
 #: took (JSON list), where it took any.
 EXPERIMENTAL_KEY = b"x.massspec.sweep.experimental"
+
+
+def experimental_paths_of(value, where: str) -> list[str]:
+    """The experimental paths ``value`` names: a mark's value
+    (:data:`EXPERIMENTAL_KEY`, JSON bytes or text), or the list a fit
+    records. A list of distinct non-empty strings, or None for none;
+    anything else is refused naming ``where`` (the Claude review of PR B
+    after the PR A merge, F3, D57: ``"abc"`` was read as three paths and
+    ``null`` raised a TypeError)."""
+    if value is None:
+        return []
+    if isinstance(value, (bytes, str)):
+        try:
+            value = json.loads(value)
+        except ValueError:
+            raise ValueError(f"{where}: its experimental mark is not JSON ({str(value)[:80]!r})") from None
+        if value is None:
+            raise ValueError(f"{where}: its experimental mark is null, not a list of paths")
+    if (not isinstance(value, (list, tuple)) or not all(isinstance(p, str) and p for p in value)
+            or len(set(value)) != len(value)):  # fmt: skip
+        raise ValueError(f"{where}: an experimental mark is a list of distinct non-empty strings, not {value!r}")
+    return list(value)
+
+
+def canonical_experimental(*paths: Sequence[str]) -> list[str]:
+    """The union of experimental path lists in one order, sorted, so that
+    the same rows named in another order give one mark and one key (D56)."""
+    return sorted({p for ps in paths for p in ps})
 
 
 def warn_experimental(paths: Sequence[str], stacklevel: int = 3) -> None:

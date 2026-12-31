@@ -11,6 +11,10 @@ __all__ = [
     "LADDER_EVIDENCE_TABLE",
     "LADDER_ION_TABLE",
     "LADDER_PARAMETER_TABLE",
+    "LADDER_PARTIAL_TABLE",
+    "LADDER_SCAN_COUNT_TABLE",
+    "LADDER_SCORED_QUERY_TABLE",
+    "LADDER_CANDIDATE_TABLE",
 ]
 
 _PPM = {b"unit": b"ppm"}
@@ -170,6 +174,13 @@ LADDER_ION_TABLE: pa.Schema = pa.schema(
         pa.field("chance_count", pa.int16(), nullable=True),
         pa.field("shadow_exposed", pa.int16(), nullable=True),
         pa.field("shadow_exposed_hits", pa.int16(), nullable=True),
+        # The most positions the cell could expose, every position acquired:
+        # the 40 less those on its ion's own isotopes where the sweep excludes
+        # them (all 40 under parity); null where ``shadow_exposed`` is. What a
+        # fit judges low exposure against: under production most cells
+        # expose fewer than 40 with every position acquired (the Claude
+        # review of PR B after the PR A merge, F6 and science F3, D61).
+        pa.field("shadow_exposable", pa.int16(), nullable=True),
         # The pair's covariates: its supply bin and what g was made from, the
         # fold it was scored in (never null from v4), and the offset applied
         # (ppm).
@@ -189,8 +200,9 @@ LADDER_ION_TABLE: pa.Schema = pa.schema(
     # v2: ``mode`` (the fit is keyed by it), the pair's identity and
     # covariates (Codex's review of PR A, M5). v3: the sequence and charge,
     # and the shadows' exposure (its re-review, #1 and #4). v4 (D42):
-    # ``parameters`` and ``feature_version``; ``fold`` never null.
-    metadata={b"schema_name": b"LadderIonTable", b"schema_version": b"4"},
+    # ``parameters`` and ``feature_version``; ``fold`` never null. v5 (D61):
+    # ``shadow_exposable``.
+    metadata={b"schema_name": b"LadderIonTable", b"schema_version": b"5"},
 )
 
 #: Long form: one row per (mode, fold, parameter, index). Metadata holds the
@@ -209,9 +221,159 @@ LADDER_PARAMETER_TABLE: pa.Schema = pa.schema(
         pa.field("index", pa.int32(), nullable=False),
         pa.field("value", pa.float64(), nullable=False),
     ],
-    metadata={b"schema_name": b"LadderParameterTable", b"schema_version": b"3"},
+    # v4 (the Claude review of PR B after the PR A merge, F1, D55): a
+    # production fit's table is of a fit recording its rows' feature version;
+    # a v3 table is read only when it is not a production fit's.
+    metadata={b"schema_name": b"LadderParameterTable", b"schema_version": b"4"},
 )
+
+#: Competition (§3.5, §3.10): what each partition keeps of a spectrum's
+#: candidates, for an exact merge by scan. One row per kept (scan, query):
+#: its top K, the best member of each of its two best identity families,
+#: and its best decoy (a row kept for several reasons is one row).
+LADDER_PARTIAL_TABLE: pa.Schema = pa.schema(
+    [
+        pa.field("acquisition_id", pa.int64(), nullable=False),
+        pa.field("scan", pa.int64(), nullable=False),
+        pa.field("rt", pa.float64(), nullable=False),
+        pa.field("query", pa.int64(), nullable=False),
+        pa.field("target_id", pa.int64(), nullable=False),
+        pa.field("precursor_id", pa.int64(), nullable=True),
+        pa.field("peptide_id", pa.int64(), nullable=True),
+        pa.field("modified_sequence", pa.string(), nullable=True),
+        pa.field("precursor_charge", pa.int8(), nullable=True),
+        pa.field("precursor_mz", pa.float64(), nullable=False),
+        pa.field("is_decoy", pa.bool_(), nullable=False),
+        pa.field("decoy_set", pa.int16(), nullable=True),
+        # The search's pass and role (Codex's review of PR C, M9): pass 2's
+        # rows are role ``localization``.
+        pa.field("pass", pa.int8(), nullable=False),
+        pa.field("role", pa.string(), nullable=False),
+        # The regime the evidence was scored in (D42; C18): the fold, the
+        # parameters' key and the feature version. One per competition.
+        pa.field("fold", pa.int8(), nullable=False),
+        pa.field("parameters", pa.string(), nullable=False),
+        pa.field("feature_version", pa.int16(), nullable=False),
+        # The scoring context (C36; Codex's review of PR C at d84c3cc, H2/H3):
+        # a digest of everything else that moves E (the offset applied and
+        # where it came from, the configuration, window, supply covariate,
+        # header and tight tolerances, the sweep's matching settings) and of
+        # the pass-1 plan's query → target mapping. One per competition: two
+        # sweeps scored at other offsets, or a pass 2 of another plan, are
+        # never merged or localized together. Null in rows made by hand.
+        pa.field("context", pa.string(), nullable=True),
+        # The experimental paths its score took, as the evidence row names
+        # them (D51): a labelled plan's, then the parameters' fit's (D60);
+        # null for none. In ``LADDER_CANDIDATE_TABLE``, the competition's:
+        # the sorted union over every row ranked or localized with it, since
+        # a margin is as experimental as its competitor (§3.10, C29).
+        pa.field("experimental", pa.string(), nullable=True),
+        pa.field("identity_family", pa.int64(), nullable=False),
+        pa.field("localization_family", pa.int64(), nullable=False),
+        # The K the partition kept this row at (pass 1; C22): a merge at a
+        # larger k than its partitions kept is refused. Null in pass 2's
+        # rows, which are kept by localization family, not by rank. In
+        # ``LADDER_CANDIDATE_TABLE``, the k of the ranking.
+        pa.field("k", pa.int32(), nullable=True),
+        # E is ranked only with a channel in range (n_in_range ≥ 1; C20).
+        pa.field("evidence", pa.float64(), nullable=False),
+        pa.field("n_in_range", pa.int32(), nullable=False),
+        pa.field("n_matched", pa.int32(), nullable=False),
+        pa.field("header_match", pa.int8(), nullable=True),
+    ],
+    # v2: ``pass`` and ``role`` (Codex's review of PR C, M9). v3: the
+    # regime, ``fold`` / ``parameters`` / ``feature_version`` (C18). v4:
+    # ``k`` (the Claude review of PR C, C22). v5: ``experimental`` (C29, PR C
+    # on the merged stack). v6: ``context`` (C36).
+    metadata={b"schema_name": b"LadderPartialTable", b"schema_version": b"6"},
+)
+
+#: Each partition's count of the eligible candidates it scored at a scan;
+#: the merge sums them. ``n_candidates`` and ``n_decoys`` count the ranked
+#: (a channel in range); ``n_uninformative`` the eligible with no channel in
+#: range, E 0 by convention, never ranked (C20).
+LADDER_SCAN_COUNT_TABLE: pa.Schema = pa.schema(
+    [
+        pa.field("acquisition_id", pa.int64(), nullable=False),
+        pa.field("scan", pa.int64(), nullable=False),
+        pa.field("n_candidates", pa.int64(), nullable=False),
+        pa.field("n_decoys", pa.int64(), nullable=False),
+        pa.field("n_uninformative", pa.int64(), nullable=False),
+    ],
+    # v2: ``n_uninformative`` (C20).
+    metadata={b"schema_name": b"LadderScanCountTable", b"schema_version": b"2"},
+)
+
+#: Each partition's scored queries, one row per query: the proof that the
+#: partitions are disjoint, without which their counts are not additive
+#: (Codex's review of PR C, M3).
+LADDER_SCORED_QUERY_TABLE: pa.Schema = pa.schema(
+    [
+        pa.field("acquisition_id", pa.int64(), nullable=False),
+        pa.field("query", pa.int64(), nullable=False),
+        # The scans the partition scored the query at: summed, the counts'
+        # total, so a table with a query left out (or deduplicated) is
+        # refused (C22).
+        pa.field("n_scans", pa.int64(), nullable=False),
+    ],
+    # v2: ``n_scans`` (C22).
+    metadata={b"schema_name": b"LadderScoredQueryTable", b"schema_version": b"2"},
+)
+
+_COMPETITOR = [
+    # The competitor: its query, target, precursor, E, charge and neutral
+    # mass difference (Da, competitor − candidate); the margin E − E_comp
+    # (log10 units); null with a reason where there is none.
+    ("query", pa.int64()),
+    ("target_id", pa.int64()),
+    ("precursor_id", pa.int64()),
+    ("evidence", pa.float64()),
+    ("charge", pa.int8()),
+    ("delta_mass", pa.float64()),
+]
+
+#: One row per (scan, candidate) of a spectrum's global top K: its rank,
+#: identity margin (over the best candidate of another identity family,
+#: targets and decoys alike), localization margin (over the best member of
+#: its identity family at other positions, from the targeted second pass),
+#: and the spectrum's best decoy and candidate counts.
+LADDER_CANDIDATE_TABLE: pa.Schema = pa.schema(
+    [
+        *[f for f in LADDER_PARTIAL_TABLE if f.name not in ("header_match",)],
+        pa.field("header_match", pa.int8(), nullable=True),
+        pa.field("rank", pa.int32(), nullable=False),
+        pa.field("n_candidates", pa.int64(), nullable=False),
+        pa.field("n_decoys", pa.int64(), nullable=False),
+        pa.field("n_uninformative", pa.int64(), nullable=False),
+        pa.field("identity_margin", pa.float64(), nullable=True),
+        *[pa.field(f"identity_competitor_{n}", t, nullable=True) for n, t in _COMPETITOR],
+        pa.field("identity_competitor_is_decoy", pa.bool_(), nullable=True),
+        # A decoy's set (0 where a decoy records none, as targets_from_library
+        # writes it); null for a target. One set competes (C21).
+        pa.field("identity_competitor_decoy_set", pa.int16(), nullable=True),
+        # "none eligible": no candidate of another identity family at the scan.
+        pa.field("identity_reason", pa.string(), nullable=True),
+        pa.field("localization_margin", pa.float64(), nullable=True),
+        *[pa.field(f"localization_competitor_{n}", t, nullable=True) for n, t in _COMPETITOR],
+        # "none eligible": the family has no other localization at the scan;
+        # "not scored": the second pass was not run.
+        pa.field("localization_reason", pa.string(), nullable=True),
+        pa.field("best_decoy_target_id", pa.int64(), nullable=True),
+        pa.field("best_decoy_evidence", pa.float64(), nullable=True),
+        pa.field("best_decoy_set", pa.int16(), nullable=True),
+    ],
+    # v2: ``pass`` and ``role`` from the partials (M9). v3: the regime from
+    # the partials (C18). v4: ``k``, ``n_uninformative`` and the decoy sets
+    # (the Claude review of PR C: C20–C22). v5: ``experimental``, from the
+    # partials (C29). v6: ``context``, from the partials (C36).
+    metadata={b"schema_name": b"LadderCandidateTable", b"schema_version": b"6"},
+)
+
 
 register_schema("LadderEvidenceTable", LADDER_EVIDENCE_TABLE)
 register_schema("LadderIonTable", LADDER_ION_TABLE)
 register_schema("LadderParameterTable", LADDER_PARAMETER_TABLE)
+register_schema("LadderPartialTable", LADDER_PARTIAL_TABLE)
+register_schema("LadderScanCountTable", LADDER_SCAN_COUNT_TABLE)
+register_schema("LadderScoredQueryTable", LADDER_SCORED_QUERY_TABLE)
+register_schema("LadderCandidateTable", LADDER_CANDIDATE_TABLE)

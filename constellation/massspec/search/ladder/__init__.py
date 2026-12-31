@@ -7,6 +7,8 @@ parity configuration and a production configuration beside it.
 - ``parameters``: :class:`ParameterSet`, a table of parameters by mode and fold;
 - ``evidence``: the one feature function, :func:`ladder_cells`;
 - ``scorer``: the reducers and :func:`score_ladder`;
+- ``fit``: the production fit (``fit_pilot``: the prototype's, for parity);
+- ``compete``: competition per spectrum, ranks and margins;
 - ``schemas``: the tables.
 """
 
@@ -23,6 +25,7 @@ from constellation.massspec.search.ladder.scorer import (
     LadderIonReducer,
     LadderScorer,
     ladder_engine,
+    ladder_ion_rows,
     ladder_precursor_scores,
     ladder_sweep_settings,
     score_ladder,
@@ -45,6 +48,7 @@ __all__ = [
     "ion_llr",
     "ladder_cells",
     "ladder_engine",
+    "ladder_ion_rows",
     "ladder_precursor_scores",
     "ladder_s",
     "ladder_sweep_settings",

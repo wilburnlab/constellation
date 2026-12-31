@@ -120,6 +120,17 @@ ruff check .                    # lint
 
 **Test layout:** `tests/test_<module>.py`. `test_imports.py` is import-only smoke — update it when adding subpackages.
 
+## Reviews and coding rules
+
+Code is written to the [coding rules](docs/development/coding-rules.md) (R1–R19, each from defects that
+reviews found). A change is reviewed adversarially by its tier before human review
+([docs/development/review.md](docs/development/review.md)): fresh Claude reviewer agents
+(`.claude/agents/review-*.md`), every finding reproduced by a script, each fix's test proven to fail
+before by `scripts/review/fails_before.py`. The review then ends with the **M-step**: every finding goes
+into [the ledger](docs/development/findings-ledger.tsv), and its class is prevented by a rule or a
+mechanical check, not only fixed. Run it with `/adversarial-review`. A second model (such as Codex) is
+optional, never required.
+
 ## Conventions (project-wide)
 
 Domain-specific conventions live in [constellation/core/CLAUDE.md](constellation/core/CLAUDE.md), [constellation/massspec/CLAUDE.md](constellation/massspec/CLAUDE.md), and [constellation/sequencing/CLAUDE.md](constellation/sequencing/CLAUDE.md).

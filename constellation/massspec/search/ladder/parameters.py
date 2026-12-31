@@ -224,6 +224,12 @@ class ParameterSet:
         mode with none in the fold."""
         mode = "*" if mode is None else str(mode)
         fold = check_fold(fold)
+        # A (mode, fold) the fit skipped is not scored by anything else: no
+        # fallback stands in for it (Codex's re-review of PR B, #7).
+        entry = (self.meta.get("plan") or {}).get(f"{mode}|{fold}")
+        if isinstance(entry, Mapping) and entry.get("status") == "skipped":
+            raise KeyError(f"the fit skipped mode {mode!r} in fold {fold} ({entry.get('reason') or 'no reason given'}): "
+                           "its pairs cannot be scored by these parameters")  # fmt: skip
         chain = [mode, self.fallbacks.get(mode), self.fallbacks.get("*") if mode != "*" else None]
         seen = []
         for to in chain:
@@ -244,6 +250,37 @@ class ParameterSet:
             raise KeyError(f"no pooled ladder parameters for mode {mode!r} (or its fallbacks {seen[1:]}): these were "
                            f"fitted per fold ({folds}); give the fold the run's pairs are held out of")  # fmt: skip
         raise KeyError(f"no ladder parameters for mode {mode!r} (or its fallbacks {seen[1:]}) in fold {fold}")
+
+    def run_fold(self, source: str | None, analyzer: str | None) -> int | None:
+        """The fold of a run the parameters know (``meta["runs"]``, by its
+        source and analyzer), whose pairs only the parameters stored under
+        that fold may score; None for a run they do not know."""
+        for v in (self.meta.get("runs") or {}).values():
+            if isinstance(v, Mapping) and v.get("source") == source and v.get("analyzer") == analyzer and "fold" in v:
+                return int(v["fold"])
+        return None
+
+    def scoring_fold(self, fold: int, source: str | None, analyzer: str | None) -> int:
+        """The fold a run's pairs are scored in (Codex's re-review of PR B,
+        #6): a run the parameters know is in its own fold, which ``fold``
+        (``ALL_FOLDS`` asks for it) must not contradict, since another fold's
+        parameters were trained on the run. A run they do not know is scored
+        in ``fold``; parameters fitted per fold have none for ``ALL_FOLDS``,
+        so such a run needs a fold given or its offset added (``fit_offsets``).
+        With :meth:`resolve`'s strict folds (D28) a known run's pairs never
+        reach pooled parameters, which were fitted on it, even when
+        deployment (``ALL_FOLDS``) is asked for."""
+        fold = check_fold(fold)
+        known = self.run_fold(source, analyzer)
+        if known is None:
+            if fold == ALL_FOLDS and self.meta.get("runs") and not any(f == ALL_FOLDS for _, f in self.params):
+                raise ValueError(f"run {source!r} ({analyzer}) is unknown to these parameters, fitted per fold: give "
+                                 "the fold it is scored in, or add the run with fit_offsets")  # fmt: skip
+            return fold
+        if fold != ALL_FOLDS and fold != known:
+            raise ValueError(f"run {source!r} ({analyzer}) is in fold {known}: fold {fold}'s parameters were trained "
+                             "on it, so its pairs are scored in fold {known} only".replace("{known}", str(known)))  # fmt: skip
+        return known
 
     def offset(self, run: str | None, analyzer: str | None) -> float | None:
         if run is None or analyzer is None:
@@ -347,9 +384,19 @@ class ParameterSet:
         if raw is None:
             raise ValueError("not a ladder parameter table: its metadata has no parameter description")
         version = meta.get(b"schema_version")
-        if version != LADDER_PARAMETER_TABLE.metadata[b"schema_version"]:
+        if version not in (LADDER_PARAMETER_TABLE.metadata[b"schema_version"], b"3"):
             raise ValueError(f"a ladder parameter table of schema version {version!r}; this code reads "
                              f"{LADDER_PARAMETER_TABLE.metadata[b'schema_version']!r}")  # fmt: skip
+        if version == b"3" and (json.loads(raw).get("meta") or {}).get("fit") == "production":
+            # v4 (D55): a production fit's table is of a fit that records
+            # the feature version of its rows (D53, D54). A v3 production
+            # table is of a fit before them, of rows of version 3 or 4,
+            # whose parameters would score this code's features unrefused
+            # where the description says nothing; the pilot's and a hand-
+            # built set's v3 tables are read as before.
+            raise ValueError("a production ladder parameter table of schema version 3 was fitted before fits recorded "
+                             "the feature version of their rows (D55): fit the parameters again on ion rows of this "
+                             "version")  # fmt: skip
         for f in LADDER_PARAMETER_TABLE:
             if f.name not in table.column_names:
                 raise ValueError(f"a ladder parameter table needs the column {f.name!r}")

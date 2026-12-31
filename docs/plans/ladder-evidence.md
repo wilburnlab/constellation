@@ -4233,7 +4233,8 @@ normalised chemistry their own way.
      refused already, the deletion permutations and the id test). Codex's probes (`family.py`,
      `labels.py`, `loss.py`, `check.py`, `resume.py`, `oracle.py`) each show its finding fixed.
 
-     **Revisions:** `MODE_REVISIONS` `residue_chemistry` 5, `labels` 3; `SEARCH_SPACE_LAYOUT` stays 4,
+     **Revisions:** `MODE_REVISIONS` `residue_chemistry` 5, `labels` 3 (4 on PR C, whose merge of PR B had
+     made it 3 already; so a labelled space either branch made before is rebuilt); `SEARCH_SPACE_LAYOUT` stays 4,
      `deletions` 3 and `reverse_protein` 1 (a space without a residue loss or a global label keeps its
      bytes, held by the main digests); `FAMILY_FINGERPRINT_VERSION` stays 6
      (a family table records its space's provenance, and one of a space these revisions make stale is
@@ -4366,15 +4367,14 @@ The PI accepted, as documented where each is decided:
   stale search space is refused everywhere, not only by competition ("require fresh search spaces
   everywhere, its cleaner"; decision 124, and PR C's C35).
 
-**Answered by the PI (2026-12-28): refuse everywhere** (decision 124). The question, from the Claude
-review of decisions 117–120, boundaries F6: a space of an older
-layout or deletions revision is warned about, never refused, by `peptide_families`,
-`targets_from_library` and `subset_proteins`, and is silent through `load_library`, `subset_precursors`,
-`with_content_ids`, `save_library` and `predict_onto` (the `predict-library` CLI warns); `compete` does not
-check it itself, so targets and families saved over a stale space and competed in a later process are not
-warned about, though such a space's decoys lack I/L twins and decoy routes. This follows the existing
-warn-not-refuse convention; whether competition should refuse is the PI's call. Every reader now
-refuses one, competition included.
+**Answered by the PI (2026-12-28): refuse everywhere** (decision 124; and C35 for competition). The
+question, from the Claude review of decisions 117–120, boundaries F6: a space of an older layout or
+deletions revision was warned about, never refused, by `peptide_families`, `targets_from_library` and
+`subset_proteins`, and was silent through `load_library`, `subset_precursors`, `with_content_ids`,
+`save_library` and `predict_onto` (the `predict-library` CLI warned); `compete` did not check it at all,
+so targets and families saved over a stale space and competed in a later process were not warned about,
+though such a space's decoys lack I/L twins and decoy routes. Every reader now refuses one, competition
+included (§2 decision 124; §3.10, C35).
 
 ## 3. The E scorer
 
@@ -5226,6 +5226,11 @@ otherwise.
   - Without that, the merge read a fitted offset as none, giving mu_source "none" and E at offset 0.
   - Scoring that needs the run and has none is now refused in `_ladder_cells` and in `score_ladder`.
   - A score that needs neither records `"run": null`. The acquisition id names it.
+  - On merging into PR B the condition was widened: a run is also looked up by its identity for its
+    fold, because a run the parameters know (`meta["runs"]`) is scored in its own fold only
+    (`ParameterSet.scoring_fold`). Without the identity, a known run would read as unknown and could
+    be scored in a fold trained on it. `needs_run` is therefore true whenever the parameters know runs,
+    and `_ladder_cells` refuses before `scoring_fold`. Ion rows always join by run (F26).
   - Feature version 3 (D46) also covers §1.5's two purity changes from that review: the query's own
     signal counted by observed m/z (S1), and brackets chosen among the MS1 scans that acquired the
     window (S3). Version 3 has not been released, so it is not bumped again.
@@ -5437,6 +5442,1149 @@ that fails on 9ba7866 (37 of its 39; the other 2 pin fields the old check alread
   tests that pin the case (`test_float32_inputs_are_binned_in_float32`,
   `test_pinned_replay_cases_at_the_edges`) failed in CI before and pass after; locally they passed
   either way, so no local test fails before. Every other transcendental in `search.ladder` is float64.
+  The tests' own copy of the pilot's score (`_proto_llr`) took the same float32 kernel and failed the
+  replay test on #140's runner; it now takes the correctly rounded value too, and PR B's pilot fit
+  (`fit_pilot`), which binned with the same kernel, now calls `intensity_bins` (2026-12-30).
+
+### 3.8 Design for the fit, PR B (2026-12-25)
+
+Written before coding, on §3.6 B as revised by §3.7 (Codex's design review). Two fits share one
+package, `massspec.search.ladder.fit`, and one trace, `core.stats.fit_trace`.
+
+**The trace (`core.stats.fit_trace`).** Generic: any iterative fit in the package can use it.
+- `FIT_TRACE_TABLE` (registered, `schema_version` 1), long form:
+  - identity: `fit` (the fit's id), `stage`, `group` (e.g. the mode and fold), `iteration`;
+  - values: `parameter`, `index`, `value`;
+  - per row, null where it does not apply: `objective`, `max_rel_change`, `residual` (a solve's
+    final Σ − target), `bracket` (its final bracket width), `pinned` (it ended at a bracket end),
+    `converged`, `stop_reason`.
+- `FitTrace`, a recorder: `record(stage, group, iteration, **arrays)`, `solve(...)` for a bisection,
+  `end(stage, group, converged, stop_reason)` and `table()`.
+- Every EM iteration writes its parameters and objective; every bisection solve its result, residual,
+  bracket and pin.
+- `trace_key(table)`, a BLAKE2b digest over the table's values in its canonical sort. The parameter
+  set's metadata names it, so the parameter set's key covers it.
+
+**Parity (`fit_pilot`).** The prototype's `pool_confident_replicate.fit`, `fit_pi`, `fit_a`,
+`fit_kappa` and `hist_density`, ported step for step over the pilot's frozen row shape (the shape
+`replay_pilot` reads, plus `label`, `s` and `fold`):
+- the chance model from the control pairs' in-window ions: κ by 60-step bisection on log κ in [−6, 6],
+  per class with ≥ 2,000 ions with +0.5 on the target, else global; f_N by `hist_density` of matched
+  control percentiles;
+- 60 EM iterations on the training pairs' matched in-window ions (λ_c, μ, σ_b clipped to
+  [0.25, 100], f_R);
+- the hierarchical π: four alternations at 24 coarse classes and 6 supply bins (+0.5 on both
+  targets), then 120 and 360 classes shrunk toward their parents with k = 100, 50 bisections on
+  [−12, 12] each;
+- the fallbacks within a training fold: fewer than 500 training pairs takes the reference mode's
+  parameters of the same fold (none: the mode is skipped, and the pairs it would score are recorded as
+  unscored); fewer than 50,000 control ions borrows κ and f_N from the reference when there is one,
+  else estimates them locally;
+- modes and folds come from the rows (frozen), not from scan metadata or hashing.
+
+Held to an oracle of the pilot's own code: the freeze script runs the pilot's `fit` on a subset of the
+local pilot rows (a few hundred training and control pairs of the two fixture runs) and stores the
+rows and the parameters it gave. The test requires the port to reproduce them to 1e-9 relative. A
+bench script (`scripts/bench-ladder-fit.py`) refits the full local DDA set and compares the result
+with protostar's `params.json` and E. That bench is not a unit test.
+
+**Production (`fit_ladder`).**
+- **Inputs.**
+  - The ion rows of a fitting sweep (`LadderIonReducer`, eligible shadows, every candidate within ±R,
+    one row per empty in-range cell), as one partitioned dataset per run.
+  - The caller's membership table: `acquisition_id`, `query`, `scan`, `role` ∈ {`train`, `null`},
+    and a canonical group key per acquisition.
+  - The ion table gains `mode` and `rt`, so a row carries everything the fit reads.
+- **Folds.** fold = xxh64(seed 0, UTF-8 of `<namespace>:<key>`) & 1. A missing or conflicting key is
+  refused. The membership, group counts and per-mode support are recorded. A fold whose opposite fold
+  has no usable training population is refused, never repaired by borrowing across folds. Parameters
+  are stored by the fold they score; `meta` records which fold they were trained on.
+- **Stage 1, offset calibration** (the raw candidate groups).
+  - Each training cell with candidates in ±R is a group of n candidates.
+  - The likelihood relative to all-background is (1 − λ_c) + (λ_c/n) Σ_j A_j/B_j, with:
+    - A_j = N(x_j − μ_run; 0, σ_b) normalized on ±R, times f_R(r_j);
+    - B_j = f_N(r_j)/(2R).
+  - Posterior weights w_j come from the summands.
+  - M-steps:
+    - λ_c = (Σw + 1)/(groups + 2);
+    - μ_run per (run, analyzer), by the precision-weighted mean;
+    - σ_b by the weighted truncated-normal MLE on ±R, a bounded scalar solve per intensity bin on its
+      sufficient statistics (Σw, Σw·d²);
+    - f_R by the weighted histogram.
+  - f_N comes from the null cells' candidates and is fixed.
+  - The residual mean is 0; each run's offset carries it.
+  - Stop: relative change ≤ 1e-6 (with a floor of 1e-9 near zero), or 200 iterations.
+  - Each accepted iteration's objective is recorded. A decrease is a warning, and an error under
+    `strict`.
+  - A point claimed by several theoretical ions of a pair is used once: groups sharing a point within
+    a scan are dropped from calibration.
+  - A run with fewer than 50 effective anchors (Σw) gets μ_run = 0, flagged.
+  - |μ_run| > R − W is an error asking for a wider R.
+  - A held-out run's μ_run is solved by an E-step with the shared parameters frozen, over that run's
+    anchors (`fit_offsets`).
+- **Stage 2, the selected-channel model.** With the offsets frozen, every training and null cell
+  selects its nearest candidate after the offset and tests |e| ≤ W (production's scoring rule).
+  - κ_c: Σ q = hits over the null cells, one h per cell, misses included. The bisection and the
+    2,000-cell rule are parity's.
+  - f_N: the null hits' percentiles.
+  - EM over the training cells:
+    - E-step: r = π A_W f_R / (π A_W f_R + (1 − π) q B_W f_N) on hits, r = 0 on misses. A_W is the
+      Gaussian normalized on ±W; B_W = 1/(2W).
+    - M-step: π_{c,g} by parity's hierarchy with r as targets, all training cells as channels;
+      σ_b by the truncated MLE on ±W; f_R by the weighted histogram.
+  - The observed log-likelihood is recorded at every iteration.
+  - Supply bins: 6 for a scan g, 12 for a purity g (§3.7 D3).
+- **Fallbacks.** Within a training fold, as in parity, with the reference mode named by the caller (no
+  default).
+- **Outputs.**
+  - a `ParameterSet` (objective `production`, μ = 0, `lam` the calibration λ_c);
+  - `run_offsets` keyed by each run's `Ledger.source` and its analyzer;
+  - `meta`: the membership digest, folds, supports, the code version and the trace key;
+  - the trace.
+
+**Streaming** (§3.7, H8).
+- A first pass projects the fit's columns from the ion rows into a working dataset under `work_dir`:
+  - int16 class, int8 bins and h, float32 x and percentile, the run index and the group boundaries;
+  - training and null rows only, sorted by (run, query, scan, channel), one file per input fragment.
+- Each EM iteration streams that working dataset fragment by fragment in a canonical (path) order and
+  accumulates sufficient statistics in float64:
+  - per class and supply bin: Σr and channels;
+  - per intensity bin: Σw, Σw·d²;
+  - per percentile bin: Σr;
+  - per run: Σw·x/σ², Σw/σ².
+- A cell's rows never straddle a fragment, since the reducer writes whole queries.
+- Memory is bounded by the largest fragment and the statistics. A merge in canonical order makes the
+  result independent of workers, layout and spill.
+
+**p0 and s.** `ladder_p0(evidence, null)` is the rate Σ n_tight / Σ n_in_range over the null pairs
+when they hold ≥ 1,000 channels; else over the off-target pairs (`header_match == 0`); else a given
+pooled rate, else an error. `ladder_s` then gives s per pair, and the training pairs are those of the
+caller's rule (the pilot: in-pool with s ≥ 4; offsets anchored on s ≥ 8).
+
+**Tests.**
+- The trace: schema, round trip, key stability, solve diagnostics.
+- Parity's fit against the pilot's own fit on the frozen subset, to 1e-9 relative.
+- κ against a hand-solved case.
+- The hierarchy's targets.
+- The fallbacks within a fold (fewer than 500 pairs, fewer than 50,000 null ions, a missing
+  reference).
+- Production on synthetic data drawn from the model, with a planted μ_run per run, σ, π and κ:
+  - recovery within sampling error;
+  - a non-decreasing objective;
+  - two candidates per cell keeping responsibilities ≤ 1;
+  - an offset past R − W refused;
+  - a weak run flagged;
+  - folds by hash, with refusals;
+  - the same parameters from one fragment, from many, and from shuffled fragment order.
+
+### 3.9 The production fit as built (2026-12-25, for the PI's review)
+
+`search.ladder.fit` implements §3.8's production half. Where it departs from §3.8, and why (revised
+after Codex's review of PR B, 2026-12-25: 9 high, 9 medium and 3 low findings, each fixed with a test
+that fails on the code before, except the statistical notes kept at the end):
+
+- **F1. μ_run's M-step is the exact truncated likelihood, not a precision-weighted mean.** The real
+  candidate's density is a Gaussian about μ_run truncated to ±R. Its normalizer moves with μ_run, so
+  the weighted mean is not the M-step. μ_run is a bounded scalar solve on the per-(fit, intensity bin)
+  sufficient statistics, so the calibration is exact ECM and its objective, Beta(2, 2) and
+  Dirichlet(2) priors included, cannot fall (tested). **No run is constrained during the ascent:** a
+  run is judged weak (Σw < `min_anchors`) once, at the end, and is then selected and scored at
+  μ_run = 0. Forcing a weak run's μ to 0 mid-fit had been no M-step, and Codex found the objective
+  falling 91 nats (H4). (Revised by F19: a fold with a weak run is then calibrated again from the
+  start with it held at 0, an ascent of its own.)
+- **F2. Offsets start at the mode of the run's own raw errors.** μ = 0 leaves an offset of several
+  ppm beyond the reach of a narrow σ. The start is a smoothed histogram mode within ±(R − W) (a grid
+  that stays valid for R − W under the kernel's width, M1). The held-out solve starts there too,
+  from the run's own rows: it had started from the joint calibration, which other runs of its fold
+  move, and Codex moved a run's held-out offset from −2 to +2 ppm by changing another run (H1).
+- **F3. The selected model is generalized EM.** π's hierarchy is a proposal, not an M-step: a
+  proposal that lowers the penalized objective (the f_R prior included) is refused for that fit, and
+  the step keeps the old π with the new σ and f_R, an exact conditional M-step (revised by F18: π
+  then takes its own conditional M-step). The objective cannot
+  fall (tested); each parameter's `extra` counts the refusals (`pi_refused`). The trace records each
+  objective with the parameters that gave it, and the final parameters are evaluated once more (M5).
+- **F4. π's hierarchy runs on (class × supply bin) counts.** It reads Σr and the channel count per
+  (class, bin), not per-channel arrays. It equals parity's `_fit_pi` on the channels the counts
+  stand for, to 1e-9 (tested). That is what makes streaming possible. **In production** a supply bin
+  or coarse class with no channels is not solved toward the bracket end (+12, π = 0.98, which had
+  scored a missing ion −3.9 nats, H6): the supply effects are centred (exposure-weighted mean 0, which
+  also fixes the a + β ambiguity), an unseen bin takes β = 0, and an unsupported coarse class the
+  pooled intercept. Solves left at a bracket end are counted (`pi_pinned`). Parity keeps the
+  prototype's arithmetic.
+- **F5. The ion table gains `mode`, not `rt`** (`LADDER_ION_TABLE` v2). Production's offset is one
+  value per run and analyzer, so the fit reads no RT.
+- **F6. `fit_offsets` gives runs the fit never saw their offsets** (protostar's 4,200 runs) by the
+  fit's own held-out solve, over the same calibration layout, so on the fit's own rows it gives the
+  fit's offsets bit for bit (tested). It resolves only the (mode, fold) its runs' training cells
+  need, refuses another fold namespace or a run moved to another group, records the new runs' folds
+  and groups, and appends to `offsets_added` (M2, M3).
+- **F7. `ladder_ion_rows(bundle, targets, out)`** is the sweep that writes a fit's rows: eligible
+  shadows, the same stamps as `score_ladder`, written part by part from a sweep on disk (it had read
+  the whole output into memory, against invariant 3, H7). The fit checks a stamp against its R, W
+  and supply covariate (M4).
+- **F8. The working set is canonical.** The fit re-partitions the training and null rows one file
+  per run, in acquisition-id order, sorted by (query, scan, channel, point), and sums in that order,
+  so any partition of the input, in any order, with the runs table in any order, gives the same
+  parameter key bit for bit (tested; Codex had changed a null hit and κ by reversing the file list,
+  H8). Rules this brings:
+  - a pair may span files; a row given twice is refused;
+  - a cell with both an empty row and candidates is refused, and so are out-of-domain values
+    (chance count outside 0–40, a negative point, a class or supply bin out of range, |x| > R); these
+    had been clipped, wrapped or read as candidates (L1);
+  - each fit runs in a directory of its own under `work_dir`, removed when it ends, and input
+    discovery skips `work_dir` (M9).
+- **F9. Every stage runs per training fold.** Calibration, selection and chance read only the runs of
+  their training fold and converge on their own, so nothing of a scored fold enters the parameters
+  that score it (H1's joint stopping test had leaked 5e-8).
+- **F10. Anchors are points.** A training candidate whose (scan, point) another training cell of the
+  run also holds (another channel or another query) leaves all those cells out of the calibration
+  (§3.2). Codex had made one centroid claimed by 100 queries into 100 anchors (H5).
+- **F11. The chance model and fallbacks are resolved before the EM.** A fit's κ and f_N are its own
+  with `min_null_cells` null cells; else the reference mode's (same training fold), as the
+  prototype borrows; else its own if it has a null hit; else none. The EM runs with the model the
+  parameters keep: it had fitted with its own κ and then been given the reference's (H2; tested by
+  rebuilding the trace's last objective through `ion_llr`). A (mode, scoring fold) without enough
+  training pairs or a chance model takes the reference's parameters as an entry of its own
+  (`extra["fitted_as"]`; `fallbacks` is no longer used by production); else it is skipped and
+  recorded. A scoring fold nothing can score is refused (H3, H9). A κ solve at a bracket end is a
+  warning (an error under `strict`).
+- **F12. Convergence is the plan's contract.** A stage converges when both the largest relative
+  parameter change and the objective's relative change are below `tolerance`; a stage that does
+  not is warned about, recorded in each parameter's `extra` and in the metadata's `warnings`, and
+  refused under `strict` (M6). The settings are checked when made.
+- **F13. Provenance.** The metadata holds the code version, the deduplicated membership's digest,
+  the ion rows' stamp keys, each run's anchors, calibration offset and weights, the skipped
+  assignments and the warnings.
+- **F14. Smaller fixes.** The pilot replay scores a skipped mode and fold 0, as the prototype does
+  (an all-skipped pilot fit is refused, documented; M8). `ladder_p0` refuses rows of several
+  acquisitions and a rate of 0 or 1 (L3). The fit trace flattens 2-D parameters, broadcasts a solve's
+  scalar diagnostics, and frames its strings in the key (L2).
+
+Revised again after Codex's re-review of the fixes (2026-12-25; the review stopped at its usage limit
+after nine high findings, each fixed here with a test that fails on the code before):
+
+- **F15. A training fold's calibration is computed in a layout of its own.** Its arrays, priors and
+  stopping test run over the fold's own modes (those with training rows in its runs), in fit order,
+  and are expanded into the output set afterwards. A mode that appeared only in the other fold had
+  widened every reduction with zeros and added constant prior terms to the stopping test; Codex moved
+  a fold-1 calibration offset by 2e-10 ppm, and so a null at the window's edge, κ and σ, by giving one
+  null scan of a fold-0 run another mode. Now bit-identical (tested with a mode that sorts first, so
+  every fit index moves). Within the fold each run's μ is solved over its own modes only.
+- **F16. A held-out offset is solved in the layout of its run's own modes.** The slots other runs in
+  the same call brought had shaped its sums: Codex's run moved by 3.6e-8 ppm beside a run of the other
+  fold, enough to flip a weak decision at a threshold between the two weights. A run's offset and
+  weight are now the same, bit for bit, alone or beside any runs, and equal the fit's own (tested).
+- **F17. Memory.** The membership is split once by acquisition (a batch slices its acquisitions' pairs:
+  0.02 ms at any size, against 0.2 ms at 18k pairs and 7.6 ms at 900k when filtered); the second pass
+  reads one run's pieces as NumPy columns and sorts them one column at a time; an EM iteration reads
+  only the hit files of fits still iterating (each run's file records the fits it holds). Codex's
+  one-run probe (32,000 rows per fragment): peak RSS 22.7 / 143 / 414 MiB at 1 / 8 / 32 fragments
+  before, 28.6 / 109 / 239 MiB now. **Deferred:** the second pass still holds one run's training and
+  null rows (about 330 bytes a row, measured by the Claude review of PR B, X3: 44 MB per 134k rows
+  added to a run, marginal; the 230 first written here was an estimate); bounding it by a batch needs an external merge with complete-cell
+  carryover and point ownership partitioned by scan. A run's fitting rows are its training and null
+  pairs' cells, so this is O(largest run), not O(dataset), unless one run is the whole job.
+  `ladder_ion_rows` still streams the sweep's parts into one file (no memory cost, but one file where
+  invariant 3 prefers parts); that is the scorer's side (below).
+- **F18 (superseded by F27). The selected model is a safeguarded generalized EM.** π's hierarchy, run on the E-step's
+  counts, is a proposal (the prototype's empirical-Bayes shrinkage, which no fixed objective has as
+  its maximum). A proposal that lowers the observed penalized objective is refused, and π then takes
+  the exact conditional M-step of its binomial Q, Σ r log π + (n − r) log(1 − π) with logit π =
+  a_c + β_g, by block coordinate ascent (every class's a given β, every bin's β given a, each a
+  monotone one-dimensional solve), from the old π: a GEM step, kept if it raises the objective. The
+  guard is on the observed objective, which is what EM theory makes monotone and what convergence is
+  judged on; it does not by itself prove Q rose, and an accepted hierarchy proposal is not claimed to
+  be a GEM step (Codex measured Q falling 9e-5 on one accepted step while the observed objective rose).
+  A fit whose step changes nothing only because the proposal was refused and the M-step did not raise
+  the objective, with a non-zero gradient in π, has **stalled**: not converged, a problem (an error
+  under `strict`). Codex's case (one class, eleven two-cell supply bins with one hit each, where the
+  prototype's +0.5 hit pseudo-count makes the proposal lower the objective at every step) had kept π at
+  its start, 0.5, and been reported converged at iteration 2; now bin 0 is at its raw fraction
+  260/478, the objective 1.834 nats higher, converged in 3 iterations (tested). Each parameter's
+  `extra` counts `pi_refused`, `pi_mstep` and says `stalled`. Consequence for the PI: where the
+  hierarchy's shrinkage would cost likelihood, production π moves toward the likelihood's; parity
+  keeps the prototype's hierarchy as it is.
+- **F19. Weak runs are refitted at μ = 0.** Judging a run weak once, at the end (F1), left its freely
+  centred offset in the widths: one training point centred on itself drove its bin's σ to the 0.25 ppm
+  floor, which moved a strong run of the other fold from +3 to +5 ppm, and an all-weak fit learned
+  nothing (π = 0.001, objective −360.95 where σ = 9.5 gives −356.76). Now weakness is judged on the free
+  calibration and frozen; if a fold has a weak run, its calibration is run again from the start with
+  its weak runs held at μ = 0, as they are then selected and scored (a fold without one is calibrated
+  once, as before). The strong run is at +3.01 ppm, the all-weak fit's objective −307.4 (tested).
+  **Open:** a σ bin estimated from a single point (σ = 8.0 from one weak point at +8 ppm) is still its
+  maximum-likelihood value; whether sparsely supported widths should be pooled is a question for the PI.
+- **F20. Explicit inputs are always read.** An explicit file inside `work_dir` had been dropped without a
+  word (one run's training pairs lost, its offset gone, not flagged weak). Each fit now marks its own
+  working directory (`.constellation-ladder-work`); a directory input gives every file below it but
+  those under a marked directory, an explicit file inside one is refused, and an input that gives no
+  file is an error (tested).
+- **F21. A run keeps its identity across `fit_offsets` calls.** A new acquisition under a (source,
+  analyzer) the parameters know, or a known acquisition under a new source or analyzer, is refused: one
+  had overwritten another run's offset. `meta["runs"]` is the live registry (each run's source, analyzer,
+  group, fold, offset, weight, weak, and whether the fit or `fit_offsets` made it); `meta["weak_runs"]`
+  follows it (a run solved again and now weak had kept its old status); `offsets_added` keeps the
+  history by acquisition with its analyzer. `fit.run_fold(parameters, source, analyzer)` gives a known
+  run's fold, for the scorer (below). The re-review's test of new runs reused the fit's acquisition ids
+  with new sources; it now uses ids of its own.
+- **F22. The plan is recorded.** `meta["plan"]` says, for every (mode, scoring fold), whether it is
+  scored by its own fit (`own`), the reference's (`reference`, with `fitted_as`), or `skipped`, and why
+  (tested). Fallback entries keep `extra["fitted_as"]`.
+- **F23. Membership is bound to targets; stamps are required.** The pairs table carries `target_id`, and
+  a pair whose ion rows are of another target is refused: reversing a target and its decoy in an
+  extraction had kept the stamp and silently trained on the decoy. Ion rows must carry a complete stamp
+  (R, W, the supply covariate and its key); rows of another origin are fitted only with
+  `unverified=True`, recorded in `meta["ion_rows"]`. A row of a training or null pair without its
+  query, target, scan, mode, channel, class or supply bin, an empty mode, or a non-integer key column
+  is refused (Codex's probes had fitted a null channel and a class of 0.9).
+- **F24. The scorer's side, done with the merge of PR A's fixes** (re-review 3, 6, 7, 9; each tested
+  against the code before the merge):
+  - A (mode, scoring fold) the plan marks `skipped` is refused by `ParameterSet.resolve` with its
+    reason, before any fallback is tried. Choice: refuse rather than leave pairs unscored, because
+    production pairs scored 0 would compete as neutral evidence, and a real run is in one mode. The
+    pilot replay keeps E = 0 for its skipped pairs, as the prototype did.
+  - `parameter_mode` reports `extra["fitted_as"]` where the parameters stand in for another mode;
+    dispatch still goes by the stored key.
+  - `ParameterSet.run_fold` / `scoring_fold` (`fit.run_fold` delegates): a run the parameters know is
+    scored in its own fold, the `fold` column says which, and a `fold=` that names the other fold is
+    refused. A run they do not know, under parameters fitted per fold, needs a fold or `fit_offsets`.
+    `score_ladder`'s stamp records the scoring fold.
+  - `ladder_ion_rows` writes into a directory, one stamped Parquet file per sweep part (no consolidated
+    file between stages). Its stamp is `score_ladder`'s: run, analyzer, acquisition, a digest of the
+    compiled targets (each query's target id and the rest of its row), channels, sweep settings,
+    output version, pass and role, under one key. Swapping a target and its decoy changes the key.
+- **F25. The fit adopts PR A's re-review: D26's chance rate and D28's folds** (merge of `0ee7d96`).
+  - The fit's chance model is production's: each cell's chance rate is (h + ½)/(n + 1), h its
+    `shadow_exposed_hits` among the n `shadow_exposed` positions its scan acquired (ion table v3), not
+    the pilot's `chance_count` of 40. Rows without the exposure (ion table before v3) are refused with
+    a hint to extract them again; a null exposure, n outside 0..40 or h > n is refused.
+  - κ's null-cell histograms and the training misses are indexed by a chance code n(n + 1)/2 + h, 861
+    codes, the rate of each from `chance_rate(h, W, n)`. The misses are kept as their two margins,
+    [fit, class, g] for π and [fit, class, code] for q (the objective reads nothing else), in place of
+    the [fit, class, g, h] array: per fit 2.5 MB each for the null histogram and the code margin, 17 kB
+    for the g margin (360 classes, 6 bins).
+  - At full exposure every code's rate is the pilot's (h + ½)/41 exactly, so the parity replay and the
+    pilot fixture are unchanged; a synthetic fit with half the positions acquired gives a lower κ for
+    the same hits (tested).
+  - Checked against Codex's second re-review of PR A, "D26 and what PR B must estimate" (its "Fit
+    requirements" 1–4):
+    - Adopted, as built before: folds by pool (xxh64 of the group) before any estimate, reference
+      modes borrowed only from the training fold, skipped folds recorded apart from missing ones; every
+      acquired null cell counted once, empty cells and misses included, its rows collapsed and checked
+      to agree (now on both exposure fields too), the nearest measured point after the run's offset
+      reselected with the stated ties, a hit within ±W; κ by moment calibration Σ q_i(κ) = Σ hits_i,
+      +½ in a class of at least `min_kappa_cells` (2,000) null cells, 60 bisections on log κ in
+      [−6, 6], the global κ for sparse classes, the reference mode's chance model below
+      `min_null_cells` (50,000); f_N refitted from the selected null hits.
+    - Added here: λ_i from `shadow_exposed_hits` and `shadow_exposed` (above); q clipped by the
+      scorer's own `Q_CLIP`; stamped ion rows of another feature set than `FEATURE_SET` (version 2,
+      D26's), or of none, refused; `meta["feature_set"]` and `meta["chance_model"]` (null cells, rate,
+      prior, κ rule, clip, thresholds, deployment gates); per parameters `extra["chance"]` from the
+      solve that made its κ: null cells and hits, the global log κ, its residual and whether it pinned,
+      the classes with a κ of their own, those pinned (a target out of reach under the clip), the null
+      cells whose q sits at either clip bound, and the null cells with exposure 0, below 20 and below
+      40. Each tested against `bff5379`.
+    - Deferred, recorded as deployment gates in `meta["chance_model"]` and not built: validating
+      low exposure (n_a < 40, and n_a = 0, where the Jeffreys ½ gives q = 1 − 2^(−κW/20)) against
+      held-out null cells, and the conditional selected-error density against production controls
+      (Codex's finding I). Codex's pilot-control comparison (D26 loss 0.15094 against the pilot's
+      0.15111 overall, 0.25731 against 0.27086 below full exposure, no cell below n = 20) supports D26
+      but cannot validate production selection or zero exposure; the alternatives it names (a
+      hierarchical prior by mode, local density and m/z; a missing-exposure stratum; q integrated over
+      the Beta posterior instead of plugged in) wait for that data. Also deferred to the scorer's side
+      (a separate fix of findings A–N): the provenance stamped on each ion-row partition, D27's
+      measured-point rule against the pilot's raw shadows, and the acquired numerator in A.
+- **F26. The fit after PR A's Claude review** (merge of `7955ae2`: D40–D47).
+  - **The frozen parameter set (D41) had silently disabled two of the fit's guards.**
+    - `ParameterSet.resolve` and `run_fold` tested `meta["plan"][…]` and `meta["runs"][…]` with
+      `isinstance(…, dict)`. A frozen set's mappings are read-only `Mapping`s, so the tests failed.
+    - So a mode the fit skipped was scored by its fallback.
+    - And a run the parameters know was read as unknown, so it could be scored in a fold trained on it.
+    - Both now test `Mapping`. The two tests that held them (Codex's re-review of PR B, #6 and #7) went
+      red on the merge, and they are the tests of this fix.
+  - **Ion rows always name their run.** Since §1.5's Claude review, a sweep reads the run's identity only
+    for a reducer that joins by run. The ion rows' stamp therefore recorded `"run": null`. A fit keys
+    every run's offset and fold by that identity, so `LadderIonReducer.joins_by_run` is always true.
+    Its cost depends on the layout (the Claude review of PR B, X6, measured): scan-major reads the bundle
+    twice for each extraction (939 MiB hashed against 0, 29 s against 30 s warm), precursor-major (the
+    default) reads it once with or without it (469 MiB either way).
+  - **A purity fit records the MS1 tolerance its rows were swept at (D44).**
+    - Purity parameter sets had all said 10 ppm, whatever their rows were swept at, so a scoring sweep
+      at 10 ppm was admitted for parameters fitted on rows of 30 ppm.
+    - `fit_ladder` now takes the tolerance every stamp records (`ladder_ion_rows` records it). For
+      unstamped rows it takes `FitSettings.ms1_tolerance`, which must agree with the stamps when both
+      are given.
+    - It refuses all of these, so an unknown tolerance never becomes the default:
+      - stamps of two tolerances;
+      - a purity stamp with none;
+      - a setting that contradicts the stamps;
+      - unstamped rows with no setting.
+    - A scan fit takes none.
+  - **`fit_offsets` checks the rows against the set it extends.** It refuses rows of another MS1
+    tolerance, or of another supply covariate, than the parameters'. Before, it checked only the window.
+  - **Unscored ion rows (a fit's) carry `parameters` null.** They carry the context's fold, never null,
+    and the feature version (ion table v4, D42). The fit reads v4. Its guard against another feature set
+    is the stamp's, as in F25.
+  - **Not done, noted:** the runs table's `source` is the caller's. A stamp's `run` could be checked
+    against it per acquisition, a check between a supplied and a derived value, which is left for the
+    fit's own review. (Done by F30.)
+  - D28: the fit stores per-fold parameters only; `scoring_fold` gives a known run its own fold, so
+    under `resolve`'s strict folds its pairs never reach pooled parameters, deployment asked for or
+    not. A run the parameters do not know, under per-fold parameters, still needs a fold or
+    `fit_offsets`. No change in behaviour, the docstring says so.
+- **F27. π is the hierarchy's fixed point; the fit makes no monotonicity claim (the Claude review of
+  PR B, S1 and S5; for the PI and Codex's sign-off).**
+  - **What F18 did.** The hierarchy is not monotone, so near its own fixed point a proposal could lower the
+    observed objective by more than 1e-12 relative and be refused. From the conditional M-step's π every
+    later proposal shrinks away from the conditional optimum and lowers the objective, so it was refused
+    for good: one refusal put a fit at the MLE, none left it at the hierarchy. On the science review's
+    generator, seeds 2 and 3, fold 0's parameters ended at the MLE (14 and 17 refusals) and fold 1's at
+    the hierarchy (0 refusals), 0.79 and 0.97 nats apart with max |Δπ| 0.018 and 0.020, both "converged"
+    with no warning. Which estimator a fit used depended on its path, and `max_iter` or `tolerance` could
+    flip it.
+  - **Considered first: a MAP prior** whose maximum is the hierarchy's shrinkage, with a monotone EM. It
+    is not clean: the prototype's hierarchy (moment-matched Beta per class, k = 100 pseudo-counts, its +½
+    pseudo-count per bin, the production fallbacks of F11) is an empirical-Bayes plug-in that no fixed
+    prior on (a, β) has as its maximum. A MAP form would be a new model with its own hyperpriors, which is
+    the PI's design question, and would break parity with the prototype's π.
+  - **Decided: the hierarchy is accepted unconditionally**, as in the prototype. Every step takes the
+    hierarchy's π on the E-step's counts with σ's and f_R's exact M-steps, so a fit ends at the
+    hierarchy's fixed point: π equal to the hierarchy of its own E-step. The refusal, the conditional
+    M-step (`_pi_mstep`, `_pi_gradient`), `stalled`, `pi_refused` and `pi_mstep` are gone.
+  - **What it does not maximize.** The observed penalized objective (the log likelihood of the training
+    cells plus the f_R prior) is still computed and traced each step, but not required to rise, and a fall
+    is no longer a problem. The hierarchy maximizes no objective; at its fixed point π sits 0.6–1.0 nats
+    of objective below the conditional MLE on the generator above. Calibration (stage 1) is unchanged:
+    exact ECM, monotone, a fall still a problem.
+  - **Recorded per parameters:** `pi_estimator` ("hierarchy") and `pi_fixed_point_gap`, the largest
+    |π − hierarchy(E-step at π)| over the (class, bin) cells with exposure.
+  - **Convergence (S5).** A fit converges when its parameters and objective stop moving. a and β are
+    logits, and their change is now absolute near 0 (relative to max(|x|, 1)): a logit of 0.002 moved by
+    the hierarchy's own solve precision (1e-9) had changed 5e-7 relative. `FitSettings` refuses a
+    `tolerance` below `MIN_TOLERANCE` = 1e-7, because σ's bounded solve ends within about √ε ≈ 1.5e-8
+    relative of its optimum. At 1e-8 a fit at its fixed point (gap 1e-10) had run 1,000 iterations
+    unconverged.
+  - **Measured** (the science probe `probe_tol.py`, run on this code as
+    `scratchpad/fixb/s1_probe.py`, seeds 2 and 3): every fit is at the hierarchy. Fold 0 of seed 2 now
+    sits 0.752 nats below the MLE (max |π − π_MLE| 0.018); fold 0 of seed 3 sits 0.620 nats below (0.016).
+    Fold 1 is unchanged: 0.794 and 0.972 nats. π agrees to 1e-4 across (tolerance, max_iter) =
+    (1e-6, 200), (1e-7, 1000) and (1e-6, 15). Every converging fit takes 28–35 iterations, its gap
+    ≤ 3.7e-9. Codex's 12-bin case (F18's test) now ends at the hierarchy, π₀ shrunk from 260/478, and
+    converges under strict.
+  - **Pilot parity is unaffected.** `fit_pilot` is the prototype's own loop, which takes the hierarchy
+    at every step.
+  - **For the PI:** whether π should become a MAP estimate with explicit hyperpriors (a monotone EM, an
+    objective that is maximized). **For Codex's sign-off:** this replaces F18, which Codex's re-review
+    asked for.
+- **F28. σ of an intensity bin without data, and σ at a bound (the Claude review of PR B, S2).**
+  - A bin with no weight (Σw < 1e-9) had kept σ's start, 3.0 ppm. It now takes the fit's pooled σ, solved
+    on every bin's statistics summed, in calibration and in the selected model (one helper,
+    `_sigma_bins`). The bin adds nothing to the objective, so no likelihood changes, only what a scorer
+    gives a cell of that bin. The bins pooled are recorded (`sigma_pooled` in `extra` and in
+    `extra["calibration"]`).
+  - A bin with data whose σ ends at a bound of [0.25, 15] ppm keeps its MLE, so the objective is still
+    the one maximized. Every σ is now a bracketed solve in the trace (`parameter` "sigma", whose `pinned`
+    column marks the bounds; before, no row recorded a σ pin). Bins pinned with data are recorded
+    (`sigma_pinned`) and warned. The warning is a note `strict` does not raise: a σ at a bound is its
+    bin's MLE, and on the science review's data and the test generator it marks bins of chance points
+    alone (real ions planted from log10 I = 4, chance from 3), not a failed fit.
+  - Pooling a pinned bin with its neighbours, or a prior on σ(I), would change the model (σ's bounds
+    are the prototype's). That is the PI's question; until then the pin is said, not hidden.
+- **F29. κ's moment equation is over cells with exposure (the Claude review of PR B, S4).** A null cell
+  of n = 0 (chance code 0) has D26's prior rate alone, p = ½, which says nothing of κ. In the equation
+  it pulled κ, and so every other cell's q, towards that prior: κ 0.92 → 0.83 → 0.59 at 0 / 5 / 20 %
+  of cells with n = 0, a chance match in a full-exposure cell credited 0.42 nats too much at 20 %.
+  The fit now drops those cells and their hits (`_Selection.hits_n0`) from the global and per-class
+  solves. Scoring still gives an n = 0 cell the prior's rate × κ. Recorded per fit: `kappa_cells`,
+  `kappa_hits` and `null_hits_exposure_0` beside `exposure_0`. The Jeffreys/Jensen bias of
+  −log(1 − (h + ½)/41) that κ absorbs (0.92 at no contamination) is noted, not changed. It belongs to
+  E's null (D39, D45) and is the PI's question.
+- **F30. The fit reads only what a sweep of the named run wrote (the Claude review of PR B, H1, S3, X1,
+  M2, M3, L4–L9, X2).**
+  - **Run identity.** Every stamp must name its run, analyzer, acquisition and fold. Per acquisition the
+    stamped (run, analyzer) must equal the runs table's (source, analyzer). The stamp's acquisition must
+    equal its rows'. One run under two acquisitions is refused, and so are two runs under one
+    acquisition (two bundles swept under `ladder_ion_rows`' default acquisition 0). One check,
+    `_check_runs`, serves `fit_ladder` and `fit_offsets`.
+    - The registry (`meta["runs"]`) therefore holds the stamped run, so `fit_offsets` (F21's
+      `_check_identity`) refuses a known run under a new acquisition or a known acquisition under a new
+      source.
+    - Each run records `identity_checked`. It is false only for an acquisition no stamped rows name:
+      unstamped rows under `unverified`, or a run with no rows.
+    - Before, a runs table of file stems lost every fitted offset at scoring (μ = 0, `mu_source`
+      "none"), and `scoring_fold` admitted the fold trained on the run (X1, end to end through two bundle
+      sweeps: −4.91 ppm fitted, 0 applied).
+  - **Rows a scorer wrote** (a stamp of a context with parameters) are refused, and so is any row whose
+    `parameters` is not null, whose `feature_version` is not the fit's, or whose `fold` is not its
+    stamp's (M2).
+  - **Parameters of another feature set** are refused by `LadderScorer`, by `LadderIonReducer` and by
+    `fit_offsets` (`scorer.check_feature_set`; a production set without the record is refused too), with
+    an "older version; fit them again" message (M3). `meta["code"]` and each `offsets_added` entry record
+    `__version__+git.<describe --always --dirty>`, or say the commit is unknown outside a checkout.
+  - **Lows.**
+    - L4: unstamped purity rows need `FitSettings.ms1_tolerance` even beside stamped rows.
+    - L5: `offsets_added` records its settings (`min_anchors` and the rest) and code.
+    - L6: `FitSettings` keeps one canonical type per value (floats through `check_number`, counts that
+      must be ints, a bool `strict`, a known supply, non-empty names), so 20 and 20.0 give one key and
+      True is not 1 ppm.
+    - L7: ids must be integer-typed, and an empty pairs table is refused with that said.
+    - L8: `fit_pilot` refuses masks that are not boolean (a NaN had become True) and folds other than 0
+      or 1 (`check_fold` admits 2..127 and −1, which the pilot's two folds skipped silently).
+    - L9: `ladder_p0` refuses null counts and a numeric mask.
+  - **X2.** Tests now hold three of F25's pieces that mutations had undone with every test green: a
+    cell's rows agreeing on their shadow exposure and hits, the fit's q equal to `model.q_prob` with its
+    clip, and `exposure_0`. The second `needs_run` refusals (`evidence.py` in the offset branch,
+    `score_ladder`) were unreachable: `_ladder_cells` refuses first, and the sweep reads the identity for
+    any reducer that joins by run, reduced or not. They are removed, and the one in `_ladder_cells` kept.
+  - **Recorded, not changed.**
+    - X5: pass 1 joins each batch to its acquisitions' whole membership, O(rows/1M × pairs) per run:
+      65 ms to 2.7 s per 1M-row batch from 0.25M to 16M pairs. That is negligible at plausible training
+      plus null sizes. A sorted merge in pass 2 (O(rows + pairs)) is the fix if both grow.
+    - X4: about 30 MB and linear time per mode at fixed rows.
+    - The science review's parity check of the prototype's driver (mode order, reference fallback, the
+      κ/f_N borrow, skipping) against `fit_pilot` gave identical parameters and E to 8.9e-15. It needs
+      protostar's source (it imports the pilot read-only from
+      `~/projects/protostar/pipelines/experiments/pilots`) and pandas, so it stays a probe and not a test:
+      `PYTHONPATH=<this checkout> python /var/tmp/claude-review/prB-science/probe_pilot_driver.py`.
+      Promoting it to a test means freezing the prototype driver's outputs as the fit's fixture already
+      freezes its `fit` (`scripts/freeze-ladder-pilot-fit-fixture.py`).
+- **Not done in PR B.**
+  - The bench against protostar's `params.json` (`scripts/bench-ladder-fit.py`) needs the full
+    local DDA set and is left for the PI's protostar run.
+  - Run identity is `sweep.engine.run_identity`, a content digest since §1.5's second review; the
+    runs table's `source` is whatever it gives.
+  - Codex's statistical notes kept as open questions for the PI: the selected-channel density is
+    uniform for chance points, while the nearest of a Poisson background is not (at t = 2 expected
+    points in ±W, 73 % fall in the inner half, not 50 %); and whether the percentile mark may be
+    modelled apart from intensity. σ's bounds are [0.25, 15] ppm (the prototype clips σ² to
+    [0.25, 100], σ in [0.5, 10]). The arithmetic is NumPy and SciPy (scalar bounded solves and
+    bincount reductions), not torch; a benchmark at §6.5's scale decides whether that changes.
+
+### 3.9a The fit on PR A after the §1.3 merge (2026-12-27)
+
+PR A (82d0876) merged in (0ec0ef0): its rows are feature version 5 (own isotopes excluded from the
+chance count in production, every position counted under parity, D50), the evidence table v4 (an
+`experimental` column, D51), channel and shadow settings held field by field (D49).
+
+- **D54. A fitted set records its feature version and carries the rows' experimental mark.**
+  - `fit_ladder` passes `feature_version=FEATURE_SET["version"]` to `ParameterSet` (PR A's D53), so
+    `LadderContext` refuses the set for rows of any other version; `meta["feature_set"]` and
+    `check_feature_set` stay as they were. One version per fit was already enforced: every stamp's
+    feature set must be the code's, and every row's `feature_version` column too (`_check_regime`),
+    so rows of version 4 are refused with "extract the rows again".
+  - `_stamps` reads each input file's experimental mark (`x.massspec.sweep.experimental`, which PR A's
+    reducers put on their outputs and part files, D52), stamped or not, in the order first named.
+    A fit of marked rows warns once (`ExperimentalWarning`, the sweep's wording), records the paths
+    in `meta["experimental"]` (inside the parameters' key) and marks the trace table. `fit_offsets`
+    adds the paths of its rows to the set's own.
+  - Not done: a scorer using a marked set does not mark its own rows. An unlabelled plan scored
+    with parameters fitted on labelled rows is, strictly, experimental too; left for the PI.
+- **Fitted numbers.** No test fixture or pinned number of PR B came from version-4 rows: the pilot
+  fixtures (`tests/data/ladder_pilot*`) are the prototype's own rows and parity parameters, and the
+  production tests fit synthetic rows made in the test. Any set fitted on version-4 rows must be
+  fitted again (it is refused). Corrected by the review below (D62): the figures first given here
+  ("mean exposure 39.9 → 34.6, present ions' chance count 2.65 → 0.81, so λ falls for present ions")
+  were PR A's simulation (`p5/present.py`), not real rows; the real-row numbers are in D62.
+
+### PR B after the PR A merge: the Claude review (2026-12-27)
+
+Two Claude reviewers read 8bd7615 against a2912b0 (boundaries; science and execution, the latter on
+two real Orbitrap DIA runs, 72292 MOCK and PR8, 1,500 EncyclopeDIA identifications each and their
+pseudo-reversed decoys). They found two Medium defects and seven Low; all are fixed here, each with a
+test in `tests/test_massspec_search_ladder_fit_merge_prA_review.py` that fails on 8bd7615.
+
+- **D55. A set fitted before D54 is refused wherever it would score** (boundaries F1, Medium).
+  `LadderContext` checked `feature_version` only when the set recorded one, and every production set
+  fitted before D54 records none, so `ladder_cells` (which takes a context and never called
+  `check_feature_set`) scored version-5 features with a version-3 fit. `LadderContext.__post_init__`
+  now applies `check_feature_set` itself. And `LADDER_PARAMETER_TABLE` is v4: a v3 table of a
+  production fit is refused on load ("fitted before fits recorded the feature version of their
+  rows"); a v3 table of any other set (the pilot's checked-in `tests/data/ladder_pilot/
+  parameters.parquet`, a hand-built set) is read as before, so the pilot fixtures need no rewrite.
+- **D56. Experimental paths in one order: sorted** (boundaries F2, science F5). The fit recorded the
+  paths in the order its input files were first named, and the list is in the key, so the same rows
+  named in another order gave another key. The union is now sorted (`sweep.queries.
+  canonical_experimental`) in the fit, in `fit_offsets`' merge of the set's and the rows' paths, and
+  in the precursor scores' mark (`_experimental_paths`). A sweep's own mark keeps the plan's order,
+  which is fixed by the plan.
+- **D57. A mark is checked** (boundaries F3). One reader (`sweep.queries.experimental_paths_of`) for
+  the fit and the scorer: a mark is a JSON list of distinct non-empty strings; anything else
+  (`"abc"`, which became three paths; `[1, null]`; `{}`; `null`, which raised a TypeError; text that
+  is not JSON) is refused with a ValueError naming the file.
+- **D58. A stamped file's mark is read from its ladder stamp too** (boundaries F4, science F4). The
+  stamp's sweep record holds the stamps the sweep put on the output, the mark among them. A stamped
+  file whose stamp and top-level mark name different paths (one of them absent included) is refused
+  ("extract the rows again").
+- **D59. Rows that record no feature version give a set that records none** (boundaries F5). The fit
+  wrote the code's version into every set, so `unverified` rows without a `feature_version` column
+  (rows of version 3 or 4 with it dropped, say) gave a set claiming version 5. Such a fit now records
+  `feature_version=None`, and `check_feature_set` refuses a production set of no version wherever it
+  scores (the context, `LadderScorer`, `LadderIonReducer`). `fit_offsets` still gives it offsets
+  (`check_feature_set(..., scoring=False)`). The test fixtures that stand for `ladder_ion_rows`' output
+  (`_stamped`, PR B's `_write`) now write the column, as the producer does.
+- **D60. Parameters fitted on labelled rows mark every score made with them** (science F2, Medium;
+  D54 had left it for the PI, and the session lead decided it). A labelled set scored an unlabelled
+  plan with no warning, a null `experimental` column on every evidence row, and no mark in the
+  metadata, so downstream FDR could not tell. Now the set's `meta["experimental"]` is added to the
+  plan's paths, after them: in every evidence row's `experimental`, in the reducers' output schemas
+  (`_output_experimental`), and in `score_ladder`'s output metadata, which the sweep had stamped with
+  the plan's paths alone. `LadderScorer` and `LadderIonReducer` warn (`ExperimentalWarning`, "these
+  parameters were fitted on labelled rows") when given a marked set, and `fit_offsets` warns for the
+  set's paths its rows do not already name.
+- **D61. Low exposure is judged against what each cell could expose** (boundaries F6, science F3).
+  Since PR A's D50 production excludes an ion's own isotopes from its shadow positions, so most cells
+  expose fewer than 40 with every position acquired: on the real Orbitrap rows 88.2 % of cells are
+  below 40 at version 5, against 1.7 % at version 3. The diagnostic `exposure_below_40` and the
+  deployment gate "n_a < 40" had stopped meaning low exposure. `LADDER_ION_TABLE` is v5 with
+  `shadow_exposable`: the shifts less the ion's own isotopes' (`sweep.shadows.exposure` with no
+  ledger; 40 under parity), null where `shadow_exposed` is. The fit checks `shadow_exposed ≤
+  shadow_exposable ≤ 40` and reports, per κ solve, `exposure_below_exposable` (null cells whose scan
+  left some of their exposable positions unacquired) and `exposable_unknown` (null cells whose rows
+  have no `shadow_exposable`, which only rows before v5 lack: the column is the diagnostic's alone, so
+  such rows are still read). `exposure_0` and `exposure_below_20` stay. The gate reads "low exposure
+  (n_a below the cell's exposable positions …; n_a = 0)". The rate itself is unchanged: it was
+  always over `shadow_exposed`.
+- **D62. The fitted numbers on real rows** (science F1, the plan's text). Measured by the science
+  reviewer on MOCK and PR8 (1.75M ion rows and 875k null cells per commit), v3 (a2912b0) against v5
+  (8bd7615):
+  - Present-hit cells: h 5.15 → 4.83, exposure 39.48 → 36.58, λ mean 0.1573 → 0.1592 (it *rises*),
+    median 0.144 → 0.134. Null cells: λ mean 0.1145 → 0.1159.
+  - Why so little moves: the shifts are ±4..23 positions, so the own isotopes excluded are M+4 and
+    above, which a real Orbitrap spectrum rarely holds; the per-position rate barely moves
+    (0.1306 → 0.1313).
+  - Fitted: run offsets, calibration λ and f_N identical; κ ×0.987 (fold 0) and ×0.988 (fold 1),
+    median 1.70 → 1.68; `a` max |Δ| 0.15 and 0.51; β max |Δ| 0.018; σ 0.009 ppm. The EM ascends and
+    converges in both; parameters are bit-identical across layout, worker count and input order; the
+    fit's cost is unchanged (24–28 s, 319 MB peak).
+  - The scorer's LLR equals an independent recomputation from the fit's own rows to 8.6e-14.
+
+Low, not changed: nothing. Versions: `LADDER_PARAMETER_TABLE` 3 → 4, `LADDER_ION_TABLE` 4 → 5; the
+feature set stays version 5 (E is unchanged).
+
+### PR B after the PR A merge: Codex's review (2026-12-28)
+
+At `e9a9e00` Codex (medium) found 3 High, 7 Medium and 4 Low, each reproduced by a probe
+(`/var/tmp/ladder-review/codex/prB-review.md`); its independent recomputation of the posterior, π's
+hierarchy, κ's moments and f_R agreed to 1e-7 and recovered planted offsets, and the frozen pilot's
+parity held. Each fix has a test in `tests/test_massspec_search_ladder_fit_codex_review.py`; all 23
+fail on `e9a9e00`.
+
+- **F31. What a fit, its offsets and its traces will take** (session lead's decisions where Codex
+  offered a choice).
+  - **H1.** A fit needs training pairs of its own whatever `min_train_pairs` says: with 0 a mode of
+    null rows alone was fitted, π its hierarchy's upper bracket (0.98). Such a mode now borrows the
+    reference mode's parameters of the same fold, as any mode short of pairs does (F22), or is skipped.
+  - **H2.** A run is *requested* when the membership names training pairs of it. A requested run
+    whose rows gave no training cell is weak, of held-out weight 0, with no offset, in `fit_offsets`
+    (its earlier offset is cleared, not kept) and in `fit_ladder` (it had been recorded with zero
+    anchors and `weak=False`). Chosen over refusing the recalibration: §3.2 scores a run without
+    anchors at μ_run = 0, which is what weak says. A run the runs table lists with no pairs and no
+    rows is absent, as before.
+  - **H3.** `ladder_ion_rows` writes into a new or empty directory and refuses any other
+    (`FileExistsError`), the convention of a bundle's output (`bundle._check_replaceable`), checked
+    before the sweep: the surplus parts of an earlier extraction had been read by a fit as its rows.
+  - **M1.** `fit_offsets` on rows without a `feature_version` column gives a set that records none (a
+    warning; `check_feature_set` refuses it where it scores), as `fit_ladder` does (D59); it had kept
+    the set's version.
+  - **M2.** The join keys (acquisition, query, scan) are checked for nulls before the membership
+    join, which had dropped such rows unseen.
+  - **M3.** A row with a measured error, intensity or percentile and no point index is refused
+    (null or NaN measures nothing; a row with a point was already required to be finite).
+  - **M4.** A class's own κ needs cells of its own whatever `min_kappa_cells` says (0 solved every
+    class, a class of none running to κ ≈ 403); a class or supply bin of π's hierarchy with no channels
+    keeps its parent's value exactly in production (with `prior_k=0` it ran to −12). With shrinkage the
+    parent's value was already the solve's to within its bisection: on the synthetic fit the 72 empty
+    classes of 360 move by at most 8.4e-15, and every other parameter and offset is bit-identical.
+  - **M5.** A class κ at a bracket end is a problem (an error under `strict`, else a warning), as the
+    global κ was (F11); `classes_pinned` still lists them.
+  - **M6** (a direct reducer's metadata drops the fitted parameters' experimental paths) is left to the
+    merge of PR A's fix of the same defect (its M4), which makes the union at the sweep boundary. After
+    that merge, `tests/test_massspec_search_ladder_fit_marks.py` holds it: fitted parameters with a path
+    of their own, a labelled plan, both layouts; `table()` and the files `_write_parts` publishes name
+    the union (2 of 2 fail on 856c253). The sweep's internal spill parts keep the reducer's own mark;
+    nothing reads them but the sweep.
+  - **M7.** `fit_pilot_mode` checks its masks as `fit_pilot` does (boolean, one per ion row or pair)
+    and both refuse overlapping training and control pairs and `n_iter < 1`.
+  - **L1.** `pi_pinned` counts each solve kept, judged where it was solved (before centring): supply
+    bins, the coarse and pooled intercepts, and the supported 120- and 360-class intercepts. A
+    per-bisection trace record of the production hierarchy is not added (`_fit_pi_weighted` has no
+    trace; the pilot's has one).
+  - **L2.** `trace_key` refuses a trace with two rows of one identity, and the selected model's final
+    σ is recorded once, as its bracketed solve (it was a parameter row too, and the digest depended
+    on row order).
+  - **L3.** The pilot's EM trace records each iteration's objective with the parameters it was
+    evaluated at (before the update), and the returned parameters with their own objective at
+    iteration `n_iter`; the prototype's 60 updates and returned parameters are unchanged.
+  - **L4.** `ladder_p0` takes integer counts with 0 ≤ `n_tight` ≤ `n_in_range` row by row.
+  - **Pair consistency** (Codex's boundary note). The cells of one (query, scan) agree on mode and
+    supply bin; a pair split across modes had counted as a training pair of the first only.
+  - **Versions:** none. The trace digests in `meta["trace"]` of new fits differ (L2, L3), so a refit
+    gives a new parameter key; tables already written are read as before.
+
+### 3.10 Competition, PR C, as built (2026-12-25, for the PI's review)
+
+`search.ladder.compete` implements §3.5, on §2's family keys (`library.families.peptide_families`,
+joined to targets by `peptide_id`).
+
+- **Pass 1** is a sweep reducer, `LadderCompetitor`. It scores every eligible (query, MS2 scan) pair
+  as `LadderScorer` does, with the same `ladder_cells`, context and setup, shared through
+  `scorer._ladder_setup`. For each reduce call (a partition) and each scan it keeps three things in
+  `LADDER_PARTIAL_TABLE`:
+  - the top K (default 20);
+  - the best member of each of its two best identity families;
+  - its best decoy.
+
+  It writes the counts of what it scored to `LADDER_SCAN_COUNT_TABLE`, and the queries it scored to
+  `LADDER_SCORED_QUERY_TABLE` (C8).
+- **Order** is E descending, then precursor id (null last), target id and query, all ascending. The
+  same key decides every rank, in every partition and layout.
+- **`merge_partials`** gives `LADDER_CANDIDATE_TABLE`: the global top K per scan with their rank, the
+  identity margin and its competitor (query, target, precursor, E, charge, Δ neutral mass, decoy or
+  not), the scan's best decoy and its candidate and decoy counts. The merge is exact, for the reasons
+  §3.5 gives. A property test splits random candidates, ties included, into random partitions and
+  compares the merge (and `localize`, on pass-2 rows split again) with brute force. The rank-21 case
+  has a test of its own, with the runner-up behind K rows of the leader's family in its own partition.
+- **Pass 2** (`localization=True`) is a reducer of its own, `LadderLocalizer`. It rescores the members
+  of the top-K candidates' identity families on the pass-1 plan narrowed to them (`QueryPlan.take`, so
+  every query keeps its pass-1 number). Per requested (scan, identity family), it keeps the best member
+  of each of the two best localization families; `localize` gives each candidate its localization
+  margin over the best member of its family with another localization family at that scan (reason
+  `none eligible` where there is none). It writes ion rows for the rank-1 candidates alone
+  (`leader_ions`), in the order scan, query, channel. Its E equal pass 1's, since it is one scorer
+  with one setup, and `localize` refuses a candidate whose group pass 2 did not score or whose E it
+  scored otherwise.
+- **Decisions.**
+  - C1. The identity margin is taken over targets and decoys alike. A decoy is a candidate like any
+    other, which is the target–decoy convention. The best decoy is reported apart. *Revised after
+    Codex's review of PR C (M5):* a margin over targets alone cannot be derived from what is kept.
+    When a decoy is the best other family, the best target of another family may be anywhere below
+    it, and two searches that differ only there give the same row. No targets-only statistic is
+    added; if one is wanted, the partitions must keep the best members of the two best *target*
+    families as well, which is the same merge argument.
+  - C2. Multi-parent deletions (§3.7, M8) need nothing here. A deletion and each of its parents are
+    different identity families whichever parent names the deletion's family, so every parent
+    competes with it. The deletion table keeps every parent.
+  - C3. No proposal gate (a losing candidate seeding none) is built. Proposals are §5's.
+  - C4. *Revised after Codex's review (H2).* The merge is a stream, not a table. Keeping is
+    associative, so pass 1's partials are kept part by part as the driver reads them (`_Running`:
+    pieces held until they pass 2^20 rows or twice what was kept, then kept together). Counts are
+    summed the same way. Pass 2's rows are kept to two localization families per (scan, family).
+    Nothing is read through `SweepResult.table`, whose cache would hold a whole output. What is held
+    is bounded by the result (scans × (K + 3) rows), never by the partitions.
+  - C5. No floor: the reason "none scored above the floor" waits for a floor setting the PI chooses.
+  - C6. Sparse MS1 brackets (§3.7) are untouched; competition inherits the scorer's purity handling.
+  - C7. **Pass 2 keeps pass 1's query numbers** (H1). It runs on `setup.plan.take(members)` with the
+    pass-1 setup, not a plan compiled again from the filtered targets, whose queries were numbered
+    0.. in the filtered table. That renumbering had made every localization competitor's query, and
+    the leaders' ion rows, name another peptide on a library-backed search. The tests check every
+    query the output names against the scoring sweep's numbering, on §2's real families.
+  - C8. **The partitions are proved disjoint** (M3). Pass 1 writes `LADDER_SCORED_QUERY_TABLE`, one
+    row per query each reduce call scored. `merge_partials` takes it as a required argument and
+    refuses a query named twice; the driver checks it against a bitmap of the plan. A sweep reduces
+    each query whole, in one call, so ownership by query is exact. A query that every partition
+    discarded could otherwise be counted twice unseen.
+  - C9. **Counts are joined by (acquisition, scan) and checked** (M4). Refused: counts of another
+    acquisition, a counted scan with no partial rows, a scan with partial rows and no count, and a scan
+    with more kept rows or decoys than it counted.
+  - C10. **Families are checked** (M7). Refused: a null identity or localization family, an identity
+    family holding targets and decoys, and a localization family in two identity families. §2's
+    `peptide_families` never makes these, but the table is a public input.
+  - C11. **A non-finite E or precursor m/z is refused** (M8), in pass 1's rows, the merge and
+    `localize`. Parameters with a zero σ were already refused by `LadderParameters` on this branch,
+    since PR A's fixes.
+  - C12. **Ties put a null precursor id after every value** through a flag of its own (L1), not an
+    `INT64_MAX` sentinel that a real id can equal. The tests' oracle writes the order out by itself.
+  - C13. **`pass` and `role`** (M9) are on `LADDER_PARTIAL_TABLE` and `LADDER_CANDIDATE_TABLE`, both
+    now v2. A candidate carries its search's pass and role (`compete_ladder(pass_=, role=)`, default
+    1, `search`). Pass 2's rows have role `localization` under the *same* pass. Before, they were
+    pass 2, but the package's `pass` is a search's pass (calibrant pass 1, main pass 2; the PI's rule
+    keeps them apart), and a localization rescoring is not one.
+  - C14. **Provenance** (M2). Both passes' stamps record the competition: K, a digest of the
+    competing targets' families, whether pass 2 ran and, for pass 2, pass 1's key. The candidates and
+    leader ions carry their pass's ladder stamps, the competition's record and a `core.stages` key
+    over it. `Competition.write(out)` writes both with those stamps. The sweep's own part files in its
+    work directory stay unstamped: they are intermediates, and the stamps need what the sweep read,
+    which is known only after it. The same holds for the scorer, whose `_write_parts` (PR B) stamps
+    what it writes out.
+  - C15. **Parity competes** (M6): `compete_ladder(parity_offset=)` is forwarded to both passes.
+  - C16. **The compiled m/z** (M1) is on every row of both passes, from the plan. A target with a
+    null or absent `precursor_mz` keeps its mass relations.
+  - C17. **One proton mass** (L4): `core.chem.elements.PROTON_MASS`.
+  - C18. **Competition is of one regime** (merge of PR B into PR C; D42).
+    - Pass 1's partials carried no regime. So two sweeps of one acquisition merged into one ranking:
+      one held out of fold 0 and one pooled, or under two parameter sets, or of two feature versions.
+    - `LADDER_PARTIAL_TABLE` and `LADDER_CANDIDATE_TABLE` are now v3, with `fold`, `parameters` and
+      `feature_version` taken from the evidence rows.
+    - `merge_partials` refuses partials of more than one regime. `localize` refuses a pass 2 scored in
+      another regime than pass 1's candidates.
+    - The competition's outputs also carry the scorer's feature set, with `calibrated: false` (D45).
+  - C19. **The competition reducers join by run as the scorer does** (D47).
+    - `LadderCompetitor` and `LadderLocalizer` declare `joins_by_run` when they carry window totals
+      or their parameters look the run up (its fitted offset or its fold, `LadderContext.needs_run`).
+    - Without that, competition with fitted offsets was refused for want of the run's identity.
+    - `_ladder_run` refuses a fitted offset the sweep read no run for.
+    - The leaders' ion rows name their parameters' key (D42).
+- **Decisions after the Claude review of PR C** (three reviewers of 354b034: boundaries, science,
+  execution; fixed on 7ab389f, the merge of PR B's fixes). Each has a test that fails on 7ab389f
+  unless marked a guard.
+  - C20. **A candidate with no channel in range is counted, never ranked** (science F1). Its E is 0 by
+    convention (§3.6 keeps such pairs for the ladder score's p0), and as a score it led noise scans
+    and set every real candidate's margin. An absent ladder is no score, as an absent competitor is
+    no evidence (§3.5).
+    - Both reducers drop pairs with `n_in_range = 0` before keeping, so they never lead and are never
+      an identity or a localization competitor.
+    - `LADDER_SCAN_COUNT_TABLE` (v2) and `LADDER_CANDIDATE_TABLE` count them in `n_uninformative`.
+      `n_candidates` and `n_decoys` count the ranked.
+    - A scan whose every candidate had none in range is counted and has no candidate rows.
+    - The merge and `localize` refuse such a row in their inputs.
+    - The general case, few ions in range pulling E toward 0, stays D39's open question.
+  - C21. **One decoy set competes with the targets** (science F2, boundaries F11).
+    - `library.decoys` says set 0 competes and sets 1 and up are entrapment, and which compete is the
+      FDR's choice. A pooled competition had let a set-1 decoy lead, set the targets' margins and be
+      the best decoy, after which no choice was left.
+    - `compete_ladder(decoy_set=0)` competes the targets with the decoys of that set alone. The other
+      sets' decoys are left out of the plan before the sweep, so they cost nothing.
+    - Entrapment is a competition of its own: `decoy_set=1`, and so on. Per-set columns in one table
+      were the alternative. They would have kept every target row once per set and made each margin
+      a function of the set; separate competitions keep the table's meaning unchanged.
+    - A decoy that records no set is set 0, as `quant.targets` writes one. Targets that hold decoys
+      of other sets and none of the named one are refused.
+    - `LADDER_CANDIDATE_TABLE` (v4) adds `best_decoy_set` and `identity_competitor_decoy_set`. The
+      competition record names the set, so the key differs per set.
+    - The merge and `localize` refuse rows of decoys of two sets.
+  - C22. **The merge checks what it is given** (boundaries F2, F5, F6; science F3, F4).
+    - **K.** `LADDER_PARTIAL_TABLE` (v4) has a `k` column, the K the partition kept each row at (null
+      in pass 2's rows). The merge refuses partials no partition kept, partials kept at two K, and a
+      merge at a k above K: kept at 1 and merged at 3, the true rank 4 had been reported as rank 2.
+      `_keep` refuses keeping rows at a larger K than they were kept at. The candidates' `k` is the k
+      of their ranking.
+    - **Nulls and counts.** Every non-nullable column of the partials, counts, scored queries,
+      candidates and pass-2 rows is checked for nulls, and every count for a negative value, in one
+      function (`_conform`). A null `is_decoy` had been ranked as a target, and a null family had
+      been cast to a garbage key.
+    - **Disjointness.** `LADDER_SCORED_QUERY_TABLE` (v2) gives each query's number of scored scans.
+      Summed, they must equal the counts' pairs (ranked plus uninformative). So a table that leaves
+      a query out, or drops the duplicate row of a query two partitions scored, is refused, and Codex's
+      M3 case no longer passes with an empty or deduplicated table. A partial row's query must be
+      among the scored queries, which must be of the partials' acquisition.
+    - **Limit.** A table whose rows were re-aggregated by summing `n_scans` across partitions is
+      indistinguishable from one partition's output, so the check proves accounting, not provenance.
+      The driver also checks the scored queries against a bitmap of the plan, as before.
+  - C23. **`localize` checks pass 2 against the candidates in every respect** (boundaries F4, science
+    F4).
+    - One acquisition, the candidates' pass, role `localization` (pass 1's partials are not pass 2's
+      statistic), one regime and one decoy set.
+    - Where pass 2 holds a candidate's own (scan, target), it must have the candidate's query, E,
+      m/z and families. Where it holds the candidate's (scan, query), that row must be the candidate's
+      target. A pair held twice is refused.
+    - The own-row check is what keeps a candidate from being its own localization competitor: it had
+      been one, at margin 0, when its pass-2 row came in another localization family.
+    - A NaN candidate m/z and a null pass-2 family are refused, by C11's and C22's checks applied to
+      the candidates as well.
+  - C24. **Families are checked wherever they are built, and travel as a file** (boundaries F1, F7,
+    F8; science F5; execution F2).
+    - `compete_ladder(library=, expected=)` forwards both to `check_family_population`, and the record
+      names which was checked (`population_checked`). Neither is required: §2's handoff asks for the
+      library "where it is at hand", and a hand-built table has none. Without either, families of
+      another population still pass on their own stamp; with `library=`, X's families for the targets
+      of Y (X without a bridging deletion) are refused.
+    - A family table may be a `pyarrow.dataset` of its partitions. It is read once, with §2's
+      `_as_table`, before both the population check and the join. It had crashed.
+    - `FamilyIndex` holds `is_decoy` too and checks itself in `__post_init__`, so every construction
+      goes through C10's checks; `FamilyIndex.of` is one route to it. Ids must be integers: a float
+      21.7 had been truncated to 21, and a dictionary-encoded column, as a hive partition is read
+      back, is decoded. Pass 2's request arrays must be integer arrays of one length; a short one had
+      been broadcast.
+    - With a work directory, the index is written beside the sweep (`competition-*/family-index-<digest>.npy`).
+      A sweep job then unpickles its path and digest (217 bytes, against 75 KB for an index of 3,000 targets held whole) and loads the file once per
+      worker process, checked against the digest. Before, every job pickled 24 bytes per target: 4.6
+      MB at 200,000 targets, about 230 MB projected for the human search space. Without a work
+      directory the sweep runs in memory and the index is passed as it is.
+    - Pass 2's index is narrowed to pass 2's plan.
+    - The localizer's request arrays are still pickled per job. They are bounded by the candidates
+      (scans × K), not the plan.
+  - C25. **Pass, role, acquisition, feature set, versions and keys** (boundaries F3, F9, F10;
+    execution F3; the merge neighbour of PR B's M3).
+    - Both reducers and `compete_ladder` validate `pass_` and `role` through the scorer's
+      `_check_role` (one implementation), and the acquisition through `_check_acquisition`.
+      `localization` is reserved for pass 2.
+    - Both reducers call `check_feature_set`, as PR B made `LadderScorer` and `LadderIonReducer` do.
+    - Keys are canonical. `extra` and the competition record are plain JSON, never `default=str`: a
+      numpy pass had made another key for the same rows. `_ladder_run` refuses a non-JSON `extra`.
+    - The keys leave out what does not change rows. `max_queries` (a chunk size) is out of both. Pass
+      1's record no longer says whether pass 2 runs; the candidates' record does.
+    - The competition record names the candidate and leader-ion table versions.
+    - The merge and `localize` refuse a table that records another schema version, naming both
+      versions. An older table had failed with a `KeyError`.
+  - C26. **The leaders' ions stream into their order** (execution F1).
+    - They were read whole, concatenated and sorted, so pieces and sorted copy were held at once.
+      That was the competition's peak at scale: 2.91 GB at C4, where the merge of PR B's per-row
+      regime had grown the table.
+    - Now each part (one reduce call's output) is sorted alone and written as an Arrow file in
+      batches. The files are merged k-way, holding a batch of each, at most 2^18 rows in all.
+    - `Competition.write` writes the merged stream, so writing does not hold the table.
+      `Competition.leader_ions` still reads it whole, on each access, for a caller that wants the
+      table. `iter_leader_ions()` gives the stream.
+    - The per-competition constants (`role`, `mode`, `g_source`, `fold`, `mu_run`, `parameters`,
+      `feature_version`) stay on every row: **decided, no schema change.** `LADDER_ION_TABLE` is
+      the scorer's per-ion table too, and the fit's input. Its per-row regime (D42) is how a reader
+      refuses rows of two regimes after files are concatenated; metadata does not survive a
+      concatenation. The execution review measured them at about 0.25 GB of the 3.48M leader-ion rows
+      of 2,000 RF30 targets (`parameters` 119 MB, `role` 53, `mode` 50, `g_source` 27). Dictionary
+      encoding would save most of that, but it changes the scorer's and the fit's table, so it is
+      left to the PI.
+  - C27. **`Competition.write` writes a pair** (boundaries F12). Both files are written to temporary
+    names before either replaces what is there. Both carry the competition's key, and
+    `read_competition(out)` refuses a pair whose keys differ: a failure between the two replacements,
+    or files of two competitions side by side.
+  - C28. **The run-identity backstop in `_ladder_run` is removed** (execution F4), as PR B removed its
+    own. A competition reducer is `zero_fills`: it is reduced for every query, eligible or not. So
+    the reducer's guard (`evidence.py`: the sweep read no run for parameters that look runs up)
+    refuses before the driver could. The test that stands is the guard's own, for a reducer that
+    does not join by run, with eligible targets and with none (a guard test; it passes on 7ab389f).
+  - **Tests.** The layout-parity test passed on code with the H1 and L3 defects (execution F5). A
+    crowded fixture now joins it: 30 scans where all 120 targets are eligible, with null and shared
+    precursor ids and E twins across both kinds of family. It is run precursor-major with two
+    workers, and scan-major with one and two workers and spill, and asserts the fan-out (more than 10
+    pass-1 parts, several leader-ion parts). The bench records the process tree's peak RSS (summed,
+    sampled every 50 ms), the process's own high-water mark, its largest child's, the peak swap, the
+    commit, the bundle and its scans (execution F6). `--modes` runs a subset of the modes.
+  - **Fails before.** The new and changed tests were overlaid on 7ab389f (`git archive`): of the file's 59 tests,
+    18 fail and 41 pass. The 18 are 17 of the 19 new tests and the version assertion of
+    `test_partials_and_candidates_carry_pass_and_role` (5 by assertion, 8 by not raising, 4 by a missing
+    API: `library=`, a dataset family table, the sweep record, `read_competition`, and 1 by
+    `_ION_MERGE_ROWS` not existing). The two new tests that pass there are guards: the reducer's
+    run-identity guard (C28) and the crowded layout-parity test. The crowded fixture was also run under
+    9bd089e's code, which had the H1 and L3 defects. There precursor-major with two workers gives other
+    leader ions than scan-major (L3), so the fixture now tells layouts apart. Its candidates agree in
+    all three configurations, so H1 stays covered only by its dedicated test.
+  - **Mutations.** 50 mutants of `compete.py` and `scorer.py`, each removing one check or step of
+    this round, were run against the compete tests. 47 were killed at first. The three survivors were
+    real gaps, now tested, and all three are killed:
+    - a candidate whose (scan, query) row in pass 2 names another target, with its own row absent;
+    - a leader-ion part that arrives unsorted (each part is sorted before the k-way merge; the sweep's
+      parts happened to be sorted);
+    - `merge_partials` given pass 2's rows.
+    50 of 50 are killed.
+- **Measured** (`scripts/bench-ladder-compete.py --synthetic 200 --random 2000 --family-size 4`):
+  200 MS2 scans, with every target eligible at every scan, the worst case for the merge;
+  precursor-major, one worker.
+
+  | Mode | Wall | Peak RSS | Rows |
+  |---|---|---|---|
+  | Scoring alone | 7.9 s | 1.11 GB | 364,200 evidence rows |
+  | Pass 1 and merge | 7.6 s | 1.11 GB | 56,600 partial rows in 16 parts, 4,000 candidates |
+  | Both passes | 11.8 s | 1.14 GB | 14,266 localization rows; 2,495 ion rows, the leaders' alone |
+
+  Not measured: a real run (RF30's scorer bench took 732 s per mode).
+- **Measured after the Claude review of PR C** (RF30, `--random 2000 --rt-window 2 --modes compete-localize`,
+  precursor-major, one worker; `/var/tmp/bench-ladder/C5` against `C4`). Both passes and the merge took
+  545 s, against 503 s. Another job ran beside it for part of the time, so 545 s is an upper bound. The
+  process tree peaked at 2.07 GB of resident memory: the driver 2.07 GB, its largest sweep worker
+  0.47 GB, no swap. C4 measured 2.91 GB with the same rows: 193,419 candidates and 3,478,828
+  leader-ion rows. Writing took 11 s. The leader-ion file is 56.7 MB, against 28.2 MB, because it is
+  written a merged piece at a time (smaller row groups compress less).
+- **PR C on the merged stack** (2026-12-27; the merges of §2, f2908ca, and of PR B with PR A, §1.3 and
+  §1.5, 5b027cf).
+  - C29. **Experimental marks reach the competition.** The scorer marks every evidence row and output
+    with the paths its plan took (D51, D52) and those its parameters' fit took (D60), and warns of
+    the latter; the competition reducers did neither.
+    - `LADDER_PARTIAL_TABLE` and `LADDER_CANDIDATE_TABLE` are v5, with `experimental` (a JSON list,
+      null for none), as on the evidence rows.
+    - Both reducers take `experimental` (the plan's paths, which `compete_ladder` gives from
+      `_ladder_setup`), mark their rows as `LadderScorer` does, stamp their outputs' schemas, and warn
+      of parameters fitted on labelled rows.
+    - A candidate's mark is the competition's: the sorted union (`canonical_experimental`) over every
+      partial row merged, and in `localize` over pass 2's rows too. A margin is a difference of two
+      scores, so it is as experimental as its competitor, and the best decoy may be any row.
+    - The candidates and leader ions carry `EXPERIMENTAL_KEY` through `_ladder_run`'s stamp.
+  - PR B's refusals need nothing of competition's own: a production set of another feature set or
+    version, or one recording none (D59), is refused when its `LadderContext` is made, before either
+    reducer exists; `_check_reducer`'s `check_feature_set` stays as the backstop. Parameter tables
+    other than v4 (or v3) are refused where they are read. A test holds the D59 case for
+    competition (a guard: it passes on 5b027cf).
+  - §2's candidate space leaves the margins as §3.5 defines them. One peptide row per molecule, with
+    every route's edges, puts the routes of one molecule in one row where they had been rows of one
+    identity family, which were never each other's competitors; deletions that are a target are gone
+    through `lost_k`, so they compete as that target. I/L twins and forms differing in a label that
+    changes no atom share both family keys (`library.families`), so neither is the other's identity
+    or localization competitor, and positional isomers stay localization competitors. Residue-loss
+    forms are molecules of their own, with their own families. `test_real_families_compete_and_localize`
+    runs on §2's families after the merge unchanged.
+  - **Fails before.** Of the seven tests in `test_massspec_search_ladder_compete_merged.py`, six fail
+    on 5b027cf: four only on the missing `experimental` column (a missing API), two on behaviour (no
+    warning; no refusal). The seventh (D59) is a guard.
+- **The Claude review of PR C after the merges** (2026-12-27, at bbfb82f; reports
+  `prC2-boundaries.md` and `prC2-science-exec.md`).
+  - C30. **Marks through every reader of a competition.**
+    - `read_competition` checks each file's schema name and version (candidates and leader ions,
+      both v5) and refuses another, or none, with "make the competition again" (boundaries F1: a
+      competition written before C29, v4 and without `experimental`, was returned as current).
+    - `merge_partials` and `localize` read each input's `EXPERIMENTAL_KEY` before `_conform` rebuilds
+      it under the bare schema, join those paths to the rows' marks, and stamp the candidates'
+      schema with the union (boundaries F2: a mark held only in metadata was dropped; D51 is how
+      `ladder_precursor_scores` reads it). The streamed merge in `compete_ladder` takes the sweep's
+      own stamps the same way.
+    - A candidate's mark is the union over the partial rows the merge **kept** (`_keep`), not over
+      every row a partition scored (boundaries F5, documented, not changed). Within one sweep every
+      row carries the sweep's mark (C31), so a dropped row names nothing a kept one does not; only
+      partials of several sweeps merged by hand can differ.
+    - Tests for the mutants of C29 that survived (science F2, boundaries F4): a competition without
+      localization marks its candidates (pass 2's union had hidden an unmarked competitor), the
+      reducers' part files carry the fitted paths in both layouts, a marked identity competitor
+      outside the top K marks the candidate, and `localize` keeps the candidates' own row marks
+      beside an unmarked pass 2.
+    - **Fails before:** 8 of the 13 tests in `test_massspec_search_ladder_compete_c30.py` fail on
+      bbfb82f; the other five are the mutant tests, each checked to fail with its mutant applied.
+  - C31. **A reducer's mark is the sweep's whole plan's, in every layout** (science F1, boundaries F3,
+    in PR A's shared helper; see D63). `LadderCompetitor` and `LadderLocalizer` used directly with
+    `experimental=None` now mark every row with the sweep's plan's paths under scan-major and
+    precursor-major (one unit per cell, 1 and 2 workers), and the merged candidates are identical
+    across them. A given `experimental` short of the plan's is refused per batch. In
+    `compete_ladder`, pass 2 sweeps the plan narrowed to the candidates' families, whose paths are a
+    subset of pass 1's, so the localizer's given (pass 1's) is always taken. With D63, a
+    `compete_ladder` that passed None instead of the plan's paths would mark pass 1 alike, so that
+    mutant (boundaries M5) no longer changes pass 1's rows. **Fails before:** the direct-reducer test
+    fails on 0502231 (rows unmarked under precursor-major).
+  - **Science F4 (predates the merge), fixed in C32 below:** a deletion's other placement could become
+    its identity competitor. With `APEPTIDEK` and `APEPTIDK` both targets, `APEPTIDK` is also
+    `APEPTIDEK` del:E8, so its identity family differed from that of `APPTIDEK` (del:E3), and
+    `APPTIDEK`'s same-composition alternative competed for identity rather than localization.
+  - C32. **A target that is a deletion of a parent is a localization alternative of that parent's other
+    deletions** (science F4; the PI's rule of 2026-12-28, §2 decisions 113–116). It follows from §2,
+    merged here (`fc38025`): such a target now carries its deletion route (`PEPTIDE_DELETION_TABLE`
+    rows on its peptide), and its family has both explanations, its own and the parent's. It therefore
+    shares an identity family with the parent's other deletions of the same residue, under a
+    localization family of its own: `APPTIDEK`'s localization margin has `APEPTIDK`, and its identity
+    margin does not. **The target's own family:** it is still a target, spelled as one and not
+    `is_deletion`. What changes is that its identity margin no longer counts those placements (they are
+    its localization alternatives, as for any deletion two parents explain, §2 M1). Competitors of
+    another composition are unchanged. Competition reads only the two family ids, so nothing in
+    `compete.py` changes and no table or version moves. **Fails before:**
+    `tests/test_massspec_search_ladder_compete_routes.py` builds the reviewer's library and reads it
+    through `FamilyIndex.of`. Its main test fails on `7685dd9` (APEPTIDK is APPTIDEK's identity
+    competitor); its other test, a composition that stays an identity competitor, is a pin.
+  - C33. **I and L apart in competition, and decision 113 held alone** (§2 decisions 117–120, merged
+    here; the Claude boundaries review of §2, F4). With §2's fix round merged, I/L-twin targets
+    (`APEPTIDEK`, `APEPTLDEK`) are two identity families, so each is the other's identity competitor:
+    E measures the margin between them, where before they were one family and never competed. A
+    deletion that is only a target's I/L twin (`APEPTLDK`, `APEPTLDEK` less E, beside the span
+    `APEPTIDK`) is likewise its own family and an identity competitor (decision 114). On human300 under
+    reverse-interior, 695 of 9,521 I/L-twin groups now share a family, against 9,510 of 9,510 before,
+    and all 695 are two placements of one deletion (§2, "Measured on human300"). Nothing in
+    `compete.py` changes, but the family ids it reads do (`family-v3`), and its population
+    fingerprint (v5) refuses a family table made before. **The routes test isolates decision 113:**
+    C32's fixture held `P2` (`APEPTLDEK`), whose deletion `APEPTLDK` was `APEPTIDK`'s twin under
+    I = L, so its main test passed with decision 113 disabled (the boundaries review's probe p09). The
+    test now builds `P1` alone for 113, and `P1` + `P2` for 114 and 117. **Fails before:** on
+    `d69bcb7` the 114 and I/L-twin tests fail (one family). With decision 113's route rows mutated out
+    of `d69bcb7`, the P1-only test fails too. The P1 + P2 copy of the 113 test still passes there (the
+    twin's rescue the review found), so it pins the merged code only.
+  - C34. **`CHEMISTRY_REVISION` 8** (the merge of Codex's fix rounds of §1.3, PR A and PR B,
+    2026-12-28). §1.3 alone went 6 → 7 for its Codex round (decision 122: a labelled residue judged on
+    its whole inventory; a compile at a non-positive m/z refused), and this branch had gone 6 → 7 when
+    §2's chemistry first met §1.3's. Each 7 covers a change the other does not, so the merged tree is
+    8, and plans of either 7 are compiled again. The tests that pinned 6 or 7 exactly now take any
+    revision from theirs on.
+  - C35. **Competition refuses a stale search space** (PI, 2026-12-28, on the Claude review of §2's
+    decisions 117–120, boundaries F6: "require fresh search spaces everywhere, its cleaner"; competition
+    is one reader of §2's decision 124, which refuses a stale space everywhere). `compete_ladder`
+    refuses (`search_space.StaleSearchSpaceError`, a `ValueError`) a `library=` made by older code (an
+    older `SEARCH_SPACE_LAYOUT`, now 4 by decision 123, or an older revision of a mode it was made in),
+    and families or targets that record they came from one, before reading the bundle or the
+    parameters, by §2's shared checks (`check_search_space_layout`, `check_table_provenance`). So that a
+    later process can tell without the space, `peptide_families` and `targets_from_library` record the
+    space's provenance (§2, decision 124: its layout, held revisions and modes;
+    `search_space.SEARCH_SPACE_PROVENANCE_KEY`, `null` in families of a library that is no search
+    space), and `FAMILY_FINGERPRINT_VERSION` is 6, so a family table of version 5, which records none,
+    is refused wherever it is checked. Targets that record no space (built by hand, or from no search
+    space) are not judged. Tests: `tests/test_massspec_search_ladder_compete_stale.py` (6; 5 fail on
+    `f1ea7ed`: four calls went on past the families to the missing parameters, and the warn-pin because
+    layout 3 was current there; the warn-pin is a refusal pin since decision 124).
+  - C36. **Codex's review of PR C at `d84c3cc`: ten findings, all fixed.**
+    - **H1, targets against the library.** With `library=`, each competing target must be one of the
+      library's precursors (`_check_library_targets`), matched on `precursor_id`. Its peptide, modified
+      sequence, charge, `is_decoy` and (for a decoy) `decoy_set` must equal the library's. Before this,
+      a target given another peptide's id was competed in that peptide's family, and a flipped
+      `is_decoy` was taken. A subset of the library and the caller's own retention times are allowed.
+    - **H2, one context, pass and role.** Every partial row carries a scoring context, a digest in the
+      new `context` column. It covers:
+      - the context less its regime;
+      - the configuration, window, supply, header and tight tolerances and parity grid;
+      - the sweep's matching settings (`_sweep_record`, less its stamps and the axis digest);
+      - the pass-1 plan's key;
+      - the offset applied to the row and where it came from.
+
+      `context` joins `_REGIME_COLUMNS`. So the merge and `localize` refuse a mix: two offsets (Codex's
+      probe merged rows at 0 and 9 ppm into a margin neither had), two settings or two plans. The merge
+      also takes one `pass` and one `role` (`_check_partials`). The streamed merge (`_merge_result`)
+      judges each part before the running keep prunes it; before this, a part of another role ranking
+      below K vanished. The acquisition is checked as before. The run's source is not in the context,
+      because `batch.scans` is not there for every reducer. `LADDER_PARTIAL_TABLE` and
+      `LADDER_CANDIDATE_TABLE` are now **v6**.
+    - **H3, pass 2 bound to pass 1.** `compete_ladder` gives both reducers `plan_key`, a digest of pass
+      1's `target_id` in query order, which goes into every row's context. Pass 2 of another plan is
+      therefore another regime; Codex's probe, which permuted the targets, is refused. `localize` also
+      checks that every (query, target) pair the candidates know is pass 2's wherever pass 2 names
+      either (`_check_query_targets`). It checks the sufficient statistic (`_check_sufficient`):
+      - every candidate's localization family is among its group's two kept families with a best E at
+        least its own, or both kept families score as well (a pass 2 that lost a family pass 1 knew is
+        refused);
+      - where the candidates are a scan's ranks 1 to m with none missing, no pass-2 row that pass 1 did
+        not rank scores above the m-th, or scores at all where m is every target the scan counted (an
+        unknown competitor at E 13 above a leader at 10 is refused).
+    - **H4, the reducer competes one set.** `LadderCompetitor` and `LadderLocalizer` take `decoy_set`
+      (default 0, checked by `_check_decoy_set`) and refuse a scored decoy of another set before keeping
+      or counting a row. The outcome therefore no longer depends on the partitions. In Codex's probe,
+      sets 0, 0 and 1 at k=1 kept set 1's decoy under one unit size and not under another; both now
+      refuse. `compete_ladder` passes its own `decoy_set`.
+    - **M1, every part's provenance.** `_check_provenance` reads the provenance record of a table, or of
+      every file and child of a dataset (`scorer._metadata_of`). It refuses parts of two spaces, or parts
+      with and without a record, before the table is read whole; families and targets alike. A family
+      dataset of a current and a stale partition passed or failed by file order; now it is refused in
+      either order. Tables concatenated in memory keep only their first part's metadata; with `library=`,
+      H1 then checks their rows. In Codex's "stale tail" probe the rows are the library's own, so it
+      competes as it should.
+    - **M2, the index and C10 at every entry.**
+      - `FamilyIndex.of` runs the shared stale checks; hand-made tables that record no space still pass.
+      - The reducers refuse a scored row whose `is_decoy` is not the index's (`FamilyIndex.decoys`).
+      - `merge_partials` and `localize` check C10 over their rows.
+      - The test generator `_rows` drew `is_decoy` independently of the family, against C10; it now
+        follows the family (a third of the families are decoys, and the draw is kept so the random
+        stream is unchanged). `_row`'s default localization family is its identity family's own.
+    - **M3, what a scan's partials must hold.** Given the K they were kept at, `_check_counts` requires
+      per scan:
+      - at least min(K, candidates) rows;
+      - a decoy row wherever a decoy was counted;
+      - no more target rows than the scan's targets.
+
+      One row of three, merged at k=3 as a scan of three candidates, is refused.
+    - **M4, a bounded merge of the leaders' ions.**
+      - `_merge_runs` opens at most a fan-in of runs at once. Beyond that it first merges groups into
+        intermediate sorted runs, which are removed once merged.
+      - The fan-in is `_ION_FAN_IN`, 64, or half the files the process may still open (`RLIMIT_NOFILE`
+        less the files open now), at least 2.
+      - Batch rows are 2^18 divided by min(parts, fan-in), so a merge holds about 2^18 rows.
+
+      Codex's probe, 65 runs under a limit of 64 open files, now merges.
+    - **L1, a decoy's set in its range.** `_decoy_sets` refuses a decoy whose set is negative before −1
+      marks the targets. `localize`'s one-set check also counts the sets the candidates record of their
+      identity competitors and best decoys.
+    - **L2, test strength.**
+      - A revision-7 plan with a valid digest is refused, and `CHEMISTRY_REVISION ≥ 8` is asserted. Codex's
+        mutation, the revision set back to 7, passed the earlier revision tests and fails this one.
+      - The bench's `random_targets` draws each target until its m/z is 5 Th inside the isolation range.
+        111 of 120 had been eligible on seed 5's three scans, and 113 of 120 in the crowded fixture; now
+        120 of 120 are.
+      - The crowded test asserts that every target is eligible at every scan.
+
+    Tests: `tests/test_massspec_search_ladder_compete_codex_c36.py` (19). Updated:
+    `test_massspec_search_ladder_compete.py` (version pins v6; `_rows` and `_row` follow C10; the
+    crowded eligibility assert).
+- **Not done.**
+  - Rank-1 agreement with the prototype's `percand` on a real run needs protostar's output; the PI
+    runs it.
+  - Pass 2 still sweeps whole families at every eligible scan; its reducer then keeps only the
+    requested groups. A sweep restricted to a set of scans would cut its reads.
 
 ## 4. The Counter's joint MS1+MS2 fit
 
@@ -5778,6 +6926,13 @@ default and settable per label (decision 35); every label path experimental, wit
 mark in the outputs, until there is SILAC test data (decision 36).
 
 Still open:
+- **Families over indirect links** (§2 decision 14): keep the transitive closure, with a population
+  fingerprint (built), or move to explanation-set competition in PR C's second pass? Recommended: keep
+  it, and measure multi-explanation families on a real pool first.
+- ~~**Deletion decoys' exclusion rule**~~ (§2, after the second review): settled 2026-12-28. Both are
+  compared as molecules with I and L apart, a reversed protein's deletions in their own set's namespace;
+  on human300 the decoys' routes are the reversed proteins' own less the 8 that are a target's sequence
+  (§2 decisions 117 and 119).
 - **E's null under density (D39, D45).** The science pre-review of PR A computed the implemented
   per-ion LLR under the model's own generative assumptions (a Poisson null with mean r = κλ points in
   ±W, the real point at π = 0.6 and N(0, 3 ppm), nearest selection, W = 20, f_R = f_N = 1). It found
@@ -5798,6 +6953,13 @@ Still open:
   rate, and an explicit low-exposure stratum. Which one, and whether before or after B's held-out
   checks (null and decoy E by occupancy, by range edge), is for the PI. Until then E stays a ranking
   statistic (D39).
+- **π as a MAP estimate (F27).** The fit now takes the prototype's hierarchy at every step and ends at its
+  fixed point, which maximizes no objective. A prior on (a, β) whose MAP is the shrinkage would make the
+  selected model a monotone EM with a stated objective. It would also need hyperpriors in place of k = 100
+  and would depart from the prototype's π.
+- **σ of chance-dominated bins (F28).** A bin whose weight is mostly chance points ends at the 15 ppm bound,
+  and a scorer gives its hits a flattened error density (+0.29 instead of −0.32 at 18 ppm). The options
+  are pooling with neighbours, or a prior on σ(I).
 - **The fourth Claude review's author decisions (§1.3 decisions 38–40), to confirm:** own positions
   computed at an internal tail (the floor × 10⁻⁶), whatever `Isolation.tail`; the floor on P_F over a
   modelled envelope and on J under the monoisotopic isolation; no per-window cap from the gate's
@@ -5806,15 +6968,10 @@ Still open:
 - **A complement's label lighter forms (§1.3, after decision 45):** not modelled; under the
   monoisotopic isolation a b ion opposite a K8 at +1 (J about 2 %) counts as chance. Model it, or
   leave it to the experimental label paths?
-- **Families over indirect links** (§2 decision 14): keep the transitive closure, with a population
-  fingerprint (built), or move to explanation-set competition in PR C's second pass? Recommended: keep
-  it, and measure multi-explanation families on a real pool first.
-- ~~**Deletion decoys' exclusion rule**~~ (§2, after the second review): settled 2026-12-28. Both are
-  compared as molecules with I and L apart, a reversed protein's deletions in their own set's namespace;
-  on human300 the decoys' routes are the reversed proteins' own less the 8 that are a target's sequence
-  (§2 decisions 117 and 119).
 - **CLI.** Verbs (fit, score, propose, accept) with each part, or after protostar's SLURM use settles
   them? To be decided later; the library API is the deliverable until then.
+- **A deletion that is also a target (§3.10, after C31):** settled by the PI's rule of 2026-12-28
+  (record every route; C32): the target and the parent's other placements are localization alternatives.
 
 ## Evidence locations
 
