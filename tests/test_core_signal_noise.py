@@ -159,9 +159,9 @@ def test_each_row_is_judged_by_its_own_share() -> None:
     second = _noise(rows=1, correlation=8.0, seed=1)
     second[:, 700:710] += 1e8
     second = _drawn_over(second)
-    together = segment_sd(torch.cat([first, second]))
-    assert torch.equal(together, torch.cat([segment_sd(first), segment_sd(second)]))
-    assert float(together.min()) > 0.7
+    together = segment_sd(torch.cat([first, second, torch.zeros_like(first)]))  # and one without noise
+    assert torch.equal(together[:2], torch.cat([segment_sd(first), segment_sd(second)]))
+    assert float(together[:2].min()) > 0.7 and float(together[2]) == 0.0
 
 
 @pytest.mark.parametrize("length, drawn", [(7, 0), (8, 8), (40, 40)])
