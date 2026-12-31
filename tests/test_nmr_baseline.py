@@ -201,6 +201,24 @@ def test_the_anchor_window_covers_32_measured_points_and_60_hz(tmp_path: Path, n
     assert used["window"] == window and used["min_width"] == -(-(window // 2) * 5 // 8)
 
 
+def test_the_anchor_window_is_a_small_share_of_a_narrow_sweep(tmp_path: Path) -> None:
+    """60 Hz of a 1 kHz sweep: a roll spread the window, and whittaker kept -50 to 214 % of the area."""
+    n, sw = 4096, 1000.0
+    for seed in range(12):
+        rng = np.random.default_rng(seed)
+        t = np.arange(n) / sw
+        fid = 0.02 * (rng.standard_normal(n) + 1j * rng.standard_normal(n))
+        clean = np.zeros(n, dtype=complex)
+        for hz in rng.uniform(-400.0, 400.0, 4):
+            for shift, height in ((-7.0, 0.5), (0.0, 1.0), (7.0, 0.5)):
+                clean += height * np.exp(2j * np.pi * (hz + shift) * t - np.pi * 1.5 * t)
+        fid = fid + clean
+        spectrum = fourier.fft(read_synthetic(tmp_path, n_complex=n, real=fid.real, imag=fid.imag, DTYPA=2, SW_h=sw).primary)
+        rolled = _roll(spectrum, 100.0 * 0.02 * math.sqrt(n), 1.0)
+        kept = float(fid_to_complex(baseline.subtract_baseline(rolled, "whittaker")).real.sum()) / float(fid_to_complex(spectrum).real.sum())
+        assert 0.93 < kept < 1.04, (seed, kept)
+
+
 def test_round_off_under_a_spectrum_without_noise_is_not_a_line() -> None:
     residual = torch.zeros(1, 4096, dtype=torch.float64)
     residual[0, 2000:2010], residual[0, 500] = 100.0, -0.05
@@ -289,6 +307,15 @@ def test_a_miss_is_judged_against_the_noise(tmp_path: Path, off: float, misses: 
     spectrum = _spectrum(tmp_path, [], n=8192, noise=0.02)
     noise = fid_to_complex(spectrum).real
     assert baseline._misses_baseline(spectrum, ((noise - noise.mean()) / noise.std() + off)[None]) is misses
+
+
+def test_a_miss_is_seen_in_one_row_of_two_and_under_a_tall_point(tmp_path: Path) -> None:
+    spectrum = _spectrum(tmp_path, [], n=8192, noise=0.02)
+    y = torch.randn(2, 8192, dtype=torch.float64, generator=torch.Generator().manual_seed(0))
+    y[:, 4000:4010] = 1e6
+    assert baseline._misses_baseline(spectrum, y) is False
+    y[1] += 3.0
+    assert baseline._misses_baseline(spectrum, y) is True
 
 
 @pytest.mark.parametrize("stage", ["arpls", "whittaker", "polynomial"])

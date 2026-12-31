@@ -7,6 +7,7 @@ import torch
 
 from constellation.core.signal import baseline_anchors, rolling_quantile, segment_sd, whittaker
 from constellation.core.signal.baseline import stiffness_for_gaps
+from constellation.core.signal.noise import _drawn_runs
 from constellation.core.signal.peaks import make_stage
 
 F64 = torch.float64
@@ -118,8 +119,17 @@ def test_a_stretch_drawn_as_a_straight_line_is_no_noise(correlation: float, shar
     y = _noise(correlation=correlation) + 5.0
     a, b = N // 2, N // 2 + round(share * N)
     y[:, a:b] = y[:, a : a + 1] + (y[:, b : b + 1] - y[:, a : a + 1]) * torch.linspace(0.0, 1.0, b - a, dtype=F64)
-    sigma = segment_sd(y.to(dtype))
+    sigma = segment_sd(y.to(dtype).to(F64))  # float64 may hold what float32 made
     assert float(sigma.min()) > 0.7 and float(sigma.max()) < 1.2
+
+
+@pytest.mark.parametrize("length, drawn", [(7, 0), (8, 8), (40, 40)])
+@pytest.mark.parametrize("slope", [0.0, 0.37])
+def test_a_run_of_eight_on_one_line_is_drawn_with_both_its_ends(length: int, drawn: int, slope: float) -> None:
+    y = _noise()[:1, :200].clone()
+    y[:, 90 : 90 + length] = 1.3 + slope * torch.arange(length, dtype=torch.float32).to(F64) / 3.0
+    got = _drawn_runs(y)[0]
+    assert int(got.sum()) == drawn and int(got[90 : 90 + length].sum()) == drawn
 
 
 @pytest.mark.parametrize("dtype, tall", [(torch.float32, 1e2), (torch.float32, 1e3), (torch.float32, 1e6), (torch.float64, 1e12)])

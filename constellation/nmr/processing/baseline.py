@@ -50,7 +50,17 @@ alike, as published, it kept as little as 9 %. **Lines only about three times
 the noise are taken for noise in part, and either stage can lose most of
 them:** ``arpls`` kept 20 to 93 % there and ``"whittaker"`` 18 to 104 %,
 mostly without a warning. Do not integrate a crowd that weak after an
-automatic baseline. ``"polynomial"`` is refused where its baseline samples do
+automatic baseline.
+
+**Crowds of lines wider than about 40 Hz need a wider window.** Baseline
+samples are looked for in one 60 Hz wide (on sweeps under 6 kHz a hundredth
+of the sweep, and at least 20 Hz), and the tops of a crowd of lines that wide
+pass for baseline. Of 500 lines of 60 Hz, ten times the noise, ``arpls`` kept
+22 to 70 % and ``"whittaker"`` 1 to 52 %, the latter **without a warning**;
+with ``window=`` (in samples, odd) and ``min_width=`` (a third of it) set for
+120 Hz both kept 83 to 88 %.
+
+``"polynomial"`` is refused where its baseline samples do
 not hold it across the sweep.
 
 **A roll too quick for the curve** (100 times the noise at 3 cycles across
@@ -104,6 +114,9 @@ DEFAULT_CYCLES = 8.0
 #: crowded lines passed for baseline), and at least this many measured points
 #: (enough to tell the spread of noise by).
 _ANCHOR_HZ, _ANCHOR_POINTS = 60.0, 32
+#: On a sweep narrower than 6 kHz that width is this share of it, down to the
+#: other in Hz: a roll spreads a window that is several percent of the sweep.
+_ANCHOR_SHARE, _ANCHOR_LEAST_HZ = 0.01, 20.0
 #: The spread that window may have, in noise sigmas.
 _ANCHOR_K = 1.5
 #: Parameters that count samples, of the stages that have no default here.
@@ -200,7 +213,8 @@ def subtract_baseline(table: pa.Table, stage="arpls", *, cycles: float | None = 
             warnings.warn(
                 f"the {stage.name} baseline misses the parts of this spectrum that look like plain noise. It bends "
                 "faster than the curve can follow (give more cycles=), or lines crowd most of the sweep and it runs "
-                'through them (try stage="whittaker").',
+                'through them (try stage="whittaker"; for lines wider than 40 Hz with a wider window=), or the ripple '
+                "of an FID cut off before it decayed is taken for noise.",
                 stacklevel=2,
             )
     corrected = torch.complex(spectrum.real - base.reshape(spectrum.shape), spectrum.imag)
@@ -215,8 +229,9 @@ def _anchor_half_window(table: pa.Table) -> int:
     points however far the FID was zero-filled; at most an eighth of the
     spectrum, for an FID of under 256 points."""
     n = fid_shape(table)[-1]
-    hz_per_sample = acquisition_value(table, "x.nmr.sw_hz") / n
-    half = round(0.5 * max(_ANCHOR_POINTS * n / points_acquired(table), _ANCHOR_HZ / hz_per_sample))
+    sweep = acquisition_value(table, "x.nmr.sw_hz")
+    hz = min(_ANCHOR_HZ, max(_ANCHOR_LEAST_HZ, _ANCHOR_SHARE * sweep))
+    half = round(0.5 * max(_ANCHOR_POINTS * n / points_acquired(table), hz * n / sweep))
     # Eight windows to a row, or its noise has too few segments to compare.
     return max(1, min(half, (n // 8 - 1) // 2))
 

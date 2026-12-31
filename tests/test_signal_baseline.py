@@ -493,6 +493,8 @@ def test_arpls_does_not_start_from_under_three_samples(small: float) -> None:
     start = torch.zeros(500, dtype=F64)
     start[10], start[11], start[12] = 1.0, small, small
     assert torch.equal(arpls(y, start=start), arpls(y))
+    start[400] = 1.0  # two
+    assert torch.equal(arpls(y, start=start), arpls(y))
 
 
 def test_a_steep_baseline_does_not_hide_its_samples() -> None:

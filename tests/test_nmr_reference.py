@@ -525,6 +525,25 @@ def test_a_short_fids_noise_is_not_read_low_after_a_long_zero_fill(tmp_path: Pat
     assert max(ratios) < 1.35 and sum(ratios) / 20 < 1.15, (max(ratios), sum(ratios) / 20)
 
 
+@pytest.mark.parametrize("dtype", [torch.complex64, torch.complex128])
+def test_noise_is_no_reference_beside_a_solvent_drawn_over(tmp_path: Path, dtype: torch.dtype) -> None:
+    """The line's round-off was the quietest level, so any noise stood far above it."""
+    for seed in range(3):
+        rng = np.random.default_rng(seed)
+        t = np.arange(4096) / 9600.0
+        fid = 0.02 * (rng.standard_normal(4096) + 1j * rng.standard_normal(4096))
+        for hz in (1500.0, -1500.0, 3000.0):
+            fid += np.exp(2j * np.pi * hz * t - np.pi * 8.0 * t)
+        table = read_synthetic(tmp_path, n_complex=4096, real=fid.real, imag=fid.imag, DTYPA=2, SW_h=9600.0).primary
+        spectrum = fourier.fft(zerofill.to_size(table, 4 * 4096))
+        data = fid_to_complex(spectrum).clone()
+        a, b = 6200, 10100
+        line = torch.linspace(float(data.real[a - 200 : a].mean()), float(data.real[b : b + 200].mean()), b - a, dtype=torch.float64)
+        data[a:b] = torch.complex(line, torch.zeros_like(line))
+        with pytest.raises(ValueError, match="times the noise|not the top"):
+            reference.set_ppm_scale(replace_fid_data(spectrum, data.to(dtype)), "TMS", expected_hz=-3500.0, search_half_width_hz=60.0)
+
+
 def test_a_reference_beside_crowded_lines_is_accepted(tmp_path: Path) -> None:
     """The crowd's level is not the noise that a line in the clear is held to."""
     rng = np.random.default_rng(1)

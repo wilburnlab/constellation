@@ -235,7 +235,10 @@ def set_ppm_scale(
         1 of 5,000 to 40,000 windows (more, the more the noise is
         correlated: 5 Hz of broadening gives the first). A
         spectrum whose noise cannot be measured (most of it constant) is
-        refused. 0 accepts any local maximum.
+        refused. In a zero-filled spectrum, a stretch overwritten with much
+        weaker *white* noise is taken for the noise, and then noise passes
+        for a line: overwrite with a constant or a straight line, or cut it
+        out. 0 accepts any local maximum.
 
     Returns
     -------

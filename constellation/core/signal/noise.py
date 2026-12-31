@@ -61,21 +61,22 @@ _AGREE = 1.6
 #: their number, and whose neighbouring samples differ, for its standard
 #: deviation, by at least this share of what the quietest segments' do.
 _GROUP_RATIO, _SAME_ROUGHNESS = 2.5, 0.75
-#: A bend under this many times the input's precision, of the row's largest
-#: value, is round-off.
-_ROUND_OFF = 8.0
+#: A bend under this share of the row's largest value is round-off: 8 times
+#: float32's precision, whatever the dtype, for values often come through a
+#: float32 array before the one that holds them.
+_ROUND_OFF = 1e-6
 
 
-def _drawn_runs(v: torch.Tensor, eps: float) -> torch.Tensor:
+def _drawn_runs(v: torch.Tensor) -> torch.Tensor:
     """``[R, N]`` bool: samples in a run of ``_DRAWN_RUN`` or more on one
     straight line (equal values among them), to round-off, for ``v`` with
-    each row's values first and NaN after them, given at a precision ``eps``."""
+    each row's values first and NaN after them."""
     out = torch.zeros_like(v, dtype=torch.bool)
     if v.shape[-1] < _DRAWN_RUN:
         return out
     top = torch.nan_to_num(v).abs().amax(-1, keepdim=True)
     straight = torch.zeros_like(out)  # by a sample's own two neighbours; NaN is not
-    straight[:, 1:-1] = (v[:, 2:] - 2.0 * v[:, 1:-1] + v[:, :-2]).abs() <= _ROUND_OFF * eps * top
+    straight[:, 1:-1] = (v[:, 2:] - 2.0 * v[:, 1:-1] + v[:, :-2]).abs() <= _ROUND_OFF * top
     run = torch.cumsum(~straight, dim=-1) - 1
     length = torch.zeros_like(run).scatter_add_(1, run, straight.to(run.dtype))
     inner = straight & (torch.gather(length, 1, run) >= _DRAWN_RUN - 2)
@@ -136,7 +137,7 @@ def segment_sd(
     values = y.reshape(-1, shape[-1]).to(torch.float64)
     v = compact(ok).gather(values, fill=float("nan"))
     present = ~torch.isnan(v)
-    drawn = present & _drawn_runs(v, torch.finfo(y.dtype if y.is_floating_point() else torch.float64).eps)
+    drawn = present & _drawn_runs(v)
     drawn &= (2 * drawn.sum(-1) <= present.sum(-1)).unsqueeze(-1)
     if bool(drawn.any()):
         present = present & ~drawn
