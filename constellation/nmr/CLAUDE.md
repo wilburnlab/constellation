@@ -32,4 +32,6 @@ The 1D order: `BrukerReader().read` → `remove_digital_filter` → apodization 
 
 ## Not yet
 
+Weak crowds of broad lines under the default baseline ([#144](https://github.com/wilburnlab/constellation/issues/144)); instrument text that looks like JSON read back as another type ([#143](https://github.com/wilburnlab/constellation/issues/143), `core.io`).
+
 A real Bruker fixture checked against TopSpin or nmrglue (orientation, phase sign, intensities); the DSPFVS < 20 group-delay table; DTYPA=0 scaling by `2^NC` for intensities compared across experiments; acqus array parameters (returned as their raw `(0..N)` header); real data (`AQ_mod` 0, 2); 2D (`ser`, the indirect dimensions' quadrature schemes, the hypercomplex transpose).

@@ -283,4 +283,4 @@ The ledger starts with 603 findings:
 
 The first corpus gave R1–R14; the second added R15–R19, and showed defect classes (deletion,
 concurrency, lost evidence, frames, unmapped errors) that the ladder corpus had not shown. R20–R22 came
-from the review of the NMR port (#127).
+from the review of the NMR port (#127), which also widened R3, R11 and R21.

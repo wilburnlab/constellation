@@ -62,16 +62,23 @@ callable that reaches the guarded computation raises on the same bad input.
 ## R3. Unknown is explicit
 
 *Prevents UNK. Evidence: 14, 6 High. Example: an empty histogram fitted to κ = exp(−6), the solver's
-lower bracket. No precursor anchor gave purity 0 with `complete=True`. NaN evidence ranked first.*
+lower bracket. No precursor anchor gave purity 0 with `complete=True`. NaN evidence ranked first. Widened
+2026-12-31 (#127): three guards let an unknown through, one of which stamped noise as the TMS reference
+where the noise estimate was 0 or NaN, and arPLS could stop at `max_iter` without a word.*
 
 - A quantity that cannot be measured is null with a reason, never 0, NaN or a sentinel standing in
   for a value.
 - A solver whose target is unreachable reports `unsupported`; it never returns its bracket end.
+- A guard is written so that an unknown value fails it: `if not snr >= min_snr: refuse`, never
+  `if snr < min_snr: refuse`, which NaN passes. It is not skipped because its threshold or scale is 0,
+  NaN or null.
+- An iterative fit that stops at its limit before it has settled says so, by a status or a warning.
 - Integer columns use Arrow nulls, never in-band sentinels such as `INT64_MAX` or `-1`. The project's
   `-1.0` "not observed" sentinel in older float fields is the exception, and is not extended.
 
 *Check:* proposed. A lint for `nan_to_num`, `fill_null`/`fillna` on inputs, and new integer
-sentinels. A shared bracket-solver wrapper returning `(value, status)`.
+sentinels. A shared bracket-solver wrapper returning `(value, status)`. A guard's tests include NaN, 0 and
+null for the value it judges and for its scale; an iterative fit's include one that hits its limit.
 
 ## R4. One definition, one function
 
@@ -189,16 +196,23 @@ versus precursor-major) already do part of this for the sweep.
 
 *Prevents SCI. Evidence: 21, 9 High. Example: physically impossible isotope evidence passing a gate.
 Selenium's isotope zero at the wrong mass. An EM that did not ascend on weak support. A transitive
-family closure that merged molecules 42 Da apart.*
+family closure that merged molecules 42 Da apart. Widened 2026-12-31 (#127): one noise estimate was fixed
+for quiet stretches, then for crowded lines, then four times for straight-line stretches, because each
+fix was tried only on the input last reported.*
 
 - The definition is written in the plan or docstring before the code.
 - The oracle imports nothing from production code and covers a degenerate case.
 - Physical possibility is checked before something counts as evidence.
 - An EM or other iterative fit is checked for ascent on adversarial support: empty bins, one
   observation, all-null groups.
+- A noise or scale estimate, and a background fit, is tried on constant input, a quiet stretch, a
+  gradient, a straight-line stretch, and input that is mostly signal (60 to 95 % of the row, several
+  seeds). What is measured is the signal kept, not only the residual.
 
-*Check:* review. Proposed: oracle tests under `tests/oracles/` that a lint keeps free of production
-imports beyond the public API under test.
+*Check:* review. `core.signal`'s noise estimate has such tests
+([`tests/test_core_signal_noise.py`](../../tests/test_core_signal_noise.py)). Proposed: the same inputs as a
+shared fixture for every noise estimate and background fit; oracle tests under `tests/oracles/` that a
+lint keeps free of production imports beyond the public API under test.
 
 ## R12. Make the environment safe
 
@@ -371,15 +385,19 @@ The four functions that still fail are strict expected failures there. A new mod
 
 ## R21. A default holds when the sampling changes
 
-*Prevents SCI. Evidence: 5 findings in one change, 3 High. Example: a baseline stiffness of 1e5 per sample
+*Prevents SCI. Evidence: 11 findings in one change, 4 High. Example: a baseline stiffness of 1e5 per sample
 took a fifth of a 20 Hz NMR line's area, and more once the FID was zero-filled. The fix set the stiffness
 from the sweep and left the same stage's window in samples, so the next round found it again. A noise
 sigma from neighbouring differences, which takes samples to be independent, read 0.1 to 0.3 of the truth
-after line broadening and zero-filling.*
+after line broadening and zero-filling. Widened 2026-12-31: the window, by then in Hz, still failed on long
+acquisitions, on narrow sweeps and on lines as wide as itself, each found by a later check.*
 
 - A default window, stiffness, width or tolerance is given in the axis's unit (Hz, s, m/z, a share of the
   sweep), or derived from the data. A generic function that can only count samples says so, and its
   domain wrapper does the conversion, for every parameter that counts samples, or requires it.
+- A default is tried over the whole range it is meant for: record lengths as *measured* (not only
+  zero-filled), axis widths, and feature widths up to its own. One that is the larger or smaller of two
+  terms is tried on both sides of the crossover. Where it fails, the docstring says so.
 - An estimator states what it assumes of neighbouring samples (independent, evenly spaced) and is not
   used after a step that breaks it (zero-filling, smoothing, interpolation).
 
@@ -387,6 +405,7 @@ after line broadening and zero-filling.*
 every default, gives the same answer within a stated tolerance
 (`test_the_default_baseline_keeps_a_lines_area` and
 `test_a_fit_through_anchors_keeps_the_same_area_after_a_zero_fill` are the first instances).
+[`scripts/bench-nmr-baseline.py`](../../scripts/bench-nmr-baseline.py) runs the NMR baseline's defaults over acquisition lengths, sweep widths and line widths.
 
 ## R22. A linear solve says when its answer is unreliable
 
