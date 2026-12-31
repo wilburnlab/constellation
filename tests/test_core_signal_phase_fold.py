@@ -22,7 +22,8 @@ def test_a_fold_takes_float32_and_adds_all_or_nothing() -> None:
 
 
 def test_a_fold_refuses_what_has_no_phase() -> None:
-    for wrong in ({"period": math.nan}, {"period": math.inf}, {"hi": math.nan}, {"bin_width": 0.0}, {"n_blocks": 2.5}):
+    for wrong in ({"period": math.nan}, {"period": math.inf}, {"hi": math.nan}, {"bin_width": 0.0}, {"n_blocks": 2.5},
+                  {"n_blocks": 0}):  # fmt: skip
         with pytest.raises(ValueError, match="needs a finite|whole number"):
             PhaseFold(**{"period": 1.0, "lo": 0.0, "hi": 5.0, **wrong})
     fold = PhaseFold(1.0, 0.0, 5.0)

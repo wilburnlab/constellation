@@ -230,7 +230,7 @@ class SavitzkyGolay(Stage):
     bounds: ClassVar = {"window": _WINDOW, "degree": {"lo": 0}}
     kind: ClassVar[str] = "smooth"
     name: ClassVar[str] = "savitzky_golay"
-    version: ClassVar[int] = 2  # 2026-12-31: cut windows too near singular are solved again
+    version: ClassVar[int] = 2  # 2026-12-31: windows too near singular are fitted by QR
 
     def __call__(self, y: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
         return _smooth.savitzky_golay(y, self.window, self.degree, valid=valid)

@@ -144,7 +144,7 @@ def savitzky_golay(
 
     It solves normal equations in the offsets, which lose the high degrees,
     first where a window is cut (a row's ends, holes). Windows whose normal
-    matrix is too near singular (:func:`_poor`: a degree of 6 or more at a
+    matrix is too near singular (:func:`_poor`: a degree of 5 or more at a
     row's ends, of 10 or so anywhere) are fitted in Legendre polynomials by QR
     (2026-12-31; until then a degree of 4 through 5 of 1,001 samples was
     wrong by more than their range, and one of 12 at a row's ends by more
