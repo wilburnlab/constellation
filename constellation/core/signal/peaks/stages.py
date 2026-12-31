@@ -104,6 +104,8 @@ def _checked(name: str, annotation: Any, value: Any, bounds: dict[str, Any]) -> 
             raise TypeError(f"{name} is not optional")
         return None
     limits = {k: v for k, v in bounds.items() if k in ("lo", "hi", "above")}
+    if kinds <= {"tuple", "None"} and not isinstance(value, (tuple, list)):
+        raise TypeError(f"{name} is a tuple of numbers, not {value!r}")
     if "tuple" in kinds and isinstance(value, (tuple, list)):
         number = integral if "int" in kinds else finite
         if "None" in kinds:  # a (min, max) pair, either end open
@@ -284,22 +286,43 @@ class Snip(Stage):
         return _baseline.snip(y, self.iterations, valid=valid, transform=self.transform)
 
 
+def _anchors(stage: Any, y: torch.Tensor, valid: torch.Tensor, lam: float | None) -> torch.Tensor:
+    """The samples ``baseline_anchors`` finds in ``y`` and, with a ``lam``,
+    those it finds once the smooth curve of that stiffness through every
+    sample is off, which a steep baseline hides from it."""
+    args = {"valid": valid, "window": stage.window, "k": stage.k, "min_width": stage.min_width}
+    anchors = _baseline.baseline_anchors(y, **args)
+    if lam is None:
+        return anchors
+    return anchors | _baseline.baseline_anchors(y - _baseline.whittaker(y, lam, valid=valid), **args)
+
+
 @register
 @dataclass(frozen=True)
 class ArPLS(Stage):
     """Asymmetrically reweighted penalized least squares (Baek et al. 2015),
     stiffness ``lam`` by sample (``baseline.stiffness_for_period`` for one
-    set from the axis); for positive peaks only."""
+    set from the axis); for positive peaks only. It starts from the samples
+    ``baseline_anchors`` finds (``window``, ``k``, ``min_width``), or with
+    ``start="ones"`` from every sample alike, as published, which fails on a
+    crowded trace. Version 2 (2026-12-31): the start."""
 
     lam: float = 1e5
     tol: float = 1e-3
     max_iter: int = 50
-    bounds: ClassVar = {"lam": {"lo": 1e-12}, "tol": {"lo": 0}, "max_iter": {"lo": 2}}
+    start: str = "anchors"
+    window: int = 33
+    k: float = 2.0
+    min_width: int = 10
+    bounds: ClassVar = {"lam": {"lo": 1e-12}, "tol": {"lo": 0}, "max_iter": {"lo": 2},
+                        "start": {"choices": ("anchors", "ones")}, **_ANCHORS}  # fmt: skip
     kind: ClassVar[str] = "baseline"
     name: ClassVar[str] = "arpls"
+    version: ClassVar[int] = 2
 
     def __call__(self, y: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
-        return _baseline.arpls(y, self.lam, valid=valid, tol=self.tol, max_iter=self.max_iter)
+        start = _anchors(self, y, valid, self.lam) if self.start == "anchors" else None
+        return _baseline.arpls(y, self.lam, valid=valid, tol=self.tol, max_iter=self.max_iter, start=start)
 
 
 @register
@@ -321,7 +344,7 @@ class WhittakerBaseline(Stage):
     version: ClassVar[int] = 2
 
     def __call__(self, y: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
-        anchors = _baseline.baseline_anchors(y, valid=valid, window=self.window, k=self.k, min_width=self.min_width)
+        anchors = _anchors(self, y, valid, self.lam)
         lam = _baseline.stiffness_for_gaps(anchors) if self.lam is None else self.lam
         return _baseline.whittaker(y, lam, valid=valid, weights=anchors)
 
@@ -343,7 +366,7 @@ class PolynomialBaseline(Stage):
     version: ClassVar[int] = 2
 
     def __call__(self, y: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
-        anchors = _baseline.baseline_anchors(y, valid=valid, window=self.window, k=self.k, min_width=self.min_width)
+        anchors = _anchors(self, y, valid, None)
         return _baseline.polynomial(y, self.degree, valid=valid, weights=anchors)
 
 

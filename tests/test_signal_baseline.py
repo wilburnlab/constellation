@@ -9,6 +9,7 @@ The filters (`rolling_quantile`, `opening`, `snip`) are covered in
 from __future__ import annotations
 
 import json
+import warnings
 
 import numpy as np
 import pytest
@@ -19,6 +20,7 @@ from constellation.core.signal.baseline import (
     baseline_anchors,
     polynomial,
     snip,
+    stiffness_for_period,
     whittaker,
 )
 from constellation.core.signal.peaks import BASELINES, make_stage
@@ -153,6 +155,20 @@ def test_polynomial_through_anchors_recovers_a_curved_baseline_in_the_gaps() -> 
     anchors = _peaks(512, (512 // 3, 2 * 512 // 3)) < 1e-3
     base = polynomial(y, 2, weights=anchors.to(F64))
     assert float((base - true)[~anchors].abs().max()) < 0.03  # measured where it had no data
+
+
+def test_polynomial_is_undefined_where_its_samples_do_not_hold_it() -> None:
+    """Carried past its last anchors it left hundreds of line heights behind."""
+    n = 2000
+    y = 0.1 * torch.randn(n, dtype=F64, generator=torch.Generator().manual_seed(0))
+    weights = torch.zeros(n, dtype=F64)
+    weights[100:700] = 1.0
+    base = polynomial(torch.stack([y, y]), 4, weights=torch.stack([weights, torch.ones(n, dtype=F64)]))
+    held = ~torch.isnan(base[0])
+    assert bool(held[100:700].all()) and not bool(held[1200:].any())
+    assert float(base[0][held].abs().max()) < 0.4  # a sigma of 0.1, held to one sample's
+    assert not bool(torch.isnan(base[1]).any())
+    assert torch.equal(torch.isnan(polynomial(y, 4, weights=1e-6 * weights)), ~held)  # whatever the weights' scale
 
 
 def test_polynomial_with_too_few_weighted_samples_is_nan() -> None:
@@ -347,10 +363,12 @@ def test_fitted_baselines_are_registered_stages(name: str) -> None:
     rows = torch.stack([y, y + 3.0])
     ok = torch.ones_like(rows, dtype=torch.bool)
     base = stage(rows, ok)
+    args = {"window": stage.window, "k": stage.k, "min_width": stage.min_width}
+    anchors = baseline_anchors(rows, **args)
     if name == "arpls":
-        direct = arpls(rows, stage.lam, tol=stage.tol, max_iter=stage.max_iter)
+        anchors |= baseline_anchors(rows - whittaker(rows, stage.lam), **args)
+        direct = arpls(rows, stage.lam, tol=stage.tol, max_iter=stage.max_iter, start=anchors)
     else:
-        anchors = baseline_anchors(rows, window=stage.window, k=stage.k, min_width=stage.min_width)
         direct = (whittaker(rows, stiffness_for_gaps(anchors), weights=anchors) if name == "whittaker"
                   else polynomial(rows, stage.degree, weights=anchors))  # fmt: skip
     assert torch.equal(base, direct)
@@ -430,4 +448,47 @@ def test_anchors_of_a_flat_trace_whose_mean_rounds() -> None:
 
 def test_stage_versions() -> None:
     """Raised with what the stages compute: a result names the version that made it."""
-    assert [make_stage("baseline", n).version for n in ("snip", "whittaker", "polynomial")] == [2, 2, 2]
+    assert [make_stage("baseline", n).version for n in ("snip", "arpls", "whittaker", "polynomial")] == [2, 2, 2, 2]
+
+
+def test_arpls_says_when_it_stopped_before_it_settled() -> None:
+    """A crowded trace takes 200 fits from weights of 1, and 50 left 60 % of its area in the baseline."""
+    y = _peaks(4000, tuple(range(1000, 3000, 12)), sigma=5.0) * 30.0
+    y = y + torch.randn(4000, dtype=F64, generator=torch.Generator().manual_seed(0))
+    with pytest.warns(UserWarning, match="still moving"):
+        arpls(y, 1e9, max_iter=3)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        arpls(y, 1e9, max_iter=500)
+
+
+def test_arpls_from_anchors_settles_under_a_crowd() -> None:
+    n = 4096
+    g = torch.Generator().manual_seed(1)
+    x = torch.arange(n, dtype=F64)
+    at, tall = 400.0 + 3000.0 * torch.rand(1000, 1, dtype=F64, generator=g), 30.0 * torch.rand(1000, 1, dtype=F64, generator=g)
+    lines = (tall / (1.0 + ((x - at) / 4.0) ** 2)).sum(0)
+    y = lines + torch.randn(n, dtype=F64, generator=g)
+    kept = [float((y - make_stage("baseline", "arpls", lam=4e7, max_iter=500, start=start)(y[None], torch.ones(1, n, dtype=torch.bool))[0]).sum()
+                  / lines.sum()) for start in ("anchors", "ones")]  # fmt: skip
+    assert kept[0] > 0.85 > 0.6 > kept[1]
+
+
+@pytest.mark.parametrize("bad", [float("nan"), -1.0])
+def test_arpls_refuses_impossible_starting_weights(bad: float) -> None:
+    with pytest.raises(ValueError, match="weights"):
+        arpls(torch.randn(100, dtype=F64), start=torch.full((100,), bad, dtype=F64))
+
+
+def test_a_steep_baseline_does_not_hide_its_samples() -> None:
+    """Over 1,000 sigmas of climb no window of 33 samples looked flat but at the crests."""
+    n = 8192
+    roll = 1000.0 * torch.cos(2 * torch.pi * torch.arange(n, dtype=F64) / n)
+    y = (roll + torch.randn(n, dtype=F64, generator=torch.Generator().manual_seed(0)))[None]
+    base = make_stage("baseline", "whittaker", lam=stiffness_for_period(n / 8))(y, torch.ones_like(y, dtype=torch.bool))
+    assert float((base - roll).pow(2).mean().sqrt()) < 3.0
+
+
+def test_a_period_too_long_to_have_a_stiffness_is_refused() -> None:
+    with pytest.raises(ValueError, match="period"):
+        stiffness_for_period(1e90)

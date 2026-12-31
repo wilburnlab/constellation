@@ -39,7 +39,7 @@ from constellation.core.signal.calibration import find_peak_in_window
 from constellation.core.signal.noise import segment_sd
 from constellation.core.stats.monotone import LinearMap
 from constellation.core.validate import finite
-from constellation.nmr.io.schemas import acquisition_value, fid_shape, fid_to_complex, log_step, require_domain
+from constellation.nmr.io.schemas import acquisition_value, fid_shape, fid_to_complex, log_step, noise_segment, require_domain
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -156,14 +156,14 @@ def ppm_axis(table: pa.Table) -> torch.Tensor:
 # ──────────────────────────────────────────────────────────────────────
 
 
-def _snr_at(spectrum: torch.Tensor, axis: torch.Tensor, position: float, reach: float) -> float | None:
+def _snr_at(spectrum: torch.Tensor, axis: torch.Tensor, position: float, reach: float, min_samples: int) -> float | None:
     """The height at ``position`` above the median of its surroundings
     (``reach`` Hz each side, at least 256 samples), over the spectrum's
     noise; None where that noise cannot be measured (a sigma of 0, or none)."""
     at = int(torch.argmin((axis - position).abs()))
     around = max(256, int(reach / float(axis[1] - axis[0])))
     level = float(spectrum[max(0, at - around) : at + around + 1].nanmedian())
-    sigma = float(segment_sd(spectrum))
+    sigma = float(segment_sd(spectrum, min_samples=min_samples))
     return (float(spectrum[at]) - level) / sigma if sigma > 0 else None
 
 
@@ -283,7 +283,7 @@ def set_ppm_scale(
         expected_position=expected_hz,
         search_half_width=search_half_width_hz,
     )
-    snr = _snr_at(spectrum, axis, ref_hz, search_half_width_hz)
+    snr = _snr_at(spectrum, axis, ref_hz, search_half_width_hz, noise_segment(table))
     if min_snr > 0 and snr is None:
         raise ValueError(
             f"this spectrum's noise cannot be measured (most of it is constant), so whether the tallest point, at "

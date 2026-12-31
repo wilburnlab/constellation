@@ -75,6 +75,40 @@ def test_lines_and_quiet_edges_together() -> None:
     assert float(segment_sd(y).min()) > 0.85
 
 
+def _crowd(rows: int, share: float, *, correlation: float = 0.0, both_signs: bool = False, height: float = 30.0):
+    """Noise with overlapping Lorentzian lines, a new one every 3 samples,
+    over the middle ``share`` of the row."""
+    noise = _noise(rows, correlation=correlation, seed=2)
+    g = torch.Generator().manual_seed(5)
+    comb = torch.zeros(rows, 1, N, dtype=F64)
+    lo, hi = round(N * (1 - share) / 2), round(N * (1 + share) / 2)
+    at = torch.randint(lo, hi, (rows, (hi - lo) // 3), generator=g)
+    tall = -torch.log(torch.rand(at.shape, dtype=F64, generator=g)) * height
+    if both_signs:
+        tall *= torch.sign(torch.randn(at.shape, dtype=F64, generator=g))
+    comb.squeeze(1).scatter_add_(1, at, tall)
+    x = torch.arange(-100, 101, dtype=F64)
+    return noise + torch.nn.functional.conv1d(comb, (1.0 / (1.0 + (x / 8.0) ** 2)).reshape(1, 1, -1), padding=100).squeeze(1)
+
+
+@pytest.mark.parametrize("correlation", [0.0, 3.0])
+@pytest.mark.parametrize("both_signs", [False, True])
+@pytest.mark.parametrize("share", [0.6, 0.7, 0.75, 0.8, 0.85, 0.9])
+def test_crowded_lines_are_not_the_noise(share: float, both_signs: bool, correlation: float) -> None:
+    """Lines that filled 70 % of a row were the level most segments agreed
+    on: a sigma 30 times too large, and a baseline drawn through them."""
+    sigma = segment_sd(_crowd(8, share, both_signs=both_signs, correlation=correlation))
+    assert float(sigma.min()) > 0.75 and float(sigma.max()) < 1.4
+
+
+def test_crowded_lines_and_quiet_ends_together() -> None:
+    y = _crowd(8, 0.6)
+    for part in (slice(0, 500), slice(-500, None)):
+        y[:, part] *= 0.2
+    sigma = segment_sd(y)
+    assert float(sigma.min()) > 0.8 and float(sigma.max()) < 1.3
+
+
 def test_a_trace_without_noise_has_none_and_an_empty_one_is_unknown() -> None:
     x = torch.arange(N, dtype=F64)
     assert float(segment_sd(5.0 + 40.0 * torch.exp(-0.5 * ((x - 900.0) / 8.0) ** 2))) == 0.0

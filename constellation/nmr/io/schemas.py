@@ -50,6 +50,7 @@ reader lands.
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 import numpy as np
@@ -140,7 +141,7 @@ def fid_to_complex(table: pa.Table) -> torch.Tensor:
         stamped = unpack_metadata(table.schema.metadata).get("x.nmr.source_sha256")
         if stamped is not None and sources != {stamped}:
             raise ValueError(f"the rows are from acquisition {sources}, the table's metadata from {stamped!r}")
-    if any(chunk.flatten().null_count for chunk in table.column("fid").chunks):
+    if any(chunk.null_count or chunk.flatten().null_count for chunk in table.column("fid").chunks):
         raise ValueError("this FID has missing (null) samples")
 
     shape = tuple(fid_shape(table))
@@ -255,6 +256,22 @@ def acquisition_value(table: pa.Table, key: str) -> float:
         return finite(key, meta[key], above=0)
     except TypeError as e:
         raise ValueError(str(e)) from e
+
+
+def points_acquired(table: pa.Table) -> int:
+    """Points of the direct dimension that were measured, not zero-filled:
+    ``x.nmr.points_acquired``, which a zero-fill stamps, or else all."""
+    n = fid_shape(table)[-1]
+    recorded = unpack_metadata(table.schema.metadata).get("x.nmr.points_acquired", n)
+    return min(n, integral("x.nmr.points_acquired", recorded, lo=1))
+
+
+def noise_segment(table: pa.Table) -> int:
+    """The least samples of a spectrum to judge its noise from together
+    (``core.signal.segment_sd``'s ``min_samples``): 66 measured points
+    however far the FID was zero-filled, or a quarter of a short one."""
+    n = fid_shape(table)[-1]
+    return max(4, min(math.ceil(66 * n / points_acquired(table)), n // 4))
 
 
 def require_domain(table: pa.Table, domain: str, operation: str) -> None:

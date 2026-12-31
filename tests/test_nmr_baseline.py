@@ -193,7 +193,8 @@ def test_the_arpls_warning_sees_a_modest_negative_line_and_no_false_one(tmp_path
 def test_the_anchor_window_covers_32_measured_points_and_20_hz(tmp_path: Path, n: int, zero_fill: int, window: int) -> None:
     out = baseline.subtract_baseline(_spectrum(tmp_path, [(700.0, 3.0, 1.0)], n=n, zero_fill=zero_fill), "polynomial")
     step = unpack_metadata(out.schema.metadata)["x.nmr.processing_history"][-1]
-    assert step["params"]["stage"]["parameters"]["window"] == window
+    used = step["params"]["stage"]["parameters"]
+    assert used["window"] == window and used["min_width"] == -(-(window // 2) * 5 // 8)
 
 
 def test_round_off_under_a_spectrum_without_noise_is_not_a_line() -> None:
@@ -202,3 +203,69 @@ def test_round_off_under_a_spectrum_without_noise_is_not_a_line() -> None:
     assert baseline._samples_below(residual) == 0
     residual[0, 500] = -0.5
     assert baseline._samples_below(residual) == 1
+
+
+def _crowded(tmp_path: Path, seed: int, *, lines: int = 1500, width: float = 15.0, snr: float = 30.0, sw: float = 8400.0, roll: float = 0.0):
+    """Lines of ``width`` Hz over 6 kHz of a sweep ``sw`` wide, their mean height ``snr`` times the noise."""
+    n, rng = 4096, np.random.default_rng(seed)
+    t = np.arange(n) / sw
+    fid = np.zeros(n, dtype=complex)
+    for hz, height in zip(rng.uniform(-2600.0, 3400.0, lines), rng.exponential(1.0, lines), strict=True):
+        fid += height * np.exp(2j * np.pi * hz * t)
+    fid *= np.exp(-np.pi * width * t)
+    noise = sw / (np.pi * width) / snr / np.sqrt(n)
+    fid += noise * (rng.standard_normal(n) + 1j * rng.standard_normal(n))
+    return fourier.fft(read_synthetic(tmp_path, n_complex=n, real=fid.real, imag=fid.imag, DTYPA=2, SW_h=sw).primary)
+
+
+@pytest.mark.parametrize("stage", ["arpls", "whittaker"])
+@pytest.mark.parametrize("sw, lines, width, snr", [(9600.0, 1500, 15.0, 30.0), (9600.0, 2000, 20.0, 10.0),
+                                                   (8400.0, 1000, 15.0, 10.0), (8400.0, 1500, 15.0, 30.0),
+                                                   (7200.0, 1500, 15.0, 30.0)])  # fmt: skip
+def test_a_crowded_spectrum_keeps_its_area(tmp_path: Path, stage: str, sw: float, lines: int, width: float, snr: float) -> None:
+    """arPLS from equal weights settled halfway up the lines, or stopped on
+    the way down: 9 to 45 % of the area was kept, some of it silently."""
+    for seed in range(3):
+        spectrum = _crowded(tmp_path, seed, lines=lines, width=width, snr=snr, sw=sw)
+        before = float(fid_to_complex(spectrum).real.sum())
+        kept = float(fid_to_complex(baseline.subtract_baseline(spectrum, stage)).real.sum()) / before
+        assert (0.65 if stage == "arpls" else 0.8) < kept < 1.05, seed
+
+
+@pytest.mark.parametrize("n", [128, 256])
+@pytest.mark.parametrize("stage", ["whittaker", "polynomial"])
+def test_a_short_fid_zero_filled_far_keeps_its_area(tmp_path: Path, stage: str, n: int) -> None:
+    """The window grew with the fill until the row had too few of them to read a noise from."""
+    for seed in range(4):
+        spectrum = _spectrum(tmp_path, [(700.0, 10.0, 1.0)], n=n, zero_fill=16, noise=0.01, seed=seed)
+        try:
+            out = baseline.subtract_baseline(spectrum, stage)
+        except ValueError as e:
+            pytest.fail(f"refused: {e}")
+        assert _area(out, 700.0, 10.0) / _area(spectrum, 700.0, 10.0) == pytest.approx(1.0, abs=0.06)
+
+
+def _roll(spectrum, height: float, cycles: float):
+    data = fid_to_complex(spectrum)
+    x = torch.arange(data.numel(), dtype=torch.float64) / data.numel()
+    return replace_fid_data(spectrum, data + height * torch.cos(2 * torch.pi * cycles * x + 0.4))
+
+
+def test_a_baseline_that_misses_the_noise_is_warned_of(tmp_path: Path) -> None:
+    """A roll too quick for the curve makes arPLS run away: 200 sigmas off, and nothing said."""
+    spectrum = _spectrum(tmp_path, [(700.0, 3.0, 1.0)], n=8192, noise=0.02)
+    rolled = _roll(spectrum, 180.0, 3.0)
+    with pytest.warns(UserWarning, match="misses"):
+        out = baseline.subtract_baseline(rolled)
+    assert unpack_metadata(out.schema.metadata)["x.nmr.processing_history"][-1]["params"]["misses_baseline"] is True
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        for table, cycles in ((rolled, 30), (_roll(spectrum, 180.0, 1.0), None), (spectrum, None)):
+            out = baseline.subtract_baseline(table, cycles=cycles)
+            assert unpack_metadata(out.schema.metadata)["x.nmr.processing_history"][-1]["params"]["misses_baseline"] is False
+
+
+def test_a_polynomial_its_anchors_do_not_hold_is_refused(tmp_path: Path) -> None:
+    """Carried to the sweep's ends it took 600 times the spectrum's area."""
+    with pytest.raises(ValueError, match="undefined"):
+        baseline.subtract_baseline(_crowded(tmp_path, 0, lines=3000, width=20.0, sw=6700.0), "polynomial")

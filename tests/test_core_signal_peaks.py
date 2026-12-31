@@ -503,3 +503,10 @@ def test_the_matched_filter_answers_beside_samples_without_a_baseline() -> None:
                   valid=torch.ones(1, 200, dtype=torch.bool), baseline=base)  # fmt: skip
     found = MatchedFilter(threshold=5.0)(trace)
     assert 100 in found.apex[found.valid].tolist()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_no_noise_is_unknown_on_the_device_asked_from() -> None:
+    y = torch.zeros(1, 4, dtype=torch.float64, device="cuda")
+    trace = Trace(y=y, x=y, valid=torch.ones_like(y, dtype=torch.bool), count=torch.tensor([4], device="cuda"))
+    assert trace.noise_at(torch.tensor([[0]], device="cuda")).device.type == "cuda"

@@ -21,7 +21,7 @@ from constellation.core.io.readers import ReadResult
 from constellation.core.io.schemas import pack_metadata, unpack_metadata, with_metadata
 from constellation.nmr.io.bruker import BrukerReader
 from constellation.nmr.io.schemas import NMR_FID_TABLE, acquisition_value, fid_to_complex, log_step, require_domain
-from _nmr_fixtures import DEFAULT_ACQUS, write_acqus, write_fid_binary, write_synthetic_bruker_1d
+from _nmr_fixtures import DEFAULT_ACQUS, read_synthetic, write_acqus, write_fid_binary, write_synthetic_bruker_1d
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -453,3 +453,15 @@ def test_a_recorded_sweep_that_cannot_be_right_is_refused(tmp_path: Path, bad) -
     table = with_metadata(BrukerReader().read(tmp_path).primary, {"x.nmr.sw_hz": bad})
     with pytest.raises(ValueError, match="sw_hz"):
         acquisition_value(table, "x.nmr.sw_hz")
+
+
+def test_an_fid_with_a_whole_row_missing_is_refused(tmp_path: Path) -> None:
+    table = read_synthetic(tmp_path, n_complex=8, DTYPA=2).primary
+    at = table.schema.get_field_index("fid")
+    rows = pa.array([table.column("fid")[0].as_py(), None], table.schema.field(at).type)
+    nullable = table.schema.field(at).with_nullable(True)
+    try:
+        with pytest.raises(ValueError, match="null"):
+            fid_to_complex(table.set_column(at, nullable, rows))
+    except AttributeError as e:
+        pytest.fail(f"not a refusal: {e}")

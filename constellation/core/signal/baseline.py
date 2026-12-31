@@ -56,6 +56,7 @@ References:
 from __future__ import annotations
 
 import math
+import warnings
 
 import torch
 import torch.nn.functional as F
@@ -225,8 +226,11 @@ def polynomial(
     ``degree`` in the sample index (scaled to ``[-1, 1]`` for conditioning),
     over its valid samples. ``weights`` (default 1; a ``baseline_anchors``
     mask for a region-based baseline) weigh the samples. NaN where a sample
-    is invalid and for a row with no more weighted samples than
-    coefficients. (Not exported at ``core.signal``'s top, where the name
+    is invalid, for a row with no more weighted samples than coefficients,
+    and where the weighted samples do not hold the curve: far outside them,
+    or in a wide gap, a polynomial swings by hundreds of line heights. That
+    is where its variance (for independent noise) is over that of one sample
+    of the row's largest weight. (Not exported at ``core.signal``'s top, where the name
     would read as something other than a baseline.)"""
     degree = integral("degree", degree, lo=0)
     shape = tuple(y.shape)
@@ -241,7 +245,15 @@ def polynomial(
     sw = w.sqrt()
     base = torch.empty_like(yy)
     for r in range(yy.shape[0]):  # one by one: a batched solve gives a row other bits than it gets alone
-        base[r] = vander @ torch.linalg.lstsq(sw[r].unsqueeze(-1) * vander, (sw[r] * yy[r]).unsqueeze(-1)).solution[:, 0]
+        design = sw[r].unsqueeze(-1) * vander
+        z = vander @ torch.linalg.lstsq(design, (sw[r] * yy[r]).unsqueeze(-1)).solution[:, 0]
+        # The curve's variance at each sample, for a variance of 1 at weight 1.
+        upper = torch.linalg.qr(design, mode="r").R
+        if upper.shape[0] <= degree or not bool((upper.diagonal() != 0).all()):
+            base[r] = float("nan")
+            continue
+        spread = torch.linalg.solve_triangular(upper.T, vander.T, upper=False).square().sum(0)
+        base[r] = torch.where(spread * w[r].amax() <= 1.0 + 1e-6, z, torch.full_like(z, float("nan")))
     enough = ((w > 0).sum(-1) > degree + 1).unsqueeze(-1)
     base = torch.where(enough, base, torch.full_like(base, float("nan")))
     return _as_output(base.reshape(shape), ok, y)
@@ -412,6 +424,7 @@ def arpls(
     valid: torch.Tensor | None = None,
     tol: float = 1e-3,
     max_iter: int = 50,
+    start: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """``[..., N]``: each row's arPLS baseline (Baek et al. 2015).
 
@@ -430,7 +443,21 @@ def arpls(
     used to stop there, returning a smooth of the whole spectrum that
     absorbed most of each peak. At least one reweighted fit is made (so
     ``max_iter`` is at least 2), and ``tol`` defaults to 1e-3 (pybaselines' default; 0.05, this function's
-    first default, stopped early on sparse NMR spectra).
+    first default, stopped early on sparse NMR spectra). A row whose curve is
+    still moving after ``max_iter`` fits is warned of. A baseline that bends
+    faster than ``lam`` allows makes the curve run away: the crests it misses
+    lose their weight, and it ends as a straight line far below.
+
+    **Where it starts matters.** The fits can settle on more than one curve.
+    From weights of 1 the first lies halfway up a crowded spectrum, and where
+    lines fill about half of the row or more it often settles there, or is
+    still on its way down when it stops: 10 to 45 % of the area was kept, on
+    clean synthetic spectra. ``start`` (``[..., N]``, finite and
+    non-negative) gives the first fit's weights instead, and a
+    :func:`baseline_anchors` mask kept 72 to 97 % of such spectra. That
+    fit is at least as stiff as the gaps in ``start`` ask
+    (:func:`stiffness_for_gaps`); a row with under three samples of it
+    starts from 1.
 
     ``lam`` sets the stiffness: the curve bends over about ``lam ** 0.25``
     samples (18 at the default), which should be many times a line's width.
@@ -450,9 +477,12 @@ def arpls(
     _require_real(y)
     shape = tuple(y.shape)
     n = shape[-1]
-    ok = _ok(y, valid)
+    ok, first = _weights(y, valid, start)
     if y.numel() == 0:
         return _as_output(y.to(torch.float64), ok, y)
+    stiff = stiffness_for_gaps(first).reshape(-1).cpu()
+    first = first.reshape(-1, n).cpu()
+    unsettled = 0
     yy = torch.where(ok, y.to(torch.float64), torch.zeros(shape, dtype=torch.float64, device=y.device))
     yy = yy.reshape(-1, n).cpu()
     oks = ok.reshape(-1, n).cpu()
@@ -462,10 +492,15 @@ def arpls(
             yr, okr = yy[r], oks[r]
             if int(okr.sum()) < 3:
                 continue
-            w = okr.to(torch.float64)
+            w, held = okr.to(torch.float64), start is not None and int((first[r] > 0).sum()) >= 3
+            if held:
+                w = first[r]
+            z = moved = torch.zeros_like(yr)
             for it in range(max_iter):
-                z = _penalized_solve(lam, w, yr)
+                previous = z
+                z = _penalized_solve(max(lam, float(stiff[r])) if held and it == 0 else lam, w, yr)
                 d = yr - z
+                moved = (z - previous).abs().max()
                 neg = d[okr & (d < 0)]
                 if neg.numel() < 2:
                     break
@@ -480,7 +515,15 @@ def arpls(
                     break
                 if int((w > _NEGLIGIBLE * w.max()).sum()) < 2:
                     break
+            else:  # weights that flicker without moving the curve have settled
+                unsettled += bool(moved > 0.01 * s) and bool(moved > 1e-6 * d.abs().max())
             out[r] = z
+    if unsettled:
+        warnings.warn(
+            f"arPLS stopped after {max_iter} fits with the curve of {unsettled} of {out.shape[0]} rows still moving; "
+            "its baseline there is not the one it was going to (raise max_iter)",
+            stacklevel=2,
+        )
     return _as_output(out.reshape(shape), ok, y)
 
 
@@ -501,7 +544,10 @@ def baseline_anchors(
     row's noise sigma, in runs of at least ``min_width`` samples (Golotvin
     and Williams 2000). A peak of either sign narrower than the window, and
     the flanks of a wider one, spread their windows; a flat or slowly
-    curving baseline at any offset does not. The top of a peak much wider
+    curving baseline at any offset does not; one that climbs by several
+    sigmas within a window does (take a first curve off, as the ``arpls`` and
+    ``whittaker`` stages do). A ``k`` of 1.5 keeps more weak crowded lines
+    out, and more of a slope with them. The top of a peak much wider
     than the window can pass, so the window should be about a peak's width.
     False where a sample is invalid.
 

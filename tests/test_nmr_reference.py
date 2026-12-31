@@ -19,8 +19,8 @@ import torch
 from constellation.core.io.schemas import pack_metadata, unpack_metadata
 from constellation.nmr.io.bruker import BrukerReader
 from constellation.nmr.io.schemas import fid_to_complex, replace_fid_data
-from constellation.nmr.processing import fourier, reference
-from _nmr_fixtures import write_synthetic_bruker_1d
+from constellation.nmr.processing import fourier, reference, zerofill
+from _nmr_fixtures import read_synthetic, write_synthetic_bruker_1d
 
 
 # Match SFO1 in the default fixture so the calibration math lines up.
@@ -493,3 +493,39 @@ def test_the_scale_is_exact_for_a_reference_far_from_zero_ppm(tmp_path: Path) ->
     hz = reference.hz_axis(out)
     want = (_DEFAULT_SFO1_MHZ * 1e6 + hz - zero) / zero * 1e6
     assert float((reference.ppm_axis(out) - want).abs().max()) < 1e-6
+
+
+def test_a_recorded_shift_that_no_frequency_has_is_refused(tmp_path: Path) -> None:
+    out = reference.set_ppm_scale(_spectrum_with_lorentzian_peak(tmp_path, peak_hz=-2400.0), "TMS", expected_hz=-2400.0)
+    meta = unpack_metadata(out.schema.metadata) | {"x.nmr.ref_ppm": -1e6}
+    with pytest.raises(ValueError, match="ref_ppm"):
+        reference.ppm_map(out.replace_schema_metadata(pack_metadata(meta)))
+
+
+@pytest.mark.parametrize("n", [128, 256, 512])
+def test_the_noise_of_a_short_fid_is_read_the_same_after_a_long_zero_fill(tmp_path: Path, n: int) -> None:
+    rng = np.random.default_rng(0)
+    snr = []
+    for _ in range(6):
+        t = np.arange(n) / 10000.0
+        fid = np.exp(2j * np.pi * 700.0 * t - np.pi * 60.0 * t) + 0.05 * (rng.standard_normal(n) + 1j * rng.standard_normal(n))
+        table = read_synthetic(tmp_path, n_complex=n, real=fid.real, imag=fid.imag, DTYPA=2, SW_h=10000.0).primary
+        both = []
+        for size in (2 * n, 16 * n):
+            out = reference.set_ppm_scale(fourier.fft(zerofill.to_size(table, size)), "TMS", expected_hz=700.0, min_snr=0)
+            both.append(unpack_metadata(out.schema.metadata)["x.nmr.ref_snr"])
+        snr.append(both[1] / both[0])
+    assert 0.6 < min(snr) and max(snr) < 1.7
+
+
+def test_a_reference_beside_crowded_lines_is_accepted(tmp_path: Path) -> None:
+    """The crowd's own level was taken for the noise, and a line 40 times the noise refused."""
+    rng = np.random.default_rng(1)
+    n, sw = 8192, 7200.0
+    t = np.arange(n) / sw
+    fid = 0.05 * (rng.standard_normal(n) + 1j * rng.standard_normal(n)) + 0.3 * np.exp(2j * np.pi * -3300.0 * t - np.pi * 2.0 * t)
+    for hz, height in zip(rng.uniform(-2600.0, 3400.0, 1500), rng.exponential(1.0, 1500), strict=True):
+        fid += height * np.exp(2j * np.pi * hz * t - np.pi * 15.0 * t)
+    table = read_synthetic(tmp_path, n_complex=n, real=fid.real, imag=fid.imag, DTYPA=2, SW_h=sw).primary
+    out = reference.set_ppm_scale(fourier.fft(table), "DSS", expected_hz=-3300.0, search_half_width_hz=40.0)
+    assert unpack_metadata(out.schema.metadata)["x.nmr.ref_hz"] == pytest.approx(-3300.0, abs=0.5)

@@ -325,3 +325,10 @@ def test_what_is_said_of_the_filter_can_be_taken_back(tmp_path: Path) -> None:
     assert unpack_metadata(said.schema.metadata)["x.nmr.digital_filter_absent"] is True
     meta = unpack_metadata(digital_filter.remove_digital_filter(said, grpdly=5).schema.metadata)
     assert meta["x.nmr.digital_filter_removed"] is True and meta["x.nmr.digital_filter_absent"] is False
+
+
+def test_a_removal_that_records_no_delay_says_so(tmp_path: Path) -> None:
+    table = read_synthetic(tmp_path, n_complex=128, DTYPA=2).primary
+    meta = unpack_metadata(table.schema.metadata) | {"x.nmr.digital_filter_removed": True}
+    with pytest.raises(ValueError, match="not recorded"):
+        digital_filter.remove_digital_filter(table.replace_schema_metadata(pack_metadata(meta)), grpdly=60)

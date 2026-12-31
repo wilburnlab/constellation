@@ -66,6 +66,10 @@ def test_a_switch_is_a_bool(kind: str, name: str, field: str) -> None:
     ("detect", "local_maxima", {"distance": 0.5}), ("detect", "local_maxima", {"height": (1.0, 2.0, 3.0)}),
     ("detect", "local_maxima", {"height": (None, math.nan)}), ("detect", "matched_filter", {"widths": ()}),
     ("detect", "matched_filter", {"widths": (0.0,)}), ("detect", "matched_filter", {"template": "square"}),
+    ("detect", "matched_filter", {"widths": 2.0}), ("detect", "matched_filter", {"distance": 0.0}),
+    ("detect", "local_maxima", {"wlen": 1}), ("detect", "local_maxima", {"rel_height": -0.1}),
+    ("smooth", "gaussian", {"truncate": 0.0}), ("boundaries", "walk_out", {"max_extent": 0}),
+    ("baseline", "arpls", {"start": "anywhere"}), ("baseline", "arpls", {"window": 32}),
     ("detect", "robust_z", {"window": 0}), ("boundaries", "fraction", {"fraction": 1.5}),
     ("boundaries", "walk_out", {"rise": -1}), ("refine", "shape_fit", {"max_iter": 0}),
 ])  # fmt: skip
