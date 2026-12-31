@@ -57,13 +57,14 @@ def test_a_real_spectrum_is_topspins(tmp_path: Path) -> None:
     assert _likeness(fid_to_complex(_spectrum(tmp_path, PHC0)).real.numpy(), hz) < 0.9
 
 
-@pytest.mark.parametrize("stage", [
+@pytest.mark.parametrize("stage", ["polynomial"] + [
     pytest.param(name, marks=pytest.mark.xfail(strict=True, raises=AssertionError, reason=f"keeps {kept} of the area: #145"))
     for name, kept in (("arpls", "0 %"), ("whittaker", "71 %"))
 ])  # fmt: skip
 def test_a_baseline_keeps_the_area_of_a_real_amide_region(tmp_path: Path, stage: str) -> None:
-    """Against a straight line between the empty stretches. (``polynomial``
-    keeps 95 % of this one, and a median of 37 % of 37 others like it.)"""
+    """Against a straight line between the empty stretches. ``polynomial``
+    keeps 95 % of this spectrum, which shows that the measure is sound, not
+    that the stage is: over the 37 this one is from it kept a median of 37 %."""
     table = _spectrum(tmp_path)
     y, hz = fid_to_complex(table).real.numpy(), np.asarray(reference.hz_axis(table))
     (x0, y0), (x1, y1) = ((hz[at].mean(), np.median(y[at])) for at in ((hz > lo) & (hz < hi) for lo, hi in EMPTY))

@@ -11,9 +11,10 @@ the real part, and records the stage's ``identity()`` in the processing
 history, so a baseline step is as reproducible as the steps before it.
 
 **None is a default, because none can be trusted on a protein.** On 37 real
-proton spectra of proteins in water (500 MHz, 0.13 s acquired), the amide
-region (6.2 to 10.2 ppm) kept this much of its area, measured against a
-straight line between the empty stretches beside it:
+proton spectra of proteins in water (0.13 s acquired), the amide region
+(6.2 to 10.2 ppm) kept this much of its area, measured against a straight
+line between the empty stretches beside it (drawn between other parts of
+them, the medians move by up to 7 points):
 
 ==============  ======  ============  ==================
 Stage           Median  Range         Warned or refused
@@ -23,8 +24,10 @@ Stage           Median  Range         Warned or refused
 ``polynomial``  37 %    1 to 101 %    4 of 37 (refused)
 ==============  ======  ============  ==================
 
-``cycles`` of 1 to 4 (``arpls``) or 2 and 4 (``whittaker``), and for
-``whittaker`` windows of 120 and 240 Hz, did not mend it. The lines overlap
+``cycles`` of 1 to 4 (``arpls``) or 2 and 4 (``whittaker``) did not mend
+it, nor did a window wider than the default (250 Hz at this acquisition) of
+500, 700 or 1,000 Hz: ``whittaker`` kept a median of 31, 38 and 9 %, warned
+of once, and ``arpls`` 1 % at each. The lines overlap
 into an envelope so smooth that ``baseline_anchors`` takes much of it (a
 median of 42 % of the amide samples) for baseline. **Compare the corrected
 spectrum with the uncorrected one before using any area from it**; a method
@@ -74,7 +77,7 @@ mostly without a warning. Do not integrate a crowd that weak after an
 automatic baseline.
 
 **Weak crowds of broad lines need a wider window.** Baseline samples are
-looked for in a window 60 Hz wide (on sweeps under 3 kHz a fiftieth of the
+looked for in a window 60 Hz wide, or 32 measured points if that is wider (on sweeps under 3 kHz a fiftieth of the
 sweep, and at least 20 Hz), and where it is under three line widths the tops
 of a weak crowd can pass for baseline. Of 500 to 1,000 lines of 40 or 60 Hz
 on a sweep of 8.4 kHz, ten times the noise, ``arpls`` kept as little as 6 %
@@ -169,8 +172,9 @@ def subtract_baseline(table: pa.Table, stage, *, cycles: float | None = None, **
     stage : str or Stage
         A ``core.signal.peaks.BASELINES`` stage, or its name, made with
         ``parameters`` (e.g. ``subtract_baseline(t, "arpls", lam=1e6)``).
-        There is no default: none of them keeps the area of a real protein
-        spectrum (module docstring).
+        There is no default: ``arpls``, ``whittaker`` and ``polynomial``
+        lose the area of real protein spectra, and the others have not been
+        tried on them (module docstring).
     cycles : float, optional
         For a stage named that takes ``lam``: how many periods across the
         sweep width the curve follows at half amplitude (default 8; module
@@ -232,7 +236,8 @@ def subtract_baseline(table: pa.Table, stage, *, cycles: float | None = None, **
             warnings.warn(
                 f"{below} samples lie more than {_BELOW_SIGMA:g} times the noise below the arPLS baseline: lines of "
                 "both signs, a phase error, the ripple of a truncated FID, or crowded lines that it runs through. "
-                'arPLS biases the areas of such a spectrum; stage="whittaker" treats both signs alike.',
+                'arPLS biases the areas of such a spectrum. For lines of both signs, stage="whittaker" treats them '
+                "alike; no stage is safe on crowded lines: compare with the uncorrected spectrum.",
                 stacklevel=2,
             )
     if stage.name in _FITS:

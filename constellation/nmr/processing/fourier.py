@@ -8,7 +8,7 @@ matters when a first-order phase is copied from those programs
 (``phase.phase_correct``). A positive offset is a higher ppm: on 37 real
 Bruker spectra ``(O1 + offset) / SF`` gives TopSpin's own ppm axis, TopSpin's
 point ``i`` being index ``(N − i) mod N`` here
-(``tests/test_nmr_real_spectrum.py`` holds one of them).
+(``tests/test_nmr_real_spectrum.py`` holds the order on one of them).
 
 **The first-point correction.** The DFT is the rectangle rule for the
 integral ``∫ x(t) exp(−2πift) dt``; the trapezoid rule gives the end

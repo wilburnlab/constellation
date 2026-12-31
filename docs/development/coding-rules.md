@@ -252,6 +252,8 @@ still passed all 102 tests.*
   runs did the same.)
 - A layout or parallelism test asserts that the fan-out it exercises actually happened.
 - A test's oracle does not import the constants it checks.
+- A strict expected failure on a measured quantity stands beside a passing case of the same measure, or a
+  broken measure passes as the expected failure. (Found 2026-12-31, #127.)
 
 *Check:* mechanical for the first point.
 [`scripts/review/fails_before.py`](../../scripts/review/fails_before.py) classifies each new test as
