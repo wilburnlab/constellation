@@ -231,3 +231,16 @@ def test_derivatives_that_all_underflow_are_no_fit() -> None:
     assert lost.status[0] == NOT_FINITE
     beside = batched_least_squares(lambda p, rows: 1e-170 * p[:, :1] + p[:, 1:] - y, torch.zeros((1, 2), dtype=torch.float64))
     assert beside.converged.all() and float(beside.params[0, 1]) == pytest.approx(7 / 3)
+
+
+@pytest.mark.parametrize("height, sigma", [(100.0, 1.0), (100.0, 0.03), (1e-150, 1.0)])
+def test_an_exact_start_is_a_fit_though_its_residuals_underflow(height: float, sigma: float) -> None:
+    """The data are 0 where the model's tails are 1e-169, or a digit off."""
+    x = torch.arange(40, dtype=torch.float64)
+    bump = lambda p: p[:, :1] * torch.exp(-0.5 * ((x - p[:, 1:2]) / p[:, 2:3]) ** 2)  # noqa: E731
+    start = torch.tensor([[height, 10.0, sigma]], dtype=torch.float64)
+    y = bump(start) * (1 + 2**-52)
+    y = torch.where(y < 1e-160, 0.0, y) if height > 1 else y
+    y = torch.where(y > 1, bump(start), y)
+    fit = batched_least_squares(lambda p, rows: bump(p) - y, start)
+    assert fit.converged.all() and fit.params[0].tolist() == pytest.approx([height, 10.0, sigma], rel=1e-9)

@@ -13,6 +13,7 @@ from scipy.signal import find_peaks, peak_prominences, peak_widths
 
 from constellation.core.signal.noise import MAD_TO_SIGMA
 from constellation.core.signal.peaks import (
+    BASELINES,
     DETECTORS,
     DetectorBounds,
     DiffMad,
@@ -634,8 +635,42 @@ def test_a_matched_filter_without_a_baseline_does_not_answer_a_curve(template) -
 
 def test_a_trace_of_no_samples_has_no_peaks() -> None:
     empty = replace(_trace(np.zeros((2, 0)), np.zeros(2, dtype=np.int64)), noise=torch.ones(2, dtype=torch.float64))
-    for detect in (LocalMaxima(min_snr=3.0), RobustZ()):  # a PeakPicker answers before any detector
+    for detect in _EVERY:
         assert detect(empty).valid.shape == (2, 0)
+        assert detect(replace(empty, noise=None)).valid.shape == (2, 0)
+
+
+#: Which baseline stages take a (straight, curved) background off up to a row's ends.
+_TAKES_OFF = {"snip": (True, True), "polynomial": (True, True), "arpls": (True, False), "whittaker": (True, False),
+              "rolling_quantile": (False, False), "opening": (False, False)}  # fmt: skip
+
+
+@pytest.mark.filterwarnings("ignore:arPLS stopped")
+@pytest.mark.parametrize("name", sorted(BASELINES))
+def test_which_baselines_take_a_slope_off_as_the_docstring_says(name: str) -> None:
+    noise = torch.randn((60, 300), dtype=torch.float64, generator=torch.Generator().manual_seed(9))
+    decay = 200 * torch.exp(-_T / 75)
+    for backgrounds, clean in zip(((_T, 10 * _T), (decay, decay.flip(0))), _TAKES_OFF[name], strict=True):
+        for background in backgrounds:
+            picker = PeakPicker(detect=MatchedFilter(threshold=6.0), baseline=make_stage("baseline", name))
+            share = float(picker(noise + background).valid.any(-1).double().mean())
+            assert share < 0.05 if clean else share > 0.95
+
+
+def test_a_window_left_with_almost_none_of_its_template_does_not_answer() -> None:
+    """Under a hundredth: a row of 9 samples under a sigma of 8 keeps 0.4 %
+    of it; one of 6 under a sigma of 2 keeps 2 % at its ends."""
+    y = torch.randn((200, 9), dtype=torch.float64, generator=torch.Generator().manual_seed(10))
+    assert not PeakPicker(detect=MatchedFilter(widths=(8.0,), threshold=-1e9))(y).valid.any()
+    found = PeakPicker(detect=MatchedFilter(threshold=-1e9))(y[:, :6])
+    assert (found.apex[found.valid] == 0).any()
+
+
+def test_a_picker_of_the_version_before_is_refused() -> None:
+    """Version 2 divided by a noise of 0."""
+    identity = PeakPicker(detect=LocalMaxima()).identity()
+    with pytest.raises(ValueError, match="of version 2"):
+        PeakPicker.from_identity({**identity, "version": 2})
 
 
 @pytest.mark.parametrize("baseline", [("snip", {"iterations": 20, "transform": False}), ("polynomial", {})])

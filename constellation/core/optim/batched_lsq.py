@@ -218,9 +218,13 @@ def batched_least_squares(
     status = torch.where(finite, torch.full((b,), RUNNING, device=dev), torch.full((b,), NOT_FINITE, device=dev))
     n_iter = torch.zeros(b, dtype=torch.int64, device=dev)
     status = torch.where(finite & (_gradient_cosine(j, r) <= gtol), torch.full_like(status, G_TOL), status)
-    # Residuals whose squares are lost say nothing at the start; after a step
-    # they are an exact fit.
-    status = torch.where((cost == 0) & (r != 0).any(-1), torch.full_like(status, NOT_FINITE), status)
+    # Residuals whose squares are lost are an exact fit if they are nothing
+    # beside what the parameters contribute, as they are after a step; at a
+    # start of 0 they say nothing.
+    size = (j.abs() * params.abs().unsqueeze(-2)).flatten(-2)
+    size = size.amax(-1) if size.shape[-1] else torch.zeros_like(cost)
+    lost = (cost == 0) & ((r.abs() > 1e-12 * size.unsqueeze(-1)) & (r != 0)).any(-1)
+    status = torch.where(lost, torch.full_like(status, NOT_FINITE), status)
     eye = torch.eye(p, dtype=torch.float64, device=dev)
     jac_cache = j
     r_cache = r
