@@ -47,6 +47,7 @@ def _quieter(y, part, by):
     None,
     lambda y: _zero(y, slice(0, 1024)),  # dead time
     lambda y: _zero(y, slice(6000, 7000)),  # a blanked solvent
+    lambda y: _zero(y, slice(0, 7000)),  # too much for the quietest segments to be few
     lambda y: _quieter(y, slice(-1024, None), 0.3),
     lambda y: _quieter(y, slice(0, 800), 0.1),
     lambda y: (_quieter(y, slice(0, 800), 0.1), _quieter(y, slice(-800, None), 0.1)),
@@ -120,6 +121,11 @@ def test_a_run_without_weights_at_an_end_is_a_gap_too() -> None:
     inner = torch.ones(N, dtype=F64)
     inner[4000:8000] = 0.0
     assert float(stiffness_for_gaps(inner)) == pytest.approx((0.35 * 4000) ** (8 / 3))
+    # Held on one side only, an end takes a stiffer curve than a gap as wide.
+    end = torch.ones(N, dtype=F64)
+    end[-4000:] = 0.0
+    assert float(stiffness_for_gaps(end)) == pytest.approx((0.92 * 4000) ** (8 / 3))
+    assert float(stiffness_for_gaps(end.flip(0))) == pytest.approx((0.92 * 4000) ** (8 / 3))
 
 
 @pytest.mark.parametrize("bad", [float("nan"), -1.0, float("inf")])

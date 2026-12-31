@@ -393,7 +393,7 @@ def test_fitted_baselines_run_on_the_device_of_their_trace(name: str) -> None:
 def test_a_small_weight_still_counts_and_a_negligible_one_does_not() -> None:
     y, _ = _curved(n=40)
     w = torch.ones(40, dtype=F64)
-    w[10:30] = 1e-5
+    w[:6] = w[-9:] = 1e-5  # at the ends, where a dropped weight leaves the curve straight
     d2 = torch.diff(torch.eye(40, dtype=F64), n=2, dim=0)
     dense = torch.linalg.solve(torch.diag(w) + 1e-3 * d2.T @ d2, w * y)
     assert torch.allclose(whittaker(y, 1e-3, weights=w), dense, atol=1e-9)

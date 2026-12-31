@@ -106,6 +106,9 @@ def test_a_flat_top_is_a_peak_only_where_it_falls_away_on_both_sides(trace, wind
                 find_peak_in_window(values, axis, center, reach)
         else:
             assert abs(find_peak_in_window(values, axis, center, reach)) == pytest.approx(top)
+            # Unrefined, the sample at the middle (either of the two, for an even top).
+            raw = abs(find_peak_in_window(values, axis, center, reach, refine=False))
+            assert abs(raw - top) <= 0.5
 
 
 def test_find_peak_in_window_refuses_a_complex_trace() -> None:

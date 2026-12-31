@@ -160,7 +160,7 @@ def test_fft_refuses_an_fid_still_carrying_its_filter_delay(tmp_path: Path) -> N
     with pytest.raises(ValueError, match="remove_digital_filter"):
         fourier.fft(fid)
     raw = fourier.fft(fid, check_filter=False)
-    assert unpack_metadata(raw.schema.metadata)["x.nmr.first_point_scale"] == 0.5
+    assert unpack_metadata(raw.schema.metadata).get("x.nmr.first_point_scale") == 0.5
 
 
 def test_fft_does_not_halve_the_first_point_after_filter_removal(tmp_path: Path) -> None:
@@ -171,7 +171,7 @@ def test_fft_does_not_halve_the_first_point_after_filter_removal(tmp_path: Path)
     fid = read_synthetic(tmp_path, n_complex=256, DTYPA=2, GRPDLY=12.0).primary
     removed = digital_filter.remove_digital_filter(fid)
     spectrum = fourier.fft(removed)
-    assert unpack_metadata(spectrum.schema.metadata)["x.nmr.first_point_scale"] == 1.0
+    assert unpack_metadata(spectrum.schema.metadata).get("x.nmr.first_point_scale") == 1.0
     expected = torch.fft.fftshift(torch.fft.fft(fid_to_complex(removed)))
     assert torch.allclose(fid_to_complex(spectrum), expected)
     assert torch.allclose(fid_to_complex(fourier.ifft(spectrum)), fid_to_complex(removed))

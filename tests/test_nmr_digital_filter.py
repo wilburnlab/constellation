@@ -239,7 +239,7 @@ def test_filtered_fid_keeps_the_trapezoid_baseline_through_fft(tmp_path: Path) -
     result = read_synthetic(tmp_path, n_complex=n, real=recorded.real, imag=recorded.imag, DTYPA=2,
                             SW_h=sw, GRPDLY=float(g), DIGMOD=1, DECIM=decim, DSPFVS=20)  # fmt: skip
     spectrum = fourier.fft(digital_filter.remove_digital_filter(result.primary))
-    assert unpack_metadata(spectrum.schema.metadata)["x.nmr.first_point_scale"] == 1.0
+    assert unpack_metadata(spectrum.schema.metadata).get("x.nmr.first_point_scale") == 1.0
 
     ideal = fid(np.arange(n) / sw)
     ideal[0] *= 0.5
