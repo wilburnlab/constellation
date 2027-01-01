@@ -124,6 +124,10 @@ Rules for every reviewer (details in [reviewer-common.md](reviewer-common.md)):
   by a second opinion: each new fix diff gets its own final check, but no full round restarts. A third
   full round is the PI's call, because it mostly finds defects in fix code, which is the signal that
   a rule, not another round, is needed.
+- **A fix that was itself found wrong twice comes out.** If what it fixed predates the change and is
+  outside its purpose, put the old behaviour back, document the limit, and defer it as below. (Found
+  2026-12-31: correcting how a detector treats a row's ends, in a change about devices, drew a Medium in
+  two checks and then a High from a second model. Putting it back closed all three.)
 - **Mediums and Lows** are fixed, or deferred with an owner and a linked issue
   (disposition `followup:<issue>`).
 - **A plan's findings are fixed by revising the plan.** Its review needs no test.

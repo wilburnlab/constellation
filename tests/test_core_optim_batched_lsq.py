@@ -7,7 +7,7 @@ import pytest
 import torch
 from scipy.optimize import least_squares
 
-from constellation.core.optim.batched_lsq import batched_least_squares
+from constellation.core.optim.batched_lsq import NOT_FINITE, batched_least_squares
 
 
 def _gaussians(b: int = 512, n: int = 25, seed: int = 0):
@@ -112,3 +112,126 @@ def test_an_undefined_residual_is_never_a_perfect_fit() -> None:
     assert out.converged[1:].all()
     torch.testing.assert_close(out.params[1:, 0], torch.tensor([2.0, 0.01], dtype=torch.float64), rtol=1e-10, atol=0.0)
     assert (out.cost[1:] < 1e-20).all()
+
+
+def _line_fit(scale: list[float]):
+    """``2 + 3x`` fitted from 0, its residuals times each row's ``scale``."""
+    x, s = torch.linspace(-1, 1, 20, dtype=torch.float64), torch.tensor(scale, dtype=torch.float64)
+    return batched_least_squares(lambda p, rows: s[rows, None] * (p[:, :1] + p[:, 1:] * x - (2 + 3 * x)),
+                                 torch.zeros((len(scale), 2), dtype=torch.float64))  # fmt: skip
+
+
+@pytest.mark.parametrize("huge", [1e155, 1e160, 1e200, 1e300])
+def test_a_row_that_overflows_is_refused_alone(huge: float) -> None:
+    """Its normal matrix went to ``lstsq``, which raised for the batch."""
+    fit = _line_fit([1.0, huge, 1e-3])
+    alone = _line_fit([1.0, 1e-3])
+    assert fit.status[1] == NOT_FINITE and not fit.converged[1] and fit.covariance[1].isnan().all()
+    assert torch.equal(fit.params[[0, 2]], alone.params) and fit.converged[[0, 2]].all()
+    torch.testing.assert_close(alone.params, torch.tensor([[2.0, 3.0]] * 2, dtype=torch.float64))
+
+
+def _constant_fit(residual, **options):
+    """Row 0 fits a mean of 3; row 1 is ``residual(p)``."""
+    ones = torch.ones(20, dtype=torch.float64)
+
+    def both(p, rows):
+        return torch.where(rows.unsqueeze(-1) == 0, p - 3 * ones, residual(p) * ones)
+
+    fit = batched_least_squares(both, torch.zeros((2, 1), dtype=torch.float64), **options)
+    assert fit.converged[0] and float(fit.params[0]) == pytest.approx(3.0)
+    return fit
+
+
+def test_an_overflow_anywhere_is_never_a_converged_fit() -> None:
+    signs = torch.tensor([1.0, -1.0], dtype=torch.float64).repeat(10)
+    steep = _constant_fit(lambda p: 1e155 * (p - 1e-10))  # the normal matrix and the gradient test's norms
+    assert steep.status[1] == NOT_FINITE and steep.cost[1].isfinite()
+    unmoved = _constant_fit(lambda p: p + 1e160 * signs)  # only the cost, at every parameter
+    assert unmoved.status[1] == NOT_FINITE and unmoved.cost[1].isinf()
+    damped = _constant_fit(lambda p: 1e150 * (p - 1), damping=1e10)  # only the damped matrix
+    assert damped.status[1] == NOT_FINITE and damped.cost[1].isfinite()
+
+
+@pytest.mark.parametrize("last", [lambda a: a[..., 0], lambda a: 3 * a[..., 0], lambda a: a[..., 0] + a[..., 1]],
+                         ids=["duplicate", "scaled", "sum"])  # fmt: skip
+@pytest.mark.parametrize("n", [8, 200])
+def test_a_covariance_the_data_do_not_determine_is_nan(last, n: int) -> None:
+    """Singular but for round-off, the normal matrix has an inverse: variances
+    of 1e14 or below 0. A nearly collinear column (cosine 1 - 5e-11) is
+    still determined."""
+    g = torch.Generator().manual_seed(0)
+    a = torch.randn((100, n, 4), dtype=torch.float64, generator=g)
+    b = torch.randn((100, n), dtype=torch.float64, generator=g)
+    near = a.clone()
+    a[..., 3], near[..., 3] = last(a), last(a) + 1e-5 * a[..., 3]
+    units = torch.tensor([1e-6, 1.0, 1e6, 1e3], dtype=torch.float64)  # each parameter in its own
+
+    def fit(m: torch.Tensor):
+        return batched_least_squares(lambda p, rows: (m[rows] @ p.unsqueeze(-1)).squeeze(-1) - b[rows],
+                                     torch.zeros((100, 4), dtype=torch.float64))  # fmt: skip
+
+    assert fit(a).covariance.isnan().all() and fit(a * units).covariance.isnan().all()
+    for m in (near, near * units):
+        assert (torch.diagonal(fit(m).covariance, dim1=-2, dim2=-1) > 0).all()
+
+
+def test_a_fit_without_parameters_is_its_own_cost() -> None:
+    fit = batched_least_squares(lambda p, rows: torch.ones((len(rows), 4), dtype=torch.float64), torch.zeros((3, 0)))
+    assert fit.params.shape == (3, 0) and torch.equal(fit.cost, torch.full((3,), 2.0, dtype=torch.float64))
+
+
+@pytest.mark.parametrize("far", [1e153, 1e154, 1e155])
+def test_a_first_cost_out_of_range_is_not_a_converged_one(far: float) -> None:
+    """``inf <= ftol * inf``: one step was taken for the whole fit."""
+    fit = _constant_fit(lambda p: p - far)
+    assert not fit.converged[1] or float(fit.params[1]) == pytest.approx(far, rel=1e-9)
+    assert fit.converged[1] or far >= 1e154
+
+
+def test_a_row_whose_every_step_is_refused_keeps_its_answer() -> None:
+    """The start is the best of what is defined, and with no step tolerance
+    the damping grows out of range: that is no overflow of the residuals."""
+    fit = batched_least_squares(
+        lambda p, rows: torch.where(p <= 0, p - 1.0, float("nan")) * torch.ones(6, dtype=torch.float64),
+        torch.zeros((1, 1), dtype=torch.float64), xtol=0.0)  # fmt: skip
+    assert fit.converged.all() and fit.params.tolist() == [[0.0]]
+    assert float(fit.covariance) == pytest.approx(0.2)
+
+
+@pytest.mark.parametrize("far", [15, 25, 27, 27.5, 30, 38, 45])
+def test_a_parameter_of_no_effect_does_not_refuse_its_row(far: float) -> None:
+    """A second component so far out that the squares of its derivatives
+    underflow: the first is fitted all the same."""
+    x = torch.arange(40, dtype=torch.float64)
+    bump = lambda p: p[:, :1] * torch.exp(-0.5 * ((x - p[:, 1:2]) / p[:, 2:3]) ** 2)  # noqa: E731
+    y = bump(torch.tensor([[100.0, 20.0, 3.0]]))
+    start = torch.tensor([[80.0, 19.0, 2.5, 50.0, 39 + 2.0 * far, 2.0]], dtype=torch.float64)
+    fit = batched_least_squares(lambda p, rows: bump(p[:, :3]) + bump(p[:, 3:]) - y, start)
+    assert fit.converged.all() and fit.params[0, :3].tolist() == pytest.approx([100, 20, 3], rel=1e-3)
+
+
+@pytest.mark.parametrize("free", [[True, True, True], [False, True, True], [False, False, False]])
+@pytest.mark.parametrize("sigma", [0.03, 2.0])
+def test_an_exact_start_is_a_fit(sigma: float, free: list[bool]) -> None:
+    """Though the model's tails, where the data are 0, are 1e-169."""
+    x = torch.arange(100, dtype=torch.float64)
+    bump = lambda p: p[:, :1] * torch.exp(-0.5 * ((x - p[:, 1:2]) / p[:, 2:3]) ** 2)  # noqa: E731
+    start = torch.tensor([[100.0, 10.0, sigma]], dtype=torch.float64)
+    y = torch.where(bump(start) < 1e-160, 0.0, bump(start))
+    fit = batched_least_squares(lambda p, rows: bump(p) - y, start, free=torch.tensor([free]))
+    assert fit.converged.all() and fit.params.tolist() == start.tolist()
+
+
+@pytest.mark.parametrize("copies", [1, 2])
+def test_an_exact_fit_whose_normal_matrix_overflows_is_refused(copies: int) -> None:
+    fit = batched_least_squares(lambda p, rows: 1e160 * (p - 1.0).expand(-1, copies), torch.ones((1, 1), dtype=torch.float64))
+    assert fit.status[0] == NOT_FINITE and not fit.converged[0]
+
+
+def test_a_fixed_parameter_outside_its_bounds_stays() -> None:
+    start = torch.tensor([[0.0, 0.0]], dtype=torch.float64)
+    y = torch.tensor([1.0, 2.0, 3.0], dtype=torch.float64)
+    fit = batched_least_squares(lambda p, rows: p.sum(-1, keepdim=True) - y, start, lower=torch.tensor([-9.0, 4.0]),
+                                free=torch.tensor([[True, False]]))  # fmt: skip
+    assert float(fit.params[0, 1]) == 0.0 and float(fit.params[0, 0]) == pytest.approx(2.0)

@@ -50,7 +50,15 @@ def collapse(
         ok = ok & torch.isfinite(scale).unsqueeze(-1)
     count = ok.sum(dim=-2)
     none = count == 0
-    nan = torch.full(count.shape, float("nan"), dtype=torch.float64)
+    nan = torch.full(count.shape, float("nan"), dtype=torch.float64, device=y.device)
+    if method not in ("sum", "mean", "median", "quantile", "kth_largest"):
+        raise ValueError(f"method must be one of sum, mean, median, quantile, kth_largest; not {method!r}")
+    if method == "kth_largest" and k < 1:
+        raise ValueError(f"k must be at least 1, not {k}")
+    if method == "quantile" and not 0 <= q <= 1:
+        raise ValueError(f"q must be in [0, 1], not {q}")
+    if not v.shape[-2] or not count.numel():  # no traces, or no samples
+        return (torch.zeros_like(nan) if method == "kth_largest" else nan), count
     if method in ("sum", "mean"):
         w = torch.ones_like(v) if weights is None else weights.to(torch.float64).unsqueeze(-1).expand_as(v)
         w = torch.where(ok, w, torch.zeros_like(w))
@@ -63,12 +71,7 @@ def collapse(
         masked = torch.where(ok, v, torch.full_like(v, float("nan")))
         out = torch.nanquantile(masked, 0.5 if method == "median" else q, dim=-2)
         return torch.where(none, nan, out), count
-    if method == "kth_largest":
-        if k < 1:
-            raise ValueError(f"k must be at least 1, not {k}")
-        masked = torch.where(ok, v, torch.full_like(v, float("-inf")))
-        kk = min(k, v.shape[-2])
-        top = torch.topk(masked, kk, dim=-2).values[..., kk - 1, :]
-        enough = count >= k
-        return torch.where(enough, top, torch.zeros_like(top)), count
-    raise ValueError(f"method must be one of sum, mean, median, quantile, kth_largest; not {method!r}")
+    masked = torch.where(ok, v, torch.full_like(v, float("-inf")))
+    kk = min(k, v.shape[-2])
+    top = torch.topk(masked, kk, dim=-2).values[..., kk - 1, :]
+    return torch.where(count >= k, top, torch.zeros_like(top)), count

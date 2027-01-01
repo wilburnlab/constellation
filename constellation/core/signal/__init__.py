@@ -21,6 +21,13 @@ the samples that look like baseline), ``noise`` (robust MADs), ``consensus``
 (several traces made one), ``interpolate`` (brackets and per-row
 interpolation), and ``peaks``, peak detection as interchangeable stages
 composed by a ``PeakPicker`` (``docs/plans/peak-detection.md``).
+The tensors of one call are on one device (torch raises where they meet),
+and so is the result; the monotone alignment and ``PhaseFold`` compute on
+the CPU and take any. CPU and CUDA agree to round-off, a shape
+fitted to noise less well. Where samples tie exactly (ion counts, once
+smoothed), round-off decides which of them is a peak's apex or bounds it, so
+those can differ between devices, as they do on one device when the input
+moves by its last bit.
 Torch-native; imports ``core.stats`` for ppm/Da conversions and peak forms,
 and ``core.optim`` for fits.
 """

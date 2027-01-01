@@ -12,6 +12,7 @@ from constellation.core.signal._rows import RangeTable, compact, expand
 from constellation.core.signal.baseline import opening, rolling_quantile, snip
 from constellation.core.signal.consensus import collapse
 from constellation.core.signal.noise import diff_mad, residual_mad, rolling_mad
+from constellation.core.signal.peaks import MatchedFilter, PeakPicker, make_stage
 from constellation.core.signal.smooth import gaussian, moving_average, savitzky_golay
 
 
@@ -124,3 +125,68 @@ def test_range_table_searches_are_the_brute_force_ones() -> None:
                     seg = yn[r, p : q + 1]
                     v, i = t.argmin(full(p), full(q), prefer="right")
                     assert float(v[r, 0]) == seg.min() and int(i[r, 0]) == p + int(np.flatnonzero(seg == seg.min())[-1])
+
+
+@pytest.mark.parametrize("degree", [4, 8, 12])
+def test_a_polynomial_goes_through_as_many_samples_as_it_has_terms(degree: int) -> None:
+    """However few of the window's they are: 5 of 1,001 were missed by more
+    than their range at a degree of 4."""
+    g = torch.Generator().manual_seed(2)
+    y, valid = torch.zeros((4, 1001), dtype=torch.float64), torch.zeros((4, 1001), dtype=torch.bool)
+    for row in range(4):
+        at = torch.sort(torch.randperm(500, generator=g)[: degree + 1] + 250 * (row % 3)).values
+        valid[row, at] = True
+        y[row, at] = (torch.arange(degree + 1) % 2).to(torch.float64)
+    got = savitzky_golay(y, 1001, degree, valid=valid)
+    assert torch.equal(got.isfinite(), valid) and float((got - y)[valid].abs().max()) < 1e-6
+
+
+@pytest.mark.parametrize("derivative", [0, 1, 2])
+def test_a_cut_window_of_a_high_degree_is_a_legendre_fit(derivative: int) -> None:
+    """Against numpy, over a basis that is well conditioned."""
+    y = np.random.default_rng(3).normal(size=1100)
+    got = savitzky_golay(torch.tensor(y), 1001, 12, derivative=derivative).numpy()
+    for i in (0, 3, 40, 1099):
+        held = np.arange(max(0, i - 500), min(1100, i + 501))
+        fit = np.polynomial.Legendre.fit(held, y[held], 12)
+        want = fit.deriv(derivative)(i) if derivative else fit(i)
+        assert got[i] == pytest.approx(want, rel=1e-6, abs=1e-9)
+
+
+@pytest.mark.parametrize(("window", "degree"), [(21, 4), (51, 6), (51, 8), (101, 8), (101, 10), (101, 16), (1001, 20)])
+def test_a_constant_row_smoothed_by_any_degree_has_no_peaks(window: int, degree: int) -> None:
+    y = torch.tensor([[3.7], [1e-3], [12345.6]], dtype=torch.float64).expand(3, 1200)
+    holes = torch.rand(y.shape, generator=torch.Generator().manual_seed(4)) > 0.1
+    picker = PeakPicker(detect=MatchedFilter(), smooth=make_stage("smooth", "savitzky_golay", window=window, degree=degree))
+    assert not picker(y).valid.any() and not picker(y, valid=holes).valid.any()
+
+
+@pytest.mark.parametrize(("window", "degree"), [(101, 20), (51, 30), (301, 30), (21, 8), (11, 10)])
+@pytest.mark.parametrize("derivative", [0, 1])
+def test_a_whole_window_of_a_high_degree_is_a_legendre_fit(window: int, degree: int, derivative: int) -> None:
+    y = np.random.default_rng(5).normal(size=window + 40)
+    got = savitzky_golay(torch.tensor(y), window, degree, derivative=derivative).numpy()
+    for i in (window // 2, window // 2 + 17):
+        held = np.arange(i - window // 2, i + window // 2 + 1)
+        fit = np.polynomial.Legendre.fit(held, y[held], degree)
+        assert got[i] == pytest.approx(fit.deriv(derivative)(i) if derivative else fit(i), rel=1e-7, abs=1e-8)
+
+
+def test_nothing_is_smoothed_to_nothing() -> None:
+    for shape in ((2, 0), (0, 5)):
+        y = torch.zeros(shape, dtype=torch.float32)
+        for got in (moving_average(y, 3), gaussian(y, 1.0), savitzky_golay(y, 5, 2)):
+            assert got.shape == shape and got.dtype == torch.float32
+
+
+@pytest.mark.parametrize("shape", [(2, 3, 0), (2, 0, 3), (0, 3, 4)])
+def test_a_consensus_of_nothing(shape: tuple[int, int, int]) -> None:
+    y = torch.zeros(shape, dtype=torch.float64)
+    for method in ("sum", "mean", "median", "quantile", "kth_largest"):
+        got, count = collapse(y, method=method)
+        assert got.shape == count.shape == (shape[0], shape[2]) and not count.any()
+        assert (got == 0).all() if method == "kth_largest" else got.isnan().all()
+    for y in (torch.zeros(shape), torch.zeros((2, 2, 3))):
+        for wrong in ({"method": "most"}, {"method": "quantile", "q": 5.0}, {"method": "kth_largest", "k": 0}):
+            with pytest.raises(ValueError, match="must be"):
+                collapse(y, **wrong)

@@ -53,13 +53,15 @@ __all__ = ["PeakPicker"]
 #: (2026-11-11): a boundary trace's holes, the detector's baseline, and a
 #: last sample's x beside padding. (2026-12-31's handling of an undefined
 #: baseline needed no bump: no baseline stage released before then could give one.)
-PICKER_VERSION = 2
+PICKER_VERSION = 3  # 2026-12-31: snr over a noise of at least round-off
 
 
 @dataclass(frozen=True)
 class PeakPicker:
     """A peak picker of interchangeable stages (module docstring). Only
-    ``detect`` is required; ``max_peaks`` keeps the best by score."""
+    ``detect`` is required; ``max_peaks`` keeps the best by score. Its key
+    does not name the device: where samples tie exactly after smoothing, an
+    apex or extent can depend on it (``core.signal``'s docstring)."""
 
     detect: Stage
     smooth: Stage | None = None
@@ -95,8 +97,8 @@ class PeakPicker:
 
     @classmethod
     def from_identity(cls, identity: dict[str, Any]) -> PeakPicker:
-        if identity.get("version", PICKER_VERSION) != PICKER_VERSION:
-            raise ValueError(f"a peak picker of version {identity['version']}; this one is {PICKER_VERSION}")
+        if identity.get("version") != PICKER_VERSION:
+            raise ValueError(f"a peak picker of version {identity.get('version')}; this one is {PICKER_VERSION}")
         stages = {kind: None if s is None else stage_from_identity(s) for kind, s in identity["stages"].items()}
         return cls(**stages, max_peaks=identity["max_peaks"], recenter=identity["recenter"])
 
@@ -122,11 +124,11 @@ class PeakPicker:
     ) -> Peaks:
         lead, n = tuple(y.shape[:-1]), y.shape[-1]
         if n == 0 or y.numel() == 0:
-            return _no_peaks(lead)
+            return _no_peaks(lead, y.device)
         y2 = y.reshape(-1, n).to(torch.float64)
         ok = torch.isfinite(y2) if valid is None else (valid.reshape(-1, n).bool() & torch.isfinite(y2))
         if x is None:
-            x2 = torch.arange(n, dtype=torch.float64).expand_as(y2)
+            x2 = torch.arange(n, dtype=torch.float64, device=y.device).expand_as(y2)
         else:
             x2 = torch.broadcast_to(x.to(torch.float64), y.shape).reshape(-1, n)
         c = compact(ok)
@@ -166,7 +168,7 @@ class PeakPicker:
         left = torch.where(bounded, left, -1)
         right = torch.where(bounded, right, -1)
         measures = measure(det, bnd, apex, boundary_apex, left, right, cand.valid)
-        apex_x, components = self.refine(det, apex.clamp(min=0), left.clamp(min=0), right.clamp(min=0), bounded)
+        apex_x, components, *more = self.refine(det, apex.clamp(min=0), left.clamp(min=0), right.clamp(min=0), bounded)
 
         def back(i):  # compacted → the caller's positions
             return torch.where(cand.valid, c.position(i), torch.full_like(i, -1)).reshape(*lead, m)
@@ -174,7 +176,7 @@ class PeakPicker:
         def shaped(t):
             return t.reshape(*lead, m, *t.shape[2:])
 
-        nan = torch.full(apex.shape, float("nan"), dtype=torch.float64)
+        nan = torch.full(apex.shape, float("nan"), dtype=torch.float64, device=apex.device)
         return Peaks(
             valid=shaped(cand.valid),
             apex=back(apex),
@@ -194,13 +196,13 @@ class PeakPicker:
             area=shaped(measures["area"]),
             asymmetry=shaped(measures["asymmetry"]),
             jaggedness=shaped(measures["jaggedness"]),
-            extras={k: shaped(v) for k, v in cand.extras.items()},
+            extras={k: shaped(v) for k, v in {**cand.extras, **(more[0] if more else {})}.items()},
             components=None if components is None else shaped(components),
             form=None if components is None else getattr(self.refine, "form", None),
         )
 
 
-def _no_peaks(lead: tuple[int, ...]) -> Peaks:
+def _no_peaks(lead: tuple[int, ...], device: torch.device) -> Peaks:
     """``Peaks [..., 0]``: what a batch with no samples (or no rows) has."""
     from dataclasses import fields
 
@@ -208,13 +210,13 @@ def _no_peaks(lead: tuple[int, ...]) -> Peaks:
     out = {}
     for f in fields(Peaks):
         if f.name == "valid":
-            out[f.name] = torch.zeros(shape, dtype=torch.bool)
+            out[f.name] = torch.zeros(shape, dtype=torch.bool, device=device)
         elif f.name in ("apex", "boundary_apex", "left", "right", "left_base", "right_base"):
-            out[f.name] = torch.zeros(shape, dtype=torch.int64)
+            out[f.name] = torch.zeros(shape, dtype=torch.int64, device=device)
         elif f.name in ("extras", "components", "form"):
             continue
         else:
-            out[f.name] = torch.zeros(shape, dtype=torch.float64)
+            out[f.name] = torch.zeros(shape, dtype=torch.float64, device=device)
     return Peaks(**out)
 
 

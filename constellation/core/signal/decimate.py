@@ -6,26 +6,18 @@ lowest and the highest (M4; Jugel et al., *M4: A Visualization-Oriented
 Time Series Data Aggregation*, PVLDB 7(10), 2014). The first and last
 carry the line into and out of the column, and the extremes give its
 vertical extent, so nothing visible is lost while the point count drops
-to at most ``4 n``.
+to at most ``4 n`` (and one more on each side, where a range is given).
 
 The function returns *indices* rather than values so a caller keeps every
 column of its table (scan numbers, m/z, labels) for the points it keeps:
-``table.take(decimate_trace(x, y, n_bins=width).numpy())``.
+``table.take(decimate_trace(x, y, n_bins=width).cpu().numpy())``.
 """
 
 from __future__ import annotations
 
-import numpy as np
 import torch
 
-
-def _float64(values) -> torch.Tensor:
-    """``values`` as a float64 tensor. A read-only array (what Arrow hands
-    out) is copied, since torch will not wrap one."""
-    if isinstance(values, torch.Tensor):
-        return values.to(torch.float64)
-    array = np.asarray(values, dtype=np.float64)
-    return torch.from_numpy(array if array.flags.writeable else array.copy())
+from constellation.core.signal._rows import as_float64
 
 
 def decimate_trace(
@@ -42,9 +34,9 @@ def decimate_trace(
     ``x_range``, the columns span that range and the points outside it are
     dropped, except the nearest one on each side, so a line still runs to
     the edges. When the range holds no more than ``4 * n_bins`` points they
-    are all kept. Returns sorted int64 indices into ``x``.
+    are all kept. Returns sorted int64 indices into ``x``, on its device.
     """
-    x, y = _float64(x), _float64(y)
+    x, y = as_float64(x, beside=y), as_float64(y, beside=x)
     if x.shape != y.shape or x.ndim != 1:
         raise ValueError("x and y must be 1D and of the same length")
     if n_bins < 1:
@@ -52,17 +44,19 @@ def decimate_trace(
     if x.numel() > 1 and bool((torch.diff(x) < 0).any()):
         raise ValueError("x must be sorted ascending")
     if x.numel() == 0:
-        return torch.empty(0, dtype=torch.int64)
+        return torch.empty(0, dtype=torch.int64, device=x.device)
 
     lo, hi = (float(x[0]), float(x[-1])) if x_range is None else map(float, x_range)
     if not hi > lo:
         hi = lo + 1.0
-    bounds = torch.tensor([lo, hi], dtype=torch.float64)
+    bounds = torch.tensor([lo, hi], dtype=torch.float64, device=x.device)
     start = int(torch.searchsorted(x, bounds[:1], side="left"))
     stop = int(torch.searchsorted(x, bounds[1:], side="right"))
-    edges = torch.tensor([i for i in (start - 1, stop) if 0 <= i < x.numel()], dtype=torch.int64)
+    edges = torch.tensor(
+        [i for i in (start - 1, stop) if 0 <= i < x.numel()], dtype=torch.int64, device=x.device
+    )
 
-    inside = torch.arange(start, stop, dtype=torch.int64)
+    inside = torch.arange(start, stop, dtype=torch.int64, device=x.device)
     if inside.numel() <= 4 * n_bins:
         return torch.unique(torch.cat([inside, edges]))
 

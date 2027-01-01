@@ -176,12 +176,12 @@ def make_stage(kind: str, name: str, **parameters: Any) -> Stage:
 
 
 def stage_from_identity(identity: dict[str, Any]) -> Stage:
-    """The stage an ``identity()`` names, refusing another version."""
+    """The stage an ``identity()`` names, refusing another version, or none."""
     stage = make_stage(identity["kind"], identity["name"], **identity.get("parameters", {}))
-    if stage.version != identity.get("version", stage.version):
+    if stage.version != identity.get("version"):
         raise ValueError(
             f"{identity['kind']} stage {identity['name']!r} is version {stage.version}, "
-            f"not the {identity['version']} named"
+            f"not the {identity.get('version')} named"
         )
     return stage
 
@@ -230,6 +230,7 @@ class SavitzkyGolay(Stage):
     bounds: ClassVar = {"window": _WINDOW, "degree": {"lo": 0}}
     kind: ClassVar[str] = "smooth"
     name: ClassVar[str] = "savitzky_golay"
+    version: ClassVar[int] = 2  # 2026-12-31: windows too near singular are fitted by QR
 
     def __call__(self, y: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
         return _smooth.savitzky_golay(y, self.window, self.degree, valid=valid)

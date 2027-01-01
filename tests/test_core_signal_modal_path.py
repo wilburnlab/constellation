@@ -127,3 +127,12 @@ def test_a_ridge_is_followed() -> None:
     step = -0.1 * torch.arange(-2, 3, dtype=torch.float64) ** 2
     post = monotone_path(score, step)
     assert float((post.mean - centre).abs().max()) < 0.5
+
+
+@pytest.mark.parametrize("columns", [3, 5])
+def test_where_no_path_is_possible_none_is_given(columns: int) -> None:
+    up = torch.tensor([-torch.inf, -torch.inf, 0.0], dtype=torch.float64)
+    for posterior in (True, False):
+        with pytest.raises(ValueError, match="no path"):
+            monotone_path(torch.zeros((columns, 2), dtype=torch.float64), up, posterior=posterior)
+    assert monotone_path(torch.zeros((2, 2), dtype=torch.float64), up).viterbi.tolist() == [0, 1]

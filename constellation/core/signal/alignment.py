@@ -55,11 +55,13 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
+from collections.abc import Callable
 from typing import Literal, Mapping
 
 import torch
 
 from constellation.core.optim import LBFGSOptimizer
+from constellation.core.signal._rows import as_float64
 from constellation.core.signal.modal_path import greedy_walk, monotone_path
 from constellation.core.stats.density import (
     Deposit,
@@ -192,7 +194,10 @@ class RefineOptions:
 
 @dataclass(frozen=True)
 class MonotoneAlignment:
-    """A fitted monotone map, its extrapolation and its residual band."""
+    """A fitted monotone map, its extrapolation and its residual band.
+
+    The curve is on the CPU; a map takes points on any device and answers on
+    theirs."""
 
     curve: TailedCurve
     method: str
@@ -204,30 +209,40 @@ class MonotoneAlignment:
     def domain(self) -> tuple[float, float]:
         return self.curve.domain
 
+    def _at(self, evaluate: Callable[[torch.Tensor], torch.Tensor], points: torch.Tensor) -> torch.Tensor:
+        points = as_float64(points)
+        with torch.device("cpu"):
+            return evaluate(points.cpu()).to(points.device)
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.curve.forward(x)
+        return self._at(self.curve.forward, x)
 
     __call__ = forward
 
     def inverse(self, y: torch.Tensor) -> torch.Tensor:
-        return self.curve.inverse(y)
+        return self._at(self.curve.inverse, y)
 
     def derivative(self, x: torch.Tensor) -> torch.Tensor:
-        return self.curve.derivative(x)
+        return self._at(self.curve.derivative, x)
 
     def residuals(self, x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
         """``y − f(x)``."""
-        return torch.as_tensor(y, dtype=torch.float64) - self.forward(x)
+        return as_float64(y, beside=x) - self.forward(as_float64(x, beside=y))
 
     def within_band(self, x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
         r = self.residuals(x, y)
         return torch.isfinite(r) & (r >= self.band[0]) & (r <= self.band[1])
 
     def is_extrapolated(self, x: torch.Tensor) -> torch.Tensor:
-        return self.curve.is_extrapolated(x)
+        return self._at(self.curve.is_extrapolated, x)
 
     def is_clamped(self, x: torch.Tensor) -> torch.Tensor:
-        return self.curve.is_clamped(x)
+        return self._at(self.curve.is_clamped, x)
+
+
+def _check_coverage(coverage: float) -> None:
+    if not 0 < coverage <= 1:
+        raise ValueError(f"coverage must be in (0, 1], got {coverage}")
 
 
 def quantile_band(residuals: torch.Tensor, coverage: float = 0.95) -> tuple[float, float]:
@@ -238,7 +253,8 @@ def quantile_band(residuals: torch.Tensor, coverage: float = 0.95) -> tuple[floa
     ``floor((n−1)·t)`` to the value at ``ceil((n−1)·(1−t))``. No finite
     residuals give an unbounded band.
     """
-    r = torch.as_tensor(residuals, dtype=torch.float64).reshape(-1)
+    _check_coverage(coverage)
+    r = as_float64(residuals).reshape(-1)
     r = torch.sort(r[torch.isfinite(r)]).values
     n = r.numel()
     if n == 0:
@@ -261,21 +277,25 @@ def theil_sen(
     median is taken over that many pairs drawn at random (``seed``), so
     memory stays bounded.
     """
-    x = torch.as_tensor(x, dtype=torch.float64).reshape(-1)
-    y = torch.as_tensor(y, dtype=torch.float64).reshape(-1)
+    x, y = as_float64(x, beside=y).reshape(-1), as_float64(y, beside=x).reshape(-1)
     n = x.numel()
     if n == 0:
         raise ValueError("theil_sen needs at least one point")
     if not float(x.max() - x.min()) > 0:
         return 1.0, float(torch.median(y - x))
     if n * (n - 1) // 2 <= max_pairs:
-        i, j = torch.triu_indices(n, n, 1)
+        i, j = torch.triu_indices(n, n, 1, device=x.device)
     else:
-        g = torch.Generator().manual_seed(seed)
-        i = torch.randint(0, n, (max_pairs,), generator=g)
-        j = torch.randint(0, n, (max_pairs,), generator=g)
+        g = torch.Generator("cpu").manual_seed(seed)
+        i = torch.randint(0, n, (max_pairs,), generator=g, device="cpu").to(x.device)
+        j = torch.randint(0, n, (max_pairs,), generator=g, device="cpu").to(x.device)
     dx = x[j] - x[i]
     keep = dx != 0
+    if not bool(keep.any()):  # no draw had two x: the pairs next to each other in x
+        order = torch.argsort(x, stable=True)
+        i, j = order[:-1], order[1:]
+        dx = x[j] - x[i]
+        keep = dx != 0
     if bool(keep.any()):
         slope = float(torch.median((y[j] - y[i])[keep] / dx[keep]))
     else:
@@ -723,15 +743,35 @@ def fit_monotone_alignment(
     contribution to the density (e.g. a confidence). Non-finite pairs are
     dropped. Fewer pairs than the method's ``min_points`` give a
     Theil–Sen line (one pair: an offset of slope 1).
+
+    The fit is made of scalar decisions and small solves, so it runs on the
+    CPU wherever the pairs are, and gives the same map; the alignment
+    answers points on any device.
     """
-    x = torch.as_tensor(x, dtype=torch.float64).reshape(-1)
-    y = torch.as_tensor(y, dtype=torch.float64).reshape(-1)
+    x, y = as_float64(x).cpu(), as_float64(y).cpu()
+    weights = None if weights is None else as_float64(weights).cpu()
+    with torch.device("cpu"):
+        return _fit_alignment(x, y, weights, method, curve, refine, extrapolation, coverage, options, refine_options)
+
+
+def _fit_alignment(x, y, weights, method, curve, refine, extrapolation, coverage, options, refine_options):
+    """:func:`fit_monotone_alignment` for pairs on the CPU."""
+    x, y = x.reshape(-1), y.reshape(-1)
     if x.numel() != y.numel():
         raise ValueError("x and y must have the same length")
+    if weights is not None and weights.numel() != x.numel():
+        raise ValueError("weights must have one value per pair")
+    if curve not in (None, "linear", "rational_quadratic"):
+        raise ValueError(f"curve must be 'linear' or 'rational_quadratic', got {curve!r}")
+    if refine not in (None, "auto", "density", "modal"):
+        raise ValueError(f"refine must be 'auto', 'density', 'modal' or None, got {refine!r}")
+    _check_coverage(coverage)
+    if refine_options is not None and not isinstance(refine_options, RefineOptions):
+        raise TypeError("refine_options must be a RefineOptions")
     w = (
         torch.ones_like(x)
         if weights is None
-        else torch.as_tensor(weights, dtype=torch.float64).reshape(-1)
+        else weights.reshape(-1)
     )
     finite = torch.isfinite(x) & torch.isfinite(y) & torch.isfinite(w) & (w > 0)
     x, y, w = x[finite], y[finite], w[finite]
@@ -778,7 +818,7 @@ def fit_monotone_alignment(
             frame = _frame(x, y, w, gopts.bandwidth_scale)
             _, vc = frame.uv(x, y)
             with torch.no_grad():
-                _, vf = frame.uv(x, _f64(base.forward(x)))
+                _, vf = frame.uv(x, as_float64(base.forward(x)))
             r = vc - vf
             near = r.abs() < 3.0 * frame.sigma
             sigma_across = _wmad(r[near], w[near]) if int(near.sum()) >= 3 else frame.sigma
@@ -787,16 +827,12 @@ def fit_monotone_alignment(
         diagnostics = {**diagnostics, "refine": refine}
 
     with torch.no_grad():
-        residual = y - _f64(base.forward(x))
+        residual = y - as_float64(base.forward(x))
         band = quantile_band(residual, coverage)
         if support is None:
             support = (residual >= band[0]) & (residual <= band[1])
         tailed = TailedCurve.build(base, policy, x_support=x[support], w_support=w[support])
     return MonotoneAlignment(tailed, method, band, int(x.numel()), diagnostics)
-
-
-def _f64(v) -> torch.Tensor:
-    return torch.as_tensor(v, dtype=torch.float64)
 
 
 def _bins_for(curve: MonotoneCurve, x, y, w) -> int:

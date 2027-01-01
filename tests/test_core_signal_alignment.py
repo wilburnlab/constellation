@@ -195,3 +195,26 @@ def test_theil_sen_samples_pairs_beyond_its_budget() -> None:
     y = 2 * x + 5 + 0.1 * torch.randn(3000, generator=g, dtype=torch.float64)
     slope, intercept = theil_sen(x, y, max_pairs=20_000)
     assert slope == pytest.approx(2.0, abs=0.01) and intercept == pytest.approx(5.0, abs=0.3)
+
+
+def test_a_drawn_slope_is_of_two_points() -> None:
+    x = torch.arange(5, dtype=torch.float64)
+    for seed in range(20):
+        assert theil_sen(x, 2 * x + 3, max_pairs=1, seed=seed) == pytest.approx((2.0, 3.0))
+
+
+@pytest.mark.parametrize("n", [3, 100])
+@pytest.mark.parametrize("wrong", [{"refine": "none"}, {"curve": "cubic"}, {"coverage": 2.0}, {"coverage": float("nan")},
+                                   {"weights": torch.ones(1)}, {"method": "best"}])  # fmt: skip
+def test_a_wrong_setting_is_refused_however_few_the_pairs(n: int, wrong: dict) -> None:
+    x = torch.arange(n, dtype=torch.float64)
+    with pytest.raises(ValueError):
+        fit_monotone_alignment(x, 2 * x, **wrong)
+
+
+def test_a_band_and_its_options_are_checked() -> None:
+    with pytest.raises(ValueError, match="coverage"):
+        quantile_band(torch.arange(9.0), 2.0)
+    for n in (3, 100):
+        with pytest.raises(TypeError, match="RefineOptions"):
+            fit_monotone_alignment(torch.arange(float(n)), torch.arange(float(n)), refine_options="bad")

@@ -96,8 +96,8 @@ def local_maxima(y: torch.Tensor, count: torch.Tensor) -> tuple[torch.Tensor, to
     # last moving step <= i-1); the step out of it to the right is k = i.
     left_k = torch.cat([torch.full((b, 1), -1, device=y.device, dtype=torch.long), last_k], dim=-1)  # [B, N]
     right_k = torch.cat([first_k, torch.full((b, 1), big, device=y.device, dtype=torch.long)], dim=-1)
-    rises = torch.gather(torch.cat([sign, torch.zeros((b, 1), dtype=sign.dtype)], -1), -1, left_k.clamp(min=0)) > 0
-    falls = torch.gather(torch.cat([sign, torch.zeros((b, 1), dtype=sign.dtype)], -1), -1, right_k.clamp(max=n - 2)) < 0
+    rises = torch.gather(torch.cat([sign, torch.zeros((b, 1), dtype=sign.dtype, device=y.device)], -1), -1, left_k.clamp(min=0)) > 0
+    falls = torch.gather(torch.cat([sign, torch.zeros((b, 1), dtype=sign.dtype, device=y.device)], -1), -1, right_k.clamp(max=n - 2)) < 0
     ok = (left_k >= 0) & (right_k < n - 1) & rises & falls & inside
     ok &= right_k < count.unsqueeze(-1) - 1
     start = left_k + 1
@@ -234,8 +234,10 @@ class LocalMaxima(Stage):
     order: plateau size, height, threshold, distance (samples; the taller
     first), prominence (within ``wlen`` samples), width (samples, at
     ``rel_height``). ``min_snr`` also keeps a peak only if its height above
-    the trace's baseline is that many noise sigmas. The score is the
-    prominence."""
+    the trace's baseline is that many noise sigmas (at least the row's
+    round-off: ``Trace.over_round_off``; version 3, 2026-12-31). Without a
+    baseline stage that is the height above 0, which every ripple on an
+    offset passes. The score is the prominence."""
 
     height: float | tuple | None = None
     threshold: float | tuple | None = None
@@ -249,7 +251,7 @@ class LocalMaxima(Stage):
     bounds: ClassVar = {"distance": {"lo": 1}, "wlen": {"lo": 2}, "rel_height": {"lo": 0}, "plateau_size": {"lo": 0}}
     kind: ClassVar[str] = "detect"
     name: ClassVar[str] = "local_maxima"
-    version: ClassVar[int] = 2  # 2026-11-11: widths at rel_height 0 as scipy's
+    version: ClassVar[int] = 3  # 2: widths at rel_height 0 as scipy's
 
     def __call__(self, trace: Trace) -> Candidates:
         y, count = trace.y, trace.count
@@ -287,9 +289,16 @@ class LocalMaxima(Stage):
                                   "right_ip": right_ip})  # fmt: skip
 
 
-def _template(kind: str, sigma: float, truncate: float = 4.0) -> torch.Tensor:
+def _no_candidates(b: int, device: torch.device, extra: str, **own) -> Candidates:
+    """``[B, 0]`` candidates of a detector whose ``extras`` hold ``extra``."""
+    e = torch.empty((b, 0), dtype=torch.int64, device=device)
+    score = e.to(torch.float64)
+    return Candidates(apex=e, score=score, valid=e.to(torch.bool), left=e, right=e, extras={extra: score}, **own)
+
+
+def _template(kind: str, sigma: float, truncate: float = 4.0, *, device: torch.device | None = None) -> torch.Tensor:
     h = max(int(math.ceil(truncate * sigma)), 1)
-    u = torch.arange(-h, h + 1, dtype=torch.float64) / sigma
+    u = torch.arange(-h, h + 1, dtype=torch.float64, device=device) / sigma
     # Zero mean whole and unit norm; MatchedFilter makes it zero-mean again
     # over the samples each window holds.
     if kind == "gaussian":
@@ -317,10 +326,24 @@ class MatchedFilter(Stage):
     At each sample the template is made zero-mean over the samples its
     window actually holds (a row's edge or a missing sample truncates it),
     ``Σ k·w·y − (Σ k·w)(Σ w·y)/Σ w``, and scaled by its energy over them, so
-    a constant gives no response anywhere. A row with no noise (a response
-    MAD of 0) scores nothing. Until 2026-11-11 the template was zero-mean
-    only whole, so a truncated one answered a constant, and a MAD of 0 was
-    divided by 1e-300: an all-ones row gave two peaks scored 1e300."""
+    a constant gives no response anywhere. The noise is at least the row's
+    round-off (``Trace.over_round_off``; version 3, 2026-12-31: a row whose
+    response had a MAD of 0 scored nothing until then). A row with fewer than
+    three responses has no noise to go by and scores nothing, and one with
+    under ten or so has a poor estimate, so its scores can be large by chance.
+    Until 2026-11-11 the
+    template was zero-mean only whole, so a truncated one answered a
+    constant, and a MAD of 0 was divided by 1e-300: an all-ones row gave two
+    peaks scored 1e300.
+
+    A whole window does not answer a slope; one a row's end cuts does, so a
+    slope of a noise sigma or more a sample gives a peak there. (Taking the
+    line out of the cut windows too was tried on 2026-12-31: a real peak near
+    an end then gave a second one at the end, and short rows lost theirs.) A
+    baseline stage takes it off, but not every one: of a straight slope over
+    60 to 2,000 samples the polynomial, arPLS, Whittaker and SNIP without its
+    transform left no peak; SNIP with it, a rolling quantile and an opening
+    did. A curve is taken off as far as the stage can follow it."""
 
     widths: tuple[float, ...] = (2.0,)
     template: str = "gaussian"
@@ -329,23 +352,25 @@ class MatchedFilter(Stage):
     bounds: ClassVar = {"widths": {"above": 0}, "template": {"choices": ("gaussian", "ricker")}, "distance": {"above": 0}}
     kind: ClassVar[str] = "detect"
     name: ClassVar[str] = "matched_filter"
-    version: ClassVar[int] = 2
+    version: ClassVar[int] = 3
 
     def __call__(self, trace: Trace) -> Candidates:
         base = trace.baseline_or_zero()
         # A sample whose baseline is undefined has no height to answer with.
         y, valid = trace.y, trace.valid & ~torch.isnan(base)
         b, n = y.shape
+        if not n:
+            return _no_candidates(b, y.device, "template_sigma")
         w = valid.to(torch.float64).reshape(b, 1, n)
         v = torch.where(valid, y - base, torch.full_like(y, float("nan"))).to(torch.float64)
         # The response is unchanged by an offset; taking the row's median
         # out first makes a constant row exactly zero, with no rounding.
         v = v - torch.nanmedian(v, dim=-1, keepdim=True).values
         v = torch.where(valid, v, torch.zeros_like(v)).reshape(b, 1, n)
-        best = torch.full((b, n), float("-inf"), dtype=torch.float64)
-        sigma_at = torch.zeros((b, n), dtype=torch.float64)
+        best = torch.full((b, n), float("-inf"), dtype=torch.float64, device=y.device)
+        sigma_at = torch.zeros((b, n), dtype=torch.float64, device=y.device)
         for sigma in self.widths:
-            k = _template(self.template, float(sigma))
+            k = _template(self.template, float(sigma), device=y.device)
             h = k.numel() // 2
 
             def corr(signal, kernel):
@@ -362,8 +387,11 @@ class MatchedFilter(Stage):
                             torch.full_like(r, float("nan")))  # fmt: skip
             med = torch.nanmedian(r, dim=-1, keepdim=True).values
             mad = torch.nanmedian((r - med).abs(), dim=-1, keepdim=True).values * MAD_TO_SIGMA
-            noisy = mad > 0
-            z = (r - med) / torch.where(noisy, mad, torch.ones_like(mad))
+            # The median deviation of one or two responses is 0 whatever they are.
+            known = usable.sum(-1, keepdim=True) > 2
+            sigma_r = trace.over_round_off(torch.where(known, mad, torch.nan))
+            noisy = sigma_r > 0
+            z = (r - med) / torch.where(noisy, sigma_r, torch.ones_like(sigma_r))
             z = torch.where(usable & noisy, z, torch.full_like(z, float("-inf")))
             better = z > best
             best = torch.where(better, z, best)
@@ -397,7 +425,14 @@ class RobustZ(Stage):
     A baseline or noise it estimated itself is handed back on the
     candidates, so that the picker measures the peaks above the baseline
     they were detected on (until 2026-11-11 the measures took a baseline of
-    0, and an offset of 100 took a peak's width from 7 to 147)."""
+    0, and an offset of 100 took a peak's width from 7 to 147).
+
+    The noise is at least the row's round-off (``Trace.over_round_off``), so
+    a row that is mostly one value keeps its peaks, scored 1e10 or so, and
+    round-off is none. Version 2 (2026-12-31); before it the least noise was
+    1e-300. A rolling median is one-sided at a row's ends: a steep slope rises
+    above it there and is a peak, unless a baseline stage takes it off (which
+    ones do: ``MatchedFilter``)."""
 
     k: float = 3.0
     k_low: float = 1.0
@@ -406,10 +441,13 @@ class RobustZ(Stage):
     bounds: ClassVar = {"min_length": {"lo": 1}, "window": {"lo": 1}}
     kind: ClassVar[str] = "detect"
     name: ClassVar[str] = "robust_z"
+    version: ClassVar[int] = 2
 
     def __call__(self, trace: Trace) -> Candidates:
         y, valid = trace.y, trace.valid
         b, n = y.shape
+        if not n:
+            return _no_candidates(b, y.device, "z")
         base = trace.baseline
         own_base = own_noise = None
         if base is None:
@@ -421,28 +459,29 @@ class RobustZ(Stage):
         else:
             med = torch.nanmedian(resid, dim=-1, keepdim=True).values
             sigma = torch.nanmedian((resid - med).abs(), dim=-1, keepdim=True).values * MAD_TO_SIGMA
+            # One or two samples have a median deviation of 0 whatever they are.
+            sigma = torch.where(valid.sum(-1, keepdim=True) > 2, sigma, torch.nan)
             own_noise = sigma.squeeze(-1)
-        z = torch.where(valid, resid / sigma.clamp(min=1e-300), torch.full_like(resid, float("-inf")))
+        z = resid / trace.over_round_off(sigma).clamp(min=1e-300)
+        z = torch.where(valid, z, torch.full_like(resid, float("-inf")))
         above = valid & (z > self.k_low)
         prev = F.pad(above, (1, 0), value=False)[:, :-1]
         start = above & ~prev
         run = torch.cumsum(start.to(torch.int64), dim=-1) * above  # 1.. per row, 0 outside
         n_runs = int(run.max()) if run.numel() else 0
         if n_runs == 0:
-            e = torch.empty((b, 0), dtype=torch.int64)
-            return Candidates(apex=e, score=e.to(torch.float64), valid=e.to(torch.bool), left=e, right=e,
-                              baseline=own_base, noise=own_noise)  # fmt: skip
-        key = (torch.arange(b).unsqueeze(-1) * (n_runs + 1) + run).reshape(-1)
+            return _no_candidates(b, y.device, "z", baseline=own_base, noise=own_noise)
+        key = (torch.arange(b, device=y.device).unsqueeze(-1) * (n_runs + 1) + run).reshape(-1)
         size = b * (n_runs + 1)
         zf = torch.where(above, z, torch.full_like(z, float("-inf"))).reshape(-1)
-        idx = torch.arange(n).expand(b, n).reshape(-1)
-        top = torch.full((size,), float("-inf"), dtype=torch.float64).scatter_reduce(0, key, zf, "amax")
+        idx = torch.arange(n, device=y.device).expand(b, n).reshape(-1)
+        top = torch.full((size,), float("-inf"), dtype=torch.float64, device=y.device).scatter_reduce(0, key, zf, "amax")
         at_top = (zf == top[key]) & above.reshape(-1)
-        apex = torch.full((size,), n, dtype=torch.int64).scatter_reduce(
+        apex = torch.full((size,), n, dtype=torch.int64, device=y.device).scatter_reduce(
             0, key, torch.where(at_top, idx, torch.full_like(idx, n)), "amin")  # fmt: skip
-        first = torch.full((size,), n, dtype=torch.int64).scatter_reduce(
+        first = torch.full((size,), n, dtype=torch.int64, device=y.device).scatter_reduce(
             0, key, torch.where(above.reshape(-1), idx, torch.full_like(idx, n)), "amin")  # fmt: skip
-        last = torch.full((size,), -1, dtype=torch.int64).scatter_reduce(
+        last = torch.full((size,), -1, dtype=torch.int64, device=y.device).scatter_reduce(
             0, key, torch.where(above.reshape(-1), idx, torch.full_like(idx, -1)), "amax")  # fmt: skip
         shape = (b, n_runs + 1)
         top, apex, first, last = (t.reshape(shape)[:, 1:] for t in (top, apex, first, last))

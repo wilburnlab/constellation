@@ -3,7 +3,8 @@ held to scipy where scipy has them, and the picker that composes them."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import itertools
+from dataclasses import dataclass, replace
 from typing import ClassVar
 
 import numpy as np
@@ -12,6 +13,7 @@ import torch
 from scipy.signal import find_peaks, peak_prominences, peak_widths
 
 from constellation.core.signal.peaks import (
+    BASELINES,
     DETECTORS,
     DetectorBounds,
     DiffMad,
@@ -23,7 +25,9 @@ from constellation.core.signal.peaks import (
     ResidualMad,
     RobustZ,
     RollingQuantile,
+    SMOOTHERS,
     SavitzkyGolay,
+    ShapeFit,
     Trace,
     Valley,
     WalkOut,
@@ -434,6 +438,7 @@ def test_a_batch_with_no_samples_or_no_rows_has_no_peaks() -> None:
     for shape in ((3, 0), (0, 12), (2, 4, 0)):
         p = picker(torch.zeros(shape, dtype=torch.float64))
         assert p.valid.shape == (*shape[:-1], 0) and p.apex_x.shape == (*shape[:-1], 0)
+        assert p.extras == {} and p.components is None and p.form is None
 
 
 def test_a_row_whose_baseline_is_undefined_has_no_areas() -> None:
@@ -499,7 +504,8 @@ def test_the_matched_filter_answers_beside_samples_without_a_baseline() -> None:
     x = torch.arange(200, dtype=torch.float64)
     base = torch.zeros(1, 200, dtype=torch.float64)
     base[0, 108:112] = float("nan")
-    trace = Trace(y=60.0 * torch.exp(-((x - 100.0) ** 2) / 8.0)[None], x=x[None], count=torch.tensor([200]),
+    noise = 0.5 * torch.randn(200, dtype=torch.float64, generator=torch.Generator().manual_seed(0))
+    trace = Trace(y=(60.0 * torch.exp(-((x - 100.0) ** 2) / 8.0) + noise)[None], x=x[None], count=torch.tensor([200]),
                   valid=torch.ones(1, 200, dtype=torch.bool), baseline=base)  # fmt: skip
     found = MatchedFilter(threshold=5.0)(trace)
     assert 100 in found.apex[found.valid].tolist()
@@ -510,3 +516,174 @@ def test_no_noise_is_unknown_on_the_device_asked_from() -> None:
     y = torch.zeros(1, 4, dtype=torch.float64, device="cuda")
     trace = Trace(y=y, x=y, valid=torch.ones_like(y, dtype=torch.bool), count=torch.tensor([4], device="cuda"))
     assert trace.noise_at(torch.tensor([[0]], device="cuda")).device.type == "cuda"
+
+
+_T = torch.arange(300, dtype=torch.float64)
+
+
+_EVERY = [LocalMaxima(min_snr=3.0), MatchedFilter(), MatchedFilter(widths=(2.0, 4.0)), RobustZ()]
+_NAMES = ["lm", "mf", "mf2", "rz"]
+
+
+def test_every_detector_is_held_to_no_noise() -> None:
+    assert {d.name for d in _EVERY} == set(DETECTORS)
+
+
+def _levels(n: int) -> torch.Tensor:
+    return 10 ** (6 * torch.rand((n, 1), dtype=torch.float64, generator=torch.Generator().manual_seed(1)) - 3)
+
+
+@pytest.mark.parametrize("detect", _EVERY, ids=_NAMES)
+@pytest.mark.parametrize("noise", ["diff_mad", "residual_mad", "rolling_mad"])
+@pytest.mark.parametrize("smooth", [None, *sorted(SMOOTHERS)])
+def test_round_off_is_no_peak(detect, noise, smooth) -> None:
+    """Constant rows, smoothed: a noise of 0 or round-off was divided by or
+    compared with, so round-off passed as peaks of any height."""
+    rows = _levels(60).expand(60, 300)
+    # min_snr is of the height above the baseline: with none, above 0.
+    baseline = make_stage("baseline", "rolling_quantile") if detect.name == "local_maxima" else None
+    smooth = None if smooth is None else make_stage("smooth", smooth)
+    picker = PeakPicker(detect=detect, noise=make_stage("noise", noise), smooth=smooth, baseline=baseline)
+    assert not picker(rows).valid.any()
+
+
+@pytest.mark.parametrize("detect", _EVERY, ids=_NAMES)
+@pytest.mark.parametrize("row", ["counts", "zeros", "noiseless", "offset"])
+def test_a_peak_stands_out_of_a_row_whose_noise_is_not_seen(detect, row) -> None:
+    """Most of the row is one value, so its MAD is 0 or next to it. Refusing
+    such a noise lost every one of these peaks."""
+    g = torch.Generator().manual_seed(3)
+    peak = 1000 * torch.exp(-0.5 * ((_T - 150) / 4) ** 2).expand(50, 300)
+    y = {"counts": torch.poisson(peak + 0.05, generator=g), "noiseless": peak, "offset": peak + 100,
+         "zeros": torch.where((_T - 150).abs() < 15, peak + torch.randn(peak.shape, dtype=torch.float64, generator=g), 0.0)}[row]  # fmt: skip
+    noise = make_stage("noise", "diff_mad") if detect.name == "local_maxima" else None  # min_snr needs one
+    found = PeakPicker(detect=detect, noise=noise, max_peaks=1)(y)
+    assert found.valid.shape == (50, 1) and found.valid.all()
+    assert ((found.apex - 150).abs() <= 3).all() and found.score.isfinite().all()
+
+
+@pytest.mark.parametrize("sigma", [1.0, 2.0, 5.0])
+@pytest.mark.parametrize("template", ["gaussian", "ricker"])
+def test_a_matched_filters_score_is_that_of_a_loop(sigma, template) -> None:
+    """At each sample, the template over the samples held, less its mean, at
+    unit norm. Every sample must answer, those at the ends included."""
+    y = np.random.default_rng(7).normal(size=80) + 0.3 * np.arange(80)
+    h = int(np.ceil(4 * sigma))
+    u = np.arange(-h, h + 1) / sigma
+    k = np.exp(-0.5 * u**2) * (1 if template == "gaussian" else 1 - u**2)
+    r = np.empty(80)
+    for i in range(80):
+        held = (np.arange(-h, h + 1) + i >= 0) & (np.arange(-h, h + 1) + i < 80)
+        t = k[held] - k[held].mean()
+        r[i] = t / np.linalg.norm(t) @ y[np.arange(-h, h + 1)[held] + i]
+    # torch's median is the lower of two middle values.
+    med = np.sort(r)[39]
+    z = (r - med) / (np.sort(np.abs(r - med))[39] * 1.4826)
+    top = [i for i in range(80) if (i == 0 or z[i] > z[i - 1]) and (i == 79 or z[i] >= z[i + 1])]
+    detect = MatchedFilter(widths=(sigma,), template=template, threshold=-1e9, distance=1.0)
+    found = PeakPicker(detect=detect, max_peaks=80)(torch.tensor(y)[None])
+    scores = dict(zip(found.apex[found.valid].tolist(), found.score[found.valid].tolist(), strict=True))
+    assert sorted(scores) == top
+    np.testing.assert_allclose([scores[i] for i in top], z[top], rtol=1e-9, atol=1e-9)
+
+
+@pytest.mark.parametrize("template", ["gaussian", "ricker"])
+@pytest.mark.parametrize("at", [0, 1, 3, 5, 8, 12, 291, 299])
+def test_a_peak_near_a_rows_end_is_one_peak(template: str, at: int) -> None:
+    """And not a second one at the empty end, which could take its place."""
+    noise = torch.randn((100, 300), dtype=torch.float64, generator=torch.Generator().manual_seed(11))
+    peak = 60 * torch.exp(-0.5 * ((_T - at) / 2) ** 2)
+    found = PeakPicker(detect=MatchedFilter(template=template, threshold=6.0))(torch.cat([noise + peak, peak[None]]))
+    assert ((found.apex[:, 0] - at).abs() <= 1).all() and (found.valid.sum(-1) == 1).all()
+
+
+@pytest.mark.parametrize("detect", [MatchedFilter(), MatchedFilter(widths=(1.0, 4.0)), MatchedFilter(template="ricker"), RobustZ(),
+                                    RobustZ(min_length=1)], ids=["mf", "mf2", "ricker", "rz", "rz1"])  # fmt: skip
+@pytest.mark.parametrize("held", [1, 2])
+def test_one_or_two_samples_have_no_noise_to_go_by(detect, held: int) -> None:
+    """The median deviation of two values is 0, which is not a noise of 0."""
+    g = torch.Generator().manual_seed(13)
+    y = torch.randn((300, 300), dtype=torch.float64, generator=g)
+    apart = torch.zeros_like(y, dtype=torch.bool).scatter_(1, torch.rand(y.shape, generator=g).argsort(-1)[:, :held], True)
+    assert not PeakPicker(detect=detect)(y, valid=apart).valid.any()
+    assert not PeakPicker(detect=detect)(y[:, :held]).valid.any()
+
+
+#: The baseline stages that take a straight slope off up to a row's ends, and
+#: those that do not at every length.
+_TAKES_OFF = [("polynomial", {}, True), ("arpls", {}, True), ("whittaker", {}, True), ("snip", {"transform": False}, True),
+              ("snip", {}, False), ("rolling_quantile", {}, False), ("opening", {}, False)]  # fmt: skip
+
+
+@pytest.mark.parametrize(("name", "options", "clean"), _TAKES_OFF, ids=lambda v: str(v))
+def test_which_baselines_take_a_slope_off_as_the_docstring_says(name: str, options: dict, clean: bool) -> None:
+    """Over lengths, slopes of both signs and offsets."""
+    assert {n for n, _, _ in _TAKES_OFF} == set(BASELINES)
+    picker = PeakPicker(detect=MatchedFilter(threshold=6.0), baseline=make_stage("baseline", name, **options))
+    worst = 0.0
+    for n in (60, 300, 2000):
+        t = torch.arange(n, dtype=torch.float64)
+        noise = torch.randn((20, n), dtype=torch.float64, generator=torch.Generator().manual_seed(n))
+        for slope, offset in itertools.product((1.0, 10.0, 100.0), (0.0, 1e4)):
+            y = torch.cat([noise + offset + slope * t, noise + offset + slope * t.flip(0)])
+            worst = max(worst, float(picker(y).valid.any(-1).double().mean()))
+    assert worst < 0.05 if clean else worst > 0.9
+
+
+def test_a_shape_fit_says_which_fits_converged() -> None:
+    noise = torch.randn((20, 300), dtype=torch.float64, generator=torch.Generator().manual_seed(12))
+    y = noise + 60 * torch.exp(-0.5 * ((_T - 150.3) / 4) ** 2)
+    for steps, share in ((50, 1.0), (1, 0.0)):
+        found = PeakPicker(detect=LocalMaxima(prominence=30.0), refine=ShapeFit(max_iter=steps), max_peaks=1)(y)
+        assert found.valid.shape == (20, 1) and found.extras["fit_converged"].double().mean() == share
+
+
+def test_a_trace_of_no_samples_has_no_peaks() -> None:
+    empty = replace(_trace(np.zeros((2, 0)), np.zeros(2, dtype=np.int64)), noise=torch.ones(2, dtype=torch.float64))
+    for detect in _EVERY:
+        assert detect(empty).valid.shape == (2, 0)
+        none = detect(replace(empty, noise=None))
+        assert none.valid.shape == (2, 0)
+        assert none.extras.keys() == detect(_trace(np.arange(5.0)[None], np.array([5]))).extras.keys()
+
+
+def test_a_picker_of_the_version_before_is_refused() -> None:
+    """Version 2 divided by a noise of 0."""
+    identity = PeakPicker(detect=LocalMaxima()).identity()
+    with pytest.raises(ValueError, match="of version 2"):
+        PeakPicker.from_identity({**identity, "version": 2})
+
+
+def test_an_identity_that_names_no_version_is_refused() -> None:
+    identity = PeakPicker(detect=LocalMaxima()).identity()
+    detect = {k: v for k, v in identity["stages"]["detect"].items() if k != "version"}
+    for unversioned in ({k: v for k, v in identity.items() if k != "version"},
+                        {**identity, "stages": {**identity["stages"], "detect": detect}}):  # fmt: skip
+        with pytest.raises(ValueError, match="version None|the None named"):
+            PeakPicker.from_identity(unversioned)
+
+
+@pytest.mark.parametrize("detect", [MatchedFilter(threshold=6.0), RobustZ(k=6.0)], ids=lambda d: d.name)
+@pytest.mark.parametrize("scale", [1e-9, 1.0, 1e9])
+def test_a_weak_noise_is_still_noise(detect, scale: float) -> None:
+    """A noise 1e-9 of the peak over it, at any scale, scores that peak."""
+    noise = torch.randn(300, dtype=torch.float64, generator=torch.Generator().manual_seed(2))
+    y = scale * (1e9 * torch.exp(-0.5 * ((_T - 150) / 4) ** 2) + noise)
+    found = PeakPicker(detect=detect, max_peaks=1)(y[None])
+    assert found.valid.all() and abs(int(found.apex) - 150) <= 1 and 1e6 < float(found.score) < 1e12
+
+
+def test_a_noise_stages_floor_is_the_noise_where_none_is_seen() -> None:
+    y = torch.where((_T - 150).abs() < 15, 50 * torch.exp(-0.5 * ((_T - 150) / 4) ** 2), 0.0)[None]
+    for detect in (LocalMaxima(min_snr=3.0), RobustZ()):
+        found = PeakPicker(detect=detect, noise=make_stage("noise", "diff_mad", floor=2.0), max_peaks=1)(y)
+        assert found.apex.tolist() == [[150]] and found.snr.item() == pytest.approx(25.0, rel=0.01)
+
+
+def test_a_noise_within_the_baselines_round_off_is_none() -> None:
+    """The baseline, not the trace, can be what sets the round-off."""
+    ripple = 1e-10 * torch.randn(300, dtype=torch.float64, generator=torch.Generator().manual_seed(4))
+    trace = Trace(y=torch.zeros((1, 300), dtype=torch.float64), x=_T[None], valid=torch.ones((1, 300), dtype=torch.bool),
+                  count=torch.tensor([300]), baseline=(1e6 + ripple)[None])  # fmt: skip
+    assert not MatchedFilter(threshold=2.0)(trace).valid.any()
+    assert MatchedFilter(threshold=2.0)(replace(trace, baseline=(1e-3 + ripple)[None])).valid.any()

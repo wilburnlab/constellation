@@ -51,7 +51,8 @@ def greedy_walk(
     Returns the visited cells' ``(i, j)`` indices sorted by ``(i, j)``.
     The start cell appears twice (once per direction), as in
     EncyclopeDIA. ``start`` defaults to the first maximum in row-major
-    order (``(0, 0)`` for an all-zero grid).
+    order (``(0, 0)`` for an all-zero grid). The walk itself is Python's, a
+    row of the grid read at a time.
 
     Two values are equal for the walk's rules when they differ by at
     most ``tie_atol + tie_rtol · max(|a|, |b|)``; exact equality (the
@@ -113,7 +114,7 @@ def greedy_walk(
     walk(start[0], start[1], -1)
     walk(start[0], start[1], +1)
     points.sort()
-    ij = torch.tensor(points, dtype=torch.long)
+    ij = torch.tensor(points, dtype=torch.long, device=grid.device)
     return ij[:, 0], ij[:, 1]
 
 
@@ -142,7 +143,8 @@ def monotone_path(
 
     ``step_logp`` has ``2P + 1`` entries, the log-prior of moving by
     ``k = −P … P`` rows from one column to the next (``-inf`` forbids a
-    move). The path may start and end on any row. Cost is
+    move); ``ValueError`` where no path is possible. The path may start and
+    end on any row. Cost is
     ``O(n_columns · n_rows · (2P + 1))``; memory one float64 grid for the
     forward pass.
     """
@@ -150,7 +152,7 @@ def monotone_path(
         raise ValueError(f"score must be 2-D, got shape {tuple(score.shape)}")
     if step_logp.dim() != 1 or step_logp.numel() % 2 != 1:
         raise ValueError("step_logp must be 1-D with an odd number of entries")
-    score = score.to(torch.float64)
+    score, dev = score.to(torch.float64), score.device
     step = step_logp.to(torch.float64)
     n_cols, n_rows = score.shape
     p = step.numel() // 2
@@ -161,13 +163,15 @@ def monotone_path(
     def windows(v: torch.Tensor) -> torch.Tensor:
         return F.pad(v, (p, p), value=float("-inf")).unfold(0, 2 * p + 1, 1)
 
-    back = torch.empty(n_cols, n_rows, dtype=torch.int16)
+    back = torch.empty(n_cols, n_rows, dtype=torch.int16, device=dev)
     best = score[0].clone()
     for c in range(1, n_cols):
         val, arg = (windows(best) + into).max(-1)
         back[c] = (p - arg).to(torch.int16)
         best = score[c] + val
-    path = torch.empty(n_cols, dtype=torch.long)
+    if not float(best.max()) > float("-inf"):
+        raise ValueError("no path: every one takes a forbidden move or a row scored -inf (or NaN)")
+    path = torch.empty(n_cols, dtype=torch.long, device=dev)
     path[-1] = int(torch.argmax(best))
     for c in range(n_cols - 1, 0, -1):
         path[c - 1] = path[c] - int(back[c, path[c]])
@@ -176,15 +180,15 @@ def monotone_path(
         f = path.to(torch.float64)
         return PathPosterior(path, f, torch.zeros_like(f), float("nan"))
 
-    alpha = torch.empty(n_cols, n_rows, dtype=torch.float64)
+    alpha = torch.empty(n_cols, n_rows, dtype=torch.float64, device=dev)
     alpha[0] = score[0]
     for c in range(1, n_cols):
         alpha[c] = score[c] + torch.logsumexp(windows(alpha[c - 1]) + into, -1)
     log_z = float(torch.logsumexp(alpha[-1], 0))
-    rows = torch.arange(n_rows, dtype=torch.float64)
-    mean = torch.empty(n_cols, dtype=torch.float64)
-    sd = torch.empty(n_cols, dtype=torch.float64)
-    beta = torch.zeros(n_rows, dtype=torch.float64)
+    rows = torch.arange(n_rows, dtype=torch.float64, device=dev)
+    mean = torch.empty(n_cols, dtype=torch.float64, device=dev)
+    sd = torch.empty(n_cols, dtype=torch.float64, device=dev)
+    beta = torch.zeros(n_rows, dtype=torch.float64, device=dev)
     for c in range(n_cols - 1, -1, -1):
         g = torch.softmax(alpha[c] + beta, 0)
         m = (g * rows).sum()
